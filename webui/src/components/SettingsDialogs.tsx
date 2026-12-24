@@ -102,7 +102,7 @@ function SettingsModal({
 }
 
 export function ThemeDialog({ onClose }: { onClose: () => void }) {
-  const { theme, setTheme, fontScale, setFontScale, t } = useSettings();
+  const { theme, setTheme, fontScale, setFontScale, festive, setFestive, t } = useSettings();
   const options: { value: Theme; label: string }[] = [
     { value: 'light', label: t('settings.theme.light') },
     { value: 'dark', label: t('settings.theme.dark') },
@@ -144,6 +144,21 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
               type="button"
             >
               {o.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div class="field-group">
+        <span class="modal-label">{t('settings.festive')}</span>
+        <div class="segmented">
+          {[true, false].map((on) => (
+            <button
+              key={String(on)}
+              class={'segmented-btn' + (festive === on ? ' active' : '')}
+              onClick={() => setFestive(on)}
+              type="button"
+            >
+              {t(on ? 'settings.festive.on' : 'settings.festive.off')}
             </button>
           ))}
         </div>

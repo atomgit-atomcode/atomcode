@@ -37,12 +37,16 @@ impl InternalEventReader {
     pub(crate) fn query_colors(
         &mut self,
         timeout: Duration,
+        probe_kitty: bool,
         send: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<Vec<(u8, Option<u8>, (u8, u8, u8))>> {
+    ) -> io::Result<(Vec<(u8, Option<u8>, (u8, u8, u8))>, bool)> {
         struct Colors;
         impl Filter for Colors {
             fn eval(&self, event: &InternalEvent) -> bool {
-                matches!(event, InternalEvent::TerminalColor(..))
+                matches!(
+                    event,
+                    InternalEvent::TerminalColor(..) | InternalEvent::KittyGraphics(_)
+                )
             }
         }
         if self.source.is_none() {
@@ -54,23 +58,30 @@ impl InternalEventReader {
         let deadline = std::time::Instant::now() + timeout;
         send()?;
         let mut colors = Vec::new();
+        let mut kitty = None;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() || !self.poll(Some(left), &Colors)? {
                 break;
             }
-            if let InternalEvent::TerminalColor(kind, slot, rgb) = self.read(&Colors)? {
-                if let Some(value) = colors.iter_mut().find(|(k, s, _)| *k == kind && *s == slot) {
-                    *value = (kind, slot, rgb);
-                } else {
-                    colors.push((kind, slot, rgb));
+            match self.read(&Colors)? {
+                InternalEvent::KittyGraphics(supported) if probe_kitty => kitty = Some(supported),
+                InternalEvent::TerminalColor(kind, slot, rgb) => {
+                    if let Some(value) =
+                        colors.iter_mut().find(|(k, s, _)| *k == kind && *s == slot)
+                    {
+                        *value = (kind, slot, rgb);
+                    } else {
+                        colors.push((kind, slot, rgb));
+                    }
                 }
-                if colors.len() == 18 {
-                    break;
-                }
+                _ => {}
+            }
+            if colors.len() == 18 && (!probe_kitty || kitty.is_some()) {
+                break;
             }
         }
-        Ok(colors)
+        Ok((colors, kitty.unwrap_or(false)))
     }
 
     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
@@ -109,7 +120,10 @@ impl InternalEventReader {
                         Some(event)
                     } else {
                         #[cfg(unix)]
-                        let discard = matches!(event, InternalEvent::TerminalColor(..));
+                        let discard = matches!(
+                            event,
+                            InternalEvent::TerminalColor(..) | InternalEvent::KittyGraphics(_)
+                        );
                         #[cfg(not(unix))]
                         let discard = false;
                         if !discard {
@@ -437,12 +451,14 @@ mod tests {
         let a = InternalEvent::Event(Event::Key(KeyCode::Char('a').into()));
         let b = InternalEvent::Event(Event::Key(KeyCode::Char('b').into()));
         let mut events = vec![a.clone()];
+        events.push(InternalEvent::KittyGraphics(true));
         events.push(InternalEvent::TerminalColor(10, None, (1, 2, 3)));
         events.push(b.clone());
         events.push(InternalEvent::TerminalColor(11, None, (4, 5, 6)));
         for slot in 0..16 {
             events.push(InternalEvent::TerminalColor(4, Some(slot), (7, 8, 9)));
         }
+        events.push(InternalEvent::KittyGraphics(false));
         events.push(InternalEvent::TerminalColor(4, Some(15), (10, 11, 12)));
         let mut reader = InternalEventReader {
             events: VecDeque::new(),
@@ -450,9 +466,10 @@ mod tests {
             skipped_events: Vec::new(),
         };
         let colors = reader
-            .query_colors(Duration::from_secs(1), || Ok(()))
+            .query_colors(Duration::from_secs(1), true, || Ok(()))
             .unwrap();
-        assert_eq!(colors.len(), 18);
+        assert!(colors.1);
+        assert_eq!(colors.0.len(), 18);
         assert_eq!(reader.read(&EventFilter).unwrap(), a);
         assert_eq!(reader.read(&EventFilter).unwrap(), b);
         assert!(!reader.poll(Some(Duration::ZERO), &EventFilter).unwrap());
@@ -469,7 +486,7 @@ mod tests {
             skipped_events: Vec::new(),
         };
         assert!(reader
-            .query_colors(Duration::ZERO, || panic!("must not send"))
+            .query_colors(Duration::ZERO, false, || panic!("must not send"))
             .is_err());
     }
 
@@ -497,18 +514,20 @@ mod tests {
                 skipped_events: Vec::new(),
             };
             let colors = reader
-                .query_colors(Duration::from_millis(40), || {
+                .query_colors(Duration::from_millis(40), true, || {
                     terminal.write_all(b"a")?;
                     terminal.write_all(prefix)
                 })
                 .unwrap();
-            assert!(colors.is_empty());
+            assert!(colors.0.is_empty() && !colors.1);
             // Query has actually timed out; the next write is a late response,
             // or the suffix of the response begun before that timeout.
             if prefix.is_empty() {
                 terminal.write_all(b"\x1b]4;15;rgb:").unwrap();
             }
-            terminal.write_all(b"a5a5/a5a5/a5a5\x1b\\b").unwrap();
+            terminal
+                .write_all(b"a5a5/a5a5/a5a5\x1b\\\x1b_Gi=53101;OK\x1b\\b")
+                .unwrap();
             for c in ['a', 'b'] {
                 assert!(reader
                     .poll(Some(Duration::from_millis(200)), &EventFilter)

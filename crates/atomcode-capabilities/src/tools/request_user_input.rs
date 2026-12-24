@@ -540,15 +540,12 @@ impl Tool for RequestUserInputTool {
         // with this tool because some models under-weight tool descriptions; this says
         // only how to call it.
         "Ask the user structured question(s) and wait for their answer before continuing. \
-         For ONE question, set `header`, `question`, and `options` \
-         (non-empty for a choice question); `mode` is optional — omit it and it is inferred \
-         (\"single\" when `options` is given, else \"text\"), but set it explicitly to \
-         \"multiple\" when the user may pick several (or \"text\" to force free-form). To ask \
-         up to 4 related questions answered in ONE \
-         interaction, pass a `questions` array of those same objects instead. A free-text \
-         \"type your own answer\" row is always added automatically for single/multiple, so do \
-         NOT add your own \"Other\"/catch-all option. Keep each \
-         `header` short (a few words). The host may return pending after a bounded wait. \
+         For ONE question, set `header`, `question`, and `options` (non-empty for a choice \
+         question); set `mode` to \"multiple\" when the user may pick several. For up to 4 \
+         related questions answered in ONE interaction, pass a `questions` array of those same \
+         objects instead. A free-text \"type your own answer\" row is always added \
+         automatically for single/multiple, so do NOT add your own \"Other\"/catch-all option. \
+         The host may return pending after a bounded wait. \
          Pending is not an answer or authorization: continue only independent authorized work, \
          do not repeat the question, and report the blocker if nothing can proceed. \
          Late replies arrive as new user input."
@@ -576,6 +573,13 @@ impl Tool for RequestUserInputTool {
                 }
             }
         });
+        // The same fields, described once: the top-level copy carries the wording.
+        let mut item = question.clone();
+        for field in ["header", "question", "mode", "options"] {
+            if let Some(field) = item["properties"][field].as_object_mut() {
+                field.remove("description");
+            }
+        }
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -585,9 +589,9 @@ impl Tool for RequestUserInputTool {
                 "options": question["properties"]["options"],
                 "questions": {
                     "type": "array",
-                    "description": "Up to 4 questions answered in one interaction. Provide EITHER top-level header/question/mode/options for a single question, OR this array.",
+                    "description": "Up to 4 questions with the same fields as the top level. Provide EITHER the top-level fields OR this array.",
                     "maxItems": 4,
-                    "items": question
+                    "items": item
                 }
             }
         })

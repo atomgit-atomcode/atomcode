@@ -90,6 +90,7 @@ pub(crate) fn figures(stats: Option<atomcode_host_api::BackgroundStats>) -> Stri
         (u64::from(stats.prompt), u64::from(stats.cached))
     };
     crate::content::TurnStats {
+        files: None,
         steps: stats.steps,
         prompt,
         completion: u64::from(stats.completion),

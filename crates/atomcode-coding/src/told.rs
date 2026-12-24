@@ -44,10 +44,10 @@ pub(crate) fn reconfigured(
         // reported prompt count, so it is only an estimate across tokenizers.
         // Say it now, while the cause is on screen. The trigger mirrors the
         // product's own compaction point — `compact_threshold` (default 0.7,
-        // config.rs) of the window, capped by `compact_token_limit`, the same
-        // pair the `compaction-tail` patch hands to loop_policy
-        // (crates/atomcode-coding/src/on_harness.rs).
+        // config.rs) of the compaction window, capped by `compact_token_limit`,
+        // as loop_policy measures it.
         let next_window = u64::from(to.context_window);
+        let compaction_window = to.compaction_window();
         let compact_threshold = to.compact_threshold;
         let compact_token_limit = to.compact_token_limit;
         let name = |config: &CodingAgentConfig| {
@@ -64,7 +64,7 @@ pub(crate) fn reconfigured(
         ));
         if next_window > 0 {
             if let Some(used) = used_tokens {
-                let mut trigger = (next_window as f32 * compact_threshold) as u64;
+                let mut trigger = (compaction_window as f32 * compact_threshold) as u64;
                 if let Some(limit) = compact_token_limit {
                     trigger = trigger.min(u64::from(limit));
                 }
@@ -130,7 +130,7 @@ pub(crate) fn context_window_warning(
     }
     let used = used_tokens?;
     let window = u64::from(to.context_window);
-    let mut trigger = (window as f32 * to.compact_threshold) as u64;
+    let mut trigger = (to.compaction_window() as f32 * to.compact_threshold) as u64;
     if let Some(limit) = to.compact_token_limit {
         trigger = trigger.min(u64::from(limit));
     }
@@ -319,6 +319,10 @@ mod tests {
             // prompt, a restored conversation.
             C::Compact { .. }
             | C::Submit { .. }
+            // A queued message is the person's words too, logged as a fact when
+            // it runs; one removed from the queue never reaches the model.
+            | C::Enqueue { .. }
+            | C::QueuedAction { .. }
             | C::Respond { .. }
             // "Always allow" one MCP tool: part of the answer to an approval, which
             // the `Respond` that follows carries; the model's tools do not change.
@@ -371,7 +375,11 @@ mod tests {
             | C::TaskSpecs { .. } | C::FollowUp { .. } | C::ImportPatch { .. }
             | C::InjectContext { .. }
             | C::ApprovedMemberTurn { .. }
-            | C::QuestionReplyFinished { .. } => Heard::Nothing,
+            | C::QuestionReplyFinished { .. }
+            // Bookkeeping: a refused submit the queue sent is answered to the
+            // driver, not to the model.
+            | C::QueuedDispatchFailed { .. }
+            | C::QueuedSubmitRefused { .. } => Heard::Nothing,
         }
     }
 
@@ -590,6 +598,29 @@ mod tests {
             warning,
             "上下文约占新模型窗口的 124%，下次请求前会尝试自动压缩。"
         );
+    }
+
+    /// A model with a compaction budget compacts at the budget's trigger, so
+    /// that is the one both hints have to speak of.
+    #[test]
+    fn the_trigger_follows_the_new_models_compaction_budget() {
+        let old = CodingAgentConfig::new(
+            "key",
+            "https://example.test/v1",
+            "big",
+            ".",
+            crate::config::product_dirs_from_env(),
+        );
+        let mut new = old.clone();
+        new.model = "budgeted".into();
+        new.context_window = 1_000_000;
+        assert_eq!(context_window_warning(&old, &new, Some(200_000)), None);
+        new.effective_window = Some(256_000);
+        assert!(context_window_warning(&old, &new, Some(200_000))
+            .unwrap()
+            .contains("20%"));
+        let said = reconfigured(&old, &new, Some(200_000)).unwrap();
+        assert!(said.contains("compaction trigger (179"), "{said}");
     }
 
     #[test]

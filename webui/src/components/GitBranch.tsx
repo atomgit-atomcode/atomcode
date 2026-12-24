@@ -1,3 +1,4 @@
+import { relayPage } from '../lib/transport';
 import { useEffect, useState } from 'preact/hooks';
 import { getGitBranch, type GitBranchState } from '../api';
 
@@ -27,7 +28,7 @@ export function GitBranch({ cwd }: { cwd: string }) {
       }
     };
     void refresh();
-    const interval = window.setInterval(() => { void refresh(); }, 2000);
+    const interval = window.setInterval(() => { void refresh(); }, relayPage ? 15_000 : 2000);
     const onFocus = () => { void refresh(); };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);

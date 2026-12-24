@@ -326,8 +326,12 @@ export class DaemonClient {
     return this.get<ApprovalModeResponse>('/approval_mode');
   }
 
-  setApprovalMode(mode: ApprovalMode): Promise<ApprovalModeResponse> {
-    return this.post<ApprovalModeResponse>('/approval_mode', { mode });
+  /** `runningSessions`: this window's turns in flight, which switch as well. */
+  setApprovalMode(mode: ApprovalMode, runningSessions: string[] = []): Promise<ApprovalModeResponse> {
+    return this.post<ApprovalModeResponse>('/approval_mode', {
+      mode,
+      ...(runningSessions.length ? { running_sessions: runningSessions } : {}),
+    });
   }
 
   sendPermissionDecision(
@@ -695,6 +699,9 @@ export class DaemonClient {
         });
         break;
       }
+      case 'permission_resolved':
+        callbacks.onPermissionResolved?.(event.call_id, event.approval_id);
+        break;
       case 'user_input_resolved':
         callbacks.onUserInputResolved?.(event.request_id);
         break;

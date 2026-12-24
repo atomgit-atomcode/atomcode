@@ -19,17 +19,17 @@ import {
   syncAttachDisposition,
 } from './chatTerminal.ts';
 
-test('active turn submissions steer live runtimes and queue legacy chat turns', () => {
+test('active turn submissions queue in both live runtimes and legacy chat turns', () => {
   assert.equal(activeTurnSubmissionDisposition(false, false), 'send');
   assert.equal(activeTurnSubmissionDisposition(false, true), 'send');
   assert.equal(activeTurnSubmissionDisposition(true, false), 'queue');
-  assert.equal(activeTurnSubmissionDisposition(true, true), 'steer');
+  assert.equal(activeTurnSubmissionDisposition(true, true), 'live-queue');
 });
 
 test('active turns accept input before transient mode and compaction gates', () => {
   assert.equal(activeTurnSubmissionDisposition(true, false, true, false), 'queue');
   assert.equal(activeTurnSubmissionDisposition(true, false, false, true), 'queue');
-  assert.equal(activeTurnSubmissionDisposition(true, true, true, true), 'steer');
+  assert.equal(activeTurnSubmissionDisposition(true, true, true, true), 'live-queue');
   assert.equal(activeTurnSubmissionDisposition(false, false, true, false), 'blocked');
   assert.equal(activeTurnSubmissionDisposition(false, false, false, true), 'blocked');
 });
@@ -171,7 +171,9 @@ test('detached and unknown chat recovery states block sends and queue draining',
   });
 
   state = reduceChatRecovery(state, { type: 'active_check_failed' });
-  assert.equal(state, 'terminal_unknown');
+  assert.equal(state, 'discovery_failed');
+  assert.equal(chatRecoveryPolicy(state).allowQueueDrain, false);
+  assert.equal(reduceChatRecovery(state, { type: 'active_check_succeeded', active: false }), 'ready');
   assert.equal(chatRecoveryPolicy(state).allowSend, false);
 
   state = reduceChatRecovery(state, { type: 'stop_failed' });

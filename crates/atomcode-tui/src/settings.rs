@@ -46,6 +46,9 @@ pub const MODE_SWITCH_KEY: &str = "ui.mode_switch_key";
 /// Config catalog id interpreted only as a shortcut editing gesture.
 pub const NEWLINE_KEYS: &str = "ui.keybindings.newline";
 pub const QUESTION_EDIT_KEY: &str = "ui.keybindings.question_edit";
+/// The status row's fields and colours (`crate::footer`).
+pub const FOOTER_SEGMENTS: &str = "ui.footer.segments";
+pub const FOOTER_COLORS: &str = "ui.footer.colors";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeybindingMode {
@@ -227,6 +230,10 @@ impl KeybindingEditor {
 /// (or that ran long) gets a `※ recap:` line. Here for the reason
 /// [`STATUS_DOT`] is; no row at all is this build's default, on.
 pub const RECAP: &str = "ui.recap";
+
+/// The id of the setting that decides whether the holiday decoration
+/// (`crate::festive`) is drawn on its dates. No row at all is on.
+pub const FESTIVE: &str = "ui.festive";
 
 /// What a value is, as far as editing it goes.
 ///
@@ -491,6 +498,12 @@ impl Tab {
         }
     }
 
+    /// Whether the holiday decoration (`crate::festive`) heads this page: the
+    /// pages that are read. The settings list needs its rows.
+    pub fn festive(self) -> bool {
+        self != Tab::Config
+    }
+
     /// What the tab row says on it.
     ///
     /// English, and the same word the command is: `config` is what a person
@@ -545,6 +558,8 @@ pub struct Panel {
     /// The row being typed into, when one is.
     pub editing: Option<Edit>,
     pub keybindings: Option<KeybindingEditor>,
+    /// The status row's field or colour picker, when one is open.
+    pub footer: Option<crate::footer_editor::FooterEditor>,
     /// The setting one more Delete would put back to the build's answer.
     ///
     /// Two presses, not one: unsetting is the one gesture here that throws
@@ -591,6 +606,7 @@ impl Panel {
         self.tab = tab;
         self.editing = None;
         self.keybindings = None;
+        self.footer = None;
         // A new page starts at its top. Carrying the offset over would open a
         // short page part-way down, at an offset that was about a different
         // page's rows.
@@ -871,7 +887,12 @@ fn step_arrow(panel: &mut Panel, rows: usize, by: i32) {
 
 /// Paste is text entry, never a sequence of panel commands.
 pub fn paste(panel: &mut Panel, text: &str) -> bool {
-    let edit = if let Some(editor) = panel.keybindings.as_mut() {
+    let edit = if let Some(editor) = panel.footer.as_mut() {
+        match editor.typing() {
+            Some(edit) => Some(edit),
+            None => return false,
+        }
+    } else if let Some(editor) = panel.keybindings.as_mut() {
         match &mut editor.mode {
             KeybindingMode::Manual(edit) => Some(edit),
             _ => return false,
@@ -894,6 +915,16 @@ pub fn paste(panel: &mut Panel, text: &str) -> bool {
 
 pub fn key(view: &SettingsView, panel: &mut Panel, press: crate::surface::KeyPress) -> Step {
     use crate::surface::{Key, Mods};
+
+    if let Some(editor) = panel.footer.as_mut() {
+        return match editor.key(press) {
+            crate::footer_editor::Outcome::Step(step) => step,
+            crate::footer_editor::Outcome::Close => {
+                panel.footer = None;
+                Step::Stay
+            }
+        };
+    }
 
     if let Some(editor) = panel.keybindings.as_mut() {
         if press.key == Key::Esc && editor.mode == KeybindingMode::List {
@@ -1092,6 +1123,12 @@ pub fn key(view: &SettingsView, panel: &mut Panel, press: crate::surface::KeyPre
             };
             if row.id == NEWLINE_KEYS {
                 panel.keybindings = Some(KeybindingEditor::opening(&row.value));
+                return Step::Stay;
+            }
+            // Picked from a list rather than typed: the value is a list of
+            // words a person would otherwise have to look up.
+            if let Some(editor) = crate::footer_editor::FooterEditor::for_row(&row.id, &row.value) {
+                panel.footer = Some(editor);
                 return Step::Stay;
             }
             if row.kind.needs_typing() {

@@ -14,13 +14,21 @@ function statusGlyph(status: TodoStatus): string {
   return '○';
 }
 
-export function TodoPanel({ items }: { items: TodoItemData[] }) {
+/** The task being worked on, or the next open one when none is in progress. */
+function currentTask(items: TodoItemData[]): TodoItemData | undefined {
+  return items.find((item) => item.status === 'in_progress')
+    ?? items.find((item) => item.status !== 'completed');
+}
+
+export function TodoPanel({ items, isGenerating }: { items: TodoItemData[]; isGenerating: boolean }) {
   const t = useT();
   const listId = useId();
   const hasOpenItems = items.some((item) => item.status !== 'completed');
   const [expanded, setExpanded] = useState(hasOpenItems);
   const previousHasOpenItems = useRef(hasOpenItems);
+  const previousGenerating = useRef(isGenerating);
   const completed = items.filter((item) => item.status === 'completed').length;
+  const current = currentTask(items);
 
   useEffect(() => {
     if (!previousHasOpenItems.current && hasOpenItems) {
@@ -29,8 +37,20 @@ export function TodoPanel({ items }: { items: TodoItemData[] }) {
     previousHasOpenItems.current = hasOpenItems;
   }, [hasOpenItems]);
 
+  useEffect(() => {
+    // Collapse once the turn that owned these tasks finishes; the user can
+    // reopen it while the summary stays visible.
+    if (previousGenerating.current && !isGenerating) {
+      setExpanded(false);
+    }
+    previousGenerating.current = isGenerating;
+  }, [isGenerating]);
+
   return (
-    <section className="todo-panel" aria-label={t('todo.title')}>
+    <aside
+      className={`todo-panel${expanded ? ' expanded' : ' collapsed'}`}
+      aria-label={t('todo.title')}
+    >
       <button
         type="button"
         className="todo-panel-header"
@@ -40,6 +60,9 @@ export function TodoPanel({ items }: { items: TodoItemData[] }) {
         onClick={() => setExpanded((value) => !value)}
       >
         <span className="todo-panel-heading">{t('todo.title')}</span>
+        {current && !expanded && (
+          <span className="todo-panel-current" title={current.content}>{current.content}</span>
+        )}
         <span className="todo-panel-progress">
           {t('todo.progress', { completed, total: items.length })}
         </span>
@@ -65,6 +88,6 @@ export function TodoPanel({ items }: { items: TodoItemData[] }) {
           })}
         </div>
       )}
-    </section>
+    </aside>
   );
 }

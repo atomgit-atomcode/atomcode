@@ -1,7 +1,8 @@
 //! UI-neutral catalog for safely editable settings.
 //!
 //! The catalog deliberately contains no model, provider, account, endpoint, or
-//! credential fields. Drivers can render it without learning the full `Config`
+//! credential fields. The one address in it, the model proxy's, may carry an
+//! account; [`SettingSpec::value`] hides it. Drivers can render it without learning the full `Config`
 //! schema, while writes remain document-level patches through `ConfigStore`.
 //! The one current-model setting exposed by `/config` uses the explicit helper
 //! below instead of entering the static catalog, because its TOML path depends
@@ -103,6 +104,8 @@ const LANGUAGES: &[&str] = &["auto", "en", "zh_CN"];
 const SHELL_GUARD_POLICIES: &[&str] = &["prompt", "strict", "off"];
 const SUBAGENT_LEVELS: &[&str] = &["off", "read-only", "accept-edits", "auto"];
 const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
+const PROXY_MODES: &[&str] = &["follow_system", "no_proxy", "default_proxy"];
+const MODEL_PROXY_MODES: &[&str] = &["inherit", "follow_system", "no_proxy", "default_proxy"];
 const SCROLLBARS: &[&str] = &["auto", "always", "hidden"];
 
 pub static SETTINGS: &[SettingSpec] = &[
@@ -247,9 +250,9 @@ pub static SETTINGS: &[SettingSpec] = &[
     bool_setting(
         "tools.atomgit.tool_search",
         &["tools", "atomgit", "tool_search"],
-        "AtomGit tool schema search",
-        "AtomGit 工具 schema 按需加载",
-        &["lazy", "schema", "builtin_search"],
+        "On-demand built-in tool schemas",
+        "内置低频工具按需加载",
+        &["lazy", "schema", "builtin_search", "atomgit"],
         ApplyPolicy::CapabilityReprepare,
     ),
     bool_setting(
@@ -341,6 +344,33 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "循环最大轮数",
         aliases: &["loop"],
         kind: SettingKind::Integer { min: 0, max: 10000 },
+        apply: ApplyPolicy::NextTurn,
+    },
+    SettingSpec {
+        id: "network.proxy.mode",
+        path: &["network", "proxy", "mode"],
+        label_en: "Network proxy (default_proxy = pinned address)",
+        label_zh: "网络代理（default_proxy 为固定代理）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Choice(PROXY_MODES),
+        apply: ApplyPolicy::AgentReassemble,
+    },
+    SettingSpec {
+        id: "network.model_proxy.mode",
+        path: &["network", "model_proxy", "mode"],
+        label_en: "Model proxy (inherit = same as network proxy)",
+        label_zh: "模型代理（inherit 与网络代理相同）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Choice(MODEL_PROXY_MODES),
+        apply: ApplyPolicy::NextTurn,
+    },
+    SettingSpec {
+        id: MODEL_PROXY_ADDRESS,
+        path: &["network", "model_proxy", "all"],
+        label_en: "Model proxy address (entering one turns it on)",
+        label_zh: "模型代理地址（填写后即启用）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Text,
         apply: ApplyPolicy::NextTurn,
     },
     SettingSpec {
@@ -464,6 +494,37 @@ pub static SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::Choice(MODE_SWITCH_KEYS),
         apply: ApplyPolicy::ImmediateUi,
     },
+    // Fields of the terminal's status row, in display order, as a comma list
+    // (`mode, model, cwd`); `default` puts the built-in row back. Ids are
+    // `crate::footer::SEGMENTS`. Stored as an array, like the newline keys.
+    SettingSpec {
+        id: "ui.footer.segments",
+        path: &["ui", "footer", "segments"],
+        label_en: "Status bar fields",
+        label_zh: "状态栏字段",
+        aliases: &["footer", "status", "statusline", "底栏", "状态栏", "字段"],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::ImmediateUi,
+    },
+    // `field=colour` pairs (`model=accent, branch=#a6e3a1, separator=240`).
+    // Colours are a theme role, `0`-`255`, `#rrggbb` or `auto`.
+    SettingSpec {
+        id: "ui.footer.colors",
+        path: &["ui", "footer", "colors"],
+        label_en: "Status bar colors",
+        label_zh: "状态栏颜色",
+        aliases: &[
+            "footer",
+            "status",
+            "color",
+            "colour",
+            "底栏",
+            "状态栏",
+            "颜色",
+        ],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::ImmediateUi,
+    },
     bool_setting(
         "ui.auto_copy_code_blocks",
         &["ui", "auto_copy_code_blocks"],
@@ -503,6 +564,14 @@ pub static SETTINGS: &[SettingSpec] = &[
         "升级后提示更新内容",
         &["changelog", "release notes", "更新日志", "新功能"],
         ApplyPolicy::NextStartup,
+    ),
+    bool_setting(
+        "ui.festive",
+        &["ui", "festive"],
+        "Holiday decoration",
+        "节日装饰",
+        &["holiday", "festival", "元旦", "春节", "灯笼", "烟花"],
+        ApplyPolicy::ImmediateUi,
     ),
     bool_setting(
         "ui.truncate_resumed_history",
@@ -620,8 +689,33 @@ impl SettingSpec {
                 .any(|alias| alias.to_lowercase().contains(&query))
     }
 
+    /// The choices that would work now. A pinned proxy is left out while there
+    /// is no address to pin: a front end steps through these one at a time, and
+    /// one that always refuses would block the way to the rest.
+    pub fn choices(&self, config: &Config) -> Vec<&'static str> {
+        let SettingKind::Choice(values) = self.kind else {
+            return Vec::new();
+        };
+        let pinnable = match self.id {
+            "network.proxy.mode" => {
+                config.network.proxy.has_address()
+                    || crate::proxy::ProxyConfig::capture_from_env().has_address()
+            }
+            "network.model_proxy.mode" => config.network.model_proxy.has_address(),
+            _ => true,
+        };
+        values
+            .iter()
+            .copied()
+            .filter(|value| pinnable || *value != "default_proxy")
+            .collect()
+    }
+
     pub fn value(&self, config: &Config) -> String {
         match self.id {
+            "network.proxy.mode" => config.network.proxy.mode.as_str().into(),
+            "network.model_proxy.mode" => config.network.model_proxy.mode().as_str().into(),
+            MODEL_PROXY_ADDRESS => config.network.model_proxy.shown_address(),
             "webui.port" => config
                 .webui
                 .port
@@ -699,6 +793,21 @@ impl SettingSpec {
                 .question_edit
                 .clone()
                 .unwrap_or_else(|| "ctrl+e".into()),
+            "ui.footer.segments" => config
+                .ui
+                .footer
+                .segments
+                .as_ref()
+                .map(|ids| ids.join(", "))
+                .unwrap_or_else(|| "default".into()),
+            "ui.footer.colors" => config
+                .ui
+                .footer
+                .colors
+                .iter()
+                .map(|(id, color)| format!("{id}={color}"))
+                .collect::<Vec<_>>()
+                .join(", "),
             "ui.mode_switch_key" => match config.ui.mode_switch_key {
                 crate::config::ModeSwitchKey::ShiftTab => "shift_tab",
                 crate::config::ModeSwitchKey::Tab => "tab",
@@ -708,6 +817,7 @@ impl SettingSpec {
             "ui.ai_session_naming" => config.ui.ai_session_naming.to_string(),
             "ui.terminal_status_glyph" => config.ui.terminal_status_glyph.to_string(),
             "ui.whats_new" => config.ui.whats_new.to_string(),
+            "ui.festive" => config.ui.festive.to_string(),
             "ui.recap" => config.ui.recap.to_string(),
             "ui.truncate_resumed_history" => (config.ui.truncate_resumed_history
                 && config.ui.history_replay_max_rows != Some(0))
@@ -737,6 +847,20 @@ impl SettingSpec {
     }
 
     pub fn patch(&self, document: &mut DocumentMut, input: &str) -> Result<()> {
+        if self.id == MODEL_PROXY_ADDRESS {
+            return patch_model_proxy_address(document, input.trim());
+        }
+        if input == "default_proxy" {
+            match self.id {
+                "network.model_proxy.mode" if !has_proxy_address(document, "model_proxy") => {
+                    bail!(crate::proxy::ModelProxyError::MissingAddress)
+                }
+                "network.proxy.mode" if !has_proxy_address(document, "proxy") => {
+                    pin_launch_proxy(document)?
+                }
+                _ => {}
+            }
+        }
         if self.id == "ui.keybindings.newline" {
             if input.trim() == "default" {
                 self.reset(document);
@@ -749,6 +873,32 @@ impl SettingSpec {
                     }
                 }
                 set_path(document, self.path, value(keys));
+            }
+            return Ok(());
+        }
+        if self.id == "ui.footer.segments" {
+            let input = input.trim();
+            if input.is_empty() || input == "default" {
+                self.reset(document);
+            } else {
+                let mut ids = toml_edit::Array::new();
+                for id in crate::footer::parse_segments(input).map_err(anyhow::Error::msg)? {
+                    ids.push(id);
+                }
+                set_path(document, self.path, value(ids));
+            }
+            return Ok(());
+        }
+        if self.id == "ui.footer.colors" {
+            let pairs = crate::footer::parse_colors(input).map_err(anyhow::Error::msg)?;
+            if pairs.is_empty() {
+                self.reset(document);
+            } else {
+                let mut table = toml_edit::InlineTable::new();
+                for (id, color) in pairs {
+                    table.insert(&id, color.into());
+                }
+                set_path(document, self.path, value(table));
             }
             return Ok(());
         }
@@ -823,12 +973,101 @@ impl SettingSpec {
     }
 
     pub fn reset(&self, document: &mut DocumentMut) {
+        if self.id == MODEL_PROXY_ADDRESS {
+            clear_model_proxy_address(document);
+            return;
+        }
+        // An address left without a mode would switch the proxy back on.
+        if self.id == "network.model_proxy.mode" && has_proxy_address(document, "model_proxy") {
+            set_path(document, self.path, value("inherit"));
+            return;
+        }
         remove_path(document, self.path);
         if self.id == "ui.truncate_resumed_history"
             && integer_at_path(document, &["ui", "history_replay_max_rows"]) == Some(0)
         {
             remove_path(document, &["ui", "history_replay_max_rows"]);
         }
+    }
+}
+
+/// The model proxy's address. Never shown with the account it may carry.
+const MODEL_PROXY_ADDRESS: &str = "network.model_proxy.all";
+
+fn proxy_value(document: &DocumentMut, section: &str, key: &str) -> Option<String> {
+    document
+        .get("network")?
+        .get(section)?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn has_proxy_address(document: &DocumentMut, section: &str) -> bool {
+    ["http", "https", "all"]
+        .iter()
+        .any(|key| proxy_value(document, section, key).is_some())
+}
+
+/// Pin the proxy this process was launched with, as `/proxy default_proxy` does.
+fn pin_launch_proxy(document: &mut DocumentMut) -> Result<()> {
+    let captured = crate::proxy::ProxyConfig::capture_from_env();
+    if !captured.has_address() {
+        bail!("there is no proxy to pin: none was set when this program started");
+    }
+    for (key, address) in [
+        ("http", captured.http),
+        ("https", captured.https),
+        ("all", captured.all),
+        ("no_proxy", captured.no_proxy),
+    ] {
+        if let Some(address) = address {
+            set_path(document, &["network", "proxy", key], value(address));
+        }
+    }
+    Ok(())
+}
+
+/// One address for every model request, and the switch that puts it to use: an
+/// address that did nothing until a second setting changed would look broken.
+fn patch_model_proxy_address(document: &mut DocumentMut, input: &str) -> Result<()> {
+    if input.is_empty() {
+        clear_model_proxy_address(document);
+        return Ok(());
+    }
+    // An editor opens on the shown address. Saving it untouched must not write
+    // the hidden account over the real one.
+    let current = ["all", "https", "http"]
+        .iter()
+        .find_map(|key| proxy_value(document, "model_proxy", key));
+    let address = match current {
+        Some(current) if crate::proxy::masked_address(&current) == input => current,
+        _ if input.contains("***@") => {
+            bail!("enter the account in full; the shown address hides it")
+        }
+        _ => crate::proxy::check_address(input)?,
+    };
+    for key in ["http", "https"] {
+        remove_path(document, &["network", "model_proxy", key]);
+    }
+    set_path(document, &["network", "model_proxy", "all"], value(address));
+    set_path(
+        document,
+        &["network", "model_proxy", "mode"],
+        value("default_proxy"),
+    );
+    Ok(())
+}
+
+/// Without an address a pinned proxy cannot work, so that mode goes with it.
+fn clear_model_proxy_address(document: &mut DocumentMut) {
+    for key in ["http", "https", "all"] {
+        remove_path(document, &["network", "model_proxy", key]);
+    }
+    if proxy_value(document, "model_proxy", "mode").as_deref() == Some("default_proxy") {
+        remove_path(document, &["network", "model_proxy", "mode"]);
     }
 }
 
@@ -941,6 +1180,93 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_model_proxy_turns_on_with_its_address_and_never_shows_the_account() {
+        use super::*;
+        let spec = |id: &str| SETTINGS.iter().find(|spec| spec.id == id).unwrap();
+        let (mode, address) = (spec("network.model_proxy.mode"), spec(MODEL_PROXY_ADDRESS));
+        let source = "# keep me\n[network.proxy]\nmode = \"no_proxy\"\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        let read =
+            |document: &DocumentMut| -> Config { toml::from_str(&document.to_string()).unwrap() };
+        assert_eq!(mode.value(&read(&document)), "inherit");
+        assert!(!mode.choices(&read(&document)).contains(&"default_proxy"));
+        assert!(mode.patch(&mut document, "default_proxy").is_err());
+        assert!(address.patch(&mut document, "socks5://h:1").is_err());
+        assert_eq!(document.to_string(), source, "a refusal writes nothing");
+
+        address
+            .patch(&mut document, "http://me:secret@h:1")
+            .unwrap();
+        let config = read(&document);
+        assert_eq!(mode.value(&config), "default_proxy");
+        assert_eq!(address.value(&config), "http://***@h:1");
+        assert!(mode.choices(&config).contains(&"default_proxy"));
+        assert_eq!(config.network.proxy.mode.as_str(), "no_proxy");
+
+        // Saved untouched, the account stays; half of it is refused.
+        address.patch(&mut document, "http://***@h:1").unwrap();
+        assert!(address.patch(&mut document, "http://***@h:2").is_err());
+        assert!(document.to_string().contains("me:secret@h:1"));
+
+        // Back to the default keeps the address without using it.
+        mode.reset(&mut document);
+        assert_eq!(mode.value(&read(&document)), "inherit");
+        mode.patch(&mut document, "default_proxy").unwrap();
+        address.reset(&mut document);
+        let config = read(&document);
+        assert_eq!(mode.value(&config), "inherit");
+        assert_eq!(address.value(&config), "");
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[network.proxy]"));
+    }
+
+    #[test]
+    fn the_status_row_is_configured_as_lists_and_refuses_typos() {
+        use super::*;
+        let spec = |id: &str| SETTINGS.iter().find(|spec| spec.id == id).unwrap();
+        let (segments, colors) = (spec("ui.footer.segments"), spec("ui.footer.colors"));
+        let mut document = "# keep me\n[ui]\nmouse = true\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(segments.value(&config), "default");
+        assert_eq!(colors.value(&config), "");
+
+        segments
+            .patch(&mut document, "model, Branch, clock")
+            .unwrap();
+        colors
+            .patch(&mut document, "model=accent, separator=240, branch=#a6e3a1")
+            .unwrap();
+        assert!(segments.patch(&mut document, "model, modle").is_err());
+        assert!(colors.patch(&mut document, "model=purple").is_err());
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(
+            config.ui.footer.segments.as_deref(),
+            Some(&["model".to_string(), "branch".into(), "clock".into()][..])
+        );
+        assert_eq!(segments.value(&config), "model, branch, clock");
+        assert_eq!(
+            colors.value(&config),
+            "branch=#a6e3a1, model=accent, separator=240"
+        );
+
+        // A bare index typed into the file is read, not a reason to refuse it.
+        let typed: Config =
+            toml::from_str("[ui.footer]\ncolors = { clock = 244, model = \"accent\" }\n").unwrap();
+        assert_eq!(colors.value(&typed), "clock=244, model=accent");
+
+        segments.patch(&mut document, "default").unwrap();
+        colors.patch(&mut document, "").unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert!(config.ui.footer.is_empty());
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[ui]\nmouse = true\n"));
+    }
+
     #[test]
     fn webui_settings_patch_and_reset_without_rewriting_other_fields() {
         use super::*;
@@ -1178,13 +1504,18 @@ mod tests {
                         max: 4_294_967_295
                     }
                 );
+            // How to reach the model, not which one or with what key. The
+            // address may carry an account, which `value` hides.
+            let model_route = ["network.model_proxy.mode", MODEL_PROXY_ADDRESS]
+                .contains(&setting.id)
+                && setting.path.join(".") == setting.id;
             let identity = std::iter::once(setting.id)
                 .chain(setting.path.iter().copied())
                 .collect::<Vec<_>>()
                 .join(".")
                 .to_lowercase();
             for forbidden in SECRET_VALUE_WORDS.iter().chain(CONCEPT_WORDS) {
-                if *forbidden == "token" && public_budget {
+                if *forbidden == "token" && public_budget || *forbidden == "model" && model_route {
                     continue;
                 }
                 assert!(

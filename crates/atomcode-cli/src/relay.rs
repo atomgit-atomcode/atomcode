@@ -269,7 +269,7 @@ fn relay_client_cache_dir() -> PathBuf {
 }
 
 /// 确保 relay-client 二进制可用。
-/// 先尝试本地查找（环境变量 → 同目录 → 缓存），都不存在则自动下载到缓存目录。
+/// 显式路径和随包客户端优先。仅自动更新带版本记录的托管缓存。
 pub async fn ensure_relay_client_bin() -> Result<String, String> {
     // 先尝试环境变量和同目录
     if let Some(bin) = resolve_relay_client_bin() {
@@ -286,13 +286,21 @@ pub async fn ensure_relay_client_bin() -> Result<String, String> {
     let cache_path = cache_dir.join(bare_name);
     let version_path = cache_dir.join(".version");
 
-    // 缓存已存在 → 直接使用
+    let disabled = std::env::var("ATOMCODE_RELAY_CLIENT_SKIP_DOWNLOAD").is_ok_and(|v| v == "1");
     if cache_path.is_file() {
+        // A running Windows client can prevent replacement. The old executable
+        // stays usable on any update failure, including a slow/offline network.
+        if !disabled && relay_client_target() != "unknown" {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                refresh_cached_client(&cache_path, &version_path),
+            )
+            .await;
+        }
         return Ok(cache_path.to_string_lossy().into_owned());
     }
 
-    // 跳过下载标志
-    if std::env::var("ATOMCODE_RELAY_CLIENT_SKIP_DOWNLOAD").is_ok_and(|v| v == "1") {
+    if disabled {
         return Err(tr(SMsg::RelayDownloadOff {
             dir: &cache_dir.display().to_string(),
         })
@@ -315,18 +323,6 @@ pub async fn ensure_relay_client_bin() -> Result<String, String> {
     let manifest = match manifest {
         Ok(m) => m,
         Err(_) => {
-            // 清单获取失败 → 使用兜底版本
-            // 有缓存且版本不低于兜底版本 → 直接用缓存
-            if cache_path.is_file() {
-                if let Ok(ref ver) = std::fs::read_to_string(&version_path) {
-                    let ver = ver.trim();
-                    // 兜底版本作为最低要求，用 semver 比对
-                    if !is_newer_version(FALLBACK_RELAY_VERSION, ver) {
-                        return Ok(cache_path.to_string_lossy().into_owned());
-                    }
-                }
-                // 缓存版本低于兜底版本 → 继续走兜底下载
-            }
             // 构造兜底 manifest
             let mut fallback_binaries = std::collections::BTreeMap::new();
             for (platform, sha256, size) in FALLBACK_BINARIES {
@@ -345,15 +341,72 @@ pub async fn ensure_relay_client_bin() -> Result<String, String> {
         }
     };
 
-    // 7) 检查缓存版本是否最新
-    let cached_version = std::fs::read_to_string(&version_path).ok();
-    if let Some(ref ver) = cached_version {
-        let ver = ver.trim();
-        if !is_newer_version(&manifest.version, ver) && cache_path.is_file() {
-            return Ok(cache_path.to_string_lossy().into_owned());
-        }
-    }
+    install_client(&manifest, target, &cache_path, &version_path).await
+}
 
+fn managed_version(path: &std::path::Path) -> Option<String> {
+    let version = std::fs::read_to_string(path).ok()?;
+    parse_version(&version)?;
+    Some(version.trim().to_owned())
+}
+
+async fn refresh_cached_client(
+    cache: &std::path::Path,
+    version: &std::path::Path,
+) -> Result<(), String> {
+    use fs2::FileExt;
+    let Some(current) = managed_version(version) else {
+        return Ok(());
+    };
+    let checked = version.with_file_name(".relay-checked");
+    if checked
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 6 * 3600)
+    {
+        return Ok(());
+    }
+    // App and WebUI can launch at the same time. Never queue a launch behind
+    // another process downloading the same update.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(version.with_file_name(".relay-update.lock"))
+        .map_err(|e| e.to_string())?;
+    if FileExt::try_lock_exclusive(&lock).is_err() {
+        return Ok(());
+    }
+    let manifest = fetch_relay_manifest().await?;
+    if is_newer_version(&manifest.version, &current) {
+        install_client(&manifest, relay_client_target(), cache, version).await?;
+    }
+    let _ = std::fs::write(checked, b"");
+    Ok(())
+}
+
+async fn install_client(
+    manifest: &RelayManifest,
+    target: &str,
+    cache_path: &std::path::Path,
+    version_path: &std::path::Path,
+) -> Result<String, String> {
+    if parse_version(&manifest.version).is_none()
+        || !manifest
+            .version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return Err("invalid relay release version".into());
+    }
+    if cache_path.is_file()
+        && !managed_version(version_path).is_some_and(|v| is_newer_version(&manifest.version, &v))
+    {
+        return Ok(cache_path.to_string_lossy().into_owned());
+    }
+    let cache_dir = cache_path.parent().expect("client cache directory");
     // 8) 获取当前平台的 binary entry
     let entry = match manifest.binaries.get(target) {
         Some(e) => e,
@@ -372,12 +425,12 @@ pub async fn ensure_relay_client_bin() -> Result<String, String> {
         RELAY_CLIENT_DOWNLOAD_BASE, manifest.version, filename
     );
 
-    let download_result = download_relay_client(&url, &cache_path, &entry.sha256, entry.size).await;
+    let download_result = download_relay_client(&url, cache_path, &entry.sha256, entry.size).await;
 
     match download_result {
         Ok(()) => {
             // 写入缓存版本号
-            let _ = std::fs::write(&version_path, manifest.version.as_bytes());
+            let _ = std::fs::write(version_path, manifest.version.as_bytes());
             Ok(cache_path.to_string_lossy().into_owned())
         }
         Err(e) => {
@@ -514,6 +567,26 @@ impl Drop for PendingDownload {
 
 #[cfg(test)]
 mod download_tests {
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_cache_never_downgrades_or_overwrites_an_unmanaged_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("client");
+        let version = dir.path().join(".version");
+        std::fs::write(&cache, b"working").unwrap();
+        let manifest = RelayManifest {
+            version: "v0.1.1".into(),
+            binaries: Default::default(),
+        };
+        for current in ["", "custom", "v0.1.1", "v0.2.0", "v0.1.0"] {
+            std::fs::write(&version, current).unwrap();
+            // Only the old managed version attempts to resolve the missing artifact.
+            let result = install_client(&manifest, "fixture", &cache, &version).await;
+            assert_eq!(result.is_err(), current == "v0.1.0");
+            assert_eq!(std::fs::read(&cache).unwrap(), b"working");
+            assert_eq!(std::fs::read_to_string(&version).unwrap(), current);
+        }
+    }
+
     #[test]
     fn relay_diagnostics_preserve_both_streams_across_restarts() {
         use std::io::Write;

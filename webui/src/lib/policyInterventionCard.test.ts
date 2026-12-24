@@ -10,7 +10,11 @@ test('policy recovery acknowledgements never submit a model prompt', () => {
   const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
 
   assert.match(card, /const accepted = await onResolve\(action\)/);
-  assert.match(chat, /postLivePolicyInterventionResolution\(policyIntervention\.intervention_id, action\)/);
+  // An unscoped acknowledgement could resolve the terminal's session instead.
+  assert.match(
+    chat,
+    /postLivePolicyInterventionResolution\(\s*policyIntervention\.intervention_id,\s*action,\s*activeIdRef\.current\s*,?\s*\)/,
+  );
   assert.doesNotMatch(card, /onSubmit|COMPLETE_EXTERNALLY_MESSAGE|SKIP_STEP_MESSAGE/);
 });
 

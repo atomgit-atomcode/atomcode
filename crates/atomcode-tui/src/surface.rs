@@ -5,6 +5,9 @@
 //! it. Two implementations ship — a real terminal and a headless recorder —
 //! and every test above this line runs against the second one, with no tty.
 
+#[cfg(target_os = "macos")]
+#[path = "clipboard_mac.rs"]
+mod clipboard_mac;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
@@ -397,12 +400,17 @@ pub trait Surface: Send + Sync {
     /// none — enough to tell "a new picture arrived" from "the same one is
     /// still there", without encoding it the way [`clipboard_image`] does.
     ///
-    /// Still a read of the pixels, so the caller spaces its looks
+    /// May require a read of the pixels, so the caller spaces its looks
     /// (`crate::clip_hint::LOOK_EVERY`) rather than asking every frame.
     ///
     /// [`clipboard_image`]: Surface::clipboard_image
     fn clipboard_image_mark(&self) -> Option<u64> {
         None
+    }
+
+    /// A failed check gives no evidence that a previously seen image is gone.
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive()
     }
 
     /// The recorder behind this surface, when it is one. How a test reaches the
@@ -461,6 +469,7 @@ pub struct Headless {
     clipboard_text: Mutex<Option<String>>,
     /// Whether the scripted clipboard plays an owner that does not answer.
     clipboard_unresponsive: std::sync::atomic::AtomicBool,
+    mac_clipboard: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
@@ -502,6 +511,7 @@ impl Headless {
             clipboard: Mutex::new(None),
             clipboard_text: Mutex::new(None),
             clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
+            mac_clipboard: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
@@ -518,6 +528,12 @@ impl Headless {
     /// What the window is called, for a criterion about the title.
     pub fn title(&self) -> Option<String> {
         self.title.lock().expect("headless poisoned").clone()
+    }
+
+    /// Model a Mac terminal that keeps Cmd+V for itself. Set before launch.
+    pub fn use_mac_clipboard(&self) {
+        self.mac_clipboard
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Put an image on the scripted clipboard — a screenshot, for a test.
@@ -709,6 +725,16 @@ impl Headless {
 }
 
 impl Surface for Headless {
+    fn caps(&self) -> crate::caps::Caps {
+        let mut caps = crate::caps::Caps::default();
+        if self
+            .mac_clipboard
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            caps.paste_image = crate::caps::PasteImage::Mac;
+        }
+        caps
+    }
     fn describe(&self) -> String {
         "headless (frames kept in memory)".into()
     }
@@ -883,6 +909,8 @@ pub struct Terminal {
     // until this terminal is dropped rather than losing the selection on return.
     #[cfg(target_os = "linux")]
     clipboard: Mutex<Option<system_clipboard::Clipboard>>,
+    #[cfg(target_os = "macos")]
+    image_marks: clipboard_mac::ImageMarks,
     /// Whether `/raw` has stepped out onto the terminal's own screen
     /// ([`Surface::show_transcript`]): while it has, nothing is written.
     away: std::sync::atomic::AtomicBool,
@@ -1352,7 +1380,7 @@ impl Terminal {
         // measures against whatever background the assumption implies.
         caps.palette = match theme {
             Some(theme) => Palette::assumed(theme),
-            None => measure_palette(),
+            None => measure_palette(&mut caps),
         };
         let stderr = take_stderr();
         #[cfg(unix)]
@@ -1372,6 +1400,8 @@ impl Terminal {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            image_marks: Default::default(),
             away: std::sync::atomic::AtomicBool::new(false),
             stderr,
             margin,
@@ -1826,7 +1856,7 @@ fn give_back_stderr(_held: &StderrHeld) {}
 /// evenly spread 128-byte windows of it. Sampling throughout tells apart two
 /// same-sized screenshots whose top and bottom chrome match, and keeps a look
 /// at a 4K picture to a couple of KB of hashing. `atomcode-tuix`'s, kept.
-#[cfg(any(not(windows), test))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pixel_fingerprint(width: usize, height: usize, bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     const SAMPLES: usize = 16;
@@ -2007,6 +2037,7 @@ const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_sec
 
 /// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
 #[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
 struct StallGate(Mutex<Option<std::time::Instant>>);
 
 #[cfg(any(target_os = "macos", test))]
@@ -2204,6 +2235,7 @@ pub fn run_clipboard_helper_if_requested() -> bool {
         return false;
     };
     let result = match kind.as_str() {
+        "image-mark" => clipboard_mac::serve().ok(),
         "image" => clipboard_diagnostic("native_image", native_clipboard_rgba)
             .or_else(clipboard_rgba_direct)
             .and_then(|(width, height, rgba)| {
@@ -2436,6 +2468,7 @@ fn clipboard_helper_with_timeout(
 pub fn probe_report(theme: Option<Theme>) -> String {
     use std::fmt::Write as _;
 
+    let mut caps = crate::caps::Caps::detect();
     let palette = match theme {
         Some(theme) => Palette::assumed(theme),
         None => {
@@ -2447,7 +2480,7 @@ pub fn probe_report(theme: Option<Theme>) -> String {
             #[cfg(unix)]
             let raw = !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
                 && crossterm::terminal::enable_raw_mode().is_ok();
-            let palette = measure_palette();
+            let palette = measure_palette(&mut caps);
             #[cfg(unix)]
             if raw {
                 let _ = crossterm::terminal::disable_raw_mode();
@@ -2455,7 +2488,6 @@ pub fn probe_report(theme: Option<Theme>) -> String {
             palette
         }
     };
-    let mut caps = crate::caps::Caps::detect();
     caps.palette = palette;
 
     let hex = |(r, g, b): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
@@ -2472,8 +2504,8 @@ pub fn probe_report(theme: Option<Theme>) -> String {
     );
     let _ = writeln!(
         out,
-        "  colours: {:?}   unicode: {}",
-        caps.colors, caps.unicode
+        "  colours: {:?}   unicode: {}   graphics: {:?}",
+        caps.colors, caps.unicode, caps.graphics
     );
     #[cfg(windows)]
     {
@@ -2566,8 +2598,8 @@ fn probes_colours(term_program: Option<&str>) -> bool {
 /// then a dark assumption. A missing slot falls back to xterm's value for it.
 /// None of that is a failure mode: the resolver checks whatever it is given, so
 /// a wrong assumption costs contrast, not correctness.
-fn measure_palette() -> Palette {
-    let (bg, fg, slots) = query_terminal();
+fn measure_palette(caps: &mut crate::caps::Caps) -> Palette {
+    let (bg, fg, slots) = query_terminal(caps);
     palette_from_colours(bg, fg, slots, colorfgbg_theme)
 }
 
@@ -2620,12 +2652,17 @@ fn theme_from_colorfgbg(raw: &str) -> Option<Theme> {
 /// Replies are parsed by that reader, including those arriving after timeout;
 /// this layer never reads OSC bytes directly or relies on DA1 reply ordering.
 #[cfg(unix)]
-fn query_terminal() -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
     if !probes_colours(std::env::var("TERM_PROGRAM").ok().as_deref()) {
         return (None, None, Vec::new());
     }
-    let colors = crossterm::event::query_terminal_colors(std::time::Duration::from_millis(200))
-        .unwrap_or_default();
+    let probe = caps.graphics == crate::caps::Graphics::None && crate::caps::probe_kitty_graphics();
+    let (colors, kitty) =
+        crossterm::event::query_terminal_capabilities(std::time::Duration::from_millis(200), probe)
+            .unwrap_or_default();
+    if probe && kitty {
+        caps.graphics = crate::caps::Graphics::Kitty;
+    }
     terminal_colours(colors)
 }
 
@@ -2649,7 +2686,7 @@ fn terminal_colours(
 }
 
 #[cfg(not(unix))]
-fn query_terminal() -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(_caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
     // No tty descriptor to read a reply from. A classic Windows console
     // answers through its own API instead (`win_console::colours`); Windows
     // Terminal does not — what that API reports there is the pseudo-console's
@@ -3076,6 +3113,10 @@ impl Surface for Terminal {
         }
         clipboard_diagnostic("paste_image", read_clipboard_image)
     }
+    #[cfg(target_os = "macos")]
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive() || self.image_marks.unavailable()
+    }
     fn clipboard_image_mark(&self) -> Option<u64> {
         if self.remote_clipboard() {
             return None;
@@ -3085,7 +3126,11 @@ impl Surface for Terminal {
             {
                 windows_clipboard_image_mark()
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                self.image_marks.read()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let (width, height, rgba) = clipboard_rgba()?;
                 Some(pixel_fingerprint(width, height, &rgba))
@@ -3299,14 +3344,16 @@ pub fn is_paste_burst(chars: &[char]) -> bool {
 fn repeats_editing(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     match code {
-        KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Up
-        | KeyCode::Down
-        | KeyCode::Home
-        | KeyCode::End => (mods & !KeyModifiers::SHIFT).is_empty(),
+        // With Ctrl or Alt these go by word, which is held down just the same.
+        KeyCode::Backspace | KeyCode::Left | KeyCode::Right => {
+            (mods & !KeyModifiers::SHIFT).is_empty()
+                || mods == KeyModifiers::CONTROL
+                || mods == KeyModifiers::ALT
+        }
+        KeyCode::Char('b' | 'f') => mods == KeyModifiers::ALT,
+        KeyCode::Delete | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+            (mods & !KeyModifiers::SHIFT).is_empty()
+        }
         KeyCode::Char('h' | '?') => mods == KeyModifiers::CONTROL,
         _ => false,
     }
@@ -3513,8 +3560,15 @@ mod tests {
                 assert_eq!(from_crossterm(Event::Key(release)), None);
             }
         }
-        for c in ['h', '?'] {
-            let mut key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for (code, mods) in [
+            (KeyCode::Char('h'), KeyModifiers::CONTROL),
+            (KeyCode::Char('?'), KeyModifiers::CONTROL),
+            (KeyCode::Left, KeyModifiers::CONTROL),
+            (KeyCode::Right, KeyModifiers::ALT),
+            (KeyCode::Backspace, KeyModifiers::CONTROL),
+            (KeyCode::Char('b'), KeyModifiers::ALT),
+        ] {
+            let mut key = KeyEvent::new(code, mods);
             let press = from_crossterm(Event::Key(key));
             key.kind = KeyEventKind::Repeat;
             assert_eq!(from_crossterm(Event::Key(key)), press);
@@ -3622,6 +3676,8 @@ mod tests {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            image_marks: Default::default(),
             away: std::sync::atomic::AtomicBool::new(away),
             stderr: None,
             margin: 0,

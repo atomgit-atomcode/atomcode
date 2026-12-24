@@ -3,12 +3,13 @@ export interface ChatDoneTerminal {
   message?: string;
 }
 
-export type ActiveTurnSubmissionDisposition = 'blocked' | 'send' | 'queue' | 'steer';
+export type ActiveTurnSubmissionDisposition = 'blocked' | 'send' | 'queue' | 'live-queue';
 
 /**
  * Decide composer behavior from the synchronous runtime projection.
- * `/chat` cannot steer an active turn, so it owns a next-turn queue; `/live`
- * submits into the shared runtime as an in-turn steer.
+ * Input typed during a turn is queued to run after it (issue #1909): `/chat`
+ * keeps that queue in this tab, `/live` hands it to the shared runtime, where
+ * each card can still be steered into the running turn (引导).
  */
 export function activeTurnSubmissionDisposition(
   running: boolean,
@@ -20,7 +21,7 @@ export function activeTurnSubmissionDisposition(
   // accepted as either a next-turn queue item or an in-turn live steer. Mode
   // switches and compaction only gate starting a new idle turn; letting those
   // transient states win here makes Enter/click silently do nothing.
-  if (running) return sync ? 'steer' : 'queue';
+  if (running) return sync ? 'live-queue' : 'queue';
   if (pendingMode || compacting) return 'blocked';
   return 'send';
 }
@@ -134,6 +135,7 @@ export function liveSnapshotQueueDisposition(
 export type ChatRecoveryState =
   | 'ready'
   | 'checking'
+  | 'discovery_failed'
   | 'detached_active'
   | 'terminal_unknown';
 
@@ -168,6 +170,7 @@ export function reduceChatRecovery(
     case 'active_check_succeeded':
       return event.active ? 'detached_active' : 'ready';
     case 'active_check_failed':
+      return 'discovery_failed';
     case 'transport_lost':
     case 'stop_failed':
       return 'terminal_unknown';

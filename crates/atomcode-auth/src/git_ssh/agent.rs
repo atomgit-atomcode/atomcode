@@ -2,6 +2,22 @@
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 
+/// Something answers on the agent's socket and the system does not say what
+/// program it is. On Linux that is the ordinary case: OpenSSH's agent keeps
+/// other processes from inspecting it, one that put itself in the background
+/// left a socket opened by a process that is gone, and one started by systemd
+/// answers on systemd's socket. Its own type, so a host can say it in words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentUnidentified;
+
+impl std::fmt::Display for AgentUnidentified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot confirm that the SSH agent is the system's OpenSSH agent, so no key was loaded and no passphrase saved. Load the key with ssh-add instead")
+    }
+}
+
+impl std::error::Error for AgentUnidentified {}
+
 #[cfg(unix)]
 pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
@@ -74,7 +90,8 @@ pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
             return verify_launchd_agent(path);
         }
         #[cfg(target_os = "linux")]
-        let actual = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+        let actual =
+            std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| AgentUnidentified)?;
         #[cfg(target_os = "macos")]
         let actual = {
             use std::os::unix::ffi::OsStringExt;
@@ -341,6 +358,39 @@ mod tests {
             &format!("{description}\n\tprogram = /tmp/fake"),
             socket
         ));
+    }
+
+    /// The system's own agent, as Linux shows it to an ordinary user. Run with
+    /// the right to inspect any process, it is identified after all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_linux_will_not_identify_is_refused_in_those_words() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("agent.sock");
+        let mut agent = std::process::Command::new("/usr/bin/ssh-agent")
+            .args(["-D", "-a"])
+            .arg(&socket)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::os::unix::net::UnixStream::connect(&socket).is_err()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let verified = verify(Some(&socket));
+        let readable = std::fs::read_link(format!("/proc/{}/exe", agent.id())).is_ok();
+        let _ = agent.kill();
+        let _ = agent.wait();
+        match verified {
+            Ok(()) => assert!(readable),
+            Err(error) => {
+                assert!(!readable, "{error}");
+                assert!(error.is::<AgentUnidentified>(), "{error}");
+            }
+        }
     }
 
     #[test]

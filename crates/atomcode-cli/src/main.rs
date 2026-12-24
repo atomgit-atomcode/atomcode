@@ -21,6 +21,7 @@ use atomcode::git_auth_cmd;
 mod grape_cmd;
 mod headless_json;
 mod lsp_cmd;
+mod model_cmd;
 mod review;
 mod schedule_cmd;
 mod sessions_cmd;
@@ -50,9 +51,9 @@ fn _tests_assert_in_chinese() {
 }
 
 use atomcode_capabilities::mcp::{
-    load_mcp_config, login_mcp_oauth, merge_http_oauth_mcp_server_into_json_file,
-    merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
-    McpTokenStore, McpTransportConfig,
+    load_mcp_config, login_mcp_oauth, merge_http_mcp_server_into_json_file,
+    merge_http_oauth_mcp_server_into_json_file, merge_stdio_mcp_server_into_json_file,
+    McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep, McpTokenStore, McpTransportConfig,
 };
 use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
@@ -762,6 +763,12 @@ struct Cli {
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
 
+    /// On the row-assembled screen: show this holiday decoration now, whatever
+    /// the date and `[ui] festive` say. For looking at it out of season; the
+    /// welcome block needs a terminal at least 30 rows tall.
+    #[arg(long, value_name = "HOLIDAY", value_parser = ["newyear", "spring"])]
+    pub festive: Option<String>,
+
     /// Print what the terminal says its colours are and what every colour role
     /// of the row-assembled screen resolves to on it, then exit. For a screen
     /// that is hard to read: it says whether the terminal answered at all.
@@ -827,6 +834,18 @@ enum Commands {
     /// Show current login status
     Status {
         /// Print a versioned JSON document with login and CodingPlan status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect configured models or change the default for future runs.
+    #[command(subcommand)]
+    Model(model_cmd::ModelCli),
+    /// Show CodingPlan quota or recorded token usage for one session.
+    Usage {
+        /// Exact saved session ID from sessions list.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Print a single versioned JSON document.
         #[arg(long)]
         json: bool,
     },
@@ -1191,15 +1210,35 @@ enum MarketplaceCli {
     List,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum McpAddTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum McpAddScope {
+    Project,
+    User,
+}
+
 #[derive(Subcommand)]
 enum McpCli {
-    /// Add or replace a stdio MCP server (`mcpServers.<name>` with `command` + `args`)
+    /// Add or replace a stdio or HTTP MCP server
     Add {
         /// Server key (tools appear as `mcp__<name>__…`)
         name: String,
-        /// Executable and arguments, e.g. `npx @playwright/mcp@latest`
-        #[arg(required = true, num_args = 1..)]
+        /// Executable and arguments (use -- before flags), or a single HTTP(S) URL
+        #[arg(required = true, num_args = 1.., value_name = "COMMAND_OR_URL")]
         command: Vec<String>,
+        #[arg(long, short = 't', value_enum, default_value = "stdio")]
+        transport: McpAddTransport,
+        /// Repeatable HTTP header. Stored verbatim. Prefer 'Authorization: Bearer ${TOKEN}'
+        #[arg(long = "header", short = 'H', value_name = "NAME: VALUE")]
+        headers: Vec<String>,
+        /// Configuration location (default: project). User scope is equivalent to --global
+        #[arg(long, short = 's', value_enum, conflicts_with = "global")]
+        scope: Option<McpAddScope>,
         /// Write `~/.atomcode/mcp.json` instead of `<dir>/.mcp.json`
         #[arg(long)]
         global: bool,
@@ -1419,6 +1458,8 @@ fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload
             | Commands::Askpass { .. }
             | Commands::Skill(_)
             | Commands::Schedule(_)
+            | Commands::Model(_)
+            | Commands::Usage { .. }
             | Commands::Sessions(_)
             | Commands::AcpLogin,
         ) => Workload::Local,
@@ -1437,7 +1478,9 @@ fn real_main(process_start: std::time::Instant) {
     // line saying so is written later, once the log subscriber exists: said
     // here it would go to a dispatcher that is still a no-op, and at `debug`
     // it would not have been written down either.
+    let planning = std::time::Instant::now();
     let plan = atomcode::worker_threads::plan(workload());
+    let planned_in = planning.elapsed();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.workers)
@@ -1446,7 +1489,7 @@ fn real_main(process_start: std::time::Instant) {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start, plan));
+    rt.block_on(async_main(process_start, plan, planned_in));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1561,6 +1604,11 @@ fn merge_startup_notices(
 }
 
 /// Host bootstrap only; local diagnostic/setup commands never call this.
+///
+/// For hosts with no screen, which wait for it: an unattended turn may push at
+/// once and has nobody to retry. The screen does the same behind itself
+/// (`atomcode::tui_git_auth`), since a keyring that does not answer would hold
+/// it back for up to 35 seconds a key with nothing on display.
 async fn load_saved_git_auth() -> Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -1579,6 +1627,7 @@ async fn load_saved_git_auth() -> Result<()> {
 async fn async_main(
     process_start: std::time::Instant,
     worker_plan: atomcode::worker_threads::WorkerPlan,
+    planned_in: std::time::Duration,
 ) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
@@ -1605,11 +1654,24 @@ async fn async_main(
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Model(command)) => Some(model_cmd::handle(command, cli.config)),
+            Some(Commands::Usage {
+                session: Some(id),
+                json,
+            }) => Some(sessions_cmd::usage(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &id,
+                json,
+            )),
+            Some(Commands::Usage {
+                session: None,
+                json,
+            }) => Some(status_cmd::run(cli.config, json).await),
             Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
                 command,
                 &atomcode_coding::config::product_dirs_from_env(),
             )),
-            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config, true).await),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -1641,6 +1703,7 @@ async fn async_main(
     tracing::info!(
         workers = worker_plan.workers,
         reason = ?worker_plan.reason,
+        elapsed_ms = planned_in.as_millis() as u64,
         "tokio worker count"
     );
     warn_console_encoding();
@@ -1913,10 +1976,12 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         return Ok(0);
     }
 
-    if matches!(
-        &cli.command,
-        None | Some(Commands::Resume { .. } | Commands::Acp)
-    ) {
+    let headless = cli.prompt.is_some() || cli.prompt_file.is_some();
+    if match &cli.command {
+        None | Some(Commands::Resume { .. }) => headless,
+        Some(Commands::Acp) => true,
+        _ => false,
+    } {
         load_saved_git_auth().await?;
     }
     if let Some(Commands::Cloud(cloud_cmd::CloudCli::Prepare { user_dir })) = &cli.command {
@@ -2421,7 +2486,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let launched = atomcode::webui_relay::launch(
                     &host,
                     port,
-                    false,
+                    atomcode_daemon::WebuiPage::new(false, cli.festive.as_deref()),
                     !no_open,
                     !local && host == "127.0.0.1",
                 )
@@ -2672,6 +2737,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         "startup stage completed"
     );
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // ── i18n locale ──
     // Locale was already pre-resolved above (before clap parse) so --help
@@ -3097,13 +3163,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             // the user hasn't opted out via `auto_update = false` AND we're not
             // running as `atomcode.bak` (backup should stay pinned; see the
             // `is_running_as_backup` guard up top).
-            // In distro-pm (HarmonyBrew) builds the package manager owns
-            // upgrades, so skip spawning the detached prep process entirely —
-            // `prepare_deferred_upgrade` would no-op anyway.
             if config.auto_update
                 && !is_running_as_backup()
                 && !cli.dev
-                && !atomcode_updater::is_package_managed()
                 && !atomcode_config::config::offline::is_offline_active()
             {
                 spawn_detached_upgrade_prep();
@@ -3136,6 +3198,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     mouse: config.ui.mouse && !cli.no_mouse,
                     scrollbar: format!("{:?}", config.ui.scrollbar).to_lowercase(),
                     wrap_diff: config.ui.wrap_diff,
+                    festive: cli.festive.clone(),
                     ..Default::default()
                 };
                 tracing::info!(
@@ -4231,7 +4294,9 @@ pub(crate) async fn run_native_headless_detailed(
                     );
                 }
             }
-            CodingRuntimeEvent::Agent(KernelEvent::Warning(message))
+            CodingRuntimeEvent::Agent(
+                KernelEvent::Warning(message) | KernelEvent::Hint(message),
+            )
             | CodingRuntimeEvent::ControllerWarning(message)
             | CodingRuntimeEvent::PersistenceWarning(message) => {
                 if jsonl {
@@ -4598,6 +4663,7 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
+        Commands::Model(_) | Commands::Usage { .. } => unreachable!("handled in async_main"),
         Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
         Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
         Commands::Status { json: false } => {
@@ -4667,28 +4733,50 @@ async fn handle_command(
         Commands::Mcp(McpCli::Add {
             name,
             command,
+            transport,
+            headers,
+            scope,
             global,
             dir,
         }) => {
-            let base = resolve_working_dir(dir);
-            let path = if global {
+            let path = if global || matches!(scope, Some(McpAddScope::User)) {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                resolve_working_dir(dir).join(".mcp.json")
             };
-            let program = command
-                .first()
-                .expect("clap ensures at least one command token")
-                .clone();
-            let args: Vec<String> = command.into_iter().skip(1).collect();
-            merge_stdio_mcp_server_into_json_file(&path, &name, &program, &args)?;
-            println!(
-                "  Added MCP server {:?} → {} (stdio: {} + {} arg(s))",
-                name,
-                path.display(),
-                program,
-                args.len()
-            );
+            let (target, args) = command
+                .split_first()
+                .expect("clap requires a command or URL");
+            match transport {
+                McpAddTransport::Stdio => {
+                    if !headers.is_empty() {
+                        anyhow::bail!("--header requires --transport http");
+                    }
+                    merge_stdio_mcp_server_into_json_file(&path, &name, target, args)?;
+                    println!(
+                        "  Added MCP server {:?} → {} (stdio: {} + {} arg(s))",
+                        name,
+                        path.display(),
+                        target,
+                        args.len()
+                    );
+                }
+                McpAddTransport::Http => {
+                    if !args.is_empty() {
+                        anyhow::bail!("--transport http requires exactly one URL");
+                    }
+                    merge_http_mcp_server_into_json_file(&path, &name, target, &headers)?;
+                    println!(
+                        "  Added MCP server {:?} → {} (http, {} header(s))",
+                        name,
+                        path.display(),
+                        headers.len()
+                    );
+                    if !headers.is_empty() {
+                        eprintln!("HTTP headers are stored in JSON. Use environment references like ${{TOKEN}} for secrets.");
+                    }
+                }
+            }
             Ok(())
         }
         Commands::Mcp(McpCli::AddGithubOauth { name, global, dir }) => {
@@ -5588,14 +5676,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
             // (not a Failed event) — these arms exist only to keep the
             // match exhaustive if the TUI path ever reuses this code.
             UpgradeEvent::Failed(msg) => {
-                if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                    println!(
-                        "\n{}",
-                        atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                    );
-                } else {
-                    eprintln!("\nupgrade failed: {}", msg);
-                }
+                eprintln!("\nupgrade failed: {}", msg);
             }
             UpgradeEvent::RolledBack { exe, backup, .. } => {
                 println!(
@@ -5623,13 +5704,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
                 return Err(anyhow::Error::msg(message));
             }
             let msg = format!("{:#}", e);
-            if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                println!(
-                    "{}",
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                );
-                Ok(())
-            } else if msg.contains(ALREADY_LATEST) {
+            if msg.contains(ALREADY_LATEST) {
                 // Friendly path — not an error, just "nothing to do".
                 println!("  {}", msg.replace(&format!("{}: ", ALREADY_LATEST), ""));
                 Ok(())
@@ -5643,20 +5718,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
 
 fn run_rollback_cli() -> Result<()> {
     // With the pause: a bare swap is undone by the next launch's auto-update.
-    let summary = match atomcode_updater::rollback_and_pause() {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = format!("{:#}", e);
-            if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                println!(
-                    "{}",
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                );
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let summary = atomcode_updater::rollback_and_pause()?;
     println!(
         "✓ Rolled back. Previous binary is now at {}, other version saved at {}",
         summary.exe.display(),
@@ -5693,6 +5755,7 @@ fn run_codingplan_core(
         }
     }
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // If the stored token is locally valid (file present, expires_in
     // not yet past) but the server rejects it (revoked, refresh-token
@@ -6055,6 +6118,15 @@ mod tests {
             super::Cli::try_parse_from(["atomcode", "--no-review", "-p", "fix it"]).unwrap();
         assert!(headless.no_review);
         assert!(!headless.no_tools);
+    }
+
+    #[test]
+    fn a_holiday_is_previewed_by_a_name_it_has() {
+        for name in ["newyear", "spring"] {
+            let cli = Cli::try_parse_from(["atomcode", "--festive", name]).unwrap();
+            assert_eq!(cli.festive.as_deref(), Some(name));
+        }
+        assert!(Cli::try_parse_from(["atomcode", "--festive", "christmas"]).is_err());
     }
 
     #[test]

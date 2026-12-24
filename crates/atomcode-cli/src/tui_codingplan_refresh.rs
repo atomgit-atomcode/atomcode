@@ -3,11 +3,10 @@
 //! The list in `config.toml` used to change only when the person ran `/login`,
 //! so a model the server added stayed invisible and one it withdrew stayed in
 //! `/model` until it failed. This row refreshes it in the background: when the
-//! screen opens and the last sync is more than [`ON_OPEN`] old, and again every
-//! [`WHILE_OPEN`] for a screen left open.
+//! screen opens with a missing or stale catalogue, then daily.
 //!
 //! A refresh is the read-only half of `/login`
-//! ([`atomcode_codingplan::refresh_models`]): it never signs in and never
+//! ([`atomcode_codingplan::refresh::sync_catalog`]): it never signs in and never
 //! claims a plan, it asks about the plan the account already holds, and it
 //! keeps the person's model while that model is still served. Anything that
 //! stops it — offline, signed out, no plan in force, a failed request — is
@@ -19,13 +18,14 @@
 //! reload refused because a task is running says so instead of interrupting
 //! the task.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use atomcode_codingplan::{CatalogChange, DefaultModelPolicy, RefreshOutcome};
-use atomcode_config::config::Config;
+use atomcode_codingplan::refresh::{sync_catalog, Refreshed, Schedule};
+#[cfg(test)]
+use atomcode_codingplan::CatalogChange;
 use atomcode_harness::seams::{UiSvc, UserInterface};
 use atomcode_i18n::screen::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
@@ -34,11 +34,6 @@ use serde_json::Value;
 
 const ROW: &str = "tui-codingplan-refresh";
 
-/// How old the last sync may be when the screen opens before it is refreshed:
-/// opening several screens in a row asks the server once.
-const ON_OPEN: Duration = Duration::from_secs(60 * 60);
-/// How often a screen left open refreshes.
-const WHILE_OPEN: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a screen left open looks at the sync marker. Reading it is a file
 /// read; only a due refresh reaches the network.
 const LOOK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -69,115 +64,27 @@ impl Plugin for CodingPlanRefreshRow {
             .user()
             .to_path_buf();
         tokio::spawn(async move {
-            let mut interval = ON_OPEN;
+            let mut schedule = Schedule::Startup;
             loop {
-                if !atomcode_config::config::offline::is_offline_active()
-                    && atomcode_codingplan::refresh_due(&user_dir, interval, SystemTime::now())
-                {
+                if !atomcode_config::config::offline::is_offline_active() {
                     let (path, dir) = (config_path.clone(), user_dir.clone());
                     // codingplan's client is `reqwest::blocking`, which must not
                     // run (or be dropped) on an async worker.
-                    if let Ok(Some(refreshed)) =
-                        tokio::task::spawn_blocking(move || refresh_once(&path, &dir)).await
+                    match tokio::task::spawn_blocking(move || sync_catalog(&path, &dir, schedule))
+                        .await
                     {
-                        tell(&ui, &client, refreshed).await;
+                        Ok(Ok(Some(refreshed))) => tell(&ui, &client, refreshed).await,
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => tracing::warn!(%error, "CodingPlan refresh failed"),
+                        Err(error) => tracing::warn!(%error, "CodingPlan refresh task failed"),
                     }
                 }
-                interval = WHILE_OPEN;
+                schedule = Schedule::Periodic;
                 tokio::time::sleep(LOOK_EVERY).await;
             }
         });
         Ok(())
     }
-}
-
-/// What a refresh that landed changed.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Refreshed {
-    change: CatalogChange,
-    /// The model the file now names, when the one the person was on was
-    /// withdrawn.
-    switched_to: Option<String>,
-}
-
-/// Refresh the list in `config_path` against the plan held by the account in
-/// `user_dir`. `None` when nothing was written.
-fn refresh_once(config_path: &Path, user_dir: &Path) -> Option<Refreshed> {
-    let mut prepared = Config::load(config_path).ok()?;
-    let report = match atomcode_codingplan::refresh_models(&mut prepared, user_dir) {
-        RefreshOutcome::Refreshed(report) => report,
-        RefreshOutcome::Skipped(why) => {
-            tracing::debug!(?why, "codingplan refresh skipped");
-            return None;
-        }
-        RefreshOutcome::Failed {
-            error,
-            auth_expired,
-        } => {
-            tracing::info!(%error, auth_expired, "codingplan refresh failed");
-            return None;
-        }
-    };
-    let mut refreshed = None;
-    let committed = atomcode_config::ConfigStore::new(config_path).update(|latest| {
-        let before = latest.clone();
-        atomcode_codingplan::merge_successful_config(
-            latest,
-            &prepared,
-            &report,
-            DefaultModelPolicy::PreservePrevious,
-        )?;
-        // Rewriting an unchanged file would still drop the person's comments.
-        // Compared as values: the maps in `Config` iterate in no fixed order.
-        if serde_json::to_value(&before)? == serde_json::to_value(&*latest)? {
-            anyhow::bail!(Unchanged);
-        }
-        refreshed = Some(Refreshed {
-            change: atomcode_codingplan::catalog_change(&before, &report),
-            switched_to: switched_to(&before, latest),
-        });
-        Ok(())
-    });
-    match committed {
-        Ok(_) => {}
-        Err(error) if error.is::<Unchanged>() => {}
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "codingplan refresh not saved");
-            return None;
-        }
-    }
-    // Stamped on "unchanged" too: the list was checked and is current.
-    if let Err(error) = atomcode_codingplan::write_last_sync_now(user_dir) {
-        tracing::warn!(%error, "codingplan refresh: sync marker not written");
-    }
-    refreshed
-}
-
-#[derive(Debug)]
-struct Unchanged;
-
-impl std::fmt::Display for Unchanged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("configuration unchanged")
-    }
-}
-
-impl std::error::Error for Unchanged {}
-
-/// The newly selected model, by display name, when a refresh moved the
-/// selection.
-fn switched_to(before: &Config, after: &Config) -> Option<String> {
-    let now = after.effective_model_selection()?;
-    if before.effective_model_selection().as_ref() == Some(&now) {
-        return None;
-    }
-    Some(
-        after
-            .logical_models()
-            .get(&now)
-            .map(|model| model.model.clone())
-            .unwrap_or(now),
-    )
 }
 
 /// Tell the screen, in one line, what changed and, when the running model was
@@ -257,25 +164,6 @@ fn notice(refreshed: &Refreshed, reloaded: Option<Reloaded>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn selecting(model: &str) -> Config {
-        let mut config = Config::default();
-        config.default_provider = model.into();
-        config
-    }
-
-    #[test]
-    fn a_kept_selection_is_not_reported_as_switched() {
-        assert_eq!(switched_to(&selecting("a"), &selecting("a")), None);
-    }
-
-    #[test]
-    fn a_moved_selection_names_the_new_model() {
-        assert_eq!(
-            switched_to(&selecting("a"), &selecting("b")),
-            Some("b".into())
-        );
-    }
-
     #[test]
     fn a_refresh_says_what_changed_in_one_line() {
         let refreshed = Refreshed {
@@ -302,11 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_without_codingplan_is_never_written() {
+    fn signed_out_refresh_does_not_write_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "# mine\ndefault_provider = \"own\"\n").unwrap();
-        assert_eq!(refresh_once(&path, dir.path()), None);
+        assert_eq!(
+            sync_catalog(&path, dir.path(), Schedule::Startup).unwrap(),
+            None
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# mine\ndefault_provider = \"own\"\n"

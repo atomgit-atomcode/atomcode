@@ -57,6 +57,17 @@ pub enum HostCommand {
     Hooks { session: String, args: String },
     /// Explicit user registration of a one-shot same-session follow-up.
     FollowUp { session: String, args: String },
+    /// Queue a message to run as its own turn after the current one ends by
+    /// itself; with no turn running it starts one now. Answered later under
+    /// `receipt` (`Accepted` / `Rejected`), like any message sent with
+    /// one. A stop or a failure hands the queue back with `Rejected { NotRunning }`.
+    Queue {
+        session: String,
+        receipt: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<atomcode_kernel::message::ImageContent>,
+    },
     /// Explicit user operations over original task specifications.
     TaskSpecs { session: String, args: String },
     /// Import explicit user file bytes without model or argv transport.
@@ -178,6 +189,10 @@ pub enum HostCommand {
     /// Name `session`. What a person calls a conversation when the title it
     /// took from its first message is not what it turned out to be about (A4).
     Rename { session: String, title: String },
+    /// Name the session from its latest retained user prompt. Like Rename,
+    /// this explicit choice is persisted as Titled with user_set=true.
+    /// A later manual name or a changed session invalidates a pending result.
+    Retitle { session: String },
     /// The MCP servers `session` was given, and how each one is.
     McpStatus { session: String },
     /// The tools one MCP server put on `session`'s model (A11).
@@ -428,6 +443,7 @@ impl HostCommand {
             | Self::ResumeAcrossProjects { session, .. }
             | Self::TaskSpecs { session, .. }
             | Self::FollowUp { session, .. }
+            | Self::Queue { session, .. }
             | Self::Hooks { session, .. }
             | Self::ImportPatch { session, .. }
             | Self::SetReasoningEffort { session, .. }
@@ -444,6 +460,7 @@ impl HostCommand {
             | Self::Models { session }
             | Self::Cost { session }
             | Self::Rename { session, .. }
+            | Self::Retitle { session }
             | Self::McpStatus { session }
             | Self::McpTools { session, .. }
             | Self::McpManage { session }
@@ -1220,21 +1237,27 @@ pub struct ModelChoice {
     pub about: String,
 }
 
+/// Counts retained when a rewind point no longer has individual file rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindTotals {
+    pub count: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: usize,
+}
+
 /// A turn a rewind can go back to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindPoint {
     pub turn: u64,
     /// The person's message that opened it, shortened for a list.
     pub prompt: String,
-    /// What it changed in the workspace, one entry per file.
-    ///
-    /// The files themselves and not a count: a screen offering the turn has to
-    /// answer "is this the one?", and `rewind.rs +484` answers it while
-    /// `3 files` does not. The count is `changes.len()`, so carrying both would
-    /// be two truths about one thing. [`ChangedFile`] is the same type `/diff`
-    /// hands back — one contract, one notion of "a file a turn touched".
+    /// One entry per file when details are available.
     #[serde(default)]
     pub changes: Vec<ChangedFile>,
+    /// Replaces (never supplements) the rows when the ledger omitted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_totals: Option<RewindTotals>,
     /// Whether the workspace can be put back to before it.
     #[serde(default)]
     pub code: bool,
@@ -1568,6 +1591,30 @@ pub enum HostEvent {
     /// order — the same one [`HostReply::BackgroundSessions`] answers with, so
     /// a panel that follows this and one that asks cannot disagree.
     BackgroundChanged { sessions: Vec<BackgroundSession> },
+    /// The messages queued to run after the current turn changed
+    /// ([`HostCommand::Queue`], or a front end's own queue). The whole list,
+    /// oldest first; empty when nothing waits.
+    QueueChanged {
+        session: String,
+        items: Vec<QueuedMessage>,
+        /// Receipts deleted from the list just now. A deleted message is never
+        /// answered under its receipt; every other one that leaves the list is
+        /// (`Accepted` / `Rejected` on the agent connection, which is not
+        /// ordered with this event), so this is how a front end lets go of it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+    },
+}
+
+/// One message waiting to run after the current turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    /// The receipt it was queued under.
+    pub receipt: String,
+    pub text: String,
+    /// How many pictures ride with it.
+    #[serde(default)]
+    pub images: usize,
 }
 
 /// A session kept running out of view.
@@ -1823,6 +1870,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rewind_totals_are_optional_on_existing_wire_replies() {
+        let mut json = serde_json::json!({"turn":1,"prompt":"build","changes":[],"code":true});
+        let old: RewindPoint = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.file_totals.is_none());
+        assert_eq!(serde_json::to_value(old).unwrap(), json);
+        json["file_totals"] =
+            serde_json::json!({"count":75000,"additions":8,"deletions":3,"binary":2});
+        let compact: RewindPoint = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(compact.file_totals.unwrap().count, 75000);
+        assert_eq!(serde_json::to_value(compact).unwrap(), json);
+    }
+
+    #[test]
     fn session_list_hints_are_optional_on_existing_wire_replies() {
         let old = serde_json::json!({"Sessions":{"sessions":[]}});
         let reply: HostReply = serde_json::from_value(old.clone()).unwrap();
@@ -1976,6 +2036,9 @@ mod tests {
                 session: "a".into(),
                 title: "配置重构".into(),
             },
+            HostCommand::Retitle {
+                session: "a".into(),
+            },
             HostCommand::McpStatus {
                 session: "a".into(),
             },
@@ -2081,10 +2144,18 @@ mod tests {
             HostCommand::DropBackgroundJob {
                 job_id: "bg-7".into(),
             },
+            // Issue #1909: a message to run after the turn, not into it.
+            HostCommand::Queue {
+                session: "a".into(),
+                receipt: "tui-3".into(),
+                text: "顺便更新 README".into(),
+                images: Vec::new(),
+            },
         ];
         for c in &all {
             match c {
-                HostCommand::Browser { .. }
+                HostCommand::Queue { .. }
+                | HostCommand::Browser { .. }
                 | HostCommand::DisplayHistory { .. }
                 | HostCommand::ListTaskSessions { .. }
                 | HostCommand::NewSession { .. }
@@ -2111,6 +2182,7 @@ mod tests {
                 | HostCommand::Usage { .. }
                 | HostCommand::Context { .. }
                 | HostCommand::Rename { .. }
+                | HostCommand::Retitle { .. }
                 | HostCommand::McpStatus { .. }
                 | HostCommand::McpTools { .. }
                 | HostCommand::McpManage { .. }
@@ -2212,6 +2284,7 @@ mod tests {
                 points: vec![RewindPoint {
                     turn: 2,
                     prompt: "fix the parser".into(),
+                    file_totals: None,
                     changes: vec![ChangedFile {
                         path: "src/parser.rs".into(),
                         added: 12,
@@ -2665,6 +2738,15 @@ mod tests {
                 condition: "测试全绿".into(),
                 met: true,
             },
+            HostEvent::QueueChanged {
+                session: "b".into(),
+                items: vec![QueuedMessage {
+                    receipt: "tui-3".into(),
+                    text: "顺便更新 README".into(),
+                    images: 0,
+                }],
+                removed: vec!["tui-2".into()],
+            },
         ];
         for e in &all {
             match e {
@@ -2676,6 +2758,7 @@ mod tests {
                 | HostEvent::Suggested { .. }
                 | HostEvent::BackgroundChanged { .. }
                 | HostEvent::GoalEnded { .. }
+                | HostEvent::QueueChanged { .. }
                 | HostEvent::PersistenceFailed { .. } => {}
             }
         }

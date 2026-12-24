@@ -183,7 +183,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use atomcode_auth as auth;
-use atomcode_capabilities::session::{SessionManager as NativeSessionManager, SessionStoreError};
+use atomcode_capabilities::session::{
+    SessionManager as NativeSessionManager, SessionStoreError, WorkingDirs,
+};
 use atomcode_coding::CodingRuntimeEvent;
 use atomcode_config::config::Config;
 use atomcode_telemetry::detect_repo_origin;
@@ -577,6 +579,9 @@ struct ActiveChatOperation {
     owner: ChatOwner,
     finished: CancellationToken,
     runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
+    /// The approval mode chosen while the turn runs; `None` until somebody
+    /// changes the one it was started with.
+    mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
     session_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
@@ -681,6 +686,7 @@ impl ActiveChatRegistry {
                 owner,
                 finished: CancellationToken::new(),
                 runtime: watch::channel(None).0,
+                mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
@@ -738,6 +744,63 @@ impl ActiveChatRegistry {
         }
         operation.runtime.send_replace(Some(handle));
         true
+    }
+
+    /// The mode changes [`Self::set_running_mode`] makes to one operation.
+    async fn mode_changes(
+        &self,
+        operation_id: &str,
+    ) -> watch::Receiver<Option<crate::approval_mode::ApprovalMode>> {
+        match self.inner.read().await.operations.get(operation_id) {
+            Some(operation) => operation.mode.subscribe(),
+            // Never changes: nobody can address an operation that is gone.
+            None => watch::channel(None).1,
+        }
+    }
+
+    /// Switch the mode of the turn a session is running, from its next approval
+    /// on. A session with no turn has nothing to switch, which is not an error.
+    ///
+    /// A turn whose runtime is still starting takes the mode when it is up (see
+    /// `run_chat_turn_v2`).
+    async fn set_running_mode(
+        &self,
+        session: &str,
+        mode: crate::approval_mode::ApprovalMode,
+    ) -> Result<(), atomcode_coding::RuntimeError> {
+        let (handle, chosen) = {
+            let index = self.inner.read().await;
+            let Some(operation) = index
+                .aliases
+                .get(session)
+                .and_then(|id| index.operations.get(id))
+                .filter(|op| op.owner == ChatOwner::Turn && !op.stopped)
+            else {
+                return Ok(());
+            };
+            let Some(handle) = operation.runtime.borrow().clone() else {
+                // Under the index lock, so `bind_runtime` cannot slip between
+                // the check and this: the turn reads it once it is bound.
+                operation.mode.send_replace(Some(mode));
+                return Ok(());
+            };
+            (handle, operation.mode.clone())
+        };
+        // Whoever answers approvals must never be more permissive than the
+        // runtime: it hears of a stricter mode first, and of Auto last.
+        let auto = mode == crate::approval_mode::ApprovalMode::Auto;
+        let before = (!auto).then(|| chosen.send_replace(Some(mode)));
+        let result = handle.set_mode(live_api::native_runtime_mode(mode)).await;
+        match (&result, before) {
+            (Ok(()), _) if auto => {
+                chosen.send_replace(Some(mode));
+            }
+            (Err(_), Some(before)) => {
+                chosen.send_replace(before);
+            }
+            _ => {}
+        }
+        result
     }
 
     async fn plugin_command_target(
@@ -913,6 +976,8 @@ pub struct AppState {
     pub(crate) terminals: workbench::Terminals,
     /// Admitted background chat operations and their session/request aliases.
     active_chats: ActiveChatRegistry,
+    /// `/compact` runs of sessions without a live runtime, for `/chat/stop`.
+    compactions: commands::RunningCompactions,
     /// In-flight OAuth login sessions (login_id -> entry)
     pub(crate) login_sessions: LoginSessionsStore,
     /// Serializes external OAuth attempt creation with capacity accounting.
@@ -1101,6 +1166,9 @@ pub struct MessageInfo {
     /// Stable original user-event identity, present only for verified native projections.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_seq: Option<u64>,
+    /// Verified user event's turn. Never inferred from message offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_spec_pinned: bool,
     pub role: String,
@@ -1249,6 +1317,7 @@ impl MessageInfo {
         }
         Self {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: role.into(),
             content,
@@ -1725,6 +1794,54 @@ fn origin_matches_authority(origin: &str, host: &str) -> bool {
     (scheme == "http" || scheme == "https") && same_authority(authority, host, scheme)
 }
 
+/// The relay forwards the browser Origin but addresses the daemon on loopback.
+/// Trust only this running WebUI's published pairing origin. Require an explicit
+/// bearer credential so a cross-site cookie can never authorize the exception.
+/// The inner require_webui_token layer still validates it and rate-limits failures.
+#[derive(Clone)]
+struct RelayGuard {
+    port: u16,
+    tokens: auth_token::WebuiTokenStore,
+}
+
+impl RelayGuard {
+    fn for_server(state: &AppState) -> Option<Self> {
+        state.enforce_token.then(|| Self {
+            port: state.bind_port,
+            tokens: state.webui_tokens.clone(),
+        })
+    }
+}
+
+fn active_relay_request(
+    server: Option<&RelayGuard>,
+    origin: &str,
+    host: &str,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Some(server) = server else {
+        return false;
+    };
+    if normalize_authority(host, "http").map(|(_, p)| p) != Some(server.port)
+        || auth_token::token_from_request_headers(headers).is_none()
+    {
+        return false;
+    }
+    let guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .filter(|h| {
+            h.port == server.port
+                && h.tokens.same_instance(&server.tokens)
+                && !h.abort.is_finished()
+        })
+        .and_then(|h| h.relay_url.as_deref())
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| {
+            matches!(url.scheme(), "https" | "http") && url.origin().ascii_serialization() == origin
+        })
+}
+
 /// Refuse a request that a **different** origin sent — GET included.
 ///
 /// The CORS layer only decides what the browser may read: after the preflight it
@@ -1743,22 +1860,37 @@ fn origin_matches_authority(origin: &str, host: &str) -> bool {
 /// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
 /// tokens on reads, which the token+cookie handoff does not justify.
 async fn same_origin_guard(
+    axum::extract::State(server): axum::extract::State<Option<RelayGuard>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     // OPTIONS is the preflight's business (CORS answers it); every other
     // method — GET included — is checked when it carries an `Origin`.
     if req.method() != Method::OPTIONS {
-        let origin = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        let host = req
-            .headers()
+        let headers = req.headers();
+        // Check both forms when present: an absolute URI must not mask a
+        // loopback Host, and HTTP/2 can supply only :authority.
+        let authority = req.uri().authority().map(|a| a.as_str());
+        let host = headers
             .get(header::HOST)
             .and_then(|value| value.to_str().ok());
-        if let (Some(origin), Some(host)) = (origin, host) {
-            if is_loopback_authority(host) && !origin_matches_authority(origin, host) {
+        for host in [authority, host]
+            .into_iter()
+            .flatten()
+            .filter(|h| is_loopback_authority(h))
+        {
+            let mut origins = headers.get_all(header::ORIGIN).iter();
+            let allowed = match origins.next() {
+                None => true,
+                Some(value) => {
+                    origins.next().is_none()
+                        && value.to_str().is_ok_and(|origin| {
+                            origin_matches_authority(origin, host)
+                                || active_relay_request(server.as_ref(), origin, host, headers)
+                        })
+                }
+            };
+            if !allowed {
                 return (
                     StatusCode::FORBIDDEN,
                     "cross-origin request refused: this origin is not the server's own",
@@ -1944,7 +2076,7 @@ fn projects_from_catalog(
     entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> Vec<ProjectInfo> {
-    let entries = visible_catalog_entries(root, entries, active);
+    let (entries, _) = visible_catalog_entries(root, entries, active);
     let mut by_project = std::collections::BTreeMap::<String, ProjectInfo>::new();
     for entry in entries {
         // A project is counted by what its session list shows.
@@ -2000,6 +2132,14 @@ pub struct SessionSummary {
     /// it. Absent when nobody holds it, and outside the per-project listing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<atomcode_capabilities::session::SessionActivity>,
+    /// Held by this daemon's own runtime, so a live page can switch to it as
+    /// it is ([`native_live::opens_in_place`]). Only said of a held session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opens_in_place: bool,
+    /// Held by the embedded terminal, on screen or in a background slot: a page
+    /// the terminal follows can bring it to the terminal's front.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_terminal: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2098,6 +2238,7 @@ mod catalog_diagnostic_log_tests {
 
 fn catalog_entry_to_session_summary(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionSummary {
     SessionSummary {
         id: entry.id.clone(),
@@ -2107,19 +2248,22 @@ fn catalog_entry_to_session_summary(
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
         message_count: entry.message_count,
         file_size: 0,
-        working_directory_available: entry.working_directory_available(),
+        working_directory_available: dirs.available(entry),
         scheduled: entry.origin
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
+        opens_in_place: false,
+        in_terminal: false,
     }
 }
 
 fn catalog_entry_with_project(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionMetaWithProject {
     SessionMetaWithProject {
         project_hash: entry.project_bucket.clone(),
-        meta: catalog_entry_to_session_summary(entry),
+        meta: catalog_entry_to_session_summary(entry, dirs),
     }
 }
 
@@ -2168,6 +2312,7 @@ fn catalog_entry_is_visible(
     sessions_root: &std::path::Path,
     entry: &atomcode_capabilities::session::CatalogEntry,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
+    dirs: &WorkingDirs,
 ) -> bool {
     if active.is_some_and(|location| {
         location.id == entry.id && location.project_bucket == entry.project_bucket
@@ -2182,7 +2327,7 @@ fn catalog_entry_is_visible(
     if crate::native_live::background_session_hidden(&entry.id) {
         return false;
     }
-    if !entry.working_directory_available() {
+    if !dirs.available(entry) {
         return false;
     }
     if entry.has_conversation() {
@@ -2196,14 +2341,19 @@ fn catalog_entry_is_visible(
 }
 
 /// Every list and its project count use the same visibility and fork identity.
+/// Also returns the working directories as they were asked about, once for all rows.
 fn visible_catalog_entries(
     root: &std::path::Path,
     mut entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
-) -> Vec<atomcode_capabilities::session::CatalogEntry> {
-    entries.retain(|entry| catalog_entry_is_visible(root, entry, active));
+) -> (
+    Vec<atomcode_capabilities::session::CatalogEntry>,
+    WorkingDirs,
+) {
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| catalog_entry_is_visible(root, entry, active, &dirs));
     NativeSessionManager::collapse_fork_lineages(&mut entries);
-    entries
+    (entries, dirs)
 }
 
 static SESSION_CATALOG_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -2229,37 +2379,61 @@ where
 
 /// List sessions for a project
 fn list_sessions(project_hash: &str) -> std::io::Result<Vec<SessionSummary>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(project_sessions(
+        &root,
+        entries,
         project_hash,
         active.as_ref(),
-    )
+    ))
 }
 
+#[cfg(test)]
 fn list_sessions_in_root(
     sessions_root: &std::path::Path,
     project_hash: &str,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionSummary>> {
-    let entries = catalog_scan_in_root(sessions_root)?
-        .entries
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(project_sessions(
+        sessions_root,
+        entries,
+        project_hash,
+        active,
+    ))
+}
+
+/// One project's rows, out of a scan of the whole catalog.
+fn project_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    project_hash: &str,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionSummary> {
+    let entries = entries
         .into_iter()
         .filter(|entry| entry.project_bucket == project_hash)
         .collect();
-    let mut entries = visible_catalog_entries(sessions_root, entries, active);
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     let bucket = NativeSessionManager::with_root(sessions_root.join(project_hash));
-    Ok(entries
+    // One lease file each, whatever changed: a lock leaves no trace to go by.
+    let activity = atomcode_capabilities::session::side_by_side(&entries, |entry| {
+        session_activity(&bucket, &entry.id)
+    });
+    entries
         .iter()
-        .map(|entry| SessionSummary {
-            activity: session_activity(&bucket, &entry.id),
-            ..catalog_entry_to_session_summary(entry)
+        .zip(activity)
+        .map(|(entry, activity)| SessionSummary {
+            activity,
+            opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+            in_terminal: activity.is_some() && native_live::terminal_holds(&entry.id),
+            ..catalog_entry_to_session_summary(entry, &dirs)
         })
-        .collect())
+        .collect()
 }
 
 /// A listed session's activity. A probe that fails leaves the row unmarked
@@ -2268,37 +2442,61 @@ fn session_activity(
     bucket: &NativeSessionManager,
     id: &str,
 ) -> Option<atomcode_capabilities::session::SessionActivity> {
-    bucket.activity(id).unwrap_or_else(|error| {
+    held_activity(bucket, id).unwrap_or_else(|error| {
         tracing::debug!(session = id, %error, "session activity probe failed");
         None
     })
 }
 
-/// List all sessions across all projects
-fn list_all_sessions() -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_all_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
-        active.as_ref(),
-    )
+/// What the log says, and for a session of this process also what its runtime
+/// knows: a turn held up by an approval reads as merely running in the log.
+fn held_activity(
+    bucket: &NativeSessionManager,
+    id: &str,
+) -> atomcode_capabilities::session::SessionResult<
+    Option<atomcode_capabilities::session::SessionActivity>,
+> {
+    use atomcode_capabilities::session::SessionActivity;
+    Ok(match bucket.activity(id)? {
+        Some(SessionActivity::Running) if native_live::waits_for_answer(id) => {
+            Some(SessionActivity::Waiting)
+        }
+        activity => activity,
+    })
 }
 
+/// List all sessions across all projects
+fn list_all_sessions() -> std::io::Result<Vec<SessionMetaWithProject>> {
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(newest_sessions(&root, entries, active.as_ref()))
+}
+
+#[cfg(test)]
 fn list_all_sessions_in_root(
     sessions_root: &std::path::Path,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let mut entries = visible_catalog_entries(
-        sessions_root,
-        catalog_scan_in_root(sessions_root)?.entries,
-        active,
-    );
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(newest_sessions(sessions_root, entries, active))
+}
+
+/// The newest rows of every project, out of a scan of the whole catalog.
+fn newest_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionMetaWithProject> {
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     // Bound snapshot hydration to the same newest-50 surface the API returns.
     entries.truncate(50);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    Ok(entries.iter().map(catalog_entry_with_project).collect())
+    entries
+        .iter()
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
+        .collect()
 }
 
 /// Resolve a (possibly short) session id to its full record by scanning bucket
@@ -2323,8 +2521,9 @@ fn resolve_session_in_root(
             source,
         }
     })?;
-    scan.find(id_prefix)
-        .map(|entry| entry.as_ref().map(catalog_entry_with_project))
+    scan.find(id_prefix).map(|entry| {
+        entry.map(|entry| catalog_entry_with_project(&entry, &WorkingDirs::of([&entry])))
+    })
 }
 
 pub(crate) fn resolve_session_by_id(
@@ -2370,16 +2569,52 @@ pub struct HealthResponse {
     pub pending_approvals: usize,
 }
 
-fn executable_sha256() -> &'static str {
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        use sha2::{Digest, Sha256};
+fn binary_sha256(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use std::fmt::Write;
 
-        std::env::current_exe()
-            .and_then(std::fs::read)
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or_else(|_| "unknown".to_string())
+    // Use the same accelerated SHA-256 as plugin bundle verification. Debug
+    // executables in particular can be hundreds of megabytes.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finish().as_ref() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(hex)
+}
+
+async fn executable_sha256() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    HASH.get_or_init(|| async {
+        tokio::task::spawn_blocking(|| {
+            std::env::current_exe()
+                .and_then(std::fs::File::open)
+                .and_then(binary_sha256)
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .unwrap_or_else(|_| "unknown".to_string())
     })
+    .await
+}
+
+#[test]
+fn binary_hash_matches_the_whole_file_across_read_boundaries() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = vec![0x5a; 128 * 1024 + 1];
+    assert_eq!(
+        binary_sha256(bytes.as_slice()).unwrap(),
+        format!("{:x}", Sha256::digest(&bytes))
+    );
 }
 
 /// GET /health - Health check endpoint
@@ -2396,7 +2631,7 @@ async fn health(
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         service: "atomcode-daemon",
-        binary_hash: executable_sha256(),
+        binary_hash: executable_sha256().await,
         instance_id: state.daemon_instance_id.to_string(),
         capabilities: &["goal", "session_scoped_live"],
         active_chats: state.active_chats.operations_count().await,
@@ -2607,7 +2842,7 @@ fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) 
         // client must issue it again once the turn is done.
         HubError::ActiveTurn => (
             "not applied",
-            "The current session is still working on its turn. Try again in a moment.",
+            "The current session is still working (a turn or a compaction). Try again in a moment.",
         ),
         HubError::RuntimeRejected(reason) => ("rejected", reason.as_str()),
         HubError::Unbound => (
@@ -3109,7 +3344,9 @@ async fn get_todo_sources(
 }
 
 /// GET /projects/:hash/sessions/:id/activity - What a runtime holding the
-/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`.
+/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`,
+/// `opens_in_place` when that runtime is this daemon's own, and `in_terminal`
+/// when it is the embedded terminal's.
 ///
 /// One lease probe and a log tail, for a page watching a session another
 /// process holds; the listing answers the same for every row at once.
@@ -3121,11 +3358,19 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
-        bucket.activity(&id).map_err(std::io::Error::other)
+        let activity = held_activity(&bucket, &id).map_err(std::io::Error::other)?;
+        let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
+        let in_terminal = activity.is_some() && native_live::terminal_holds(&id);
+        Ok((activity, opens_in_place, in_terminal))
     })
     .await
     {
-        Ok(activity) => Json(serde_json::json!({ "activity": activity })).into_response(),
+        Ok((activity, opens_in_place, in_terminal)) => Json(serde_json::json!({
+            "activity": activity,
+            "opens_in_place": opens_in_place,
+            "in_terminal": in_terminal,
+        }))
+        .into_response(),
         Err(error) => {
             let msg = format!("Failed to read session activity: {error}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
@@ -3592,7 +3837,12 @@ fn snapshot_message_timestamp(
     message: &atomcode_kernel::message::Message,
     index: usize,
     turn_timestamps: &TurnTimestamps,
+    source_turn: Option<u64>,
 ) -> Option<u64> {
+    // Runtime positions may include a system prefix omitted on replay.
+    if let Some(turn) = source_turn {
+        return turn_timestamps.get(&turn)?.started_at;
+    }
     let direct_turn_id = message
         .meta
         .as_ref()
@@ -3649,7 +3899,8 @@ pub(crate) fn attach_snapshot_message_timestamps(
         .zip(snapshot.messages.iter())
         .enumerate()
     {
-        info.created_at = snapshot_message_timestamp(meta, message, index, turn_timestamps);
+        info.created_at =
+            snapshot_message_timestamp(meta, message, index, turn_timestamps, info.turn_id);
     }
 }
 
@@ -3673,14 +3924,31 @@ fn read_todo_sidecar_for_detail(
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UserSource {
+    seq: u64,
+    turn: u64,
+    pinned: bool,
+}
+
+impl MessageInfo {
+    fn attach_user_source(&mut self, source: Option<UserSource>) {
+        if let Some(source) = source {
+            self.source_seq = Some(source.seq);
+            self.turn_id = Some(source.turn).filter(|id| *id != 0);
+            self.task_spec_pinned = source.pinned;
+        }
+    }
+}
+
 /// Source IDs are derived from one native event projection. A snapshot that is
 /// stale relative to that projection gets no IDs rather than guessed matches.
 pub(crate) fn snapshot_spec_sources(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     working_dir: &std::path::Path,
     id: &str,
-) -> Vec<(Option<u64>, bool)> {
-    let unknown = vec![(None, false); snapshot.messages.len()];
+) -> Vec<Option<UserSource>> {
+    let unknown = vec![None; snapshot.messages.len()];
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let scan = NativeSessionManager::scan_catalog(&root);
@@ -3704,12 +3972,12 @@ pub(crate) fn snapshot_spec_sources(
 fn spec_sources_from_events(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     events: &[atomcode_kernel::session::LoggedEvent],
-) -> Vec<(Option<u64>, bool)> {
+) -> Vec<Option<UserSource>> {
     use atomcode_kernel::{
         message::Role,
         session::{derive_traced, retained_events, retention, Provenance, SessionEvent},
     };
-    let mut result = vec![(None, false); snapshot.messages.len()];
+    let mut result = vec![None; snapshot.messages.len()];
     let projected = derive_traced(events);
     let Some(head) = snapshot.messages.len().checked_sub(projected.len()) else {
         return result;
@@ -3729,14 +3997,21 @@ fn spec_sources_from_events(
     {
         return result;
     }
-    let originals: std::collections::BTreeSet<_> = retained_events(events)
-        .filter_map(|e| matches!(e.event, SessionEvent::UserMessage { .. }).then_some(e.seq))
+    let originals: std::collections::BTreeMap<_, _> = retained_events(events)
+        .filter_map(|e| match e.event {
+            SessionEvent::UserMessage { turn, .. } => Some((e.seq, turn)),
+            _ => None,
+        })
         .collect();
     let pins = retention::active_sources(events);
     for (index, item) in projected.iter().enumerate() {
         if let Provenance::Event(seq) = item.source {
-            if originals.contains(&seq) {
-                result[head + index] = (Some(seq), pins.contains_key(&seq));
+            if let Some(&turn) = originals.get(&seq) {
+                result[head + index] = Some(UserSource {
+                    seq,
+                    turn,
+                    pinned: pins.contains_key(&seq),
+                });
             }
         }
     }
@@ -3768,7 +4043,7 @@ fn merge_catalog_session_messages_for_display(
         Some(manager) => manager
             .load_events(&session.meta.id)
             .map(|events| spec_sources_from_events(&session.snapshot, &events))
-            .unwrap_or_else(|_| vec![(None, false); session.snapshot.messages.len()]),
+            .unwrap_or_else(|_| vec![None; session.snapshot.messages.len()]),
         None => snapshot_spec_sources(
             &session.snapshot,
             std::path::Path::new(&session.meta.working_dir),
@@ -3812,6 +4087,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -3857,9 +4133,14 @@ fn merge_catalog_session_messages_for_display(
             {
                 result.images = images.clone();
             }
-            (info.source_seq, info.task_spec_pinned) = spec_sources[index];
-            info.created_at =
-                snapshot_message_timestamp(&session.meta, message, index, turn_timestamps);
+            info.attach_user_source(spec_sources[index]);
+            info.created_at = snapshot_message_timestamp(
+                &session.meta,
+                message,
+                index,
+                turn_timestamps,
+                info.turn_id,
+            );
             attach_native_display_images(
                 &mut info,
                 &display_manager,
@@ -3879,6 +4160,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -4015,7 +4297,11 @@ async fn create_session(
     // Broadcast new session creation to other views (sync-mode TUI / other webui tabs)
     // so they follow: create new session with the same ID. Only when the caller has
     // sync enabled — sync-off webui新建对话不应牵连 TUI 新建（issue #850）。
-    if req.sync {
+    //
+    // A terminal sharing its runtime shares only its own session: a conversation
+    // started in the WebUI runs beside it (the page's `/live/switch_session` opens
+    // its runtime) instead of moving the terminal to an empty session.
+    if req.sync && crate::native_live::embedded_binding().is_none() {
         if let Err(error) = crate::live_api::live_switch_session(id).await {
             let message = format!("Session created, but live switch failed: {error:?}");
             return (StatusCode::CONFLICT, Json(message)).into_response();
@@ -4101,8 +4387,9 @@ fn search_sessions_by_name_in_root(
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
-        .filter(|entry| include_unavailable || entry.working_directory_available())
         .collect();
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| include_unavailable || dirs.available(entry));
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     Ok(entries
         .iter()
@@ -4115,7 +4402,7 @@ fn search_sessions_by_name_in_root(
                     .contains(&keyword_lower)
                 || entry.id.to_lowercase().starts_with(&keyword_lower)
         })
-        .map(catalog_entry_with_project)
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
         .collect())
 }
 
@@ -4151,11 +4438,12 @@ async fn session_reference_candidates(
                 std::cmp::Reverse(e.updated_at_ms),
             )
         });
+        entries.truncate(100);
+        let dirs = WorkingDirs::of(&entries);
         Ok::<_, std::io::Error>(
             entries
                 .iter()
-                .take(100)
-                .map(catalog_entry_with_project)
+                .map(|entry| catalog_entry_with_project(entry, &dirs))
                 .collect::<Vec<_>>(),
         )
     })
@@ -4506,13 +4794,11 @@ async fn delete_session(
         }
         // A displayed session can still be the runtime's idle binding, which
         // keeps its lease for the whole binding lifetime. Do not bypass that
-        // lease: ask the single runtime owner to transition to a fresh staged
-        // session first. Its active turn fails closed as SESSION_BUSY; a lease held
+        // lease: ask the runtime that holds **this** session — the terminal's,
+        // or one opened beside it — to transition to a fresh staged session
+        // first. Its active turn fails closed as SESSION_BUSY; a lease held
         // by anyone else (another atomcode, a /chat run here) as SESSION_IN_USE.
-        let current_binding = match crate::native_live::binding()
-            .ok()
-            .filter(|binding| binding.session_id == id)
-        {
+        let current_binding = match crate::native_live::binding_in(&id) {
             Some(binding) => {
                 let sessions_root = NativeSessionManager::sessions_root(
                     &atomcode_coding::config::product_dirs_from_env(),
@@ -6111,7 +6397,7 @@ impl ChatRuntimeProjector {
                 // Emitting a terminal HTTP error here would create Error + Done for one turn.
                 vec![ChatEvent::Warning { message }]
             }
-            Agent::Warning(message) => vec![ChatEvent::Warning { message }],
+            Agent::Warning(message) | Agent::Hint(message) => vec![ChatEvent::Warning { message }],
             Agent::ProviderRetry {
                 attempt,
                 max_attempts,
@@ -6613,6 +6899,7 @@ async fn process_chat_request(
     // Load config
     let config = atomcode_config::ConfigStore::default_store().read()?.config;
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.
@@ -6652,7 +6939,6 @@ async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
-    publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
     // Key used to route interactive permission decisions back to this turn's
     // decider. We use the *actual* session id (not req.session_id, which may be
@@ -6685,7 +6971,7 @@ async fn process_chat_request(
                 ImageContent { media_type, data }
             })
             .collect();
-        let runtime_text = live_api::preprocess_image_caption(
+        let caption = live_api::preprocess_image_caption(
             &config,
             provider_config.accepts_images(),
             &working_dir,
@@ -6693,8 +6979,13 @@ async fn process_chat_request(
             Some(&session_id),
             &req.message,
             &images,
-        )
-        .await;
+        );
+        let runtime_text = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => req.message.clone(),
+            result = caption => result?,
+        };
+        publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
         let mut conv = conversation.lock().await;
         if images.is_empty() {
@@ -6856,6 +7147,10 @@ async fn process_chat_request(
             if matches!(chat_event, ChatEvent::PermissionRequest { .. }) {
                 pending_permissions.mark_requested(&perm_session_key);
             }
+            // Withdrawn, or answered by a switch to Auto: nobody is waited for.
+            if matches!(chat_event, ChatEvent::PermissionResolved { .. }) {
+                pending_permissions.mark_resolved(&perm_session_key);
+            }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -6959,7 +7254,9 @@ async fn stop_chat(
     daemon_scope(&state, session_uuid, client_mode, || async move {
         // The legacy payload field is named `session_id`, but WebUI sends its
         // first-turn request id here. The registry intentionally resolves both.
-        if state_clone.active_chats.stop_alias(&req.session_id).await {
+        if state_clone.active_chats.stop_alias(&req.session_id).await
+            || state_clone.compactions.stop(&req.session_id)
+        {
             state_clone.telemetry.track(Event::UseCommand {
                 type_: "stop".into(),
                 success: Some(true),
@@ -7846,6 +8143,56 @@ pub async fn launch_webui_with_port(
     sync: bool,
     open_browser: bool,
 ) -> WebuiLaunch {
+    launch_webui_page(
+        host,
+        requested_port,
+        WebuiPage::new(sync, None),
+        open_browser,
+    )
+    .await
+}
+
+/// Per-link display options, independent of the reusable server and its credentials.
+#[derive(Clone, Copy)]
+pub struct WebuiPage {
+    sync: bool,
+    festive: Option<&'static str>,
+}
+
+impl WebuiPage {
+    pub fn new(sync: bool, festive: Option<&str>) -> Self {
+        Self {
+            sync,
+            festive: match festive {
+                Some("newyear") => Some("newyear"),
+                Some("spring") => Some("spring"),
+                _ => None,
+            },
+        }
+    }
+
+    /// Append to a local token query or start a relay query before its fragment.
+    pub fn query_suffix(self, separator: char) -> String {
+        let mut suffix = String::new();
+        if self.sync {
+            suffix.push(separator);
+            suffix.push_str("sync=1");
+        }
+        if let Some(name) = self.festive {
+            suffix.push(if self.sync { '&' } else { separator });
+            suffix.push_str("festive=");
+            suffix.push_str(name);
+        }
+        suffix
+    }
+}
+
+pub async fn launch_webui_page(
+    host: &str,
+    requested_port: WebuiPort,
+    page: WebuiPage,
+    open_browser: bool,
+) -> WebuiLaunch {
     let port = requested_port.requested().unwrap_or(WEBUI_DEFAULT_PORT);
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
     //    复用时连同其绑定地址一起取出：换绑需先 /webui stop。
@@ -7959,7 +8306,7 @@ pub async fn launch_webui_with_port(
     // - 回环（127.0.0.1/localhost/::1）或通配（0.0.0.0/::）绑定时，回环都在监听集合内，用 127.0.0.1；
     // - 绑定到具体非回环地址（如 Tailscale 100.x）时，socket 只监听那一个地址，127.0.0.1 不在
     //   监听集合内，用它打开会 ERR_CONNECTION_REFUSED。此时必须用真实绑定地址打开。
-    let sync_suffix = if sync { "&sync=1" } else { "" };
+    let page_suffix = page.query_suffix('&');
     let is_wildcard = bound_host == "0.0.0.0" || bound_host == "::";
     // 通配绑定（用户意在暴露到网络）时探测本机局域网 IP。
     let lan_ip = if is_wildcard {
@@ -7981,7 +8328,7 @@ pub async fn launch_webui_with_port(
         bound_host.clone()
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
-    let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
+    let local_url = format!("{endpoint}/?token={token}{page_suffix}");
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
     } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
@@ -8002,7 +8349,7 @@ pub async fn launch_webui_with_port(
         if is_wildcard {
             // The LAN address is primary; retain loopback as a local fallback.
             msg.push_str(&format!(
-                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{sync_suffix}"
+                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"
             ));
             msg.push_str(
                 "\n⚠️ 主地址为局域网 IP，仅同一网络内的设备可访问；公网访问请用隧道（如 cloudflared / Tailscale）。无 TLS，凡能访问者凭 token 即可进入。",
@@ -8033,6 +8380,22 @@ fn webui_qr_url(host: &str, url: String) -> Option<String> {
 #[cfg(test)]
 mod webui_qr_tests {
     use super::*;
+
+    #[test]
+    fn festive_preview_survives_token_handoff_with_or_without_sync() {
+        for (sync, name, expected) in [
+            (true, Some("newyear"), "sync=1&festive=newyear"),
+            (false, Some("spring"), "festive=spring"),
+            (true, None, "sync=1"),
+            (false, Some("spring&sync=1"), ""),
+        ] {
+            let suffix = WebuiPage::new(sync, name).query_suffix('&');
+            assert_eq!(
+                strip_query_key(&format!("token=abc{suffix}"), "token"),
+                expected
+            );
+        }
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn configured_webui_port_reports_conflict_without_trying_another_port() {
@@ -9151,6 +9514,42 @@ pub(crate) fn public_webui_router() -> Router<AppState> {
         .layer(axum::middleware::from_fn(webui::security_headers))
 }
 
+/// Whether startup should attempt the CodingPlan catalogue sync: only when a
+/// token is on disk and the process is not offline.
+fn startup_sync_wanted(logged_in: bool, offline: bool) -> bool {
+    logged_in && !offline
+}
+
+/// Background restore of the CodingPlan model list at startup.
+///
+/// Uses stored credentials only: it never signs in, never claims a plan, and
+/// writes nothing when the account holds no plan in force. Failures are logged
+/// and otherwise ignored — a startup sync must not delay or break the server.
+fn spawn_startup_model_sync() {
+    let user_dir = atomcode_coding::config::product_dirs_from_env()
+        .user()
+        .to_path_buf();
+    if !startup_sync_wanted(
+        auth::is_logged_in(&user_dir),
+        atomcode_config::config::offline::is_offline_active(),
+    ) {
+        return;
+    }
+    tokio::spawn(async move {
+        // codingplan's client is `reqwest::blocking`.
+        use atomcode_codingplan::refresh::{sync_catalog, Schedule};
+        match tokio::task::spawn_blocking(move || {
+            sync_catalog(&Config::default_path(), &user_dir, Schedule::Startup)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "CodingPlan startup sync failed"),
+            Err(error) => tracing::warn!(%error, "CodingPlan startup task failed"),
+        }
+    });
+}
+
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     run_server_inner(opts, false).await
 }
@@ -9316,6 +9715,14 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             .map(|a| a.user.id),
     );
 
+    // Step 6.5: Restore the CodingPlan model catalogue for an account that is
+    // already signed in. The list `/models` serves is read from config.toml,
+    // which used to be written only by an explicit `/login`; someone who had
+    // signed in before saw just the local defaults in a fresh webui until they
+    // ran `/login` again. Fire-and-forget: never blocks startup, never fails
+    // `/chat`, and does nothing when signed out or offline.
+    spawn_startup_model_sync();
+
     // Step 7: Build AppState (R1.4)
     let shutdown_tx = owner_shutdown
         .clone()
@@ -9332,6 +9739,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         project: project_store,
         terminals,
         active_chats: ActiveChatRegistry::default(),
+        compactions: Default::default(),
         login_sessions: Arc::new(RwLock::new(HashMap::new())),
         login_start_lock: Arc::new(Mutex::new(())),
         daemon_instance_id: Arc::from(uuid::Uuid::new_v4().to_string()),
@@ -9354,6 +9762,9 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         cue_providers: api_cue::CueProviders::default(),
     };
 
+    // IDE clients compare the very first /health response with their binary.
+    // Start hashing before serving and let early probes await the same result.
+    tokio::spawn(executable_sha256());
     let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
@@ -9448,6 +9859,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route("/live/provider", post(live_api::live_provider))
         .route("/live/mode", post(live_api::live_mode))
         .route("/live/cancel", post(live_api::live_cancel))
+        .route("/live/queue/action", post(live_api::live_queue_action))
         .route("/live/goal/start", post(live_api::live_goal_start))
         .route("/live/goal/arm", post(live_api::live_goal_arm))
         .route("/live/goal/stop", post(live_api::live_goal_stop))
@@ -9690,7 +10102,10 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         // 跨源保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
         // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
         // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
-        .route_layer(axum::middleware::from_fn(same_origin_guard));
+        .route_layer(axum::middleware::from_fn_with_state(
+            RelayGuard::for_server(&state),
+            same_origin_guard,
+        ));
 
     let active_chats = state.active_chats.clone();
     // Android has no system scheduler this app can register with, so a task that
@@ -10322,14 +10737,26 @@ mod tests {
             },
         );
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "ambiguous open turns must not manufacture a start clock"
         );
         running.remove(&3);
         session.meta.turn_stats[0].position_valid = false;
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "a rewritten positional prefix is not a reliable clock boundary"
         );
@@ -10562,6 +10989,28 @@ mod tests {
             .unwrap();
         assert!(glm.is_default, "effective selection is the default");
         assert_eq!(glm.model, "GLM-5.2");
+    }
+
+    #[test]
+    fn startup_sync_only_runs_for_a_signed_in_online_process() {
+        assert!(startup_sync_wanted(true, false));
+        assert!(!startup_sync_wanted(false, false), "signed out");
+        assert!(!startup_sync_wanted(true, true), "offline");
+    }
+
+    #[test]
+    fn a_signed_out_startup_sync_leaves_config_and_marker_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        use atomcode_codingplan::refresh::{sync_catalog, Schedule};
+        let user_dir = temp.path();
+        let path = user_dir.join("config.toml");
+        let before = "# user settings\ndefault_provider = \"mine\"\n";
+        std::fs::write(&path, before).unwrap();
+        assert!(sync_catalog(&path, user_dir, Schedule::Startup)
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+        assert!(atomcode_codingplan::read_last_sync(user_dir).is_none());
     }
 
     #[test]
@@ -11319,6 +11768,7 @@ mod tests {
             })),
             terminals: workbench::Terminals::default(),
             active_chats: ActiveChatRegistry::default(),
+            compactions: Default::default(),
             login_sessions: Arc::new(RwLock::new(HashMap::new())),
             login_start_lock: Arc::new(Mutex::new(())),
             daemon_instance_id: Arc::from("chat-test-instance"),
@@ -12645,6 +13095,11 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
             "running"
         );
 
+        assert!(
+            !sessions[0].opens_in_place,
+            "a lease this daemon's runtimes do not own is another terminal's"
+        );
+
         drop(lease);
         let sessions = list_sessions_in_root(tmp.path(), project_bucket, None).unwrap();
         assert_eq!(
@@ -12816,12 +13271,14 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(catalog_entry_is_visible(
             root.path(),
             &entry("cut-off", true),
-            None
+            None,
+            &WorkingDirs::default()
         ));
         assert!(!catalog_entry_is_visible(
             root.path(),
             &entry("empty", false),
-            None
+            None,
+            &WorkingDirs::default()
         ));
     }
 
@@ -13683,6 +14140,181 @@ done
         main_task.await.expect("provider task");
     }
 
+    /// A model that asks for `rm -rf` in its first `rounds` answers, then stops.
+    async fn spawn_removing_model(rounds: usize) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move |Json(body): Json<serde_json::Value>| {
+            let asked = asked.clone();
+            async move {
+                // Naming the session is a request of its own, without tools.
+                let round = if body["tools"].is_array() {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    usize::MAX
+                };
+                let (delta, finish) = if round < rounds {
+                    let command = format!("mkdir -p d{round} && rm -rf d{round}");
+                    (
+                        serde_json::json!({"tool_calls": [{"index": 0, "id": format!("call-{round}"),
+                            "type": "function", "function": {"name": "bash",
+                            "arguments": serde_json::json!({"command": command}).to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content": "done"}), "stop")
+                };
+                let chunk =
+                    serde_json::json!({"choices": [{"delta": delta, "finish_reason": finish}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), task)
+    }
+
+    /// Runs a turn of three removals, switching its mode when it first asks (and,
+    /// with `at_start`, before its runtime exists). Returns what the client saw:
+    /// requests, resolutions, results.
+    async fn turn_switched_midway(
+        started: crate::approval_mode::ApprovalMode,
+        at_start: Option<crate::approval_mode::ApprovalMode>,
+        on_first_request: Option<crate::approval_mode::ApprovalMode>,
+        on_first_result: Option<crate::approval_mode::ApprovalMode>,
+    ) -> Vec<String> {
+        let home = ScopedChatHome::new();
+        let (url, model) = spawn_removing_model(3).await;
+        let mut config = Config::with_default_provider("main");
+        config
+            .providers
+            .insert("main".into(), test_provider("deepseek-v4-flash", url));
+        config.save(&Config::default_path()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let active_chats = ActiveChatRegistry::default();
+        let admission = active_chats.admit(None, Some("turn")).await.unwrap();
+        let operation_id = admission.operation_id.clone();
+        if let Some(mode) = at_start {
+            active_chats.set_running_mode("turn", mode).await.unwrap();
+        }
+        let routes = permission_bridge::PermissionResponders::new();
+        let turn = process_chat_request(
+            ChatRequest {
+                isolated_workspace: None,
+                reasoning_effort: None,
+                message: "clean up".into(),
+                working_dir: Some(project.path().to_path_buf()),
+                provider: Some("main".into()),
+                session_id: None,
+                request_id: Some("turn".into()),
+                images: Vec::new(),
+                approval_mode: Some(started),
+                interactive_user_input: None,
+            },
+            event_tx,
+            admission.cancellation,
+            admission.operation_id,
+            active_chats.clone(),
+            chat_test_telemetry(&home),
+            routes.clone(),
+            permission_bridge::UserInputResponders::new(),
+            true,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let client = async {
+            let mut seen = Vec::new();
+            let (mut on_first_request, mut on_first_result) = (on_first_request, on_first_result);
+            while let Some(event) = events.recv().await {
+                match event {
+                    ChatEvent::PermissionRequest {
+                        session_id,
+                        approval_id,
+                        call_id,
+                        ..
+                    } => {
+                        seen.push(format!("ask {call_id}"));
+                        if let Some(mode) = on_first_request.take() {
+                            assert_eq!(routes.outstanding_count(), 1);
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        } else {
+                            assert!(routes.deliver(
+                                &session_id,
+                                permission_bridge::ChatPermission {
+                                    call_id: Some(call_id),
+                                    approval_id,
+                                    ..atomcode_capabilities::tools::PermissionDecision::AllowOnce
+                                        .into()
+                                }
+                            ));
+                        }
+                    }
+                    ChatEvent::PermissionResolved { call_id, .. } => {
+                        seen.push(format!("resolved {call_id}"));
+                        assert_eq!(routes.outstanding_count(), 0);
+                    }
+                    ChatEvent::ToolCallResult { id, success, .. } => {
+                        seen.push(format!("ran {id} {success}"));
+                        if let Some(mode) = on_first_result.take() {
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        }
+                    }
+                    ChatEvent::Error { message } => panic!("turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            seen
+        };
+        let (result, seen) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            futures::future::join(turn, client),
+        )
+        .await
+        .expect("the turn ends");
+        result.unwrap();
+        active_chats.complete(&operation_id).await;
+        model.abort();
+        seen
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switching_to_auto_answers_the_open_approval_and_asks_no_more() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, None, Some(Auto), None).await,
+            [
+                "ask call-0",
+                "resolved call-0",
+                "ran call-0 true",
+                "ran call-1 true",
+                "ran call-2 true"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mode_chosen_while_the_turn_starts_is_the_one_it_runs_under() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, Some(Auto), None, None).await,
+            ["ran call-0 true", "ran call-1 true", "ran call-2 true"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_auto_midway_asks_again() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        let seen = turn_switched_midway(Auto, None, None, Some(Build)).await;
+        assert_eq!(seen[0], "ran call-0 true");
+        assert!(seen.contains(&"ask call-2".to_string()), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), "ran call-2 true");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn webui_relay_start_requires_auth_and_json_before_calling_the_host() {
         use tower::ServiceExt;
@@ -13709,6 +14341,7 @@ done
                 })
             })),
         });
+        check_relay_chat_origin(&state, &token).await;
         let cookie = format!("{}={token}", state.webui_cookie_name);
         let app = axum::Router::new()
             .route("/tunnel/start", post(start_webui_relay))
@@ -14039,6 +14672,106 @@ done
         assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
     }
 
+    // Reuse the running WebUI fixture above so tests never compete for WEBUI.
+    async fn check_relay_chat_origin(state: &AppState, token: &str) {
+        use tower::ServiceExt;
+        let target = WebuiRelayTarget {
+            port: state.bind_port,
+            endpoint: format!("http://127.0.0.1:{}", state.bind_port),
+            token: token.into(),
+        };
+        let app = Router::new()
+            .route("/chat", post(|| async { StatusCode::OK }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            .route_layer(axum::middleware::from_fn_with_state(
+                RelayGuard::for_server(state),
+                same_origin_guard,
+            ));
+        let request = |origin: &str, bearer: Option<&str>| {
+            let mut req = axum::http::Request::post("/chat")
+                .header(header::HOST, format!("127.0.0.1:{}", state.bind_port))
+                .header(header::ORIGIN, origin)
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", state.webui_cookie_name),
+                );
+            if let Some(value) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {value}"));
+            }
+            app.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        let origin = "https://relay.example";
+        set_webui_relay_access(
+            &target,
+            Some(format!("{origin}/webui/#relay=route&token=dummy")),
+            None,
+        );
+        for (source, bearer, expected) in [
+            (origin, Some(token), StatusCode::OK),
+            (origin, None, StatusCode::FORBIDDEN),
+            (origin, Some("invalid"), StatusCode::UNAUTHORIZED),
+            (
+                "https://relay.example.evil.test",
+                Some(token),
+                StatusCode::FORBIDDEN,
+            ),
+            ("http://relay.example", Some(token), StatusCode::FORBIDDEN),
+            (
+                "https://relay.example:8443",
+                Some(token),
+                StatusCode::FORBIDDEN,
+            ),
+            ("null", Some(token), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request(source, bearer).await.unwrap().status(),
+                expected,
+                "{source}"
+            );
+        }
+        let host = format!("127.0.0.1:{}", state.bind_port);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-atomcode-daemon-authorization",
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let server = RelayGuard::for_server(state).unwrap();
+        assert!(active_relay_request(Some(&server), origin, &host, &headers));
+        assert!(!active_relay_request(None, origin, &host, &headers));
+        assert!(!active_relay_request(
+            Some(&server),
+            origin,
+            "127.0.0.1:1",
+            &headers
+        ));
+        let other = RelayGuard {
+            port: server.port,
+            tokens: auth_token::WebuiTokenStore::new(),
+        };
+        assert!(!active_relay_request(Some(&other), origin, &host, &headers));
+
+        let duplicate = axum::http::Request::post("/chat")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, format!("http://{host}"))
+            .header(header::ORIGIN, origin)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(duplicate).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        clear_webui_relay_access();
+        assert_eq!(
+            request(origin, Some(token)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn same_origin_guard_refuses_a_foreign_origin() {
         use tower::ServiceExt as _;
@@ -14048,7 +14781,10 @@ done
         }
         let app = Router::new()
             .route("/write", axum::routing::get(ok).post(ok))
-            .layer(axum::middleware::from_fn(same_origin_guard));
+            .layer(axum::middleware::from_fn_with_state(
+                None::<RelayGuard>,
+                same_origin_guard,
+            ));
         let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {
             let mut builder = axum::http::Request::builder()
                 .method(method)
@@ -14071,6 +14807,30 @@ done
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let mut malformed = request("POST", None, "127.0.0.1:8787");
+        malformed
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(
+            app.clone().oneshot(malformed).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        for (uri, host) in [
+            ("http://127.0.0.1:8787/write", None),
+            ("http://remote.example/write", Some("127.0.0.1:8787")),
+        ] {
+            let mut req =
+                axum::http::Request::post(uri).header(header::ORIGIN, "https://foreign.example");
+            if let Some(host) = host {
+                req = req.header(header::HOST, host);
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
 
         // Another loopback port: the preflight would pass, so the effect has to
         // be refused here.
@@ -14204,6 +14964,7 @@ done
         fn msg(role: &str, images: Option<Vec<ImageData>>) -> MessageInfo {
             MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: role.into(),
                 content: String::new(),
@@ -15188,6 +15949,63 @@ mod task_spec_source_tests {
     use super::*;
     use atomcode_kernel::session::{retention, InjectionOrigin, LoggedEvent, SessionEvent};
     #[test]
+    fn restored_user_turn_takes_precedence_over_shifted_runtime_positions() {
+        use atomcode_capabilities::session::{SessionMeta, TurnStat};
+        use atomcode_kernel::message::SessionSnapshot;
+        let events = [8, 9].map(|turn| LoggedEvent {
+            seq: turn * 10,
+            at: turn * 1000,
+            event: SessionEvent::UserMessage {
+                turn,
+                text: "continue".into(),
+                images: vec![],
+            },
+        });
+        let snapshot =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&events));
+        let mut meta = SessionMeta::new("shifted", "/project", 1);
+        // The runtime had an extra system message, so offset 1 looks like turn 8.
+        meta.turn_stats.push(TurnStat {
+            turn_id: 8,
+            after_message: 2,
+            position_valid: true,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 1,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1000,
+            model_usage: Vec::new(),
+        });
+        let times = TurnTimestamps::from([8, 9].map(|turn| {
+            (
+                turn,
+                TurnTimestamp {
+                    started_at: Some(turn * 1000),
+                    completed_at: Some(turn * 1000 + 500),
+                },
+            )
+        }));
+        let mut messages: Vec<_> = snapshot
+            .messages
+            .iter()
+            .map(MessageInfo::from_kernel)
+            .collect();
+        for (message, source) in messages
+            .iter_mut()
+            .zip(spec_sources_from_events(&snapshot, &events))
+        {
+            message.attach_user_source(source);
+        }
+        attach_snapshot_message_timestamps(&mut messages, &snapshot, &meta, &times);
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(wire[0]["turn_id"], 8);
+        assert_eq!(wire[1]["turn_id"], 9);
+        assert_eq!(wire[1]["created_at"], 9000);
+    }
+
+    #[test]
     fn source_buttons_use_native_event_ids_even_when_user_text_is_identical() {
         let text = "identical original text";
         let event = |seq, event| LoggedEvent { seq, at: 0, event };
@@ -15236,10 +16054,18 @@ mod task_spec_source_tests {
         assert_eq!(
             spec_sources_from_events(&snapshot, &events),
             vec![
-                (None, false),
-                (Some(1), false),
-                (None, false),
-                (Some(3), true)
+                None,
+                Some(UserSource {
+                    seq: 1,
+                    turn: 1,
+                    pinned: false
+                }),
+                None,
+                Some(UserSource {
+                    seq: 3,
+                    turn: 2,
+                    pinned: true
+                })
             ]
         );
         snapshot
@@ -15250,7 +16076,7 @@ mod task_spec_source_tests {
         assert!(
             spec_sources_from_events(&snapshot, &events)
                 .iter()
-                .all(|(seq, _)| seq.is_none()),
+                .all(Option::is_none),
             "a stale projection must not guess identities from individual matching texts"
         );
     }

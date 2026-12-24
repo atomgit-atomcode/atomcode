@@ -14,6 +14,7 @@
 // API gateway sees a consistent `atomcode/<ver>` identifier.
 
 pub mod client;
+pub mod refresh;
 pub mod setup;
 pub mod sync_marker;
 pub mod types;

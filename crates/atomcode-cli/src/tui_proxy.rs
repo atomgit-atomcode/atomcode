@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use atomcode_config::proxy::{ProxyConfig, ProxyMode};
+use atomcode_config::proxy::{ModelProxyMode, ProxyConfig, ProxyMode};
 use atomcode_host_api::HostCommand;
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::command::{Command, CommandSet, Outcome};
@@ -95,7 +95,10 @@ impl CommandSet for ProxyCommands {
         let wanted = args.trim();
         let current = current(&self.config_path);
         if wanted.is_empty() {
-            return Outcome::Do(Action::OpenSheet(Sheet::list(picker(&current))));
+            return Outcome::Do(Action::OpenSheet(Sheet::list(picker(
+                &current,
+                model_mode(&self.config_path),
+            ))));
         }
         let Some(next) = desired(&current, wanted) else {
             return Outcome::Refused(tr(SMsg::ProxyUnknown { wanted }).into_owned());
@@ -146,7 +149,18 @@ pub(crate) fn desired(current: &ProxyConfig, wanted: &str) -> Option<ProxyConfig
     }
 }
 
-fn picker(current: &ProxyConfig) -> List {
+/// 模型代理单独设过时是哪一档;没设过(与网络代理相同)就不提。
+fn model_mode(path: &Path) -> Option<ModelProxyMode> {
+    if !path.exists() {
+        return None;
+    }
+    atomcode_config::config::Config::load(path)
+        .map(|config| config.network.model_proxy.mode())
+        .ok()
+        .filter(|mode| *mode != ModelProxyMode::Inherit)
+}
+
+fn picker(current: &ProxyConfig, model: Option<ModelProxyMode>) -> List {
     let captured = ProxyConfig::capture_from_env().summary();
     let choices = MODES
         .iter()
@@ -163,13 +177,16 @@ fn picker(current: &ProxyConfig) -> List {
                 .marked(current.mode == *mode)
         })
         .collect();
-    List::new(
-        COMMAND,
-        tr(SMsg::ProxyPickerTitle {
-            current: &current.summary(),
-        }),
-        choices,
-    )
+    let mut title = tr(SMsg::ProxyPickerTitle {
+        current: &current.summary(),
+    })
+    .into_owned();
+    if let Some(mode) = model {
+        title.push_str(&tr(SMsg::ProxyPickerModel {
+            mode: mode.as_str(),
+        }));
+    }
+    List::new(COMMAND, title, choices)
 }
 
 fn save(path: &Path, next: &ProxyConfig) -> Result<(), String> {

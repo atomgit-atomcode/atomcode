@@ -1,6 +1,20 @@
 import type { MsgPart } from './toolRows';
 
+export interface TurnFile {
+  path: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export type TurnFiles =
+  | { status: 'measured'; files: TurnFile[] }
+  /** Measured, but too many files to list: only the totals were recorded. */
+  | { status: 'summarized'; count: number; additions: number; deletions: number; binary: number }
+  | { status: 'unavailable' };
+
 export interface TurnArtifact {
+  measured?: TurnFile;
   path: string;
   label: string;
 }
@@ -40,6 +54,9 @@ export function workspaceRelativePath(path: string, cwd?: string): string | null
 }
 
 interface ArtifactMessage {
+  turnId?: number;
+  ts?: number;
+  retainedHistory?: boolean;
   archiveArtifacts?: TurnArtifact[];
   role: 'user' | 'assistant' | 'system';
   parts: MsgPart[];
@@ -154,4 +171,39 @@ export function artifactsByAssistantIndex(messages: ArtifactMessage[]): Map<numb
   });
   flush();
   return result;
+}
+
+type RecordedTurn = { turn_id: number; started_at?: number; undone: boolean; file_changes?: TurnFiles };
+
+/** A live user input carries the server ID. A restored input may carry only
+ * its recorded start time. Never attribute a diff by prompt text or order. */
+export function filesByAssistantIndex(messages: ArtifactMessage[], turns: RecordedTurn[]) {
+  const result = new Map<number, TurnFiles>();
+  const ids = new Map<number, RecordedTurn>();
+  const times = new Map<number, RecordedTurn | undefined>();
+  for (const turn of turns) {
+    if (turn.undone) continue;
+    ids.set(turn.turn_id, turn);
+    if (turn.started_at != null) {
+      times.set(turn.started_at, times.has(turn.started_at) ? undefined : turn);
+    }
+  }
+  let files: TurnFiles | undefined;
+  messages.forEach((message, index) => {
+    if (message.role === 'user') {
+      const turn = message.turnId != null ? ids.get(message.turnId)
+        : message.ts != null ? times.get(message.ts) : undefined;
+      files = message.retainedHistory ? undefined : turn?.file_changes;
+    } else if (message.role === 'assistant' && files) {
+      result.set(index, files);
+    }
+  });
+  return result;
+}
+
+export function recordedArtifacts(files: TurnFiles | undefined, legacy: TurnArtifact[]): TurnArtifact[] {
+  // Keep successful tool links in non-Git workspaces. Only a measured
+  // empty diff can tell us there was no net change.
+  if (files?.status !== 'measured') return legacy;
+  return files.files.map(measured => ({ path: measured.path, label: basename(measured.path), measured }));
 }

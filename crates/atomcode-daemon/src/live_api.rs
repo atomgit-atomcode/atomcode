@@ -60,7 +60,7 @@ pub fn live_current_approval_mode() -> ApprovalMode {
     *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
+pub(crate) fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
     match mode {
         ApprovalMode::Plan => atomcode_coding::RuntimeMode::Plan,
         ApprovalMode::Auto => atomcode_coding::RuntimeMode::Auto,
@@ -174,6 +174,64 @@ pub fn live_set_working_dir(dir: std::path::PathBuf) {
                 project.recent_dirs.insert(0, dir.clone());
                 project.recent_dirs.truncate(5);
             }
+        }
+    }
+}
+
+/// Open `session` as a conversation of its own beside the terminal's.
+///
+/// With the terminal's runtime embedded, only the terminal's own session is
+/// shared with it: a WebUI that opens or starts **another** conversation gets a
+/// headless runtime for it, and the terminal stays where it is — so the two can
+/// run at once instead of taking turns with one runtime.
+///
+/// `None` when there is no embedded terminal or the terminal holds `session`
+/// (on screen or in a background slot): the caller keeps its usual path, which
+/// brings a held session to the terminal's front. Otherwise where the
+/// conversation now runs, or why it could not be opened.
+pub(crate) async fn open_beside_terminal(
+    state: &AppState,
+    session: &str,
+) -> Option<Result<(String, Option<String>), crate::native_live::LiveJoinError>> {
+    let terminal = crate::native_live::embedded_binding()?;
+    if terminal.session_id == session || crate::native_live::terminal_holds(session) {
+        return None;
+    }
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let open = |target: String, pending_copy| {
+        crate::native_live::ensure_headless_with_lease(
+            live_working_dir_for(Some(&target), &working_dir),
+            state.telemetry.clone(),
+            live_current_provider(),
+            native_runtime_mode(live_current_approval_mode()),
+            Some(target),
+            pending_copy,
+        )
+    };
+    // The session itself first: one this daemon already runs beside the
+    // terminal is joined under the same lock that started it, so a tab that
+    // opens it at the same moment cannot make it look taken.
+    let refused = match open(session.to_string(), None).await {
+        Ok(join) => return Some(Ok((join.binding.session_id, None))),
+        Err(refused) => refused,
+    };
+    // Refused because another atomcode holds it (a terminal window, VS Code):
+    // open a copy, as switching to such a session always did. Any other refusal
+    // (a provider that is gone, a session that cannot be read) is answered as
+    // it is — copying would leave a conversation on disk for nothing.
+    if !refused.session_in_use() {
+        return Some(Err(refused));
+    }
+    let mut copy = match crate::native_live::session_to_open_beside(session, &terminal.working_dir)
+    {
+        Ok(copy) if copy.forked_from.is_some() => copy,
+        Ok(_) | Err(_) => return Some(Err(refused)),
+    };
+    match open(copy.id.clone(), Some(&mut copy)).await {
+        Ok(join) => Some(Ok((join.binding.session_id, copy.forked_from))),
+        Err(error) => {
+            copy.discard_copy();
+            Some(Err(error))
         }
     }
 }
@@ -300,12 +358,18 @@ pub(crate) fn chat_runtime_config(
     working_dir: &Path,
     telemetry: Arc<Telemetry>,
 ) -> atomcode_coding::CodingRuntimeConfig {
+    // This configuration was just read, so its model proxy is the current one.
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
     let resolved = config.provider_config_for_selection(provider_name);
     let p = resolved.as_ref();
-    let (permission_rules, startup_warnings) =
+    let (permission_rules, mut startup_warnings) =
         atomcode_coding::config::permission_rules_from_config(&config.permissions);
+    // Only a model profile can state a compaction budget; a legacy provider
+    // entry has none.
+    let profile = config.models.get(provider_name);
+    startup_warnings.extend(profile.and_then(|m| m.effective_window_problem(provider_name)));
     atomcode_coding::CodingRuntimeConfig {
         require_approval_hook: false,
         startup_warnings,
@@ -315,6 +379,7 @@ pub(crate) fn chat_runtime_config(
             .compaction
             .stub_recent_budget
             .map(|limit| limit.get()),
+        compact_resume_policy: config.compaction.resume_policy.clone(),
         dirs: atomcode_coding::config::product_dirs_from_env(),
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
         base_url: p.and_then(|p| p.base_url.clone()).unwrap_or_default(),
@@ -338,6 +403,9 @@ pub(crate) fn chat_runtime_config(
         provider_name: provider_name.to_string(),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
+        effective_window: profile
+            .and_then(|m| m.compaction_budget())
+            .map(|value| value as u32),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
         mcp: true,
         telemetry: Some(telemetry),
@@ -474,6 +542,35 @@ impl ChatRuntimeEvents {
         }
     }
 }
+/// Bring the runtime to the mode chosen for this turn since it was admitted.
+/// Returns the choice the runtime refused, whose turn goes on in `applied`.
+async fn adopt_chosen_mode(
+    handle: &atomcode_coding::CodingRuntimeHandle,
+    changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>,
+    applied: &mut ApprovalMode,
+) -> Option<ApprovalMode> {
+    loop {
+        let chosen = *changes.borrow_and_update();
+        let mode = chosen.filter(|mode| mode != applied)?;
+        if let Err(error) = handle.set_mode(native_runtime_mode(mode)).await {
+            tracing::warn!("running turn kept its approval mode: {error}");
+            return Some(mode);
+        }
+        *applied = mode;
+    }
+}
+
+/// Resolves once the running turn is switched to Auto.
+async fn switched_to_auto(changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>) {
+    if changes
+        .wait_for(|mode| *mode == Some(ApprovalMode::Auto))
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Wait for a structured user-input answer. An interactive question waits for
 /// a human, so a configured `request_timeout` is honored as-is. `/chat` runs
 /// with `request_timeout = None`, though: waiting unbounded there would let an
@@ -662,6 +759,11 @@ pub(crate) async fn run_chat_turn_v2(
         text: user_text,
         images: user_images,
     };
+    // The mode can be switched while the runtime is starting. What was chosen
+    // before the bind is applied here; after it, `set_running_mode` does it.
+    let mut mode_changes = active_chats.mode_changes(&operation_id).await;
+    let mut applied_mode = approval_mode;
+    adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
     if let Err(error) = handle.submit(input).await {
         send_chat_runtime_error(&runtime_event_tx, format!("发送用户消息失败：{error}"));
         return;
@@ -670,6 +772,7 @@ pub(crate) async fn run_chat_turn_v2(
     active_chats
         .bind_runtime(&operation_id, &session_id, handle.clone())
         .await;
+    let refused_mode = adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
 
     let mut events = ChatRuntimeEvents {
         source: events,
@@ -712,6 +815,10 @@ pub(crate) async fn run_chat_turn_v2(
                     continue;
                 };
                 let explicit = request.payload["requires_explicit_approval"] == true;
+                let approval_mode = mode_changes
+                    .borrow()
+                    .filter(|mode| Some(*mode) != refused_mode)
+                    .unwrap_or(applied_mode);
                 let responder = perm_rx.as_mut().filter(|_| explicit || crate::approval_mode_requires_responder(approval_mode));
                 if responder.is_some() {
                     permission_routes.pending_call(&session_id, Some(&approval.call_id));
@@ -746,6 +853,11 @@ pub(crate) async fn run_chat_turn_v2(
                             }
                             PermissionDecision::Deny.into()
                         } => answer,
+                        // Auto would not have asked this. What needs the
+                        // person's own word is still theirs to answer.
+                        _ = switched_to_auto(&mut mode_changes), if !explicit => {
+                            PermissionDecision::AllowOnce.into()
+                        }
                     },
                 };
                 permission_routes.pending_call(&session_id, None);
@@ -907,7 +1019,14 @@ pub(crate) enum LiveWireEvent {
     ContextCompacting {
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utilization: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<String>,
+        /// Someone stopped it: not a failure, and the history is as it was.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
@@ -941,6 +1060,10 @@ pub(crate) enum LiveWireEvent {
         goal: Option<LiveGoalSnapshot>,
         #[serde(skip_serializing_if = "Option::is_none")]
         loop_progress: Option<atomcode_coding::LoopProgress>,
+        /// With a terminal embedded: `"here"` when this is the session it
+        /// shows, `"beside"` when the session runs next to it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terminal: Option<&'static str>,
     },
     #[serde(rename = "provider_selection_pending")]
     ProviderSelectionPending {
@@ -1103,8 +1226,34 @@ pub(crate) enum LiveWireEvent {
         inputs: Vec<atomcode_kernel::event::SteeredInput>,
         client_input_ids: Vec<Option<String>>,
     },
+    /// What waits to run after the current turn (issue #1909), from every front
+    /// end. The whole list, oldest first; each is acted on by its
+    /// `client_input_id` (`/live/queue/action`).
+    /// `removed` names the ones just deleted (from any tab or front end): a
+    /// deletion is never answered, so this is how the tab that queued one lets
+    /// go of its words. The list is also the end of a batch of
+    /// `queue_withdrawn`: the runtime lists the queue after handing back.
+    #[serde(rename = "queue_changed")]
+    QueueChanged {
+        items: Vec<LiveQueuedItem>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+    },
+    /// A message this browser queued was handed back (the turn before it was
+    /// stopped or failed): put it back in the composer.
+    #[serde(rename = "queue_withdrawn")]
+    QueueWithdrawn {
+        client_input_id: String,
+        text: String,
+        images: Vec<crate::ImageData>,
+    },
     #[serde(rename = "session_switched")]
-    SessionSwitched { session_id: String },
+    SessionSwitched {
+        session_id: String,
+        /// The session left behind keeps its runtime, and with it its queue.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        handed_over: bool,
+    },
     /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
     /// tab only updates its title when IT is viewing that session — the live
     /// broadcast reaches every subscribed tab, so an unscoped update would flip
@@ -1132,6 +1281,13 @@ pub(crate) enum LiveWireEvent {
     },
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct LiveQueuedItem {
+    pub client_input_id: String,
+    pub text: String,
+    pub images: usize,
+}
+
 #[derive(Default)]
 struct NativeLiveWireProjector {
     working_dir: Option<std::path::PathBuf>,
@@ -1141,6 +1297,25 @@ struct NativeLiveWireProjector {
 }
 
 impl NativeLiveWireProjector {
+    fn project_observation(
+        &mut self,
+        observation: crate::live_hub::LiveObservation,
+    ) -> Option<LiveWireEvent> {
+        let mut wire = self.project(observation.event)?;
+        if let LiveWireEvent::SessionSwitched { handed_over, .. } = &mut wire {
+            *handed_over = observation.handed_over;
+        }
+        if let LiveWireEvent::ContextCompacting {
+            active: true,
+            elapsed_ms,
+            ..
+        } = &mut wire
+        {
+            *elapsed_ms = Some(observation.observed_at.elapsed().as_millis() as u64);
+        }
+        Some(wire)
+    }
+
     fn project(&mut self, event: crate::live_hub::LiveViewEvent) -> Option<LiveWireEvent> {
         use atomcode_capabilities::tools::{
             request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
@@ -1151,10 +1326,20 @@ impl NativeLiveWireProjector {
         // Runtime owns compaction lifecycle and normalizes the raw kernel
         // events before drivers see them. Read its actual production seam.
         match &event {
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { .. }) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { trigger }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: true,
+                    elapsed_ms: None,
+                    utilization: match trigger {
+                        atomcode_kernel::message::CompactTrigger::Auto { utilization }
+                            if *utilization > 0.0 =>
+                        {
+                            Some(*utilization)
+                        }
+                        _ => None,
+                    },
                     diagnostic: None,
+                    stopped: false,
                 })
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1163,7 +1348,10 @@ impl NativeLiveWireProjector {
                 if let Some(message) = outcome.diagnostic_message() {
                     return Some(LiveWireEvent::ContextCompacting {
                         active: false,
+                        elapsed_ms: None,
+                        utilization: None,
                         diagnostic: Some(message),
+                        stopped: false,
                     });
                 }
                 if outcome.committed {
@@ -1181,7 +1369,10 @@ impl NativeLiveWireProjector {
                 }
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
+                    stopped: false,
                 });
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1189,7 +1380,21 @@ impl NativeLiveWireProjector {
             }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
+                    stopped: false,
+                })
+            }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
+                completion: CompactionCompletion::Failed { error, .. },
+            }) if error.is_stopped() => {
+                return Some(LiveWireEvent::ContextCompacting {
+                    active: false,
+                    elapsed_ms: None,
+                    utilization: None,
+                    diagnostic: None,
+                    stopped: true,
                 })
             }
             _ => {}
@@ -1215,6 +1420,35 @@ impl NativeLiveWireProjector {
                     .collect(),
                 client_input_id,
                 turn_id,
+            },
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items, removed }) => {
+                LiveWireEvent::QueueChanged {
+                    removed,
+                    items: items
+                        .into_iter()
+                        .map(|item| LiveQueuedItem {
+                            client_input_id: item.receipt,
+                            text: item.text,
+                            images: item.images,
+                        })
+                        .collect(),
+                }
+            }
+            crate::live_hub::LiveViewEvent::QueueWithdrawn {
+                client_input_id,
+                input,
+            } => LiveWireEvent::QueueWithdrawn {
+                client_input_id,
+                text: input.text,
+                images: input
+                    .images
+                    .into_iter()
+                    .map(|image| crate::ImageData {
+                        media_type: image.media_type,
+                        data: image.data,
+                        missing: false,
+                    })
+                    .collect(),
             },
             crate::live_hub::LiveViewEvent::Steered {
                 count,
@@ -1293,7 +1527,9 @@ impl NativeLiveWireProjector {
                     total: (meta.tokens.prompt + meta.tokens.completion) as usize,
                 },
                 Kernel::Error { message, .. } => LiveWireEvent::Error { message },
-                Kernel::Warning(message) => LiveWireEvent::Warning { message },
+                Kernel::Warning(message) | Kernel::Hint(message) => {
+                    LiveWireEvent::Warning { message }
+                }
                 Kernel::ProviderRetry {
                     attempt,
                     max_attempts,
@@ -1517,7 +1753,10 @@ impl NativeLiveWireProjector {
                 self.session_id = session_id.clone();
                 self.working_dir = Some(changed.working_dir);
                 self.summary_count = None;
-                LiveWireEvent::SessionSwitched { session_id }
+                LiveWireEvent::SessionSwitched {
+                    session_id,
+                    handed_over: false,
+                }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::WorkingDirectoryChanged(
                 working_dir,
@@ -1885,7 +2124,7 @@ pub(crate) async fn live_stream(
             .ok()
             .map(|events| crate::tool_images::from_events(&join.snapshot, &events))
             .unwrap_or_default();
-        for (index, ((info, (seq, pinned)), raw)) in snapshot_messages
+        for (index, ((info, source), raw)) in snapshot_messages
             .iter_mut()
             .zip(sources)
             .zip(&join.snapshot.messages)
@@ -1896,8 +2135,7 @@ pub(crate) async fn live_stream(
             {
                 result.images = images.clone();
             }
-            info.source_seq = seq;
-            info.task_spec_pinned = pinned;
+            info.attach_user_source(source);
             crate::attach_native_display_images(
                 info,
                 &display_manager,
@@ -1960,6 +2198,13 @@ pub(crate) async fn live_stream(
             working_dir: snapshot_wd.to_string_lossy().to_string(),
             goal: initial_goal.as_ref().map(goal_snapshot),
             loop_progress: join.loop_progress.clone(),
+            terminal: crate::native_live::embedded_binding().map(|terminal| {
+                if terminal.session_id == join.binding.session_id {
+                    "here"
+                } else {
+                    "beside"
+                }
+            }),
         },
     ));
     if let Some(current) = join.pending_turn_model.clone() {
@@ -1986,8 +2231,35 @@ pub(crate) async fn live_stream(
             let _ = tx.send((projector.session_id.clone(), w));
         }
     }
+    // Ahead of the replay: the list of what still waits closes a hand-back.
+    let handed_back = !join.withdrawn.is_empty();
+    for (client_input_id, input) in join.withdrawn {
+        if let Some(wire) = projector.project(crate::live_hub::LiveViewEvent::QueueWithdrawn {
+            client_input_id,
+            input,
+        }) {
+            let _ = tx.send((projector.session_id.clone(), wire));
+        }
+    }
+    let queue_listed = join.replay.iter().any(|observation| {
+        matches!(
+            observation.event,
+            crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::QueueChanged { .. }
+            )
+        )
+    });
+    if handed_back && !queue_listed {
+        let _ = tx.send((
+            projector.session_id.clone(),
+            LiveWireEvent::QueueChanged {
+                items: Vec::new(),
+                removed: Vec::new(),
+            },
+        ));
+    }
     for observation in join.replay {
-        if let Some(mut wire) = projector.project(observation.event) {
+        if let Some(mut wire) = projector.project_observation(observation) {
             if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
                 *transition = None;
             }
@@ -1998,9 +2270,15 @@ pub(crate) async fn live_stream(
     let mut rx = join.receiver;
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            // Gone with the page, not with the session's next event: an idle
+            // session has none, and would count as watched ever after.
+            let observed = tokio::select! {
+                _ = tx.closed() => break,
+                observed = rx.recv() => observed,
+            };
+            match observed {
                 Ok(observation) if observation.binding_id == binding_id => {
-                    if let Some(w) = projector.project(observation.event) {
+                    if let Some(w) = projector.project_observation(observation) {
                         let scoped = (projector.session_id.clone(), w);
                         if tx.send(scoped).is_err() {
                             break;
@@ -2051,9 +2329,51 @@ pub(crate) struct LiveMessageReq {
     /// 调用方的当前 session_id。
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Queue it to run after the current turn instead of steering it in
+    /// (issue #1909). With no turn running it starts one, like any message.
+    #[serde(default)]
+    pub queue: bool,
 }
 
 /// Apply the shared daemon image-preprocessing policy to one user caption.
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveQueueActionReq {
+    pub client_input_id: String,
+    /// `steer` (引导: hand it to the running turn now) or `remove`.
+    pub action: String,
+    /// The session it is queued in. Without it, the one a request naming none
+    /// is about — the terminal's, when one is embedded.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// POST /live/queue/action — 引导 or remove one queued message (issue #1909).
+/// `applied: false` when it was not queued any more: it already started, or
+/// another tab acted on it first.
+pub(crate) async fn live_queue_action(
+    State(_state): State<AppState>,
+    Json(req): Json<LiveQueueActionReq>,
+) -> impl IntoResponse {
+    let action = match req.action.as_str() {
+        "steer" => atomcode_coding::QueuedAction::Steer,
+        "remove" => atomcode_coding::QueuedAction::Remove,
+        other => {
+            return Json(serde_json::json!({
+                "applied": false,
+                "error": format!("unknown queue action: {other}"),
+            }))
+        }
+    };
+    let session = parse_session_id(req.session_id);
+    match crate::native_live::queued_action(session.as_deref(), req.client_input_id, action).await {
+        Ok(applied) => Json(serde_json::json!({ "applied": applied })),
+        Err(error) => Json(serde_json::json!({
+            "applied": false,
+            "error": format!("{error:?}"),
+        })),
+    }
+}
 ///
 /// Build the runtime input for a pasted image and report the matching UI notice.
 /// Native vision and unconfigured VL paths preserve the original image bytes; successful
@@ -2128,8 +2448,16 @@ pub(crate) async fn preprocess_image_input(
         match tokio::task::spawn_blocking(move || factory.build(&coding_cfg, sid.as_deref())).await
         {
             Ok(Ok(p)) => p,
-            _ => {
-                let reason = format!("VL provider '{vl_name}' build failed");
+            failure => {
+                use atomcode_coding::ProviderBuildError;
+                let detail = match failure {
+                    Ok(Err(ProviderBuildError::SourceBuildGatewayUnsupported { .. })) => {
+                        "this build cannot authenticate with the gateway"
+                    }
+                    Ok(Err(ProviderBuildError::Authentication(_))) => "authentication failed",
+                    _ => "provider setup failed",
+                };
+                let reason = format!("VL '{vl_model}': {detail}");
                 return (
                     atomcode_coding::UserInput {
                         text: fold_vl_failure(message),
@@ -2175,6 +2503,10 @@ pub(crate) async fn preprocess_image_input(
     }
 }
 
+// /chat (SSE error) and /live/message (rejected receipt) report the same
+// pre-submit failure. No conversation entry, sidecar or tool run on rejection.
+const IMAGE_REJECTED: &str = "Image input rejected: ";
+
 pub(crate) async fn preprocess_image_caption(
     config: &Config,
     supports_vision: bool,
@@ -2183,8 +2515,26 @@ pub(crate) async fn preprocess_image_caption(
     session_id: Option<&str>,
     message: &str,
     images: &[ImageContent],
-) -> String {
-    preprocess_image_input(
+) -> anyhow::Result<String> {
+    use atomcode_config::vision_preprocessor::{
+        vision_preprocessor_status, VisionPreprocessorStatus,
+    };
+    if images.is_empty() || supports_vision {
+        return Ok(message.to_owned());
+    }
+    match vision_preprocessor_status(config) {
+        VisionPreprocessorStatus::Resolved => {}
+        VisionPreprocessorStatus::Unconfigured => {
+            anyhow::bail!("{IMAGE_REJECTED}no vision model configured")
+        }
+        VisionPreprocessorStatus::Unresolvable => {
+            anyhow::bail!("{IMAGE_REJECTED}vision model not found")
+        }
+        VisionPreprocessorStatus::Unsupported => {
+            anyhow::bail!("{IMAGE_REJECTED}selected vision model does not accept images")
+        }
+    }
+    let (input, notice) = preprocess_image_input(
         config,
         supports_vision,
         working_dir,
@@ -2193,9 +2543,11 @@ pub(crate) async fn preprocess_image_caption(
         message,
         images,
     )
-    .await
-    .0
-    .text
+    .await;
+    if let Some(atomcode_coding::VisionNotice::Failed { reason }) = notice {
+        anyhow::bail!("{IMAGE_REJECTED}{reason}");
+    }
+    Ok(input.text)
 }
 
 /// Fold the `[图片识别失败]` marker into a caption (VL build/stream failure). The
@@ -2257,7 +2609,7 @@ fn stash_vl_display_images(
 
 /// 对 live 输入做视觉预处理：主模型不支持视觉时，用 VL 模型把图片转文字拼进 caption
 /// （原图始终保留在 MultiPart 里用于缩略图渲染）。与 `/chat` 路径共享
-/// [`preprocess_image_caption`]；任何 config/provider 加载失败都降级为原文，不阻断发送。
+/// [`preprocess_image_caption`]；无法确认图片可读时，在提交前拒绝本次发送。
 /// `provider_name` 为本轮已解析的 selection id；显式能力覆盖优先，Auto
 /// 才回退到模型名启发式判断。
 async fn preprocess_live_caption(
@@ -2267,20 +2619,20 @@ async fn preprocess_live_caption(
     session_id: Option<&str>,
     working_dir: &std::path::Path,
     telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>,
-) -> String {
+) -> anyhow::Result<String> {
     if images.is_empty() {
-        return message.to_string();
+        return Ok(message.to_string());
     }
     let config = match Config::load(&Config::default_path()) {
         Ok(c) => c,
-        Err(_) => return message.to_string(),
+        Err(_) => anyhow::bail!("{IMAGE_REJECTED}cannot read configuration"),
     };
     // The resolved model capability decides whether preprocessing is needed; the
     // one-off VL request rides `session_id` onto the same upstream account.
     let name = resolve_provider_name(&config, provider_name);
     let supports_vision = match config.provider_config_for_selection(&name) {
         Some(pc) => pc.accepts_images(),
-        None => return message.to_string(),
+        None => anyhow::bail!("{IMAGE_REJECTED}model not found"),
     };
     preprocess_image_caption(
         &config,
@@ -2418,7 +2770,7 @@ pub(crate) async fn live_message(
         .as_ref()
         .map(|model| model.provider.as_str())
         .unwrap_or(&provider_name);
-    let runtime_text = preprocess_live_caption(
+    let runtime_text = match preprocess_live_caption(
         &req.message,
         &original_images,
         Some(input_provider),
@@ -2426,7 +2778,15 @@ pub(crate) async fn live_message(
         &join.binding.working_dir,
         state.telemetry.clone(),
     )
-    .await;
+    .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            return Json(serde_json::json!({
+                "accepted": false, "error": error.to_string(), "provider_change_applied": provider_change_applied,
+            }))
+        }
+    };
     // VL preprocessing produced a caption ⇒ the runtime strips the image from the
     // conversation (it must never re-enter model context — see estimate_tokens). Stash the
     // originals in the display-only sidecar so a page refresh re-attaches the thumbnail.
@@ -2437,14 +2797,28 @@ pub(crate) async fn live_message(
         &original_images,
     );
     let (runtime_input, echo_input) = split_live_inputs(req.message, original_images, runtime_text);
-    match crate::native_live::submit_confirmed_with_echo(
-        &submission_binding,
-        runtime_input,
-        echo_input,
-        req.client_input_id,
-    )
-    .await
-    {
+    let submitted = if req.queue {
+        // A queued message is answered later under its receipt, so it needs one.
+        let client_input_id = req
+            .client_input_id
+            .unwrap_or_else(|| format!("web-queue-{}", uuid::Uuid::new_v4()));
+        crate::native_live::enqueue_confirmed_with_echo(
+            &submission_binding,
+            runtime_input,
+            echo_input,
+            client_input_id,
+        )
+        .await
+    } else {
+        crate::native_live::submit_confirmed_with_echo(
+            &submission_binding,
+            runtime_input,
+            echo_input,
+            req.client_input_id,
+        )
+        .await
+    };
+    match submitted {
         Ok(atomcode_coding::SubmitReceipt::Started {
             generation,
             turn_id,
@@ -2463,6 +2837,18 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "steered",
+            "binding_id": submission_binding.receipt_id(),
+            "generation": generation,
+            "turn_id": turn_id,
+            "provider": provider_name,
+            "provider_change_applied": provider_change_applied,
+        })),
+        Ok(atomcode_coding::SubmitReceipt::Queued {
+            generation,
+            turn_id,
+        }) => Json(serde_json::json!({
+            "accepted": true,
+            "disposition": "queued",
             "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,
@@ -2703,10 +3089,30 @@ pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveSwitchSessionReq {
     pub session_id: String,
+    /// Whether the embedded terminal goes along. Absent: it stays, unless it
+    /// holds the session itself.
+    #[serde(default)]
+    pub follow: Option<TerminalFollow>,
 }
 
-/// POST /live/switch_session — webui 切到「已存在」的会话时广播会话切换，
-/// 让同进程 sync 模式的 TUI 跟随加载该会话（含历史）。
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalFollow {
+    /// The page shows the terminal's session and navigates: the terminal goes
+    /// along unless that would disturb the session's own runtime or viewers.
+    WhenFree,
+    /// The person asked for this session in the terminal.
+    Now,
+}
+
+/// POST /live/switch_session — webui 切到「已存在」的会话。
+///
+/// 页面开着同步（`follow`）时 TUI 一起切过去，原来在跑的任务转到 TUI 后台。
+/// 否则内嵌 TUI 只共享它自己持有的会话（前台或后台槽位）：切到这些会话时 TUI
+/// 跟随；切到其他会话则在旁边另起运行时，TUI 不动。
+///
+/// `moved_from` 是被导航的运行时原来所在的会话：只有订阅着它的事件流会收到
+/// `session_switched`。为空表示没有运行时被导航，页面须自行改订目标会话的流。
 ///
 /// 目标会话在当前 live binding 的 project bucket 内精确定位，并在
 /// legacy 收敛后将同一 lease 交给 CodingRuntime。无绑定 runtime 时明确
@@ -2715,8 +3121,49 @@ pub(crate) async fn live_switch_session_endpoint(
     State(state): State<AppState>,
     Json(req): Json<LiveSwitchSessionReq>,
 ) -> impl IntoResponse {
-    match crate::native_live::resume_or_fork_session(req.session_id).await {
+    let before = crate::native_live::binding()
+        .ok()
+        .map(|binding| binding.session_id);
+    let moved = match req.follow {
+        Some(follow) => {
+            crate::native_live::move_terminal_to(
+                req.session_id.clone(),
+                follow == TerminalFollow::Now,
+            )
+            .await
+        }
+        None => Ok(None),
+    };
+    // Without a page that follows it, a terminal shares only its own session:
+    // another one is opened beside it rather than navigating the terminal away
+    // from what it is doing. The daemon's project view stays the terminal's, too.
+    let beside = match &moved {
+        Ok(None) => open_beside_terminal(&state, &req.session_id).await,
+        _ => None,
+    };
+    if let Some(opened) = beside {
+        return Json(match opened {
+            Ok((session_id, forked_from)) => serde_json::json!({
+                "ok": true,
+                "session_id": session_id,
+                "forked_from": forked_from,
+                "moved_from": null,
+            }),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "active_turn": false,
+                "error": format!("session switch rejected: {error}"),
+            }),
+        });
+    }
+    let resumed = match moved {
+        Ok(Some(resumed)) => Ok(resumed),
+        Ok(None) => crate::native_live::resume_or_fork_session(req.session_id).await,
+        Err(error) => Err(error),
+    };
+    match resumed {
         Ok(resumed) => {
+            let moved_from = before.filter(|id| resumed.changed.session_id.as_ref() != Some(id));
             crate::update_project_state(
                 &mut *state.project.write().await,
                 &resumed.changed.working_dir,
@@ -2727,6 +3174,7 @@ pub(crate) async fn live_switch_session_endpoint(
                 "ok": true,
                 "session_id": resumed.changed.session_id,
                 "forked_from": resumed.forked_from,
+                "moved_from": moved_from,
             }))
         }
         Err(error) => {
@@ -2848,6 +3296,10 @@ pub(crate) async fn live_provider(
 pub(crate) struct LiveModeReq {
     /// "build" | "accept_edits" | "bypass" | "plan"
     pub mode: ApprovalMode,
+    /// The session whose mode this is. Named, it is that session's alone; left
+    /// out, it is the live view's — the terminal's when one shares its own.
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub independent: bool,
     #[serde(default)]
@@ -2858,6 +3310,10 @@ pub(crate) struct LiveModeReq {
     pub previous_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub running: bool,
+    /// Sessions of this client with a `/chat` turn in flight, to switch as well.
+    /// Named rather than implied: another window's turn is not this one's.
+    #[serde(default)]
+    pub running_sessions: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -2868,15 +3324,103 @@ pub(crate) struct ApprovalModeResp {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<atomcode_config::mode_models::ModeSelection>,
+    /// Those of `running_sessions` whose turn could not be switched and goes on
+    /// in the mode it had (Plan can be bound to another model, and the model of
+    /// a running turn cannot change).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_unchanged: Vec<String>,
 }
 
-pub(crate) async fn approval_mode_get() -> impl IntoResponse {
+#[derive(serde::Deserialize)]
+pub(crate) struct ApprovalModeQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+pub(crate) async fn approval_mode_get(
+    axum::extract::Query(query): axum::extract::Query<ApprovalModeQuery>,
+) -> impl IntoResponse {
+    let mode = match mode_scope(query.session_id) {
+        Some(session) => crate::native_live::current_mode_of(&session),
+        None => crate::native_live::current_mode(),
+    };
     Json(ApprovalModeResp {
         ok: true,
-        mode: crate::native_live::current_mode().unwrap_or_else(live_current_approval_mode),
+        mode: mode.unwrap_or_else(live_current_approval_mode),
         error: None,
         selection: None,
+        running_unchanged: Vec::new(),
     })
+}
+
+/// The session a mode request is scoped to, or `None` for the live view's.
+///
+/// A named session is that session — except the terminal's own, which is the
+/// live view a request that names none already reaches, so the TUI and the
+/// shared tab keep one mode between them, as before.
+fn mode_scope(session_id: Option<String>) -> Option<String> {
+    let session = parse_session_id(session_id)?;
+    match crate::native_live::embedded_binding() {
+        Some(terminal) if terminal.session_id == session => None,
+        _ => Some(session),
+    }
+}
+
+// An unbound session can become bound while startup waits for the runtime
+// lock. Joining a stream's runtime does not change its mode.
+async fn set_mode_or_start<F>(
+    set: impl Fn() -> F,
+    start: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), crate::live_hub::HubError>>,
+{
+    match set().await {
+        Err(crate::live_hub::HubError::Unbound) => {
+            start.await?;
+            set().await.map_err(|error| format!("{error:?}"))
+        }
+        result => result.map_err(|error| format!("{error:?}")),
+    }
+}
+
+/// Set the mode of one session and of no other.
+///
+/// The session's runtime is started for it when it has none yet: a WebUI tab
+/// opens a conversation before it sends anything, and a mode chosen then must
+/// be the one its first turn runs under — not land on the terminal's runtime
+/// for want of a runtime of its own.
+async fn apply_session_mode(
+    state: &AppState,
+    session: String,
+    mode: ApprovalMode,
+) -> Result<ApprovalMode, String> {
+    set_mode_or_start(
+        || crate::native_live::set_mode_in(&session, native_runtime_mode(mode)),
+        async {
+            let working_dir = state.project.read().await.working_dir.clone();
+            crate::native_live::ensure_headless_runtime(
+                live_working_dir_for(Some(&session), &working_dir),
+                state.telemetry.clone(),
+                live_current_provider(),
+                native_runtime_mode(mode),
+                Some(session.clone()),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        },
+    )
+    .await?;
+    // With no terminal sharing, the daemon's mode is the default the next
+    // conversation starts under, and the last one chosen is what the person
+    // expects there. With one sharing it is the terminal's, and stays so.
+    if crate::native_live::embedded_binding().is_none() {
+        *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+    // The runtime acknowledged `SetMode`; its observation reaches the session's
+    // view a moment later, so the view is not the answer yet.
+    Ok(mode)
 }
 async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     match crate::native_live::binding() {
@@ -2889,7 +3433,8 @@ async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     live_set_mode(mode);
     Ok(())
 }
-async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
+async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeResp {
+    let scope = mode_scope(req.session_id.clone());
     let selected = (|| -> Result<_, String> {
         if !req.independent || req.previous_mode == Some(req.mode) {
             return Ok(None);
@@ -2930,19 +3475,37 @@ async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
             mode: live_current_approval_mode(),
             error: Some(error),
             selection: None,
+            running_unchanged: Vec::new(),
         },
-        Ok(selection) => match apply_live_mode(req.mode).await {
-            Ok(()) => {
+        Ok(selection) => match match scope.clone() {
+            Some(session) => apply_session_mode(state, session, req.mode).await,
+            None => apply_live_mode(req.mode)
+                .await
+                .map(|()| live_current_approval_mode()),
+        } {
+            Ok(mode) => {
                 let selection = if req.independent {
                     selection
                 } else {
-                    crate::native_live::model_selection().await.ok()
+                    match scope.as_deref() {
+                        Some(session) => crate::native_live::model_selection_of(session).await,
+                        None => crate::native_live::model_selection().await,
+                    }
+                    .ok()
                 };
+                let mut running_unchanged = Vec::new();
+                for session in req.running_sessions {
+                    if let Err(error) = state.active_chats.set_running_mode(&session, mode).await {
+                        tracing::warn!("running turn kept its approval mode: {error}");
+                        running_unchanged.push(session);
+                    }
+                }
                 ApprovalModeResp {
                     ok: true,
-                    mode: live_current_approval_mode(),
+                    mode,
                     error: None,
                     selection,
+                    running_unchanged,
                 }
             }
             Err(error) => ApprovalModeResp {
@@ -2950,15 +3513,22 @@ async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
                 mode: live_current_approval_mode(),
                 error: Some(error),
                 selection: None,
+                running_unchanged: Vec::new(),
             },
         },
     }
 }
-pub(crate) async fn approval_mode_set(Json(req): Json<LiveModeReq>) -> impl IntoResponse {
-    Json(apply_mode_request(req).await)
+pub(crate) async fn approval_mode_set(
+    State(state): State<AppState>,
+    Json(req): Json<LiveModeReq>,
+) -> impl IntoResponse {
+    Json(apply_mode_request(&state, req).await)
 }
-pub(crate) async fn live_mode(Json(req): Json<LiveModeReq>) -> impl IntoResponse {
-    Json(apply_mode_request(req).await)
+pub(crate) async fn live_mode(
+    State(state): State<AppState>,
+    Json(req): Json<LiveModeReq>,
+) -> impl IntoResponse {
+    Json(apply_mode_request(&state, req).await)
 }
 
 #[derive(serde::Deserialize)]
@@ -3351,6 +3921,10 @@ pub(crate) async fn live_user_input(
 pub(crate) struct PolicyInterventionResolutionReq {
     pub intervention_id: u64,
     pub action: atomcode_kernel::event::PolicyRecoveryAction,
+    /// The conversation that raised it. Without one, the session a request
+    /// naming none is about (the terminal's, when one is embedded).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Resolve a pending security intervention without creating model input.
@@ -3358,7 +3932,20 @@ pub(crate) async fn live_policy_intervention_resolution(
     State(_state): State<AppState>,
     Json(req): Json<PolicyInterventionResolutionReq>,
 ) -> impl IntoResponse {
-    match crate::native_live::resolve_policy_intervention(req.intervention_id, req.action).await {
+    let resolved = match parse_session_id(req.session_id) {
+        Some(session) => {
+            crate::native_live::resolve_policy_intervention_in(
+                &session,
+                req.intervention_id,
+                req.action,
+            )
+            .await
+        }
+        None => {
+            crate::native_live::resolve_policy_intervention(req.intervention_id, req.action).await
+        }
+    };
+    match resolved {
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
@@ -3411,31 +3998,36 @@ pub(crate) async fn live_goal_start(
         return Json(serde_json::json!({"accepted": false, "error": "goal condition is empty"}));
     }
     let sid = parse_session_id(req.session_id);
-    let binding = if let Some(binding) = crate::native_live::embedded_binding() {
-        // Keep unscoped mobile requests on the existing TUI command path.
-        // A named request must keep its generation through command execution.
-        if sid.is_none() {
-            let command = format!("/goal {condition}");
-            let accepted = crate::native_live::send_remote_command(command);
-            return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+    let binding = match crate::native_live::embedded_binding() {
+        // A goal for the embedded session (or an unscoped one, which means the
+        // current session) stays on the TUI command path.
+        Some(binding) if sid.as_deref().is_none_or(|id| id == binding.session_id) => {
+            if sid.is_none() {
+                let command = format!("/goal {condition}");
+                let accepted = crate::native_live::send_remote_command(command);
+                return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+            }
+            binding
         }
-        binding
-    } else {
-        let working_dir = { state.project.read().await.working_dir.clone() };
-        // A request that names a session is served from that session's own
-        // directory, not from the daemon's current one — `ensure_headless_runtime`
-        // then resolves the session's isolated directory on top of it.
-        match crate::native_live::ensure_headless_runtime(
-            live_working_dir_for(sid.as_deref(), &working_dir),
-            state.telemetry.clone(),
-            live_current_provider(),
-            native_runtime_mode(live_current_approval_mode()),
-            sid.clone(),
-        )
-        .await
-        {
-            Ok(join) => join.binding,
-            Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+        // A goal for another session is that session's own headless runtime,
+        // just like its messages: it must not land on the terminal's runtime.
+        _ => {
+            let working_dir = { state.project.read().await.working_dir.clone() };
+            // A request that names a session is served from that session's own
+            // directory, not from the daemon's current one — `ensure_headless_runtime`
+            // then resolves the session's isolated directory on top of it.
+            match crate::native_live::ensure_headless_runtime(
+                live_working_dir_for(sid.as_deref(), &working_dir),
+                state.telemetry.clone(),
+                live_current_provider(),
+                native_runtime_mode(live_current_approval_mode()),
+                sid.clone(),
+            )
+            .await
+            {
+                Ok(join) => join.binding,
+                Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+            }
         }
     };
     if sid.as_ref().is_some_and(|id| id != &binding.session_id) {
@@ -3629,6 +4221,45 @@ mod tests {
         assert_eq!(json["id"], "picture-call");
     }
 
+    /// Issue #1909: the queue reaches the browser with the receipts deleted
+    /// from it, so the tab that queued one lets go of its words, and each
+    /// handed-back message with what to restore.
+    #[test]
+    fn the_queue_crosses_the_live_wire_with_what_was_deleted() {
+        let mut projector = NativeLiveWireProjector::default();
+        let wire = |projector: &mut NativeLiveWireProjector, event| {
+            serde_json::to_value(projector.project(event).unwrap()).unwrap()
+        };
+        let json = wire(
+            &mut projector,
+            crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::QueueChanged {
+                    items: vec![atomcode_coding::QueuedPreview {
+                        receipt: "web-2".into(),
+                        text: "then this".into(),
+                        images: 1,
+                    }],
+                    removed: vec!["web-1".into()],
+                },
+            ),
+        );
+        assert_eq!(json["type"], "queue_changed");
+        assert_eq!(json["items"][0]["client_input_id"], "web-2");
+        assert_eq!(json["items"][0]["images"], 1);
+        assert_eq!(json["removed"], serde_json::json!(["web-1"]));
+
+        let json = wire(
+            &mut projector,
+            crate::live_hub::LiveViewEvent::QueueWithdrawn {
+                client_input_id: "web-2".into(),
+                input: atomcode_coding::UserInput::from("then this"),
+            },
+        );
+        assert_eq!(json["type"], "queue_withdrawn");
+        assert_eq!(json["client_input_id"], "web-2");
+        assert_eq!(json["text"], "then this");
+    }
+
     /// An `edit_file` result carries its `+N -M` on the wire; a failed edit and
     /// another tool printing the same diff do not.
     #[test]
@@ -3739,7 +4370,9 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert_eq!(serde_json::to_value(start).unwrap()["active"], true);
+        let wire = serde_json::to_value(start).unwrap();
+        assert_eq!(wire["active"], true);
+        assert!((wire["utilization"].as_f64().unwrap() - 0.9).abs() < 0.001);
         let done = projector
             .project(crate::live_hub::LiveViewEvent::Runtime(
                 CodingRuntimeEvent::CompactionFinished {
@@ -3847,6 +4480,7 @@ mod tests {
     fn missing_user_msg() -> crate::MessageInfo {
         crate::MessageInfo {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: "user".into(),
             content: "识别一下".into(),
@@ -4120,11 +4754,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mode_request_applies_plan_after_joining_a_stream_started_in_build() {
+        use crate::live_hub::HubError;
+        use atomcode_coding::RuntimeMode;
+        let mode = std::cell::Cell::new(None);
+        set_mode_or_start(
+            || async {
+                mode.get().ok_or(HubError::Unbound)?;
+                mode.set(Some(RuntimeMode::Plan));
+                Ok(())
+            },
+            async {
+                // The stream won the startup lock before ensure could start Plan.
+                assert_eq!(mode.get(), None);
+                mode.set(Some(RuntimeMode::Build));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode.get(), Some(RuntimeMode::Plan));
+    }
+
+    #[tokio::test]
     async fn approval_mode_get_returns_current_runtime_mode() {
         let _mode_guard = ScopedApprovalModeForTest::new();
         live_set_mode(ApprovalMode::Auto);
 
-        let response = approval_mode_get().await.into_response();
+        let response =
+            approval_mode_get(axum::extract::Query(ApprovalModeQuery { session_id: None }))
+                .await
+                .into_response();
         assert_eq!(response.status().as_u16(), 200);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -4319,7 +4979,44 @@ mod tests {
             telemetry,
         )
         .await;
-        assert_eq!(out, "看下这个图片");
+        assert_eq!(out.unwrap(), "看下这个图片");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn caption_rejects_unavailable_vision_before_submitting_a_marker() {
+        let telemetry = atomcode_telemetry::Telemetry::init(
+            atomcode_telemetry::config::ResolvedConfig {
+                state: atomcode_telemetry::config::TelemetryState::Disabled("test"),
+                endpoint: String::new(),
+                atomcode_dir: std::env::temp_dir(),
+            },
+            "test".into(),
+        );
+        let mut config = Config::with_default_provider("text");
+        let images = [ImageContent {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }];
+        for selection in [None, Some("missing".to_owned())] {
+            config.vision_preprocessor_provider = selection;
+            let caption = |vision| {
+                preprocess_image_caption(
+                    &config,
+                    vision,
+                    Path::new("."),
+                    telemetry.clone(),
+                    None,
+                    "read",
+                    &images,
+                )
+            };
+            assert!(caption(false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with(IMAGE_REJECTED));
+            assert_eq!(caption(true).await.unwrap(), "read");
+        }
     }
 
     #[test]

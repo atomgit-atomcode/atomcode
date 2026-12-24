@@ -68,9 +68,6 @@ fn launch(version: &str) -> Run {
 
 #[test]
 fn a_staged_upgrade_that_is_not_newer_never_replaces_the_running_binary() {
-    if atomcode_updater::is_package_managed() {
-        return;
-    }
     let current = env!("CARGO_PKG_VERSION");
     for version in ["v0.0.1".to_string(), format!("v{current}")] {
         let run = launch(&version);
@@ -84,9 +81,6 @@ fn a_staged_upgrade_that_is_not_newer_never_replaces_the_running_binary() {
 /// The control: without it, an updater that applied nothing would pass above.
 #[test]
 fn a_newer_staged_upgrade_is_still_applied() {
-    if atomcode_updater::is_package_managed() {
-        return;
-    }
     let run = launch("v9999.0.0");
     assert!(run.replaced);
     assert!(run.stdout.contains("staged binary ran"), "{}", run.stdout);

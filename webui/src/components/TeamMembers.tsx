@@ -1,3 +1,4 @@
+import { relayPage } from '../lib/transport';
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { getTeamMembers, getTeamTranscript, type TeamMember, type TeamTranscript } from '../api';
@@ -35,7 +36,7 @@ export function TeamMembers({ project, lead, panelHost }: {
       }
     };
     void refresh();
-    const timer = window.setInterval(refresh, 6000);
+    const timer = window.setInterval(refresh, relayPage ? 15_000 : 6000);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       controller.abort();

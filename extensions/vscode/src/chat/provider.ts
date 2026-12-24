@@ -20,6 +20,8 @@ import {
   SessionMeta,
 } from '../daemon/types';
 import { getQuickActionPrompt } from './quickActions';
+import { isBinaryBuffer, savePastedAttachment } from './attachments';
+import { matchClipboardPaths, readClipboardFilePaths } from './clipboardFiles';
 import {
   ApprovalMode,
   ApprovalModeState,
@@ -73,6 +75,27 @@ function sessionUpdatedAt(session: SessionMetaLike): number {
   return typeof session.updated_at === 'number' ? session.updated_at : 0;
 }
 
+function reasoningAnchor(message: MessageInfo): string {
+  const material = [
+    message.role,
+    message.content ?? '',
+    ...(message.tool_calls ?? []).map((tool) => `${tool.id}:${tool.name}:${tool.arguments ?? ''}`),
+    ...(message.artifacts ?? []).map((artifact) => `${artifact.id}:${artifact.title ?? ''}:${artifact.content ?? ''}`),
+  ].join('\u0000');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < material.length; i++) {
+    hash ^= material.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${material.length}:${hash.toString(16)}`;
+}
+
+function restoredReasoningPayload(
+  entries: Array<{ index: number; content: string }> | undefined,
+): Array<{ index: number; content: string }> | undefined {
+  return entries?.map(({ index, content }) => ({ index, content }));
+}
+
 function sessionKey(session: SessionMetaLike, fallbackProjectHash?: string): string {
   return `${session.project_hash || fallbackProjectHash || session.working_dir || 'unknown'}:${session.id}`;
 }
@@ -121,12 +144,11 @@ interface SessionRuntime {
   // 进行中的活跃会话轮询句柄，用于去重避免双重轮询
   pollHandle?: { cancelled: boolean };
   /// Reasoning placement for the settled turn's persisted history, keyed by
-  /// the raw message index. Reasoning never enters the persisted transcript, so
-  /// it is carried alongside every history post instead of being replayed as a
-  /// live stream event (which would rebuild it as a new trailing message).
-  reasoningRestores?: Array<{ index: number; content: string }>;
+  /// the raw message index and fingerprinted so history compaction cannot
+  /// attach an old reasoning block to a different assistant message.
+  reasoningRestores?: Array<{ index: number; content: string; anchor: string }>;
   eventBuffer: Array<{
-    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
+    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
     data: any;
   }>;
 }
@@ -561,7 +583,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (publish) {
           this._postOrQueueToPanel(sessionId, {
             type: 'sessionMessages',
+            sessionId,
             messages,
+            restoredReasoning: restoredReasoningPayload(targetRuntime.reasoningRestores),
             terminal: this._terminalForWebview(targetRuntime.terminal),
             todos: detail.todos,
           }, targetRuntime.streamGeneration ?? 0);
@@ -681,7 +705,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const targetSessionId = mode === 'tab'
             ? (this._sessionIdForWebview(webview) ?? await this._ensureSessionForWebview(webview))
             : msg.sessionId;
-          if (mode === 'tab' && !targetSessionId) break;
+          console.log(`[AtomCode][send] received mode=${mode} session=${targetSessionId ?? 'none'} images=${Array.isArray(msg.images) ? msg.images.length : 0} clientId=${msg.clientMessageId ?? '-'}`);
+          if (mode === 'tab' && !targetSessionId) {
+            console.warn('[AtomCode][send] dropped: tab webview has no session');
+            break;
+          }
           await this._handleSend(
             msg.text,
             msg.context,
@@ -895,6 +923,82 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+        case 'attachFileContent': {
+          // Pasted OS files arrive with inline content — no path is needed.
+          // Reuse the selection-flavored context so send() embeds the content.
+          const pastedName = String(msg.fileName || '').trim();
+          const pastedContent = typeof msg.content === 'string' ? msg.content : '';
+          if (pastedName && pastedContent) {
+            this._postMessage({
+              type: 'context',
+              filePath: pastedName,
+              fileName: pastedName,
+              language: '',
+              selection: pastedContent,
+            }, webview);
+          }
+          break;
+        }
+        case 'attachPastedFile': {
+          // Files pasted into the input only surface as file names in the
+          // webview — resolve them against the OS clipboard file list first
+          // (works for files outside the workspace and on other drives),
+          // then fall back to searching the workspace.
+          const names = Array.isArray(msg.fileNames) ? msg.fileNames : [];
+          const requested = names
+            .map((rawName: unknown) => String(rawName || '').trim())
+            .filter((fileName: string) => fileName && !fileName.includes('..') && !fileName.includes('/') && !fileName.includes('\\'));
+          const fallbackBase64 = typeof msg.base64 === 'string' ? msg.base64 : null;
+          const attachFallbackBytes = async (fileName: string): Promise<boolean> => {
+            if (fallbackBase64 === null) return false;
+            const saved = await savePastedAttachment(fileName, fallbackBase64);
+            if (!saved) return false;
+            this._postMessage({
+              type: 'context',
+              filePath: saved,
+              fileName,
+              language: '',
+            }, webview);
+            return true;
+          };
+          const clipboardPaths = await readClipboardFilePaths();
+          const { matched, unmatchedNames } = matchClipboardPaths(requested, clipboardPaths);
+          for (const item of matched) {
+            const filePath = item.path;
+            this._postMessage({
+              type: 'context',
+              filePath,
+              fileName: path.basename(filePath),
+              language: '',
+            }, webview);
+          }
+          const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+          for (const fileName of unmatchedNames) {
+            if (!workspaceFolder) {
+              if (await attachFallbackBytes(fileName)) continue;
+              this._postMessage({ type: 'pasteFileNotFound', fileName }, webview);
+              continue;
+            }
+            const pattern = `**/${fileName.replace(/[*/{}[\]?]/g, (c) => `\\${c}`)}`;
+            const uris = await vscode.workspace.findFiles(
+              pattern,
+              '{**/node_modules/**,**/.git/**,**/target/**,**/dist/**,**/build/**,**/__pycache__/**}',
+              1,
+            );
+            if (uris.length === 0) {
+              if (await attachFallbackBytes(fileName)) continue;
+              this._postMessage({ type: 'pasteFileNotFound', fileName }, webview);
+              continue;
+            }
+            this._postMessage({
+              type: 'context',
+              filePath: uris[0].fsPath,
+              fileName: path.basename(uris[0].fsPath),
+              language: '',
+            }, webview);
+          }
+          break;
+        }
         case 'pickPathForInsert': {
           const uris = await vscode.window.showOpenDialog({
             canSelectFiles: true,
@@ -1084,6 +1188,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.stopGeneration();
       }
       await this._ensureSession(sid);
+      const cleared = this._sessionRuntimes.get(sid);
+      if (cleared) {
+        cleared.reasoningRestores = undefined;
+        cleared.messages = undefined;
+      }
       this._postMessageForSession(sid, { type: 'clearChat' });
     }
 
@@ -1218,12 +1327,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!sid) {
       sid = await this._ensureSession();
     }
-    if (!sid) return;
+    if (!sid) {
+      console.warn('[AtomCode][send] dropped: no session id');
+      return;
+    }
     const ownerStillBound = () => !ownerWebview || (
       this._webviewPanels.has(ownerWebview)
       && this._sessionIdForWebview(ownerWebview) === sid
     );
-    if (!ownerStillBound()) return;
+    if (!ownerStillBound()) {
+      console.warn(`[AtomCode][send] dropped: owner webview no longer bound session=${sid}`);
+      return;
+    }
     const rt = this._getRuntime(sid);
     this._activeSessionId = sid;
 
@@ -1233,6 +1348,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!ownerStillBound()) return;
         if (activeSessions.includes(sid)) {
           // 旧回合仍在 daemon 运行 → 入队等待，而非报错丢弃。
+          console.log(`[AtomCode][send] queued while recoveryLocked and daemon active session=${sid}`);
           rt.queuedMessages.push({
             text: trimmed,
             context,
@@ -1245,6 +1361,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         rt.recoveryLocked = false;
       } catch {
         // daemon 不可达 → 入队等待重试，而非报错丢弃。
+        console.warn(`[AtomCode][send] queued: activeSessions unavailable during recovery session=${sid}`);
         rt.queuedMessages.push({
           text: trimmed,
           context,
@@ -1257,8 +1374,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (rt.isGenerating) {
-      rt.queuedMessages.push({ text: trimmed, context, images: attachedImages, clientMessageId, approvalMode });
-      return;
+      if (clientMessageId) {
+        rt.queuedMessages.push({ text: trimmed, context, images: attachedImages, clientMessageId, approvalMode });
+        return;
+      }
+      // The webview attaches clientMessageId only when it believes a turn is
+      // running. A plain send here means the host still thinks it is generating
+      // while the UI does not (e.g. a missed terminal event after a tab/webview
+      // recreation). Check daemon truth; a stale busy flag must not swallow
+      // every later message into a queue nothing will ever drain.
+      let daemonActive = true;
+      try {
+        daemonActive = (await this._client.activeSessions()).includes(sid);
+      } catch {
+        console.warn(`[AtomCode][send] activeSessions unavailable for ${sid}; queueing message`);
+      }
+      if (!ownerStillBound()) return;
+      if (this._sessionRuntimes.get(sid) !== rt) return;
+      if (daemonActive) {
+        console.log(`[AtomCode][send] queued while daemon still active session=${sid}`);
+        rt.queuedMessages.push({ text: trimmed, context, images: attachedImages, clientMessageId, approvalMode });
+        return;
+      }
+      console.warn(`[AtomCode][send] clearing stale isGenerating session=${sid}`);
+      rt.isGenerating = false;
+      rt.terminalSeen = true;
+      rt.abortController?.abort();
+      rt.abortController = undefined;
+      rt.terminal = undefined;
+      this._postStreamEventIfReady(sid, { type: 'generationStopped' });
     }
     const confirmSent = () => {
       if (clientMessageId) {
@@ -1272,7 +1416,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     // A second send can pass the first admission check while this turn awaits
     // local-command handling. Re-check the same session before claiming it.
-    if (rt.recoveryLocked) return;
+    if (rt.recoveryLocked) {
+      console.warn(`[AtomCode][send] dropped while recoveryLocked session=${sid}`);
+      return;
+    }
     if (rt.isGenerating) {
       rt.queuedMessages.push({ text: trimmed, context, images: attachedImages, clientMessageId, approvalMode });
       return;
@@ -1285,7 +1432,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     rt.streamGeneration = (rt.streamGeneration ?? 0) + 1;
     const turnGeneration = rt.streamGeneration;
     rt.recoveryLocked = false;
-    rt.reasoningRestores = undefined;
     rt.eventBuffer = [];  // Start a fresh buffer for this turn
     rt.eventBuffer.push({ type: 'userMessage', data: { text: trimmed, images: attachedImages } });
     const pending = this._pendingMessages.get(sid);
@@ -1302,8 +1448,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const parts: string[] = [];
 
       for (const ctx of context) {
-        if (ctx.type === 'selection' && ctx.selection) {
-          // Use the selected code directly
+        if (ctx.selection) {
+          // Use the attached content directly (editor selection or pasted
+          // file content — pasted files have no real path to read).
           const location = ctx.startLine && ctx.endLine
             ? ` (lines ${ctx.startLine}-${ctx.endLine})`
             : '';
@@ -1317,6 +1464,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
             if (content.byteLength > MAX_FILE_SIZE_BYTES) {
               parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[File too large to attach (${Math.round(content.byteLength / 1024)} KB). Use a specific selection instead.]`);
+              continue;
+            }
+
+            if (isBinaryBuffer(content)) {
+              parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[Binary file at ${ctx.path} — content not inlined. Use tools to read or parse it.]`);
               continue;
             }
 
@@ -1357,6 +1509,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       || preparedRuntime.terminalSeen
       || preparedRuntime.recoveryLocked
     ) {
+      console.warn(`[AtomCode][send] dropped before stream: runtime state changed session=${streamSessionId} generation=${streamGeneration}`);
       return;
     }
     const runtimeForStream = () => {
@@ -1431,6 +1584,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         };
         srt.eventBuffer.push({ type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });
+      },
+      onPermissionResolved: (id, approvalId) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        srt.eventBuffer.push({ type: 'permissionResolved', data: { id, approvalId } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'permissionResolved', id, approvalId });
       },
       onUserInputRequest: (request) => {
         const srt = runtimeForStream();
@@ -1908,13 +2067,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const content = rounds.flat().join('');
         if (content) restoredReasoning.push({ index: assistantIndexes[assistantIndexes.length - 1], content });
       }
+      // Reasoning is never persisted, so accumulate placements across turns:
+      // a reload after a later turn must keep earlier turns' reasoning blocks.
+      // Entries carry a fingerprint of the assistant message they belong to;
+      // compacted history can shift under index keys after compaction.
+      const mergedRestores = new Map<number, { content: string; anchor: string }>();
+      for (const entry of rt.reasoningRestores ?? []) {
+        const message = messages[entry.index];
+        if (!message || message.role !== 'assistant') continue;
+        if (reasoningAnchor(message) !== entry.anchor) continue;
+        mergedRestores.set(entry.index, { content: entry.content, anchor: entry.anchor });
+      }
+      for (const entry of restoredReasoning) {
+        const message = messages[entry.index];
+        if (!message) continue;
+        mergedRestores.set(entry.index, { content: entry.content, anchor: reasoningAnchor(message) });
+      }
+      const accumulatedRestores = [...mergedRestores.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([index, { content, anchor }]) => ({ index, content, anchor }));
       // Remember the placement for later history posts (panel re-init, session
       // switch): the buffer no longer carries reasoning to replay.
-      rt.reasoningRestores = restoredReasoning;
+      rt.reasoningRestores = accumulatedRestores;
       this._postOrQueueToPanel(sessionId, {
         type: 'sessionMessages',
+        sessionId,
         messages,
-        restoredReasoning,
+        restoredReasoning: restoredReasoningPayload(accumulatedRestores),
         terminal: this._terminalForWebview(rt.terminal),
       }, generation);
       for (const evt of unpersisted) {
@@ -2059,8 +2238,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (messagesToLoad && mode === 'tab' && historyMatchesGeneration) {
         this._postMessage({
           type: 'sessionMessages',
+          sessionId: sid,
           messages: messagesToLoad,
-          restoredReasoning: rt.reasoningRestores,
+          restoredReasoning: restoredReasoningPayload(rt.reasoningRestores),
           terminal: this._terminalForWebview(terminal),
         }, webview);
         historyGeneration = streamGeneration;
@@ -2463,13 +2643,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this._approvalModeState = next;
     this._broadcastMessage({ type: 'approvalMode', mode: next.displayMode, pending: true });
     try {
-      const resp = await this._client.setApprovalMode(mode);
+      const running = [...this._sessionRuntimes].filter(([, rt]) => rt.isGenerating).map(([id]) => id);
+      const resp = await this._client.setApprovalMode(mode, running);
       this._approvalModeState = completeApprovalModeSwitch(this._approvalModeState, resp.mode);
       this._broadcastMessage({
         type: 'approvalMode',
         mode: this._approvalModeState.displayMode,
         pending: false,
       });
+      if (resp.running_unchanged?.length) {
+        void vscode.window.showWarningMessage(
+          vscode.l10n.t('The running task keeps its previous mode. The new mode applies from the next message.'),
+        );
+      }
     } catch {
       this._approvalModeState = failApprovalModeSwitch(this._approvalModeState);
       this._broadcastMessage({
@@ -2627,6 +2813,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'permissionRequest':
           post({ type: 'permissionRequest', ...evt.data });
+          break;
+        case 'permissionResolved':
+          post({ type: 'permissionResolved', ...evt.data });
           break;
         case 'userInputRequest':
           post({ type: 'userInputRequest', ...evt.data });

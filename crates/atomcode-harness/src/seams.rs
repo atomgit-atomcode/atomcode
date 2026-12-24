@@ -131,6 +131,7 @@ plexus_service!(UserQuestionsSvc => dyn UserQuestions, "user-questions", Seam, "
 plexus_service!(McpSvc => McpRegistry, "mcp", Core, "Connected MCP servers");
 plexus_service!(AgentsSvc => Agents, "agents", Core, "Live agent registry");
 plexus_service!(UiSvc => dyn UserInterface, "ui", Seam, "The interaction front end");
+plexus_service!(AgentNoticeSinkSvc => dyn AgentNoticeSink, "agent-notice-sink", Seam, "A non-persisted display notice for the running driver");
 plexus_service!(WallClockSvc => dyn atomcode_kernel::clock::WallClock, "wall-clock", Seam, "When a session record was committed");
 plexus_service!(ControlSvc => dyn Control, "control", Core, "Reconfiguring the running tree");
 plexus_service!(FindingsSvc => dyn Findings, "findings", Seam, "Where structured findings are collected");
@@ -1100,6 +1101,9 @@ impl CompactionDecision {
 /// Why compaction is being asked for, and the pressure it answers to.
 #[derive(Clone, Debug)]
 pub struct CompactionAsk {
+    /// Exclusive budget for session messages after reserving the request's
+    /// system prefix, output and estimation margin. None outside preflight/retry.
+    pub history_limit: Option<u32>,
     /// Pressure before a request, the provider refusing one as too long, or a
     /// person asking (with the topic they gave).
     pub trigger: atomcode_kernel::message::CompactTrigger,
@@ -1241,6 +1245,16 @@ pub trait UserInterface: Send + Sync {
 pub trait SessionTitle: Send + Sync {
     fn describe(&self) -> String;
     async fn title(&self, log: &SessionLog) -> Option<String>;
+    /// Name a session that has ALREADY been named once — `/retitle` asks for
+    /// this. The automatic [`SessionTitle::title`] fires once, off the first
+    /// prompt, while the session still looked like that prompt; a conversation
+    /// drifts, so a re-ask should read where it ended up. Implementations that
+    /// only know how to name a first prompt keep the [`SessionTitle::title`]
+    /// behaviour by default; the ones that can read the whole log override
+    /// this to name by the newest prompt.
+    async fn retitle(&self, log: &SessionLog) -> Option<String> {
+        self.title(log).await
+    }
 }
 
 /// Questions put to a person, and their answers — session vocabulary, so the
@@ -1339,6 +1353,24 @@ pub enum QuestionReply {
     Undelivered(String),
     Failed(String),
     Pending(atomcode_capabilities::tools::request_user_input::PendingUserQuestion),
+}
+
+/// Tells the person something once, without recording it in the session log.
+///
+/// Most notices are committed ([`crate::session::NoticeKind`]) so a driver that
+/// was not attached can still replay them. One that only matters at the moment
+/// it happens — "this resumed session came back heavy" — is not worth a new
+/// `NoticeKind`: older releases refuse a log with a kind they do not know.
+///
+/// Filled by the handle rows (`ui-handle`, `ui-handle-questions`). Where nobody
+/// fills it, or no driver is connected, the hint is dropped; it is never
+/// committed instead.
+pub trait AgentNoticeSink: Send + Sync {
+    fn describe(&self) -> String;
+    /// Show `detail`, which is about `session`, as an
+    /// [`atomcode_kernel::event::AgentEvent::Hint`]. Dropped when `session` is
+    /// not the conversation the driver is on.
+    fn hint(&self, session: &str, detail: String);
 }
 
 /// What a delegated task produced.

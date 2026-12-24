@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::proxy::ProxyConfig;
+use crate::proxy::{ModelProxyConfig, ProxyConfig};
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 
 /// The `[telemetry]` section of `config.toml`: what the person said about
@@ -180,7 +180,9 @@ impl Default for TodoToolConfig {
 #[serde(default)]
 pub struct AtomGitToolConfig {
     pub enabled: bool,
-    /// Offer AtomGit schemas through builtin_search; false restores eager loading.
+    /// Offer the schemas of AtomGit and the other low-frequency built-ins
+    /// (scheduled tasks, `debug`, patch files) through builtin_search; false
+    /// restores eager loading. Kept under its first name for saved configs.
     pub tool_search: bool,
 }
 
@@ -625,10 +627,20 @@ pub struct CompactionConfig {
     /// the window-relative default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stub_recent_budget: Option<std::num::NonZeroU32>,
+    /// What the first request of a resumed session does about its stored
+    /// history: `"off"` says nothing, `"prompt"` (the default) says once that
+    /// the context came back heavy, `"auto"` also folds old tool output first —
+    /// model-free, so no summary bill. A resumed session's first request rides
+    /// the whole stored history at the cold rate; this is the one moment to say
+    /// so, or act on it, before that request goes out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_policy: Option<String>,
 }
 impl CompactionConfig {
     fn is_default(&self) -> bool {
-        self.token_limit.is_none() && self.stub_recent_budget.is_none()
+        self.token_limit.is_none()
+            && self.stub_recent_budget.is_none()
+            && self.resume_policy.is_none()
     }
 }
 
@@ -1045,6 +1057,11 @@ pub struct UiConfig {
     /// off keeps the launch quiet, and `/changelog` still answers.
     #[serde(default = "default_true")]
     pub whats_new: bool,
+    /// The holiday decoration on the welcome block and the panel's Status, Usage
+    /// and Stats pages: fireworks at New Year, lanterns at Spring Festival. Up on
+    /// its own dates only; off keeps the screen plain on those too. Default on.
+    #[serde(default = "default_true")]
+    pub festive: bool,
     /// After a turn a person was away from, or that ran long, one dim line
     /// under it saying where things stand and what is next (`※ recap:`).
     /// Default on; off saves the side call it costs.
@@ -1087,6 +1104,58 @@ pub struct UiConfig {
     /// gesture that marks a directory, never by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cd_bookmarks: Vec<String>,
+    /// The terminal's status row: which fields, in what order, in what colour.
+    #[serde(default, skip_serializing_if = "UiFooter::is_empty")]
+    pub footer: UiFooter,
+}
+
+/// `[ui.footer]`. Ids and colours are the ones in [`crate::footer`]; the TUI
+/// skips one it does not know rather than refusing the whole file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiFooter {
+    /// Fields in display order; `None` is the built-in row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<String>>,
+    /// Field id (or `separator`) to colour; a field left out keeps its own.
+    /// A 256-colour index may be written bare (`clock = 244`): it is what a
+    /// person types, and refusing it would refuse the whole file.
+    #[serde(
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "footer_colors"
+    )]
+    pub colors: std::collections::BTreeMap<String, String>,
+}
+
+fn footer_colors<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Text(String),
+        Index(i64),
+    }
+    let written = std::collections::BTreeMap::<String, Written>::deserialize(deserializer)?;
+    Ok(written
+        .into_iter()
+        .map(|(id, color)| {
+            let color = match color {
+                Written::Text(text) => text,
+                Written::Index(index) => index.to_string(),
+            };
+            (id, color)
+        })
+        .collect())
+}
+
+impl UiFooter {
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_none() && self.colors.is_empty()
+    }
 }
 
 /// Shortcut names are interpreted by the terminal driver, not the runtime.
@@ -1114,6 +1183,7 @@ impl Default for UiConfig {
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),
             whats_new: true,
+            festive: true,
             recap: true,
             history_replay_max_rows: None,
             truncate_resumed_history: true,
@@ -1121,6 +1191,7 @@ impl Default for UiConfig {
             oauth_provider_name: default_oauth_provider_name(),
             mode_switch_key: ModeSwitchKey::default(),
             cd_bookmarks: Vec::new(),
+            footer: UiFooter::default(),
         }
     }
 }
@@ -1393,6 +1464,7 @@ impl Config {
             if model.context_window == 0 {
                 diags.push(format!("model `{id}` has context_window = 0"));
             }
+            diags.extend(model.effective_window_problem(id));
             if model.max_tokens == Some(0) {
                 diags.push(format!("model `{id}` has max_tokens = 0"));
             }
@@ -1686,6 +1758,7 @@ impl Config {
                 .supports_vision
                 .unwrap_or_else(|| crate::util::model_name_suggests_vision(&model.model)),
             context_window: model.context_window,
+            effective_window: model.compaction_budget(),
             max_tokens: model.max_tokens,
             system_prompt: model.system_prompt.clone(),
             user_agent: account.user_agent.clone(),
@@ -2262,6 +2335,9 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
         system_prompt: p.system_prompt.clone(),
         supports_vision: p.supports_vision,
         context_window: p.context_window,
+        // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
+        // `[models.*]` form does. The budget window falls back to the physical one.
+        effective_window: None,
         max_tokens: p.max_tokens,
         capable_model: p.capable_model,
         // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
@@ -2336,6 +2412,9 @@ pub struct NotificationConfig {
 pub struct NetworkConfig {
     #[serde(default)]
     pub proxy: ProxyConfig,
+    /// A separate route for model requests; absent means the same as `proxy`.
+    #[serde(default, skip_serializing_if = "ModelProxyConfig::is_unset")]
+    pub model_proxy: ModelProxyConfig,
     /// Maximum retries after the initial model request. Native coding shares
     /// this allowance across OPEN, rate-limit and stream recovery; explicit
     /// values override the provider total-attempt setting. `None` uses five
@@ -2709,6 +2788,11 @@ fn render_notifications_section(cfg: &NotificationConfig) -> String {
 
 fn render_network_section(cfg: &NetworkConfig) -> String {
     let mut out = String::new();
+    if let Some(retries) = cfg.upstream_retry_max_attempts {
+        out.push_str("\n# Retries after the first model request; 0 sends it once.\n");
+        out.push_str("[network]\n");
+        out.push_str(&format!("upstream_retry_max_attempts = {retries}\n"));
+    }
     out.push_str("\n# Network proxy policy shared by all outbound HTTP clients.\n");
     out.push_str("# Modes:\n");
     out.push_str(
@@ -2736,6 +2820,29 @@ fn render_network_section(cfg: &NetworkConfig) -> String {
     match &cfg.proxy.no_proxy {
         Some(v) => out.push_str(&format!("no_proxy = \"{}\"\n", escape_toml(v))),
         None => out.push_str("# no_proxy = \"localhost,127.0.0.1\"\n"),
+    }
+    out.push_str(
+        "\n# Optional: a separate proxy for model requests only. Without it they use the\n",
+    );
+    out.push_str("# proxy above. Modes: inherit, follow_system, default_proxy, no_proxy.\n");
+    let model = &cfg.model_proxy;
+    if model.is_unset() {
+        out.push_str("# [network.model_proxy]\n");
+        out.push_str("# mode = \"default_proxy\"\n");
+        out.push_str("# all = \"http://10.0.0.2:7890\"\n");
+    } else {
+        out.push_str("[network.model_proxy]\n");
+        out.push_str(&format!("mode = \"{}\"\n", model.mode().as_str()));
+        for (key, value) in [
+            ("http", &model.http),
+            ("https", &model.https),
+            ("all", &model.all),
+            ("no_proxy", &model.no_proxy),
+        ] {
+            if let Some(value) = value {
+                out.push_str(&format!("{key} = \"{}\"\n", escape_toml(value)));
+            }
+        }
     }
     out
 }
@@ -4383,6 +4490,51 @@ model = "missing-type"
     }
 
     #[test]
+    fn a_rewritten_file_keeps_the_upstream_retry_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // `0` is a choice of its own (one attempt only), not the absent default.
+        for (line, expected) in [
+            ("upstream_retry_max_attempts = 3\n", Some(3)),
+            ("upstream_retry_max_attempts = 0\n", Some(0)),
+            ("", None),
+        ] {
+            std::fs::write(&path, format!("[network]\n{line}")).unwrap();
+            let store = crate::ConfigStore::new(path.clone());
+            for mode in [
+                crate::proxy::ProxyMode::NoProxy,
+                crate::proxy::ProxyMode::FollowSystem,
+            ] {
+                store
+                    .update(|config| {
+                        config.network.proxy.mode = mode;
+                        Ok(())
+                    })
+                    .unwrap();
+                let network = Config::load(&path).unwrap().network;
+                assert_eq!(network.upstream_retry_max_attempts, expected);
+                assert_eq!(network.proxy.mode, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rewritten_file_keeps_the_model_proxy() {
+        let text = "[model_proxy]\nall = 'http://u:p@h:1'\nno_proxy = 'corp'\n";
+        let cfg: NetworkConfig = toml::from_str(text).unwrap();
+        #[derive(serde::Deserialize)]
+        struct File {
+            network: NetworkConfig,
+        }
+        let back: File = toml::from_str(&render_network_section(&cfg)).unwrap();
+        assert_eq!(back.network.model_proxy.all, cfg.model_proxy.all);
+        assert_eq!(back.network.model_proxy.no_proxy, cfg.model_proxy.no_proxy);
+        assert_eq!(back.network.model_proxy.mode(), cfg.model_proxy.mode());
+        let unset = render_network_section(&NetworkConfig::default());
+        assert!(unset.contains("\n# [network.model_proxy]\n"));
+    }
+
+    #[test]
     fn render_network_section_emits_proxy_mode() {
         let rendered = render_network_section(&NetworkConfig::default());
         assert!(rendered.contains("[network.proxy]"));
@@ -5128,6 +5280,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 128_000,
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,
@@ -5162,6 +5315,35 @@ model = "demo"
     }
 
     #[test]
+    fn only_a_smaller_positive_effective_window_is_a_budget() {
+        let resolve = |window: serde_json::Value| {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "provider_accounts": { "acc": { "provider": "openai", "api_key": "sk-x" } },
+                "models": { "acc/m": {
+                    "account": "acc", "model": "m",
+                    "context_window": 1000, "effective_window": window
+                } }
+            }))
+            .unwrap();
+            (
+                cfg.resolve_model(Some("acc/m")).unwrap().effective_window,
+                cfg.validate_provider_accounts_and_models().join("\n"),
+            )
+        };
+        assert_eq!(resolve(serde_json::Value::Null), (None, String::new()));
+        assert_eq!(resolve(400.into()), (Some(400), String::new()));
+        assert_eq!(resolve(1000.into()), (None, String::new()));
+        for bad in [0, 1001] {
+            let (budget, said) = resolve(bad.into());
+            assert_eq!(budget, None);
+            assert!(
+                said.contains(&format!("effective_window = {bad}")) && said.contains("ignored"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
     fn validation_catches_bad_references_and_limits() {
         let mut cfg = Config::default();
         cfg.provider_accounts.insert(
@@ -5188,6 +5370,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 0, // zero window → error
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,

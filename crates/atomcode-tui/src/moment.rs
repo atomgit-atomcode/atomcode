@@ -375,21 +375,31 @@ impl Allowance {
     /// `now` is when the host answered, on [`Moment::now`]'s clock: a countdown
     /// is turned into the moment it runs out.
     pub fn nearest(windows: &[atomcode_host_api::UsageWindow], now: Timestamp) -> Option<Self> {
+        Self::all(windows, now)
+            .into_iter()
+            .max_by_key(|w| w.percent)
+    }
+
+    /// Every window the host could put a number on, in its order. The same
+    /// rule as [`Allowance::nearest`]: one with no number is left out rather
+    /// than shown as `0%`.
+    pub fn all(windows: &[atomcode_host_api::UsageWindow], now: Timestamp) -> Vec<Self> {
         windows
             .iter()
-            .filter_map(|w| w.used_percent.map(|percent| (w, percent)))
-            .max_by_key(|(_, percent)| *percent)
-            .map(|(w, percent)| Self {
-                label: w.label.clone(),
-                percent: percent.min(100),
-                resets_at: w.resets_at.clone(),
-                resets_by: (w.resets_in_seconds > 0).then(|| {
-                    Timestamp::millis(
-                        now.as_millis()
-                            .saturating_add((w.resets_in_seconds as u64).saturating_mul(1000)),
-                    )
-                }),
+            .filter_map(|w| {
+                w.used_percent.map(|percent| Self {
+                    label: w.label.clone(),
+                    percent: percent.min(100),
+                    resets_at: w.resets_at.clone(),
+                    resets_by: (w.resets_in_seconds > 0).then(|| {
+                        Timestamp::millis(
+                            now.as_millis()
+                                .saturating_add((w.resets_in_seconds as u64).saturating_mul(1000)),
+                        )
+                    }),
+                })
             })
+            .collect()
     }
 
     /// The window that has actually run out, out of what the host answered.
@@ -417,6 +427,11 @@ pub struct Queued {
     pub text: String,
     /// Its place in the order lines were typed ([`Moment::queued_seq`]).
     pub seq: u64,
+    /// Queued with `/queue` to run after the turn, rather than steered into it.
+    /// Drawn from [`Moment::runtime_queue`] (the runtime's own list, which also
+    /// has what other front ends queued), and kept here only so a stop that
+    /// hands it back finds it like any steered line.
+    pub after_turn: bool,
 }
 
 /// A stop that handed the prompt back, and whether that prompt is still owed
@@ -469,6 +484,16 @@ pub struct HeldGoalEnd {
     pub usage: Option<atomcode_host_api::TokenTotals>,
 }
 
+/// See [`Moment::caret_goal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaretGoal {
+    pub col: usize,
+    /// Where the caret was left, and the width it was laid out at: a caret
+    /// moved since, or a resized field, makes the column mean nothing.
+    pub caret: usize,
+    pub width: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
     /// Running shell jobs reported by the same host that answers `/work`.
@@ -484,6 +509,9 @@ pub struct Moment {
     pub input: String,
     /// Byte offset of the caret within `input`.
     pub caret: usize,
+    /// The column a run of up/down is keeping, so passing a short row does not
+    /// lose it. Good only while the caret is where that move left it.
+    pub caret_goal: Option<CaretGoal>,
     pub focus: Option<String>,
     /// What this session is called, from the newest `Titled` fact.
     ///
@@ -571,10 +599,19 @@ pub struct Moment {
     pub tick: u64,
     /// Click-triggered mascot playback; UI-only, never persisted as a fact.
     pub mascot_started: Option<Timestamp>,
+    /// Separate from the settings panel, which can open during playback.
+    pub welcome_since: Option<Timestamp>,
+    /// When the panel came up with the holiday decoration on it, for the
+    /// decoration's one-time animation ([`Moment::settle_festive`]).
+    pub festive_since: Option<Timestamp>,
+    /// The decoration asked for by name for this launch (`--festive`), to look
+    /// at it out of season. It is up whatever the date and the setting say.
+    pub festive_preview: Option<crate::festive::Season>,
     /// Injected wall time, for anything that needs a real interval (a
     /// countdown). Still injected: tests set it, `render` never reads a clock.
     pub now: Timestamp,
-    /// Unix milliseconds anchored by the host clock; absent in synthetic hosts.
+    /// Unix milliseconds, read by the host with each `now`; absent in synthetic
+    /// hosts.
     pub unix_ms: Option<u64>,
     /// Local fallback for records without a committed wall-clock timestamp.
     pub turn_started: Option<Timestamp>,
@@ -595,6 +632,9 @@ pub struct Moment {
     pub provider_retry_started: Option<Timestamp>,
     /// The lead session's working directory.
     pub cwd: String,
+    /// What the status row shows and in what colours (`[ui.footer]`), read
+    /// from the settings rows at start and after every `/config` write.
+    pub footer: crate::footer::Footer,
     /// The directory shown in the status bar for a member with its own checkout.
     pub member_cwd: Option<String>,
     /// The model the screen agent runs on, from its description — known before
@@ -754,6 +794,9 @@ pub struct Moment {
     /// same id, and that is what takes it off the panel. Kept and cleared with
     /// `steering`.
     pub queued: Vec<Queued>,
+    /// What the runtime holds to run after the current turn, oldest first —
+    /// from every front end, not only this one (`HostEvent::QueueChanged`).
+    pub runtime_queue: Vec<atomcode_host_api::QueuedMessage>,
     /// The ticket the next queued line takes: its place in the order lines
     /// were typed, which is the order they are handed back or sent again in.
     pub queued_seq: u64,
@@ -768,6 +811,11 @@ pub struct Moment {
     /// runtime had already taken it out of the inbox) is refused after the ones
     /// still in the inbox, though it was typed before them.
     pub withdrawn: Vec<Queued>,
+    /// What was last handed back to the head of the composer. Lines withdrawn
+    /// after their turn ended (`/queue`, issue #1909) are each refused and
+    /// handed back on their own, oldest first; the next one goes after this
+    /// rather than ahead of it, so they keep the order they were queued in.
+    pub handed_back_head: String,
     /// The stop in progress was `Ctrl+X`: what it withdraws goes out again,
     /// each as its own message, rather than back to the composer. `esc` and
     /// `ctrl-c` set it false, and the stop's settling clears it whether or not
@@ -850,6 +898,10 @@ pub struct Moment {
     /// (`crate::modules::status`). `None` is "never got an answer" — a host
     /// that meters nothing, or a check that has not happened yet.
     pub allowance: Option<Allowance>,
+    /// Every window the same answer reported, in the host's order — what the
+    /// status row's `quota` field lists. Empty for the same reasons
+    /// [`Moment::allowance`] is `None`.
+    pub quota: Vec<Allowance>,
     /// How much this session may do without asking, as the host last said.
     ///
     /// Here for the reason [`Moment::autonomy`] is: an execution mode is not a
@@ -1047,9 +1099,11 @@ pub struct Moment {
     ///
     /// Asked for rather than pushed: an allowance window changes on the
     /// server's clock, not on anything this screen does, so it is fetched when
-    /// the page is opened and left alone until it is opened again. `None` is
-    /// "not asked yet" and draws as such — an empty list means the host does
-    /// not meter, which is a different thing and says so.
+    /// the page is opened, when somebody moves onto it, and again at the end of
+    /// a turn while it is the page on screen (`Tui::refresh_usage_if_visible`)
+    /// — the figures on it are what a turn just spent. `None` is "not asked
+    /// yet" and draws as such — an empty list means the host does not meter,
+    /// which is a different thing and says so.
     pub usage: Option<crate::settings::UsagePage>,
     /// What the Status page draws. `None` until the host has answered — which
     /// the page says, rather than drawing an empty form.
@@ -1225,6 +1279,46 @@ impl Moment {
             .is_none_or(|row| row.value == "true")
     }
 
+    /// The holiday decoration in force now (`crate::festive`): its dates, unless
+    /// `ui.festive` is off. A host with no wall clock has none. One asked for by
+    /// name ([`Moment::festive_preview`]) wins over both.
+    pub fn season(&self) -> Option<crate::festive::Season> {
+        if self.festive_preview.is_some() {
+            return self.festive_preview;
+        }
+        let on = self
+            .settings
+            .rows()
+            .iter()
+            .find(|row| row.id == crate::settings::FESTIVE)
+            .is_none_or(|row| row.value == "true");
+        crate::festive::season_at(self.unix_ms.filter(|_| on)?)
+    }
+
+    /// Stop welcome playback at the first turn, including replayed history.
+    pub fn next_welcome_frame(&self) -> Option<std::time::Duration> {
+        let since = self.welcome_since?;
+        if self.turn_in_flight() || self.turn_started.is_some() || self.last_turn_stop.is_some() {
+            return None;
+        }
+        crate::festive::welcome_frame(self.season()?, self.now.0.saturating_sub(since.0)).1
+    }
+
+    /// Start the panel's decoration when a page that has one comes up, and forget
+    /// it when the panel leaves those pages. Read off what is on screen, once a
+    /// frame, so every way onto a page is covered without being named.
+    pub fn settle_festive(&mut self) {
+        if self.next_welcome_frame().is_none() {
+            self.welcome_since = None;
+        }
+        let up = self
+            .settings_panel
+            .as_ref()
+            .is_some_and(|panel| panel.tab.festive())
+            && self.season().is_some();
+        self.festive_since = up.then(|| self.festive_since.unwrap_or(self.now));
+    }
+
     /// Whether plain Tab cycles the execution mode, rather than reserving itself
     /// for the completion menu (`ui.mode_switch_key = "tab"`).
     ///
@@ -1325,6 +1419,18 @@ impl Moment {
                 .autonomy
                 .as_ref()
                 .is_some_and(|running| running.kind == "goal" && running.recovering)
+    }
+
+    /// The goal is being judged right now: between turns, with a request out.
+    /// Waiting to try again, or for quota, is not — nothing runs then, and the
+    /// tip row counts it down.
+    pub fn goal_evaluating(&self) -> bool {
+        self.goal_recovering()
+            && self.autonomy.as_ref().is_some_and(|running| {
+                running.goal_stage == Some(atomcode_host_api::GoalStage::Evaluating)
+                    && !running.waiting_for_quota
+                    && running.retry_in_secs.unwrap_or(0) == 0
+            })
     }
 
     pub fn turn_in_flight(&self) -> bool {
@@ -1479,12 +1585,13 @@ impl Moment {
     /// offer does not have to know what raises it: it is the tip row's line, the
     /// same one a notice rides, one row above the composer.
     pub fn clipboard_caption(&self) -> Option<String> {
-        if !self.clipboard_hint {
+        if !self.clipboard_hint || self.secret.is_some() {
             return None;
         }
         Some(
             t(match self.caps.paste_image {
                 crate::caps::PasteImage::CtrlV => Msg::InputClipboardImage,
+                crate::caps::PasteImage::Mac => Msg::InputClipboardImageMac,
                 crate::caps::PasteImage::CtrlAltVOrCommand => Msg::InputClipboardImageAltOrCommand,
             })
             .into_owned(),
@@ -1570,6 +1677,26 @@ impl<'a> Viewport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_timer_stops_at_the_first_turn_or_after_three_passes() {
+        let mut m = Moment {
+            festive_preview: Some(crate::festive::Season::NewYear),
+            welcome_since: Some(Timestamp::millis(0)),
+            now: Timestamp::millis(4500),
+            ..Moment::default()
+        };
+        m.settle_festive();
+        assert!(m.next_welcome_frame().is_some());
+        m.pending_working = true;
+        m.settle_festive();
+        m.pending_working = false;
+        assert!(m.welcome_since.is_none());
+        m.welcome_since = Some(Timestamp::millis(0));
+        m.now = Timestamp::millis(11200);
+        m.settle_festive();
+        assert!(m.welcome_since.is_none());
+    }
 
     /// A stop gesture (Escape / Ctrl+C) and a steering Submit all ask
     /// `turn_in_flight`, and a turn is in flight the instant it is armed — before

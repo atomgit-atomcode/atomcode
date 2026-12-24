@@ -39,6 +39,10 @@ pub struct ChatOptions {
     /// `reasoning_effort` string, Anthropic's thinking `budget_tokens`, …) or
     /// ignores it if unsupported.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Prefer disabled thinking for this call. Where no switch exists,
+    /// reasoning_effort is the fallback; never fill in a model default.
+    #[serde(skip)]
+    pub prefer_no_thinking: bool,
     /// Cap on output tokens for this call. `None` = no opinion (adapter default).
     pub max_tokens: Option<u32>,
     /// Sampling temperature for this call. `None` = no opinion (adapter default).
@@ -140,6 +144,19 @@ pub trait LlmProvider: Send + Sync {
     /// Effective context window in tokens. 0 = unknown.
     fn context_window(&self) -> u32 {
         0
+    }
+    /// The window compaction pressure is measured against, in tokens. It is the
+    /// physical [`context_window`](Self::context_window) unless this model was
+    /// given a smaller budget, and never exceeds it. 0 = unknown.
+    ///
+    /// Asked of the provider on every request, so a model switch and a child on
+    /// a model of its own are each measured against the model they really use.
+    ///
+    /// A wrapper that delegates MUST forward this, exactly as it forwards
+    /// [`context_window`](Self::context_window): one that forgets silently
+    /// drops the budget of every model behind it.
+    fn compaction_window(&self) -> u32 {
+        self.context_window()
     }
     /// Whether this backend can carry image content in a user message.
     ///
@@ -284,6 +301,7 @@ mod tests {
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: RateLimitRetryOwner::Provider,
             request_recovery: None,
+            prefer_no_thinking: false,
             reasoning_loop_guard: None,
         };
         let back: ChatOptions =
@@ -291,6 +309,7 @@ mod tests {
         assert_eq!(full, back, "populated ChatOptions must serde round-trip");
 
         let mut runtime = full;
+        runtime.prefer_no_thinking = true;
         runtime.rate_limit_retry_owner = RateLimitRetryOwner::Kernel;
         runtime.request_recovery = Some(RequestRecoveryBudget::new(
             6,
@@ -299,6 +318,7 @@ mod tests {
         let json = serde_json::to_string(&runtime).unwrap();
         assert!(!json.contains("rate_limit_retry_owner"));
         assert!(!json.contains("request_recovery"));
+        assert!(!json.contains("prefer_no_thinking"));
         let back: ChatOptions = serde_json::from_str(&json).unwrap();
         assert!(back.request_recovery.is_none());
         assert_eq!(

@@ -1,4 +1,4 @@
-import { apiFetch, ApiStreamInterruptedError } from './lib/transport.ts';
+import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -60,6 +60,11 @@ async function readJson<T>(r: Response): Promise<T> {
  * page from a proxy is not shown — only its status.
  */
 export async function failure(r: Response): Promise<ApiCallError> {
+  // Ask Root to revalidate /project immediately. A provider or another
+  // endpoint refusing a request is not proof that pairing was lost.
+  if (hasRelayPairing() && (r.status === 401 || r.status === 403)) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  }
   const status = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
   const text = await r.text().catch(() => '');
   let said = '';
@@ -70,6 +75,12 @@ export async function failure(r: Response): Promise<ApiCallError> {
       said = body;
     } else if (body && typeof body === 'object') {
       const e = body as { error?: unknown; code?: unknown };
+      // Only the relay's pre-forward rejection proves a POST never reached
+      // the daemon. Generic 503s and interrupted responses remain ambiguous.
+      if (r.status === 503 && hasRelayPairing() && e.error && typeof e.error === 'object'
+          && 'code' in e.error && (e.error.code === 'daemon_offline' || e.error.code === 'daemon_busy')) {
+        return new RelayRejectedError(e.error.code);
+      }
       if (typeof e.error === 'string') said = e.error;
       if (typeof e.code === 'string') code = e.code;
     }
@@ -83,7 +94,7 @@ export async function failure(r: Response): Promise<ApiCallError> {
 }
 
 export type SSEEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
@@ -115,6 +126,34 @@ export type SSEEvent =
   | { type: 'artifact_content'; id: string; content: string }
   | { type: 'artifact_end'; id: string }
   | { type: 'command_output'; text: string };
+
+export interface QuotaWindow {
+  window_hours: number;
+  remaining_percent: number;
+  quota_exhausted: boolean;
+  next_reset_display?: string | null;
+  reset_label?: string | null;
+  seconds_until_reset: number;
+}
+
+export async function getCodingPlanQuota(signal: AbortSignal) {
+  const response = await apiFetch('/codingplan/usage/summary', { headers: authHeaders(), signal });
+  const summary = await readJson<{
+    available: boolean;
+    plan?: { name: string } | null;
+    primary_window?: QuotaWindow | null;
+    windows: QuotaWindow[];
+  }>(response);
+  if (!summary?.available) return { windows: [], plan: undefined };
+  // Older plans expose a token window only through primary_window.
+  const windows = summary.windows?.filter(w => w?.window_hours > 0) ?? [];
+  if (!windows.length && summary.primary_window) windows.push(summary.primary_window);
+  const valid = windows.filter(w => Number.isFinite(w.window_hours) && w.window_hours > 0
+    && Number.isFinite(w.remaining_percent) && w.remaining_percent >= 0 && w.remaining_percent <= 100)
+    .map(w => w.quota_exhausted ? { ...w, remaining_percent: 0 } : w)
+    .sort((a, b) => a.remaining_percent - b.remaining_percent);
+  return { windows: valid, plan: summary.plan?.name?.trim() };
+}
 
 export interface ModelInfo {
   model_card_id?: string | null;
@@ -170,13 +209,23 @@ export async function stopChat(requestId: string): Promise<void> {
   if (!resp.ok) throw await failure(resp);
 }
 
-export async function getActiveChatSessions(): Promise<string[]> {
-  const resp = await apiFetch('/chat/active', { headers: authHeaders() });
-  const body: unknown = await readJson(resp);
-  if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
-    throw new Error('active chats returned an invalid payload');
+export async function getActiveChatSessions(signal?: AbortSignal): Promise<string[]> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(cancel, 8000);
+  try {
+    const resp = await startupRead('/chat/active', { signal: controller.signal, headers: authHeaders() });
+    const body: unknown = await readJson(resp);
+    if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
+      throw new Error('active chats returned an invalid payload');
+    }
+    return body;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
   }
-  return body;
 }
 
 /**
@@ -389,9 +438,19 @@ export interface SessionMeta {
   /** What a runtime holding the session (another terminal, this daemon) is
    *  doing with it. Only the per-project listing reports it; absent = nobody. */
   activity?: SessionActivity;
+  /** Held by the daemon's own runtime: a live page can switch to it as it is. */
+  opens_in_place?: boolean;
+  /** Held by the embedded terminal: a page it follows can bring it to the front. */
+  in_terminal?: boolean;
 }
 
 export type SessionActivity = 'open' | 'running' | 'waiting';
+
+export interface SessionHolder {
+  activity: SessionActivity | null;
+  opensInPlace: boolean;
+  inTerminal: boolean;
+}
 
 export interface TeamMember {
   id: string;
@@ -450,6 +509,8 @@ export interface ToolResultInfo {
 }
 
 export interface SessionMessage {
+  /** Original user turn from the verified event-log projection. */
+  turn_id?: number;
   source_seq?: number;
   task_spec_pinned?: boolean;
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -514,8 +575,8 @@ export async function sessionReferenceCandidates(q: string, cwd: string, signal?
   return readJson(resp);
 }
 
-export async function listSessions(): Promise<SessionMetaWithProject[]> {
-  const resp = await apiFetch('/sessions', { headers: authHeaders() });
+export async function listSessions(signal?: AbortSignal): Promise<SessionMetaWithProject[]> {
+  const resp = await startupRead('/sessions', { signal, headers: authHeaders() });
   return readJson(resp);
 }
 
@@ -525,7 +586,7 @@ export async function listSessions(): Promise<SessionMetaWithProject[]> {
 // The endpoint returns bare SessionMeta; every row is in `projectHash`, so we
 // stamp it back on for the client's project-scoped dedup/filter.
 export async function listProjectSessions(projectHash: string, signal?: AbortSignal): Promise<SessionMetaWithProject[]> {
-  const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions`, {
+  const resp = await startupRead(`/projects/${encodeURIComponent(projectHash)}/sessions`, {
     signal,
     headers: authHeaders(),
   });
@@ -546,7 +607,7 @@ export async function searchSessions(q: string, includeUnavailable = false): Pro
 // URL-restore only has a short id from the address bar; the capped `/sessions`
 // can't locate an older session. Returns null when nothing matches.
 export async function resolveSession(id: string): Promise<SessionMetaWithProject | null> {
-  const resp = await apiFetch(`/sessions/resolve/${encodeURIComponent(id)}`, {
+  const resp = await startupRead(`/sessions/resolve/${encodeURIComponent(id)}`, {
     headers: authHeaders(),
   });
   if (resp.status === 404) return null;
@@ -554,13 +615,17 @@ export async function resolveSession(id: string): Promise<SessionMetaWithProject
 }
 
 /** What a runtime holding one session is doing — `null` when nobody holds it. */
-export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionActivity | null> {
+export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionHolder> {
   const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/activity`, {
     headers: authHeaders(),
   });
-  const body = await readJson(resp) as { activity?: unknown };
+  const body = await readJson(resp) as { activity?: unknown; opens_in_place?: unknown; in_terminal?: unknown };
   const activity = body?.activity;
-  return activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null;
+  return {
+    activity: activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null,
+    opensInPlace: body?.opens_in_place === true,
+    inTerminal: body?.in_terminal === true,
+  };
 }
 
 export interface CreateSessionResponse {
@@ -775,8 +840,8 @@ export interface ProjectInfo {
   last_updated: number;
 }
 
-export async function getProjects(): Promise<ProjectInfo[]> {
-  const resp = await apiFetch('/projects', { headers: authHeaders() });
+export async function getProjects(signal?: AbortSignal): Promise<ProjectInfo[]> {
+  const resp = await startupRead('/projects', { signal, headers: authHeaders() });
   const body: unknown = await readJson(resp);
   if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
   return body as ProjectInfo[];
@@ -942,6 +1007,13 @@ export class ApiCallError extends Error {
     super(message);
     this.status = status;
     this.code = code;
+  }
+}
+
+export class RelayRejectedError extends ApiCallError {
+  constructor(code: 'daemon_offline' | 'daemon_busy') {
+    super(code === 'daemon_busy' ? 'Relay request limit reached. / 中继请求已达并发上限。'
+      : 'Relay tunnel offline. Check the host or reopen the latest pairing link. / 中继隧道离线，请检查主机或重新打开最新配对链接。', 503, code);
   }
 }
 
@@ -1185,7 +1257,7 @@ export async function getSession(
   recent = false,
 ): Promise<SessionDetail> {
   const query = before ? `?before=${encodeURIComponent(JSON.stringify(before))}` : recent ? '?recent=true' : '';
-  const resp = await apiFetch(`/projects/${projectHash}/sessions/${sessionId}${query}`, {
+  const resp = await startupRead(`/projects/${projectHash}/sessions/${sessionId}${query}`, {
     headers: authHeaders(),
     signal,
   });
@@ -1208,6 +1280,7 @@ export interface DshPresentation {
   window?: { round: number; start: LogPosition; asked: LogPosition; result: LogPosition; end: LogPosition & {stop: string} } | null;
 }
 export interface TranscriptTurn {
+  file_changes?: import('./lib/turnArtifacts').TurnFiles;
   user_images?: ImageData[];
   user_truncated?: boolean;
   started_at?: number;
@@ -1296,9 +1369,9 @@ export interface LiveLoopProgress {
 }
 
 export type LiveWireEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
-  | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null })
+  | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null; terminal?: 'here' | 'beside' })
   | ({ type: 'goal_changed' } & LiveGoalProgress)
   | ({ type: 'loop_changed' } & LiveLoopProgress)
   | { type: 'provider'; provider: string; model?: string | null }
@@ -1328,7 +1401,10 @@ export type LiveWireEvent =
   | { type: 'policy_intervention_resolved'; intervention_id: number; action: PolicyRecoveryAction }
   | { type: 'policy_intervention_cleared'; intervention_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
-  | { type: 'session_switched'; session_id: string }
+  | { type: 'queue_changed'; items: LiveQueuedItem[]; removed?: string[] }
+  | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
+  /** `handed_over`: the session left behind keeps its runtime, and its queue. */
+  | { type: 'session_switched'; session_id: string; handed_over?: boolean }
   | { type: 'session_renamed'; session_id: string; name: string }
   | { type: 'working_dir'; working_dir: string }
   | { type: 'command_output'; text: string };
@@ -1346,20 +1422,83 @@ export async function streamLive(
   await readEventStream(resp, onEvent, { onActivity, signal });
 }
 
+/** One message waiting to run after the current live turn (issue #1909). */
+export interface LiveQueuedItem {
+  client_input_id: string;
+  text: string;
+  /** How many pictures ride with it; the bytes stay on the server. */
+  images: number;
+}
+
+/**
+ * 引导 (`steer`: hand it to the running turn now, without stopping it) or
+ * remove one queued message. `false` when it was not queued any more.
+ */
+export async function postLiveQueueAction(
+  clientInputId: string,
+  action: 'steer' | 'remove',
+  sessionId?: string | null,
+): Promise<boolean> {
+  const resp = await apiFetch('/live/queue/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      client_input_id: clientInputId,
+      action,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
+  });
+  const body = await readJson(resp) as { applied?: boolean; error?: string };
+  if (body.error) throw new Error(body.error);
+  return body.applied === true;
+}
+
+export interface LiveSubmitReceipt<D> {
+  disposition: D;
+  binding_id?: string;
+  generation: number;
+  turn_id: number;
+  provider?: string;
+  providerChangeApplied?: boolean;
+}
+
+/** Send a message to the live runtime: a new turn, or a steer into the running one. */
 export async function postLiveMessage(
   message: string,
   images?: ImageData[],
   provider?: string,
   sessionId?: string | null,
   clientInputId?: string,
-): Promise<{
-  disposition: 'started' | 'steered';
-  binding_id?: string;
-  generation: number;
-  turn_id: number;
-  provider?: string;
-  providerChangeApplied?: boolean;
-}> {
+): Promise<LiveSubmitReceipt<'started' | 'steered'>> {
+  const receipt = await submitLive(message, images, provider, sessionId, clientInputId, false);
+  if (receipt.disposition === 'queued') throw new Error('live runtime queued a message that was sent');
+  return receipt as LiveSubmitReceipt<'started' | 'steered'>;
+}
+
+/**
+ * Queue a message to run as its own turn after the running one ends by itself
+ * (issue #1909). With no turn running it goes out now: `started`, or `steered`
+ * when another front end's send opened a turn first. Either way it was
+ * delivered, so neither is a failure to hand back.
+ */
+export async function postLiveQueue(
+  message: string,
+  images: ImageData[] | undefined,
+  provider: string | undefined,
+  sessionId: string | null | undefined,
+  clientInputId: string,
+): Promise<LiveSubmitReceipt<'started' | 'steered' | 'queued'>> {
+  return submitLive(message, images, provider, sessionId, clientInputId, true);
+}
+
+async function submitLive(
+  message: string,
+  images: ImageData[] | undefined,
+  provider: string | undefined,
+  sessionId: string | null | undefined,
+  clientInputId: string | undefined,
+  queue: boolean,
+): Promise<LiveSubmitReceipt<'started' | 'steered' | 'queued'>> {
   const resp = await apiFetch('/live/message', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -1369,11 +1508,12 @@ export async function postLiveMessage(
       ...(provider ? { provider } : {}),
       ...(sessionId ? { session_id: sessionId } : {}),
       ...(clientInputId ? { client_input_id: clientInputId } : {}),
+      ...(queue ? { queue: true } : {}),
     }),
   });
   const body = await readJson(resp) as {
     accepted?: boolean;
-    disposition?: 'started' | 'steered';
+    disposition?: 'started' | 'steered' | 'queued';
     binding_id?: string;
     generation?: number;
     turn_id?: number;
@@ -1389,7 +1529,7 @@ export async function postLiveMessage(
     return { disposition: 'started', generation: 0, turn_id: 0 };
   }
   if (
-    (body.disposition !== 'started' && body.disposition !== 'steered') ||
+    (body.disposition !== 'started' && body.disposition !== 'steered' && body.disposition !== 'queued') ||
     typeof body.generation !== 'number' ||
     typeof body.turn_id !== 'number'
   ) {
@@ -1468,6 +1608,9 @@ export async function postLiveCompact(sessionId?: string): Promise<{ accepted: b
 /** Ask the bound native runtime to resume an existing session. */
 export async function postLiveSwitchSession(
   sessionId: string,
+  /** Take the embedded terminal along: `now` because the person asked for it,
+   *  `when_free` only if that disturbs no other window or running task. */
+  follow?: 'now' | 'when_free',
 ): Promise<{
   ok: boolean;
   activeTurn: boolean;
@@ -1476,11 +1619,14 @@ export async function postLiveSwitchSession(
   sessionId?: string;
   /** The session asked for, when another atomcode held it and a copy was opened. */
   forkedFrom?: string;
+  /** The session whose runtime moved: only its stream announces the switch.
+   *  Absent when the session opened on a runtime of its own. */
+  movedFrom?: string;
 }> {
   const resp = await apiFetch('/live/switch_session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({ session_id: sessionId, ...(follow ? { follow } : {}) }),
   });
   const body = await readJson(resp) as {
     ok?: boolean;
@@ -1488,6 +1634,7 @@ export async function postLiveSwitchSession(
     error?: string;
     session_id?: string | null;
     forked_from?: string | null;
+    moved_from?: string | null;
   };
   return {
     ok: body.ok === true,
@@ -1496,6 +1643,7 @@ export async function postLiveSwitchSession(
     error: body.error,
     ...(body.session_id ? { sessionId: body.session_id } : {}),
     ...(body.forked_from ? { forkedFrom: body.forked_from } : {}),
+    ...(body.moved_from ? { movedFrom: body.moved_from } : {}),
   };
 }
 
@@ -1527,7 +1675,7 @@ export type CommandResult =
   | { kind: 'forget'; removed: string[] }
   | { kind: 'memory'; global: string[]; project: string[]; local?: string[]; text?: string }
   | { kind: 'context'; used_tokens: number; total_messages: number; ctx_window: number; utilization: number; ctx_name: string }
-  | { kind: 'compact'; diagnostic?: string; applied: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
+  | { kind: 'compact'; diagnostic?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
   | { kind: 'whoami'; logged_in: boolean; username?: string; name?: string; email?: string }
   | { kind: 'status'; logged_in: boolean; username?: string; provider: string; model: string; working_dir: string; config_path: string; text: string }
   | { kind: 'config'; path: string; provider: string }
@@ -1559,6 +1707,8 @@ export interface ModeSelection {model:string;reasoning_effort:string|null}
 export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection}
 export async function postModeSelection(mode: ApprovalMode, context: {
   independent?: boolean; current_model?: ModeSelection; return_model?: ModeSelection; previous_mode?: ApprovalMode; running?: boolean;
+  /** The session whose mode this is; without it the live view's (the terminal's, when one shares). */
+  session_id?: string;
 } = {}): Promise<ModeSelectionResult> {
   const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,...context})});
   const body = await readJson<ModeSelectionResult>(resp);
@@ -1699,14 +1849,21 @@ export async function postLiveUserInput(
   return result;
 }
 
+/** `sessionId` names the conversation that raised the intervention: with
+ *  several live at once, an unscoped resolution lands on the terminal's. */
 export async function postLivePolicyInterventionResolution(
   interventionId: number,
   action: Exclude<PolicyRecoveryAction, 'view_safe_instructions'>,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/policy-intervention', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ intervention_id: interventionId, action }),
+    body: JSON.stringify({
+      intervention_id: interventionId,
+      action,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {

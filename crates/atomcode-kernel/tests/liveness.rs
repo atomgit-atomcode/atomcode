@@ -989,6 +989,33 @@ async fn partial_transport_recovery_requires_text_and_no_http_rejection() {
         .any(|e| matches!(e, AgentEvent::StreamRecovery { .. })));
 }
 
+/// A 5xx a gateway relays inside the open stream interrupts a started reply
+/// like a dropped connection; before any output there is nothing to continue.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_relayed_server_failure_continues_only_a_started_reply() {
+    for (started, calls) in [(true, 2), (false, 1)] {
+        let mut prefix = vec![StreamEvent::Error(atomcode_kernel::stream::ProviderError {
+            code: Some("500".into()),
+            http_status: Some(500),
+            retryable: true,
+            message: "upstream stream failed".into(),
+            ..Default::default()
+        })];
+        if started {
+            prefix.insert(0, StreamEvent::TextDelta("partial".into()));
+        }
+        let (provider, _) = transport_case(
+            prefix,
+            vec![
+                StreamEvent::TextDelta("tail".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        )
+        .await;
+        assert_eq!(provider.calls(), calls, "started: {started}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn transport_continuation_and_idle_timeout_share_one_recovery_budget() {
     let provider = Arc::new(

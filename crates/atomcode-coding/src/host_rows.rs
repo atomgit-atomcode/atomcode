@@ -250,6 +250,7 @@ impl Plugin for SessionNativePlugin {
 /// Host-built lifecycle hooks, by the name a `kernel-hooks` row asks for.
 #[derive(Default)]
 pub struct HostHooks {
+    snapshot: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
     hooks: RwLock<BTreeMap<String, Arc<dyn LifecycleHooks>>>,
     /// The log's projection with its stats, for the request being made — see
     /// [`HostHooks::logged_view`]. Weak: the bridges of the request in flight
@@ -267,6 +268,19 @@ type LoggedViewKey = (String, u64, u64, u32);
 impl HostHooks {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn with_snapshot(
+        snapshot: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
+    ) -> Arc<Self> {
+        let hooks = Arc::new(Self {
+            snapshot,
+            ..Self::default()
+        });
+        if let Some(snapshot) = &hooks.snapshot {
+            hooks.insert("native-snapshot", snapshot.clone());
+        }
+        hooks
     }
 
     pub fn insert(&self, name: impl Into<String>, hook: Arc<dyn LifecycleHooks>) {
@@ -676,6 +690,18 @@ impl Listener<TurnFinishing> for Bridge {
         let reason = outcome.stop.folded_for_runtime_drivers();
         let ctx = self.turn_ctx(&agent, outcome.turn, outcome.rounds);
         self.hook.turn_complete(&convo, &reason, &ctx).await;
+        // TurnFinishing precedes TurnEnd. Use the same commit path as other
+        // facts so live views and replay see identical order and write errors.
+        if self.hook_name == "native-snapshot" {
+            if let Some(snapshot) = &self.host.snapshot {
+                let files = snapshot.take_turn_files(outcome.turn);
+                atomcode_harness::session::commit(
+                    agent.ctx(),
+                    &agent.session(),
+                    files.into_event(agent.session_id(), outcome.turn),
+                );
+            }
+        }
         None
     }
 }
@@ -1048,8 +1074,9 @@ impl SkillsHostPlugin {
                     loaded.plugins.join(", ")
                 ));
             }
-            text.push_str("`list_skills` shows what is loaded; `use_skill` loads one. The skills-host row can statically auto-load one eligible workflow before a real user turn; auto-load: debugging opts into debugging tasks, auto-load: browser-use into explicit browser tasks, auto-load: off opts out. Its auto_load:false row setting or a user [no-auto-skills] directive disables automatic loading. Automatic context never executes embedded commands or grants allowed-tools.");
+            text.push_str("`list_skills` shows what is loaded; `use_skill` loads one.");
         }
+        text.push_str(atomcode_harness::plugins::skill_auto_load::DESCRIPTION);
         text
     }
 }
@@ -2405,6 +2432,14 @@ struct CompactionCodingRow {
     stub_recent_budget: Option<u32>,
     #[serde(default = "default_compaction_threshold")]
     threshold: f32,
+    /// `[compaction].resume_policy`: what the first request of a resumed session
+    /// does about its stored history. Unset keeps the default (`"prompt"`).
+    #[serde(default = "default_resume_policy")]
+    resume_policy: String,
+}
+
+fn default_resume_policy() -> String {
+    "prompt".to_string()
 }
 
 fn default_compaction_threshold() -> f32 {
@@ -2486,6 +2521,10 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> atomcode_harness::seams::CompactionAttempt {
         let (strategy, provider) = self.strategy();
+        let strategy = strategy.with_overflow_budget(
+            ask.history_limit,
+            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+        );
         atomcode_harness::plugins::compaction::attempt_with_sent_prompt(
             &strategy,
             log,
@@ -2526,10 +2565,11 @@ impl Plugin for CompactionCodingPlugin {
                 provider: self.0.clone(),
             }))
             .map_err(|e| e.to_string())?;
-        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_limit(
+        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
             ctx,
             row.threshold,
             row.token_limit,
+            atomcode_harness::plugins::loop_policy::ResumePolicy::parse(&row.resume_policy),
         );
         Ok(())
     }
@@ -4966,6 +5006,54 @@ mod goal_rate_limit_classification_tests {
             assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(901)));
             assert_eq!(error.retryable, !partial);
         }
+    }
+    /// A server that answers every request with `Retry-After: 0`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_zero_retry_after_spaces_its_retries_out() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let _rate = ctx.on_waterfall::<AgentRequest>(
+            Arc::new(RateLimitCoding {
+                ctx: ctx.clone(),
+                hook: crate::rate_limit::RateLimitHook::new("https://example.test/v1".into()),
+            }),
+            true,
+        );
+        let mut request = ModelRequest {
+            messages: vec![],
+            tools: vec![],
+            options: Default::default(),
+            turn: 1,
+            round: 1,
+            answering_a_nudge: false,
+            omitted_reasoning_rounds: Vec::new(),
+            empty_bad_requests: 0,
+            images: Default::default(),
+        };
+        let sent = std::sync::Mutex::new(Vec::new());
+        let error = ctx
+            .waterfall::<AgentRequest, _>(&mut request, |_| {
+                sent.lock().unwrap().push(tokio::time::Instant::now());
+                Box::pin(async {
+                    Err(RequestError {
+                        retryable: true,
+                        http_status: Some(429),
+                        retry_after: Some(std::time::Duration::ZERO),
+                        ..RequestError::message("limited")
+                    })
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(error.rate_limit_pause.is_some());
+        let sent = sent.into_inner().unwrap();
+        let gaps: Vec<_> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps.len(), MAX_RATE_LIMIT_WAITS as usize);
+        assert!(gaps[0] >= std::time::Duration::from_secs(1), "{gaps:?}");
+        assert!(gaps.windows(2).all(|w| w[0] < w[1]), "{gaps:?}");
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn coding_rate_limits_share_the_attempt_and_wait_allowance() {

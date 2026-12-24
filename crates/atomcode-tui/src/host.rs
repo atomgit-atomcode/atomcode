@@ -721,7 +721,14 @@ fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
     if upper == "shell" || lower == "shell" {
         return true;
     }
-    match (upper == "tool_call", lower == "tool_call") {
+    // Pictures hang under the call and share its spacing before the next block.
+    if lower == "tool_image" && matches!(upper, "tool_call" | "tool_image") {
+        return false;
+    }
+    match (
+        matches!(upper, "tool_call" | "tool_image"),
+        lower == "tool_call",
+    ) {
         (true, true) => calls_apart,
         (a, b) => a != b,
     }
@@ -793,7 +800,7 @@ fn set_in_row(line: &Line, lead: Span, w: u16) -> Line {
     // `Line::truncate` copies unconditionally and this is a row of a frame.
     let mut out = Line::from_spans(spans);
     out.background = line.background;
-    out.image = line.image.map(|mut image| {
+    out.image = line.image.clone().map(|mut image| {
         image.rect.x = image.rect.x.saturating_add(inset);
         image
     });
@@ -1554,6 +1561,15 @@ pub struct Host {
     /// through `RastersSvc`, and every frame takes a snapshot of it into
     /// `Moment` for the modules to draw. See `docs/adr/0027`.
     pub rasters: Arc<crate::raster::Rasters>,
+    /// The thumbnail of the composer picture the caret is at, and the picture
+    /// it was made from: made once per picture, not on every frame. Holding the
+    /// picture keeps its address from being reused by another one.
+    attachment_preview: Mutex<
+        Option<(
+            Arc<atomcode_kernel::message::ImageContent>,
+            Option<crate::image_preview::Thumbnail>,
+        )>,
+    >,
     pub modules: Arc<Modules>,
     pub layout: Arc<crate::layout::Layout>,
     pub moment: RwLock<Moment>,
@@ -1839,6 +1855,7 @@ impl Host {
             provider_adding: Mutex::new(std::collections::BTreeSet::new()),
             sheet_picks: std::sync::atomic::AtomicU64::new(1),
             rasters: Arc::new(crate::raster::Rasters::new()),
+            attachment_preview: Mutex::new(None),
             modules: modules.clone(),
             layout: layout_svc.clone(),
             moment: RwLock::new(Moment::default()),
@@ -1956,6 +1973,7 @@ impl Host {
         let mut m = self.moment.write().expect("moment poisoned");
         m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
+        m.welcome_since = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
         m.scroll = crate::moment::ScrollPos::BOTTOM;
@@ -1970,8 +1988,11 @@ impl Host {
         m.provider_retry_started = None;
         m.steering.clear();
         // What a stop withdrew was taken off before this (`Host::take_stopped`);
-        // the rest of the queue belongs to the view being left.
-        m.queued.clear();
+        // the rest of the steers belong to the view being left. Lines `/queue`
+        // put in the runtime's queue stay until their receipt is answered: a
+        // session switch withdraws them *after* this, and the refusal has to
+        // find the words to hand them back (issue #1909).
+        m.queued.retain(|line| line.after_turn);
         m.withdrawn.clear();
         m.resend_withdrawn = false;
         m.stopping = false;
@@ -2856,6 +2877,61 @@ impl Host {
     /// the reader's scroll like any other tail row — it takes a line off the
     /// conversation, and a reader studying history must not watch it slide.
     pub fn add_steering(&self, id: &str, text: &str) {
+        self.add_line(id, text, false);
+    }
+
+    /// Note a line queued with `/queue` to run after the turn. Drawn from the
+    /// runtime's list ([`Host::set_runtime_queue`]); kept with the steered
+    /// lines so a stop hands it back the same way.
+    pub fn add_queued_after_turn(&self, id: &str, text: &str) {
+        self.add_line(id, text, true);
+    }
+
+    /// The runtime's queue changed. Lines this screen queued that left it
+    /// (started, steered or removed, here or in another front end) stop
+    /// waiting here too. A line a stop withdrew has already been moved to
+    /// `withdrawn` by its `Rejected`, which the runtime sends first.
+    ///
+    /// A `/queue` line is not dropped for being missing from the list: a
+    /// message leaving it is answered on the agent connection (`Accepted` /
+    /// `Rejected`), which is not ordered with this event, and the refusal must
+    /// still find the words to hand back. Only a deletion, which is never
+    /// answered, lets go of it here (`removed`).
+    pub fn set_runtime_queue(
+        &self,
+        items: Vec<atomcode_host_api::QueuedMessage>,
+        removed: Vec<String>,
+    ) {
+        {
+            let m = self.moment.read().expect("moment poisoned");
+            if m.runtime_queue == items && removed.is_empty() {
+                return;
+            }
+        }
+        self.pinned(true, || {
+            let mut m = self.moment.write().expect("moment poisoned");
+            m.runtime_queue = items;
+            m.queued
+                .retain(|line| !(line.after_turn && removed.contains(&line.id)));
+        });
+    }
+
+    /// Put words that did not go anywhere back in the composer, ahead of what
+    /// is being typed — what a stop does with what it withdrew.
+    pub fn restore_input(&self, text: &str) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let mut restored = text.to_string();
+        if !m.input.is_empty() {
+            restored.push('\n');
+            restored.push_str(&m.input);
+        }
+        m.input = restored;
+        m.caret = m.input.len();
+        m.history_at = None;
+        m.draft.clear();
+    }
+
+    fn add_line(&self, id: &str, text: &str, after_turn: bool) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -2878,7 +2954,11 @@ impl Host {
                 id: id.to_string(),
                 text: text.to_string(),
                 seq,
+                after_turn,
             });
+        }
+        if after_turn {
+            return;
         }
         self.set_steering(next);
     }
@@ -2891,8 +2971,15 @@ impl Host {
     /// boundary the inputs were folded at, which is when the transcript starts
     /// drawing them too. Clearing at the end of the turn instead would show every
     /// steering line twice.
+    ///
+    /// `/queue` lines stay: the runtime hands them out or back only after the
+    /// turn has ended, under their own receipts (issue #1909).
     pub fn clear_steering(&self) {
-        self.moment.write().expect("moment poisoned").queued.clear();
+        self.moment
+            .write()
+            .expect("moment poisoned")
+            .queued
+            .retain(|line| line.after_turn);
         self.set_steering(String::new());
     }
 
@@ -3496,6 +3583,18 @@ impl Host {
             return false;
         };
         if panel.tab == crate::settings::Tab::Config {
+            // The status-row picker is a list of its own: the wheel walks it,
+            // not the settings hidden under it.
+            if let Some(editor) = panel.footer.as_mut() {
+                let key = match by < 0 {
+                    true => crate::surface::Key::Up,
+                    false => crate::surface::Key::Down,
+                };
+                for _ in 0..by.unsigned_abs() {
+                    editor.key(crate::surface::KeyPress::plain(key));
+                }
+                return true;
+            }
             if panel.editing.is_none() && panel.keybindings.is_none() {
                 panel.move_by(by, count);
                 panel.pending_reset = None;
@@ -7114,10 +7213,18 @@ impl Host {
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let lines = match slot.rows_at(&ctx).1 {
+                let mut lines = match slot.rows_at(&ctx).1 {
                     Some(lines) => lines,
                     None => Arc::new(block.content.lines(&ctx)),
                 };
+                if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
+                    let elapsed = moment.now.0.saturating_sub(since.0);
+                    block.content.animate_opening(
+                        &ctx,
+                        elapsed,
+                        Arc::make_mut(&mut lines).as_mut_slice(),
+                    );
+                }
                 // A Head preview clips the drawing to the two ends, with the
                 // muted fold note between them — the row the index counted as
                 // one of `head_rows`, so the count and the picture agree. The
@@ -7239,6 +7346,80 @@ impl Host {
     /// Compose one frame.
     pub fn compose(&self, size: (u16, u16)) -> Frame {
         self.compose_with_approval(size).0
+    }
+
+    /// Show the picture the composer's caret is at, small, above the field.
+    ///
+    /// Only on a terminal that draws images: a panel of blank cells on one that
+    /// cannot would hide the conversation for nothing. Only when it fits whole
+    /// above the field and leaves the field's own width mostly free.
+    fn place_attachment_preview(&self, frame: &mut Frame, moment: &Moment) {
+        if !crate::terminal_image::supported(moment.caps.graphics) || moment.secret.is_some() {
+            return;
+        }
+        let Some(field) = frame.part(crate::modules::input::ID).map(|part| part.rect) else {
+            return;
+        };
+        let Some((marker, picture)) =
+            crate::image_preview::marker_at_caret(&moment.input, moment.caret, &moment.attachments)
+        else {
+            return;
+        };
+        let thumb = {
+            let mut cached = self
+                .attachment_preview
+                .lock()
+                .expect("attachment preview poisoned");
+            match cached.as_ref() {
+                Some((made_from, thumb)) if Arc::ptr_eq(made_from, &picture) => thumb.clone(),
+                _ => {
+                    let thumb = crate::image_preview::thumbnail(&picture);
+                    *cached = Some((picture, thumb.clone()));
+                    thumb
+                }
+            }
+        };
+        let Some(thumb) = thumb else {
+            return;
+        };
+        // A cell of padding all round; a third of the field's width at most,
+        // and what is left above the field.
+        let max_cols = (field.w / 3)
+            .saturating_sub(2)
+            .min(crate::image_preview::MAX_COLS);
+        let max_rows = field
+            .y
+            .saturating_sub(2)
+            .min(crate::image_preview::MAX_ROWS);
+        let Some((cols, rows)) =
+            crate::image_preview::cells(thumb.width, thumb.height, max_cols, max_rows)
+        else {
+            return;
+        };
+        if cols < 4 || rows < 2 {
+            return;
+        }
+        let (w, h) = (cols + 2, rows + 2);
+        let rect = Rect::new(field.right().saturating_sub(w + 1), field.y - h, w, h);
+        let style = crate::theme::bg(crate::theme::Role::PanelBg)
+            .under(crate::theme::fg(crate::theme::Role::PanelFg));
+        let width = usize::from(w);
+        // Which picture it is, on the top padding row when it fits: the text
+        // may hold several markers and the panel shows the last.
+        let label = format!(" {}", crate::attach::marker(marker));
+        let top = if crate::width::str_width(&label) < width {
+            let pad = width - crate::width::str_width(&label);
+            format!("{label}{}", " ".repeat(pad))
+        } else {
+            " ".repeat(width)
+        };
+        let mut lines = vec![Line::styled(top, style)];
+        lines.extend((0..=rows).map(|_| Line::styled(" ".repeat(width), style)));
+        lines[1].image = Some(crate::terminal_image::Image {
+            rect: Rect::new(1, 0, cols, rows),
+            png: crate::terminal_image::Png::Shared(thumb.png),
+        });
+        frame.place("attachment-preview", rect, lines);
     }
 
     pub(crate) fn compose_with_approval(
@@ -7541,6 +7722,13 @@ impl Host {
                     }
                 }
             }
+        }
+
+        // The picture about to be sent, over the conversation at the field's
+        // top right — never over a menu or a search, which hang from the same
+        // edge and are what the person is working with.
+        if frame.part("menu").is_none() && frame.part("history-search").is_none() {
+            self.place_attachment_preview(&mut frame, &moment);
         }
 
         // Reserve the right end of the composer's upper rule so the badge
@@ -8870,6 +9058,7 @@ pub fn default_layout() -> Region {
 fn waiting(queued: &[crate::moment::Queued]) -> String {
     queued
         .iter()
+        .filter(|queued| !queued.after_turn)
         .map(|queued| queued.text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
@@ -9079,6 +9268,153 @@ mod tests {
         assert!(form.discovery.is_none());
     }
 
+    fn picture(width: u32, height: u32) -> atomcode_kernel::message::ImageContent {
+        use base64::Engine as _;
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([30, 120, 200]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(pixels)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+
+    #[test]
+    fn the_picture_at_the_caret_is_previewed_above_the_field() {
+        let h = host();
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caps.graphics = crate::caps::Graphics::Kitty;
+            let first = m.attachments.add(picture(40, 40));
+            let second = m.attachments.add(picture(1600, 800));
+            m.input = format!("{first} next to {second}");
+            m.caret = m.input.len();
+        }
+        let frame = h.compose((120, 40));
+        let panel = frame
+            .part("attachment-preview")
+            .expect("the picture about to be sent is shown");
+        let field = frame.part(crate::modules::input::ID).unwrap().rect;
+        assert_eq!(panel.rect.bottom(), field.y, "it hangs off the field's top");
+        assert!(panel.rect.right() < field.right(), "at the right");
+        assert!(
+            panel.lines[0].plain().contains("[Image #2]"),
+            "the marker at the caret, named: {:?}",
+            panel.lines[0].plain()
+        );
+        let shown = crate::terminal_image::visible(&frame).expect("drawn");
+        assert!(matches!(shown.png, crate::terminal_image::Png::Shared(_)));
+        // 2:1 picture on cells twice as tall as wide: a quarter as many rows.
+        assert_eq!(shown.rect.w, 4 * shown.rect.h);
+        // Made once: the next frame draws the very same thumbnail, so the
+        // terminal is not sent the picture again.
+        let again = crate::terminal_image::visible(&h.compose((120, 40))).unwrap();
+        assert_eq!(again, shown);
+
+        // Typed on past it: the panel goes away.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.input.push(' ');
+            m.caret = m.input.len();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").is_none());
+        assert!(crate::terminal_image::visible(&frame).is_none());
+
+        // The caret moved back to just after the first marker: that picture,
+        // label and drawing both, not the last one pasted.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caret = m.input.find(" next").unwrap();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").unwrap().lines[0]
+            .plain()
+            .contains("[Image #1]"));
+        let moved = crate::terminal_image::visible(&frame).expect("drawn");
+        assert_ne!(moved.png, shown.png, "the drawing follows the caret");
+        // Square picture: twice as many columns as rows.
+        assert_eq!(moved.rect.w, 2 * moved.rect.h);
+
+        // The last marker deleted, the caret at the one left: that one.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.input = "[Image #1] only".into();
+            m.caret = "[Image #1]".len();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").unwrap().lines[0]
+            .plain()
+            .contains("[Image #1]"));
+
+        // A terminal that cannot draw pictures is not covered with an empty panel.
+        h.moment.write().unwrap().caps.graphics = crate::caps::Graphics::None;
+        assert!(h.compose((120, 40)).part("attachment-preview").is_none());
+    }
+
+    #[test]
+    fn the_preview_and_the_welcome_mascot_are_drawn_together() {
+        let h = host();
+        let block = crate::content::WelcomeBlock {
+            cwd: "project".into(),
+            model: None,
+            version: "test",
+            heading: "Tips".into(),
+            tips: Vec::new(),
+            brand: Arc::new(crate::content::Brand::default()),
+            note: None,
+            model_setup: None,
+            season: None,
+        };
+        h.stream
+            .write()
+            .unwrap()
+            .writer("welcome")
+            .emit(crate::block::Coord::default(), Arc::new(block));
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caps.graphics = crate::caps::Graphics::Kitty;
+            let marker = m.attachments.add(picture(300, 300));
+            m.input = marker;
+        }
+        // Attaching a picture used to take the only picture slot from the
+        // mascot, which vanished from the top of the screen.
+        let frame = h.compose((120, 40));
+        let shown = crate::terminal_image::all_visible(&frame);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[0].png.is(crate::terminal_image::MASCOT_PNG));
+        assert!(matches!(
+            shown[1].png,
+            crate::terminal_image::Png::Shared(_)
+        ));
+        // Two kitty ids, or the second picture would replace the first.
+        let caps = h.moment.read().unwrap().caps;
+        let painted = crate::ansi::Lines::of(&frame, caps, None).full();
+        assert_eq!(painted.matches("\x1b_Ga=T").count(), 2, "both are sent");
+        assert!(painted.contains("i=1096044365,") && painted.contains("i=1096044366,"));
+    }
+
+    #[test]
+    fn no_preview_without_a_picture_or_room() {
+        let h = host();
+        h.moment.write().unwrap().caps.graphics = crate::caps::Graphics::ITerm2;
+        h.moment.write().unwrap().input = "just words".into();
+        assert!(h.compose((120, 40)).part("attachment-preview").is_none());
+        {
+            let mut m = h.moment.write().unwrap();
+            let marker = m.attachments.add(picture(100, 100));
+            m.input = marker;
+        }
+        // Too narrow to leave the field its width.
+        assert!(h.compose((12, 40)).part("attachment-preview").is_none());
+        assert!(h.compose((120, 40)).part("attachment-preview").is_some());
+    }
+
     #[test]
     fn the_welcome_image_survives_stream_composition_and_capability_changes() {
         let h = host();
@@ -9091,6 +9427,7 @@ mod tests {
             brand: Arc::new(crate::content::Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
         };
         h.stream
             .write()
@@ -9159,6 +9496,49 @@ mod tests {
             echoed,
             vec![bar("/connect ******"), bar("/rename my session")]
         );
+    }
+
+    /// Issue #1909: a line queued with `/queue` stops waiting here when it
+    /// leaves the runtime's queue (started, steered, or removed in another
+    /// front end). Steered lines are not the runtime queue's to take.
+    #[test]
+    fn a_queued_line_leaves_with_the_runtime_queue_and_steers_stay() {
+        let h = host();
+        h.add_steering("tui-1", "steer");
+        h.add_queued_after_turn("tui-2", "later");
+        h.add_queued_after_turn("tui-3", "even later");
+        assert_eq!(
+            h.moment.read().unwrap().steering,
+            "steer",
+            "a queued line is not drawn with the steered ones"
+        );
+        let item = |receipt: &str, text: &str| atomcode_host_api::QueuedMessage {
+            receipt: receipt.into(),
+            text: text.into(),
+            images: 0,
+        };
+        let ids = |h: &Host| -> Vec<String> {
+            let m = h.moment.read().unwrap();
+            m.queued.iter().map(|q| q.id.clone()).collect()
+        };
+        h.set_runtime_queue(
+            vec![item("tui-2", "later"), item("tui-3", "even later")],
+            Vec::new(),
+        );
+        // Off the list without a word of why: its answer (taken, or handed
+        // back) is still to come on the other connection, so the words stay.
+        h.set_runtime_queue(Vec::new(), Vec::new());
+        assert_eq!(ids(&h), ["tui-1", "tui-2", "tui-3"]);
+        // A turn's end clears the steers, not what waits for the turn's end.
+        h.clear_steering();
+        assert_eq!(ids(&h), ["tui-2", "tui-3"]);
+        // Deleted: never answered, so let go of here.
+        h.set_runtime_queue(Vec::new(), vec!["tui-2".into()]);
+        assert_eq!(ids(&h), ["tui-3"]);
+
+        // A stop withdraws it like a steered line, to be handed back.
+        assert!(h.withdraw_queued("tui-3"));
+        assert_eq!(h.moment.read().unwrap().withdrawn[0].text, "even later");
     }
 
     /// One fold takes only the line it folded off the queue, so the lines still
@@ -9567,6 +9947,16 @@ mod tests {
         // Unrelated neighbours still butt together — the rule is the user bar,
         // not a blank between everything.
         assert!(!blank_between("assistant", "assistant", true));
+    }
+
+    #[test]
+    fn tool_pictures_share_the_calls_spacing() {
+        for apart in [false, true] {
+            assert!(!blank_between("tool_call", "tool_image", apart));
+            assert!(!blank_between("tool_image", "tool_image", apart));
+            assert_eq!(blank_between("tool_image", "tool_call", apart), apart);
+            assert!(blank_between("tool_image", "assistant", apart));
+        }
     }
 
     /// A `!` command and its output are one piece, like a call and its result:
@@ -10215,22 +10605,21 @@ mod tests {
 
     #[test]
     fn an_unchanged_bitmap_encodes_no_row_and_a_write_encodes_only_its_own() {
-        // `ROWS_ENCODED` counts the rows a frame had to *encode*, which equality
+        // `rows_encoded` counts the rows a frame had to *encode*, which equality
         // of the picture cannot show: re-encoding an unchanged row emits the same
         // bytes. So this is the only way to assert "only what moved is redrawn".
-        use std::sync::atomic::Ordering;
         let h = host_with_raster(6, 3);
         let size = (8u16, 4u16);
         let caps = crate::caps::Caps::default();
 
         // A first paint draws everything, and is the baseline.
         let a = crate::ansi::Lines::of(&h.compose(size), caps, None);
-        let after_first = crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed);
+        let after_first = crate::ansi::rows_encoded();
 
         // Nothing moved: a frame composes the same picture, and encodes no row.
         let b = crate::ansi::Lines::of(&h.compose(size), caps, Some(&a));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed),
+            crate::ansi::rows_encoded(),
             after_first,
             "an unchanged bitmap must not re-encode a single row"
         );
@@ -10249,7 +10638,7 @@ mod tests {
             .expect("a write of the mounted size");
         let c = crate::ansi::Lines::of(&h.compose(size), caps, Some(&b));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed) - after_first,
+            crate::ansi::rows_encoded() - after_first,
             1,
             "only the bitmap row that changed may be re-encoded"
         );
@@ -10265,12 +10654,11 @@ mod tests {
         // because the comparison is on the laid-out lines rather than on the
         // table's revision. Without this, a widget that repaints itself at 60Hz
         // with an identical frame would push the whole pane every time.
-        use std::sync::atomic::Ordering;
         let h = host_with_raster(4, 2);
         let size = (6u16, 3u16);
         let caps = crate::caps::Caps::default();
         let a = crate::ansi::Lines::of(&h.compose(size), caps, None);
-        let before = crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed);
+        let before = crate::ansi::rows_encoded();
         h.rasters
             .write(
                 crate::modules::raster::ID,
@@ -10280,7 +10668,7 @@ mod tests {
             .expect("a write of the mounted size");
         let b = crate::ansi::Lines::of(&h.compose(size), caps, Some(&a));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed),
+            crate::ansi::rows_encoded(),
             before,
             "the same cells must not cost a repaint"
         );

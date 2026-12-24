@@ -53,7 +53,8 @@ pub use atomcode_config::{DocumentResult, DocumentStore};
 pub use client::{McpClient, McpToolInfo};
 pub use config::{
     add_auto_approved_tool_to_text, config_path_for_source, load_mcp_config,
-    load_mcp_config_including_disabled, merge_http_oauth_mcp_server_into_json_file,
+    load_mcp_config_including_disabled, merge_http_mcp_server_into_json_file,
+    merge_http_mcp_server_into_text, merge_http_oauth_mcp_server_into_json_file,
     merge_http_oauth_mcp_server_into_text, merge_stdio_mcp_server_into_json_file,
     merge_stdio_mcp_server_into_text, parse_mcp_servers, set_mcp_server_disabled_in_text,
     McpConfigSource, McpHttpAuthConfig, McpOAuthConfig, McpServerConfig, McpStorage,

@@ -45,6 +45,13 @@ fn embedded_sessions() -> Option<Arc<dyn EmbeddedSessions>> {
         .upgrade()
 }
 
+/// Whether the terminal holds `session` — on screen or in one of its
+/// background slots. Those are the terminal's conversations: switching to one
+/// brings it to the terminal's front, it is never opened a second time beside.
+pub fn terminal_holds(session: &str) -> bool {
+    embedded_sessions().is_some_and(|owner| owner.owns(session))
+}
+
 pub fn background_session_hidden(session: &str) -> bool {
     embedded_sessions().is_some_and(|owner| owner.hidden(session))
 }
@@ -88,8 +95,30 @@ fn hubs() -> &'static HubRegistry {
 ///
 /// Owned rather than borrowed: the current hub changes as sessions come and
 /// go, so there is no one `&'static` hub to hand out. The registry owns it.
+///
+/// **With the terminal's runtime embedded, it is the terminal's session**, not
+/// whichever the daemon served last. The WebUI can keep other conversations
+/// running beside the terminal's, each on a headless runtime of its own, and
+/// serving one of those moves the registry's "current" to it. A request that
+/// names no session comes from a client that only knows the terminal's
+/// conversation — the phone's stop button, an answer without a session id, the
+/// terminal echoing what was typed into it — and landing it on another
+/// conversation would stop, answer or show the wrong one.
 fn hub() -> Arc<LiveViewHub> {
-    hubs().current()
+    match embedded_binding() {
+        // A terminal whose hub is gone has nothing to speak for: the empty hub
+        // answers `Unbound` rather than handing the request to another session.
+        Some(binding) => hub_of(&binding).unwrap_or_else(|_| crate::hub_registry::unbound_hub()),
+        None => hubs().current(),
+    }
+}
+
+/// The session a request that names none is about — see [`hub`].
+fn unscoped_session() -> Option<String> {
+    match embedded_binding() {
+        Some(binding) => Some(binding.session_id),
+        None => hubs().current_session(),
+    }
 }
 
 /// Whether the daemon is holding more headless runtimes than it should.
@@ -139,15 +168,13 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
-                // A runtime with a turn running is not idle: it belongs to
+                // A runtime with a turn running, or a goal, loop, compaction or
+                // queue still to go on, is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
                 // work. It goes back into the map.
-                if matches!(
-                    runtime.handle.status().phase,
-                    RuntimePhase::InTurn
-                        | RuntimePhase::WaitingApproval
-                        | RuntimePhase::Reconfiguring
-                ) {
+                if runtime.handle.has_unfinished_work()
+                    || runtime.handle.status().phase == RuntimePhase::Reconfiguring
+                {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
@@ -239,7 +266,14 @@ pub fn register_embedded_runtime(
     let headless_owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if !headless_owner.is_empty() {
+    // Headless runtimes may be live for other sessions: the WebUI can open a
+    // second conversation while the TUI shares its own. Only a runtime already
+    // holding **this** session is in the way — two owners of one session are
+    // still refused.
+    if headless_owner
+        .values()
+        .any(|runtime| headless_session(runtime) == session_id)
+    {
         return Err(HubError::RuntimeUnavailable);
     }
     // Into the hub that speaks for THIS session, not the current one: the
@@ -276,7 +310,12 @@ pub fn register_embedded_live_view(
     let owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if !owner.is_empty() {
+    // Headless runtimes may be live for other sessions (parallel WebUI
+    // conversations); only one for **this** session is in the way.
+    if owner
+        .values()
+        .any(|runtime| headless_session(runtime) == view.session_id)
+    {
         return Err(HubError::RuntimeUnavailable);
     }
     // Into the hub that speaks for THIS session, not the current one — the
@@ -296,6 +335,16 @@ pub fn embedded_binding() -> Option<LiveBinding> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+/// Whether the embedded runtime serves a request about `requested`.
+///
+/// A request that names no session is about the current one, which the embedded
+/// runtime is; a request that names its session is too. A request for a
+/// **different** session is a second conversation: it is served by a headless
+/// runtime so both can run at once without navigating the terminal's runtime.
+fn requested_is_embedded(requested: Option<&str>, embedded_session: &str) -> bool {
+    requested.is_none_or(|requested| requested == embedded_session)
 }
 
 pub fn replace_embedded_live_view(
@@ -441,8 +490,66 @@ pub fn binding() -> Result<LiveBinding, HubError> {
 /// Number of live turns currently executing or parked for an interaction.
 /// This is a read-only projection for host resource management; joining the
 /// live stream would create a runtime when none exists and is not equivalent.
+///
+/// Every live session's, not only the current one's: with the terminal's
+/// session and the WebUI's other conversations running side by side, a host
+/// that read one hub would think the daemon idle while another session is
+/// mid-turn.
 pub fn active_count() -> usize {
-    usize::from(hub().turn_in_progress())
+    live_hubs()
+        .iter()
+        .filter(|hub| hub.turn_in_progress())
+        .count()
+}
+
+/// The hubs of every live session — the registry's, and the one an unscoped
+/// request reaches — each once.
+fn live_hubs() -> Vec<Arc<LiveViewHub>> {
+    let mut all = hubs().distinct();
+    let unscoped = hub();
+    if !all.iter().any(|seen| Arc::ptr_eq(seen, &unscoped)) {
+        all.push(unscoped);
+    }
+    all
+}
+
+/// The hub that speaks for `session` now: registered under that name **and**
+/// still bound to it. A hub that moved leaves its old name behind.
+fn bound_hub(session: &str) -> Option<Arc<LiveViewHub>> {
+    hubs().existing(session).filter(|hub| {
+        hub.binding()
+            .is_ok_and(|binding| binding.session_id == session)
+    })
+}
+
+/// The binding of the runtime this process runs `session` on, if it does: the
+/// terminal's, or one the WebUI opened beside it. [`binding`] answers for the
+/// unscoped session only.
+pub fn binding_in(session: &str) -> Option<LiveBinding> {
+    bound_hub(session)
+        .and_then(|hub| hub.binding().ok())
+        .or_else(|| binding().ok())
+        .filter(|binding| binding.session_id == session)
+}
+
+/// Whether switching a page to `session` opens that very conversation although
+/// a runtime holds it: the runtime is this process's own. A lease only says
+/// "held", which a page would otherwise read as "open in another terminal".
+///
+/// Without a terminal, a switch navigates the one bound runtime, so only its
+/// own session qualifies. A session in one of the terminal's background slots
+/// does not: opening it would change what the terminal shows.
+pub fn opens_in_place(session: &str) -> bool {
+    match embedded_binding() {
+        Some(terminal) => terminal.session_id == session || bound_hub(session).is_some(),
+        None => binding().is_ok_and(|binding| binding.session_id == session),
+    }
+}
+
+/// Whether `session` runs in this process and waits for an answer. Its log says
+/// so for a question, but never for an approval.
+pub fn waits_for_answer(session: &str) -> bool {
+    bound_hub(session).is_some_and(|hub| hub.waits_for_answer())
 }
 
 /// The working directory of the session `session`, when it has one.
@@ -478,6 +585,33 @@ pub async fn submit_confirmed_with_echo(
     hub_of(binding)?
         .submit_confirmed_with_echo_for(binding, runtime_input, echo_input, client_input_id)
         .await
+}
+
+/// Queue a browser's message to run after the current turn (issue #1909), in
+/// the hub that owns `binding`.
+pub async fn enqueue_confirmed_with_echo(
+    binding: &crate::live_hub::LiveBinding,
+    runtime_input: UserInput,
+    echo_input: UserInput,
+    client_input_id: String,
+) -> Result<atomcode_coding::SubmitReceipt, HubError> {
+    hub_of(binding)?
+        .enqueue_confirmed_with_echo_for(binding, runtime_input, echo_input, client_input_id)
+        .await
+}
+
+/// 引导 or remove one queued message of the session it names, or of the one a
+/// request naming none is about — see [`dispatch_in_session`].
+pub async fn queued_action(
+    session: Option<&str>,
+    client_input_id: String,
+    action: atomcode_coding::QueuedAction,
+) -> Result<bool, HubError> {
+    let hub = match session {
+        Some(session) => bound_hub(session).ok_or(HubError::Unbound)?,
+        None => hub(),
+    };
+    hub.queued_action(client_input_id, action).await
 }
 
 pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
@@ -535,6 +669,29 @@ pub async fn resolve_policy_intervention(
         .await
 }
 
+/// Resolve a security intervention in the session that raised it.
+///
+/// An intervention id is counted per runtime, like a request id: with more
+/// than one conversation live, resolving it in "the current" session could
+/// skip or retry a step in a conversation nobody was looking at.
+pub async fn resolve_policy_intervention_in(
+    session: &str,
+    intervention_id: u64,
+    action: atomcode_kernel::event::PolicyRecoveryAction,
+) -> Result<(), HubError> {
+    // The hub registered under that name must still be **that** session's: a hub
+    // that moved leaves its old name behind.
+    let hub = hubs()
+        .existing(session)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session)
+        })
+        .ok_or(HubError::Unbound)?;
+    hub.resolve_policy_intervention(intervention_id, action)
+        .await
+}
+
 /// The pending request of `kind` as the runtime raised it (id and payload).
 ///
 /// In the current session's hub — see [`respond`].
@@ -545,8 +702,13 @@ pub fn pending_of_kind(
 }
 
 /// How many live-runtime requests of `kind` are blocked waiting for a person.
+/// Across every live session, for the same reason [`active_count`] is: an
+/// approval waiting in a conversation beside the terminal's is still waiting.
 pub fn pending_count_of_kind(kind: &str) -> usize {
-    hub().pending_count_of_kind(kind)
+    live_hubs()
+        .iter()
+        .map(|hub| hub.pending_count_of_kind(kind))
+        .sum()
 }
 
 pub fn cancel() -> Result<(), HubError> {
@@ -617,21 +779,20 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
 /// escape hatch and got the other window's runtime killed instead, leaving its
 /// own wedge in place. A caller that knows its session should say so.
 pub async fn force_release(session: Option<String>) -> Result<bool, String> {
-    if embedded_binding().is_some() {
+    // The runtime this call is about: the session it names, or the one a
+    // request naming none is about. Another session's runtime is none of this
+    // caller's business: it may be mid-turn on another project.
+    let Some(session) = session.or_else(unscoped_session) else {
+        return Ok(false);
+    };
+    // The terminal's runtime is the terminal's to own, not the daemon's to kill.
+    // The conversations the WebUI runs beside it are the daemon's, and a wedged
+    // one still needs this way out.
+    if embedded_binding().is_some_and(|binding| binding.session_id == session) {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
     }
     let old = {
         let mut owner = headless().lock().await;
-        // The runtime this call is about: the session it names, or the current
-        // one. Another session's runtime is none of this caller's business: it
-        // may be mid-turn on another project.
-        let session = match session {
-            Some(session) => session,
-            None => match hubs().current_session() {
-                Some(session) => session,
-                None => return Ok(false),
-            },
-        };
         // Found by the session its hub now names: a runtime that switched
         // sessions is still the current session's runtime, and a map keyed by
         // the session id it was bound under would no longer find it.
@@ -756,6 +917,33 @@ pub fn current_mode() -> Option<RuntimeMode> {
 
 pub async fn set_mode(mode: RuntimeMode) -> Result<(), HubError> {
     hub().set_mode(mode).await
+}
+
+/// The approval mode of the session `session` names, if it is live.
+pub fn current_mode_of(session: &str) -> Option<RuntimeMode> {
+    bound_hub(session)?.current_mode()
+}
+
+/// Set the approval mode of the session `session` names — only that one.
+///
+/// The mode decides what runs without asking, so it is the one setting that
+/// must never reach another conversation: a WebUI tab switching its own
+/// session to Auto must not switch the terminal's.
+pub async fn set_mode_in(session: &str, mode: RuntimeMode) -> Result<(), HubError> {
+    bound_hub(session)
+        .ok_or(HubError::Unbound)?
+        .set_mode(mode)
+        .await
+}
+
+/// The model the session `session` names is on, if it is live.
+pub async fn model_selection_of(
+    session: &str,
+) -> Result<atomcode_config::mode_models::ModeSelection, HubError> {
+    bound_hub(session)
+        .ok_or(HubError::Unbound)?
+        .model_selection()
+        .await
 }
 
 pub async fn select_provider(
@@ -906,6 +1094,126 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
     })
 }
 
+/// Move the embedded terminal to `session`, for a page that follows it.
+///
+/// `Ok(None)` leaves the terminal where it is and the caller to its usual path:
+/// there is no terminal, it holds the session already, or — unless the person
+/// asked for exactly this (`now`) — the session is somebody else's view or is
+/// working on a runtime beside the terminal, which moving it would disturb, or
+/// the terminal cannot leave its own: a question on its screen stays there.
+///
+/// A session the WebUI runs beside the terminal is handed over: that runtime is
+/// stopped first, or its lease would make the terminal open a copy. The headless
+/// lock is held until the terminal has arrived, so a page reconnecting to the
+/// session in between cannot take the lease back.
+pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resumed>, HubError> {
+    // Detached: a browser that goes away must not leave the handover half done.
+    tokio::spawn(async move {
+        let mut owner = headless().lock().await;
+        match embedded_binding() {
+            Some(terminal) if terminal.session_id != session && !terminal_holds(&session) => {}
+            _ => return Ok(None),
+        }
+        let beside = owner
+            .iter()
+            .find(|(_, runtime)| headless_session(runtime) == session)
+            .map(|(hub_id, runtime)| (*hub_id, runtime.hub.clone()));
+        if let Some((hub_id, hub)) = beside {
+            if !now && hub.has_watchers() {
+                return Ok(None);
+            }
+            if hub.work_in_progress() {
+                return if now {
+                    Err(HubError::ActiveTurn)
+                } else {
+                    Ok(None)
+                };
+            }
+            if let Some(runtime) = owner.remove(&hub_id) {
+                let _ = hub.unbind_retired(&runtime.binding);
+                hubs().forget_hub(&hub);
+                if !matches!(
+                    tokio::time::timeout(FORCE_RELEASE_SHUTDOWN_TIMEOUT, runtime.handle.shutdown())
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    return Err(HubError::RuntimeRejected(format!(
+                        "session {session} could not be handed to the terminal"
+                    )));
+                }
+            }
+        }
+        match resume_or_fork_session(session).await {
+            Err(HubError::ActiveTurn) if !now => Ok(None),
+            resumed => resumed.map(Some),
+        }
+    })
+    .await
+    .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?
+}
+
+/// The session a conversation opened beside the terminal runs in: `session`
+/// itself, or — when another atomcode process holds it — a copy of it, the same
+/// way [`resume_or_fork_session`] answers for the session being navigated.
+///
+/// Keep the fork leased until the runtime takes over or cleanup finishes.
+pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside, HubError> {
+    let project_bucket = atomcode_capabilities::session::SessionManager::project_hash(
+        around,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let prepared = match crate::legacy_convert::prepare_catalog_session_resume_or_fork_in_project(
+        &project_bucket,
+        session,
+    ) {
+        Ok(Some(prepared)) => prepared,
+        Err(error) => return Err(HubError::RuntimeRejected(error.to_string())),
+        Ok(None) => {
+            crate::legacy_convert::prepare_catalog_session_resume_or_fork_any_project(session)
+                .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
+                .ok_or_else(|| {
+                    HubError::RuntimeRejected(format!("session {session:?} not found in catalog"))
+                })?
+        }
+    };
+    let opened = OpenBeside {
+        id: prepared.view.meta.id.clone(),
+        pending_lease: prepared.forked_from.as_ref().map(|_| prepared.lease),
+        forked_from: prepared.forked_from,
+        working_dir: PathBuf::from(&prepared.view.meta.working_dir),
+    };
+    Ok(opened)
+}
+
+/// What [`session_to_open_beside`] found: the session to open, and — for a copy —
+/// the one it was copied from.
+#[derive(Debug)]
+pub struct OpenBeside {
+    pending_lease: Option<atomcode_capabilities::session::SessionLease>,
+    pub id: String,
+    pub forked_from: Option<String>,
+    working_dir: PathBuf,
+}
+
+impl OpenBeside {
+    /// Take back a copy nothing could be opened on, so a failed open leaves no
+    /// conversation behind that the person never saw. The session itself, when
+    /// it was not a copy, is not this call's to delete.
+    pub fn discard_copy(self) {
+        let Some(lease) = self.pending_lease else {
+            return;
+        };
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            &self.working_dir,
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let deleted = manager.delete(&lease);
+        if let Err(error) = deleted {
+            tracing::warn!(copy = %self.id, %error, "could not take back an unopened session copy");
+        }
+    }
+}
+
 /// Move the bound runtime to a fresh staged session. This is the only safe way
 /// for the daemon to release the current idle session's lease before deleting
 /// that session from disk.
@@ -1054,6 +1362,10 @@ where
 pub struct LiveJoinError {
     message: String,
     occupant: Option<LiveOccupant>,
+    /// The session's lease is held by another runtime — another atomcode
+    /// process, as a rule. Known from the store's own error, not its wording:
+    /// it is what lets a caller open a copy, and only this refusal may.
+    session_in_use: bool,
 }
 
 /// The runtime that holds the live binding a request wanted.
@@ -1068,6 +1380,35 @@ impl LiveJoinError {
     pub fn occupant(&self) -> Option<&LiveOccupant> {
         self.occupant.as_ref()
     }
+
+    /// Whether the runtime was refused because another runtime holds the
+    /// session's lease.
+    pub fn session_in_use(&self) -> bool {
+        self.session_in_use
+    }
+
+    fn from_start(error: atomcode_coding::RuntimeStartError) -> Self {
+        let session_in_use = match &error {
+            atomcode_coding::RuntimeStartError::SessionInUse { .. } => true,
+            atomcode_coding::RuntimeStartError::Prepare(error) => error
+                .get_ref()
+                .and_then(|source| {
+                    source.downcast_ref::<atomcode_capabilities::session::SessionStoreError>()
+                })
+                .is_some_and(|error| {
+                    matches!(
+                        error,
+                        atomcode_capabilities::session::SessionStoreError::SessionInUse { .. }
+                    )
+                }),
+            _ => false,
+        };
+        Self {
+            message: error.to_string(),
+            occupant: None,
+            session_in_use,
+        }
+    }
 }
 
 impl From<String> for LiveJoinError {
@@ -1075,6 +1416,7 @@ impl From<String> for LiveJoinError {
         Self {
             message,
             occupant: None,
+            session_in_use: false,
         }
     }
 }
@@ -1111,6 +1453,7 @@ fn occupied_by(binding: &LiveBinding, phase: RuntimePhase) -> LiveJoinError {
             working_dir: binding.working_dir.display().to_string(),
             phase,
         }),
+        session_in_use: false,
     }
 }
 
@@ -1121,19 +1464,39 @@ pub async fn ensure_headless_runtime(
     mode: RuntimeMode,
     requested_session_id: Option<String>,
 ) -> Result<LiveJoin, LiveJoinError> {
+    ensure_headless_with_lease(
+        working_dir,
+        telemetry,
+        provider_name,
+        mode,
+        requested_session_id,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn ensure_headless_with_lease(
+    working_dir: PathBuf,
+    telemetry: Arc<Telemetry>,
+    provider_name: String,
+    mode: RuntimeMode,
+    requested_session_id: Option<String>,
+    pending_copy: Option<&mut OpenBeside>,
+) -> Result<LiveJoin, LiveJoinError> {
     if let Some(binding) = embedded_binding() {
-        if requested_session_id
-            .as_deref()
-            .is_some_and(|requested| requested != binding.session_id)
-        {
-            return Err(format!(
-                "embedded runtime is bound to session {:?}, requested {:?}",
-                binding.session_id,
-                requested_session_id.as_deref().unwrap_or_default()
-            )
-            .into());
+        // The embedded runtime belongs to the in-process TUI. A request about
+        // its session joins that view; a request about **another** session is
+        // a second conversation, and it gets a headless runtime of its own
+        // below. That is the same parallel-session behaviour the daemon has:
+        // one runtime per session, each browser window on its own. The TUI's
+        // runtime is not navigated, so neither window interrupts the other.
+        if requested_is_embedded(requested_session_id.as_deref(), &binding.session_id) {
+            // Join the embedded session's own hub, not the registry's current
+            // one: serving another session headlessly moves `current` there,
+            // and an unscoped request (`GET /live`) still means the TUI's view.
+            return join_for(&binding.session_id)
+                .map_err(|error| format!("live hub join failed: {error:?}").into());
         }
-        return join().map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
     // Which session this request is about: the one it names, or the current
@@ -1251,16 +1614,28 @@ pub async fn ensure_headless_runtime(
         &effective_working_dir,
         telemetry,
     );
-    let session_mode = match requested_session_id {
-        Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
-            snapshot: load_snapshot(&effective_working_dir, &id)?,
-            id,
-        },
-        None => atomcode_coding::SessionMode::Fresh,
-    };
-    let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (runtime, _) = if let Some(copy) = pending_copy.as_deref() {
+        let lease = copy
+            .pending_lease
+            .as_ref()
+            .ok_or_else(|| "missing pending fork lease".to_string())?;
+        if requested_session_id.as_deref() != Some(lease.id()) {
+            return Err("fork lease does not match requested session"
+                .to_string()
+                .into());
+        }
+        crate::kernel_runtime::start_fork_runtime(runtime_config, lease.clone()).await
+    } else {
+        let session_mode = match requested_session_id {
+            Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
+                snapshot: load_snapshot(&effective_working_dir, &id)?,
+                id,
+            },
+            None => atomcode_coding::SessionMode::Fresh,
+        };
+        crate::start_native_runtime_with_session(runtime_config, session_mode).await
+    }
+    .map_err(LiveJoinError::from_start)?;
     let CodingRuntime {
         handle,
         mut events,
@@ -1307,11 +1682,21 @@ pub async fn ensure_headless_runtime(
         Ok(binding) => binding,
         Err(error) => {
             if let Err(shutdown_error) = handle.shutdown().await {
+                // An unconfirmed shutdown may leave the runtime writing.
+                if let Some(copy) = pending_copy {
+                    copy.pending_lease = None;
+                }
                 tracing::warn!(%shutdown_error, "failed to stop an unbound live runtime");
             }
             return Err(error.into());
         }
     };
+    // Binding publishes the runtime. A later join can still fail (for
+    // example after a concurrent release), but the copy is no longer ours
+    // to delete, even if that runtime has already released its own lease.
+    if let Some(copy) = pending_copy {
+        copy.pending_lease = None;
+    }
     let event_binding = binding.clone();
     let event_handle = handle.clone();
     let event_hub = session_hub.clone();
@@ -1438,6 +1823,19 @@ mod tests {
             serde_json::to_value(&other).unwrap(),
             serde_json::json!("provider \"x\" not found")
         );
+    }
+
+    /// A request about the embedded session joins it; a request that names a
+    /// different session is a second conversation and gets its own runtime
+    /// instead of being refused.
+    #[test]
+    fn only_the_embedded_session_is_served_by_the_embedded_runtime() {
+        assert!(super::requested_is_embedded(None, "session-a"));
+        assert!(super::requested_is_embedded(Some("session-a"), "session-a"));
+        assert!(!super::requested_is_embedded(
+            Some("session-b"),
+            "session-a"
+        ));
     }
 
     #[tokio::test]

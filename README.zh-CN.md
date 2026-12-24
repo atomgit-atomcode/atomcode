@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.1-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
@@ -396,6 +396,8 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 支持 PNG、JPEG、GIF 和 WebP，每张图片最多 20 MiB。
 相对路径以启动 AtomCode 时所在的目录为基准。
 
+外部应用可以用 `atomcode model list --json` 查询模型，用 `atomcode usage --json` 查询 CodingPlan 额度。详见[模型选择与会话用量 CLI 接口](docs/cli-model-usage.md)。
+
 在 headless 模式下，需要确认的 `bash` 会自动批准并写到 stderr；其他需要确认的工具会被拒绝。
 
 然后直接用自然语言描述你想做的事：
@@ -432,7 +434,8 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | `Ctrl+T` | 切换 `reasoning_effort` |
 | `Ctrl+O` | 显示 / 隐藏工具输出与思考过程（详细模式） |
 | `Ctrl+U` | 清空当前行 |
-| `Ctrl+W` | 删除一个单词 |
+| `Ctrl+W / Ctrl+Backspace / Alt+Backspace` | 删除前一个单词（有些终端把 `Ctrl+Backspace` 发成 `^H`，只会删一个字符，请用 `Ctrl+W`） |
+| `Ctrl+Left / Ctrl+Right` | 前移 / 后移一个单词（也可用 `Alt+Left / Alt+Right`、`Alt+B / Alt+F`） |
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+V / Ctrl+Alt+V` | 把剪贴板里的图片以 `[Image #N]` 附加到输入框（文本用终端自己的粘贴）；Windows Terminal 下用 `Ctrl+Alt+V` 或 `/paste` |
 
@@ -443,6 +446,14 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 > - `Alt+Enter` 在多数终端的字节层面就能工作，但 **Windows Terminal 默认把它绑给"切换全屏"** — 在 设置 → 操作 中删掉那条绑定即可释放。
 > - Xshell 不支持 Kitty 协议；可在键盘映射设置中把某个空闲组合映射为发送 `ESC, Enter`（`\x1b\r`）达到同样效果，或直接从剪贴板粘贴多行文本（已启用 bracketed paste）。
 
+> **macOS 下粘贴图片**
+>
+> 在本机运行 AtomCode 时，按 **`Ctrl+V`**（`⌃V`），或输入 **`/paste`** 后按回车。输入框出现 `[Image #N]` 就表示图片已附加。
+>
+> 本地终端保持聚焦时，AtomCode 会定期检查剪贴板格式和变更编号，发现新图片会短暂提示。检查时不会读取图片内容或自动附加图片。此定时检查不适用于 tmux、SSH 或浏览器终端。
+>
+> 剪贴板里只有截图时，在 macOS 自带终端和 iTerm2 中按 `Cmd+V`（`⌘V`）可能没有反应。如果终端把这个按键传给 AtomCode，或粘贴的是可识别的图片文件路径，`⌘V` 也能附加图片。
+
 > **Windows 下粘贴图片：**
 > Windows Terminal 和 conhost 默认把 `Ctrl+V` 绑给它们自己的 `paste` action — 这个 action 只会从剪贴板读 `CF_UNICODETEXT`，剪贴板上只有图片时它什么都不会发，应用里的 `Ctrl+V` 处理器根本收不到事件。三种解法：
 >
@@ -452,7 +463,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 >
 > Git Bash（MinTTY）不拦截 `Ctrl+V`，开箱即用。
 >
-> 剪贴板里出现新图片时（比如用 `Win+Shift+S` 截图），输入框右上角会显示几秒 `剪贴板有图片 · ctrl+alt+v 或 /paste 粘贴`（macOS 和 Linux 上是 `剪贴板有图片 · ctrl+v 粘贴`）。系统截图工具和 Qt 类截图工具（PixPin、Snipaste）放进剪贴板的图也能读，包括它们使用的 `CF_DIBV5` 格式。
+> 剪贴板里出现新图片时（比如用 `Win+Shift+S` 截图），输入框右上角会显示几秒 `剪贴板有图片 · ctrl+alt+v 或 /paste 粘贴`（Linux 上是 `剪贴板有图片 · ctrl+v 粘贴`）。系统截图工具和 Qt 类截图工具（PixPin、Snipaste）放进剪贴板的图也能读，包括它们使用的 `CF_DIBV5` 格式。
 
 ### 导航
 
@@ -530,7 +541,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | `/diff`            | 显示当前修改的 git diff                                      |
 | `/undo`            | 撤销某一轮的文件编辑（`/undo` 或 `/undo N`）                 |
 | `/view <文件路径>` | 在浮层窗口中查看文件内容                                     |
-| `/paste`           | 从剪贴板粘贴图片（Windows 下 Ctrl+V 被终端拦截时的备用入口） |
+| `/paste`           | 优先粘贴剪贴板里的图片，没有图片时粘贴文本                   |
 | `/copy`            | 复制上一条回复；`/copy code [N\|all]` 只复制代码块（经典界面里 `/copy` 仍复制代码块） |
 | `/cost`            | 显示本次会话的 token 消耗                                    |
 | `/context`         | 查看上下文预算占用明细                                       |

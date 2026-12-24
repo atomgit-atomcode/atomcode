@@ -2369,6 +2369,28 @@ mod tests {
         assert_eq!(c.messages[5], tail_before, "trailing user preserved");
     }
 
+    #[test]
+    fn a_user_interruption_is_known_by_its_origin_or_by_its_old_text() {
+        assert!(Message::user_interruption().is_user_interruption());
+        // By origin alone: the wording may change under it.
+        let mut reworded = Message::user_interruption();
+        reworded.text = "stopped".into();
+        assert!(reworded.is_user_interruption());
+
+        // Sessions written before the origin existed carry only this text.
+        let old = "[The previous response was interrupted by the user before completing. \
+                   Reconsider whether the original request still applies.]";
+        assert!(Message::synthetic_user(old).is_user_interruption());
+
+        // The same words from a person, or from another role, are not one.
+        assert!(!Message::user(old).is_user_interruption());
+        assert!(!Message::assistant(old, vec![]).is_user_interruption());
+        let mut tool = Message::synthetic_user(old);
+        tool.role = Role::Tool;
+        assert!(!tool.is_user_interruption());
+        assert!(!Message::synthetic_user("a reminder").is_user_interruption());
+    }
+
     // NoCompaction (the neutral default strategy) returns a noop plan.
     #[tokio::test]
     async fn no_compaction_plans_noop() {

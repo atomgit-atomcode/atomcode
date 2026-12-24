@@ -117,22 +117,36 @@ impl View for Steering {
 }
 
 /// A header, then one compact `↳ <text>` preview row per waiting message, oldest
-/// first. Empty (no header) when nothing is queued.
+/// first — once for what is steered into this turn, once for what is queued to
+/// run after it. Empty (no header) when nothing waits.
 fn bars(moment: &Moment, width: u16) -> Vec<Line> {
-    if moment.queued.is_empty() {
+    let steered: Vec<&str> = moment
+        .queued
+        .iter()
+        .filter(|line| !line.after_turn)
+        .map(|line| line.text.as_str())
+        .collect();
+    let queued: Vec<&str> = moment
+        .runtime_queue
+        .iter()
+        .map(|item| item.text.as_str())
+        .collect();
+    let mut out = section(&steered, t(Msg::SteeringQueued).as_ref(), width);
+    out.extend(section(&queued, t(Msg::QueueWaiting).as_ref(), width));
+    out
+}
+
+fn section(texts: &[&str], header: &str, width: u16) -> Vec<Line> {
+    if texts.is_empty() {
         return Vec::new();
     }
     let mut out = El::styled(
-        format!("({}) {}", moment.queued.len(), t(Msg::SteeringQueued)),
+        format!("({}) {header}", texts.len()),
         theme::fg(Role::Muted),
     )
     .lay(width);
-    for (index, message) in moment.queued.iter().enumerate() {
-        let preview = message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    for (index, text) in texts.iter().enumerate() {
+        let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let text = format!("  ↳ {}. {preview}", index + 1);
         let text = if crate::width::str_width(&text) > width as usize {
             let ellipsis = crate::width::take_width("…", width as usize);
@@ -220,6 +234,53 @@ mod tests {
                 .any(|l| l.contains('↳') && l.contains("看看 crates/ 的结构")),
             "the message is a ↳ entry: {lines:#?}"
         );
+    }
+
+    /// Issue #1909: what is steered into this turn and what waits for the next
+    /// are two lists, each under its own header. A line this screen queued is
+    /// drawn once, from the runtime's list, not again with the steered lines.
+    #[test]
+    fn steered_and_queued_lines_are_drawn_apart() {
+        let mut m = waiting("fold this in");
+        m.queued.push(crate::moment::Queued {
+            id: "tui-2".into(),
+            text: "run this after".into(),
+            after_turn: true,
+            ..Default::default()
+        });
+        m.runtime_queue = vec![
+            atomcode_host_api::QueuedMessage {
+                receipt: "tui-2".into(),
+                text: "run this after".into(),
+                images: 0,
+            },
+            atomcode_host_api::QueuedMessage {
+                receipt: "web-1".into(),
+                text: "from the browser".into(),
+                images: 0,
+            },
+        ];
+        let lines = draw(&m, 80, 12);
+        let entries: Vec<&String> = lines.iter().filter(|l| l.contains('↳')).collect();
+        assert_eq!(entries.len(), 3, "{lines:#?}");
+        let headers: Vec<&String> = lines
+            .iter()
+            .filter(|l| !l.is_empty() && !l.contains('↳'))
+            .collect();
+        assert_eq!(headers.len(), 2, "one header per list: {lines:#?}");
+        assert!(
+            headers[0].starts_with("(1)") && headers[1].starts_with("(2)"),
+            "{headers:#?}"
+        );
+        let steered_at = lines
+            .iter()
+            .position(|l| l.contains("fold this in"))
+            .unwrap();
+        let queued_at = lines
+            .iter()
+            .position(|l| l.contains("run this after"))
+            .unwrap();
+        assert!(steered_at < queued_at, "steered first: {lines:#?}");
     }
 
     #[test]

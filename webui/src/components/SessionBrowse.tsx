@@ -11,10 +11,12 @@ const LIVE_REFRESH_MS = 3_000;
 /** A display-only reader: never attaches a runtime or subscribes to its events.
  *  `live` — another runtime is running the session — re-reads its newest page
  *  so the view follows the log that runtime is writing. */
-export function SessionBrowse({ session, renderMessages, live = false }: {
+export function SessionBrowse({ session, renderMessages, live = false, onReadingEnd }: {
   session: SessionMetaWithProject;
   renderMessages: (messages: SessionMessage[], viewport: () => HTMLDivElement | null, unsettled: boolean) => ComponentChildren;
   live?: boolean;
+  /** Whether the loaded history is shown at its end — nobody is reading back. */
+  onReadingEnd?: (atEnd: boolean) => void;
 }) {
   const t = useT();
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
@@ -35,6 +37,11 @@ export function SessionBrowse({ session, renderMessages, live = false }: {
   const wasLive = useRef(live);
   const finalRefreshPending = useRef(false);
   const refreshNow = useRef<() => void>(() => {});
+  function reportReadingEnd() {
+    const el = viewport.current;
+    onReadingEnd?.(!!el && el.scrollHeight - el.scrollTop - el.clientHeight < 80);
+  }
+  useEffect(() => () => onReadingEnd?.(false), []);
   useEffect(() => {
     const controller = new AbortController();
     reader.current = controller;
@@ -46,7 +53,11 @@ export function SessionBrowse({ session, renderMessages, live = false }: {
         shown.current = JSON.stringify(detail.messages);
         setMessages(detail.messages);
         setOlder(detail.history_older);
-        requestAnimationFrame(() => { if (!controller.signal.aborted && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; });
+        requestAnimationFrame(() => {
+          if (controller.signal.aborted || !viewport.current) return;
+          viewport.current.scrollTop = viewport.current.scrollHeight;
+          reportReadingEnd();
+        });
       }
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); })
       .finally(() => { if (reader.current === controller) loadingRef.current = false; });
@@ -121,6 +132,7 @@ export function SessionBrowse({ session, renderMessages, live = false }: {
     const top = viewport.current?.scrollTop ?? 0;
     if (top < lastScroll.current && top < 80) void loadOlder();
     lastScroll.current = top;
+    if (messages !== null) reportReadingEnd();
     refreshNow.current();
   }} onWheel={event => {
     if (event.deltaY < 0 && (viewport.current?.scrollTop ?? 0) < 80) void loadOlder();

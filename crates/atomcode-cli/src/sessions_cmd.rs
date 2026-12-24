@@ -123,3 +123,71 @@ pub(crate) fn handle(command: SessionsCli, dirs: &ProductDirs) -> Result<()> {
     }
     Ok(())
 }
+
+/// Count recorded consumption, including work later undone. Never resume or migrate a session.
+pub(crate) fn usage(dirs: &ProductDirs, id: &str, json: bool) -> Result<()> {
+    use atomcode_kernel::session::SessionEvent;
+    let root = SessionManager::sessions_root(dirs);
+    let scan = SessionManager::scan_catalog(&root);
+    if scan.diagnostics.iter().any(|d| d.path == root) {
+        bail!("Cannot read session catalog");
+    }
+    let mut matches = scan.entries.iter().filter(|e| !e.delegated() && e.id == id);
+    let entry = matches.next().context("Saved session not found")?;
+    if matches.next().is_some() {
+        bail!("Ambiguous session ID across projects");
+    }
+    if entry.needs_newer_version {
+        bail!("Session requires a newer version of AtomCode");
+    }
+    let manager = SessionManager::with_root(root.join(&entry.project_bucket));
+    if entry.presence == CatalogPresence::LegacyOnly || !manager.is_event_session(id) {
+        bail!("Session has no native event log");
+    }
+    // A fork copies the parent's log. Only facts after that prefix belong to this session.
+    let header = manager
+        .read_event_header(id)
+        .map_err(|_| anyhow::anyhow!("Cannot read session event header"))?;
+    if header.id != id || header.member.is_some() {
+        bail!("Session header does not identify the requested standalone session");
+    }
+    let events = manager
+        .load_events(id)
+        .map_err(|_| anyhow::anyhow!("Cannot read session event log"))?;
+    if header.inherited > events.len() {
+        bail!("Session event log is missing inherited records");
+    }
+    let mut prompt = 0u64;
+    let mut completion = 0u64;
+    let mut cached = 0u64;
+    let mut records = 0u64;
+    for item in events.into_iter().skip(header.inherited) {
+        if let SessionEvent::Usage { usage, .. } = item.event {
+            records += 1;
+            prompt += u64::from(usage.prompt);
+            completion += u64::from(usage.completion);
+            cached += u64::from(usage.cached);
+        }
+    }
+    let mut out = io::stdout().lock();
+    if json {
+        let report = serde_json::json!({
+            "schema_version": 1, "session_id": id, "usage_records": records,
+            "prompt_tokens": prompt, "completion_tokens": completion,
+            "cached_tokens": cached, "total_tokens": prompt + completion
+        });
+        writeln!(out, "{report}")?;
+    } else {
+        writeln!(
+            out,
+            "Session {} ({} usage records)\nPrompt: {}  Completion: {}  Cached: {}  Total: {}",
+            id.escape_debug(),
+            records,
+            prompt,
+            completion,
+            cached,
+            prompt + completion
+        )?;
+    }
+    Ok(())
+}

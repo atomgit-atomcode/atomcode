@@ -8,22 +8,34 @@
 
 ## 1. 用户如何添加一个 MCP server
 
-### 1.1 `atomcode mcp add`（最快；仅 stdio）
+### 1.1 `atomcode mcp add`（stdio 和 HTTP）
 
 ```bash
 # 写进项目根 .mcp.json（默认当前目录）
 atomcode mcp add playwright npx @playwright/mcp@latest
 
 # 写进用户级 ~/.atomcode/mcp.json
-atomcode mcp add playwright npx -y @playwright/mcp@latest --global
+atomcode mcp add --global playwright -- npx -y @playwright/mcp@latest
 
 # 指定项目目录
 atomcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo
 ```
 
-首参是 server 键名，其后整串是可执行文件 + 参数。**同名会整段覆盖**该键（只写 `command`/`args`，原有 `env` 等字段不保留）。HTTP 型 server 请手写 JSON。
+默认使用 stdio。可执行文件带选项时，在命令前加 `--`，避免将子进程的参数当作 AtomCode 选项。
 
-### 1.2 手写配置（HTTP 只能走这条）
+HTTP 示例（Bash / Zsh）：
+
+```bash
+atomcode mcp add --transport http --scope user atomoa https://oa.atomgit.com/api/mcp \
+  --header 'Authorization: Bearer ${ATOMOA_TOKEN}'
+```
+
+- `--transport http`（`-t http`）接受一个 HTTP(S) URL。`--header`（`-H`）可重复传入多个不同名称的请求头，名称不区分大小写。
+- 默认 `--scope project` 写入项目的 `.mcp.json`。`--scope user`（`-s user`）与 `--global` 等效，两者选一个即可。**同名服务会整段替换**，包括原有的授权和环境变量配置。
+- 单引号让 shell 保留 `${ATOMOA_TOKEN}`。在启动 AtomCode 的环境中设置这个变量，加载配置时再展开。直接传入令牌会明文写入 JSON，也可能留在 shell 历史中。不要把令牌提交到仓库。
+- 添加命令只写配置。已启动的会话可以用 `/mcp reload` 重新加载。
+
+### 1.2 手写配置
 
 项目根 `.mcp.json` 或用户级 `~/.atomcode/mcp.json`，顶层键 `mcpServers`（兼容旧键 `servers`）：
 
@@ -157,7 +169,7 @@ let prepare = PrepareOptions {
 
 不经运行时、自己管这两份文档的宿主（比如自己的 MCP 管理界面）用纯文本函数：
 `parse_mcp_servers`、`set_mcp_server_disabled_in_text`、`merge_stdio_mcp_server_into_text`、
-`merge_http_oauth_mcp_server_into_text`、`add_auto_approved_tool_to_text`（读、解密 → 调函数 → 加密、存），
+`merge_http_mcp_server_into_text`、`merge_http_oauth_mcp_server_into_text`、`add_auto_approved_tool_to_text`（读、解密 → 调函数 → 加密、存），
 或用 `McpStorage::new(project_dir, user_dir).with_user_config(..).with_tokens(..)` 走同一套读写；
 OAuth 登录要把令牌存进宿主的文档时用 `login_mcp_oauth_saving_to`。判据：
 `crates/atomcode-coding/tests/mcp_hosted_storage.rs`、`crates/atomcode-capabilities/src/mcp/config.rs` 的
@@ -220,6 +232,8 @@ tool_search = "on" # 默认；也可选 "auto" 或 "off"
 模型需要先搜索再调用尚未加载的 MCP 工具，可能多一次模型请求；如发现工具搜索不可靠，
 可显式设为 `off` 恢复全量定义。核心工具继续直接提供。
 
+没有配置任何 MCP server 时不提供 `mcp_search`；server 正在连接或连接失败时仍提供。
+
 按需加载时，模型先调用普通工具 `mcp_search`，用 server 名、工具名或描述中的关键词
 查找工具；空 `query` 浏览目录，`offset` 翻页，`limit` 为 1–32（默认 8）。返回值只有工具名、短描述、
 大小与加载状态，**不把完整 schema 写进对话**。下一轮 `tools` 数组才放入已选工具的完整
@@ -246,7 +260,7 @@ schema，模型按原 `mcp__<server>__<tool>` 名称调用，审批、plan mode 
 - **`MCP-Protocol-Version`**：HTTP 传输在握手之后的每个请求（含 `notifications/initialized` 与会话 DELETE）都回显**服务器同意的**修订；握手本身不带、空值不带、用户自钉该头时不覆盖。
 - **客户端能力**：`initialize` 声明**空** `capabilities: {}`——我们不实现 roots / sampling / elicitation。（历史上曾错误地声明 `{"tools": {}}`，`tools` 是服务器能力。）
 - **方法**：`initialize`、`tools/list`、`tools/call`。
-- **Server instructions**：读取 `initialize` 响应中的可选 `instructions`，以 `<mcp-server-instructions>` 不可信边界包裹（不得复用权威 `<system-reminder>`），作为**系统提示词的一个片段**（`SystemPromptSvc`，与 harness 自带 `mcp` 行同一槽位 `mcp`/62）随每轮渲染——不是对话里的一条消息，模型不会把它当成待回复的输入；内容不变时每轮字节相同，前缀缓存不受影响。由 `mcp-host` 行在发布 / 撤下 MCP 工具时刷新：只有该 server 至少一个工具已挂载到当前 runtime 时才出现；`/mcp reload`、撤销（untrust / logout）后随工具一起移除。（不能用请求期 hook 改 system 消息：宿主只保留 hook 追加在末尾的内容，对前面消息的改动会被整体丢弃。）该内容不写入 session 快照，并被明确限制为该 server 的工具使用指引，不能覆盖 system、用户、项目、安全、权限或审批规则。每个 server 最多 4000 字符，单次请求合计最多 16000 字符；当前没有独立开关。**未声明 `instructions` 的已挂载 server 也以最小占位（仅 server 名，标注 "mounted, no instructions"）出现**——占位同样计入单次请求 16000 字符上限，让模型知道该 server 存在（其工具经 `mcp_search` 按需加载）。
+- **Server instructions**：读取 `initialize` 响应中的可选 `instructions`，以 `<mcp-server-instructions>` 不可信边界包裹（不得复用权威 `<system-reminder>`），边界之前附上如何读它的规则（没有指引时两者都不发），作为**系统提示词的一个片段**（`SystemPromptSvc`，与 harness 自带 `mcp` 行同一槽位 `mcp`/62）随每轮渲染——不是对话里的一条消息，模型不会把它当成待回复的输入；内容不变时每轮字节相同，前缀缓存不受影响。由 `mcp-host` 行在发布 / 撤下 MCP 工具时刷新：只有该 server 至少一个工具已挂载到当前 runtime 时才出现；`/mcp reload`、撤销（untrust / logout）后随工具一起移除。（不能用请求期 hook 改 system 消息：宿主只保留 hook 追加在末尾的内容，对前面消息的改动会被整体丢弃。）该内容不写入 session 快照，并被明确限制为该 server 的工具使用指引，不能覆盖 system、用户、项目、安全、权限或审批规则。每个 server 最多 4000 字符，单次请求合计最多 16000 字符；当前没有独立开关。**未声明 `instructions` 的已挂载 server 也以最小占位（仅 server 名，标注 "mounted, no instructions"）出现**——占位同样计入单次请求 16000 字符上限，让模型知道该 server 存在（其工具经 `mcp_search` 按需加载）。
 - **MCP 指引预算顺序**：先为各已挂载 server 的名称和最小内容预留空间，再用剩余预算填充使用指引，避免长指引挤掉后续 server 的存在提示。名称本身超限时按稳定顺序保留，并提示省略；标题、占位、指引、截断提示和外层边界都计入总预算。
 - **stdio 帧**：标准 NDJSON（一行一条 JSON-RPC）；额外兼容读取旧式 `Content-Length:` + 正文；对启动期打到 stdout 的非协议日志行有容忍（上限 100 行）。
 - **stdio 断线重连**：进程退出 / EPIPE 等可恢复错误触发一次自动重连（generation 计数避免并发重复重启）。**已发出的 `tools/call` 不会自动重放**——副作用不明时宁可报错，不重复执行。

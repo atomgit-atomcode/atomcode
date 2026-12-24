@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -76,7 +76,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>配置文件</b><em>19 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>配置文件</b><em>22 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="配置文件">配置文件</h1>
       <p class="lede">AtomCode 的配置采用 TOML 格式,支持多个 provider 并行存在、随时切换。本页讲清每一个字段的含义和常见 provider 的示例配置。</p>
@@ -322,6 +322,45 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
       <h2 id="ui-keybindings">TUI 快捷键</h2>
       <p>在 <code>[ui.keybindings]</code> 下设置 <code>newline = ["alt+j", "ctrl+j"]</code> 自定义换行组合键。也可在 <code>/config</code> 搜索“换行”，通过按键录入或手动填写配置，保存后立即生效。详见<a href="./keybindings.html#custom-newline">自定义换行快捷键</a>。</p>
+
+      <h2 id="ui-footer">TUI 状态栏</h2>
+      <p>底部状态栏显示哪些字段、按什么顺序、用什么颜色，都在 <code>[ui.footer]</code> 下配置。更方便的做法是在 <code>/config</code> 里搜索“状态栏”，修改后立即生效：</p>
+      <ul>
+        <li><strong>状态栏字段</strong>：回车打开字段列表，空格勾选或取消，<code>Alt+↑/↓</code> 调整顺序，回车保存，<code>Ctrl+D</code> 恢复默认。</li>
+        <li><strong>状态栏颜色</strong>：回车打开字段列表，每项按自己的颜色显示；选中字段后回车，从 <code>auto</code>、主题色中选择，或选“自定义…”输入 <code>0</code>–<code>255</code> / <code>#rrggbb</code>。</li>
+      </ul>
+      <pre><code>[ui.footer]
+segments = ["mode", "model", "branch", "ctx", "cache", "clock", "activity"]
+colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "muted" }</code></pre>
+      <p>手动编辑配置文件时，字段或颜色写错的项会被跳过，状态栏照常显示。</p>
+      <table>
+        <thead><tr><th>字段</th><th>内容</th></tr></thead>
+        <tbody>
+          <tr><td><code>mode</code></td><td>权限模式徽标（ask 模式不显示）</td></tr>
+          <tr><td><code>member</code></td><td>正在查看的团队成员</td></tr>
+          <tr><td><code>model</code></td><td>模型名（含思考档位）</td></tr>
+          <tr><td><code>cwd</code></td><td>工作目录路径；默认布局在 git 仓库中显示为“项目 [分支]”</td></tr>
+          <tr><td><code>project</code></td><td>项目名</td></tr>
+          <tr><td><code>branch</code></td><td>git 分支；自定义字段后与目录分开显示</td></tr>
+          <tr><td><code>ctx</code></td><td>上下文用量</td></tr>
+          <tr><td><code>cache</code></td><td>本会话缓存命中率</td></tr>
+          <tr><td><code>tokens</code></td><td>本会话累计输入 / 输出 token</td></tr>
+          <tr><td><code>turns</code></td><td>回合数</td></tr>
+          <tr><td><code>tools</code></td><td>工具调用次数</td></tr>
+          <tr><td><code>elapsed</code></td><td>当前回合已用时间（运行时显示）</td></tr>
+          <tr><td><code>clock</code></td><td>当前时间</td></tr>
+          <tr><td><code>session</code></td><td>会话名称</td></tr>
+          <tr><td><code>loop</code></td><td><code>/loop</code> 运行状态</td></tr>
+          <tr><td><code>allowance</code></td><td>额度接近用完时的提醒</td></tr>
+          <tr><td><code>quota</code></td><td>各额度窗口用量，如“5小时 32% · 每周 10%”；最高一项到 80% 变黄、95% 变红</td></tr>
+          <tr><td><code>activity</code></td><td>运行中动画</td></tr>
+          <tr><td><code>update</code></td><td>新版本提示（仅在有剩余空间时显示）</td></tr>
+          <tr><td><code>version</code></td><td>当前版本号</td></tr>
+          <tr><td><code>jobs</code></td><td>后台 shell 任务数（固定显示在最右侧）</td></tr>
+        </tbody>
+      </table>
+      <p>默认字段为 <code>mode, member, model, cwd, branch, ctx, cache, loop, allowance, activity, update, jobs</code>，此时目录和分支合并显示为“项目 [分支]”；自定义字段后，<code>cwd</code> 只显示目录，<code>branch</code> 单独显示。只改颜色不会改变合并显示。没有内容的字段不占位置。终端宽度不够时不换行，每个字段要么完整显示、要么隐藏：默认布局先把目录缩成项目名，再依次隐藏上下文用量和缓存率；自定义布局按你的顺序从末尾开始隐藏。模型名始终保留。<code>!</code> 命令模式提示和 Ctrl+C 退出确认不受此配置影响。</p>
+      <p>颜色可以是主题色名（<code>brand</code>、<code>accent</code>、<code>muted</code>、<code>faint</code>、<code>secondary</code>、<code>success</code>、<code>warning</code>、<code>error</code>、<code>mode</code>，会跟随亮色 / 暗色主题）、<code>0</code>–<code>255</code> 的 256 色索引或 <code>#rrggbb</code>；不支持对应色彩的终端会自动换成最接近的颜色。<code>separator</code> 设置分隔符颜色；<code>auto</code> 表示使用字段自带颜色。注意：给 <code>ctx</code> 指定固定颜色后，它不再随用量由绿变黄、变红。</p>
 
       <h2 id="下一步">下一步</h2>
       <ul>

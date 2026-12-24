@@ -1651,11 +1651,9 @@ package = \"com.atomcode.tools.zig\"
     }
 
     /// 环境变量是进程全局的，测试之间要串行并复原。
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn settings_read_the_base_from_config_toml() {
-        let _guard = ENV_LOCK
+        let _guard = crate::atomcode_home_test_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 目录名只留数字：Windows 路径不接受 `SystemTime` 的 Debug 输出（带冒号）。

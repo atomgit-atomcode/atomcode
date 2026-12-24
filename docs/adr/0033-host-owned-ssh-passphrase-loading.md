@@ -1,6 +1,6 @@
 # 0033: SSH passphrases stay in the OS store and load through a host-owned worker
 
-Status: implemented for review; Linux/Windows native backend validation remains pending.
+Status: implemented for review; Windows native backend validation remains pending; on Linux registration is refused (see Limits).
 
 ## Context
 
@@ -18,6 +18,8 @@ Unattended Git needs existing authentication capability, not a model-visible pas
 ## Limits and consequences
 
 This protects application data flow, not against arbitrary code executing with equivalent OS credential-store privileges. Agent process checks are defense in depth, not protection against ptrace or a compromised account. Custom, proxied and forwarded agents are supported by ordinary external provisioning, but are not automatic destinations for stored credentials.
+
+On Linux the agent check cannot succeed for an ordinary user. It reads `/proc/<pid>/exe` of the socket's peer, which the kernel denies for OpenSSH's agent; after `eval $(ssh-agent)` the peer is a parent that has exited, and under systemd socket activation it is systemd. Registration is refused with that reason (`AgentUnidentified`) rather than the check being dropped: a forwarded agent is a same-user process too, and would receive the key on another machine. Supporting Linux needs another way to identify the agent.
 
 The operator must provision the service account's agent and unlocked OS store. OpenSSH agent lifetime support varies; explicit lifetime requests fail on unsupported combinations; the default passes no lifetime override and follows the agent policy. Locks, hardware confirmation, host trust and expiry can still prevent unattended Git. Remote access is not inferred from local setup checks.
 

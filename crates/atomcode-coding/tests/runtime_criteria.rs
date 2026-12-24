@@ -17,7 +17,7 @@ mod non_temp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use atomcode_capabilities::session::SessionManager;
+use atomcode_capabilities::session::{events::storage_id, SessionManager};
 use atomcode_coding::{
     CodingAgentConfig, CodingProviderFactory, CodingRuntime, CodingRuntimeEvent,
     CodingRuntimeStart, PrepareOptions, ProviderBuildError, RewindScope, RuntimeMode, SessionMode,
@@ -141,7 +141,11 @@ fn assert_compaction_replays_sent_prefix(recorder: &Recorder, at: usize) {
 const CUT_OFF: &str = "Section 1: overview. The player picks a face and a skin tone; \
     Section 2: levels. Thirty seconds each, three misses and it is over. Section 3: art.";
 
-struct RecordingProvider(Arc<Recorder>);
+struct RecordingProvider {
+    recorder: Arc<Recorder>,
+    /// The budget of the model it was built for.
+    budget: Option<u32>,
+}
 
 #[async_trait::async_trait]
 impl LlmProvider for RecordingProvider {
@@ -150,7 +154,11 @@ impl LlmProvider for RecordingProvider {
     }
 
     fn context_window(&self) -> u32 {
-        self.0.window.load(Ordering::SeqCst)
+        self.recorder.window.load(Ordering::SeqCst)
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.budget.unwrap_or_else(|| self.context_window())
     }
 
     async fn chat_stream(
@@ -159,13 +167,17 @@ impl LlmProvider for RecordingProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        self.0.requests.lock().unwrap().push(messages.to_vec());
+        self.recorder
+            .requests
+            .lock()
+            .unwrap()
+            .push(messages.to_vec());
         let mut names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
         names.sort();
-        self.0.tools.lock().unwrap().push(names);
-        self.0.defs.lock().unwrap().push(tools.to_vec());
-        self.0.options.lock().unwrap().push(options.clone());
-        let n = self.0.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.recorder.tools.lock().unwrap().push(names);
+        self.recorder.defs.lock().unwrap().push(tools.to_vec());
+        self.recorder.options.lock().unwrap().push(options.clone());
+        let n = self.recorder.count.fetch_add(1, Ordering::SeqCst) + 1;
         // A prompt that names a file to read asks for it once; the result comes
         // back as the next request's last message, and is echoed.
         // A request tail (a plan-mode reminder, a skill nudge) rides after the
@@ -375,7 +387,7 @@ impl LlmProvider for RecordingProvider {
             Some(m)
                 if m.role == Role::User
                     && m.text == "blip"
-                    && !self.0.blipped.swap(true, Ordering::SeqCst) =>
+                    && !self.recorder.blipped.swap(true, Ordering::SeqCst) =>
             {
                 return Err(ProviderError {
                     retryable: false,
@@ -537,14 +549,14 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
-        let delay = self.0.answer_delay_ms.load(Ordering::SeqCst);
+        let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         Ok(Box::pin(futures::stream::iter(vec![
             first,
             StreamEvent::Usage(TokenUsage {
-                prompt: match self.0.prompt_tokens.load(Ordering::SeqCst) {
+                prompt: match self.recorder.prompt_tokens.load(Ordering::SeqCst) {
                     0 => 10,
                     reported => reported,
                 },
@@ -561,7 +573,7 @@ struct RecordingFactory(Arc<Recorder>);
 impl CodingProviderFactory for RecordingFactory {
     fn build(
         &self,
-        _config: &CodingAgentConfig,
+        config: &CodingAgentConfig,
         _session_id: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
         // Credentials that stopped working, which is the product's own error
@@ -571,7 +583,10 @@ impl CodingProviderFactory for RecordingFactory {
                 "credentials expired".into(),
             ));
         }
-        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider(self.0.clone()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider {
+            recorder: self.0.clone(),
+            budget: config.effective_window,
+        });
         self.0.built.lock().unwrap().push(Arc::downgrade(&provider));
         Ok(provider)
     }
@@ -1010,6 +1025,24 @@ async fn the_turn_is_stored_before_it_is_reported_finished() {
 
     turn(&mut runtime, "remember pineapple").await;
 
+    let log = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .load_events(&id)
+    .unwrap();
+    use atomcode_capabilities::session::events::TurnFiles;
+    let observations: Vec<_> = log
+        .iter()
+        .filter_map(|item| {
+            TurnFiles::from_event(&item.event).map(|files| (item.seq, item.event.turn(), files))
+        })
+        .collect();
+    assert_eq!(observations.len(), 1);
+    let (seq, turn_id, files) = &observations[0];
+    assert_eq!(files, &TurnFiles::Unavailable, "outside a repository");
+    assert!(log.iter().any(|item| item.seq > *seq && matches!(item.event, atomcode_kernel::session::SessionEvent::TurnEnd { turn, .. } if turn == *turn_id)));
+
     let stored = SessionManager::for_project(
         env.project.path(),
         &atomcode_coding::config::product_dirs_from_env(),
@@ -1027,6 +1060,64 @@ async fn the_turn_is_stored_before_it_is_reported_finished() {
         .iter()
         .any(|m| m.role == Role::Assistant && m.text == "answer 1"));
     runtime.handle.shutdown().await.unwrap();
+}
+
+async fn turn_files_are_workspace_relative_deltas_independent_of_later_edits() {
+    use atomcode_capabilities::session::{events::TurnFiles, FileChangeSummary};
+    let env = env();
+    let project = env.project.path();
+    git(project, &["init", "-q"]);
+    git(project, &["config", "user.email", "t@t"]);
+    git(project, &["config", "user.name", "t"]);
+    let subdir = project.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let project = subdir.as_path();
+    let path = "测试 file.txt";
+    std::fs::write(project.join(path), "one\ntwo\n").unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "baseline"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    runtime
+        .handle
+        .set_mode(RuntimeMode::AcceptEdits)
+        .await
+        .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    turn(&mut runtime, &format!("read {path}")).await;
+    turn(&mut runtime, &format!("write {path}")).await;
+    assert_eq!(
+        std::fs::read_to_string(project.join(path)).unwrap(),
+        "written\n"
+    );
+    turn(&mut runtime, "nothing else").await;
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+    std::fs::write(project.join(path), "later\nchange\n").unwrap();
+    let manager =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env());
+    let log = manager.load_events(&id).unwrap();
+    let facts: Vec<_> = log
+        .iter()
+        .filter_map(|entry| TurnFiles::from_event(&entry.event))
+        .collect();
+    assert_eq!(
+        facts,
+        vec![
+            TurnFiles::Measured { files: vec![] },
+            TurnFiles::Measured {
+                files: vec![FileChangeSummary {
+                    path: path.to_string(),
+                    additions: 1,
+                    deletions: 2,
+                    binary: false
+                }]
+            },
+            TurnFiles::Measured { files: vec![] },
+        ]
+    );
 }
 
 /// A resumed session shows the model what the session said before.
@@ -2775,6 +2866,84 @@ async fn configured_request_options_reach_the_provider_and_follow_a_model_switch
     runtime.handle.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_live_send_queued_behind_a_model_switch_is_taken_once_by_the_new_model() {
+    use atomcode_coding::{RuntimeError, SubmitReceipt};
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    next.chat_options.max_tokens = Some(1234);
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "first").await;
+    let old = runtime.handle.status().generation;
+    // Queue the switch and both sends before the owner polls its FIFO.
+    let (switch, send, prepared) = tokio::join!(biased;
+        runtime.handle.reassemble_provider(next),
+        runtime.handle.submit_tagged("tui-2".into(), UserInput::from("overlap")),
+        runtime.handle.submit_at_generation(old, UserInput::from("pinned")),
+    );
+    let current = switch.unwrap().0;
+    assert_ne!(old, current);
+    assert!(
+        matches!(send, Ok(SubmitReceipt::Started { generation, .. }) if generation == current),
+        "{send:?}"
+    );
+    assert_eq!(prepared, Err(RuntimeError::Unavailable));
+    let mut accepted = 0;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event {
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Accepted {
+                command,
+                ..
+            }) if command == "tui-2" => accepted += 1,
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Rejected {
+                command,
+                ..
+            }) if command == "tui-2" => panic!("live send rejected"),
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(
+        user_texts(&recorder.last_turn_request()),
+        ["first", "overlap"]
+    );
+    assert_eq!(
+        recorder.options.lock().unwrap().last().unwrap().max_tokens,
+        Some(1234)
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_live_send_cannot_follow_a_model_switch_across_a_fresh_session() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    let (changed, send) = tokio::join!(biased;
+        runtime.handle.fresh_session(),
+        runtime.handle.submit_tagged("tui-old".into(), UserInput::from("old session")),
+    );
+    changed.unwrap();
+    assert_eq!(send, Err(atomcode_coding::RuntimeError::Unavailable));
+    turn(&mut runtime, "new session").await;
+    assert_eq!(user_texts(&recorder.last_turn_request()), ["new session"]);
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A model switch is something the model is told happened, not only who it is now.
 ///
 /// The persona's identity line follows the switch, so the model always knows the
@@ -2879,6 +3048,105 @@ async fn a_smaller_model_gets_a_compacted_first_request() {
         .iter()
         .any(|m| m.role == Role::Tool && m.text.contains("needle number 1")));
     runtime.handle.shutdown().await.unwrap();
+}
+
+/// A model's compaction budget is its own: it applies from the first request
+/// after switching to the model, and is gone after switching away.
+async fn a_compaction_budget_comes_and_goes_with_its_model() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.agent.context_window = 1_000_000;
+    config.agent.effective_window = Some(256_000);
+    recorder.window.store(1_000_000, Ordering::SeqCst);
+    let budgeted = config.agent.clone();
+    let mut plain = budgeted.clone();
+    plain.model = "recorder-plain".into();
+    plain.effective_window = None;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+
+    turn(&mut runtime, "search needle").await;
+    recorder.prompt_tokens.store(300_000, Ordering::SeqCst);
+    turn(&mut runtime, "noted").await;
+    runtime.handle.reassemble_provider(plain).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "carry on").await;
+    assert!(
+        !outcomes.iter().any(|outcome| outcome.committed),
+        "300k of an unbudgeted 1M window was compacted: the budget stayed behind"
+    );
+    runtime.handle.reassemble_provider(budgeted).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "and on").await;
+    assert!(
+        outcomes.iter().any(|outcome| outcome.committed),
+        "300k is past a 256k budget"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A resumed session whose history is heavy says so once, to whoever drives the
+/// runtime, and leaves nothing in the log an older release could not read.
+async fn a_heavy_resumed_session_is_said_once_and_not_logged() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut first = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    let id = first.session.clone().unwrap().id;
+    turn(&mut first, "search needle").await;
+    first.handle.shutdown().await.unwrap();
+    let _ = first.task.await;
+
+    let mut config = start(
+        env.project.path(),
+        &recorder,
+        SessionMode::Resume(id.clone()),
+    );
+    // Any stored history is heavy against this threshold.
+    config.agent.compact_threshold = 0.001;
+    recorder
+        .window
+        .store(config.agent.context_window, Ordering::SeqCst);
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    let mut hints = Vec::new();
+    for text in ["noted", "again"] {
+        runtime.handle.submit(UserInput::from(text)).await.unwrap();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("turn did not finish")
+                    .expect("runtime event stream closed");
+            match event.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Hint(text)) => {
+                    hints.push(text)
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert!(hints[0].contains("resumed with"), "{hints:?}");
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+    let log = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .load_events(&id)
+    .unwrap();
+    assert!(!log.iter().any(|logged| matches!(
+        logged.event,
+        atomcode_kernel::session::SessionEvent::Notice { .. }
+    )));
 }
 
 /// The notes the model was given about what the person did, containing `needle`.
@@ -3297,6 +3565,7 @@ fn last_offered(recorder: &Recorder) -> Vec<String> {
 }
 
 #[tokio::test]
+#[serial_test::serial(engine)]
 async fn an_unused_dsh_host_does_not_appear_in_operations() {
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -5119,6 +5388,102 @@ async fn a_committed_compaction_is_stored_at_once_and_reported_truthfully() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A `/compact` between turns is not dropped by leaving the session: every way
+/// out is refused while it runs. The person's stop ends it, and then they can go.
+///
+/// Negative control: without the guard the first `fresh_session` succeeds; without
+/// the forwarded cancel the compaction outlives the stop and the wait times out.
+async fn a_running_compaction_holds_the_session_until_it_is_stopped() {
+    use atomcode_coding::runtime::CompactionCompletion;
+    use atomcode_coding::RuntimeError;
+    let env = env();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let first = runtime.session.clone().unwrap().id;
+    turn(&mut runtime, "another conversation").await;
+    let fresh = runtime.handle.fresh_session().await.unwrap();
+    let here = fresh.session_id.clone().unwrap();
+    for n in 0..6 {
+        turn(
+            &mut runtime,
+            &format!("prompt {n} {}", "context ".repeat(500)),
+        )
+        .await;
+    }
+    let before = runtime.handle.snapshot().await.unwrap().messages.len();
+
+    // Longer than the test may take: only the stop can end this summary.
+    let asked = recorder.requests.lock().unwrap().len();
+    recorder.answer_delay_ms.store(120_000, Ordering::SeqCst);
+    runtime.handle.compact(None).unwrap();
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        while recorder.requests.lock().unwrap().len() == asked {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the summary was never asked for");
+
+    let handle = &runtime.handle;
+    let generation = handle.status().generation;
+    assert_eq!(
+        handle.fresh_session().await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.resume_session(first.clone()).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.fork_session(&here).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle
+            .change_directory(elsewhere.path().to_path_buf())
+            .await
+            .unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.status().generation,
+        generation,
+        "nothing was rebuilt"
+    );
+
+    handle.cancel().await.unwrap();
+    let completion = loop {
+        let event = tokio::time::timeout(limit, runtime.events.recv())
+            .await
+            .expect("the stop did not reach the compaction")
+            .expect("runtime event stream closed");
+        if let CodingRuntimeEvent::CompactionFinished { completion } = event.event {
+            break completion;
+        }
+    };
+    assert!(
+        matches!(completion, CompactionCompletion::Failed { .. }),
+        "ended by the stop, not by being replaced: {completion:?}"
+    );
+    recorder.answer_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(
+        runtime.handle.snapshot().await.unwrap().messages.len(),
+        before,
+        "a stopped compaction changes nothing"
+    );
+
+    // The stop was the compaction's alone: the next turn runs, and the way out is open.
+    turn(&mut runtime, "still here").await;
+    let resumed = runtime.handle.resume_session(first.clone()).await.unwrap();
+    assert_eq!(resumed.session_id, Some(first));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A question a tool puts to the person reaches the driver, and the person's
 /// answer reaches the tool — and through it, the model.
 async fn a_tools_question_reaches_the_person_and_the_answer_comes_back() {
@@ -5322,7 +5687,7 @@ async fn a_member_with_an_occupied_log_is_rejected_before_it_can_run() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let member = format!("{id}~mapper");
+    let member = storage_id(&format!("{id}/mapper"));
     let lease = store.acquire_lease(&member).unwrap();
     turn(&mut runtime, "delegate a second").await;
     assert!(
@@ -5356,7 +5721,24 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let original = format!("{id}~mapper");
+    // A real lead already owns the old spelling. It must neither block the
+    // first delegation nor be mistaken for the stopped member on the second.
+    let literal = format!("{id}~mapper");
+    let literal_lease = store.acquire_lease(&literal).unwrap();
+    let mut meta = atomcode_capabilities::session::SessionMeta::new(
+        &literal,
+        project.display().to_string(),
+        0,
+    );
+    meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+    store
+        .create_event_session(
+            &literal_lease,
+            &atomcode_kernel::session::SessionHeader::new(&literal),
+            &meta,
+        )
+        .unwrap();
+    let original = storage_id(&format!("{id}/mapper"));
     turn(&mut runtime, "delegate a second").await;
     stored_until(&store, &original, "first member finished", |events| {
         turns_ended(events) >= 1
@@ -5377,6 +5759,7 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
     stored_until(&store, &id, "rejected reuse of a stopped member name", |events| events.iter().any(|e|
         matches!(&e.event, atomcode_kernel::session::SessionEvent::ToolResultLogged { is_error: true, content, .. } if content.contains("choose another")))).await;
     assert_eq!(store.load_events(&original).unwrap(), old_events);
+    assert!(store.load_events(&literal).unwrap().is_empty());
     assert_eq!(store.children(&id).len(), 1);
     assert!(!in_use(&store, &original));
     runtime.handle.shutdown().await.unwrap();
@@ -5404,8 +5787,8 @@ async fn a_team_is_kept_and_comes_back_with_its_lead() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let scout = format!("{id}~scout");
-    let mapper = format!("{id}~mapper");
+    let scout = storage_id(&format!("{id}/scout"));
+    let mapper = storage_id(&format!("{id}/mapper"));
     // A member's report wakes the lead for a turn of its own, so what each
     // step did is read from the store rather than from which turn finished.
     turn(&mut runtime, "delegate a team").await;
@@ -7564,6 +7947,12 @@ mod criteria {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial_test::serial(engine)]
+    async fn a_compaction_budget_comes_and_goes_with_its_model() {
+        super::a_compaction_budget_comes_and_goes_with_its_model().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(engine)]
     async fn the_retry_budget_follows_a_model_switch() {
         super::the_retry_budget_follows_a_model_switch().await;
     }
@@ -7581,6 +7970,8 @@ mod criteria {
     }
     criteria!(
         the_turn_is_stored_before_it_is_reported_finished,
+        a_heavy_resumed_session_is_said_once_and_not_logged,
+        turn_files_are_workspace_relative_deltas_independent_of_later_edits,
         a_resumed_session_continues_the_stored_conversation,
         a_resumed_session_is_its_log_and_nothing_else,
         a_session_a_released_build_stored_is_converted_when_resumed,
@@ -7666,6 +8057,7 @@ mod criteria {
         an_exhausted_plan_window_pauses_until_its_reset,
         a_brief_rate_limit_is_waited_out,
         a_committed_compaction_is_stored_at_once_and_reported_truthfully,
+        a_running_compaction_holds_the_session_until_it_is_stopped,
         a_tools_question_reaches_the_person_and_the_answer_comes_back,
         a_delegated_subtask_is_reported_narrated_and_billed,
         a_team_run_reaches_the_team_panel,
@@ -7799,10 +8191,10 @@ async fn a_live_view_is_available_before_the_running_turn_finishes() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
-    let project = tempfile::tempdir().unwrap();
+    let env = env();
     let other = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let mut setup = start(project.path(), &recorder, SessionMode::Disabled);
+    let mut setup = start(env.project.path(), &recorder, SessionMode::Disabled);
     setup.prepare.tools = false;
     // Opting out of tools is stronger than a host asking to include a tool.
     setup.prepare.host_plugins = atomcode_coding::host::HostPlugins::new().with_layer(
@@ -7987,16 +8379,24 @@ async fn skill_images_share_one_user_turn_and_use_normal_vision_preprocessing() 
                 )
                 .await
                 .unwrap();
+            let mut displayed = Vec::new();
             loop {
                 let event =
                     tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                if matches!(event.event, CodingRuntimeEvent::TurnFinished(_)) {
-                    break;
+                match event.event {
+                    CodingRuntimeEvent::TurnInput(input) => displayed.push(input),
+                    CodingRuntimeEvent::TurnFinished(_) => break,
+                    _ => {}
                 }
             }
+            assert_eq!(displayed.len(), 1);
+            assert!(displayed[0].text.contains("picture-probe"));
+            assert!(!displayed[0].text.contains("VISION_DESCRIPTION_PROBE"));
+            assert!(!displayed[0].text.contains("SKILL_CONTEXT_PROBE"));
+            assert_eq!(displayed[0].images.len(), 1);
             let request = recorder.last_turn_request();
             let user = request
                 .iter()
@@ -8275,25 +8675,28 @@ async fn dap_debugging_is_default_on_and_obeys_disable_and_model_only_tool_closu
         )]
         .into(),
     };
-    assert!(offered_tools(|_| {})
+    // Offered on demand: its name is in the discovery tool's directory, its
+    // schema in the request only once searched for.
+    let debuggable = |tools: Vec<atomcode_kernel::tool::ToolDef>| {
+        assert!(!tools.iter().any(|tool| tool.name == "debug"));
+        tools
+            .iter()
+            .any(|tool| tool.name == "builtin_search" && tool.description.contains("(debug)"))
+    };
+    assert!(debuggable(offered_tools(|_| {}).await));
+    assert!(!debuggable(
+        offered_tools(|s| s.agent.dap.enabled = false).await
+    ));
+    assert!(debuggable(
+        offered_tools(|s| s.agent.dap = configured()).await
+    ));
+    assert!(!debuggable(
+        offered_tools(|s| {
+            s.agent.dap = configured();
+            s.prepare.tools = false;
+        })
         .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| s.agent.dap.enabled = false)
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(offered_tools(|s| s.agent.dap = configured())
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| {
-        s.agent.dap = configured();
-        s.prepare.tools = false;
-    })
-    .await
-    .iter()
-    .any(|tool| tool.name == "debug"));
+    ));
 }
 
 // This test needs real OS process I/O and process reaping; virtual-clock
@@ -9053,6 +9456,101 @@ async fn unavailable_dsh_does_not_prevent_native_start_or_model_requests() {
         }
         runtime.handle.shutdown().await.unwrap();
     }
+}
+
+/// A terminal's screen does not wait for the sidecar, and nothing the sidecar
+/// may govern gets ahead of it: a tool call made outside any step waits, and so
+/// does the first model request, which then carries the plugin's tool.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_terminal_starts_before_dsh_is_ready_and_its_first_step_waits_for_it() {
+    use atomcode_harness::seams::{ToolDispatchSvc, ToolsSvc};
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let front = atomcode_coding::front_end::FrontEnd::new();
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.prepare.front_end = Some(front.clone());
+    // The handshake is held, so a start that waited for it would take the
+    // host's ten-second limit and then come up without the plugin's tool.
+    let mut runtime = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        CodingRuntime::start(config),
+    )
+    .await
+    .expect("the screen must not wait for the sidecar")
+    .unwrap();
+
+    let app = front.app().unwrap();
+    let dispatch = app.service::<ToolDispatchSvc>().unwrap();
+    let read = app.service::<ToolsSvc>().unwrap().get("read_file").unwrap();
+    assert!(dispatch.applies(&read), "its policies are not known yet");
+    let call = atomcode_kernel::tool::ToolCall {
+        id: "outside-a-step".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    };
+    let mut outside = tokio::spawn({
+        let (dispatch, read) = (dispatch.clone(), read.clone());
+        async move { dispatch.prepare(&call, &read).await }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut outside)
+            .await
+            .is_err(),
+        "a call outside a step must wait for the sidecar"
+    );
+    assert!(recorder.requests.lock().unwrap().is_empty());
+
+    std::fs::write(root.join("release"), "").unwrap();
+    assert!(outside.await.unwrap().unwrap().is_none());
+    assert!(!dispatch.applies(&read), "settled: nothing governs it");
+    turn(&mut runtime, "hello").await;
+    assert!(
+        recorder.tools.lock().unwrap()[0]
+            .iter()
+            .any(|name| name == "dsh_probe"),
+        "the first request must carry the plugin's tool"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Without a screen to bring up, the start still includes the sidecar: a caller
+/// may list or run a plugin's tools the moment it returns.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_start_without_a_terminal_returns_with_dsh_ready() {
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let started = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh));
+    tokio::pin!(started);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1500), &mut started)
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join("release"), "").unwrap();
+    let runtime = started.await.unwrap();
+    runtime.handle.shutdown().await.unwrap();
 }
 
 /// Hold the installer's OS lock from another process through a complete
@@ -10333,8 +10831,8 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
         .await
         .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
-    let scout = format!("{lead}~scout");
-    let mapper = format!("{lead}~mapper");
+    let scout = storage_id(&format!("{lead}/scout"));
+    let mapper = storage_id(&format!("{lead}/mapper"));
     use atomcode_kernel::session::SessionEvent;
     let count = |events: &[atomcode_kernel::session::LoggedEvent], kind: &str| {
         events.iter().filter(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,..} if event_type==kind)).count()
@@ -10369,7 +10867,7 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
             assert_eq!(command.run(agent, "").await.unwrap(), session);
             assert_eq!(
                 count(
-                    &manager.load_events(&format!("{lead}~{name}")).unwrap(),
+                    &manager.load_events(&storage_id(&session)).unwrap(),
                     "command/done"
                 ),
                 1
@@ -10448,7 +10946,7 @@ async fn dsh_member_followups_have_separate_approval_and_turn_terminals() {
     .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
     let session = format!("{lead}/scout");
-    let disk = format!("{lead}~scout");
+    let disk = storage_id(&session);
     runtime
         .handle
         .submit("delegate a team".into())

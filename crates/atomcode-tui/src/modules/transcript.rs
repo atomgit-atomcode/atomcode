@@ -26,6 +26,8 @@ pub const ID: &str = "transcript";
 
 #[derive(Default)]
 struct Open {
+    /// Number tool pictures in log order across calls and turns, rebuilt on replay.
+    tool_images: usize,
     retry_block: Option<BlockId>,
     retry_details: String,
     /// The assistant text block currently accumulating chunks.
@@ -70,6 +72,8 @@ struct Open {
     /// A compact view index, rebuilt on replay. It never grants permissions.
     skill_uses: Vec<(atomcode_harness::session::SeqNo, u64, String)>,
     skill_notices: Vec<String>,
+    /// Where the injections just folded began, while nothing else came since.
+    ahead: Option<atomcode_harness::session::SeqNo>,
 }
 
 /// Turns session facts into what a person reads.
@@ -77,8 +81,15 @@ struct Open {
 pub struct Transcript {
     open: Mutex<Open>,
     /// Which turn each `TurnStart` opened, by its sequence number: what an undo
-    /// names the turn it went back to by (`docs/adr/0024` §17).
-    turns: Mutex<Vec<(atomcode_harness::session::SeqNo, u64)>>,
+    /// names the turn it went back to by (`docs/adr/0024` §17). First in each is
+    /// where the injections right ahead of the start begin: in a log converted
+    /// from a snapshot, an undo goes back to one of those.
+    turns: Mutex<
+        Vec<(
+            std::ops::RangeInclusive<atomcode_harness::session::SeqNo>,
+            u64,
+        )>,
+    >,
     /// How many turns have ended cleanly, so far — the index into `DONE_LABELS`
     /// the next clean stop uses. Advanced only on a clean stop and only here, so
     /// the rotation is the same on live, replay and resume (it re-folds the same
@@ -251,6 +262,10 @@ impl Producer for Transcript {
         let mut open = self.open.lock().expect("transcript poisoned");
         let at = Coord::new(fact.turn(), 0);
         open.plan.absorb(fact);
+        let ahead = open.ahead.take();
+        if matches!(fact, SessionEvent::Injected { .. }) {
+            open.ahead = ahead.or(Some(logged.seq));
+        }
         // Request headers can repeat across attempts. A successful response or
         // new turn ends the group; timestamps come from the log for replay.
         match fact {
@@ -282,7 +297,7 @@ impl Producer for Transcript {
                 .lock()
                 .expect("transcript poisoned")
                 .iter()
-                .find(|(seq, _)| seq == to)
+                .find(|(at, _)| at.contains(to))
                 .is_some_and(|(_, turn)| {
                     self.unanswered
                         .lock()
@@ -308,10 +323,11 @@ impl Producer for Transcript {
                 self.turns
                     .lock()
                     .expect("transcript poisoned")
-                    .push((logged.seq, *turn));
+                    .push((ahead.unwrap_or(logged.seq)..=logged.seq, *turn));
                 // Where the turn's clock starts, for the duration its summary
                 // reports. Read off the fact rather than a clock, so replay is
                 // deterministic.
+                open.stats.files = None;
                 open.started_at = Some(logged.at);
                 open.touched_plan = false;
                 open.last_reply.clear();
@@ -329,7 +345,7 @@ impl Producer for Transcript {
                     .lock()
                     .expect("transcript poisoned")
                     .iter()
-                    .find(|(seq, _)| *seq == *to)
+                    .find(|(at, _)| at.contains(to))
                     .map(|(_, turn)| *turn);
                 // The turns taken back take their part of the plan with them,
                 // as the panel's projection does.
@@ -615,12 +631,13 @@ impl Producer for Transcript {
                         out.emit(at, Arc::new(orphan.with(outcome)));
                     }
                 }
-                for (index, image) in images.iter().enumerate() {
+                for image in images {
+                    open.tool_images += 1;
                     out.emit(
                         at,
                         Arc::new(ToolImage {
                             image: image.clone(),
-                            ordinal: index + 1,
+                            ordinal: open.tool_images,
                         }),
                     );
                 }
@@ -905,6 +922,14 @@ impl Producer for Transcript {
                 }
             }
 
+            SessionEvent::ExtensionFact { .. } => {
+                if let Some(observation) =
+                    atomcode_capabilities::session::events::TurnFiles::from_event(fact)
+                {
+                    open.stats.files =
+                        Some(crate::content::FileTotals::from_observation(observation));
+                }
+            }
             SessionEvent::TurnEnd { stop, error, .. } => {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
@@ -1372,6 +1397,42 @@ mod tests {
     }
 
     #[test]
+    fn tool_pictures_keep_count_across_calls_and_turns() {
+        let result = |turn, id: &str| SessionEvent::ToolResultLogged {
+            turn,
+            round: 1,
+            call_id: id.into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![atomcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: id.into(),
+            }],
+        };
+        let stream = fold(&[
+            result(1, "a"),
+            result(1, "b"),
+            SessionEvent::TurnStart { turn: 2 },
+            result(2, "c"),
+        ]);
+        let ctx = crate::block::RenderCtx::bare(80);
+        let labels: Vec<_> = stream
+            .slots()
+            .iter()
+            .filter(|s| s.block().kind() == "tool_image")
+            .map(|s| s.block().content.lines(&ctx)[0].plain())
+            .collect();
+        assert_eq!(labels.len(), 3);
+        for (i, label) in labels.iter().enumerate() {
+            assert!(label.starts_with("  "), "{label}");
+            assert!(
+                label.ends_with(t(Msg::ToolImage { ordinal: i + 1 }).as_ref()),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_result_pictures_replay_in_order_even_when_failed_or_unpaired() {
         let image = |data: &str| atomcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
@@ -1422,15 +1483,16 @@ mod tests {
 
     #[test]
     fn incomplete_memory_is_visible_even_when_the_injection_is_folded() {
+        // Asserted in this binary's Chinese: moving the process-wide locale
+        // to English here was seen by tests reading it unlocked.
         let _locale = atomcode_i18n::test_lock();
-        atomcode_i18n::set_locale(atomcode_i18n::Locale::En);
         for text in [
             "=== MEMORY ===\nMemory warning: 48 entries omitted to fit the budget; run /memory to review.\n- kept",
             "=== MEMORY ===\n- kept\n[... 48 older memory entries omitted to fit the budget; run /memory to review]",
         ] {
             let stream = fold(&[SessionEvent::Injected { turn: 1, text: text.into(), origin: InjectionOrigin::Memory }]);
             let summary = stream.slots()[0].block().content.summary(&crate::block::RenderCtx::bare(100)).plain();
-            assert!(summary.contains("Memory incompletely loaded"), "{summary}");
+            assert!(summary.contains("记忆未完整加载"), "{summary}");
             assert!(summary.contains("/memory"), "{summary}");
             let body = stream.slots()[0].block().content.lines(&crate::block::RenderCtx::bare(300))
                 .iter().map(|line| line.plain()).collect::<Vec<_>>().join("\n");
@@ -1769,8 +1831,8 @@ mod tests {
     #[test]
     fn repeated_skills_have_fact_derived_notices_and_rewind_removes_the_history() {
         use atomcode_harness::session::RewindScope;
+        // Asserted in this binary's Chinese, without moving the locale.
         let _locale = crate::i18n::test_lock();
-        crate::i18n::set_locale(crate::i18n::Locale::En);
         let skill = |turn, name: &str| SessionEvent::Injected {
             turn,
             text: "body".into(),
@@ -1820,7 +1882,7 @@ mod tests {
             skill(3, "review"),
             user(3),
         ]);
-        assert!(!last_command(&facts).contains("inject it again"));
+        assert!(!last_command(&facts).contains("再次注入"));
         // A custom command with the same name never establishes skill history.
         assert!(!last_command(&[
             SessionEvent::TurnStart { turn: 1 },
@@ -1830,7 +1892,7 @@ mod tests {
             skill(2, "review"),
             user(2)
         ])
-        .contains("inject it again"));
+        .contains("再次注入"));
     }
 
     #[test]
@@ -1974,6 +2036,20 @@ mod tests {
             drawn.contains("对话与工作区"),
             "and how far it reached:\n{drawn}"
         );
+
+        // In a log converted from a snapshot, what was given for a turn is ahead
+        // of its start, and the undo goes back to there.
+        let mut converted = facts.to_vec();
+        converted.insert(
+            2,
+            SessionEvent::Injected {
+                turn: 1,
+                text: "given for the second".into(),
+                origin: atomcode_harness::session::InjectionOrigin::Continuation,
+            },
+        );
+        let drawn = line(&fold(&converted));
+        assert!(drawn.contains("第 2 轮"), "{drawn}");
 
         // A `to` that names no turn start — an undo whose turn the screen never
         // saw, which is what a resumed session can hand it — still draws a line.
@@ -2121,6 +2197,78 @@ mod tests {
         assert!(
             rendered[1][1].contains("失败"),
             "the failing one says so: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn turn_file_summary_uses_only_the_checkpoint_and_does_not_leak_to_the_next_turn() {
+        use atomcode_capabilities::session::{events::TurnFiles, FileChangeSummary};
+        let end = |turn| SessionEvent::TurnEnd {
+            turn,
+            stop: atomcode_harness::seams::StopReason::Stopped,
+            error: None,
+        };
+        let s = fold(&[
+            SessionEvent::TurnStart { turn: 1 },
+            TurnFiles::Measured {
+                files: vec![
+                    FileChangeSummary {
+                        path: "a".into(),
+                        additions: 8,
+                        deletions: 3,
+                        binary: false,
+                    },
+                    FileChangeSummary {
+                        path: "b".into(),
+                        additions: 0,
+                        deletions: 0,
+                        binary: true,
+                    },
+                ],
+            }
+            .into_event("s", 1),
+            end(1),
+            SessionEvent::TurnStart { turn: 2 },
+            TurnFiles::Measured { files: vec![] }.into_event("s", 2),
+            end(2),
+            SessionEvent::TurnStart { turn: 3 },
+            TurnFiles::Unavailable.into_event("s", 3),
+            end(3),
+            SessionEvent::TurnStart { turn: 4 },
+            end(4),
+            SessionEvent::TurnStart { turn: 5 },
+            TurnFiles::Summarized(atomcode_capabilities::session::rewind::RewindTotals {
+                count: 25000,
+                additions: 7,
+                deletions: 6,
+                binary: 5,
+            })
+            .into_event("s", 5),
+            end(5),
+        ]);
+        let lines: Vec<String> = s
+            .slots()
+            .iter()
+            .filter(|x| x.block().kind() == "turn_end")
+            .map(|x| {
+                x.block()
+                    .content
+                    .lines(&crate::block::RenderCtx::bare(100))
+                    .iter()
+                    .map(|l| l.plain())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            lines[0].contains("2 个文件 +8 -3") && lines[0].contains("1 个二进制"),
+            "{lines:?}"
+        );
+        assert!(!lines[1].contains("文件"));
+        assert!(lines[2].contains("文件变更统计不可用"));
+        assert!(!lines[3].contains("文件"));
+        assert!(
+            lines[4].contains("25000 个文件 +7 -6") && lines[4].contains("5 个二进制"),
+            "{lines:?}"
         );
     }
 

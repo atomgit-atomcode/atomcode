@@ -162,6 +162,8 @@ pub struct WelcomeBlock {
     /// (`OpeningNotices::welcome_note`).
     pub note: Option<String>,
     pub model_setup: Option<crate::model_setup::SetupView>,
+    /// The holiday decoration under the header. Only its paint animates.
+    pub season: Option<crate::festive::Season>,
 }
 
 /// What the welcome block says, in the language in force.
@@ -302,14 +304,17 @@ impl Mascot {
     }
 }
 
-/// The fallback pixel cat, **verbatim** from `atomcode-tuix` (`render/mascot.rs`).
+/// The pixel cat a terminal without pictures draws in place of `mascot.png`.
 ///
-/// **It is coarse, and that is the art.** 18 x 8 pixels is enough for two ears,
-/// two eyes and a chin — and no whiskers, no nose, no tail. Rendered large it
-/// reads as a rounded blob with a face in it. That was checked before deciding
-/// to keep it: the alternative was redrawing a "better" cat, which would be a
-/// second mascot to keep in step with tuix's, and the two front ends disagreeing
-/// about what the product's cat looks like is a worse outcome than a small one.
+/// **The same cat as the picture, at the picture's size.** It fills the 18 x 8
+/// cells the image is given ([`crate::terminal_image::MASCOT_WIDTH`] x
+/// [`MASCOT_HEIGHT`](crate::terminal_image::MASCOT_HEIGHT)) at two pixels per
+/// cell, so the welcome block has one shape whichever the terminal shows, and
+/// it carries what makes the picture *that* cat: pointed ears, the headphones,
+/// the pale band with a star for each eye, a smile, a gold jacket. The cat it
+/// replaces was tuix's 9 x 8: two ears and two eyes, which in Terminal.app read
+/// as a box wearing sunglasses — and tuix, the front end it was kept in step
+/// with, is gone.
 ///
 /// **The palette is literal on purpose.** I first wrote these as roles and it
 /// produced a magenta cat that read as a bug — the reason is worth keeping:
@@ -320,24 +325,64 @@ impl Mascot {
 /// cannot show them.
 impl Default for Mascot {
     fn default() -> Self {
+        Self::from_pixels(
+            &[
+                "...o..........o...",
+                "..ooo........ooo..",
+                "..odoo......oodo..",
+                "..oddooooooooddo..",
+                "..oooooooooooooo..",
+                "gwowwwwwwwwwwwwowg",
+                "gwowwwywwwwywwwowg",
+                "gwowwyyywwyyywwowg",
+                "gwowwwywwwwywwwowg",
+                "gwowwwwwwwwwwwwowg",
+                "..ooooooppoooooo..",
+                "..ooookooookoooo..",
+                "...ooookkkkoooo...",
+                "....oooooooooo....",
+                "...yyyywwwwyyyy...",
+                "..yyyyywwwwyyyyy..",
+            ],
+            [
+                ('o', 202u8), // fur           #ff5f00
+                ('d', 166),   // inner ear     #d75f00
+                ('w', 231),   // band, phones  white
+                ('g', 250),   // phone rim     #bcbcbc
+                ('y', 214),   // stars, jacket #ffaf00
+                ('p', 217),   // nose          #ffafaf
+                ('k', 232),   // smile         near-black
+            ],
+        )
+    }
+}
+
+impl Mascot {
+    /// Art drawn as a picture — one character per pixel, one string per pixel
+    /// row — folded into [`Mascot::rows`]' cells of an upper and a lower pixel.
+    ///
+    /// So the source reads as the cat it draws. A trailing odd row gets a
+    /// transparent lower half.
+    fn from_pixels(pixels: &[&str], palette: impl IntoIterator<Item = (char, u8)>) -> Self {
+        let rows = pixels
+            .chunks(2)
+            .map(|pair| {
+                let upper: Vec<char> = pair[0].chars().collect();
+                let lower: Vec<char> = pair.get(1).map_or_else(Vec::new, |r| r.chars().collect());
+                let width = upper.len().max(lower.len());
+                (0..width)
+                    .flat_map(|x| {
+                        [
+                            upper.get(x).copied().unwrap_or('.'),
+                            lower.get(x).copied().unwrap_or('.'),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
         Self {
-            rows: [
-                "oooo.o.o.o.o.ooooo",
-                "ooooooewekooewekoo",
-                "ooooookokoookokooo",
-                "..o.ooooooooooo...",
-            ]
-            .iter()
-            .map(|row| (*row).to_string())
-            .collect(),
-            palette: [
-                ('o', 202u8), // orange        #ff5f00
-                ('e', 166),   // eyebrow       #d75f00
-                ('w', 231),   // highlight     white
-                ('k', 232),   // pupil         near-black
-            ]
-            .into_iter()
-            .collect(),
+            rows,
+            palette: palette.into_iter().collect(),
         }
     }
 }
@@ -365,6 +410,10 @@ impl Content for WelcomeBlock {
         for (command, about) in &self.tips {
             parts.push(command);
             parts.push(about);
+        }
+        let greeting = self.season.map(crate::festive::greeting);
+        if let Some(greeting) = greeting.as_deref() {
+            parts.push(greeting);
         }
         use crate::model_setup::SetupView;
         match &self.model_setup {
@@ -397,6 +446,26 @@ impl Content for WelcomeBlock {
     /// of that is the point folded away. The same reasoning as a loaded skill's.
     fn always_open(&self) -> bool {
         true
+    }
+
+    fn animate_opening(&self, ctx: &RenderCtx, elapsed: u64, lines: &mut [Line]) {
+        let Some(season) = self.season else { return };
+        // The banner is the section between the header and the mascot.
+        // Repaint only its ornaments, never reflow tips or rebuild a login QR.
+        let Some(banner) = lines.split_mut(|line| line.spans.is_empty()).nth(1) else {
+            return;
+        };
+        let Some(first) = banner.first() else { return };
+        let inset = first.spans[0].width();
+        let width = first.width() - inset;
+        let (phase, _) = crate::festive::welcome_frame(season, elapsed);
+        let art = crate::festive::rows(season, width, (&ctx.caps).into(), Some(phase));
+        if art.len() > 1 && art.len() == banner.len() {
+            for (row, frame) in banner.iter_mut().zip(art) {
+                row.spans.truncate(1);
+                row.spans.extend(frame.spans);
+            }
+        }
     }
 
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
@@ -458,6 +527,7 @@ impl Content for WelcomeBlock {
                 }
             }
         }
+        let facts_end = below.len();
         // Under them, dim and without a bullet: an aside about the screen, not
         // a fact about the session.
         // Separate the asides from the session facts with one blank row.
@@ -469,9 +539,11 @@ impl Content for WelcomeBlock {
         }
 
         // ---- The right column: a heading and the tips ----
-        let image_mascot = uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref());
-        // Preserve the pixel layout's three random tips plus optional login.
-        let limit = if image_mascot {
+        // A mascot as tall as the picture — the picture, or the pixel cat drawn
+        // at its size — leaves room for a spaced heading and a fifth tip. A
+        // shorter (a fork's) art keeps three random tips plus optional login.
+        let tall_mascot = left.len() >= crate::terminal_image::MASCOT_HEIGHT as usize;
+        let limit = if tall_mascot {
             5
         } else {
             3 + usize::from(self.tips.first().is_some_and(|(name, _)| name == "/login"))
@@ -483,7 +555,7 @@ impl Content for WelcomeBlock {
                 width::take_width(&self.heading, content_w),
                 muted(),
             ));
-            if image_mascot {
+            if tall_mascot {
                 right.push(Line::empty());
             }
             let command_w = tips
@@ -518,6 +590,28 @@ impl Content for WelcomeBlock {
             }
         }
 
+        // ---- Two columns only when the widest tip actually fits ----
+        //
+        // Tuix's criterion, and its reason: tip rows are not truncated, so two
+        // columns that do not fit get hard-wrapped by the terminal and the
+        // alignment of the column breaks. It used a fixed underestimate once and
+        // that is precisely what happened on a narrow terminal.
+        let gap = 4usize;
+        let left_w = if left.is_empty() {
+            PAD
+        } else {
+            // From the art, so a fork's taller or wider mascot lines the tips
+            // up beside it without touching this calculation.
+            if uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref()) {
+                PAD + crate::terminal_image::MASCOT_WIDTH as usize
+            } else {
+                PAD + self.brand.mascot.as_ref().map_or(0, Mascot::cells)
+            }
+        };
+        let tips_col = left_w + gap;
+        let tips_w = right.iter().map(Line::width).max().unwrap_or(0);
+        let two_columns = !left.is_empty() && !right.is_empty() && content_w >= tips_col + tips_w;
+
         let mut rows: Vec<Line> = Vec::new();
 
         // ---- The header: brand on the left, version · licence on the right ----
@@ -531,8 +625,19 @@ impl Content for WelcomeBlock {
         let brand_w = width::str_width(brand);
         let right_w = width::str_width(&right_txt);
         let brand_style = Style::new().fg(Color::role(Role::Brand));
-        if content_w > brand_w + right_w {
-            let fill = content_w - brand_w - right_w;
+        // Keep the header aligned with the tips even on a wide terminal.
+        let body_w = if two_columns {
+            tips_col - PAD + tips_w
+        } else {
+            (left_w - PAD).max(tips_w)
+        };
+        let group_w = if self.season.is_some() {
+            body_w.max(brand_w + right_w + 4).max(44).min(content_w)
+        } else {
+            content_w
+        };
+        if group_w > brand_w + right_w {
+            let fill = group_w - brand_w - right_w;
             rows.push(Line::from_spans(vec![
                 Span::raw(pad.clone()),
                 Span::styled(brand.to_string(), brand_style),
@@ -553,28 +658,23 @@ impl Content for WelcomeBlock {
         }
         rows.push(Line::empty());
 
-        // ---- Two columns only when the widest tip actually fits ----
-        //
-        // Tuix's criterion, and its reason: tip rows are not truncated, so two
-        // columns that do not fit get hard-wrapped by the terminal and the
-        // alignment of the column breaks. It used a fixed underestimate once and
-        // that is precisely what happened on a narrow terminal.
-        let gap = 4usize;
-        let left_w = if left.is_empty() {
-            PAD
-        } else {
-            // From the art, so a fork's taller or wider mascot lines the tips
-            // up beside it without touching this calculation.
-            if uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref()) {
-                PAD + crate::terminal_image::MASCOT_WIDTH as usize
-            } else {
-                PAD + self.brand.mascot.as_ref().map_or(0, Mascot::cells)
+        if let Some(season) = self.season {
+            centre_welcome(&mut rows, w, group_w, PAD);
+            // Let the centred banner use the full inner width independently
+            // of the mascot and tips. The artwork fits up to three pairs.
+            let art = crate::festive::rows(season, content_w, (&ctx.caps).into(), None);
+            if let Some(first) = art.first() {
+                let inset = w.saturating_sub(first.width()) / 2;
+                for mut line in art {
+                    line.spans
+                        .insert(0, Span::raw(" ".repeat(inset)).decoration());
+                    rows.push(line);
+                }
+                rows.push(Line::empty());
             }
-        };
-        let tips_col = left_w + gap;
-        let right_w = right.iter().map(Line::width).max().unwrap_or(0);
-        let two_columns = !left.is_empty() && !right.is_empty() && content_w >= tips_col + right_w;
+        }
 
+        let body_start = rows.len();
         if two_columns {
             for i in 0..left.len().max(right.len()) {
                 let mut line = left.get(i).cloned().unwrap_or_else(Line::empty);
@@ -599,10 +699,22 @@ impl Content for WelcomeBlock {
                 rows.push(line);
             }
         }
+        if self.season.is_some() {
+            centre_welcome(&mut rows[body_start..], w, body_w, PAD);
+            let (facts, notes) = below.split_at_mut(facts_end);
+            centre_welcome(facts, w, group_w, 0);
+            centre_welcome(notes, w, group_w, 0);
+        }
         rows.append(&mut below);
-
+        let setup_start = rows.len();
         use crate::model_setup::SetupView;
         if let Some(setup) = self.model_setup.as_ref() {
+            // Keep instructions readable without narrowing the QR and URL below.
+            let content_w = if self.season.is_some() {
+                content_w.min(76)
+            } else {
+                content_w
+            };
             rows.push(Line::empty());
             let heading = if matches!(setup, SetupView::Provider) {
                 Msg::ModelSetupProvider
@@ -750,6 +862,10 @@ impl Content for WelcomeBlock {
             rows.extend(cancel);
         }
 
+        if self.season.is_some() {
+            centre_welcome(&mut rows[setup_start..], w, group_w, PAD);
+        }
+
         // A trailing blank, so whatever arrives next (a connection notice, an
         // upgrade hint) does not butt against the last row. Tuix keeps one too.
         rows.push(Line::empty());
@@ -764,6 +880,31 @@ impl Content for WelcomeBlock {
     }
 }
 
+/// Keep a section's internal columns intact. An unusually long path or
+/// notice can use extra room without moving the banner or clipping text.
+fn centre_welcome(rows: &mut [Line], width: usize, group: usize, existing_pad: usize) {
+    let widest = rows
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(existing_pad);
+    let shift = (width.saturating_sub(group.max(widest)) / 2).saturating_sub(existing_pad);
+    if shift == 0 {
+        return;
+    }
+    for row in rows {
+        if row.spans.is_empty() {
+            continue;
+        }
+        row.spans
+            .insert(0, Span::raw(" ".repeat(shift)).decoration());
+        if let Some(image) = &mut row.image {
+            image.rect.x += shift as u16;
+        }
+    }
+}
+
 /// How far the block is set in from the rect it was given.
 const PAD: usize = 2;
 
@@ -773,7 +914,7 @@ fn uses_image_mascot(ctx: &RenderCtx, content_w: usize, art: Option<&Mascot>) ->
         && art.is_some_and(|art| *art == Mascot::default())
 }
 
-/// The mascot, as nine cells of two vertical pixels each.
+/// The mascot, as cells of two vertical pixels each.
 ///
 /// **With `cell_background`** the two pixels are the cell's foreground and
 /// background, which is what makes the cat recognisable: `▀` for a cell with an
@@ -810,7 +951,7 @@ fn mascot(ctx: &RenderCtx, content_w: usize, art: Option<&Mascot>) -> Vec<Line> 
                 crate::terminal_image::MASCOT_WIDTH,
                 crate::terminal_image::MASCOT_HEIGHT,
             ),
-            png: crate::terminal_image::MASCOT_PNG,
+            png: crate::terminal_image::Png::Static(crate::terminal_image::MASCOT_PNG),
         });
         return rows;
     }
@@ -1316,14 +1457,18 @@ impl Content for ToolImage {
         ])
     }
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        vec![Line::styled(
+        let mut line = Line::styled(
+            format!("{}{} ", " ".repeat(GUTTER), ctx.caps.g(Glyph::Gutter)),
+            muted(),
+        );
+        line.push(Span::styled(
             t(Msg::ToolImage {
                 ordinal: self.ordinal,
             })
             .into_owned(),
             tool(),
-        )
-        .truncate(ctx.width as usize)]
+        ));
+        vec![line.truncate(ctx.width as usize)]
     }
     fn always_open(&self) -> bool {
         true
@@ -3609,6 +3754,7 @@ pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
 /// said 66%. Summed, the line says `405.77K tokens · 66% cached`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TurnStats {
+    pub files: Option<FileTotals>,
     /// Model requests the turn ran. `step` and `round` are one counter in the
     /// turn loop, so this is both.
     pub steps: u32,
@@ -3629,6 +3775,82 @@ pub struct TurnStats {
     /// timing — a turn cut before it opened, or a replay of a log old enough not
     /// to have stamped one.
     pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTotals {
+    Unavailable,
+    Measured {
+        count: usize,
+        added: u64,
+        removed: u64,
+        binary: usize,
+    },
+}
+
+impl FileTotals {
+    pub fn from_observation(
+        observation: atomcode_capabilities::session::events::TurnFiles,
+    ) -> Self {
+        use atomcode_capabilities::session::events::TurnFiles;
+        let files = match observation {
+            TurnFiles::Measured { files } => files,
+            TurnFiles::Summarized(totals) => {
+                return Self::Measured {
+                    count: totals.count,
+                    added: totals.additions,
+                    removed: totals.deletions,
+                    binary: totals.binary,
+                }
+            }
+            TurnFiles::Unavailable => return Self::Unavailable,
+        };
+        let (added, removed) = files
+            .iter()
+            .filter(|f| !f.binary)
+            .fold((0u64, 0u64), |(a, d), f| {
+                (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+            });
+        Self::Measured {
+            count: files.len(),
+            added,
+            removed,
+            binary: files.iter().filter(|f| f.binary).count(),
+        }
+    }
+
+    fn line(self, width: usize) -> Option<Line> {
+        let mut line = match self {
+            Self::Unavailable => Line::styled(t(Msg::TurnFilesUnavailable), muted()),
+            Self::Measured { count: 0, .. } => return None,
+            Self::Measured {
+                count,
+                added,
+                removed,
+                binary,
+            } => {
+                let mut line = Line::styled(t(Msg::TurnFiles { count }), muted());
+                if count != binary {
+                    line.push(Span::styled(format!(" +{added}"), ok()));
+                    line.push(Span::styled(format!(" -{removed}"), bad()));
+                }
+                if binary > 0 {
+                    line.push(Span::styled(
+                        format!(" · {}", t(Msg::TurnBinaryFiles { count: binary })),
+                        muted(),
+                    ));
+                }
+                line
+            }
+        };
+        if width > 2 {
+            line.spans.insert(0, Span::raw("  "));
+        }
+        if line.width() > width {
+            line = line.truncate(width);
+        }
+        Some(line)
+    }
 }
 
 impl TurnStats {
@@ -3967,6 +4189,7 @@ impl Content for TurnEndBlock {
                 self.stats.elapsed_ms,
                 self.done_index,
             ),
+            &format!("{:?}", self.stats.files),
             &self.open_items.to_string(),
             self.ended_at.as_deref().unwrap_or(""),
         ])
@@ -3988,8 +4211,12 @@ impl Content for TurnEndBlock {
         // (`live::stopped_note`, driven by `moment.interrupted`), so the
         // transcript drops the centered separator for a cancel rather than draw
         // a boundary that line already draws.
+        let changes = self
+            .stats
+            .files
+            .and_then(|files| files.line(ctx.width as usize));
         if matches!(self.stop, StopReason::Cancelled) {
-            return Vec::new();
+            return changes.into_iter().collect();
         }
         let w = ctx.width;
         let caps = Caps::default();
@@ -4038,7 +4265,12 @@ impl Content for TurnEndBlock {
         // apart by its outcome glyph and the dim of its cost. The mark and the
         // figures ride at the margin the way the rule's caption did, minus the
         // rule — nearer `✻ Crunched for …` than `───── ✓ Done ─────`.
-        let mut out = vec![Line::styled(width::take_width(&caption, w as usize), style)];
+        // The transcript already separates this block from the reply above.
+        let mut out = Vec::new();
+        if let Some(changes) = changes {
+            out.extend([changes, Line::empty()]);
+        }
+        out.push(Line::styled(width::take_width(&caption, w as usize), style));
         // The cause hangs directly under the line that names the outcome, the
         // way a tool's result hangs under its call (`⎿`), in the ordinary ink:
         // the outcome above is the one thing in alarm colour. A paragraph of red
@@ -4409,6 +4641,7 @@ mod tests {
             stop,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 1,
                 prompt: 2_700,
                 completion: 50,
@@ -4513,6 +4746,36 @@ mod tests {
             quiet[0].spans[0].style, done[0].spans[0].style,
             "the same quiet ink as a clean finish, not the warning colour"
         );
+    }
+
+    #[test]
+    fn file_totals_precede_the_outcome_with_one_blank_line() {
+        let mut block = TurnEndBlock {
+            stop: StopReason::Stopped,
+            error: None,
+            stats: TurnStats::default(),
+            done_index: 0,
+            open_items: 0,
+            ended_at: None,
+        };
+        let ctx = RenderCtx::bare(100);
+        let outcome = block.lines(&ctx);
+        assert_eq!(outcome.len(), 1);
+        block.stats.files = Some(FileTotals::Measured {
+            count: 202,
+            added: 7193,
+            removed: 924,
+            binary: 0,
+        });
+        let lines = block.lines(&ctx);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].plain().starts_with("  "));
+        assert!(lines[0].plain().ends_with("+7193 -924"));
+        assert!(lines[1].plain().is_empty());
+        assert_eq!(lines[2].plain(), outcome[0].plain());
+        assert!(block.lines(&RenderCtx::bare(10))[0].width() <= 10);
+        block.stop = StopReason::Cancelled;
+        assert_eq!(block.lines(&ctx).len(), 1);
     }
 
     #[test]
@@ -4726,6 +4989,159 @@ mod tests {
             brand: std::sync::Arc::new(Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
+        }
+    }
+
+    #[test]
+    fn a_holiday_adds_a_small_decoration_and_takes_nothing_away() {
+        let _locale = crate::i18n::test_lock();
+        let plain = welcome();
+        let festive = WelcomeBlock {
+            season: Some(crate::festive::Season::NewYear),
+            ..welcome()
+        };
+        assert_ne!(plain.content_hash(), festive.content_hash());
+        for width in [12, 32, 60, 100, 200] {
+            let before = plain.lines(&wctx(width, true));
+            let after = festive.lines(&wctx(width, true));
+            assert!(after.len() <= before.len() + 5);
+            assert!(after.iter().all(|row| row.width() <= usize::from(width)));
+            let kept: Vec<_> = after.iter().map(Line::plain).collect();
+            for row in &before {
+                // The version moves in from the terminal edge, and session
+                // facts are inset to line up with the brand.
+                let text = row.plain();
+                assert!(
+                    kept.iter()
+                        .any(|line| line.split_whitespace().eq(text.split_whitespace())),
+                    "lost at {width}: {}",
+                    row.plain()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn festive_welcome_stays_together_on_a_wide_terminal() {
+        let _locale = crate::i18n::test_lock();
+        for season in [
+            crate::festive::Season::NewYear,
+            crate::festive::Season::Spring,
+        ] {
+            let mut block = welcome();
+            block.season = Some(season);
+            block.tips = vec![
+                ("/webui".into(), "在浏览器打开同步会话".into()),
+                ("/provider".into(), "添加自定义模型".into()),
+                ("/remember".into(), "让它记住一件事".into()),
+                ("/loop".into(), "循环执行提示词".into()),
+                ("/goal".into(), "为本次会话设定目标".into()),
+            ];
+            let wide = block.lines(&wctx(230, true));
+            let mut with_note = welcome();
+            with_note.season = Some(season);
+            with_note.tips.clone_from(&block.tips);
+            with_note.note = Some("A long release notice ".repeat(7));
+            let noted = with_note.lines(&wctx(230, true));
+            assert_eq!(wide[..wide.len() - 1], noted[..wide.len() - 1]);
+
+            let greeting = crate::festive::greeting(season);
+            let banner = wide.iter().find(|l| l.plain().contains(&greeting)).unwrap();
+            let inset = banner.spans[0].width();
+            assert!((banner.width() + inset).abs_diff(230) <= 1);
+            assert_eq!(
+                wide[0].width(),
+                wide.iter()
+                    .find(|l| l.plain().contains("/webui"))
+                    .unwrap()
+                    .width()
+            );
+            let narrow = block.lines(&wctx(90, true));
+            assert_eq!(wide.len(), narrow.len());
+            for (a, b) in wide.iter().zip(narrow) {
+                assert_eq!(a.plain().trim_start(), b.plain().trim_start());
+                if !a.spans.is_empty() {
+                    assert_eq!(a.width(), b.width() + 70);
+                }
+            }
+            // With full graphics each additional pair takes 18 columns:
+            // an 8-cell burst + 1 gap, or a 6-cell lantern + 3 gap, per side.
+            let one_pair = match season {
+                crate::festive::Season::NewYear => 22,
+                crate::festive::Season::Spring => 18,
+            };
+            for (width, pairs) in [(52, 1), (70, 2), (100, 3), (230, 3)] {
+                let ctx = wctx(width, true);
+                let mut lines = block.lines(&ctx);
+                let expected = width::str_width(&greeting) + one_pair + 18 * (pairs - 1);
+                for elapsed in [0, 600, 1500, 2400] {
+                    block.animate_opening(&ctx, elapsed, &mut lines);
+                    let row = lines
+                        .iter()
+                        .find(|l| l.plain().contains(&greeting))
+                        .unwrap();
+                    let inset = row.spans[0].width();
+                    assert_eq!(row.width() - inset, expected);
+                    assert!((row.width() + inset).abs_diff(width as usize) <= 1);
+                }
+            }
+            for width in [24, 40, 58, 90, 230] {
+                let lines = block.lines(&wctx(width, true));
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn first_run_holiday_animation_keeps_choices_and_image_stationary() {
+        let _locale = crate::i18n::test_lock();
+        for season in [
+            crate::festive::Season::NewYear,
+            crate::festive::Season::Spring,
+        ] {
+            let block = WelcomeBlock {
+                season: Some(season),
+                model_setup: Some(crate::model_setup::SetupView::Choose {
+                    second: true,
+                    expired: false,
+                }),
+                ..welcome()
+            };
+            let mut ctx = wctx(180, true);
+            ctx.caps.graphics = crate::caps::Graphics::ITerm2;
+            let settled = block.lines(&ctx);
+            let frame_at = |elapsed| {
+                let mut lines = settled.clone();
+                block.animate_opening(&ctx, elapsed, &mut lines);
+                lines
+            };
+            let first = frame_at(0);
+            let mid = frame_at(600);
+            assert_ne!(first, mid);
+            assert_ne!(mid, settled);
+            assert_eq!(frame_at(2400), settled);
+            assert_eq!(frame_at(4400), first);
+            assert_eq!(frame_at(8800), first);
+            assert_eq!(frame_at(13200), settled);
+            let image = settled.iter().find_map(|line| line.image.as_ref()).unwrap();
+            assert!(image.rect.x > 50);
+            let title = settled
+                .iter()
+                .position(|line| line.plain().contains(t(Msg::ModelSetupTitle).as_ref()))
+                .unwrap();
+            assert!(settled[title].plain().starts_with(&" ".repeat(45)));
+            for frame in [first, mid] {
+                assert_eq!(&frame[title..], &settled[title..]);
+                assert_eq!(
+                    frame.iter().map(Line::width).collect::<Vec<_>>(),
+                    settled.iter().map(Line::width).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    frame.iter().find_map(|l| l.image.as_ref()).unwrap().rect,
+                    image.rect
+                );
+            }
         }
     }
 
@@ -4770,14 +5186,20 @@ mod tests {
             assert!(lines.iter().any(|line| line.contains("Esc")));
             lines
                 .iter()
-                .any(|line| line.chars().filter(|ch| *ch == '▀').count() > 9)
+                // More half blocks on a row than the mascot is wide: the QR code.
+                .any(|line| {
+                    line.chars().filter(|ch| *ch == '▀').count()
+                        > crate::terminal_image::MASCOT_WIDTH as usize
+                })
         };
         assert!(shows_qr(40));
         assert!(!shows_qr(12));
     }
 
     #[test]
-    fn image_welcome_spaces_the_heading_and_shows_a_fifth_tip() {
+    fn a_tall_mascot_spaces_the_heading_and_shows_a_fifth_tip() {
+        // The picture and the pixel cat are the same 8 rows, so they lay the
+        // tips out alike; only a shorter (a fork's) art keeps the compact form.
         let mut block = welcome();
         block.tips = (1..=5)
             .map(|n| (format!("/tip{n}"), "description".into()))
@@ -4787,7 +5209,19 @@ mod tests {
         let mut image_ctx = pixel_ctx;
         image_ctx.caps.graphics = crate::caps::Graphics::ITerm2;
         let image = block.lines(&image_ctx);
-        for (rows, gap, fifth) in [(&pixel, 1, false), (&image, 2, true)] {
+        let short = WelcomeBlock {
+            tips: block.tips.clone(),
+            brand: std::sync::Arc::new(Brand {
+                mascot: Some(Mascot {
+                    rows: vec!["oooo".into(), "oooo".into()],
+                    palette: [('o', 202u8)].into_iter().collect(),
+                }),
+                ..Brand::default()
+            }),
+            ..welcome()
+        };
+        let short = short.lines(&pixel_ctx);
+        for (rows, gap, fifth) in [(&pixel, 2, true), (&image, 2, true), (&short, 1, false)] {
             let heading = rows
                 .iter()
                 .position(|row| row.plain().contains("上手提示"))
@@ -4924,14 +5358,19 @@ mod tests {
             let rows = welcome().lines(&ctx);
             let image = rows
                 .iter()
-                .find_map(|row| row.image)
+                .find_map(|row| row.image.clone())
                 .expect("image placement");
             assert_eq!((image.rect.w, image.rect.h), (18, 8));
             assert!(!rows.iter().any(|row| row.plain().contains('▀')));
+            // Too narrow for the picture is too narrow for the pixel cat as
+            // well: they are the same size, and a sliced cat is worse than none.
             ctx.width = 20;
             let narrow = welcome().lines(&ctx);
             assert!(narrow.iter().all(|row| row.image.is_none()));
-            assert!(narrow.iter().any(|row| row.plain().contains('▀')));
+            assert!(!narrow.iter().any(|row| row.plain().contains('▀')));
+            ctx.width = 22;
+            let fits = welcome().lines(&ctx);
+            assert!(fits.iter().any(|row| row.image.is_some()));
             ctx.width = 80;
             let mut custom = welcome();
             std::sync::Arc::make_mut(&mut custom.brand)
@@ -4953,43 +5392,39 @@ mod tests {
     }
 
     #[test]
-    fn the_mascot_is_the_same_cat_tuix_draws() {
-        // The art and its palette are tuix's, unchanged — a "close enough" redraw
-        // would be a second cat to keep in step. Checked against the shipped
-        // value rather than against a transcription of it.
+    fn the_pixel_cat_takes_the_pictures_place_exactly() {
+        // Same footprint as `mascot.png`, so a terminal without pictures gets
+        // the same welcome shape; checked against the shipped value.
         let art = Mascot::default();
-        let cells = art.cells();
-        for (i, row) in art.rows.iter().enumerate() {
-            assert_eq!(
-                row.chars().count(),
-                cells * 2,
-                "row {i} is not {cells} cells of two pixels"
-            );
-            assert!(
-                row.chars()
-                    .all(|c| c == '.' || art.palette.contains_key(&c)),
-                "row {i} has a legend character the palette does not colour"
-            );
-        }
+        assert_eq!(art.cells(), crate::terminal_image::MASCOT_WIDTH as usize);
+        assert_eq!(
+            art.rows.len(),
+            crate::terminal_image::MASCOT_HEIGHT as usize
+        );
         assert_eq!(
             art.palette.get(&'o'),
             Some(&202),
-            "orange, as tuix bakes it"
+            "orange fur, stated, not a role"
         );
-        assert_eq!(art.palette.get(&'e'), Some(&166), "dark-orange eyebrow");
-        assert_eq!(art.palette.get(&'w'), Some(&231), "white highlight");
-        assert_eq!(art.palette.get(&'k'), Some(&232), "black pupil");
         assert_eq!(art.palette.get(&'.'), None, "transparent, not a colour");
+        // Two star eyes on the band: the stars' colour appears in exactly two
+        // places above the jacket rows.
+        let stars = art.palette[&'y'];
+        let face: Vec<_> = (0..art.cells())
+            .filter(|&x| {
+                (2..5).any(|row| {
+                    art.cell(&art.rows[row], x).0 == Some(stars)
+                        || art.cell(&art.rows[row], x).1 == Some(stars)
+                })
+            })
+            .collect();
+        assert_eq!(face, [5, 6, 7, 10, 11, 12], "a star per eye: {face:?}");
+    }
 
-        // tuix's own judgement on the art: one white highlight per eye, eyebrows
-        // above them. If the bytes are ever edited, this says what they must keep.
-        let eyes = &art.rows[1];
-        assert_eq!(eyes.matches('w').count(), 2, "one highlight per eye");
-        assert_eq!(
-            eyes.matches('e').count(),
-            4,
-            "an eyebrow per eye, 2 cells wide"
-        );
+    #[test]
+    fn pixel_rows_fold_into_upper_and_lower_halves() {
+        let art = Mascot::from_pixels(&["ab", "cd", "e"], [('a', 1u8)]);
+        assert_eq!(art.rows, ["acbd", "e."]);
     }
 
     /// The identity is data: a build that calls itself something else says so,
@@ -5357,8 +5792,7 @@ mod tests {
 
     #[test]
     fn the_art_source_is_well_formed() {
-        // The constant is borrowed from tuix; if it were ever edited, this says
-        // what the reader below assumes.
+        // If the art is ever edited, this says what the reader below assumes.
         let art = Mascot::default();
         let cells = art.cells();
         for (i, row) in art.rows.iter().enumerate() {
@@ -5369,8 +5803,8 @@ mod tests {
             );
             assert!(
                 row.chars()
-                    .all(|c| matches!(c, '.' | 'o' | 'e' | 'w' | 'k')),
-                "row {i} has a legend character nobody draws"
+                    .all(|c| c == '.' || art.palette.contains_key(&c)),
+                "row {i} has a legend character the palette does not colour"
             );
         }
     }
@@ -5573,6 +6007,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 4,
                 prompt: 90_659,
                 completion: 4_200,
@@ -5611,6 +6046,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 1,
                 prompt: 6_223,
                 completion: 28,
@@ -5665,6 +6101,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 4,
                 prompt: 90_659,
                 completion: 4_200,
@@ -5704,6 +6141,7 @@ mod tests {
             stop: StopReason::MaxRounds,
             error: Some("context window exhausted mid-round".into()),
             stats: TurnStats {
+                files: None,
                 steps: 40,
                 prompt: 1_048_576,
                 completion: 123_456,
@@ -5799,6 +6237,7 @@ mod tests {
                 stop: StopReason::Stopped,
                 error: None,
                 stats: TurnStats {
+                    files: None,
                     steps: 12,
                     prompt: 128_456,
                     completion: 9_876,
@@ -5814,6 +6253,7 @@ mod tests {
                 stop: StopReason::ProviderError,
                 error: Some("connection reset by peer while reading the response body".into()),
                 stats: TurnStats {
+                    files: None,
                     steps: 3,
                     prompt: 62_120,
                     completion: 812,

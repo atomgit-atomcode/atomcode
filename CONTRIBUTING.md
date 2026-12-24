@@ -2,7 +2,7 @@
 
 [English](#english)
 
-欢迎提交功能、修复和文档改进。每个 PR 都应基于 AtomCode 上游仓库中**版本号最高的 `release/vX.X.X` 分支**，并将该分支设为 PR 的目标分支。例如，上游最新分支是 `release/v5.3.0` 时，从该分支创建工作分支，并把 PR 提到 `release/v5.3.0`。
+欢迎提交功能、修复和文档改进。每个 PR 都应基于 AtomCode 上游仓库中**版本号最高的 `release/vX.X.X` 分支**，并将该分支设为 PR 的目标分支。例如，上游最新分支是 `release/v5.3.1` 时，从该分支创建工作分支，并把 PR 提到 `release/v5.3.1`。
 
 在 AtomGit 上 Fork AtomCode，将下面的 `YOUR_USERNAME` 替换为你的用户名，并把 `release_branch` 设为实际查到的最新 release 分支。如果本地已经克隆了 fork，可直接从配置 `upstream` 开始。如果已有 `upstream`，确认它指向 AtomCode 上游仓库后直接执行 `git fetch --prune upstream`。
 
@@ -14,7 +14,7 @@ git fetch --prune upstream
 git for-each-ref --sort=-version:refname --format='%(refname:short)' 'refs/remotes/upstream/release/v*' |
   grep -E '^upstream/release/v[0-9]+\.[0-9]+\.[0-9]+$'
 
-release_branch=release/v5.3.0
+release_branch=release/v5.3.1
 git switch -c fix/your-change "upstream/$release_branch"
 ```
 
@@ -31,7 +31,7 @@ bash gates/compile.sh
 
 ## English
 
-Base every pull request on the AtomCode upstream branch with the **highest `release/vX.X.X` version**. Use that same branch as the PR target. For example, if `release/v5.3.0` is the latest release branch, start your work from `upstream/release/v5.3.0` and target `release/v5.3.0` in the upstream repository.
+Base every pull request on the AtomCode upstream branch with the **highest `release/vX.X.X` version**. Use that same branch as the PR target. For example, if `release/v5.3.1` is the latest release branch, start your work from `upstream/release/v5.3.1` and target `release/v5.3.1` in the upstream repository.
 
 Fork AtomCode on AtomGit and follow the commands above. Replace `YOUR_USERNAME` with your username and set `release_branch` to the latest branch listed after fetching upstream. If you already have an `upstream` remote, verify where it points and fetch it directly.
 

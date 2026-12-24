@@ -357,6 +357,22 @@ async fn a_real_retry_after_is_honoured_over_any_guess() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_zero_retry_after_waits_the_fallback() {
+    let dir = scratch("retry-after-zero");
+    let row = "[[patch]]\nid = \"llm-rate-limit\"\nconfig = { max_waits = 3, max_wait_secs = 120, fallback_secs = 4 }";
+    let app = start(tree(&dir, &[row])).await;
+    let began = tokio::time::Instant::now();
+    let run = run_with(&app, 1, rate_limited(Some(0))).await;
+
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert!(
+        began.elapsed() >= Duration::from_secs(4),
+        "retried after {:?}",
+        began.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn a_window_that_resets_too_far_out_hands_the_turn_back() {
     let dir = scratch("429-long");
@@ -1560,6 +1576,127 @@ async fn shipping_rows_bound_recovery_and_keep_both_partial_replies() {
     let messages = app.context().only_session().unwrap().derive_messages();
     assert!(messages.iter().any(|m| m.text == "first partial"));
     assert!(messages.iter().any(|m| m.text == "second partial"));
+}
+
+/// A gateway relaying its upstream's failure inside the open stream (#1300).
+fn relayed(status: u16) -> atomcode_kernel::stream::StreamEvent {
+    atomcode_kernel::stream::StreamEvent::Error(atomcode_kernel::stream::ProviderError {
+        code: Some(status.to_string()),
+        http_status: Some(status),
+        retryable: status >= 500,
+        message: "litellm.MidStreamFallbackError: upstream stream failed".into(),
+        ..Default::default()
+    })
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_relayed_server_failure_continues_a_started_reply() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, _) = streamed_app(
+        vec![
+            vec![StreamEvent::TextDelta("half a reply".into()), relayed(500)],
+            finished(),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        run_turn(&app, "go").await.unwrap().stop,
+        StopReason::Stopped
+    );
+    let recorded = provider.recorded();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[1].0.iter().any(|m| m.text == "half a reply"));
+    assert!(recorded[1]
+        .0
+        .iter()
+        .any(|m| m.text.contains("cut off mid-stream")));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn continuing_after_relayed_failures_is_bounded_and_keeps_the_error() {
+    use atomcode_kernel::stream::StreamEvent;
+    let broken = || vec![StreamEvent::TextDelta("half".into()), relayed(500)];
+    let (app, provider, _) = streamed_app(
+        vec![broken(), broken(), finished()],
+        &["[[patch]]\nid = \"llm-stream-recovery\"\nconfig = { max_recoveries = 1 }"],
+    )
+    .await;
+    let outcome = run_turn(&app, "go").await.unwrap();
+    assert_eq!(outcome.stop, StopReason::ProviderError);
+    assert_eq!(provider.recorded().len(), 2);
+    assert!(outcome.error.unwrap().contains("MidStreamFallbackError"));
+}
+
+/// The pending call never ran, and the one that did is not run again.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_relayed_failure_during_a_tool_call_does_not_repeat_finished_work() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, count) = streamed_app(
+        vec![
+            completed_call("first", "count"),
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("new".into()),
+                    name: Some("count".into()),
+                    arguments: "{".into(),
+                },
+                relayed(502),
+            ],
+            completed_call("new", "count"),
+            finished(),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        run_turn(&app, "go").await.unwrap().stop,
+        StopReason::Stopped
+    );
+    assert_eq!(provider.recorded().len(), 4);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// A refusal is an answer: asking for the rest of the reply cannot change it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_relayed_refusal_is_not_continued() {
+    use atomcode_kernel::stream::StreamEvent;
+    for status in [400, 401, 403] {
+        let (app, provider, _) = streamed_app(
+            vec![
+                vec![StreamEvent::TextDelta("half".into()), relayed(status)],
+                finished(),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            run_turn(&app, "go").await.unwrap().stop,
+            StopReason::ProviderError
+        );
+        assert_eq!(provider.recorded().len(), 1, "{status}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_exhausted_empty_reply_names_the_model_and_request() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, _, _) = streamed_app(
+        vec![vec![
+            StreamEvent::ResponseId("req-42".into()),
+            StreamEvent::ResponseModel("lumen-alpha".into()),
+            StreamEvent::Done { truncated: false },
+        ]],
+        &["[[patch]]\nid = \"llm-retry\"\nconfig = { attempts = 1 }"],
+    )
+    .await;
+    let outcome = run_turn(&app, "go").await.unwrap();
+    assert_eq!(outcome.stop, StopReason::ProviderError);
+    let error = outcome.error.unwrap();
+    for part in ["HTTP 2xx", "lumen-alpha", "req-42"] {
+        assert!(error.contains(part), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

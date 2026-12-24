@@ -326,6 +326,32 @@ test('postLivePolicyInterventionResolution correlates the typed recovery action'
       intervention_id: 42,
       action: 'skip_step',
     });
+    // The conversation that raised it, when the page knows which one that is.
+    await postLivePolicyInterventionResolution(7, 'end_task', 'session-b');
+    assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+      intervention_id: 7,
+      action: 'end_task',
+      session_id: 'session-b',
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('postModeSelection names the session whose mode it is', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return new Response('{"ok":true,"mode":"plan"}', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const { postModeSelection } = await import('./api.ts');
+    const result = await postModeSelection('plan', { session_id: 'session-b' });
+    assert.equal(result.mode, 'plan');
+    assert.equal(calls[0].url, '/approval_mode');
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b' });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -805,6 +831,31 @@ test('a live switch to a session held elsewhere says which copy it opened', asyn
       });
     },
   );
+});
+
+test('a queued message is acted on in the session it is queued in', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const { postLiveQueueAction } = await import('./api.ts');
+    let body: unknown;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response('{"applied":true}', { status: 200 });
+    }) as typeof fetch;
+    assert.equal(await postLiveQueueAction('web-1', 'steer', 'session-b'), true);
+    assert.deepEqual(body, { client_input_id: 'web-1', action: 'steer', session_id: 'session-b' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a live switch says whose stream announces it, if any does', async () => {
+  const api = await import('./api.ts');
+  for (const [moved, expected] of [['"left-1"', 'left-1'], ['null', undefined]] as const) {
+    await serving(200, `{"ok":true,"session_id":"s-1","forked_from":null,"moved_from":${moved}}`, 'application/json', async () => {
+      assert.equal((await api.postLiveSwitchSession('s-1')).movedFrom, expected);
+    });
+  }
 });
 
 test('config reload returns pending or invalid live application separately from persistence', async () => {

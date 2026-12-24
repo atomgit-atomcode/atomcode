@@ -33,6 +33,8 @@ References: [OpenSSH ssh-add](https://man.openbsd.org/ssh-add), [OpenSSH ssh](ht
 
 ## Remember a passphrase in the OS credential store
 
+**Not supported on Linux yet.** Before a key is loaded, AtomCode confirms that the agent is the system's OpenSSH agent. Linux does not let an ordinary user see which program an OpenSSH agent is, so `remember` is refused: nothing is saved and no key is loaded. Load the key yourself with `ssh-add`, as in [Prepare before leaving](#prepare-before-leaving). Git then works as usual.
+
 In the TUI, run `/git-auth` and choose **选择 SSH 密钥并记住口令**. Select a key and choose its loaded lifetime (system default, one hour or 24 hours), then enter its passphrase in the masked input field. Enter saves it; Esc cancels. By default AtomCode passes no lifetime override to ssh-add: the system agent governs the loaded identity, which may remain available until removal or agent exit. An optional lifetime limits the loaded identity, not how long the passphrase stays in OS storage. Use Forget to remove the stored passphrase. The panel also offers local status, explicit reload and confirmed deletion of saved credentials. `/git-auth cancel` requests cancellation of an active operation; an in-progress OS call can finish before cancellation takes effect. Already-loaded agent identities remain until removed or expired.
 
 The picker lists private-key paths with matching `.pub` files in `~/.ssh`; it does not read private-key contents. For another location, use `/git-auth remember /absolute/path/to/key`. Never put the passphrase in command arguments. The dedicated input passes a zeroizing value directly to the host-owned operation, outside conversation facts and command history. A busy SSH/sudo password field is not displaced.

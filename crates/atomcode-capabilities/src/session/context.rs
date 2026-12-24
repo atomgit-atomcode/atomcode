@@ -200,6 +200,9 @@ impl SessionContextHook {
         // cmd.exe (NOT `$SHELL`, which the tool ignores) — the old hard-coded "cmd.exe"
         // lied whenever Git Bash was installed, so the model emitted cmd syntax that then
         // ran in bash and broke. See `crate::tools::bash::windows_bash_active`.
+        // Without `tools` there is no `bash` tool to agree with: the session's
+        // own shell is the honest answer.
+        #[cfg(feature = "tools")]
         let shell = if cfg!(windows) {
             crate::tools::bash::windows_shell_label(crate::tools::bash::windows_bash_active())
                 .to_string()
@@ -210,6 +213,8 @@ impl SessionContextHook {
         } else {
             std::env::var("SHELL").unwrap_or_else(|_| "sh".into())
         };
+        #[cfg(not(feature = "tools"))]
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
         let mut block = format!(
             "Working directory: {}\nPlatform: {}\nShell: {}",
             // Forward-slash on Windows so the model's cwd anchor is bash-safe
@@ -443,7 +448,10 @@ mod tests {
         );
         assert!(hook.block(None).contains("=== GIT STATUS"));
         let root = hook.worktree_root_for(&nested).unwrap();
-        let dirs = crate::ProductDirs::new(repo.path().join("product"), ".startup-probe");
+        // Outside the repository: rewind refuses to keep its store in the tree
+        // it records.
+        let product = tempfile::tempdir().unwrap();
+        let dirs = crate::ProductDirs::new(product.path(), ".startup-probe");
         let checkpoint =
             super::super::WorkspaceCheckpoint::for_session_root(root, "probe", &dirs).unwrap();
         assert_eq!(checkpoint.worktree(), root);

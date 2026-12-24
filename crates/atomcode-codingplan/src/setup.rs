@@ -850,7 +850,7 @@ fn resolve_models_plan(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSkip {
     /// The configuration holds no CodingPlan models: there is nothing to keep
-    /// current, and installing a list nobody set up is `/login`'s job.
+    /// current for the existing-catalogue-only refresh API.
     NotSetUp,
     NotSignedIn,
     /// The account holds no plan in force (never claimed, or expired).
@@ -886,13 +886,26 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
     if !auth::is_logged_in(user_dir) {
         return RefreshOutcome::Skipped(RefreshSkip::NotSignedIn);
     }
+    let client = match Client::from_stored_auth(user_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return RefreshOutcome::Failed {
+                auth_expired: is_auth_expired(&e),
+                error: format!("build client: {e:#}"),
+            }
+        }
+    };
+    fetch_catalog(config, user_dir, &client)
+}
+
+pub(crate) fn fetch_catalog(
+    config: &mut Config,
+    user_dir: &std::path::Path,
+    client: &Client,
+) -> RefreshOutcome {
     let failed = |what: &str, e: anyhow::Error| RefreshOutcome::Failed {
         auth_expired: is_auth_expired(&e),
         error: format!("{what}: {e:#}"),
-    };
-    let client = match Client::from_stored_auth(user_dir) {
-        Ok(c) => c,
-        Err(e) => return failed("build client", e),
     };
     let status = match client.status_v2() {
         Ok(s) => s,
@@ -906,7 +919,7 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
         Ok(v) => v,
         Err(e) => return failed("list models-v3", e),
     };
-    refreshed(
+    install_models(
         config,
         status,
         all_models,
@@ -931,8 +944,12 @@ fn signed_in_as(user_dir: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// Install a fetched list as a refresh — [`refresh_models`] without the network.
-fn refreshed(
+/// Install a fetched models-v3 list — [`refresh_models`] without the network.
+///
+/// Never claims; the caller supplies the plan already in force and the list it
+/// was served. Exposed so the startup sync can persist a first-install list
+/// through the same merge path as a refresh.
+pub(crate) fn install_models(
     config: &mut Config,
     status: StatusResponse,
     all_models: Vec<ModelEntry>,
@@ -966,7 +983,10 @@ fn refreshed(
 /// The CodingPlan models a configuration offers, by display name. `also`
 /// names provider keys to count as CodingPlan even when their name does not
 /// say so (a server-sent `provider_account`).
-fn codingplan_model_names(config: &Config, also: &[String]) -> std::collections::BTreeSet<String> {
+pub(crate) fn codingplan_model_names(
+    config: &Config,
+    also: &[String],
+) -> std::collections::BTreeSet<String> {
     config
         .logical_models()
         .into_iter()
@@ -1072,7 +1092,7 @@ fn step_login(
 ///   errored / claimed) so users can see the full picture instead
 ///   of just the winner.
 /// * `auth_expired` — true iff the failure was a 401/403 from
-///   `claim-v2` (or a `from_stored_auth` refresh failure). Bubbled
+///   `claim-v2` (or stored credentials require reauthentication). Bubbled
 ///   up to `SetupReport.auth_expired` so the shell knows to
 ///   re-OAuth and retry instead of just printing the failure.
 fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAttempt>, bool) {
@@ -1542,6 +1562,19 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                 .map(|levels| ((m.account.clone(), m.model.clone()), levels.clone()))
         })
         .collect();
+    // The user selects an effort, the server supplies the supported levels.
+    // Model ids can change when the catalogue grows from one model to many.
+    let prior_efforts: std::collections::HashMap<_, _> = config
+        .models
+        .values()
+        .filter(|m| is_codingplan_provider_name(&m.account))
+        .filter_map(|m| {
+            Some((
+                (m.account.clone(), m.model.clone()),
+                m.reasoning_effort.clone()?,
+            ))
+        })
+        .collect();
     // Drop any prior new-schema CodingPlan entries FIRST, so the freshly-merged
     // flat providers are the sole (authoritative) source for the projection.
     // Otherwise `logical_models`' new-schema precedence would mask updated
@@ -1593,6 +1626,12 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                     }
                 }
             }
+        }
+        if let Some(effort) = prior_efforts.get(&(m.account.clone(), m.model.clone())) {
+            m.reasoning_effort = atomcode_config::config::clamp_effort_to_levels(
+                Some(effort),
+                m.reasoning_effort_levels.as_deref(),
+            );
         }
         config.models.insert(id, m);
     }
@@ -2278,6 +2317,7 @@ mod tests {
             pxn("deepseek-v4-flash"),
             serde_json::from_value(serde_json::json!({
                 "account": "AtomGit", "model": "deepseek-v4-flash",
+                "reasoning_effort": "medium",
                 "reasoning_effort_levels": ["low", "medium", "xhigh"]
             }))
             .unwrap(),
@@ -2292,6 +2332,11 @@ mod tests {
 
         persist_codingplan_as_new_schema(&mut cfg);
 
+        assert_eq!(
+            cfg.models[&pxn("deepseek-v4-flash")].reasoning_effort,
+            None,
+            "a withdrawn effort must not be sent after refresh"
+        );
         assert_eq!(
             cfg.models[&pxn("deepseek-v4-flash")]
                 .reasoning_effort_levels
@@ -3449,7 +3494,7 @@ mod tests {
     /// does, and return what it reported and the configuration it saved.
     fn refresh_against(on_disk: &Config, served: &[&str]) -> (CatalogChange, Config) {
         let mut prepared = on_disk.clone();
-        let RefreshOutcome::Refreshed(report) = refreshed(
+        let RefreshOutcome::Refreshed(report) = install_models(
             &mut prepared,
             status_with_plan(Some("CodingPlan Pro")),
             served.iter().map(|m| entry(m)).collect(),
@@ -3625,6 +3670,22 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_install_fills_an_empty_configuration() {
+        let mut config = blank_config();
+        let RefreshOutcome::Refreshed(report) = install_models(
+            &mut config,
+            status_with_plan(Some("CodingPlan Pro")),
+            vec![entry("GLM-5.3"), entry("qwen-x")],
+            PlanType::Pro,
+            "theo".into(),
+        ) else {
+            panic!("a served list must install into an empty configuration");
+        };
+        assert!(report.should_persist_config());
+        assert!(config.providers.contains_key(&pxn("GLM-5.3")));
+    }
+
+    #[test]
     fn a_refresh_keeps_the_chosen_model_and_reports_what_was_added() {
         let on_disk = set_up_on(&["glm-5", "kimi-k2"], "kimi-k2");
         let (change, saved) = refresh_against(&on_disk, &["glm-5", "qwen-4", "kimi-k2"]);
@@ -3671,7 +3732,7 @@ mod tests {
         let mut locked = entry("glm-5");
         locked.plan_available = false;
         assert!(matches!(
-            refreshed(
+            install_models(
                 &mut config,
                 status_with_plan(Some("CodingPlan Pro")),
                 vec![locked],

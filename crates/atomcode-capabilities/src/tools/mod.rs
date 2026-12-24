@@ -57,6 +57,7 @@ pub mod list;
 /// Model-facing memory tool (remember / forget / list). Opt-in `memory` feature.
 #[cfg(feature = "memory")]
 mod memory;
+pub(crate) mod office;
 pub mod open_file;
 pub mod output_artifact;
 pub mod parallel_edit;

@@ -6,7 +6,7 @@ import { PermissionRequest } from './PermissionRequest';
 import { UserInputQuestion } from './UserInputQuestion';
 import { ArtifactCodeView } from './ArtifactCodeView';
 import { blocksFromLegacyMessage } from '../state/blocks';
-import { shouldRenderToolCall } from '../state/todo';
+import { filteredBlocks, groupTurnBlocks } from './turnGrouping';
 import { classifyArtifactRenderKind, normalizeMarkdownArtifactContent, shouldRenderArtifactChrome } from './artifactRendering';
 import { useT } from '../i18n';
 
@@ -53,16 +53,27 @@ function StatusBlock({ status }: { status: StatusData }) {
   );
 }
 
-function ReasoningBlock({ content, streaming, open, searchQuery }: { content: string; streaming: boolean; open: boolean; searchQuery?: string }) {
+/** One reasoning box: opens while it is thinking, folds once that thinking ends. */
+function ReasoningBlock({ content, streaming, open, onToggle, searchQuery }: {
+  content: string;
+  streaming: boolean;
+  open: boolean;
+  onToggle: (open: boolean) => void;
+  searchQuery?: string;
+}) {
   const t = useT();
-  // Expanded while the reasoning stream is arriving; once a later block
-  // (text/tool) takes over the stream tail, it collapses back to a summary.
-  // A search query forces it open: the content is indexed for search, so a
-  // collapsed block would swallow the match and land the hit on a message
-  // that shows no highlight.
+  // A search query forces it open so the indexed reasoning content is visible
+  // where the highlight lands.
   return (
     <details className="reasoning-block" open={open || !!searchQuery}>
-      <summary>
+      <summary
+        onClick={(event) => {
+          // Own the toggle: native `<details>` toggles fire events for
+          // programmatic open/close too, which would pin the box open.
+          event.preventDefault();
+          onToggle(!open);
+        }}
+      >
         <span className="reasoning-title">{t('assistant.reasoning')}</span>
         {streaming && <span className="reasoning-status">{t('assistant.reasoningStreaming')}</span>}
       </summary>
@@ -87,16 +98,14 @@ function blockCopyText(blocks: MessageBlock[]): string {
     .filter(Boolean).join('\n\n');
 }
 
-function AssistantBlock({ block, streaming, active, searchQuery }: { block: MessageBlock; streaming: boolean; active: boolean; searchQuery?: string }) {
+function AssistantBlock({ block, streaming, searchQuery }: { block: MessageBlock; streaming: boolean; searchQuery?: string }) {
   switch (block.type) {
     case 'text':
       return block.content ? <Markdown content={block.content} streaming={streaming} searchQuery={searchQuery} /> : null;
     case 'tool':
       return <ToolCall tool={block.tool} />;
     case 'reasoning':
-      // Only the tail reasoning block is still streaming; earlier ones have
-      // already been taken over by a later text/tool block and stay collapsed.
-      return block.content ? <ReasoningBlock content={block.content} streaming={streaming && active} open={active} searchQuery={searchQuery} /> : null;
+      return null;
     case 'artifact':
       if (classifyArtifactRenderKind(block.artifact) === 'markdown') {
         return block.artifact.content
@@ -139,16 +148,21 @@ function getDotClass(isStreaming: boolean, hasError: boolean): string {
   return 'dot-success';
 }
 
+/** Streaming / standalone assistant message: renders every block in order, no folding. */
 export function AssistantMessage({ message, className = '', searchQuery, isCurrentMatch }: AssistantMessageProps) {
   const t = useT();
   const contentRef = useRef<HTMLDivElement>(null);
   const allBlocks = message.blocks && message.blocks.length > 0 ? message.blocks : blocksFromLegacyMessage(message);
-  const blocks = allBlocks.filter((block) => block.type !== 'tool' || shouldRenderToolCall(block.tool));
+  const blocks = filteredBlocks(message);
   const hasError = blocks.some((block) =>
     block.type === 'tool' && (block.tool.status === 'error' || block.tool.status === 'incomplete'));
   const isStreaming = Boolean(message.streaming);
   const dotClass = getDotClass(isStreaming, hasError);
   const [copied, setCopied] = useState(false);
+  const [reasoningExpanded, setReasoningExpanded] = useState<Record<string, boolean>>({});
+  const activeBlockId = isStreaming && allBlocks.length > 0
+    ? allBlocks[allBlocks.length - 1].id
+    : undefined;
 
   // Scroll the active match into view.
   useEffect(() => {
@@ -176,30 +190,153 @@ export function AssistantMessage({ message, className = '', searchQuery, isCurre
 
   if (onlyHiddenTodoBlocks) return null;
 
-  // Judge the stream tail against the unfiltered block list: trailing blocks
-  // hidden from rendering (e.g. tool calls filtered out) must not make an
-  // earlier reasoning block look like it is still streaming.
-  const activeBlockId = isStreaming && allBlocks.length > 0
-    ? allBlocks[allBlocks.length - 1].id
-    : undefined;
-
   return (
     <div className={`timeline-message ${dotClass}${className}${isCurrentMatch ? ' search-current' : ''}`}>
       <div className="assistant-message-content" ref={contentRef}>
         <div className="assistant-block-list">
-          {blocks.map((block) => (
-            <AssistantBlock
-              key={block.id}
-              block={block}
-              streaming={isStreaming}
-              active={block.id === activeBlockId}
-              searchQuery={searchQuery}
-            />
-          ))}
+          {blocks.map((block) => {
+            if (block.type === 'reasoning') {
+              if (!block.content) return null;
+              const manual = reasoningExpanded[block.id];
+              const isActive = isStreaming && block.id === activeBlockId;
+              const open = manual !== undefined ? manual : isActive;
+              return (
+                <ReasoningBlock
+                  key={block.id}
+                  content={block.content}
+                  streaming={isActive}
+                  open={open}
+                  onToggle={(value) => setReasoningExpanded((prev) => ({ ...prev, [block.id]: value }))}
+                  searchQuery={searchQuery}
+                />
+              );
+            }
+            return <AssistantBlock key={block.id} block={block} streaming={isStreaming} searchQuery={searchQuery} />;
+          })}
         </div>
         {isStreaming && !hasContent && <span className="streaming-cursor" />}
         {isStreaming && hasContent && <span className="streaming-cursor" />}
         {hasContent && !isStreaming && (
+          <button className="msg-copy-btn" onClick={handleCopy}>
+            {copied ? `✓ ${t('assistant.copied')}` : t('assistant.copy')}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** All assistant messages of one completed Q&A turn, folded into one process + final answer. */
+export function TurnAssistantGroup({
+  messages,
+  className = '',
+  searchQuery,
+  currentMatchMessageId,
+  matchedMessageIds,
+}: {
+  messages: ChatMessage[];
+  className?: string;
+  searchQuery?: string;
+  currentMatchMessageId?: string;
+  matchedMessageIds?: Set<string>;
+}) {
+  const t = useT();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState<boolean | undefined>(undefined);
+  const [reasoningExpanded, setReasoningExpanded] = useState<Record<string, boolean>>({});
+
+  const { processBlocks, answerItems, answerTextParts } = groupTurnBlocks(messages);
+
+  const hasError = processBlocks.some(({ block }) =>
+    block.type === 'tool' && (block.tool.status === 'error' || block.tool.status === 'incomplete'));
+  const dotClass = getDotClass(false, hasError);
+  const hasProcess = processBlocks.length > 0;
+  const hasAnswer = answerItems.length > 0;
+
+  const processMatched = processBlocks.some(({ messageId }) => matchedMessageIds?.has(messageId));
+  const isCurrentMatch = Boolean(currentMatchMessageId)
+    && messages.some((message) => message.id === currentMatchMessageId);
+  const searchFor = (messageId: string) =>
+    matchedMessageIds?.has(messageId) ? searchQuery : undefined;
+
+  // Default: only the final answer stays visible; the whole processing is
+  // folded. When there is no answer to show, keep the process open instead.
+  const isOpen = expanded !== undefined ? expanded : !hasAnswer;
+  const forceOpen = hasProcess && processMatched;
+
+  useEffect(() => {
+    if (!isCurrentMatch || !currentMatchMessageId) return;
+    const el = contentRef.current;
+    if (!el) return;
+    // Scope the lookup to the message that actually owns the current match;
+    // a grouped turn holds several messages, each with its own highlight marks.
+    const scoped = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]'))
+      .filter((node) => node.dataset.messageId === currentMatchMessageId);
+    const anchor = scoped
+      .map((node) => node.querySelector('mark.search-highlight') ?? node.firstElementChild)
+      .find((candidate): candidate is Element => candidate !== null);
+    (anchor ?? el).scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [isCurrentMatch, currentMatchMessageId, searchQuery, forceOpen]);
+
+  const handleCopy = useCallback(() => {
+    const text = answerTextParts.join('\n\n') || blockCopyText(answerItems.map((item) => item.block));
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  }, [answerItems, answerTextParts]);
+
+  if (!hasProcess && !hasAnswer) return null;
+
+  const renderBlock = (block: MessageBlock, messageId: string) => {
+    if (block.type === 'reasoning' && !block.content) return null;
+    const isCurrentMessage = messageId === currentMatchMessageId;
+    const content = block.type === 'reasoning'
+      ? (
+        <ReasoningBlock
+          content={block.content}
+          streaming={false}
+          open={reasoningExpanded[block.id] ?? false}
+          onToggle={(value) => setReasoningExpanded((prev) => ({ ...prev, [block.id]: value }))}
+          searchQuery={searchFor(messageId)}
+        />
+      )
+      : <AssistantBlock block={block} streaming={false} searchQuery={searchFor(messageId)} />;
+    return (
+      <div
+        key={block.id}
+        className={isCurrentMessage ? 'search-current' : undefined}
+        data-message-id={messageId}
+        style={{ display: 'contents' }}
+      >
+        {content}
+      </div>
+    );
+  };
+
+  return (
+    <div className={`timeline-message ${dotClass}${className}`}>
+      <div className="assistant-message-content" ref={contentRef}>
+        <div className="assistant-block-list">
+          {hasProcess && (
+            <details className="turn-process" open={isOpen || forceOpen}>
+              <summary
+                onClick={(event) => {
+                  event.preventDefault();
+                  setExpanded(!(isOpen || forceOpen));
+                }}
+              >
+                <span className="processing-title">{t('assistant.processing')}</span>
+              </summary>
+              <div className="turn-process-content">
+                {processBlocks.map(({ block, messageId }) => renderBlock(block, messageId))}
+              </div>
+            </details>
+          )}
+          {answerItems.map(({ block, messageId }) => renderBlock(block, messageId))}
+        </div>
+        {answerTextParts.length > 0 && (
           <button className="msg-copy-btn" onClick={handleCopy}>
             {copied ? `✓ ${t('assistant.copied')}` : t('assistant.copy')}
           </button>

@@ -27,7 +27,7 @@ UI 只认中立协议;凡是往共享集合里放东西的,**都要能被声明�
 | `expand_env_vars` 实现 | **2 份**(`config/provider.rs:332`、`capabilities/mcp/config.rs:524`) |
 | 入口 | 曾经 **5 个**:`atomcode`、`atomcode-clix`、`atomcode-daemon`、`atui`、`harness`。2026-09-19 已删两个:`atomcode-clix`(`code`/`sessions` 与主 CLI 重复,`review` 搬成 `atomcode review`)与 `harness`(机制层不该有产品入口) |
 | 闸门 | `gates/tui*.sh`(5 个)、`differential.baseline` |
-| CI | `build.yml`(macos/linux/windows/distro-pm)、`check.yml`(gate + lint) |
+| CI | `build.yml`(macos/linux/windows)、`check.yml`(gate + lint) |
 
 ## 三、W3 贡献可声明(ADR 0019)——**先做,最小**
 

@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use atomcode_kernel::message::{
-    CompactTrigger, CompactionPlan, CompactionStrategy, CompactionView, Message,
+    CompactTrigger, CompactionPlan, CompactionStrategy, CompactionView, Conversation, Message,
     ParentPromptContext, Role,
 };
 use atomcode_kernel::provider::{
@@ -51,6 +51,7 @@ pub const MIN_COLLAPSE_SIZE: usize = 500;
 
 /// Cache-friendly stub compaction (port of core's `collapse_committed` /
 /// `compact_old_tool_results_in_place`).
+#[derive(Clone)]
 pub struct StubCompaction {
     /// Token budget for the protect window: keep the most-recent WHOLE turns whose combined
     /// token estimate fits (ALWAYS ≥ the active turn) via [`recent_keep_boundary`]; stub the
@@ -217,7 +218,20 @@ fn recent_keep_budget(ctx_window: u32) -> usize {
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 /// Soft cap forwarded to the summary provider (≈ `MAX_SUMMARY_BYTES`/4). Stops a runaway
 /// generation early; the byte cap above is the backstop if the gateway ignores it.
+/// A reasoning model counts its thinking against this cap too: a window whose
+/// thinking runs into it is asked once more with [`escalated_summary_tokens`].
 const MAX_SUMMARY_TOKENS: u32 = 16_000;
+
+/// The output cap for the one retry of a window whose reply ran out of room
+/// while the model was reasoning, or `None` when it would not be larger than
+/// `first`. The summary text is still held to [`MAX_SUMMARY_BYTES`]; the extra
+/// room is for thinking. An eighth of the window is what the transcript sizing
+/// already leaves free beside a window of input. The first request keeps the
+/// smaller cap, so a gateway that refuses a large `max_tokens` only ever sees
+/// it after the small one has already failed.
+fn escalated_summary_tokens(window: u32, first: u32) -> Option<u32> {
+    Some(window / 8).filter(|&cap| cap > first)
+}
 /// Summary calls use the provider's configured first-content and idle watchdogs.
 /// Active reasoning or text can continue indefinitely; there is no total deadline.
 const SUMMARY_TIMEOUT_NOTE: &str =
@@ -244,14 +258,16 @@ const SUMMARY_SYSTEM_PROMPT: &str =
 /// escalates by `attempt`: 0 = aggressive stub, 1 = hard-truncate oversized messages,
 /// 2 = drain old turns into one LLM summary (plain drain when `summary_provider` is None).
 ///
-/// Off the normal path: only the kernel's overflow-retry loop constructs
-/// [`CompactTrigger::Overflow`], and only after a real provider rejection — pressure never
-/// reaches these tiers.
+/// The overflow ladder runs on preflight pressure or a provider rejection.
+/// Only unusable summary content permits a lossy, model-free fold.
+#[derive(Clone)]
 pub struct OverflowCompaction {
     inner: StubCompaction,
     /// Provider used ONLY by tier 2 to summarize the drained span. `None` ⇒ tier 2 plain-drains.
     summary_provider: Option<Arc<dyn LlmProvider>>,
     auto_token_limit: Option<u32>,
+    history_limit: Option<u32>,
+    replay_reasoning: bool,
 }
 
 impl OverflowCompaction {
@@ -260,12 +276,22 @@ impl OverflowCompaction {
             inner,
             summary_provider,
             auto_token_limit: None,
+            history_limit: None,
+            replay_reasoning: true,
         }
     }
 
     /// Optional earlier auto-summary budget, independent of the physical model window.
     pub fn with_auto_token_limit(mut self, limit: Option<u32>) -> Self {
         self.auto_token_limit = limit.filter(|limit| *limit > 0);
+        self
+    }
+
+    /// Exclusive budget for the projected history, after the caller reserves
+    /// its system prefix, completion and estimation margin.
+    pub fn with_overflow_budget(mut self, limit: Option<u32>, replay_reasoning: bool) -> Self {
+        self.history_limit = limit;
+        self.replay_reasoning = replay_reasoning;
         self
     }
 
@@ -366,6 +392,111 @@ impl OverflowCompaction {
         out
     }
 
+    /// Try the normal keep boundary and, at most, the start of the latest
+    /// request. Never fold that request into an excerpt, even in a long tool loop.
+    fn deterministic_overflow_fallback(
+        &self,
+        msgs: &[Message],
+        floor: usize,
+        initial_boundary: usize,
+        ctx_window: u32,
+        error: &SummaryError,
+    ) -> Option<CompactionPlan> {
+        use IncompleteReason::*;
+        // A service error, broken call pairing or exhausted recovery budget
+        // says nothing about the content. Leave the dialogue available for retry.
+        if !matches!(
+            error,
+            SummaryError::Incomplete(
+                EmptyBody | Truncated | ReasoningTruncated | Oversized | NoFinish | ToolCall
+            )
+        ) {
+            return None;
+        }
+        let estimate = |messages: &[Message]| -> u64 {
+            messages
+                .iter()
+                .map(|m| u64::from(m.estimate_wire_tokens(self.replay_reasoning)))
+                .sum()
+        };
+        let before = estimate(msgs);
+        let limit = self
+            .history_limit
+            .or_else(|| {
+                (ctx_window > 0)
+                    .then(|| atomcode_kernel::agent::effective_input_limit(ctx_window, None))
+            })
+            .map_or(before, u64::from)
+            .min(before);
+        let latest = msgs
+            .iter()
+            .rposition(|m| m.role == Role::User && !m.synthetic)
+            .filter(|&i| i >= floor);
+        let last = latest.or_else(|| msgs.iter().rposition(|m| m.role != Role::Tool))?;
+        let first = initial_boundary.min(last);
+        let prefix = estimate(&msgs[..floor]);
+        if first <= floor || prefix >= limit {
+            return None;
+        }
+        // Bound the number of trials independently of the history length.
+        // Skip impossible candidates before copying the transcript.
+        for boundary in std::iter::once(first).chain((last > first).then_some(last)) {
+            if !span_has_non_anchor(&msgs[floor..boundary]) {
+                continue;
+            }
+            let summaries = [
+                DETERMINISTIC_SUMMARY_MAX_BYTES,
+                DETERMINISTIC_SUMMARY_SMALL_BYTES,
+            ]
+            .map(|budget| deterministic_span_summary(&msgs[floor..boundary], budget));
+            for tier in 0..4 {
+                let rewrites = match tier {
+                    0 => Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), boundary),
+                    1 => Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), usize::MAX),
+                    2 => deep_truncate_tool_rewrites(msgs, boundary, 240),
+                    _ => deep_truncate_tool_rewrites(msgs, boundary, 32),
+                };
+                if tier != 0 && rewrites.is_empty() {
+                    continue;
+                }
+                let mut kept = prefix + estimate(&msgs[boundary..]);
+                for (index, replacement) in &rewrites {
+                    let original = &msgs[*index];
+                    if original.images.is_empty() {
+                        kept = kept.saturating_sub(u64::from(original.estimate_tokens()));
+                        kept += u64::from(
+                            Message::tool_result("", replacement, false).estimate_tokens(),
+                        );
+                    }
+                }
+                for summary in &summaries {
+                    if kept + u64::from(Message::synthetic_user(summary).estimate_tokens()) >= limit
+                    {
+                        continue;
+                    }
+                    let plan = CompactionPlan {
+                        diagnostic: Some(error.diagnostic()),
+                        drain_from: floor,
+                        drain_to: boundary,
+                        summary: Some(summary.clone()),
+                        rewrites: rewrites.clone(),
+                        resume_note: None,
+                    };
+                    let mut scratch = Conversation {
+                        messages: msgs.to_vec(),
+                        cache_epoch: 0,
+                    };
+                    if scratch.apply_plan(plan.clone(), floor).committed
+                        && estimate(&scratch.messages) < limit
+                    {
+                        return Some(plan);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     async fn overflow_plan(&self, view: &CompactionView<'_>, attempt: u8) -> CompactionPlan {
         let msgs = view.messages;
         let floor = view.sacred_floor;
@@ -446,9 +577,8 @@ impl OverflowCompaction {
                         resume_note: None,
                     };
                 }
-                // A configured summarizer failing cannot authorize losing dialogue,
-                // even in emergency recovery. Keep any tool-result savings; the
-                // bounded overflow ladder reports failure if that still cannot fit.
+                // Only fold unusable summary content if the fallback fits.
+                // Otherwise keep the dialogue and any tool-only savings.
                 let summary = match self
                     .summarize(
                         &msgs[floor..drain_to],
@@ -460,8 +590,24 @@ impl OverflowCompaction {
                 {
                     Ok(summary) => summary,
                     Err(error) => {
+                        if let Some(plan) = self.deterministic_overflow_fallback(
+                            msgs,
+                            floor,
+                            drain_to,
+                            view.ctx_window,
+                            &error,
+                        ) {
+                            tracing::warn!(
+                                diagnostic = error.diagnostic().code(),
+                                http_status = error.http_status(),
+                                reason = error.incomplete_reason(),
+                                "overflow summary unavailable; compressed deterministically"
+                            );
+                            return plan;
+                        }
                         tracing::warn!(
                             diagnostic = error.diagnostic().code(),
+                            reason = error.incomplete_reason(),
                             http_status = error.http_status(),
                             "overflow summary unavailable; retaining conversation history"
                         );
@@ -530,6 +676,7 @@ impl OverflowCompaction {
             Err(error) => {
                 tracing::warn!(
                     diagnostic = error.diagnostic().code(),
+                    reason = error.incomplete_reason(),
                     http_status = error.http_status(),
                     "compaction summary unavailable; retaining conversation history"
                 );
@@ -571,13 +718,176 @@ impl OverflowCompaction {
     }
 }
 
+const DETERMINISTIC_SUMMARY_MAX_BYTES: usize = 8 * 1024;
+const DETERMINISTIC_SUMMARY_SMALL_BYTES: usize = 1 * 1024;
+const FALLBACK_TRUNCATE_MARKER: &str = "\n[compacted: showing ";
+
+/// Excerpts, not instructions or inferred facts. Keep the first and latest
+/// contributions from both sides before filling gaps with recent dialogue.
+/// Never use hidden reasoning, tool arguments, or tool results as prose.
+fn deterministic_span_summary(span: &[Message], max_bytes: usize) -> String {
+    let mut out = format!(
+        "{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\nPartial excerpts only. Verify missing details.\n"
+    );
+    let room = max_bytes.saturating_sub(out.len());
+    if let Some(prior) = find_prior_anchor(span) {
+        let cap = room / 3;
+        out.push_str(&prior[..prior.floor_char_boundary(cap.min(prior.len()))]);
+        out.push('\n');
+    }
+    let mut tools = std::collections::BTreeSet::new();
+    let tool_limit = out.len() + room / 10;
+    for call in span.iter().flat_map(|m| &m.tool_calls) {
+        if tools.insert(&call.name) && out.len() + call.name.len() + 7 <= tool_limit {
+            out.push_str("Tool: ");
+            out.push_str(&call.name);
+            out.push('\n');
+        }
+    }
+    let dialogue: Vec<_> = span
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !m.synthetic
+                && matches!(m.role, Role::User | Role::Assistant)
+                && !m.text.trim().is_empty()
+        })
+        .collect();
+    let mut excerpts = std::collections::BTreeMap::new();
+    let mut free = max_bytes.saturating_sub(out.len());
+    let cap = (free / 4).clamp(48, 640);
+    let mut add = |(i, m): &(usize, &Message)| {
+        if free < 48 || excerpts.contains_key(i) {
+            return;
+        }
+        let label = if m.role == Role::User {
+            "User: "
+        } else {
+            "Assistant: "
+        };
+        let text = m.text.trim();
+        let n = cap.min(free) - label.len() - 1;
+        let excerpt = if text.len() <= n {
+            text.to_owned()
+        } else {
+            let head = text.floor_char_boundary((n - 3) * 2 / 3);
+            let tail = text.ceil_char_boundary(text.len() - (n - 3 - head));
+            format!("{}…{}", &text[..head], &text[tail..])
+        };
+        let line = format!("{label}{excerpt}\n");
+        free -= line.len();
+        excerpts.insert(*i, line);
+    };
+    for role in [Role::User, Role::Assistant] {
+        let mut turns = dialogue.iter().filter(|(_, m)| m.role == role);
+        if let Some(first) = turns.next() {
+            add(first);
+        }
+        if let Some(last) = turns.next_back() {
+            add(last);
+        }
+    }
+    // Prefer constraints and explicitly marked decisions to incidental progress.
+    // Keep their original order in the result so a correction follows the decision.
+    for item in dialogue.iter().rev() {
+        let text = item.1.text.trim_start();
+        if [
+            "决定",
+            "决策",
+            "已确认",
+            "约束",
+            "Decision:",
+            "Confirmed:",
+            "Constraint:",
+        ]
+        .iter()
+        .any(|label| text.starts_with(label))
+        {
+            add(item);
+        }
+    }
+    for item in dialogue.iter().rev().filter(|(_, m)| m.role == Role::User) {
+        add(item);
+    }
+    for item in dialogue.iter().rev() {
+        add(item);
+    }
+    for line in excerpts.values() {
+        out.push_str(line);
+    }
+    out
+}
+
+fn deep_truncate_tool_rewrites(
+    msgs: &[Message],
+    from: usize,
+    budget_chars: usize,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, m) in msgs.iter().enumerate().skip(from) {
+        if m.role != Role::Tool || m.text.contains(FALLBACK_TRUNCATE_MARKER) {
+            continue;
+        }
+        let total = m.text.chars().count();
+        if total <= budget_chars {
+            continue;
+        }
+        let head: String = m.text.chars().take(budget_chars).collect();
+        let text = format!("{head}{FALLBACK_TRUNCATE_MARKER}{budget_chars} of {total} chars]");
+        if text.chars().count() < total {
+            out.push((i, text));
+        }
+    }
+    out
+}
+
 /// Failures retain their provider classification until the strategy decides how to recover.
 /// Partial or intermediate summaries are never returned as a successful plan.
 #[derive(Debug)]
 pub enum SummaryError {
     Provider(ProviderError),
-    Incomplete,
+    Incomplete(IncompleteReason),
     InputTooLarge,
+}
+
+/// Why a summary reply could not be used. All of these surface as
+/// [`SummaryIncomplete`](atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete);
+/// the reason is for the log, where it tells a thinking budget from a broken
+/// stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteReason {
+    /// The output limit ended the reply after the model had reasoned: its
+    /// thinking took the room the summary needed.
+    ReasoningTruncated,
+    /// The output limit ended a reply that had no reasoning.
+    Truncated,
+    /// The reply finished without any summary text.
+    EmptyBody,
+    /// The summary text ran past the summary byte cap.
+    Oversized,
+    /// The stream ended without a finish.
+    NoFinish,
+    /// The model asked for a tool instead of answering.
+    ToolCall,
+    /// A fork boundary split a tool exchange.
+    UnpairedPrefix,
+    /// The request recovery budget was spent.
+    AttemptsExhausted,
+}
+
+impl IncompleteReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReasoningTruncated => "reasoning_truncated",
+            Self::Truncated => "truncated",
+            Self::EmptyBody => "empty_body",
+            Self::Oversized => "oversized",
+            Self::NoFinish => "no_finish",
+            Self::ToolCall => "tool_call",
+            Self::UnpairedPrefix => "unpaired_prefix",
+            Self::AttemptsExhausted => "attempts_exhausted",
+        }
+    }
 }
 
 impl SummaryError {
@@ -601,7 +911,7 @@ impl SummaryError {
             }
             Self::Provider(e) if summary_retryable(e) => D::SummaryRequestFailed,
             Self::Provider(_) => D::SummaryFailed,
-            Self::Incomplete => D::SummaryIncomplete,
+            Self::Incomplete(_) => D::SummaryIncomplete,
             Self::InputTooLarge => D::SummaryContextExceeded,
         }
     }
@@ -611,6 +921,14 @@ impl SummaryError {
     fn http_status(&self) -> Option<u16> {
         match self {
             Self::Provider(e) => e.http_status,
+            _ => None,
+        }
+    }
+
+    /// What exactly was wrong with an incomplete reply, for the log.
+    fn incomplete_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Incomplete(reason) => Some(reason.code()),
             _ => None,
         }
     }
@@ -646,16 +964,15 @@ pub async fn summarize_span(
     if let Some(parent) = parent {
         let projected = cache_prefix.unwrap_or(span);
         let replay = match &parent.replay {
-            Some(sent) if sent.history.contains(&projected.len()) => sent
-                .messages
-                .get(..sent.system_messages + projected.len())
-                .map(|prefix| (prefix, sent.reasoning_effort)),
+            Some(sent) if sent.history.contains(&projected.len()) => {
+                sent.messages.get(..sent.system_messages + projected.len())
+            }
             Some(_) => None,
-            None => Some((projected, None)),
+            None => Some(projected),
         };
-        if let Some((prefix, effort)) = replay {
+        if let Some(prefix) = replay {
             let instruction = build_fork_instruction(find_prior_anchor(projected), focus);
-            match summarize_span_fork(provider, prefix, instruction, parent, effort).await {
+            match summarize_span_fork(provider, prefix, instruction, parent).await {
                 Ok(body) => {
                     return Ok(format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}"));
                 }
@@ -709,7 +1026,8 @@ pub async fn summarize_span(
             }
         }
         let prompt = summary_prompt(previous.as_deref(), &remaining[..end], focus);
-        match summarize_window(provider, &prompt, &[], max_output, None).await {
+        let escalate_to = escalated_summary_tokens(window, max_output);
+        match summarize_window(provider, &prompt, &[], max_output, escalate_to).await {
             Ok(summary) => {
                 previous = Some(summary);
                 remaining = &remaining[end..];
@@ -724,7 +1042,7 @@ pub async fn summarize_span(
             Err(error) => return Err(error),
         }
     }
-    let body = previous.ok_or(SummaryError::Incomplete)?;
+    let body = previous.ok_or(SummaryError::Incomplete(IncompleteReason::EmptyBody))?;
     Ok(format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}"))
 }
 
@@ -740,7 +1058,6 @@ async fn summarize_span_fork(
     prefix: &[Message],
     instruction: String,
     parent: &ParentPromptContext,
-    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
 ) -> Result<String, SummaryError> {
     let window = match provider.context_window() {
         0 => 128_000,
@@ -776,17 +1093,13 @@ async fn summarize_span_fork(
     let prefix_len = prompt.len();
     atomcode_kernel::message::Conversation::repair_pairing(&mut prompt);
     if prompt.len() != prefix_len || prompt != prefix {
-        return Err(SummaryError::Incomplete);
+        return Err(SummaryError::Incomplete(IncompleteReason::UnpairedPrefix));
     }
     prompt.push(instruction);
-    summarize_window(
-        provider,
-        &prompt,
-        &parent.tools,
-        max_output,
-        reasoning_effort,
-    )
-    .await
+    // No larger retry here: a failed fork already falls back to the windowed
+    // transcript path, which has it, and replaying the whole prefix twice
+    // would bill the largest request there is a second time.
+    summarize_window(provider, &prompt, &parent.tools, max_output, None).await
 }
 
 fn summary_prompt(previous: Option<&str>, transcript: &str, focus: Option<&str>) -> Vec<Message> {
@@ -814,25 +1127,71 @@ fn summary_retryable(error: &ProviderError) -> bool {
         )
 }
 
+/// One summary request, with bounded transient retries; and when its thinking
+/// ran into `max_output`, one more request at `escalate_to`. A gateway that
+/// refuses the larger cap leaves the first failure as the answer: the refusal
+/// is about the retry, not about the summary.
 async fn summarize_window(
     provider: &dyn LlmProvider,
     prompt: &[Message],
     tools: &[ToolDef],
     max_output: u32,
-    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+    escalate_to: Option<u32>,
+) -> Result<String, SummaryError> {
+    let first = summarize_attempts(provider, prompt, tools, max_output).await;
+    let (Err(SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)), Some(larger)) =
+        (&first, escalate_to)
+    else {
+        return first;
+    };
+    tracing::info!(
+        max_output,
+        retry_max_output = larger,
+        "summary thinking used the whole output limit; retrying once with more room"
+    );
+    match summarize_attempts(provider, prompt, tools, larger).await {
+        Err(SummaryError::Provider(error)) if summary_request_rejected(&error) => {
+            tracing::info!(
+                http_status = error.http_status,
+                "the provider refused the larger summary output limit"
+            );
+            first
+        }
+        retried => retried,
+    }
+}
+
+// Only use a fallback level the endpoint advertises, regardless of catalog order.
+fn lowest_effort(levels: &[String]) -> Option<atomcode_kernel::provider::ReasoningEffort> {
+    use atomcode_kernel::provider::ReasoningEffort::*;
+    [Low, Medium, High, XHigh, Max].into_iter().find(|level| {
+        levels
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(level.as_str()))
+    })
+}
+
+async fn summarize_attempts(
+    provider: &dyn LlmProvider,
+    prompt: &[Message],
+    tools: &[ToolDef],
+    max_output: u32,
 ) -> Result<String, SummaryError> {
     // One owner for transient retries, including adapter authentication replays.
     // A completed window starts a fresh allowance; inference time is not a wait budget.
     let budget = RequestRecoveryBudget::new(2, Duration::from_secs(30));
     let options = ChatOptions {
         max_tokens: Some(max_output),
-        reasoning_effort,
+        prefer_no_thinking: true,
+        reasoning_effort: lowest_effort(&provider.effort_levels()),
         request_recovery: Some(budget.clone()),
         rate_limit_retry_owner: RateLimitRetryOwner::Kernel,
         ..ChatOptions::default()
     };
     loop {
-        budget.try_attempt().map_err(|_| SummaryError::Incomplete)?;
+        budget
+            .try_attempt()
+            .map_err(|_| SummaryError::Incomplete(IncompleteReason::AttemptsExhausted))?;
         let result = collect_summary(provider, prompt, tools, &options).await;
         if let Err(SummaryError::Provider(error)) = &result {
             // Replaying a summary has no tool side effects. Never replay auth,
@@ -860,19 +1219,44 @@ async fn collect_summary(
         .await
         .map_err(SummaryError::Provider)?;
     let mut out = String::new();
+    let mut reasoning_bytes = 0usize;
     let mut completed = false;
     let body_budget =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
+    let incomplete = |reason: IncompleteReason, text_bytes: usize, reasoning_bytes: usize| {
+        // Sizes only: the text itself is conversation content.
+        tracing::info!(
+            reason = reason.code(),
+            text_bytes,
+            reasoning_bytes,
+            max_output = options.max_tokens,
+            "summary reply unusable"
+        );
+        Err(SummaryError::Incomplete(reason))
+    };
     while let Some(event) = stream.next().await {
         match event {
             StreamEvent::Error(error) => return Err(SummaryError::Provider(error)),
-            StreamEvent::ToolCall(_)
-            | StreamEvent::ToolCallDelta { .. }
-            | StreamEvent::Done { truncated: true } => return Err(SummaryError::Incomplete),
+            StreamEvent::ToolCall(_) | StreamEvent::ToolCallDelta { .. } => {
+                return incomplete(IncompleteReason::ToolCall, out.len(), reasoning_bytes);
+            }
+            StreamEvent::Done { truncated: true } => {
+                let reason = if reasoning_bytes > 0 {
+                    IncompleteReason::ReasoningTruncated
+                } else {
+                    IncompleteReason::Truncated
+                };
+                return incomplete(reason, out.len(), reasoning_bytes);
+            }
             StreamEvent::Done { truncated: false } => completed = true,
+            StreamEvent::Reasoning(text) => reasoning_bytes += text.len(),
             StreamEvent::TextDelta(text) => {
                 if text.len() > body_budget.saturating_sub(out.len()) {
-                    return Err(SummaryError::Incomplete);
+                    return incomplete(
+                        IncompleteReason::Oversized,
+                        out.len() + text.len(),
+                        reasoning_bytes,
+                    );
                 }
                 out.push_str(&text);
             }
@@ -880,7 +1264,7 @@ async fn collect_summary(
         }
     }
     if !completed {
-        return Err(SummaryError::Incomplete);
+        return incomplete(IncompleteReason::NoFinish, out.len(), reasoning_bytes);
     }
     let body = out.trim();
     let body = body
@@ -892,7 +1276,7 @@ async fn collect_summary(
         .map(str::trim_start)
         .unwrap_or(body);
     if body.is_empty() {
-        return Err(SummaryError::Incomplete);
+        return incomplete(IncompleteReason::EmptyBody, 0, reasoning_bytes);
     }
     Ok(body.to_owned())
 }
@@ -2554,6 +2938,218 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overflow_excerpts_keep_dialogue_and_exclude_private_tool_content() {
+        let mut span = vec![
+            Message::synthetic_user(format!("{ANCHOR_SENTINEL}\nprior goal")),
+            Message::assistant("决定保留原字段", vec![]),
+            Message::user("只修改时间列"),
+            asst_call("probe", "read_file"),
+            Message::tool_result("probe", "private file contents", false),
+        ];
+        span.push(Message::assistant("Decision: keep old IDs", vec![]));
+        for i in 0..60 {
+            span.push(Message::assistant(
+                format!("{i} {}", "中".repeat(500)),
+                vec![],
+            ));
+        }
+        span.push(Message::user("保留兼容性"));
+        span.push(Message::assistant("进度：迁移完成，等待验证", vec![]));
+        for cap in [
+            DETERMINISTIC_SUMMARY_MAX_BYTES,
+            DETERMINISTIC_SUMMARY_SMALL_BYTES,
+        ] {
+            let s = deterministic_span_summary(&span, cap);
+            assert!(s.len() <= cap);
+            for expected in [
+                "prior goal",
+                "Tool: read_file",
+                "Decision: keep old IDs",
+                "决定保留原字段",
+                "只修改时间列",
+                "保留兼容性",
+                "迁移完成",
+            ] {
+                assert!(s.contains(expected), "{s}");
+            }
+            assert!(!s.contains("private file contents"));
+        }
+    }
+
+    #[test]
+    fn fallback_never_folds_a_long_latest_request_to_make_the_tail_fit() {
+        let messages = [
+            Message::user("initial request"),
+            Message::assistant("archive".repeat(10_000), vec![]),
+            Message::user("non-negotiable constraint".repeat(2000)),
+            asst_call("recent", "read_file"),
+            Message::tool_result("recent", "latest output", false),
+        ];
+        let strategy = OverflowCompaction::new(StubCompaction::default(), None);
+        let error = SummaryError::Incomplete(IncompleteReason::EmptyBody);
+        assert!(strategy
+            .deterministic_overflow_fallback(&messages, 1, 3, 8000, &error)
+            .is_none());
+        let plan = strategy
+            .deterministic_overflow_fallback(&messages, 1, 3, 64_000, &error)
+            .unwrap();
+        assert_eq!(plan.drain_to, 2);
+    }
+
+    #[test]
+    fn service_failures_and_invalid_prefixes_never_authorize_folding() {
+        let msgs = [
+            Message::assistant("agreed schema".repeat(1000), vec![]),
+            Message::user("continue"),
+        ];
+        let strategy = OverflowCompaction::new(StubCompaction::default(), None);
+        for error in [
+            SummaryError::Provider(ProviderError {
+                http_status: Some(429),
+                ..Default::default()
+            }),
+            SummaryError::Provider(ProviderError {
+                http_status: Some(503),
+                ..Default::default()
+            }),
+            SummaryError::Incomplete(IncompleteReason::UnpairedPrefix),
+            SummaryError::Incomplete(IncompleteReason::AttemptsExhausted),
+        ] {
+            assert!(strategy
+                .deterministic_overflow_fallback(&msgs, 0, 1, 8000, &error)
+                .is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn overflow_summary_incomplete_reduces_tokens_and_keeps_recent_pairing() {
+        for failure in [1u8, 3, 4, 5] {
+            let mut messages = vec![
+                Message::system("persona"),
+                Message::user("first confirmed requirement"),
+            ];
+            for i in 0..8 {
+                messages.push(Message::user(&format!("old request {i}")));
+                messages.push(asst_call(&format!("call-{i}"), "grep"));
+                messages.push(Message::tool_result(
+                    &format!("call-{i}"),
+                    &format!("old output {i}\n{}", "z".repeat(3_000)),
+                    false,
+                ));
+                messages.push(Message::assistant(
+                    &format!("answer {i}: {}", "a".repeat(1_200)),
+                    vec![],
+                ));
+            }
+            let latest_user = format!("latest request {}", "q".repeat(40));
+            let latest_answer = format!("latest answer {}", "b".repeat(200));
+            messages.push(Message::user(&latest_user));
+            messages.push(asst_call("recent-call", "read_file"));
+            messages.push(Message::tool_result(
+                "recent-call",
+                &format!("recent file contents\n{}", "r".repeat(3_000)),
+                false,
+            ));
+            messages.push(Message::assistant(&latest_answer, vec![]));
+
+            let mut conversation = Conversation::new();
+            conversation.messages = messages;
+            let floor = conversation.sacred_floor();
+            let before: usize = conversation
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                before >= atomcode_kernel::agent::effective_input_limit(8000, None) as usize,
+                "failure={failure}: fixture must be over the usable input limit"
+            );
+            let strategy = OverflowCompaction::new(
+                StubCompaction::default(),
+                Some(Arc::new(FailedSummaryProvider(failure))),
+            );
+            let plan = strategy
+                .plan(&overflow_view(&conversation.messages, floor, 2, 8000))
+                .await;
+            assert_eq!(
+                plan.diagnostic,
+                Some(atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete),
+                "failure={failure}: empty/truncated/incomplete summary"
+            );
+            let report = conversation.apply_plan(plan, floor);
+            assert!(
+                report.committed,
+                "failure={failure}: the deterministic fallback must be committed"
+            );
+            let after: usize = conversation
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                after < before,
+                "failure={failure}: compressed tokens {after} must be below {before}"
+            );
+            assert!(
+                after < atomcode_kernel::agent::effective_input_limit(8000, None) as usize,
+                "failure={failure}: fallback should fit the usable input limit"
+            );
+            assert_eq!(
+                conversation.messages[0].text, "persona",
+                "failure={failure}: sacred prefix must survive"
+            );
+            assert_eq!(
+                conversation.messages[1].text, "first confirmed requirement",
+                "failure={failure}: sacred prefix must survive"
+            );
+            assert!(
+                conversation.messages.iter().any(|m| m.text == latest_user),
+                "failure={failure}: the latest user message must survive"
+            );
+            assert!(
+                conversation
+                    .messages
+                    .iter()
+                    .any(|m| m.text == latest_answer),
+                "failure={failure}: the latest answer must survive"
+            );
+            let recent_call = conversation
+                .messages
+                .iter()
+                .position(|m| {
+                    m.role == Role::Assistant
+                        && m.tool_calls.iter().any(|call| call.id == "recent-call")
+                })
+                .expect("recent tool call must survive");
+            let recent_result = conversation
+                .messages
+                .iter()
+                .position(|m| {
+                    m.role == Role::Tool && m.tool_call_id.as_deref() == Some("recent-call")
+                })
+                .expect("recent tool result must survive");
+            assert!(
+                recent_result > recent_call,
+                "failure={failure}: the recent call/result pair must stay ordered"
+            );
+            let called: std::collections::HashSet<&str> = conversation
+                .messages
+                .iter()
+                .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+                .collect();
+            assert!(
+                conversation.messages.iter().all(|m| {
+                    m.role != Role::Tool
+                        || m.tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| called.contains(id))
+                }),
+                "failure={failure}: no orphan tool result may survive"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn overflow_tier1_is_noop_when_nothing_oversized() {
         let msgs = vec![
@@ -2605,21 +3201,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn summaries_ignore_max_on_replay_and_transcript() {
+        use atomcode_kernel::{message::ParentPromptReplay, provider::ReasoningEffort};
+        let span = vec![Message::user("remember this")];
+        let parent = ParentPromptContext {
+            tools: Default::default(),
+            replay: Some(ParentPromptReplay {
+                messages: std::sync::Arc::new(span.clone()),
+                system_messages: 0,
+                history: 0..=1,
+                reasoning_effort: Some(ReasoningEffort::Max),
+            }),
+        };
+        for context in [Some(&parent), None] {
+            summarize_span(&CannedSummaryProvider, &span, None, None, context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(lowest_effort(&[]), None);
+    }
+
     struct CannedSummaryProvider;
     #[async_trait]
     impl LlmProvider for CannedSummaryProvider {
         fn model_name(&self) -> &str {
             "canned"
         }
+        fn effort_levels(&self) -> Vec<String> {
+            vec!["max".into(), "low".into(), "high".into()]
+        }
         async fn chat_stream(
             &self,
             _: &[Message],
             _: &[atomcode_kernel::tool::ToolDef],
-            _: &ChatOptions,
+            opts: &ChatOptions,
         ) -> Result<
             futures::stream::BoxStream<'static, StreamEvent>,
             atomcode_kernel::stream::ProviderError,
         > {
+            assert!(opts.prefer_no_thinking);
+            assert_eq!(
+                opts.reasoning_effort,
+                Some(atomcode_kernel::provider::ReasoningEffort::Low)
+            );
             Ok(Box::pin(futures::stream::iter(vec![
                 StreamEvent::TextDelta("PRIOR CONTEXT SUMMARY".into()),
                 StreamEvent::Done { truncated: false },
@@ -2727,7 +3352,7 @@ mod tests {
         conversation.messages = messages.clone();
         let floor = conversation.sacred_floor();
         for failure in 0..6 {
-            for mode in 0..3 {
+            for mode in 0..2 {
                 let strategy = OverflowCompaction::new(
                     StubCompaction::default(),
                     Some(Arc::new(FailedSummaryProvider(failure))),
@@ -2738,9 +3363,6 @@ mod tests {
                     view.trigger = CompactTrigger::Auto { utilization: 1.0 };
                     view.utilization = 1.0;
                     view.used_tokens = 0;
-                }
-                if mode == 2 {
-                    view.trigger = CompactTrigger::Overflow { attempt: 2 };
                 }
                 let plan = strategy.plan(&view).await;
                 assert_eq!(
@@ -2763,6 +3385,58 @@ mod tests {
                     "the assistant's agreed field definitions must survive"
                 );
             }
+            let before: usize = messages.iter().map(|m| m.estimate_tokens() as usize).sum();
+            let strategy = OverflowCompaction::new(
+                StubCompaction::default(),
+                Some(Arc::new(FailedSummaryProvider(failure))),
+            )
+            .with_auto_token_limit(Some(1));
+            let view = overflow_view(&messages, floor, 2, 8000);
+            let plan = strategy.plan(&view).await;
+            assert_eq!(
+                plan.diagnostic,
+                Some(if matches!(failure, 0 | 2) {
+                    atomcode_kernel::message::CompactionDiagnostic::SummaryAuthenticationFailed
+                } else {
+                    atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete
+                }),
+                "failure={failure}: overflow records why the model summary was unavailable"
+            );
+            if matches!(failure, 0 | 2) {
+                assert_eq!(plan.drain_to, 0);
+                assert!(plan.summary.is_none());
+                continue;
+            }
+            let summary = plan.summary.as_deref().unwrap();
+            assert!(summary.starts_with(ANCHOR_SENTINEL));
+            assert!(
+                summary.contains(&messages[2].text),
+                "agreed design missing: {summary}"
+            );
+            assert!(summary.contains("rename only"));
+            let mut retained = Conversation::new();
+            retained.messages = messages.clone();
+            let report = retained.apply_plan(plan, floor);
+            assert!(
+                report.committed,
+                "failure={failure}: overflow fallback must shrink the history"
+            );
+            let after: usize = retained
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                after < before,
+                "failure={failure}: token estimate must drop"
+            );
+            assert!(
+                retained
+                    .messages
+                    .iter()
+                    .any(|message| message.text == "continue"),
+                "failure={failure}: recent user message must survive"
+            );
         }
     }
 
@@ -2905,13 +3579,25 @@ mod tests {
         let plan = strat
             .plan(&overflow_view(&conv.messages, floor, 2, 8000))
             .await;
+        let summary = plan
+            .summary
+            .as_deref()
+            .expect("overflow falls back to a deterministic anchor");
         assert!(
-            plan.summary.is_none(),
-            "an oversized answer must not become a partial anchor"
+            summary.starts_with(ANCHOR_SENTINEL),
+            "the fallback summary is a recognizable anchored summary"
+        );
+        assert!(
+            !summary.contains('你'),
+            "an incomplete oversized answer must never become the partial anchor"
         );
         assert_eq!(
-            plan.drain_to, 0,
-            "a rejected summary must not drain history"
+            plan.diagnostic,
+            Some(atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete)
+        );
+        assert!(
+            plan.drain_to > floor,
+            "the deterministic fallback drains old span"
         );
         // SOFT cap was actually forwarded (not masked by the byte hard-cap / dropped like the
         // historical v2 max_tokens regression).
@@ -2920,6 +3606,42 @@ mod tests {
             MAX_SUMMARY_TOKENS,
             "summarize() must forward max_tokens as the soft cap"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multi_window_overflow_keeps_the_active_request_and_fits_the_input_budget() {
+        let mut conversation = Conversation::new();
+        conversation.messages = vec![Message::system("persona"), Message::user("keep this goal")];
+        let mut before = 0;
+        while before < 950_074 {
+            let answer = Message::assistant("context ".repeat(5000), vec![]);
+            before += answer.estimate_tokens();
+            conversation.messages.push(answer);
+            conversation.messages.push(Message::user("continue"));
+        }
+        conversation.messages.last_mut().unwrap().text = "latest request".into();
+        let floor = conversation.sacred_floor();
+        let strategy = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        )
+        .with_overflow_budget(Some(432_000), true);
+        let plan = strategy
+            .plan(&overflow_view(&conversation.messages, floor, 2, 512_000))
+            .await;
+        assert!(conversation.apply_plan(plan, floor).committed);
+        let after = conversation
+            .messages
+            .iter()
+            .map(Message::estimate_tokens)
+            .sum::<u32>();
+        assert!(after < 432_000, "remaining estimate: {after}");
+        assert_eq!(conversation.messages[1].text, "keep this goal");
+        assert_eq!(conversation.messages.last().unwrap().text, "latest request");
+        assert!(conversation
+            .messages
+            .iter()
+            .any(|m| is_anchor_message(m) && m.text.contains("PRIOR CONTEXT SUMMARY")));
     }
 
     #[tokio::test]
@@ -3521,7 +4243,7 @@ mod tests {
         let msgs = vec![
             Message::system("p"),
             Message::user("u1"),
-            Message::assistant("a1", vec![]),
+            Message::assistant("a1".repeat(30_000), vec![]),
             Message::user("u2-active"),
         ];
         let mut conv = Conversation::new();

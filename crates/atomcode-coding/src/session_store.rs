@@ -118,7 +118,9 @@ impl Store {
     fn keep(&self, agent: &Agent) -> Result<(), String> {
         let store = &self.session.store;
         let header = agent.session().header().clone();
-        let id = storage_id(&header.id);
+        let id = store
+            .resolve_storage_id(&header.id)
+            .map_err(|e| e.to_string())?;
         let lease = store.acquire_lease(&id).map_err(|e| {
             let held_here = self.delegated.lock().expect("delegated sessions poisoned")
                 .contains_key(&header.id);
@@ -130,6 +132,17 @@ impl Store {
         })?;
         tracing::debug!(runtime_session = self.id(), member_session = %header.id,
             agent_id = agent.id(), "member session lease acquired");
+        // Recheck after taking the lease, before recovery can append facts.
+        if store
+            .resolve_storage_id(&header.id)
+            .map_err(|e| e.to_string())?
+            != id
+        {
+            return Err(format!(
+                "session {} changed while acquiring its lease",
+                header.id
+            ));
+        }
         if !store.is_event_session(&id) {
             let working_dir = store
                 .read_meta(self.id())
@@ -207,12 +220,12 @@ impl Store {
     /// and `/gc` reclaims idle delegated sessions on their age. A child removed
     /// mid-turn is kept so the work it had done stays readable.
     fn reclaim(&self, removed: &AgentChange, kept: &Delegated) {
-        let storage_id = storage_id(&removed.session);
+        let storage_id = kept.lease.id();
         let reclaimable = match kept.kind {
             DelegatedKind::Task => {
                 !kept.broken
                     && removed.status == AgentStatus::Idle
-                    && self.log_ended(&storage_id).unwrap_or(false)
+                    && self.log_ended(storage_id).unwrap_or(false)
             }
             DelegatedKind::Member => false,
         };
@@ -319,7 +332,7 @@ impl SessionPersistence for Store {
     fn location(&self, session_id: &str) -> Option<String> {
         self.session
             .store
-            .events_path(&storage_id(session_id))
+            .events_path(&self.session.store.resolve_storage_id(session_id).ok()?)
             .ok()
             .map(|path| path.display().to_string())
     }
@@ -331,7 +344,11 @@ impl SessionPersistence for Store {
     }
 
     async fn header(&self, session_id: &str) -> Result<Option<SessionHeader>, String> {
-        let session_id = &storage_id(session_id);
+        let session_id = &self
+            .session
+            .store
+            .resolve_storage_id(session_id)
+            .map_err(|e| e.to_string())?;
         if !self.session.store.is_event_session(session_id) {
             return Ok(None);
         }
@@ -357,7 +374,11 @@ impl SessionPersistence for Store {
     /// A session not published yet has nothing stored. One that has an index
     /// and no log is half a session, and says so.
     async fn load(&self, session_id: &str) -> Result<Vec<LoggedEvent>, String> {
-        let session_id = &storage_id(session_id);
+        let session_id = &self
+            .session
+            .store
+            .resolve_storage_id(session_id)
+            .map_err(|e| e.to_string())?;
         if !self.session.store.is_event_session(session_id) {
             return Ok(Vec::new());
         }
@@ -383,7 +404,12 @@ impl SessionPersistence for Store {
             .children(parent)
             .into_iter()
             .filter(|meta| store.is_event_session(&meta.id))
-            .filter_map(|meta| store.read_event_header(&meta.id).ok())
+            .filter_map(|meta| {
+                let header = store.read_event_header(&meta.id).ok()?;
+                (header.parent.as_deref() == Some(parent)
+                    && store.resolve_storage_id(&header.id).ok()? == meta.id)
+                    .then_some(header)
+            })
             .collect())
     }
 }
@@ -568,7 +594,7 @@ mod lease_owner_tests {
                 Delegated {
                     last_extension: None,
                     agent_id: 2,
-                    lease: manager.acquire_lease("lead~member").unwrap(),
+                    lease: manager.acquire_lease(&storage_id("lead/member")).unwrap(),
                     broken: false,
                     kind: DelegatedKind::Task,
                 },
@@ -625,7 +651,10 @@ mod lease_owner_tests {
         assert!(!store.confirmed(member, "one"));
         assert!(!store.confirmed("lead", "two"));
         assert_eq!(manager.load_events("lead").unwrap(), lead_event);
-        assert_eq!(manager.load_events("lead~member").unwrap(), member_event);
+        assert_eq!(
+            manager.load_events(&storage_id("lead/member")).unwrap(),
+            member_event
+        );
         store.release(&AgentChange {
             id: 2,
             session: member.into(),
@@ -647,12 +676,12 @@ mod lease_owner_tests {
         };
         store.release(&removed);
         assert!(matches!(
-            manager.acquire_lease("lead~member"),
+            manager.acquire_lease(&storage_id("lead/member")),
             Err(atomcode_capabilities::session::SessionStoreError::SessionInUse { .. })
         ));
         removed.id = 2;
         store.release(&removed);
-        assert!(manager.acquire_lease("lead~member").is_ok());
+        assert!(manager.acquire_lease(&storage_id("lead/member")).is_ok());
     }
 
     fn create_child(store: &Store, name: &str, kind: DelegatedKind, events: &[SessionEvent]) {
@@ -705,8 +734,14 @@ mod lease_owner_tests {
             DelegatedKind::Member,
             &[SessionEvent::Stopped { turn: 1 }],
         );
-        assert_eq!(manager.load_events("lead~member").unwrap().len(), 1);
-        assert!(manager.acquire_lease("lead~member").is_ok());
+        assert_eq!(
+            manager
+                .load_events(&storage_id("lead/member"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(manager.acquire_lease(&storage_id("lead/member")).is_ok());
     }
 
     #[test]

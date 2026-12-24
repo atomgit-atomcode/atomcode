@@ -138,8 +138,9 @@ pub struct Caps {
     /// Windows ships, Consolas — have the box set but not the decorative one,
     /// so with full Unicode the prompt, the notice flag and every mode icon
     /// arrived as `□`; with plain ASCII the panels became `+--+`. This is the
-    /// third answer between the two. PuTTY and unidentified SSH clients also
-    /// use this conservative set because the server cannot inspect their font.
+    /// third answer between the two. PuTTY, unidentified SSH clients and
+    /// browser terminals (gotty, ttyd) also use this conservative set because
+    /// the server cannot inspect their font.
     pub basic_glyphs: bool,
     pub colors: Colors,
     /// The colours the terminal actually renders: its background, and its
@@ -174,6 +175,15 @@ pub struct Caps {
     /// Which key takes a picture off the clipboard in this terminal — what a
     /// hint about one has to name.
     pub paste_image: PasteImage,
+    /// Whether the terminal draws its own cursor where the host puts it.
+    ///
+    /// True everywhere but HarmonyOS: its system Terminal positions the cursor
+    /// and never shows it, so the composer had no visible insertion point
+    /// (#1908). Where this is false the composer paints the caret into the
+    /// frame itself ([`crate::modules::input`]). It is not painted anywhere
+    /// else: on a terminal that shows its cursor a painted cell sits on top of
+    /// it, and the two read as two cursors.
+    pub native_cursor: bool,
 }
 
 /// How a picture on the clipboard gets onto the line.
@@ -188,6 +198,9 @@ pub enum PasteImage {
     /// `ctrl+v`.
     #[default]
     CtrlV,
+    /// A local Mac terminal may send nothing for Cmd+V on a screenshot.
+    /// Offer Ctrl+V and /paste even if no input event arrives.
+    Mac,
     /// `ctrl+alt+v`, or `/paste`.
     CtrlAltVOrCommand,
 }
@@ -206,6 +219,7 @@ impl Default for Caps {
             cell_background: true,
             graphics: Graphics::None,
             paste_image: PasteImage::CtrlV,
+            native_cursor: true,
         }
     }
 }
@@ -230,6 +244,33 @@ fn graphics_for(env: &impl Fn(&str) -> Option<String>) -> Graphics {
     } else {
         Graphics::None
     }
+}
+
+/// A local sudo launch can retain only TERM. An anonymous xterm is a
+/// candidate for a query, never by itself proof of graphics support.
+#[cfg(unix)]
+pub(crate) fn probe_kitty_graphics() -> bool {
+    graphics_probe_for(&|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        && !crate::browser_terminal::detected()
+}
+
+#[cfg(any(unix, test))]
+fn graphics_probe_for(env: &impl Fn(&str) -> Option<String>) -> bool {
+    matches!(
+        env("TERM").as_deref(),
+        Some("xterm" | "xterm-256color" | "xterm-ghostty")
+    ) && [
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "TMUX",
+        "STY",
+        "ZELLIJ",
+        "SSH_TTY",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+    ]
+    .iter()
+    .all(|key| env(key).is_none())
 }
 
 /// Whether to ask the terminal for the keyboard protocol ([`crate::ansi::KEYS_ON`]).
@@ -316,10 +357,16 @@ pub fn cell_background_for(
 /// per arrow burst, not once per screen.
 pub fn mouse_reported() -> bool {
     static REPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REPORTED.get_or_init(|| {
-        mouse_reported_for(cfg!(target_env = "ohos"), |k| std::env::var(k).ok())
-            && !crate::tmux_mouse::disabled()
-    })
+    *REPORTED.get_or_init(|| wheel_may_send_arrows() && !crate::tmux_mouse::disabled())
+}
+
+/// Whether a burst of arrows can be this terminal's wheel, the mouse being the
+/// terminal's. Not [`mouse_reported`]: tmux with `mouse off` keeps the mouse
+/// from us, but the terminal around it still turns its wheel into arrows and
+/// tmux passes them on.
+pub(crate) fn wheel_may_send_arrows() -> bool {
+    static ARROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARROWS.get_or_init(|| mouse_reported_for(cfg!(target_env = "ohos"), |k| std::env::var(k).ok()))
 }
 
 fn mouse_reported_for(ohos: bool, env: impl Fn(&str) -> Option<String>) -> bool {
@@ -459,6 +506,7 @@ impl Caps {
             cell_background: false,
             graphics: Graphics::None,
             paste_image: PasteImage::CtrlV,
+            native_cursor: true,
         }
     }
 
@@ -479,7 +527,8 @@ impl Caps {
     /// terminal.
     pub fn detect() -> Self {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let basic_glyphs = basic_glyphs_for(&env, cfg!(windows));
+        let basic_glyphs = basic_glyphs_for(&env, cfg!(windows))
+            || browser_basic_glyphs_for(&env, crate::browser_terminal::detected());
         let unicode = unicode_for(&env) && !basic_glyphs;
 
         let colors = colors_for(&env, cfg!(windows));
@@ -512,9 +561,13 @@ impl Caps {
             graphics,
             paste_image: if cfg!(windows) {
                 PasteImage::CtrlAltVOrCommand
+            } else if cfg!(target_os = "macos") && env("TMUX").is_none() && !remote_session() {
+                PasteImage::Mac
             } else {
                 PasteImage::CtrlV
             },
+            // See the field's docs.
+            native_cursor: !cfg!(target_env = "ohos"),
         }
     }
 
@@ -708,6 +761,16 @@ pub fn basic_glyphs_for(env: &dyn Fn(&str) -> Option<String>, windows: bool) -> 
             && env("TERMINAL_EMULATOR").as_deref() != Some("JetBrains-JediTerm")))
         && !env("ATOMCODE_UNICODE").is_some_and(|v| v != "0")
         && !env("ATOMCODE_ASCII").is_some_and(|v| v != "0")
+}
+
+/// Whether a browser terminal (gotty, ttyd) gets the basic glyph set.
+///
+/// Its glyphs are drawn by xterm.js in whatever font the browser has, which the
+/// server cannot see — the same position as an unidentified SSH client. A
+/// browser on a NAS was seen drawing `❯` and `⏵` as `□` while box drawing and
+/// CJK came out fine. The same two overrides have the last word.
+fn browser_basic_glyphs_for(env: &dyn Fn(&str) -> Option<String>, browser: bool) -> bool {
+    browser && unicode_for(env) && !env("ATOMCODE_UNICODE").is_some_and(|v| v != "0")
 }
 
 /// The decorative characters a basic console font draws ([`Caps::basic_glyphs`]):
@@ -992,6 +1055,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unidentified_local_xterm_needs_positive_graphics_confirmation() {
+        let sudo = env_of(&[("TERM", "xterm-256color"), ("SUDO_UID", "501")]);
+        assert_eq!(graphics_for(&sudo), Graphics::None);
+        assert!(graphics_probe_for(&sudo));
+        assert!(graphics_probe_for(&env_of(&[("TERM", "xterm-ghostty")])));
+        for key in [
+            "TERM_PROGRAM",
+            "KITTY_WINDOW_ID",
+            "TMUX",
+            "STY",
+            "ZELLIJ",
+            "SSH_TTY",
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+        ] {
+            assert!(
+                !graphics_probe_for(&env_of(&[("TERM", "xterm-256color"), (key, "set")])),
+                "{key}"
+            );
+        }
+        for term in ["dumb", "screen-256color", "tmux", "xterm-kitty"] {
+            assert!(!graphics_probe_for(&env_of(&[("TERM", term)])), "{term}");
+        }
+    }
+
+    #[test]
     fn graphics_require_a_direct_supported_terminal() {
         for (program, expected) in [
             ("iTerm.app", Graphics::ITerm2),
@@ -1162,6 +1251,35 @@ mod tests {
         assert!(remote_session_with(&ssh, || panic!(
             "asked tmux outside tmux"
         )));
+    }
+
+    #[test]
+    fn browser_shell_without_ssh_uses_basic_controls_and_keeps_cjk() {
+        let env = env_of(&[("TERM", "xterm-256color"), ("LANG", "zh_CN.UTF-8")]);
+        assert!(!browser_basic_glyphs_for(&env, false));
+        let basic = browser_basic_glyphs_for(&env, true);
+        assert!(basic);
+        let unicode = unicode_for(&env) && !basic;
+        assert_eq!(glyph_for(unicode, basic, Glyph::Prompt), ">");
+        assert_eq!(glyph_for(unicode, basic, Glyph::Play), ">");
+        assert_eq!(
+            downgrade_keeping("─ 确认提交状态", unicode, basic),
+            "─ 确认提交状态"
+        );
+    }
+
+    #[test]
+    fn browser_glyphs_respect_explicit_modes_and_plain_locales() {
+        for var in [
+            ("ATOMCODE_UNICODE", "1"),
+            ("ATOMCODE_ASCII", "1"),
+            ("LANG", "C"),
+        ] {
+            assert!(
+                !browser_basic_glyphs_for(&env_of(&[("TERM", "xterm-256color"), var]), true),
+                "{var:?}"
+            );
+        }
     }
 
     #[test]

@@ -80,94 +80,8 @@ pub fn repair_tool_args(tool_name: &str, args: &str) -> String {
     args.to_string()
 }
 
-/// Decode one stringified JSON layer for top-level fields whose tool schema
-/// requires an array or object.
-///
-/// Some OpenAI-compatible providers emit otherwise-valid arguments such as
-/// `{"todos":"[{...}]"}`. The ordinary repair fast path cannot distinguish
-/// that provider defect from an intentional string, so this pass is explicitly
-/// schema-bound: string fields are never touched, nested fields are not walked,
-/// and the decoded value must have the required container kind.
-fn repair_stringified_structured_fields(args: &str, schema: &serde_json::Value) -> String {
-    if args.len() > MAX_REPAIR_BYTES {
-        return args.to_string();
-    }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(args) else {
-        return args.to_string();
-    };
-    let (Some(arguments), Some(properties)) = (
-        value.as_object_mut(),
-        schema
-            .get("properties")
-            .and_then(serde_json::Value::as_object),
-    ) else {
-        return args.to_string();
-    };
-
-    let mut changed = false;
-    for (name, property_schema) in properties {
-        let Some(raw) = arguments.get(name).and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let mut types = std::collections::BTreeSet::new();
-        collect_schema_types(property_schema, &mut types, 0);
-        // A union that explicitly permits strings is ambiguous; preserve it.
-        if types.contains("string") {
-            continue;
-        }
-        let wants_array = types.contains("array");
-        let wants_object = types.contains("object");
-        if !wants_array && !wants_object {
-            continue;
-        }
-        let Ok(decoded) = serde_json::from_str::<serde_json::Value>(raw) else {
-            continue;
-        };
-        if (wants_array && decoded.is_array()) || (wants_object && decoded.is_object()) {
-            arguments.insert(name.clone(), decoded);
-            changed = true;
-        }
-    }
-
-    if changed {
-        serde_json::to_string(&value).unwrap_or_else(|_| args.to_string())
-    } else {
-        args.to_string()
-    }
-}
-
-fn collect_schema_types(
-    schema: &serde_json::Value,
-    types: &mut std::collections::BTreeSet<String>,
-    depth: u8,
-) {
-    if depth > 8 {
-        return;
-    }
-    if let Some(kind) = schema.get("type") {
-        match kind {
-            serde_json::Value::String(kind) => {
-                types.insert(kind.clone());
-            }
-            serde_json::Value::Array(kinds) => {
-                types.extend(
-                    kinds
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                );
-            }
-            _ => {}
-        }
-    }
-    for keyword in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = schema.get(keyword).and_then(serde_json::Value::as_array) {
-            for branch in branches {
-                collect_schema_types(branch, types, depth + 1);
-            }
-        }
-    }
-}
+mod fields;
+pub use fields::repair_schema_args;
 
 /// Pre-escape ambiguous backslash sequences inside JSON string literals
 /// that look like Windows paths.
@@ -1961,16 +1875,10 @@ use std::sync::Arc;
 /// the layered kernel has no built-in equivalent. This middleware preserves that
 /// tolerance by rewriting `call.arguments` in [`before`](ToolMiddleware::before).
 ///
-/// **Register it FIRST** (ahead of any approval gate) so the bytes an approval
-/// gate sees are exactly the bytes that execute — the repaired, valid JSON. The
-/// repair chain leaves already-valid JSON untouched EXCEPT an under-escaped
-/// Windows drive path in a `file_path`/`path` VALUE, which it intentionally
-/// rewrites (`{"file_path":"D:\test"}` is valid JSON that mis-decodes to
-/// `D:<TAB>est`) — `content`/`old_string` values are never rewritten. It returns
-/// hopelessly broken input unchanged, so rewriting unconditionally is safe and
-/// never blocks: a
-/// non-repairable payload still reaches the tool, which surfaces the real parse
-/// error to the model.
+/// **Register it FIRST** so approvals and execution inspect the same bytes.
+/// The syntax pass also rescues ambiguous Windows paths. The schema pass can
+/// then decode one layer of quoted values in explicitly typed fields. Leave
+/// ambiguous inputs to the tool's own validator.
 pub struct RepairToolArgsMiddleware;
 
 impl RepairToolArgsMiddleware {
@@ -1980,11 +1888,11 @@ impl RepairToolArgsMiddleware {
     fn repair_call(
         &self,
         tool_name: &str,
-        parameters_schema: &serde_json::Value,
+        parameters_schema: impl FnOnce() -> serde_json::Value,
         call: &mut ToolCall,
     ) {
         call.arguments = repair_tool_args(tool_name, &call.arguments);
-        call.arguments = repair_stringified_structured_fields(&call.arguments, parameters_schema);
+        repair_schema_args(&mut call.arguments, parameters_schema);
     }
 }
 
@@ -2002,7 +1910,7 @@ impl ToolMiddleware for RepairToolArgsMiddleware {
         // edit_file extractor selection survives any future alias / case-insensitive
         // tool resolution in the kernel — matching v1, which repaired with the
         // corrected name.
-        self.repair_call(tool.name(), &tool.parameters_schema(), call);
+        self.repair_call(tool.name(), || tool.parameters_schema(), call);
         BeforeOutcome::Proceed
     }
 }
@@ -2041,7 +1949,7 @@ mod middleware_tests {
             "write_file",
             r#"{"file_path":"game.html","content":"<html>",}"#,
         );
-        mw.repair_call("write_file", &schema(), &mut c);
+        mw.repair_call("write_file", schema, &mut c);
         let v: serde_json::Value = serde_json::from_str(&c.arguments)
             .expect("arguments should be valid JSON after repair");
         assert_eq!(v["file_path"], "game.html");
@@ -2052,7 +1960,7 @@ mod middleware_tests {
         let mw = RepairToolArgsMiddleware;
         let valid = r#"{"file_path":"a.html","content":"x"}"#;
         let mut c = call("write_file", valid);
-        mw.repair_call("write_file", &schema(), &mut c);
+        mw.repair_call("write_file", schema, &mut c);
         assert_eq!(c.arguments, valid, "valid JSON must not be altered");
     }
 
@@ -2063,7 +1971,7 @@ mod middleware_tests {
             "todowrite",
             r#"{"todos":"[{\"content\":\"build\",\"status\":\"in_progress\"}]"}"#,
         );
-        mw.repair_call("todowrite", &schema(), &mut c);
+        mw.repair_call("todowrite", schema, &mut c);
         let value: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
         assert!(
             value["todos"].is_array(),
@@ -2077,7 +1985,7 @@ mod middleware_tests {
     fn decodes_one_stringified_object_layer_when_schema_requires_object() {
         let mw = RepairToolArgsMiddleware;
         let mut c = call("tool", r#"{"metadata":"{\"attempt\":1}"}"#);
-        mw.repair_call("tool", &schema(), &mut c);
+        mw.repair_call("tool", schema, &mut c);
         let value: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
         assert_eq!(value["metadata"]["attempt"], 1);
     }
@@ -2087,7 +1995,7 @@ mod middleware_tests {
         let mw = RepairToolArgsMiddleware;
         let input = r#"{"content":"[1,2]","todos":"not json","ambiguous":"[1,2]"}"#;
         let mut c = call("tool", input);
-        mw.repair_call("tool", &schema(), &mut c);
+        mw.repair_call("tool", schema, &mut c);
         assert_eq!(c.arguments, input);
     }
 
@@ -2095,13 +2003,13 @@ mod middleware_tests {
     fn does_not_recursively_decode_nested_or_double_stringified_values() {
         let mw = RepairToolArgsMiddleware;
         let mut nested = call("tool", r#"{"metadata":"{\"items\":\"[1,2]\"}"}"#);
-        mw.repair_call("tool", &schema(), &mut nested);
+        mw.repair_call("tool", schema, &mut nested);
         let value: serde_json::Value = serde_json::from_str(&nested.arguments).unwrap();
         assert_eq!(value["metadata"]["items"], "[1,2]");
 
         let double = r#"{"todos":"\"[1,2]\""}"#;
         let mut doubled = call("tool", double);
-        mw.repair_call("tool", &schema(), &mut doubled);
+        mw.repair_call("tool", schema, &mut doubled);
         assert_eq!(doubled.arguments, double);
     }
 
@@ -2113,7 +2021,7 @@ mod middleware_tests {
             "x".repeat(MAX_REPAIR_BYTES)
         );
         let mut c = call("tool", &oversized);
-        mw.repair_call("tool", &schema(), &mut c);
+        mw.repair_call("tool", schema, &mut c);
         assert_eq!(c.arguments, oversized);
     }
 }

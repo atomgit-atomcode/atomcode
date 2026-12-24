@@ -1151,6 +1151,26 @@ fn catalog_for_bucket_in_root(
     Ok(entries)
 }
 
+/// The names found for sessions whose stored one stays a placeholder: a legacy
+/// file, which is never written back, or a conversation that offers no better.
+/// Finding one reads the whole conversation, so it is done again only once the
+/// session's files are not the ones it was found in. By bucket directory and id.
+type DisplayNames = std::collections::HashMap<
+    (std::path::PathBuf, String),
+    (
+        atomcode_capabilities::session::manager::ConversationPrint,
+        String,
+    ),
+>;
+
+fn display_names() -> std::sync::MutexGuard<'static, DisplayNames> {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<DisplayNames>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Hydrate only placeholder names for catalog display. Native repairs are
 /// persisted by the strict aggregate loader; legacy-only views stay read-only.
 /// A damaged entry keeps its scanned name and never hides healthy sessions.
@@ -1158,12 +1178,28 @@ pub(crate) fn repair_catalog_names_for_display_in_root(
     sessions_root: &std::path::Path,
     entries: &mut [atomcode_capabilities::session::CatalogEntry],
 ) {
+    let mut found = Vec::new();
     for entry in entries {
         if !SessionMeta::name_needs_fallback(&entry.name, &entry.id) {
             continue;
         }
+        let place = (sessions_root.join(&entry.project_bucket), entry.id.clone());
+        // Taken before the files are read: a write in between is then seen.
+        let print = SessionManager::with_root(&place.0).conversation_print(&place.1);
+        let known = display_names().get(&place).cloned();
+        if let Some((_, name)) = known.filter(|(then, _)| Some(then) == print.as_ref()) {
+            entry.name = name;
+            continue;
+        }
+        #[cfg(test)]
+        tests::NAMES_READ.with(|read| read.set(read.get() + 1));
         match load_catalog_session_view_in_root(sessions_root, entry) {
-            Ok(view) => entry.name = view.meta.name,
+            Ok(view) => {
+                if let Some(print) = print {
+                    found.push((place, (print, view.meta.name.clone())));
+                }
+                entry.name = view.meta.name;
+            }
             Err(error) => tracing::warn!(
                 session_id = %entry.id,
                 error = %error,
@@ -1171,6 +1207,25 @@ pub(crate) fn repair_catalog_names_for_display_in_root(
             ),
         }
     }
+    if found.is_empty() {
+        return;
+    }
+    // Only here does the map grow, so here the names of sessions that were
+    // deleted or have changed go. The files are looked at without the lock, so
+    // only what was looked at is taken out: another listing may be adding.
+    let known = display_names().clone();
+    let stale = known.into_iter().filter(|((bucket, id), (print, _))| {
+        let now = SessionManager::with_root(bucket).conversation_print(id);
+        now.as_ref() != Some(print)
+    });
+    let stale: Vec<_> = stale.collect();
+    let mut names = display_names();
+    for (place, (print, _)) in stale {
+        if names.get(&place).is_some_and(|(kept, _)| *kept == print) {
+            names.remove(&place);
+        }
+    }
+    names.extend(found);
 }
 
 fn working_dirs_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
@@ -2122,6 +2177,68 @@ fn validate_tool_pairing(messages: &[KernelMessage]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Conversations this thread has read for their name.
+        pub(super) static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_display_name_is_found_once_until_the_file_is_another() {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = root.path().join("0123456789abcdef");
+        std::fs::create_dir_all(&bucket).unwrap();
+        // Same times, same number of messages, same length: only the file tells.
+        let write = |id: &str, prompt: &str, age: u64| {
+            let mut session = full_legacy_session();
+            session.id = id.into();
+            session.name = "default".into();
+            session.user_renamed = false;
+            session.ai_named = false;
+            session.cold_summaries.clear();
+            session.display_messages.clear();
+            session.turn_stats.clear();
+            session.messages = serde_json::from_value(serde_json::json!([
+                {"role": "user", "content": {"Text": prompt}}
+            ]))
+            .unwrap();
+            let path = bucket.join(format!("{id}.json"));
+            std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+        };
+        let list = || {
+            let before = NAMES_READ.with(|read| read.get());
+            let mut entries = SessionManager::scan_catalog(root.path()).entries;
+            repair_catalog_names_for_display_in_root(root.path(), &mut entries);
+            let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+            names.sort();
+            (names, NAMES_READ.with(|read| read.get()) - before)
+        };
+        let named = |names: &[&str], read: usize| {
+            (
+                names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+                read,
+            )
+        };
+
+        write("one", "first title", 90);
+        assert_eq!(list(), named(&["first title"], 1));
+        assert_eq!(list(), named(&["first title"], 0));
+        write("one", "other title", 60);
+        assert_eq!(list(), named(&["other title"], 1));
+
+        std::fs::remove_file(bucket.join("one.json")).unwrap();
+        write("two", "second one", 60);
+        assert_eq!(list(), named(&["second one"], 1));
+        let kept: Vec<_> = display_names()
+            .keys()
+            .filter(|(dir, _)| *dir == bucket)
+            .map(|(_, id)| id.clone())
+            .collect();
+        assert_eq!(kept, ["two"], "a deleted session's name was kept");
+    }
 
     /// Inline fixture used by the DTO-decoupling characterization test.
     /// Covers: AssistantWithToolCalls (tool_calls + reasoning_content + thinking_blocks),

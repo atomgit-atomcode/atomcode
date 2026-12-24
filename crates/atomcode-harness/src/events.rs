@@ -191,6 +191,26 @@ impl RequestError {
         }
     }
 
+    /// [`Self::empty`], naming what whoever runs the endpoint needs to find the
+    /// request. The status is the 2xx every opened stream had: kept in the text
+    /// only, because `http_status` means the provider refused.
+    pub fn empty_from(requested_model: &str, response: &ModelResponse) -> Self {
+        let mut error = Self::empty();
+        let model = response
+            .provider_model
+            .as_deref()
+            .unwrap_or(requested_model);
+        error.message.push_str(" (HTTP 2xx");
+        if !model.is_empty() {
+            error.message.push_str(&format!("; model: {model}"));
+        }
+        if let Some(id) = &response.provider_response_id {
+            error.message.push_str(&format!("; request ID: {id}"));
+        }
+        error.message.push(')');
+        error
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.http_status == Some(429)
     }
@@ -253,9 +273,8 @@ pub struct ToolBatch {
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
-/// One tool call on its way to execution. `call` is `&mut` in the waterfall, so
-/// a repair listener fixes arguments *before* a policy listener inspects them —
-/// registration order is the contract.
+/// One tool call on its way to execution. The dispatcher repairs the execution
+/// copy before policy preparation and before entering the waterfall.
 #[derive(Clone, Debug)]
 pub struct ToolExec {
     pub call: ToolCall,
@@ -503,7 +522,10 @@ plexus_event!(
 
 plexus_event!(
     /// A mounted agent's command descriptors changed.
-    AgentCommandsChanged, "agent/commands-changed", Emit, AgentInfo
+    AgentCommandsChanged,
+    "agent/commands-changed",
+    Emit,
+    AgentInfo
 );
 
 /// A description being put together. Each row that implements part of an agent

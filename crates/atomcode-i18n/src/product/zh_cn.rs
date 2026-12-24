@@ -23,6 +23,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "  ⚠ 登录凭证已失效 — 正在重新登录...\n".into(),
         Msg::ChatAuthExpired =>
             "认证已过期，请执行 /login 重新登录".into(),
+        Msg::ChatFreshAuthRejected { detail } =>
+            format!("刚刷新的登录凭据仍被服务端拒绝（HTTP 401），可能是服务端问题。请稍后重试；若持续出现，再执行 /login 重新登录。服务端返回：{detail}").into(),
         Msg::ChatEndpointNotFound { code, url, suggestion, detail } => {
             let try_it = suggestion.map(|s| format!("，可以试试 {s}")).unwrap_or_default();
             let said = if detail.trim().is_empty() {
@@ -107,8 +109,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             )
             .into()
         }
-        Msg::NetworkConnectHint =>
-            "网络连接失败。若浏览器能打开，可能是代理/防火墙差异：用 /proxy 配置代理或设置 HTTPS_PROXY，或在浏览器打开上面的登录链接完成扫码。可按 Esc 跳过，稍后 /login 重试。".into(),
+        Msg::NetworkConnectHint => "网络连接失败。请检查网络、防火墙和代理设置（/proxy 或 HTTPS_PROXY），然后重试 /login。".into(),
+        Msg::LoginProxyRefused => "代理服务器拒绝连接。请检查代理程序和端口。如果网络允许直连，可执行 /proxy no_proxy 后重试 /login。".into(),
         Msg::NetworkConnectHintNoResolver =>
             "网络连接失败，且本机 /etc/resolv.conf 不可读。Termux 环境会尝试使用 $PREFIX/etc/resolv.conf，请检查该文件中是否有可用的 nameserver，并检查网络与代理。也可临时挂载有效配置：proot -b $PREFIX/etc/resolv.conf:/etc/resolv.conf atomcode。".into(),
         Msg::CpSetupHeader =>
@@ -215,8 +217,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "CodingPlan 需要官方构建".into(),
         Msg::StatusUpgradeHint { version } =>
             format!("↑ {version} 可用 · 使用 /upgrade 升级").into(),
-        Msg::StatusUpgradeHintPm { version } =>
-            format!("↑ {version} 可用 · 运行 brew upgrade atomcode 升级").into(),
         Msg::StatusModelNotConfigured =>
             "（未配置）".into(),
         Msg::StatusClipboardImageHint =>
@@ -909,8 +909,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("git diff 失败：{}", error).into(),
 
         // ── /upgrade ──
-        Msg::UpgradePackageManaged =>
-            "本版本由 HarmonyBrew 管理，请运行 `brew upgrade atomcode` 升级".into(),
         Msg::InstalledBinaryChangedHint => "当前窗口仍运行旧版本，重启后生效".into(),
         Msg::InstalledBinaryChanged => "当前窗口仍运行旧版本，重启后生效。请正常退出，并按退出时的会话恢复提示重新启动。".into(),
         Msg::UpgradeRestartPending =>
@@ -1664,7 +1662,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliAboutMarketplaceRemove => "删除已注册的市场".into(),
         Msg::CliAboutMarketplaceUpdate => "重新拉取已注册的市场并刷新插件索引".into(),
         Msg::CliAboutMarketplaceList => "列出已注册的市场".into(),
-        Msg::CliAboutMcpAdd => "添加或替换 stdio MCP 服务器".into(),
+        Msg::CliAboutMcpAdd => "添加或替换 stdio 或 HTTP MCP 服务器".into(),
         Msg::CliAboutMcpAddGithubOauth => "使用 OAuth 添加 GitHub 远程 MCP 服务器".into(),
         Msg::CliAboutMcpLogin => "完成远程 MCP 服务器的 OAuth 登录".into(),
         Msg::CliAboutMcpLogout => "删除远程 MCP 服务器的已保存 OAuth 凭证".into(),
@@ -2049,6 +2047,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 
         Msg::GitAuthRemembered => "口令已保存到系统密钥环。密钥已在当前 agent 中按请求的生命周期加载；未来的宿主会尝试自动加载。".into(),
         Msg::GitAuthLoaded { count } => format!("已将 {count} 个已注册 SSH 密钥加载进现有 agent。").into(),
+        Msg::GitAuthAutoLoadFailed => "已登记的 SSH 密钥未能自动加载。请确认系统密钥环已解锁，再运行 /git-auth unlock 重试。".into(),
+        Msg::GitAuthAgentUnidentified => "无法确认当前的 SSH agent 是系统自带的 OpenSSH agent，因此没有保存口令，也没有加载密钥。Linux 上暂不支持记住口令：请在终端运行 ssh-add <密钥路径>，再从同一终端启动 AtomCode。".into(),
         Msg::GitAuthForgotten => "已移除保存的口令并停用自动加载。已加载的密钥在从各 agent 移除或生命周期到期前仍可使用；如需立即吊销，请在外部移除此身份。".into(),
         Msg::GitAuthPassphrasePrompt => "SSH 密钥口令（隐藏输入）：".into(),
         Msg::GitAuthRememberTerminalOnly => "请在外部终端中自行运行 remember；口令绝不通过参数或管道 stdin 接收".into(),

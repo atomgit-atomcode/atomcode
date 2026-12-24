@@ -120,7 +120,8 @@ export interface PermissionRequestData {
   reason: string;
   args: string;
   isDestructive: boolean;
-  status: 'pending' | 'submitting' | 'expired' | 'allowed' | 'denied';
+  /** 'resolved': the daemon says it is settled, so there is nothing left to show. */
+  status: 'pending' | 'submitting' | 'expired' | 'allowed' | 'denied' | 'resolved';
   decision?: PermissionDecision;
   error?: string;
 }
@@ -164,6 +165,8 @@ export type MessageBlock =
 
 /** A single chat message (user or assistant) */
 export interface ChatMessage {
+  /** History explicitly identified this tool round as automatic verification. */
+  verificationRound?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
@@ -221,6 +224,8 @@ export interface ChatState {
   sessions: SessionMeta[];
   activeSessionId?: string;
   activeProjectHash?: string;
+  /** Session the current history messages came from; used to preserve UI state across reloads. */
+  historySessionId?: string;
   contextFiles: ContextFile[];
   tokenCount?: { prompt: number; completion: number; total: number };
   historyOpen: boolean;
@@ -266,7 +271,7 @@ export type ChatAction =
   | { type: 'ARTIFACT_END'; id: string }
   | { type: 'SET_TOKENS'; prompt: number; completion: number; total: number }
   | { type: 'GENERATION_DONE'; tokens?: number }
-  | { type: 'LOAD_SESSION_MESSAGES'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
+  | { type: 'LOAD_SESSION_MESSAGES'; sessionId?: string; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'GENERATION_STOPPED' }
   | { type: 'GENERATION_ERROR'; message: string }
   | { type: 'RECOVERY_REQUIRED' }
@@ -294,6 +299,7 @@ export type ChatAction =
   | { type: 'IMAGE_PREVIEW_PREV' }
   | { type: 'PERMISSION_REQUEST'; id: string; approvalId?: string; sessionId: string; toolName: string; reason: string; args: string; isDestructive: boolean }
   | { type: 'PERMISSION_RESPOND'; id: string; approvalId?: string; decision: PermissionDecision }
+  | { type: 'PERMISSION_RESOLVED'; id: string; approvalId: string }
   | { type: 'PERMISSION_RESPONSE_RESULT'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
   | { type: 'USER_INPUT_REQUEST'; request: UserInputQuestionData }
   | { type: 'USER_INPUT_RESOLVED'; requestId: number; status: 'answered' | 'declined' | 'submitting' }
@@ -330,7 +336,7 @@ export type ExtensionMessage =
   | { type: 'artifactEnd'; id: string }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'done'; tokens?: number; toolCalls?: number; sessionId?: string; stopReason?: string; message?: string }
-  | { type: 'sessionMessages'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
+  | { type: 'sessionMessages'; sessionId?: string; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'stopped' }
   | { type: 'error'; message: string }
   | { type: 'recoveryRequired' }
@@ -356,6 +362,7 @@ export type ExtensionMessage =
   | { type: 'insertText'; text: string }
   | { type: 'skills'; skills: SkillInfo[] }
   | { type: 'permissionRequest'; sessionId: string; id: string; approvalId?: string; toolName: string; reason: string; args: string; isDestructive: boolean }
+  | { type: 'permissionResolved'; id: string; approvalId: string }
   | { type: 'permissionResponseResult'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
   | { type: 'userInputRequest'; sessionId: string; requestId: number; payload: { header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[]; questions?: Array<{ header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[] }>; custom?: boolean } }
   | { type: 'userInputResolved'; requestId: number }

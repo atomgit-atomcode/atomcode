@@ -15,6 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 pub const ROW: &str = "tui-git-auth";
@@ -48,6 +49,29 @@ fn cancel(state: &Shared, disposing: bool) -> bool {
         false
     }
 }
+/// How long leaving may wait for an operation to end. Stopping a key-loading
+/// worker takes some 10 ms; a system keyring call cannot be stopped at all.
+const LEAVE_WITHIN: Duration = Duration::from_millis(500);
+/// Cancel, and see it through: the process exits right after the screen, and an
+/// operation cut off there leaves the worker it started running.
+fn finish(state: &Shared, within: Duration) {
+    if !cancel(state, true) {
+        return;
+    }
+    let deadline = Instant::now() + within;
+    while state
+        .lock()
+        .expect("git-auth state poisoned")
+        .operation
+        .is_some()
+    {
+        if Instant::now() >= deadline {
+            tracing::warn!("a git-auth operation was still running when the screen closed");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 struct Flight {
     state: Shared,
     id: u64,
@@ -73,9 +97,10 @@ impl Plugin for GitAuthRow {
     }
     async fn apply(&self, ctx: &Context, _: &Value) -> Result<(), String> {
         let state = Arc::new(Mutex::new(State::default()));
+        load_registered(&self.user_dir, std::env::current_exe(), &state, ctx);
         let ending = state.clone();
         let _ = ctx.effect(move || {
-            cancel(&ending, true);
+            finish(&ending, LEAVE_WITHIN);
         });
         ctx.require::<CommandsSvc>()
             .map_err(|e| e.to_string())?
@@ -85,6 +110,54 @@ impl Plugin for GitAuthRow {
             }))?;
         Ok(())
     }
+}
+/// Load the registered keys into the agent behind the screen, as this row's
+/// operation in progress: `/git-auth cancel` stops it, leaving stops it, and a
+/// second operation waits its turn. Only a failure is said.
+fn load_registered(
+    root: &Path,
+    executable: std::io::Result<PathBuf>,
+    state: &Shared,
+    ctx: &Context,
+) {
+    // One small file; with nothing registered there is nothing to start.
+    if matches!(atomcode_auth::git_ssh::registered_count(root), Ok(0)) {
+        return;
+    }
+    let mut held = state.lock().expect("git-auth state poisoned");
+    held.next += 1;
+    let id = held.next;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flight = Flight {
+        state: state.clone(),
+        id,
+    };
+    let (root, stopping, ctx) = (root.to_path_buf(), stop.clone(), ctx.clone());
+    let task = tokio::spawn(async move {
+        let cancelled = stopping.clone();
+        let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let _flight = flight;
+            atomcode_auth::git_ssh::unlock_registered_cancellable(&root, &executable?, || {
+                stopping.load(Ordering::Acquire)
+            })
+        })
+        .await;
+        // Whoever cancelled it has been told so already.
+        if matches!(loaded, Ok(Ok(_))) || cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        tracing::warn!("registered SSH keys were not loaded at startup");
+        if let Some(ui) = ctx.service::<UiSvc>() {
+            use atomcode_i18n::product::{t, Msg};
+            ui.say(&t(Msg::GitAuthAutoLoadFailed));
+        }
+    });
+    held.operation = Some(Operation {
+        id,
+        stop,
+        waiting: Arc::new(AtomicBool::new(false)),
+        abort: task.abort_handle(),
+    });
 }
 struct GitAuthCommands {
     root: PathBuf,
@@ -310,7 +383,7 @@ impl CommandSet for GitAuthCommands {
                     if stopping.load(Ordering::Acquire) { anyhow::bail!("已取消"); }
                     match verb.as_str() {
                         "remember" => {
-                            atomcode_auth::git_ssh::remember_cancellable(&root, &path.unwrap(), lifetime, secret.unwrap(), || stopping.load(Ordering::Acquire))?;
+                            atomcode_auth::git_ssh::remember_cancellable(&root, &path.unwrap(), lifetime, secret.unwrap(), || stopping.load(Ordering::Acquire)).map_err(crate::git_auth_cmd::in_words)?;
                             Ok("口令已存入系统凭据库，密钥已加载；后续启动会尝试自动加载。".into())
                         }
                         "unlock" => {
@@ -386,6 +459,112 @@ mod tests {
             candidates(temp.path()),
             vec![temp.path().join("id_ed25519")]
         );
+    }
+
+    fn screenless() -> atomcode_plexus::App {
+        atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn nothing_registered_starts_no_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let state: Shared = Arc::default();
+        let ctx = screenless().context();
+        load_registered(temp.path(), std::env::current_exe(), &state, &ctx);
+        assert!(state.lock().unwrap().operation.is_none());
+    }
+
+    /// Start loading one registered key with a worker that never ends, and
+    /// return once that worker runs: its state and its process id.
+    #[cfg(unix)]
+    async fn stuck_loading(root: &Path, ctx: &Context) -> (Shared, i32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(root.join("auth")).unwrap();
+        std::fs::write(
+            root.join("auth/ssh-keys.json"),
+            r#"{"version":1,"keys":[{"path":"/k","digest":"d","namespace":"n","lifetime_secs":null,"active":true}]}"#,
+        )
+        .unwrap();
+        let worker = root.join("worker");
+        // `$2` is the root it is handed. Written aside first: the file is there
+        // only once the id is in it.
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\necho $$ > \"$2/pid.new\"\nmv \"$2/pid.new\" \"$2/pid\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state: Shared = Arc::default();
+        load_registered(root, Ok(worker), &state, ctx);
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(root.join("pid")) {
+                    return pid.trim().parse().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker starts");
+        (state, pid)
+    }
+
+    #[cfg(unix)]
+    fn running(pid: i32) -> bool {
+        // SAFETY: signal 0 only asks whether the process is there.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Startup loading never holds the screen, and what it started can be
+    /// stopped from it while it runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_load_is_stopped_with_its_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, pid) = stuck_loading(temp.path(), &screenless().context()).await;
+        assert!(running(pid) && state.lock().unwrap().operation.is_some());
+        assert!(cancel(&state, false));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.lock().unwrap().operation.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the operation clears itself");
+        assert!(!running(pid));
+    }
+
+    /// The process exits right after the screen closes, so by then the worker
+    /// has to be gone already, not merely told to go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaving_returns_with_the_worker_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, pid) = stuck_loading(temp.path(), &screenless().context()).await;
+        assert!(running(pid));
+        finish(&state, Duration::from_secs(10));
+        assert!(!running(pid));
+    }
+
+    #[tokio::test]
+    async fn leaving_does_not_wait_for_what_cannot_be_stopped() {
+        let state: Shared = Arc::default();
+        let task = tokio::spawn(std::future::pending::<()>());
+        state.lock().unwrap().operation = Some(Operation {
+            id: 1,
+            stop: Arc::default(),
+            waiting: Arc::default(),
+            abort: task.abort_handle(),
+        });
+        let started = Instant::now();
+        finish(&state, Duration::from_millis(50));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        // Far above the limit, for a loaded machine; far below never.
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
     }
 
     #[tokio::test]

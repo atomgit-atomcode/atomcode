@@ -380,8 +380,7 @@ async fn open_stream(
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
                         && attempt < policy.max_attempts
                     {
-                        let wait = retry::parse_retry_after(resp.headers())
-                            .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                        let wait = retry::open_retry_wait(resp.headers(), attempt, policy);
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
@@ -521,7 +520,24 @@ fn build_request_body(
     // Thinking: a per-call effort level wins (`think:"high"`), else the cfg flag
     // (`think:true`). `tool_choice` has no Ollama equivalent — ignored.
     let _ = ToolChoice::Auto;
-    if let Some(effort) = options.reasoning_effort {
+    if options.prefer_no_thinking {
+        // GPT-OSS exposes levels only, even when no catalog is configured.
+        let name = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        let value = if name.split([':', '-']).take(2).eq(["gpt", "oss"]) {
+            json!("low")
+        } else if !cfg.effort_levels.is_empty() {
+            options
+                .reasoning_effort
+                .map_or(json!(false), |e| json!(effort_str(e)))
+        } else {
+            json!(false)
+        };
+        body.insert("think".into(), value);
+    } else if let Some(effort) = options.reasoning_effort {
         body.insert("think".into(), json!(effort_str(effort)));
     } else if cfg.think {
         body.insert("think".into(), json!(true));
@@ -977,6 +993,35 @@ mod tests {
         );
         assert!(body.get("tools").is_none(), "empty tools omitted");
         assert!(body.get("think").is_none(), "think off by default");
+    }
+
+    #[test]
+    fn gpt_oss_needs_a_level_even_without_a_catalog() {
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            ..Default::default()
+        };
+        for model in ["gpt-oss", "gpt-oss:20b", "library/gpt-oss:120b"] {
+            assert_eq!(
+                build_request_body(model, &[], &[], &opts, &cfg())["think"],
+                "low"
+            );
+        }
+    }
+
+    #[test]
+    fn no_thinking_overrides_both_level_and_config() {
+        let mut c = cfg();
+        c.think = true;
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_request_body("qwen3", &[], &[], &opts, &c)["think"],
+            false
+        );
     }
 
     #[test]

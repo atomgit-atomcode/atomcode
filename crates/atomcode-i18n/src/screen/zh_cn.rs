@@ -214,6 +214,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::InputAnswerKeys => "密码 · 不显示不留存 · enter 送出 · esc 不给".into(),
         Msg::InputHistoryNth { nth, total } => format!("历史 {nth}/{total}").into(),
         Msg::InputClipboardImage => "剪贴板有图片 · ctrl+v 粘贴".into(),
+        Msg::InputClipboardImageMac => "剪贴板有图片 · 按 Ctrl+V 或用 /paste 粘贴".into(),
         Msg::InputClipboardImageAltOrCommand => "剪贴板有图片 · ctrl+alt+v 或 /paste 粘贴".into(),
         Msg::InputSearchNth { query, nth, total } =>
             format!("搜索 '{query}' {nth}/{total}").into(),
@@ -287,6 +288,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  还没有能回到的回合".into(),
         Msg::RewindPanelStopWaiting => "不看了".into(),
         Msg::RewindPanelCurrent => "（当前）".into(),
+        Msg::RewindPanelDetailsOmitted => "已省略文件明细".into(),
         Msg::RewindPanelNoCodeChanges => "没有代码改动".into(),
         Msg::RewindPanelFiles { files } => format!("{files} 个文件").into(),
         Msg::RewindPanelTurnNoCheckpoint => "本轮未保留代码回退点。".into(),
@@ -435,6 +437,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutModel => "这个会话从现在起用哪个模型;不带 id 则挑一个".into(),
         Msg::CmdAboutAutonomy => "现在有没有在自己干(goal / loop),跑到第几轮、用了多久".into(),
         Msg::CmdAboutRename => "给这个会话改个名字".into(),
+        Msg::CmdAboutRetitle => "按会话实际内容重新起名(补上缺失或失败的自动名字)".into(),
         Msg::CmdAboutDiff => "这个会话把工作区改成了什么样;不带文件则列出改过的文件,选一个看它的改动".into(),
         Msg::CmdAboutMode => "改要不要问:plan 只看不动、ask 敏感文件、工作区和临时目录外的修改、有风险的命令先问、edits 只问敏感文件和有风险的命令、auto 除定时任务的变更外都不问;不带参数则说现在是哪个".into(),
         Msg::CmdAboutCd => "换到另一个目录干活(会开一条新会话);pin / unpin 标记常去的地方".into(),
@@ -507,6 +510,41 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FileIsEmpty { path } => format!("{path} 是空的").into(),
         Msg::FileUnreadable { path, error } => format!("读不了 {path}:{error}").into(),
         Msg::KeybindingsMenu => "换行快捷键 · ↑/↓选择 · Enter/A添加 · M手动填写\nDelete移除 · Ctrl+D恢复默认 · Esc返回".into(),
+        Msg::FooterFieldsMenu => "状态栏字段 · ↑/↓选择 · 空格显示/隐藏 · Alt+↑/↓调整顺序\nEnter保存 · Ctrl+D恢复默认 · Esc返回".into(),
+        Msg::FooterFieldsOrder { order } => format!("显示顺序：{order}").into(),
+        Msg::FooterFieldsNone => "至少勾选一个字段".into(),
+        Msg::FooterFieldAbout { id } => match id {
+            "mode" => "权限模式徽标（ask 模式不显示）",
+            "member" => "正在查看的团队成员",
+            "model" => "模型名与思考档位",
+            "cwd" => "工作目录（默认布局中显示为“项目 [分支]”）",
+            "project" => "项目名",
+            "branch" => "git 分支",
+            "ctx" => "上下文用量",
+            "cache" => "本会话缓存命中率",
+            "tokens" => "本会话输入 / 输出 token",
+            "turns" => "回合数",
+            "tools" => "工具调用次数",
+            "elapsed" => "当前回合已用时间",
+            "clock" => "当前时间",
+            "session" => "会话名称",
+            "loop" => "/loop 运行状态",
+            "allowance" => "额度接近用完时的提醒",
+            "quota" => "各额度窗口用量，如 5小时 32% · 每周 10%",
+            "activity" => "运行中动画",
+            "update" => "新版本提示（有空间时显示）",
+            "version" => "当前版本号",
+            "jobs" => "后台 shell 任务数（显示在最右侧）",
+            _ => "",
+        }
+        .into(),
+        Msg::FooterColorsMenu => "状态栏颜色 · ↑/↓选择 · Enter选择颜色\nCtrl+D全部恢复默认 · Esc返回".into(),
+        Msg::FooterColorPick { field } => format!("{field} 的颜色 · ↑/↓选择 · Enter确定 · Esc返回").into(),
+        Msg::FooterSeparator => "分隔符".into(),
+        Msg::FooterColorAuto => "auto（字段自带颜色）".into(),
+        Msg::FooterColorCustom => "自定义…（0-255 或 #rrggbb）".into(),
+        Msg::FooterColorCustomPrompt => "输入 0-255 或 #rrggbb · Enter确定 · Esc返回".into(),
+        Msg::FooterColorInvalid { value } => format!("不是有效颜色：{value}（请用 0-255 或 #rrggbb）").into(),
         Msg::KeybindingsCapture => "请按下组合键… Esc取消，Tab手动填写。\n支持 F1–F24、Alt+J 等；冲突时提示。\n若按键被IDE拦截，请在IDE中放行，或手动填写名称。".into(),
         Msg::KeybindingsConfirm { key } => format!("已识别：{key} · Enter保存 · Esc取消").into(),
         Msg::KeybindingsManual => "输入按键名称，用逗号分隔（f3, alt+j）\n支持 F1–F24、Alt+J 等；冲突时提示。\nEnter保存 · Esc取消 · Ctrl+U清空".into(),
@@ -519,9 +557,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
   ── 输入 ──
     Enter                           发送消息
     Shift+Enter / Ctrl+J            插入换行
-    Ctrl+W                          删除前一个单词
+    Ctrl+W / Ctrl+Backspace         删除前一个单词；中文删到标点为止（Mac 用 Option+Backspace）
     Ctrl+D                          删除当前字符；空闲且输入为空时连按两次退出
     Ctrl+B / Ctrl+F                 前移 / 后移一个字符
+    Ctrl+Left / Ctrl+Right          前移 / 后移一个单词（也可用 Alt+Left / Alt+Right、Alt+B / Alt+F）
     Ctrl+A / Ctrl+E                 到当前行首 / 行尾
     Ctrl+U / Ctrl+K                 删除到当前行首 / 行尾
     Ctrl+Z                          挂起回到 shell，fg 回来（Windows 不支持）
@@ -584,7 +623,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             duration,
         } => format!("额度已用 {percent}% · {duration}后重置").into(),
         Msg::AllowanceExhaustedOpenRouter { label } => {
-            format!("{label}额度已用尽 —— 输入 /openrouter 一键接入 OpenRouter 免费模型").into()
+            format!("{label} 额度已用尽 —— 输入 /openrouter 一键接入 OpenRouter 免费模型").into()
         }
         Msg::ViewNotText { path } => format!("{path} 不是文本文件").into(),
         Msg::ViewTooBig { mb } => format!("只读了开头 {mb} MB").into(),
@@ -785,6 +824,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ThinkingSet { value } => format!("思考:{value}").into(),
         Msg::RenameNeedsName => "要一个名字:/rename <名字>".into(),
         Msg::RenamedTo { title } => format!("这个会话现在叫「{title}」").into(),
+        Msg::Retitled { title } => format!("已按会话实际内容改名为「{title}」").into(),
+        Msg::RetitleFailed => "没有可用的消息或标题生成失败，已保留原标题。可重试 /retitle 或用 /rename <名字> 手动命名。".into(),
+        Msg::RetitleStale => "会话、内容或标题已变化，本次生成的标题未应用。".into(),
+        Msg::RetitleTakesNoArgs => "/retitle 不带名字:它按会话内容自动起名——要自己输入名字用 /rename <名字>".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "没有配置 MCP 服务器".into(),
@@ -931,6 +974,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  没有匹配的设置".into(),
+        Msg::FestiveNewYear => "元旦快乐 · 2027".into(),
+        Msg::FestiveSpring => "新春快乐 · 羊年大吉".into(),
+        Msg::FestiveLantern => "福".into(),
         Msg::SettingsAbove { above } => format!("上面还有 {above} 行").into(),
         Msg::SettingsBelow { below, arrow } => format!("下面还有 {below} 行 {arrow}").into(),
         Msg::SettingsTitle => "设置".into(),
@@ -1059,7 +1105,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · 本会话全文 ──".into(),
         Msg::RawBottom => "── 以上是本会话全文:可用终端自己的拖选、滚动、搜索 · 按任意键回到 atomcode ──".into(),
         Msg::MouseHandedBack => "鼠标已交还终端 · ctrl+g 收回 · /raw 跨屏选 · 滚轮滚动 · ↑↓/ctrl+p/n 历史 · ctrl+t 展开 · ctrl+o 思考".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse=off · 保留原生鼠标 · 在 tmux 启用鼠标并重启后可用应用滚动".into(),
+        Msg::MouseDisabledByTmux => "tmux 鼠标未开 · 运行 tmux set -g mouse on 后重启 AtomCode · 以免滚动翻出旧消息".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ 滚动对话 · Ctrl+P / Ctrl+N 翻历史 · Ctrl+R 搜索\n终端保留鼠标，可直接拖选 · Ctrl+G 收回".into(),
         Msg::MouseUnreportedAtStart => "输入历史：Ctrl+P 上一条 · Ctrl+N 下一条 · Ctrl+R 搜索\n/keys 查看全部快捷键 · 终端保留鼠标，可直接拖选".into(),
         Msg::MouseUnreported => "这个终端不上报鼠标,鼠标留给终端 · 直接拖选 · 滚轮翻页 · Ctrl+P/N 翻输入历史".into(),
@@ -1154,10 +1200,15 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewoundToTurn { what, turn } => format!("↶ 已把{what}撤回到第 {turn} 轮之前").into(),
         Msg::RewoundEarlier { what } => format!("↶ 已把{what}撤回到更早的一轮之前").into(),
         Msg::AskRefuseChoice => "拒绝".into(),
+        Msg::TurnFiles { count } => format!("本轮变更 {count} 个文件").into(),
+        Msg::TurnBinaryFiles { count } => format!("{count} 个二进制文件").into(),
+        Msg::TurnFilesUnavailable => "文件变更统计不可用".into(),
         Msg::TurnRounds { steps } => format!("{steps} 轮").into(),
         Msg::TurnTools { tools } => format!("{tools} 工具").into(),
         Msg::TurnCached { pct } => format!("本轮缓存 {pct}%").into(),
         Msg::SessionCached { pct } => format!("缓存 {pct}%").into(),
+        Msg::StatusTokens { input, output } => format!("输入 {input} / 输出 {output}").into(),
+        Msg::StatusTurns { turns } => format!("{turns} 回合").into(),
         Msg::StopProviderError => "模型服务错误 · 本次模型请求失败".into(),
         Msg::ProviderBusy => "模型服务繁忙".into(),
         Msg::ProviderUnavailable => "模型服务暂不可用".into(),
@@ -1165,6 +1216,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderAuthenticationFailed => "模型服务身份验证失败".into(),
         Msg::ProviderRateLimitError => "模型服务限流".into(),
         Msg::ProviderConnectionError => "无法连接模型服务".into(),
+        Msg::ProviderModelProxyFailed => "无法通过模型代理连接模型服务。".into(),
+        Msg::ProviderCheckModelProxy => "请在 /config 中检查「模型代理」和「模型代理地址」。".into(),
         Msg::ProviderSystemProxyReadFailed => "无法读取系统代理设置。".into(),
         Msg::ProviderCheckSystemProxy => "请检查系统代理的地址和端口。如果当前网络允许直连，可输入 /proxy no_proxy 后重试。".into(),
         Msg::ProviderResponseTimeout => "模型服务未及时响应".into(),
@@ -1583,6 +1636,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("已删除 {deleted} 个旧会话，跳过 {skipped} 个，{failed} 个未能完成。移除了 {removed} 的会话文件。").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("出站代理（现在：{current}）").into(),
+        Msg::ProxyPickerModel { mode } => format!("；模型请求单独设置为 {mode}，在 /config 中修改").into(),
         Msg::ProxyFollowSystemAbout => "跟随环境和系统代理；模型请求在本地代理关闭时自动直连，恢复后重新使用（默认）".into(),
         Msg::ProxyDefaultProxyAbout { captured } => {
             format!("把这次启动时的代理固定写进配置，以后每次都用它：{captured}").into()
@@ -1598,6 +1652,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::ProxySaveFailed { error } => format!("代理设置没写进配置文件：{error}").into(),
         Msg::SteeringQueued => "将在下一次工具调用后提交的消息（按 Ctrl+X 中断并立即发送）".into(),
+        Msg::QueueWaiting => "排队中 · 当前回合结束后依次发送".into(),
+        Msg::CmdAboutQueue => "排队：当前回合结束后再发这条消息（不插话）".into(),
+        Msg::QueueWhat => "用法：/queue <消息>".into(),
+        Msg::QueueRefused { reason } => format!("没能排队：{reason}").into(),
         Msg::RemoteRan { command } => format!("（另一端执行了 {command}）").into(),
         Msg::RemoteDesktopOnly => "这条得在这台机器上敲。另一端能用的是：".into(),
         Msg::UsageUnknown { why } => format!("问不到还剩多少：{why}").into(),

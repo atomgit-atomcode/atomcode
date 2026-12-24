@@ -1,7 +1,10 @@
+import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
+import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
+import { ConnectionStatus } from './ConnectionStatus';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
 import { MessageImages } from './MessageImages';
@@ -12,11 +15,12 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
+import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
@@ -61,7 +65,7 @@ import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionRefe
 import { sessionReferenceCandidates } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
+import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
 import {
   parseSlashCommand,
   buildCommandMap,
@@ -71,6 +75,7 @@ import {
   type SlashHandlers,
 } from '../lib/slashCommands';
 import { resolvePendingAfterDecision } from '../lib/pendingPermission';
+import { handBackDraft, OwnQueued, tabStorage } from '../lib/liveQueueHandBack';
 import { fileToImageData, MAX_RAW_BYTES } from '../lib/imageAttach';
 import { isDuplicateTrailingNotice } from '../lib/notices';
 import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
@@ -79,7 +84,7 @@ import { isRetainedHistoryUserMessage } from '../lib/historyMessages';
 import { CompactionHistory } from './CompactionHistory';
 import { historyMessages } from '../lib/inlineHistory';
 import { TurnNavRail } from './TurnNavRail';
-import type { TranscriptTurn } from '../api';
+import { getSessionTranscript, type TranscriptTurn } from '../api';
 import { deriveTurnNavigation, createTurnNavigationIntent, turnAtReadingSpan } from '../lib/turnNavigation';
 import { ModelSelector } from './ModelSelector';
 import { mayFollowModelDefault, type RuntimeModelIdentity } from '../lib/modelIdentity';
@@ -147,6 +152,8 @@ import {
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
+import { terminalFollow } from '../lib/terminalFollow';
+import { leavesRunning } from '../lib/sessionBrowse';
 import {
   acknowledgeLiveSteers,
   isSteerPending,
@@ -158,9 +165,10 @@ import {
 import { createScrollRestoration } from '../lib/scrollRestoration';
 import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyboard';
 import { randomId } from '../lib/randomId';
+import { QueuedCards } from './QueuedCards';
 import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
-import { artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
+import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
 
 import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
 
@@ -272,8 +280,17 @@ function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
 }
 
+// A disconnected relay does not change which runtime owns the conversation.
+function relayUnavailable(error: unknown): boolean {
+  return hasRelayPairing() && (error === undefined || error instanceof ApiTransportError || error instanceof ApiStreamInterruptedError
+    || (error instanceof ApiCallError
+      ? [401, 403, 404, 408, 429].includes(error.status) || error.status >= 500
+      : error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')));
+}
+
 /** Max attached images per message. */
 const MAX_IMAGES = 6;
+const IMAGE_REJECTED = 'Image input rejected: ';
 /** Raw-size cap before we even try to decode; anything below is downscaled, not
  *  rejected (a phone photo is 3–8 MB and must still be attachable). */
 const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
@@ -316,7 +333,14 @@ interface ChatProps {
   browseSession?: SessionMetaWithProject | null;
   onReturnToBound?: () => void;
   onContinueBrowse?: () => void;
-  /** Set while another runtime (a TUI in another terminal) holds the browsed session. */
+  /** The browsed history is on screen at its end (nobody is reading back). */
+  onBrowseReadingEnd?: (atEnd: boolean) => void;
+  /** Whether this page shares the live runtime, and whether that runtime still
+   *  owes the bound session work between turns (a goal, a loop, a queue).
+   *  `mayLeaveRunning`: its running turn goes on without this page.
+   *  `terminalAsks`: it is on the terminal's screen with a question. */
+  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean; terminalAsks: boolean }) => void;
+  /** Set while a runtime this page cannot switch to (a TUI in another terminal) holds the browsed session. */
   browseActivity?: SessionActivity | null;
   onForkBrowse?: () => void;
   browseForking?: boolean;
@@ -531,7 +555,7 @@ function queueMenuChange(session:string, change:(signal:AbortSignal) => Promise<
   return pending;
 }
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -586,7 +610,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // without a stale closure (refs always reflect the latest render value).
   const busyRef = useRef(false);
   busyRef.current = busy;
+  // Only a confirmed cancellation in this view can offer a follow-up.
+  // A normal completion also uses the wire reason "stopped".
+  const [cancelledTurn, setCancelledTurn] = useState<{
+    session: string; generation: number; sync: boolean;
+  } | null>(null);
   function setBusy(next: boolean) {
+    if (!next) setModelPhase('waiting');
+    if (next) setCancelledTurn(null);
     // SSE callbacks and composer events can occur before Preact commits the
     // next render. Keep the ref authoritative synchronously so an active
     // `/chat` turn cannot be mistaken for an idle direct-send window.
@@ -615,6 +646,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     stats: TurnStats | undefined,
     autonomous = false,
   ) {
+    setCancelledTurn(session && stopReason === 'cancelled'
+      ? { session, generation: sessionGenerationRef.current, sync: syncRef.current }
+      : null);
     const ts = Date.now();
     const elapsed = stats?.duration_ms ?? ts - (turnStartedAtRef.current ?? ts);
     const turnId = stats?.turn_id;
@@ -664,8 +698,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     setChatRecovery(next);
     return next;
   }
-  // True for the entire duration of a /compact postCommand await so sendMessage
-  // can refuse to fire while the session .json is being rewritten on disk.
+  // Dispatch and runtime progress can overlap. An HTTP acknowledgement
+  // releases only the dispatch guard, never a still-running compression.
+  const compactCommandRef = useRef(false);
+  const [commandSince, setCommandSince] = useState<number | null>(null);
+  function setCompactCommand(active: boolean) {
+    compactCommandRef.current = active;
+    setCommandSince(active ? performance.now() : null);
+  }
   const compactingRef = useRef(false);
   // AI 执行中输入的消息排队于此，待当前回合 done 后依次自动发送（对齐 VSCode 插件）。
   const [queued, setQueuedState] = useState<QueuedMessage[]>([]);
@@ -685,6 +725,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // Inputs accepted by the live runtime as in-turn steers but not yet folded at
   // a kernel round boundary. Unlike `queued`, these already belong to the active
   // turn and must be recovered if that turn is cancelled before acknowledgement.
+  // Issue #1909: what the shared live runtime holds to run after this turn
+  // (every front end's, from `queue_changed`), and the words of the ones this
+  // tab queued, to hand back to the composer if the runtime withdraws them
+  // (kept across a reload of this tab).
+  const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
+  const liveQueueRef = useRef(liveQueue);
+  liveQueueRef.current = liveQueue;
+  // Messages on their way to that queue: until it has them, leaving loses them.
+  const [queueSending, setQueueSending] = useState(0);
+  const [ownQueued] = useState(() => new OwnQueued(tabStorage()));
+  // What the last hand-back put at the head of the composer: the next one goes
+  // after it while it is still there (`handBackDraft`).
+  const handedBackHeadRef = useRef('');
+  // Withdrawals arrive one event per message, oldest first; restored one by
+  // one each would land ahead of the last and reverse them. Gathered and put
+  // back together, in queue order, at the `queue_changed` the runtime always
+  // sends after a batch of them (or at a session switch).
+  const withdrawnRef = useRef<{ text: string; images: ImageData[] }[]>([]);
   const [pendingSteers, setPendingSteersState] = useState<PendingLiveSteer[]>([]);
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
@@ -711,7 +769,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     pushCommandNotice(t('chat.steerRecovered'));
   }
   const [tokens, setTokens] = useState<TokenUsage | null>(null);
-  const [compacting, setCompacting] = useState(false);
+  const [runtimeCompression, setCompression] = useState<{ since: number; utilization?: number } | null>(null);
+  const compression = runtimeCompression ?? (commandSince === null ? null : { since: commandSince, utilization: undefined });
+  const compacting = compression !== null;
+  function setCompacting(active: boolean, elapsedMs = 0, utilization?: number) {
+    compactingRef.current = active;
+    setCompression(active ? { since: performance.now() - elapsedMs, utilization } : null);
+  }
+  // Said beside the progress when Enter is refused, so the kept draft is explained.
+  const [sendHeld, setSendHeld] = useState(false);
+  useEffect(() => { if (!compacting) setSendHeld(false); }, [compacting]);
+  function heldByCompaction(): boolean {
+    const held = compactCommandRef.current || compactingRef.current;
+    if (held) setSendHeld(true);
+    return held;
+  }
+  const [modelPhase, setModelPhase] = useState<'waiting' | 'replying' | 'retrying'>('waiting');
   const summaryCountRef = useRef<number | null>(null);
   function resetSummaryCount() {
     summaryCountRef.current = null;
@@ -758,10 +831,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       setProvider(name);
     }
   }, []);
-  // 审批模式（build / accept_edits / bypass / plan）。进程级 runtime 状态，
-  // 由 /live snapshot + 'mode' 事件同步，切换调 postLiveMode（下一轮生效）。
-  // confirmedMode 是 daemon 已确认值。
-  const [modeState, setModeState] = useState(() => initModeState('build' as ApprovalMode));
+  // Only the untouched initial state may be replaced by the startup GET.
+  // A switch or live update creates a new state even if it returns to Build.
+  const [modeState, setModeState] = useState(() => initModeState('build'));
+  const initialModeState = useRef(modeState);
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [attachments, setAttachments] = useState<DraftAttachment<ImageData>[]>([]);
   const pendingImages = useMemo(() => attachments.map(entry => entry.value), [attachments]);
@@ -769,6 +842,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const restored = draftAttachments(images, sessionId);
     setAttachments(current => [...restored, ...current]);
   }
+  const [relayWaiting, setRelayWaiting] = useState(false);
+  const [relaySessionMissing, setRelaySessionMissing] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [hooksOpen, setHooksOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -805,8 +880,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // Retain this across reconnects so an already rendered conversation stays put.
   const [liveSnapshotReady, setLiveSnapshotReady] = useState(false);
   useEffect(() => { if (!sync) { setGoalProgress(null); setLoopProgress(null); } }, [sync]);
+  // A late switch reply must not revive a stream after explicit detach.
+  const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
   syncRef.current = sync;
+  // Whether the session shown is the one the embedded terminal shows. Null:
+  // no terminal, or not known before the first snapshot.
+  const [terminalView, setTerminalView] = useState<'here' | 'beside' | null>(null);
+  useLayoutEffect(() => {
+    if (!sync) setTerminalView(null);
+    terminalFollow().set(sync && terminalView === 'here');
+  }, [sync, terminalView]);
+  useEffect(() => () => terminalFollow().set(false), []);
+  // Beside the terminal a page is live, but on its own.
+  const synced = sync && terminalView !== 'beside';
   useLayoutEffect(() => {
     rememberRuntimeModel(null);
     // A selection made in standalone chat is not a pending shared-runtime switch.
@@ -991,6 +1078,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // 已为哪个 sessionId 触发过历史加载（或它是本 Chat 自建的会话）。用于避免
   // project_hash 迟到（刷新后由 App 异步回填）导致的重复加载 / 覆盖当前对话。
   const loadedForRef = useRef<string | null>(null);
+  // If a switch receipt is lost, only a matching snapshot can release the
+  // existing history and detached-chat checks for that switch.
+  const relaySwitchRef = useRef<{ id: string; resolve: (accepted: boolean) => void } | null>(null);
+  function finishRelaySwitch(id?: string) {
+    const pending = relaySwitchRef.current;
+    relaySwitchRef.current = null;
+    pending?.resolve(pending.id === id);
+  }
   const switchReadyRef = useRef<{ id: string; generation: number; ready: Promise<boolean> } | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => { historyAbortRef.current?.abort(); serverHistoryRequest.current?.abort(); }, []);
@@ -1191,6 +1286,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         cacheSession(messageCacheRef.current, prevId, messagesRef.current.slice(residentStart(messagesRef.current, limits.resident, limits.residentBytes)).filter(message => !message.archiveKey));
       }
 
+      finishRelaySwitch();
+      // With a terminal the session left keeps its runtime, and its queue.
+      if (syncRef.current && terminalView !== null) ownQueued.leave();
       historyAbortRef.current?.abort();
       activeIdRef.current = sessionId;
       todoTitlesRef.current.clear();
@@ -1257,6 +1355,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       setMatchIdx(0);
       setTokens(null);
       resetSummaryCount();
+      setCompactCommand(false);
       setCompacting(false);
       setTurnStats(null);
       setHistoryHint(null);
@@ -1264,16 +1363,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
       // 无 id（新建）则不加载、直接落地。
       setLoading(sessionId != null && !cached);
-      // sync 模式：本端在侧栏切到另一个（已存在）会话时，通知后端广播会话切换，
-      // 使同进程 sync 模式的 TUI 跟随加载该会话历史。
+      // sync 模式：本端切到另一个会话时，请后端打开它。本窗口显示的正是 TUI 当前
+      // 会话、且没有别的窗口也在同步时，TUI 一起切过去；否则在旁边另起运行时，
+      // TUI 和别的窗口都不动。
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
         if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
-        const ready = postLiveSwitchSession(sessionId)
+        const epoch = syncEpoch.current;
+        const ready = postLiveSwitchSession(sessionId, terminalFollow().leads() ? 'when_free' : undefined)
           .then((result) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
             // Another atomcode held it, so the runtime opened a copy: follow it
             // there and say so — the original is untouched where it is open.
             if (result.ok && result.forkedFrom && result.sessionId) {
@@ -1284,6 +1387,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             }
             if (result.ok) {
               if (!carried) setSessionSwitchNotice(null);
+              // The stream open here announces the switch only if its own
+              // session's runtime moved. Otherwise it stays with the session
+              // left behind, and nothing said here would ever show (#1905).
+              const streaming = liveSessionIdRef.current;
+              if (streaming !== sessionId && (!result.movedFrom || result.movedFrom !== streaming)) {
+                setLiveQueue([]);
+                startLiveStream();
+              }
               return true;
             }
             if (result.activeTurn && liveSessionObservationRef.current > observedBeforeSwitch
@@ -1319,7 +1430,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           })
           .catch((error) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
+            if (relayUnavailable(error)) {
+              // The switch may have succeeded before its reply was lost.
+              // Reconcile via the target's live snapshot, never repeat the POST.
+              setSessionSwitchNotice(null);
+              setRelayWaiting(true);
+              return new Promise<boolean>(resolve => {
+                relaySwitchRef.current = { id: sessionId, resolve };
+                startLiveStream();
+              });
+            }
             stopLiveStream();
+            setCompacting(false);
             setSync(false);
             setBusy(false);
             setQueued([]);
@@ -1394,10 +1518,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           transitionChatRecovery({ type: 'active_check_failed' });
           if (!syncRef.current) setBusy(false);
           setQueued([]);
-          nextHint = t('chat.activeCheckFailed', { error: String(activeResult.reason) });
-          pushCommandNotice(nextHint);
-          // Allow a later metadata/session refresh to retry discovery.
-          loadedForRef.current = null;
+          // Retry only discovery, without reloading the conversation.
         }
 
         if (nextHint) setHistoryHint(nextHint);
@@ -1461,6 +1582,47 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     // A fork may resolve its metadata later within the same project bucket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.id, activeSession?.project_hash]);
+
+  // Only retry a failed discovery read. Lost submissions and failed stops
+  // have different semantics and still require explicit reconciliation.
+  const retryDiscovery = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!sessionId || chatRecovery !== 'discovery_failed') return;
+    const revision = chatRecoveryRevision.current;
+    const generation = sessionGenerationRef.current;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && activeIdRef.current === sessionId
+      && sessionGenerationRef.current === generation && chatRecoveryRevision.current === revision;
+    let pending = false;
+    let delay = 2000;
+    let timer: number;
+    const check = async () => {
+      if (pending || !current()) return;
+      clearTimeout(timer);
+      pending = true;
+      try {
+        const active = (await getActiveChatSessions(controller.signal)).includes(sessionId);
+        if (!current()) return;
+        if (!active && requestIdRef.current === sessionId) requestIdRef.current = null;
+        transitionChatRecovery({ type: 'active_check_succeeded', active });
+      } catch {
+        if (!current()) return;
+        delay = Math.min(15000, delay * 2);
+        timer = window.setTimeout(check, delay);
+      } finally {
+        pending = false;
+      }
+    };
+    retryDiscovery.current = check;
+    timer = window.setTimeout(check, delay);
+    window.addEventListener('online', check);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      window.removeEventListener('online', check);
+      retryDiscovery.current = null;
+    };
+  }, [sessionId, chatRecovery]);
 
   // How close to the bottom (px) still counts as "at the bottom" — a small slack so
   // sub-pixel rounding / layout jitter during streaming doesn't wrongly release follow.
@@ -1602,6 +1764,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // Abort the live (/live) stream + cancel any pending reconnect timer if the
   // component unmounts while sync is on.
   useEffect(() => () => {
+    syncEpoch.current++;
+    finishRelaySwitch();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
   }, []);
@@ -1610,7 +1774,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     let cancelled = false;
     getApprovalMode()
       .then((current) => {
-        if (!cancelled) setModeState(initModeState(current));
+        if (!cancelled) {
+          setModeState(state => state === initialModeState.current ? initModeState(current) : state);
+        }
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -1768,6 +1934,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     // events. Backoff caps the retry rate; after a run of failures (daemon
     // genuinely gone) we fall back to non-sync so the user isn't stuck.
     let attempt = 0;
+    let offlineAttempts = 0;
     const scheduleReconnect = (startedAt: number, error?: unknown) => {
       // Superseded by a newer stream (session switch / manual toggle / watchdog)
       // — that one owns reconnection now.
@@ -1779,13 +1946,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       // whole conversation). NB: do NOT reset on every byte — the snapshot's
       // first byte would pin backoff at 1s forever.
       if (Date.now() - startedAt >= 30000) attempt = 0;
-      attempt += 1;
-      // A snapshot beyond the event limit can replay on every reconnect.
+      // Waiting for a sleeping host must not exhaust the ordinary failure
+      // budget. Only reconnect the read-only subscription, never a submission.
+      const offline = relayUnavailable(error);
+      if (offline) {
+        setRelaySessionMissing(error instanceof ApiCallError && error.status === 404);
+        setRelayWaiting(true);
+        attempt = 0;
+        offlineAttempts = Math.min(offlineAttempts + 1, 5);
+      } else {
+        attempt += 1;
+        offlineAttempts = 0;
+      }
       if (error instanceof SseEventTooLargeError || attempt > 6) {
         stopLiveStream();
         liveLifecycleRef.current = createLiveLifecycleState();
         restorePendingSteers();
         setSync(false);
+        setCompacting(false);
         setBusy(false);
         setQueued([]);
         setLiveApprovals([]);
@@ -1795,7 +1973,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         pushNoticeToLastAssistant(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message);
         return;
       }
-      const delay = Math.min(1000 * 2 ** (attempt - 1), 15000);
+      const delay = Math.min(1000 * 2 ** ((offline ? offlineAttempts : attempt) - 1), 15000);
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
         if (!controller.signal.aborted) run();
@@ -1808,6 +1986,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           // Abort alone does not retract a callback already queued by the old
           // reader. Controller identity is the live-stream generation fence.
           if (liveAbortRef.current === controller && !controller.signal.aborted) {
+            if (event.type === 'snapshot') {
+              finishRelaySwitch(event.session_id);
+              offlineAttempts = 0;
+              setRelaySessionMissing(false);
+              setRelayWaiting(false);
+            }
             onLiveEvent(event);
           }
         },
@@ -1824,7 +2008,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     run();
   }
 
-  function stopLiveStream() {
+  function stopLiveStream(detaching = false) {
+    syncEpoch.current++;
+    // Manual detach still needs the standalone history and active-chat checks.
+    finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
+    setRelaySessionMissing(false);
+    setRelayWaiting(false);
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
     if (reconnectTimerRef.current !== null) {
@@ -1857,7 +2046,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         startLiveStream();
       }
     }, 15000);
-    return () => clearInterval(id);
+    const resume = () => {
+      if (!hasRelayPairing() || !liveAbortRef.current) return;
+      if (reconnectTimerRef.current !== null || Date.now() - lastLiveActivityRef.current > 45000) {
+        startLiveStream();
+      }
+    };
+    const visible = () => { if (document.visibilityState === 'visible') resume(); };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', visible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sync]);
 
@@ -1896,6 +2098,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         loaded.push({
           role: 'user',
           sourceSeq: msg.source_seq,
+          turnId: msg.turn_id,
           specPinned: msg.task_spec_pinned,
           parts: [{ kind: 'text', text: displayUser.text }],
           images: displayUser.images,
@@ -2065,12 +2268,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       setLoopSampledAt(Date.now());
       setLoopProgress(e.loop_progress ?? null);
       liveSessionIdRef.current = e.session_id || null;
+      setTerminalView(e.terminal ?? null);
       // Historical timestamps come from the daemon's native transcript projection.
       // Older sessions may not have transcript records; leave those timestamps absent
       // instead of relabelling the whole conversation with the reconnect wall clock.
       const isNewSession = activeIdRef.current !== e.session_id;
       if (e.session_id) {
-        if (isNewSession) sessionGenerationRef.current += 1;
+        if (isNewSession) {
+          sessionGenerationRef.current += 1;
+          setCompactCommand(false);
+        }
         activeIdRef.current = e.session_id;
         loadedForRef.current = e.session_id;
       }
@@ -2107,6 +2314,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       liveLifecycleRef.current = lifecycle.state;
       const restored = restoreLiveSnapshot(loaded);
       setMessages(restored.messages.length > 0 ? restored.messages : []);
+      // A reconnect can replace the transcript even for the same session.
+      // Its snapshot cannot confirm that the last turn is still interrupted.
+      setCancelledTurn(null);
       setBusy(restored.running);
       if (queueDisposition.discardQueued) {
         setQueued([]);
@@ -2198,6 +2408,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     // 重启 SSE 连接以取得新会话的 authoritative snapshot 和 replay window。
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
+      setLiveQueue([]);
+      // Moving the runtime to another session withdraws its queue, and the
+      // answers for the session left behind may never reach this view: what
+      // this tab queued comes back to the composer here. Handed over, the
+      // session keeps its runtime and the queue runs on there.
+      if (e.handed_over) ownQueued.leave();
+      else {
+        withdrawnRef.current.push(...ownQueued.takeAll(
+          new Set(liveQueueRef.current.map((item) => item.client_input_id)),
+          liveSessionIdRef.current,
+        ));
+        flushWithdrawn();
+      }
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
@@ -2229,6 +2452,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         setSearchOpen(false);
         setTokens(null);
         resetSummaryCount();
+        setCompactCommand(false);
         setCompacting(false);
         setTurnStats(null);
         setHistoryHint(null);
@@ -2269,6 +2493,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         });
         liveLifecycleRef.current = lifecycle.state;
         setBusy(lifecycle.state.running);
+        // A message this tab queued was taken by a turn: no longer ours to hand back.
+        if (e.client_input_id) ownQueued.delete(e.client_input_id);
         // Dedup THIS tab's own echo: we already optimistically appended it on send
         // (leaving the landing page instantly). Consume the marker and skip the
         // re-append; a peer's message still falls through and renders.
@@ -2356,6 +2582,25 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         }
         break;
       }
+      case 'queue_changed': {
+        setLiveQueue(e.items);
+        // Deleted, here or in another tab: never answered, so not ours to
+        // hand back any more.
+        for (const id of e.removed ?? []) ownQueued.delete(id);
+        // The runtime lists the queue after answering every withdrawal.
+        flushWithdrawn();
+        break;
+      }
+      case 'queue_withdrawn': {
+        // The turn before it did not finish by itself: back to the composer,
+        // never run. Only this tab's own; the tab that queued it restores it,
+        // with the words and pictures the runtime held.
+        if (!ownQueued.has(e.client_input_id)) break;
+        // A runtime left and come back to remembers the words, not the pictures.
+        const own = ownQueued.take(e.client_input_id);
+        withdrawnRef.current.push({ text: e.text, images: e.images.length ? e.images : own?.images ?? [] });
+        break;
+      }
       case 'steered': {
         setPendingSteers((pending) => acknowledgeLiveSteers(
           pending,
@@ -2419,7 +2664,39 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   // ── Sync toggle: start / stop the live stream ──
+  /** Bring the terminal to the session shown here, which so far runs beside it. */
+  function takeTerminalAlong() {
+    const sid = activeIdRef.current;
+    if (!sid) return;
+    const epoch = syncEpoch.current;
+    const generation = sessionGenerationRef.current;
+    const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
+    postLiveSwitchSession(sid, 'now')
+      .then((result) => {
+        if (!current()) return;
+        if (result.ok && result.forkedFrom && result.sessionId) {
+          noticeAfterSwitchRef.current = { sessionId: result.sessionId, text: t('sync.sessionForked') };
+          setSessionSwitchNotice(noticeAfterSwitchRef.current.text);
+          onSessionId(result.sessionId);
+        } else if (!result.ok) {
+          setSessionSwitchNotice(result.activeTurn ? t('sync.followBusy') : t('sync.switchFailed', { error: result.error ?? '' }));
+        }
+        // The runtime this page streamed from was handed over — and may be gone
+        // even when the terminal then refused to move.
+        startLiveStream();
+      })
+      .catch((error) => {
+        if (!current()) return;
+        // The reply was lost, not necessarily the move: the snapshot tells.
+        if (relayUnavailable(error)) setRelayWaiting(true);
+        else setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
+        startLiveStream();
+      });
+  }
+
   function toggleSync() {
+    if (compactingRef.current || compactCommandRef.current) return;
+    if (sync && terminalView === 'beside') { takeTerminalAlong(); return; }
     setSync((prev) => {
       const next = !prev;
       if (next) {
@@ -2446,8 +2723,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // 重新开启同步：先让已绑定的 Coding Runtime 恢复当前会话，再读取 live hub 快照。
         const sid = activeIdRef.current;
         if (sid) {
-          postLiveSwitchSession(sid)
+          const epoch = syncEpoch.current;
+          const generation = sessionGenerationRef.current;
+          const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
+          postLiveSwitchSession(sid, 'now')
             .then((result) => {
+              if (!current()) return;
               if (!result.ok) {
                 if (result.activeTurn) {
                   setSync(false);
@@ -2466,6 +2747,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
               startLiveStream();
             })
             .catch((error) => {
+              if (!current()) return;
+              if (relayUnavailable(error)) {
+                setRelayWaiting(true);
+                startLiveStream();
+                return;
+              }
               setSync(false);
               setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
               reportFailure(t('sync.switchFailed', { error: String(error) }));
@@ -2474,7 +2761,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           startLiveStream();
         }
       } else {
-        stopLiveStream();
+        stopLiveStream(true);
       }
       return next;
     });
@@ -2535,9 +2822,165 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     pushCommandNotice(text);
   }
 
+  /** `/chat` queue after a turn that did not finish by itself: the words go
+   *  back to the composer (issue #1909), never run and never dropped. */
+  function returnQueued() {
+    const pending = queuedRef.current;
+    if (pending.length === 0) return;
+    setQueued([]);
+    restoreDraft(
+      pending.map((item) => item.text).join('\n'),
+      pending.flatMap((item) => item.images ?? []),
+    );
+  }
+
+  /** Put the queued messages the runtime handed back into the composer at
+   *  once, in the order they were queued. */
+  function flushWithdrawn() {
+    const back = withdrawnRef.current;
+    if (back.length === 0) return;
+    withdrawnRef.current = [];
+    const restored = back.map((item) => item.text).join('\n');
+    setInput((current) => {
+      const next = handBackDraft(current, handedBackHeadRef.current, restored);
+      handedBackHeadRef.current = next.head;
+      return next.input;
+    });
+    restoreImages(back.flatMap((item) => item.images));
+    pushCommandNotice(t('chat.queueReturned'));
+  }
+
+  /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
+  async function queueLive(text: string, images: ImageData[]) {
+    const id = 'web-' + randomId();
+    ownQueued.set(id, text, images, activeIdRef.current);
+    setQueueSending((count) => count + 1);
+    setLiveQueue((items) => items.some((item) => item.client_input_id === id)
+      ? items
+      : [...items, { client_input_id: id, text, images: images.length }]);
+    const requestGeneration = sessionGenerationRef.current;
+    try {
+      const receipt = await postLiveQueue(
+        text,
+        images.length ? images : undefined,
+        provider ?? undefined,
+        activeIdRef.current,
+        id,
+      );
+      if (receipt.disposition !== 'queued') {
+        // Nothing to wait for any more: it went out now, echoed by the server
+        // like any message. A turn of its own is past handing back; a steer
+        // into a turn another send opened first is not until the model takes
+        // it (its echo), so its words stay ours until then.
+        if (receipt.disposition === 'started') ownQueued.delete(id);
+        setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      }
+    } catch (error) {
+      ownQueued.delete(id);
+      if (requestGeneration !== sessionGenerationRef.current) return;
+      setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      if (error instanceof ApiCallError && error.status === 413) {
+        showOversizedDraft(text, images);
+        return;
+      }
+      if (error instanceof RelayRejectedError) {
+        restoreRelayDraft(text, images, error);
+        return;
+      }
+      if (relayUnavailable(error)) {
+        restoreUncertainDraft(text, images);
+        return;
+      }
+      if (restoreRejectedImage(error, text, images)) return;
+      restoreDraft(text, images);
+      reportFailure(t('chat.connError', { msg: String(error) }));
+    } finally {
+      setQueueSending((count) => count - 1);
+    }
+  }
+
+  async function actOnLiveQueued(id: string, action: 'steer' | 'remove') {
+    try {
+      const applied = await postLiveQueueAction(id, action, liveSessionIdRef.current);
+      if (applied && action === 'remove') {
+        ownQueued.delete(id);
+        setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      }
+    } catch (error) {
+      pushCommandNotice(t('chat.queueActionFailed', { msg: String(error) }));
+    }
+  }
+
+  // Only bridge explicit re-pairing in this tab. A new route, a different
+  // session, or an editor with new content always requires a manual choice.
+  const [previousDraft, setPreviousDraft] = useState(() => hasRelayPairing() ? takeRelayDraft() : null);
+  const [routeTag, setRouteTag] = useState<string | null>(null);
+  useEffect(() => {
+    if (hasRelayPairing()) void relayRouteTag().then(setRouteTag);
+  }, []);
+  useLayoutEffect(() => {
+    if (!hasRelayPairing()) return;
+    const save = (event: Event) => {
+      const owned = (!input || draft.owner === sessionId) && attachments.every(item => item.owner === sessionId);
+      const value = input || pendingImages.length ? {
+        text: input, images: pendingImages, routeTag, session: owned ? sessionId : null,
+        uncertain: attachError === t('sync.deliveryUnknown'),
+      } : previousDraft;
+      if (value && !saveRelayDraft(value) && !window.confirm(t('sync.discardConfirm'))) event.preventDefault();
+    };
+    window.addEventListener(BEFORE_REPAIR, save);
+    return () => window.removeEventListener(BEFORE_REPAIR, save);
+  }, [draft, attachments, sessionId, previousDraft, routeTag, attachError, t]);
+  function recoverPreviousDraft() {
+    if (!previousDraft) return;
+    restoreDraft(previousDraft.text, previousDraft.images);
+    if (previousDraft.uncertain) setAttachError(t('sync.deliveryUnknown'));
+    setPreviousDraft(null);
+  }
+  useEffect(() => {
+    if (!previousDraft || !routeTag || restoring || (sync && !liveSnapshotReady)) return;
+    if (sessionId && previousDraft.session === sessionId && previousDraft.routeTag === routeTag
+        && !input && !attachments.length) recoverPreviousDraft();
+  }, [previousDraft, routeTag, restoring, sync, liveSnapshotReady, sessionId, input, attachments]);
+
   function restoreDraft(text: string, images: ImageData[]) {
     setInput((current) => [text, current].filter(Boolean).join('\n'));
     restoreImages(images);
+  }
+
+  // The daemon rejects these before a turn or queue entry exists. Keep the
+  // picture with the original words, even if a new draft is already in progress.
+  function restoreRejectedImage(error: unknown, text: string, images: ImageData[]) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!images.length || !message.startsWith(IMAGE_REJECTED)) return false;
+    restoreDraft(text, images);
+    const reason = message.slice(IMAGE_REJECTED.length);
+    if (reason === 'no vision model configured') {
+      setAttachError(t('attach.visionRequired'));
+    } else {
+      setAttachError(t('attach.visionFailed', { reason }));
+    }
+    return true;
+  }
+
+  function restoreUncertainDraft(text: string, images: ImageData[]) {
+    restoreDraft(text, images);
+    setAttachError(t('sync.deliveryUnknown'));
+  }
+
+  function restoreRelayDraft(text: string, images: ImageData[], error: RelayRejectedError) {
+    restoreDraft(text, images);
+    if (error.code === 'daemon_busy') {
+      setAttachError(t('sync.relayBusy'));
+      return;
+    }
+    setAttachError(t('sync.relayNotSent'));
+    // A half-open SSE subscription can look connected after a laptop wakes.
+    // Reuse the existing reconnect loop, including its generation fence.
+    if (sync && reconnectTimerRef.current === null) {
+      setRelayWaiting(true);
+      startLiveStream();
+    }
   }
 
   function showOversizedDraft(text: string, images: ImageData[]) {
@@ -2605,7 +3048,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     void (async () => {
       const beforeEffort = knownEffort !== undefined ? knownEffort
         : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null);
+      // Sync mode: this tab's own session, so the mode never lands on another
+      // conversation — the terminal's included — that happens to be the live view.
       const result = await postModeSelection(m, {independent:!sync, previous_mode:beforeMode, running:busyRef.current,
+        ...(sync && activeIdRef.current ? {session_id:activeIdRef.current} : {}),
         ...(selectedBefore?{current_model:{model:selectedBefore,reasoning_effort:beforeEffort}}:{}),
         ...(prePlanModel.current?{return_model:prePlanModel.current}:{})});
       return {result,beforeEffort};
@@ -2856,32 +3302,29 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           return;
         }
 
+        const commandGeneration = sessionGenerationRef.current;
         const SESSION_MUTATING = new Set(['undo', 'compact']);
         if (SESSION_MUTATING.has(command)) {
           if (busyRef.current) { pushCommandNotice(t('cmd.session.busy')); return; }
           if (sync) {
-            // sync 模式：compact 派发到共享实时运行时（结果经 /live 的 Warning 事件
-            // 渲染压缩标记）；undo 暂无实时路径，维持拒绝。
             if (command === 'compact') {
-              // Keep a handle on the pending notice so a failed dispatch can retract
-              // it — otherwise a stale "Compacting…" line lingers next to the error.
-              const pendingNote: Message = {
-                role: 'system',
-                parts: [{ kind: 'notice', text: t('cmd.compact.pending') }],
-                ts: Date.now(),
-              };
-              setMessages((prev) => [...prev, pendingNote]);
-              // Gate sendMessage while the dispatch is in flight, mirroring the
-              // non-sync path (compactingRef guards the submit handler).
-              compactingRef.current = true;
+              const target = liveSessionIdRef.current;
+              if (!target || target !== activeIdRef.current) {
+                pushCommandNotice(t('cmd.compact.syncNoRuntime'));
+                return;
+              }
+              setCompactCommand(true);
               try {
-                const { accepted } = await postLiveCompact();
-                if (!accepted) pushCommandNotice(t('cmd.compact.syncNoRuntime'));
+                const { accepted } = await postLiveCompact(target);
+                if (!accepted && commandGeneration === sessionGenerationRef.current) {
+                  pushCommandNotice(t('cmd.compact.syncNoRuntime'));
+                }
               } catch (e) {
-                setMessages((prev) => prev.filter((m) => m !== pendingNote));
-                pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+                if (commandGeneration === sessionGenerationRef.current) {
+                  pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+                }
               } finally {
-                compactingRef.current = false;
+                if (commandGeneration === sessionGenerationRef.current) setCompactCommand(false);
               }
               return;
             }
@@ -2889,9 +3332,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             return;
           }
         }
-        if (command === 'compact') pushCommandNotice(t('cmd.compact.pending'));
         const isCompact = command === 'compact';
-        if (isCompact) compactingRef.current = true;
+        if (isCompact) setCompactCommand(true);
         try {
           let res: CommandResult;
           try {
@@ -2904,9 +3346,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
               provider: provider ?? undefined,
             });
           } catch (e) {
+            if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
             pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
             return;
           }
+          if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
           if (res.kind === 'error') { pushCommandNotice(res.message); return; }
           if (res.kind === 'undo') {
             if (res.undone > 0 && sessionId) await reloadSessionTranscript(sessionId);
@@ -2926,9 +3370,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           if (res.kind === 'compact') {
             if (res.applied) {
               if (sessionId) await reloadSessionTranscript(sessionId);
+              if (commandGeneration !== sessionGenerationRef.current) return;
               pushCommandNotice(res.diagnostic ?? t('cmd.compact.done', { n: res.removed_messages, before: res.before_tokens, after: res.after_tokens }));
             } else {
-              pushCommandNotice(res.diagnostic ?? t('cmd.compact.none'));
+              pushCommandNotice(res.diagnostic ?? t(res.stopped ? 'cmd.compact.stopped' : 'cmd.compact.none'));
             }
             return;
           }
@@ -2962,7 +3407,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             return;
           }
         } finally {
-          if (isCompact) compactingRef.current = false;
+          if (isCompact && commandGeneration === sessionGenerationRef.current) setCompactCommand(false);
         }
       },
       t,
@@ -3052,7 +3497,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     if (event.type !== 'text') streamTextRef.current?.flush();
     switch (event.type) {
       case 'context_compacting':
-        setCompacting(event.active);
+        setCompacting(event.active, event.elapsed_ms, event.utilization);
+        if (event.stopped) pushCommandNotice(t('cmd.compact.stopped'));
         if (event.diagnostic) pushCommandNotice(event.diagnostic);
         break;
       case 'context_summary':
@@ -3081,15 +3527,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         break;
 
       case 'text':
+        setModelPhase('replying');
         streamTextRef.current?.push(event.content);
         break;
 
       case 'reasoning':
+        setModelPhase('waiting');
         // 推理内容不渲染（沿用既有行为）；三点 loading 覆盖整个回合，
         // 推理事件不再切换闪烁光标。
         break;
 
       case 'tool_start': {
+        setModelPhase('waiting');
         const argsStr = formatArgs(event.arguments);
         if (isTodoTool(event.name)) {
           pendingTodoCallsRef.current.set(event.id, { name: event.name, args: argsStr });
@@ -3191,7 +3640,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           // An abnormal terminal preserves the partial transcript, but queued
           // input was composed under the assumption that this turn succeeded.
           // Never execute it automatically after an incomplete turn.
-          setQueued([]);
+          returnQueued();
           pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
         }
         transitionChatRecovery({ type: 'authoritative_terminal' });
@@ -3221,7 +3670,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         finishTodoTurn();
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
-        setQueued([]); // 用户中止：丢弃排队消息（对齐 VSCode 插件）
+        returnQueued(); // 用户中止：排队消息退回输入框，不自动发送
         onPermissionResolved?.(null);
         setUserInputReq(null);
         finishTurnNotification({
@@ -3244,7 +3693,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         );
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
-        setQueued([]); // 出错：丢弃排队消息
+        returnQueued(); // 出错：排队消息退回输入框
         onPermissionResolved?.(null);
         setUserInputReq(null);
         finishTurnNotification({
@@ -3255,6 +3704,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         break;
 
       case 'provider_retry':
+        setModelPhase('retrying');
         // Presentation only: the server retains ownership of retries and termination.
         setMessages(prev => {
           const last = prev[prev.length - 1];
@@ -3465,10 +3915,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         }
       } catch (error) {
         if (requestGeneration !== sessionGenerationRef.current) return false;
-        // Roll back the optimistic append — the send never reached the server.
+        // The HTTP response may be lost even after an authoritative SSE echo.
         const echoIndex = pendingSelfEchoRef.current.findIndex(
           (pending) => pending.id === pendingSteer.id,
         );
+        if (echoIndex < 0 && relayUnavailable(error)) {
+          setPendingSteers(pending => pending.filter(item => item.id !== pendingSteer.id));
+          return true;
+        }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
         setMessages((prev) => prev.filter((message) => message.pendingSteerId !== pendingSteer.id));
         setPendingSteers((pending) => pending.filter((item) => item.id !== pendingSteer.id));
@@ -3481,6 +3935,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           showOversizedDraft(text, images);
           return false;
         }
+        if (error instanceof RelayRejectedError) {
+          restoreRelayDraft(text, images, error);
+          return false;
+        }
+        if (relayUnavailable(error)) {
+          returnQueued();
+          restoreUncertainDraft(text, images);
+          return false;
+        }
+        if (restoreRejectedImage(error, text, images)) return false;
         if (steering) restoreDraft(text, images);
         setQueued([]);
         reportFailure(t('chat.connError', { msg: String(error) }));
@@ -3516,6 +3980,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     requestIdRef.current = requestId;
     const requestGeneration = sessionGenerationRef.current;
     let keepStopAlias = false;
+    let started = false;
+    let imageRejected = false;
     const requestedSessionId = sessionId;
 
     try {
@@ -3542,7 +4008,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
               controller.signal.aborted,
             )
           ) {
-            if (event.type === 'turn_started') onAccepted?.();
+            if (event.type === 'turn_started') {
+              started = true;
+              onAccepted?.();
+            }
+            if (!started && !imageRejected && event.type === 'error' && images.length &&
+                event.message.startsWith(IMAGE_REJECTED)) {
+              imageRejected = true;
+              setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+              transitionChatRecovery({ type: 'authoritative_terminal' });
+              setBusy(false);
+              notificationTurnActiveRef.current = false;
+              turnStartedAtRef.current = null;
+              returnQueued();
+              restoreRejectedImage(event.message, text, images);
+              return;
+            }
             handleEvent(event);
           }
         },
@@ -3557,6 +4038,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         controller.signal.aborted,
       );
       const aborted = err instanceof Error && err.name === 'AbortError';
+      if (stillCurrent && !started && err instanceof RelayRejectedError) {
+        setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+        setBusy(false);
+        notificationTurnActiveRef.current = false;
+        turnStartedAtRef.current = null;
+        returnQueued();
+        restoreRelayDraft(text, images, err);
+        return false;
+      }
       if (stillCurrent && err instanceof ApiCallError && err.status === 413) {
         setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
         setBusy(false);
@@ -3591,7 +4081,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       if (stillCurrent) {
         setBusy(false);
-        setQueued([]); // 连接错误：与 stopped/error 一致，丢弃排队消息
+        returnQueued(); // 连接错误：与 stopped/error 一致，排队消息退回输入框
+        if (!aborted && !started && relayUnavailable(err)) restoreUncertainDraft(text, images);
         // 中止/连接错误时流被掐断，不会再有 done/stopped 事件 → 兜底清掉审批卡片，
         // 否则点「停止」时若正挂着审批卡片，它会一直残留。
         onPermissionResolved?.(null);
@@ -3604,14 +4095,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       // buffered text can never surface in another conversation.
       if (sessionGenerationRef.current === requestGeneration) streamTextRef.current?.flush();
       else streamTextRef.current?.discard();
-      if (abortRef.current === controller) abortRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setCompacting(false);
+      }
       if (
         requestIdRef.current === requestId &&
         sessionGenerationRef.current === requestGeneration &&
         !keepStopAlias
       ) requestIdRef.current = null;
     }
-    return !keepStopAlias;
+    return !keepStopAlias && !imageRejected;
   }
 
   function sendMessage() {
@@ -3620,6 +4114,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
+    if ((sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -3631,7 +4126,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       if (parsed && slashCommandMap.has(parsed.name)) {
         // Preserve the existing command gate: this fix only makes ordinary
         // prompts queueable while a turn is active.
-        if (modeState.pendingMode || compactingRef.current) return;
+        if (modeState.pendingMode || heldByCompaction()) return;
         setInput('');
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
         setSlashOpen(false);
@@ -3658,7 +4153,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       const ids = sessionAttachmentIds(attachments, sessionId);
       if (!ids) { pushCommandNotice(t('chat.recoveryBlocked')); return; }
-      if (modeState.pendingMode || compactingRef.current) return;
+      if (modeState.pendingMode || heldByCompaction()) return;
       const generation = sessionGenerationRef.current;
       const show = (message: string) => {
         if (syncRef.current === sync && renderedSessionIdRef.current === sessionId && sessionGenerationRef.current === generation && message) pushCommandNotice(message);
@@ -3728,14 +4223,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       busyRef.current,
       syncRef.current,
       Boolean(modeState.pendingMode),
-      compactingRef.current,
+      compactCommandRef.current || compactingRef.current,
     );
-    if (disposition === 'blocked') return;
-
-    if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
-      pushCommandNotice(t('chat.recoveryBlocked'));
-      return;
-    }
+    if (disposition === 'blocked') { heldByCompaction(); return; }
 
     // 清空输入框（无论立即发送还是排队）。
     setInput('');
@@ -3747,6 +4237,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
     // Read the synchronous projection, not the render closure: an SSE state
     // transition and a click/Enter can land before Preact commits a frame.
+    if (disposition === 'live-queue') {
+      void queueLive(text, images);
+      return;
+    }
     if (disposition === 'queue') {
       setQueued((q) => [
         ...q,
@@ -3777,7 +4271,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   useEffect(() => {
     if (
       busy ||
-      queued.length === 0 ||
+      relayWaiting || compacting || queued.length === 0 ||
       modeState.pendingMode ||
       !chatRecoveryPolicy(chatRecoveryRef.current).allowQueueDrain
     ) return;
@@ -3786,7 +4280,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     void deliver(next.text, next.images ?? [], next.approvalMode);
     // deliver 为组件内函数声明，闭包始终取最新渲染值；仅以 busy/queued 触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, queued, modeState.pendingMode, chatRecovery]);
+  }, [busy, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
 
   function handleKeyDown(e: KeyboardEvent) {
     // Safari/WebKit and a few desktop IMEs can report keyCode=229 while
@@ -3915,7 +4409,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const stillCurrent = () => stopGeneration === sessionGenerationRef.current
       && (requestAlias === null || requestIdRef.current === requestAlias);
     try {
-      if (requestAlias) {
+      if (!sync && compactCommandRef.current && activeIdRef.current) {
+        // `/command` answers that it was stopped, which releases the composer.
+        await stopChat(activeIdRef.current);
+      } else if (requestAlias) {
         const detached = abortRef.current === null;
         const stopSession = activeIdRef.current;
         await stopChat(requestAlias);
@@ -4469,6 +4966,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
   const matchRefs = useRef<Record<number, HTMLElement | null>>({});
   const navigationScope = `${activeSession?.project_hash ?? ''}/${sessionId ?? ''}`;
+  // Share the rail's existing transcript read, including after undo or resume.
+  const [recorded, setRecorded] = useState<{ scope: string; turns: TranscriptTurn[] }>();
+  const fileChanges = useMemo(() => filesByAssistantIndex(messages,
+    recorded?.scope === navigationScope ? recorded.turns : []), [messages, recorded, navigationScope]);
   // Live and resumed messages carry provider call IDs. The daemon can resolve
   // one unambiguous ID back to the exact journal turn, including after compaction.
   const turnTailAnchors = useMemo(() => {
@@ -4720,10 +5221,29 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // session is still unknown, there is no stop button to press: offering one
   // that cannot say what it would stop is worse than offering none.
   const stopSessionId = liveSessionIdRef.current;
+  const discovering = chatRecovery === 'checking' || chatRecovery === 'discovery_failed';
+  const waitingForConnection = (sync && relayWaiting) || discovering;
+  const sendReady = recoveryPolicy.allowSend && !waitingForConnection;
   const canStop = (sync
     ? Boolean(stopSessionId)
     : true) &&
-    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+    (busy || (recoveryPolicy.allowStop && !discovering) || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+  // A `/compact` between turns has no turn to stop, only itself: the live
+  // runtime's when sharing, this window's own `/command` otherwise.
+  const canStopCompaction = !canStop && (sync
+    ? Boolean(stopSessionId) && runtimeCompression !== null
+    : Boolean(sessionId) && commandSince !== null);
+  const canContinue = !awaitingConversation && cancelledTurn && cancelledTurn.session === sessionId
+    && cancelledTurn.generation === sessionGenerationRef.current && cancelledTurn.sync === sync
+    && (!sync || stopSessionId === sessionId) && !busy && !canStop && sendReady
+    && !input.trim() && !attachments.length && !(sync ? liveQueue : queued).length;
+  function continueTurn() {
+    // A new SSE turn or a session switch may precede the next render.
+    if (!canContinue || syncRef.current !== sync || busyRef.current || compactCommandRef.current || compactingRef.current || modeState.pendingMode
+      || cancelledTurn.generation !== sessionGenerationRef.current || activeIdRef.current !== sessionId
+      || (sync && liveSessionIdRef.current !== sessionId)) return;
+    void deliver(t('chat.continuePrompt'), []);
+  }
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()
@@ -4763,7 +5283,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+      {sync ? (
+        <QueuedCards
+          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
+          onSteer={(id) => void actOnLiveQueued(id, 'steer')}
+          onRemove={(id) => void actOnLiveQueued(id, 'remove')}
+        />
+      ) : (
+        <QueuedCards
+          items={queued.map((item) => ({ id: String(item.id), text: item.text, images: item.images?.length ?? 0 }))}
+          onRemove={(id) => setQueued((arr) => arr.filter((x) => String(x.id) !== id))}
+        />
+      )}
       {specPicker!==null&&sessionId&&createPortal(<TaskSpecifications key={sessionId} sessionId={sessionId} running={busy} initial={specPicker} onChanged={updateSpecState} onClose={()=>setSpecPicker(null)}/>,document.body)}
       {/* 宿主没有识别器才走到这里：录音交给本地插件或模型 API，而不是假装在听。 */}
       {voiceChoices && createPortal(
@@ -4776,6 +5308,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         />,
         document.body,
       )}
+      {previousDraft && <div class="input-attach-error" role="status">
+        <span>{t('sync.previousDraft')}</span>
+        <button type="button" class="btn-auth-retry" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
+        <button type="button" class="btn-auth-retry" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
+      </div>}
       {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
       {attachError && (
         <div class="input-attach-error" role="alert">
@@ -4897,11 +5434,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             onAddImages={addImageFiles}
           />
           <button
-            class={'btn-sync' + (sync ? ' active' : '')}
+            class={'btn-sync' + (synced ? ' active' : '')}
+            disabled={compacting}
             onClick={toggleSync}
-            title={sync ? t('sync.on') : t('sync.off')}
+            title={terminalView === 'here' ? t('sync.follows') : terminalView === 'beside' ? t('sync.beside') : synced ? t('sync.on') : t('sync.off')}
             aria-label={t('sync.toggle')}
-            aria-pressed={sync}
+            aria-pressed={synced}
           >
             {/* lucide `arrow-left-right` — matches the pencil design's sync icon. */}
             <svg
@@ -4921,8 +5459,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
               <path d="M20 17H4" />
             </svg>
           </button>
+          {waitingForConnection ? (
+            <ConnectionStatus key={sessionId ?? ''} missing={relayWaiting && relaySessionMissing}
+              retry={sync && relayWaiting ? startLiveStream
+                : chatRecovery === 'discovery_failed' ? () => retryDiscovery.current?.() : undefined} />
+          ) : !recoveryPolicy.allowSend && (
+            <span class="connection-status" role="status"
+              title={t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}>
+              {t(chatRecovery === 'detached_active' ? 'chat.backgroundActive' : 'chat.statusUnknown')}
+            </span>
+          )}
           <span class="footer-spacer" />
-          {tokens && (
+          {sendReady && tokens && (
             <span class="footer-tokens">
               {(tokens.total / 1000).toFixed(1)}k tokens
             </span>
@@ -4986,15 +5534,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             onDefaultChange={followDefaultProvider}
           />
           <div class="input-turn-controls">
-            {canStop ? (
+            {canStop || canStopCompaction ? (
               <>
                 {/* /live folds this into the active turn; /chat queues it for the next turn. */}
-                {recoveryPolicy.allowSend && (input.trim() || pendingImages.length > 0) && (
+                {sendReady && (input.trim() || pendingImages.length > 0) && (
                   <button
                     class="btn-send"
                     onClick={sendMessage}
-                    title={sync ? t('chat.steer') : t('chat.queue')}
-                    aria-label={sync ? t('chat.steer') : t('chat.queue')}
+                    disabled={canStopCompaction}
+                    title={t(canStop ? 'chat.queue' : 'chat.send')}
+                    aria-label={t(canStop ? 'chat.queue' : 'chat.send')}
                   >
                     ↑
                   </button>
@@ -5007,13 +5556,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                   <span class="stop-square" />
                 </button>
               </>
+            ) : canContinue ? (
+              <button class="btn-send" onClick={continueTurn}
+                disabled={Boolean(modeState.pendingMode) || compacting}
+                title={t('chat.continueTurn')} aria-label={t('chat.continueTurn')}>
+                <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+                  <path fill="currentColor" d="M5 2.5v13L16 9z" />
+                </svg>
+              </button>
             ) : (
               <button
                 class="btn-send"
                 onClick={sendMessage}
-                disabled={!recoveryPolicy.allowSend || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
-                title={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
-                aria-label={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
+                disabled={compacting || !sendReady || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
+                title={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
+                aria-label={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
               >
                 ↑
               </button>
@@ -5136,7 +5693,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       onClose={() => setPolicyIntervention(null)}
       onResolve={async (action) => {
         if (sync) {
-          await postLivePolicyInterventionResolution(policyIntervention.intervention_id, action);
+          await postLivePolicyInterventionResolution(
+            policyIntervention.intervention_id,
+            action,
+            activeIdRef.current,
+          );
         }
         pushCommandNotice(t(
           action === 'complete_externally'
@@ -5159,6 +5720,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     ?? menuPermissionCard
     ?? chatPermissionCard
     ?? userInputCard;
+  const tail = messages[messages.length - 1];
+  const runningTool = busy && tail?.role === 'assistant'
+    ? tail.parts.find(part => part.kind === 'tool' && part.tool.status === 'pending') : undefined;
+  const activity = compression ? t('context.summarizing')
+    : !busy || blockingInteraction ? null
+    : runningTool?.kind === 'tool' ? t('chat.runningTool', { name: runningTool.tool.name })
+    : modelPhase === 'retrying' ? t('chat.retrying')
+    : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
+  const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
   const stopShortcutEligible = sync && busy && !blockingInteraction && !browseSession && !searchOpen && !slashOpen && !atOpen;
   useEffect(() => {
     if (!stopShortcutEligible || !sessionId) return;
@@ -5208,7 +5778,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     return () => cancelAnimationFrame(frame);
   }, [hasBlockingInteraction]);
 
-  useEffect(() => { onExecutionState?.(busy || hasBlockingInteraction); }, [busy, hasBlockingInteraction, onExecutionState]);
+  // Compressing counts as executing: rebinding to another session would cut it short.
+  const executing = busy || hasBlockingInteraction || compacting;
+  useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
+  const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
+    || (sync ? liveQueue : queued).length > 0;
+  // With a terminal embedded the turn keeps its runtime when this page moves on.
+  // So does a question the runtime asked: it is shown again on coming back.
+  // A goal, a loop, a compression and the queue are the runtime's and go on too.
+  // Anything only this page would lose holds it: another card, or something
+  // sent that the runtime has not taken up yet.
+  const runtimeAsks = hasBlockingInteraction && (blockingInteraction === livePermissionCard
+    || (blockingInteraction === userInputCard && userInputReq?.response_transport === 'live'));
+  const mayLeaveRunning = sync && terminalView !== null && (!hasBlockingInteraction || runtimeAsks)
+    && pendingSteers.length === 0 && queueSending === 0 && commandSince === null;
+  const terminalAsks = hasBlockingInteraction && terminalView === 'here';
+  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning, terminalAsks }); },
+    [sync, pendingWork, compacting, mayLeaveRunning, terminalAsks, onRuntimeState]);
 
   // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
   const quickChips: { label: string; insert: string }[] = [
@@ -5231,18 +5817,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
   if (browseSession) {
     const target = activeSession?.name || sessionId || '';
-    const localBusy = busy || hasBlockingInteraction;
     // Held by another runtime: only a copy can be continued here.
     const held = browseActivity ?? null;
+    const mayContinue = leavesRunning({ mayLeaveRunning, terminalAsks }, browseSession.in_terminal === true);
     const description = held === 'running' ? t('browse.heldRunning')
       : held === 'waiting' ? t('browse.heldWaiting')
       : held === 'open' ? t('browse.heldOpen')
-      : t(localBusy ? 'browse.background' : 'browse.ready', { name: target });
+      : t(mayContinue ? hasBlockingInteraction ? 'browse.leaveAsking' : 'browse.leaveRunning' : busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
-        live={held === 'running' || held === 'waiting'}
+        live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
         renderMessages={(raw, viewport, executing) => <BrowseMessagesView messages={sessionMessagesToDisplay(raw, false)}
-          sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
+          projectHash={browseSession.project_hash} sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
           activity={held === 'waiting' ? 'waiting' : held === 'running' ? 'running' : 'syncing'} />} />
       <div class="input-container session-browse-composer">
         <div class="session-browse-notice session-browse-card" role="status">
@@ -5255,9 +5841,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             {browseForkError && <span class="session-browse-description" role="alert">{browseForkError}</span>}
           </div>
           <div class="session-browse-actions">
-            <button class="session-browse-return" onClick={onReturnToBound}>{t(localBusy ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
-            {!localBusy && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
-            {!localBusy && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
+            <button class="session-browse-return" onClick={onReturnToBound}>{t(executing ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
+            {!executing && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
+            {(!executing || mayContinue) && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
           </div>
         </div>
       </div>
@@ -5270,6 +5856,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       <>
         <div class="chat-landing">
           <div class="landing-inner">
+            <FestiveBanner />
             <div class="landing-brand">
               {/* <span class="landing-brand-logo" aria-hidden="true">
                 <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
@@ -5280,6 +5867,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             </div>
             <div class="landing-tagline">{t('chat.greeting')}</div>
             <div class="landing-input">
+              {activityBar}
               {blockingInteraction ? (
                 <div class="interaction-dock-seat" ref={interactionSeat}></div>
               ) : (
@@ -5310,6 +5898,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
   return withInteraction(
     <>
+      <FestiveBanner compact />
       {/* Message timeline */}
       <div class="messages-container" data-conversation-session={sessionId ?? ''} data-conversation-region="chat" ref={scrollRef} onScroll={onTimelineScroll}
         onWheel={interactWithTimeline}
@@ -5440,7 +6029,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 lastIdx={lastIdx}
                 isLastInTurn={isLastInTurn}
                 copyText={() => copyAssistantTurn(origIdx)}
-                artifacts={turnArtifacts.get(origIdx) ?? []}
+                fileChanges={fileChanges.get(origIdx)} artifacts={turnArtifacts.get(origIdx) ?? []}
                 webSources={turnWebSources.get(origIdx)}
                 sessionId={sessionId}
                 cwd={cwd}
@@ -5456,33 +6045,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           });
         })()}
 
-        {historyDisplay.showLive && compacting && <div class="msg-notice context-summary-note" role="status">{t('context.summarizing')}</div>}
-
-        {/* 排队中的消息：执行中输入、待当前回合结束后自动发送，可点 × 撤回。 */}
-        {historyDisplay.showLive && queued.map((q) => (
-          <div
-            key={`q-${q.id}`}
-            class="user-message-wrapper queued"
-            role="status"
-            aria-label={t('chat.queued')}
-          >
-            <div class="user-message-bubble">
-              <MessageImages images={q.images} />
-              <div class="queued-head">
-                <span class="queued-tag">{t('chat.queued')}</span>
-                <button
-                  class="queued-remove"
-                  onClick={() => setQueued((arr) => arr.filter((x) => x.id !== q.id))}
-                  title={t('chat.removeQueued')}
-                  aria-label={t('chat.removeQueued')}
-                >
-                  ×
-                </button>
-              </div>
-              {displayImageMarkers(q.text, q.images)}
-            </div>
-          </div>
-        ))}
 
         {historyDisplay.showLive && pendingSteers.some((item) => item.confirmed) && (
           <div class="steer-pending-status" role="status">
@@ -5513,6 +6075,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         items={navTurns} activeIndex={activeNavIndex} activeHistoryTurn={atBottomRef.current ? null : activeHistoryTurn}
         projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined}
         sessionId={sessionId ?? undefined} streaming={busy}
+        onTranscript={turns => setRecorded({ scope: navigationScope, turns })}
         onNavigate={navigateTurn} onHistory={navigateHistoricalTurn} />
 
       {/* 浮动搜索框:默认隐藏,Cmd/Ctrl+F 呼出,Esc/× 关闭。仿浏览器 Find-in-page 样式:
@@ -5612,11 +6175,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         </div>
       )}
       <div class="input-container">
-        {(chatRecovery === 'terminal_unknown' || chatRecovery === 'detached_active') && (
-          <div class="chat-recovery-status" role="alert">
-            {t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}
-          </div>
-        )}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}
@@ -5639,6 +6197,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           <TodoProgressPanel items={todoPreview ?? todoItems} projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined} sessionId={sessionId ?? undefined} sourceRevision={todoSourceRevision} />
         )}
         <div class="input-wrap">
+          {activityBar}
           {blockingInteraction ? (
             <div class="interaction-dock-seat" ref={interactionSeat}></div>
           ) : (
@@ -5713,7 +6272,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
 }
 
 /** Display history with the live message components, without projecting runtime state. */
-function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, activity }: {
+function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, executing, activity }: {
+  projectHash: string;
   messages: Message[]; sessionId: string; cwd: string; viewport: () => HTMLElement | null;
   executing: boolean; activity: 'running' | 'waiting' | 'syncing';
 }) {
@@ -5721,6 +6281,15 @@ function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, act
   const [active, setActive] = useState(0);
   const refs = useRef<(HTMLElement | null)[]>([]);
   const turns = deriveTurnNavigation(messages);
+  const [records, setRecords] = useState<TranscriptTurn[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    getSessionTranscript(projectHash, sessionId, controller.signal, { index: true })
+      .then(result => { if (!controller.signal.aborted) setRecords(result.turns); })
+      .catch(() => { /* Older daemons may have no transcript. */ });
+    return () => controller.abort();
+  }, [projectHash, sessionId, executing]);
+  const fileChanges = filesByAssistantIndex(messages, records);
   const processes = turnProcesses(messages, executing);
   const current = browseActiveTurn(messages, executing);
   const ends = assistantTurnEndFlags(messages.map(message => message.role));
@@ -5774,7 +6343,7 @@ function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, act
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
             .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
-}} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
+}} fileChanges={fileChanges.get(index)} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
@@ -5857,14 +6426,14 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
@@ -5887,7 +6456,8 @@ function AssistantMessageView({
   busy,
   isLastInTurn,
   copyText,
-  artifacts,
+  artifacts: legacyArtifacts,
+  fileChanges,
   webSources,
   sessionId,
   cwd,
@@ -5904,6 +6474,7 @@ function AssistantMessageView({
   isLastInTurn: boolean;
   copyText: () => Promise<string>;
   artifacts: TurnArtifact[];
+  fileChanges?: TurnFiles;
   webSources?: WebSource[];
   sessionId: string | null;
   /** The working directory the turn ran in; relative artifacts resolve against it. */
@@ -5918,6 +6489,13 @@ function AssistantMessageView({
   const text = messageText(msg);
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
+  const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
+  const filesNote = !isLastInTurn || streaming ? null
+    : fileChanges?.status === 'unavailable' ? t('chat.filesUnavailable')
+    : fileChanges?.status === 'summarized' ? t('chat.filesSummarized', {
+      count: fileChanges.count, added: fileChanges.additions, removed: fileChanges.deletions, binary: fileChanges.binary,
+    })
+    : null;
   const sources = isLastInTurn && !streaming && !isError && webSources
     ? visibleWebSources(webSources, text)
     : [];
@@ -5979,7 +6557,7 @@ function AssistantMessageView({
   const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
     ? groups.hidden.has(part.tool.id) : part.kind === 'text' && !part.text.trim());
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
@@ -6020,6 +6598,7 @@ function AssistantMessageView({
           </ul>
         </section>
       )}
+      {filesNote && <div class="tool-progress">{filesNote}</div>}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}
@@ -6484,4 +7063,28 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
       )}
     </div>
   );
+}
+
+// Tick only this small readout, never the entire transcript.
+function ConversationActivity({ label, compression, hint }: {
+  label: string;
+  hint?: string;
+  compression: { since: number; utilization?: number } | null;
+}) {
+  const t = useT();
+  const [now, setNow] = useState(() => performance.now());
+  const since = compression?.since;
+  useEffect(() => {
+    if (since == null) return;
+    setNow(performance.now());
+    const timer = window.setInterval(() => setNow(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [since]);
+  const seconds = compression ? Math.max(0, Math.floor((now - compression.since) / 1000)) : 0;
+  return <><div class="conversation-activity">
+    <span role="status">{label}</span>
+    {compression?.utilization != null && <span>{t('context.pressure', { percent: Math.round(compression.utilization * 100) })}</span>}
+    {compression && <span role="timer">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>}
+  </div>
+  {hint && <div class="conversation-activity-hint" role="status">{hint}</div>}</>;
 }

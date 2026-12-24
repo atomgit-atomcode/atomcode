@@ -35,11 +35,13 @@ serde_json = "1"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 futures = "0.3"
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+# `world`, `process_utils` and `worktree_status` are compiled in every build
+# and touch the file system and child processes, so these are not optional.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "fs", "process"] }
 # `tools` capability: the `task` subagent tool names `CancellationToken` in a struct field
 # (the progress hook gates emits on the child's cancel). Already in-tree via kernel; opt-in
 # so a provider-only embedder skips it.
-tokio-util = { version = "0.7", optional = true }
+tokio-util = "0.7"
 # `provider` capability deps (HTTP + SSE). Optional so a downstream embedder that
 # only wants other capabilities does not pull in the TLS/HTTP stack.
 # `rustls-tls` (webpki base) — an INFALLIBLE base so `.build()` never hard-fails
@@ -71,7 +73,7 @@ httpdate = { version = "1", optional = true }
 hyper = { version = "1", optional = true }
 getrandom = { version = "0.2", optional = true }
 # Structured diagnostics shared by provider/setup and tools-only shell hosts.
-tracing = { version = "0.1", optional = true }
+tracing = "0.1"
 async-stream = { version = "0.3", optional = true }
 # `tools` capability deps. gitignore-aware file walking (grep/glob), regex (grep),
 # glob matching (glob). Optional so a provider-only embedder skips them.
@@ -87,6 +89,9 @@ similar = { workspace = true, optional = true }
 # Decode subprocess (bash) output that isn't UTF-8: CJK Windows consoles emit OEM
 # codepage bytes (GBK/CP936, Big5, …), which otherwise render as `◇◇◇` mojibake.
 encoding_rs = { version = "0.8", optional = true }
+# `read_file` inflates .docx/.xlsx/.pptx parts itself (see tools/office.rs). Already in
+# the tree via telemetry/daemon; default rust backend (miniz_oxide), no new crates.
+flate2 = { version = "1", optional = true }
 # Best-effort encoding detection for non-UTF-8 subprocess output on Unix and for
 # Windows codepages that are not covered by the explicit OEM mapping above.
 chardetng = { version = "0.1", optional = true }
@@ -156,15 +161,15 @@ zstd = { version = "0.13", optional = true }
 tar = { version = "0.4", optional = true }
 
 [features]
-dsh = ["dep:uuid", "dep:tracing", "dep:anyhow", "dep:tokio-util", "dep:fs-notify", "tokio/fs", "tokio/process", "tokio/io-util"]
+dsh = ["dep:uuid", "dep:anyhow", "dep:fs-notify", "tokio/fs", "tokio/process", "tokio/io-util"]
 default = ["provider", "tools"]
 
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level ATOMCODE_WIRE_DUMP.
-provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:tracing", "dep:fs2", "dep:hyper", "dep:socket2"]
+provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:tokio-util", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:tracing", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.
@@ -198,7 +203,7 @@ notify = ["dep:atomcode-config"]
 # One-time project setup/install (scan → seed config → atomic writes, file-locked).
 # Pulls the config leaf (i18n + Config) + the light serde/anyhow/sha2/chrono/thiserror/fs2
 # stack. Opt-in (NOT default) — only CLI/TUI hosts that run `atomcode setup` enable it.
-setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:tracing", "dep:zstd", "dep:tar"]
+setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:zstd", "dep:tar"]
 # Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
 # sha2/tempfile: the project trust store that decides which project skills run commands.
 skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile"]
@@ -226,8 +231,7 @@ mcp = [
     # `mcp.json` and `mcp_auth.toml` itself (encrypted, say) and hand them in.
     "dep:atomcode-config",
     "dep:anyhow", "dep:sha2", "dep:uuid", "dep:dirs", "dep:toml", "dep:tempfile",
-    "dep:image", "dep:tracing", "dep:tokio-util",
-    "dep:reqwest", "reqwest/blocking", "dep:url",
+    "dep:image", "dep:reqwest", "reqwest/blocking", "dep:url",
     "tokio/process", "tokio/io-util",
 ]
 # Session persistence + cross-session recall: two-tier on-disk store
@@ -242,7 +246,7 @@ instructions = ["dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []
-session = ["dep:same-file", "dep:tokio-util", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
+session = ["dep:same-file", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
 # User-driven persistent memory: the production memory.md store (global
 # $ATOMCODE_HOME/memory.md + per-project <root>/.atomcode/memory.md + machine-local
 # <root>/.atomcode/local/memory.md) and derived selection diagnostics.
@@ -302,11 +306,7 @@ zeroize = "1"
 # `Win32_System_JobObjects` (+ `Win32_System_Threading` for the IO_COUNTERS that
 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION embeds): the Bash tool assigns each shell
 # child to a kill-on-close Job Object so timeout/cancel reaps the WHOLE process tree.
-# WinSock supports bounded loopback probes with explicit connection-error readiness.
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
-# Preserve a Windows probe socket so SO_ERROR can disambiguate polling timeouts.
-# Already present in Cargo.lock through the HTTP stack; only the provider needs it.
-socket2 = { version = "0.6", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 # Windows SChannel backend for reqwest (dodges rustls-fingerprint RST on *.atomgit.com).
 reqwest = { version = "0.12", features = ["native-tls"], default-features = false, optional = true }
 

@@ -36,6 +36,65 @@ use super::manager::{
 };
 use super::transcript::TurnRecord;
 
+/// The checkpoint observation for a single turn. An empty measured diff is
+/// distinct from an unavailable capture and from an old log with no fact.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnFiles {
+    Measured {
+        files: Vec<super::FileChangeSummary>,
+    },
+    /// Measured, but the list was too long to keep in the log.
+    Summarized(super::rewind::RewindTotals),
+    Unavailable,
+}
+
+/// The largest file list one turn may leave in the log, roughly 2,500 paths.
+/// The log is append-only and capped, so a repository that tracks its build
+/// output would otherwise spend megabytes of it on every turn.
+const MAX_TURN_FILES_BYTES: usize = 256 * 1024;
+
+impl TurnFiles {
+    const NS: &'static str = "atomcode.workspace";
+    const KIND: &'static str = "turn.files.v1";
+
+    pub fn into_event(self, session: &str, turn: u64) -> SessionEvent {
+        let kept = match self {
+            Self::Measured { files }
+                if serde_json::to_vec(&files)
+                    .map_or(true, |bytes| bytes.len() > MAX_TURN_FILES_BYTES) =>
+            {
+                Self::Summarized(super::rewind::RewindTotals::from_files(&files))
+            }
+            other => other,
+        };
+        let data = serde_json::json!(kept);
+        SessionEvent::ExtensionFact {
+            turn,
+            ns: Self::NS.into(),
+            fact_id: format!("workspace-files-{turn}"),
+            agent: session.into(),
+            origin: serde_json::json!({"source":"checkpoint"}),
+            event_type: Self::KIND.into(),
+            data,
+        }
+    }
+
+    pub fn from_event(event: &SessionEvent) -> Option<Self> {
+        match event {
+            SessionEvent::ExtensionFact {
+                ns,
+                event_type,
+                data,
+                ..
+            } if ns == Self::NS && event_type == Self::KIND => {
+                Some(<Self as serde::Deserialize>::deserialize(data).unwrap_or(Self::Unavailable))
+            }
+            _ => None,
+        }
+    }
+}
+
 const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
 /// How much of a log [`SessionManager::logs_a_prompt`] reads before giving
 /// up: room for the header and the context injected ahead of the prompt as
@@ -107,12 +166,76 @@ struct Line {
     image_count: Option<usize>,
 }
 
-/// The id a session is stored under. A team member's session id is
-/// `<lead>/<name>` (`docs/adr/0023` §5), and a path separator cannot be part of
-/// a file name; `~` never appears in a minted id or a member name, so the
-/// mapping cannot collide.
+/// Ordinary IDs are unchanged. A final dot is forbidden in a logical ID,
+/// but safe inside a filename (every path appends its own extension).
+/// For each tilde in the flattened ID, one bit says whether it was a slash
+/// (most significant first). At 128 bytes this costs at most 32 hex digits,
+/// leaving room for the extension and the atomic writer's temporary suffix.
 pub fn storage_id(session_id: &str) -> String {
-    session_id.replace('/', "~")
+    if !session_id.contains('/') {
+        return session_id.to_owned();
+    }
+    const { assert!(super::manager::MAX_SESSION_ID_BYTES <= u128::BITS as usize) };
+    let separators = session_id
+        .bytes()
+        .filter(|&b| matches!(b, b'~' | b'/'))
+        .fold(0u128, |bits, b| (bits << 1) | u128::from(b == b'/'));
+    format!("{}.{separators:x}.", session_id.replace('/', "~"))
+}
+
+/// Only for checking an existing log against its own header. Never use the
+/// ambiguous old spelling to select a log without checking its identity.
+pub(super) fn matches_storage_id(header: &SessionHeader, id: &str) -> bool {
+    if let Some((parent, _)) = header.id.rsplit_once('/') {
+        header.parent.as_deref() == Some(parent)
+            && (storage_id(&header.id) == id || header.id.replace('/', "~") == id)
+    } else {
+        !id.ends_with('.') && header.id == id
+    }
+}
+
+impl SessionManager {
+    /// Resolve a logical member ID. Continue an old log in place, with its
+    /// original lease and sidecars, only when both header and index agree.
+    pub fn resolve_storage_id(&self, session: &str) -> SessionResult<String> {
+        let key = storage_id(session);
+        let Some((parent, _)) = session.rsplit_once('/') else {
+            super::manager::validate_session_id(session)?;
+            if session.contains('~')
+                && self.has_event_index(session)?
+                && self.read_event_header(session)?.id != session
+            {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("legacy member occupies {session:?}"),
+                });
+            }
+            return Ok(key);
+        };
+        let legacy = session.replace('/', "~");
+        let id = if self.has_event_index(&key)? {
+            &key
+        } else if self.has_event_index(&legacy)? {
+            &legacy
+        } else {
+            return Ok(key);
+        };
+        let header = self.read_event_header(id)?;
+        if id == &legacy && header.id != session && matches_storage_id(&header, id) {
+            // An unrelated lead or a different delegated session owns this name.
+            return Ok(key);
+        }
+        if header.id != session
+            || !matches_storage_id(&header, id)
+            || self.read_meta(id)?.parent.as_deref() != Some(parent)
+        {
+            return Err(SessionStoreError::Corrupt {
+                kind: "session events",
+                message: format!("stored identity does not match {session:?}"),
+            });
+        }
+        Ok(id.clone())
+    }
 }
 
 // Only presentation payloads are shortened. Sequence numbers and structural
@@ -192,9 +315,18 @@ impl SessionManager {
     /// Whether `id` is stored as an event log. The index is the commit point of
     /// such a session, so it is what decides.
     pub fn is_event_session(&self, id: &str) -> bool {
-        self.index_path(id)
-            .ok()
-            .is_some_and(|path| fs::symlink_metadata(path).is_ok())
+        self.has_event_index(id).unwrap_or(false)
+    }
+
+    // Only a missing index permits looking for a legacy key. An I/O error
+    // must not send a writer to a different log.
+    fn has_event_index(&self, id: &str) -> SessionResult<bool> {
+        let path = self.index_path(id)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_at(&path, error)),
+        }
     }
 
     /// `<id>.events`.
@@ -218,7 +350,11 @@ impl SessionManager {
     ) -> SessionResult<()> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
-        if storage_id(&header.id) != id || meta.id != id {
+        if storage_id(&header.id) != id
+            || meta.id != id
+            || !matches_storage_id(header, id)
+            || (header.id.contains('/') && meta.parent != header.parent)
+        {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
                 message: format!(
@@ -1075,7 +1211,7 @@ impl SessionManager {
                         supported: SESSION_FORMAT_VERSION,
                     });
                 }
-                if header.is_none() && storage_id(&found.id) == id {
+                if header.is_none() && matches_storage_id(&found, id) {
                     header = Some(found);
                     return Ok(None);
                 }
@@ -1177,7 +1313,7 @@ impl SessionManager {
                     message: format!("{}:{index}: {e}", path.display()),
                 })?;
             if let Some(found) = line.header {
-                if header.is_some() || !events.is_empty() || storage_id(&found.id) != id {
+                if header.is_some() || !events.is_empty() || !matches_storage_id(&found, id) {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
                         message: "invalid reference session header".into(),
@@ -1675,17 +1811,19 @@ impl SessionManager {
 
     /// What making this session's conversation `target` would append, stamped
     /// `at` — planned, not appended, so what is kept beside the log can be
-    /// brought along before the one write that commits it.
+    /// brought along before the one write that commits it. `taken_back` is as in
+    /// [`events_to_undo`].
     pub fn plan_conversation_change(
         &self,
         id: &str,
         target: &[Message],
+        taken_back: &[SeqNo],
         at: u64,
     ) -> SessionResult<ConversationChange> {
         let mark = self.events_mark(id)?;
         let mut after = self.load_events(id)?;
         let next = after.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_become(&after, target)
+        let change: Vec<LoggedEvent> = events_to_undo(&after, target, taken_back)
             .into_iter()
             .enumerate()
             .map(|(offset, event)| LoggedEvent {
@@ -1710,7 +1848,7 @@ impl SessionManager {
         target: &[Message],
         at: u64,
     ) -> SessionResult<u64> {
-        let plan = self.plan_conversation_change(lease.id(), target, at)?;
+        let plan = self.plan_conversation_change(lease.id(), target, &[], at)?;
         self.append_events(lease, &plan.change)?;
         Ok(plan.mark)
     }
@@ -2019,6 +2157,17 @@ impl ConversationChange {
     pub fn visible_turns(&self) -> std::collections::BTreeSet<u64> {
         atomcode_kernel::session::visible_turns(&self.after)
     }
+
+    /// The conversation once the change is appended. Not always the one asked
+    /// for: what stands for the session, a memory or a summary, outlives it.
+    pub fn snapshot(&self) -> SessionSnapshot {
+        snapshot_of(&self.after)
+    }
+
+    /// What the session's index counts once the change is appended.
+    pub fn message_count(&self) -> u32 {
+        u32::try_from(self.snapshot().messages.len()).unwrap_or(u32::MAX)
+    }
 }
 
 /// Snapshot-format sidecars and their names beside an event log.
@@ -2134,29 +2283,46 @@ pub fn without_system_prompt(messages: &[Message]) -> Vec<Message> {
 /// Whether two conversations are the same one, stats aside: what a log
 /// projects against what a snapshot holds.
 pub fn same_conversation(a: &[Message], b: &[Message]) -> bool {
-    let strip = |messages: &[Message]| -> Vec<Message> {
-        without_system_prompt(messages)
-            .into_iter()
-            .map(|mut m| {
-                m.meta = None;
-                m
-            })
-            .collect()
-    };
-    strip(a) == strip(b)
+    as_compared(a) == as_compared(b)
+}
+
+/// What of a conversation is compared: see [`same_conversation`].
+fn as_compared(messages: &[Message]) -> Vec<Message> {
+    without_system_prompt(messages)
+        .into_iter()
+        .map(|mut m| {
+            m.meta = None;
+            m
+        })
+        .collect()
 }
 
 /// The facts that, appended to `events`, make its projection `target`.
 ///
 /// Nothing when it already is. When `target` is what the log held before one
-/// of its turns, a [`SessionEvent::Rewound`] to that turn — an undo, a rewind
+/// of its turns, or before the first thing an undo takes back ahead of one, a
+/// [`SessionEvent::Rewound`] to there — an undo, a rewind
 /// of the conversation, a restore to an earlier point. When it is a summary
 /// followed by the log from one of its turns on, a [`SessionEvent::Compacted`]
-/// through the turn before. Otherwise the whole conversation is taken back and
-/// `target` is committed after it, so a restore to a conversation this log
-/// never held is still a fact, not a rewrite. Either way a memory or a
+/// through the turn before. Otherwise the log is taken back to where it last
+/// agrees with `target` and only the rest of `target` is committed after it, so
+/// what already stands stays where it is, and a restore to a conversation this
+/// log never held is still a fact, not a rewrite; what of the rest the log did
+/// hold keeps saying who put it there (`keep_origins`). Either way a memory or a
 /// compaction summary already injected stays, as it does for every undo.
 pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<SessionEvent> {
+    events_to_undo(events, target, &[])
+}
+
+/// [`events_to_become`] for an undo, which knows more than `target` shows:
+/// `taken_back` are the injections it left out ahead of the prompt it goes back
+/// to. Another that reads the same may have stayed, and the messages alone
+/// cannot say which of the two it was.
+pub fn events_to_undo(
+    events: &[LoggedEvent],
+    target: &[Message],
+    taken_back: &[SeqNo],
+) -> Vec<SessionEvent> {
     if same_conversation(&derive_messages_with_meta(events), target) {
         return Vec::new();
     }
@@ -2173,17 +2339,72 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
             matches!(logged.event, SessionEvent::TurnStart { .. }).then_some(logged.seq)
         })
         .collect();
+    // Where the log can be taken back to: a turn's start, or something injected
+    // right ahead of one. From inside a turn, its start would be left.
+    let mut places: Vec<SeqNo> = Vec::new();
+    let mut ahead = false;
+    for logged in events.iter().rev() {
+        ahead = match logged.event {
+            SessionEvent::TurnStart { .. } => true,
+            SessionEvent::Injected { .. } => ahead,
+            _ => false,
+        };
+        if ahead {
+            places.push(logged.seq);
+        }
+    }
+    let wanted = as_compared(target);
+    let mut agrees: Option<(SeqNo, usize)> = None;
+    let mut trailing_memory = None;
     let mut probe = events.to_vec();
-    for to in starts.iter().rev() {
+    for to in places {
+        if taken_back.iter().any(|seq| *seq < to) {
+            continue;
+        }
         probe.push(LoggedEvent {
             seq: next,
             at: 0,
-            event: rewound(*to),
+            event: rewound(to),
         });
-        if same_conversation(&derive_messages_with_meta(&probe), target) {
-            return vec![rewound(*to)];
-        }
+        let left = as_compared(&derive_messages_with_meta(&probe));
         probe.pop();
+        if left == wanted {
+            return vec![rewound(to)];
+        }
+        if agrees.is_some() {
+            continue;
+        }
+        if wanted.starts_with(&left) {
+            agrees = Some((to, left.len()));
+        } else if let Some((last, before)) = left.split_last() {
+            // Rewinding across a memory refresh leaves it at the end of the
+            // projection, even when notes that preceded it must be put back.
+            // The latest memory replaces its predecessor, so the suffix can
+            // restore its position without withdrawing the preceding turns.
+            if last.role == Role::System
+                && last.synthetic
+                && last.text.starts_with(MEMORY_INJECTION_HEADER)
+                && wanted.starts_with(before)
+                && events.iter().any(|e| {
+                    e.seq >= to
+                        && matches!(
+                            e.event,
+                            SessionEvent::Injected {
+                                origin: InjectionOrigin::Memory,
+                                ..
+                            }
+                        )
+                })
+            {
+                agrees = Some((to, before.len()));
+                // A prompt undo can cut off the refresh itself. Keep it after
+                // the retained notes, unless the target already supplies it.
+                let rest = &wanted[before.len()..];
+                if !rest.is_empty() && rest.iter().all(|m| m.synthetic && m.role == Role::User) {
+                    trailing_memory = Some(last.clone());
+                }
+            }
+        }
     }
     if let Some(summary) = target
         .first()
@@ -2211,13 +2432,69 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
             probe.pop();
         }
     }
-    let from = starts
-        .first()
-        .copied()
-        .or_else(|| events.first().map(|e| e.seq))
-        .unwrap_or(next);
+    // Agreeing nowhere, from the first thing said, which in a log converted from
+    // a snapshot is ahead of the first turn's start.
+    let (from, said) = agrees.unwrap_or_else(|| {
+        let first = events
+            .iter()
+            .find(|logged| match &logged.event {
+                SessionEvent::TurnStart { .. } => true,
+                SessionEvent::Injected { origin, .. } => !matches!(
+                    origin,
+                    InjectionOrigin::Memory | InjectionOrigin::CompactionSummary
+                ),
+                _ => false,
+            })
+            .or(events.first());
+        (first.map_or(next, |logged| logged.seq), 0)
+    });
+    let target = without_system_prompt(target);
+    let (standing, rest) = target.split_at(said);
+    let prompts = standing
+        .iter()
+        .filter(|m| m.role == Role::User && !m.synthetic)
+        .count();
+    let mut suffix = rest.to_vec();
+    suffix.extend(trailing_memory);
+    let mut reseeded = events_from_snapshot(&SessionSnapshot::new(suffix), 1);
+    keep_origins(&mut reseeded, events, taken_back, from, prompts);
     let mut change = vec![rewound(from)];
-    let reseeded = events_from_snapshot(&SessionSnapshot::new(target.to_vec()), 1);
+    probe.push(LoggedEvent {
+        seq: next,
+        at: 0,
+        event: change[0].clone(),
+    });
+    if agrees.is_none() {
+        // A summary outlives the rewind. The one `target` has is not said again;
+        // another is one that a later compaction, taken back with the rest, had
+        // replaced, and it is replaced again.
+        let outlives: Vec<String> = derive_messages_with_meta(&probe)
+            .into_iter()
+            .filter(|m| m.role == Role::System && !m.text.starts_with(MEMORY_INJECTION_HEADER))
+            .map(|m| m.text)
+            .collect();
+        let summary = reseeded.iter().position(|logged| {
+            matches!(
+                &logged.event,
+                SessionEvent::Injected {
+                    origin: InjectionOrigin::CompactionSummary,
+                    ..
+                }
+            )
+        });
+        if let Some(at) = summary.filter(|_| !outlives.is_empty()) {
+            if let SessionEvent::Injected { text, .. } = reseeded.remove(at).event {
+                if outlives != [text.as_str()] {
+                    change.push(SessionEvent::Compacted {
+                        turn,
+                        through: next,
+                        summary: text,
+                        from: 0,
+                    });
+                }
+            }
+        }
+    }
     let offset = reseeded
         .iter()
         .map(|e| e.event.turn())
@@ -2225,12 +2502,106 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
         .min()
         .map(|first| turn.saturating_add(1).saturating_sub(first))
         .unwrap_or(0);
+    // What is injected ahead of the first prompt committed here belongs with the
+    // last turn that stands, not with one taken back.
+    let last = atomcode_kernel::session::visible_turns(&probe)
+        .last()
+        .copied()
+        .unwrap_or(0);
     change.extend(reseeded.into_iter().map(|logged| {
         let mut event = logged.event;
-        shift_turn(&mut event, offset);
+        let by = if event.turn() == 0 { last } else { offset };
+        shift_turn(&mut event, by);
         event
     }));
     change
+}
+
+/// Give the injections of `reseeded`, rebuilt from messages that cannot say who
+/// put them there, the origin they have in `events`.
+///
+/// One is the same when it reads the same between the same two prompts, those
+/// `taken_back` aside. Where that still leaves a different number of them, by
+/// different hands, which is which is not known and is not guessed. `reseeded`
+/// takes the place of the log from `from` on, after `prompts` prompts.
+fn keep_origins(
+    reseeded: &mut [LoggedEvent],
+    events: &[LoggedEvent],
+    taken_back: &[SeqNo],
+    from: SeqNo,
+    prompts: usize,
+) {
+    let by_seq: std::collections::HashMap<SeqNo, &SessionEvent> = events
+        .iter()
+        .map(|logged| (logged.seq, &logged.event))
+        .collect();
+    let mut place = 0usize;
+    let mut held: std::collections::HashMap<(usize, String), Vec<&SessionEvent>> =
+        std::collections::HashMap::new();
+    for traced in atomcode_kernel::session::derive_traced(events) {
+        let message = &traced.message;
+        if message.role != Role::User {
+            continue;
+        }
+        if !message.synthetic {
+            place += 1;
+            continue;
+        }
+        let seq = traced.source.seq();
+        if seq < from || taken_back.contains(&seq) {
+            continue;
+        }
+        if let Some(event @ SessionEvent::Injected { .. }) = by_seq.get(&seq) {
+            held.entry((place, message.display_text().to_string()))
+                .or_default()
+                .push(event);
+        }
+    }
+    let mut place = prompts;
+    let mut rebuilt: std::collections::HashMap<(usize, String), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, logged) in reseeded.iter().enumerate() {
+        match &logged.event {
+            SessionEvent::UserMessage { .. } => place += 1,
+            SessionEvent::Injected {
+                text,
+                origin: InjectionOrigin::Continuation,
+                ..
+            } => rebuilt
+                .entry((place, text.clone()))
+                .or_default()
+                .push(index),
+            _ => {}
+        }
+    }
+    for (place, slots) in rebuilt {
+        let Some(held) = held.remove(&place) else {
+            continue;
+        };
+        let by = |event: &SessionEvent| match event {
+            SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+            _ => None,
+        };
+        if held.len() != slots.len() && held.iter().any(|event| by(event) != by(held[0])) {
+            continue;
+        }
+        for (slot, original) in slots.into_iter().zip(held) {
+            // Its own words with it: what a teammate said is framed when it is
+            // projected, and would be framed twice.
+            if let (
+                SessionEvent::Injected { text, origin, .. },
+                SessionEvent::Injected {
+                    text: said,
+                    origin: by,
+                    ..
+                },
+            ) = (&mut reseeded[slot].event, original)
+            {
+                text.clone_from(said);
+                origin.clone_from(by);
+            }
+        }
+    }
 }
 
 /// The prompt a turn accepted but never answered: the fact a process that died
@@ -2552,11 +2923,22 @@ pub fn events_from_snapshot(snapshot: &SessionSnapshot, first_seq: SeqNo) -> Vec
         }
     }
 
-    // A turn that stored nothing (it failed before any message was kept) still
-    // consumed its id. Say so with a boundary, which is not model-visible.
-    if snapshot.turn_counter > turn {
+    // The last turn is over, whatever it holds. Left open, a prompt with no reply
+    // would be taken for one a dead process never answered and sent again when
+    // the session is next opened, and any other for a turn that was cut off. A
+    // turn that stored nothing (it failed before any message was kept) still
+    // consumed its id and ends the same way. The boundary is not model-visible.
+    let last = turn.max(snapshot.turn_counter);
+    if turn > 0 && last > turn {
         events.push(SessionEvent::TurnEnd {
-            turn: snapshot.turn_counter,
+            turn,
+            stop: atomcode_kernel::event::StopReason::Stopped,
+            error: None,
+        });
+    }
+    if last > 0 {
+        events.push(SessionEvent::TurnEnd {
+            turn: last,
             stop: atomcode_kernel::event::StopReason::Stopped,
             error: None,
         });
@@ -3943,6 +4325,119 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn storage_ids_separate_members_from_literal_escapes_and_other_members() {
+        let ids = [
+            "a~b", "a/b", "a~1b", "a~b/c", "a/b~c", "a/b/c", "a~0b/c", "a%2Fb",
+        ];
+        let keys: std::collections::BTreeSet<_> = ids.map(storage_id).into_iter().collect();
+        assert_eq!(keys.len(), ids.len());
+        assert_eq!(storage_id("a~b"), "a~b");
+        let (_dir, manager) = store();
+        for key in keys {
+            assert!(manager.events_path(&key).is_ok());
+        }
+        assert!(manager.resolve_storage_id("a~b.1.").is_err());
+        assert!(manager.events_path("a~b.2.").is_err());
+        assert!(manager.events_path("a~../x.1.").is_err());
+    }
+
+    #[test]
+    fn a_maximum_length_member_with_literal_tildes_fits_the_atomic_writer() {
+        let (_dir, manager) = store();
+        let parent = "~".repeat(super::super::manager::MAX_SESSION_ID_BYTES - 2);
+        let mut header = SessionHeader::new(format!("{parent}/x"));
+        header.parent = Some(parent);
+        let id = storage_id(&header.id);
+        let mut index = meta(&id);
+        index.parent = header.parent.clone();
+        let lease = manager.acquire_lease(&id).unwrap();
+        manager
+            .create_event_session(&lease, &header, &index)
+            .unwrap();
+        assert_eq!(manager.resolve_storage_id(&header.id).unwrap(), id);
+    }
+
+    #[test]
+    fn a_literal_tilde_session_survives_member_creation_and_lead_deletion() {
+        let (_dir, manager) = store();
+        let lead = created(&manager, "a");
+        let literal = created(&manager, "a~b");
+        manager.append_events(&literal, &a_turn()).unwrap();
+        let original = manager.load_events("a~b").unwrap();
+        assert!(!original.is_empty());
+        let key = manager.resolve_storage_id("a/b").unwrap();
+        assert_ne!(key, literal.id());
+        let member = manager.acquire_lease(&key).unwrap();
+        let mut header = SessionHeader::new("a/b");
+        header.parent = Some("a".into());
+        let mut index = meta(&key);
+        index.parent = header.parent.clone();
+        manager
+            .create_event_session(&member, &header, &index)
+            .unwrap();
+        assert!(manager.load_events(&key).unwrap().is_empty());
+        drop((member, literal));
+        manager.delete(&lead).unwrap();
+        assert!(!manager.is_event_session(&key));
+        let literal = manager.acquire_lease("a~b").unwrap();
+        manager.open_for_resume(&literal).unwrap();
+        assert_eq!(manager.load_events("a~b").unwrap(), original);
+    }
+
+    #[test]
+    fn member_resolution_propagates_index_lookup_errors() {
+        let (_dir, manager) = store();
+        fs::write(manager.root(), b"not a directory").unwrap();
+        assert!(manager.resolve_storage_id("a/b").is_err());
+    }
+
+    #[test]
+    fn a_legacy_member_keeps_its_lease_and_requires_a_matching_index() {
+        let (_dir, manager) = store();
+        let mut header = SessionHeader::new("a~b/c");
+        header.parent = Some("a~b".into());
+        let mut index = meta("a~b~c");
+        index.parent = header.parent.clone();
+        let lease = manager.acquire_lease(&index.id).unwrap();
+        fs::write(
+            manager.events_path(&index.id).unwrap(),
+            header_line(&header).unwrap(),
+        )
+        .unwrap();
+        manager
+            .write_index_unlocked(&index, header.version)
+            .unwrap();
+        let key = manager.resolve_storage_id(&header.id).unwrap();
+        assert_eq!(key, index.id);
+        assert!(manager.acquire_lease(&key).is_err());
+        manager.append_events(&lease, &a_turn()).unwrap();
+        assert_eq!(manager.load_events(&key).unwrap().len(), 4);
+        assert!(manager.resolve_storage_id("a~b~c").is_err());
+        assert_eq!(
+            manager.resolve_storage_id("a/b/c").unwrap(),
+            storage_id("a/b/c")
+        );
+        index.parent = Some("other".into());
+        manager
+            .write_index_unlocked(&index, header.version)
+            .unwrap();
+        assert!(manager.resolve_storage_id(&header.id).is_err());
+        assert!(!manager.is_event_session(&storage_id(&header.id)));
+
+        // A committed new key wins even if the old index is damaged.
+        let new_key = storage_id(&header.id);
+        let new_lease = manager.acquire_lease(&new_key).unwrap();
+        let mut new_index = meta(&new_key);
+        new_index.parent = header.parent.clone();
+        manager
+            .create_event_session(&new_lease, &header, &new_index)
+            .unwrap();
+        assert_eq!(manager.resolve_storage_id(&header.id).unwrap(), new_key);
+        assert!(manager.load_events(&new_key).unwrap().is_empty());
+        assert_eq!(manager.load_events(&key).unwrap().len(), 4);
+    }
+
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`
     /// §11): stored under an id a file can have, found through its parent,
     /// never listed, searched or opened on its own, and deleted with it.
@@ -3966,7 +4461,7 @@ mod tests {
             .unwrap();
 
         let child = storage_id("lead/scout");
-        assert_eq!(child, "lead~scout");
+        assert_eq!(child, "lead~scout.1.");
         let child_lease = manager.acquire_lease(&child).unwrap();
         let mut header = SessionHeader::new("lead/scout");
         header.parent = Some("lead".into());
@@ -3982,7 +4477,7 @@ mod tests {
 
         let ids = |metas: Vec<SessionMeta>| metas.into_iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(manager.list()), ["lead"]);
-        assert_eq!(ids(manager.children("lead")), ["lead~scout"]);
+        assert_eq!(ids(manager.children("lead")), ["lead~scout.1."]);
         assert_eq!(
             SessionManager::scan_catalog(dir.path())
                 .entries
@@ -5196,6 +5691,202 @@ mod tests {
         assert!(events_to_become(&after, &elsewhere).is_empty());
     }
 
+    /// A conversation committed again says who put each thing there, as it did
+    /// the first time, and the model reads the same words, once framed. Of some
+    /// that read alike, an undo says which it took back; without that, nobody
+    /// is named.
+    #[test]
+    fn a_reseed_keeps_who_said_what() {
+        let peer = InjectionOrigin::Peer {
+            from: "scout".into(),
+            source_turn: None,
+            outside: false,
+        };
+        let skill = InjectionOrigin::Skill { name: "x".into() };
+        let extension = InjectionOrigin::Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        let said = |text: &str, origin: &InjectionOrigin| SessionEvent::Injected {
+            turn: 1,
+            text: text.into(),
+            origin: origin.clone(),
+        };
+        let prompt = |turn, text: &str| SessionEvent::UserMessage {
+            turn,
+            text: text.into(),
+            images: vec![],
+        };
+        let log: Vec<LoggedEvent> = (1..)
+            .zip([
+                SessionEvent::TurnStart { turn: 1 },
+                said("body", &skill),
+                prompt(1, "first"),
+                said("report", &peer),
+                SessionEvent::TurnStart { turn: 2 },
+                said("same", &InjectionOrigin::Reminder),
+                said("same", &extension),
+                said("same", &skill),
+                prompt(2, "second"),
+            ])
+            .map(|(seq, event)| logged(seq, 0, event))
+            .collect();
+        let mut target = derive_messages_with_meta(&log);
+        // Before the second prompt, with one of the three that read alike left.
+        target.truncate(4);
+
+        let origins = |target: &[Message], taken_back: &[SeqNo]| -> Vec<InjectionOrigin> {
+            let change = events_to_undo(&log, target, taken_back);
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            let mut after = log.clone();
+            after.extend(
+                (100..)
+                    .zip(change)
+                    .map(|(seq, event)| logged(seq, 0, event)),
+            );
+            assert!(same_conversation(
+                &derive_messages_with_meta(&after),
+                target
+            ));
+            after[log.len()..]
+                .iter()
+                .filter_map(|logged| match &logged.event {
+                    SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (taken_back, last) in [
+            (&[7, 8][..], InjectionOrigin::Reminder),
+            (&[6, 8][..], extension.clone()),
+            (&[6, 7][..], skill.clone()),
+            (&[][..], InjectionOrigin::Continuation),
+        ] {
+            // What stands is not said again; with another first prompt, all is.
+            assert_eq!(origins(&target, taken_back), [last.clone()]);
+            let mut other = target.clone();
+            other[1].text = "another first".into();
+            let all = [skill.clone(), peer.clone(), last];
+            assert_eq!(origins(&other, taken_back), all);
+        }
+    }
+
+    /// A turn over a repository that tracks its build output leaves its totals
+    /// in the log, not megabytes of paths; one of ordinary size keeps its list.
+    #[test]
+    fn a_turn_with_too_many_files_leaves_only_its_totals_in_the_log() {
+        let list = |count: usize| {
+            (0..count)
+                .map(|i| crate::session::FileChangeSummary {
+                    path: format!("target/debug/incremental/测试/{i:06}-sample.o"),
+                    additions: u64::from(i % 2 == 0),
+                    deletions: 0,
+                    binary: i % 2 != 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let read = |files: Vec<_>| {
+            let event = TurnFiles::Measured { files }.into_event("s", 1);
+            let bytes = serde_json::to_vec(&event).unwrap();
+            assert!(bytes.len() < MAX_TURN_FILES_BYTES + 1024);
+            TurnFiles::from_event(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+        };
+
+        let files = list(1000);
+        assert_eq!(read(files.clone()), TurnFiles::Measured { files });
+        let totals = crate::session::rewind::RewindTotals {
+            count: 75000,
+            additions: 37500,
+            deletions: 0,
+            binary: 37500,
+        };
+        assert_eq!(read(list(75000)), TurnFiles::Summarized(totals));
+
+        // A long list an earlier build already wrote is still read in full.
+        let long = TurnFiles::Measured { files: list(5000) };
+        let mut event = TurnFiles::Unavailable.into_event("s", 1);
+        if let SessionEvent::ExtensionFact { data, .. } = &mut event {
+            *data = serde_json::json!(long);
+        }
+        assert_eq!(TurnFiles::from_event(&event), Some(long));
+    }
+
+    /// A turn committed again is over. After a compaction that kept the first
+    /// prompt and folded its reply away, an undo of the last turn leaves that
+    /// prompt at the end: opened again, it is not one that is still waiting,
+    /// and what is written back is not a turn that was cut off.
+    #[test]
+    fn a_prompt_left_by_an_undo_is_not_sent_again() {
+        for answered in [false, true] {
+            let (_dir, manager) = store();
+            let lease = created(&manager, "s1");
+            let said = |turn, text: &str| SessionEvent::UserMessage {
+                turn,
+                text: text.into(),
+                images: vec![],
+            };
+            let reply = |turn| SessionEvent::AssistantMessage {
+                turn,
+                round: 1,
+                text: "ok".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                meta: None,
+            };
+            let end = |turn| SessionEvent::TurnEnd {
+                turn,
+                stop: atomcode_kernel::event::StopReason::Stopped,
+                error: None,
+            };
+            let log: Vec<LoggedEvent> = [
+                SessionEvent::TurnStart { turn: 1 },
+                said(1, "first"),
+                reply(1),
+                end(1),
+                SessionEvent::TurnStart { turn: 2 },
+                said(2, "second"),
+                SessionEvent::Compacted {
+                    turn: 2,
+                    through: 5,
+                    summary: "SUMMARY".into(),
+                    from: 2,
+                },
+                reply(2),
+                end(2),
+            ]
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| logged(seq, 0, event))
+            .collect();
+            manager.append_events(&lease, &log).unwrap();
+            let mut target = derive_messages_with_meta(&log);
+            target.truncate(2);
+            assert_eq!(target[1].text, "first");
+            if answered {
+                target.push(Message::assistant("another", vec![]));
+            }
+
+            let plan = manager
+                .plan_conversation_change("s1", &target, &[], 2)
+                .unwrap();
+            assert!(plan.change.len() > 1, "said as one fact: {:?}", plan.change);
+            manager.append_events(&lease, &plan.change).unwrap();
+            let after = manager.load_events("s1").unwrap();
+            let texts = |messages: &[Message]| -> Vec<String> {
+                messages.iter().map(|m| m.text.clone()).collect()
+            };
+            assert_eq!(texts(&derive_messages_with_meta(&after)), texts(&target));
+            assert_eq!(unterminated_turn(&after), None);
+
+            let (_, pending) = manager.open_for_resume(&lease).unwrap();
+            assert_eq!(pending, None);
+            assert_eq!(manager.recover_interrupted_turn(&lease).unwrap(), None);
+            assert_eq!(manager.load_events("s1").unwrap().len(), after.len());
+        }
+    }
+
     /// The writer that appended a change can take it back while nobody has read
     /// it, and only under the lease.
     #[test]
@@ -5362,13 +6053,13 @@ mod tests {
             event,
             SessionEvent::Compacted { summary, .. } if summary.contains("prefers tabs")
         )));
-        assert!(change.iter().any(|event| matches!(
-            event,
-            SessionEvent::Injected {
-                origin: InjectionOrigin::Memory,
-                ..
-            }
-        )));
+        // It stands in the log already: there once, where it was.
+        let mut after = events.clone();
+        after.extend((8..).zip(change).map(|(seq, event)| logged(seq, 0, event)));
+        assert!(same_conversation(
+            &derive_messages_with_meta(&after),
+            &target
+        ));
     }
 
     #[test]

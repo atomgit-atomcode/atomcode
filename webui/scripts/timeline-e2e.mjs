@@ -42,6 +42,8 @@ const server = createServer(async (req, res) => {
     return json({ session_id: id, turns: historyMode ? [summary ? { ...archivedTurn, steps: undefined } : archivedTurn] : [] });
   }
   if (path === '/live/mode') return json({ mode: 'build' });
+  // Session resolution can finish before the first /live snapshot.
+  if (path === '/live/switch_session') return json({ ok: true, session_id: id });
   if (path === '/live/session') return json({ success: true, session_id: id });
   if (path === '/chat/active') return json([]);
   if (path === '/sessions' || path === '/projects/fixture/sessions') return json([meta]);
@@ -196,6 +198,8 @@ try {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/?sync=1&session=long-ses'); await page.locator('.tool-body').first().waitFor();
+    // Cached session messages can render before the live subscription opens.
+    await until(() => clients.size > 0);
     const single = [{ role: 'user', content: 'Single long turn', created_at: 1700000000000 },
       { role: 'assistant', content: 'One assistant', tool_calls: Array.from({ length: 1000 }, (_, i) => ({ id: `single-${i}`, name: 'bash', arguments: JSON.stringify({ command: `single-${i}` }) })) },
       ...Array.from({ length: 1000 }, (_, i) => ({ role: 'tool', content: '', tool_result: { call_id: `single-${i}`, summary: `single-output-${i}`, success: true } }))];
@@ -211,8 +215,38 @@ try {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/?sync=1&session=long-ses'); await page.locator('.tool-body').first().waitFor();
-    await page.locator('.messages-container').hover(); await page.mouse.wheel(0, -300);
+    // A closed host must not cause every wheel/touch event at the top to
+    // retry, remove the notice, and move the current message up and down.
+    const detail = '**/transcript?turn_ids=*';
+    let attempts = 0;
+    await page.route(detail, route => { attempts++; return route.abort(); });
+    const viewport = page.locator('.messages-container');
+    await viewport.hover(); await page.mouse.wheel(0, -300);
+    const notice = page.locator('.timeline-history-status[role="alert"]');
+    await notice.waitFor({timeout: 5000});
+    assert.doesNotMatch(await notice.innerText(), /ApiTransportError|Check the AtomCode process/);
+    const position = () => page.locator('.tool-body').first().evaluate(node => node.getBoundingClientRect().top);
+    const top = await position();
+    for (let i = 0; i < 5; i++) {
+      await page.mouse.wheel(0, -100);
+      await viewport.evaluate(node => {
+        for (const [type, y] of [['touchstart', 10], ['touchmove', 40]]) {
+          node.dispatchEvent(Object.assign(new Event(type), { touches: [{clientY: y}] }));
+        }
+      });
+      await page.waitForTimeout(50);
+      assert.equal(await position(), top);
+    }
+    assert.equal(attempts, 1);
+    await notice.locator('button').click();
+    await until(async () => attempts === 2 && await notice.locator('button').isEnabled());
+    assert.equal(await position(), top);
+    await page.unroute(detail);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await page.locator('[data-history-turn="42"]').waitFor();
+    assert.equal(await notice.count(), 0);
+    await viewport.hover();
+    console.log('disconnected history: stable notice, manual retry and online recovery passed');
     const tools = page.locator('[data-history-turn="42"] .tool-name-secondary');
     const before = await tools.first().innerText();
     await page.locator('.messages-container').evaluate(node => { node.scrollTop = 0; });

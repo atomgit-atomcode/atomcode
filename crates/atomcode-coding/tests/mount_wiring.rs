@@ -1044,10 +1044,90 @@ async fn atomgit_discovery_loads_full_schemas_without_changing_the_executable_ca
     let unaffected = |tools: Vec<ToolDef>| {
         tools
             .into_iter()
-            .filter(|t| !t.name.starts_with("atomgit_") && t.name != "builtin_search")
+            .filter(|t| {
+                !t.name.starts_with("atomgit_")
+                    && !matches!(
+                        t.name.as_str(),
+                        "builtin_search" | "debug" | "import_patch" | "apply_patch"
+                    )
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(unaffected(eager), unaffected(lazy));
+}
+
+/// What every session pays before the person has said anything: the system prompt
+/// and the tool schemas of the first request. It grows a sentence at a time, so
+/// the ceiling is here to make the next growth a decision. Raise it knowingly —
+/// or offer a rarely used tool on demand (`mcp_tool_search::ON_DEMAND`).
+///
+/// The model name is one that gets every weak-model restatement, the longest
+/// prompt there is. Windows adds its own shell tools and text.
+#[cfg(all(feature = "atomgit", not(windows)))]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomgit_env)]
+async fn the_first_request_stays_within_its_size_ceiling() {
+    use std::sync::Mutex;
+    const CEILING_BYTES: usize = 82_000;
+    #[derive(Default)]
+    struct First(Mutex<Option<(usize, Vec<(String, usize)>)>>);
+    #[async_trait::async_trait]
+    impl LlmProvider for First {
+        fn model_name(&self) -> &str {
+            "qwen-test"
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[atomcode_kernel::tool::ToolDef],
+            _: &atomcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            use atomcode_kernel::stream::StreamEvent;
+            self.0.lock().unwrap().get_or_insert_with(|| {
+                (
+                    messages.iter().map(|m| m.text.len()).sum(),
+                    tools
+                        .iter()
+                        .map(|t| (t.name.clone(), serde_json::to_vec(t).unwrap().len()))
+                        .collect(),
+                )
+            });
+            Ok(Box::pin(futures::stream::iter(vec![
+                StreamEvent::TextDelta("done".into()),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+    let project = tempfile::tempdir().unwrap();
+    let cfg = CodingAgentConfig::new(
+        "k",
+        "http://localhost",
+        "qwen-test",
+        project.path(),
+        atomcode_coding::config::product_dirs_from_env(),
+    );
+    let first = Arc::new(First::default());
+    let mut mounted = support::mount(&cfg, quiet_options(), first.clone()).await;
+    turn(&mut mounted.handle, "hello", allow()).await;
+    mounted.shutdown().await;
+    let (text, mut tools) = first.0.lock().unwrap().take().expect("one request");
+    let names = tools.iter().map(|(name, _)| name.as_str());
+    for deferred in ["debug", "import_patch", "apply_patch", "atomgit_issue"] {
+        assert!(!names.clone().any(|name| name == deferred), "{deferred}");
+    }
+    for resident in ["bash", "read_file", "edit_file", "grep", "builtin_search"] {
+        assert!(names.clone().any(|name| name == resident), "{resident}");
+    }
+    let schemas: usize = tools.iter().map(|(_, bytes)| bytes).sum();
+    tools.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    tools.truncate(8);
+    assert!(
+        text + schemas <= CEILING_BYTES,
+        "first request: {text} bytes of messages + {schemas} of tool schemas > {CEILING_BYTES}; largest tools: {tools:?}"
+    );
 }
 
 #[cfg(feature = "atomgit")]

@@ -136,6 +136,15 @@ struct SummaryRow {
     /// does not change the pressure that triggers it.
     #[serde(default = "default_threshold")]
     threshold: f32,
+    /// What the first request of a resumed session does about its stored
+    /// history, shared with the model-free row for the same reason. Read from
+    /// `[compaction].resume_policy`.
+    #[serde(default = "default_resume_policy")]
+    resume_policy: String,
+}
+
+fn default_resume_policy() -> String {
+    "prompt".to_string()
 }
 
 fn default_keep() -> u64 {
@@ -158,6 +167,7 @@ impl Default for SummaryRow {
             max_tokens: default_tokens(),
             timeout_secs: default_timeout(),
             threshold: default_threshold(),
+            resume_policy: default_resume_policy(),
         }
     }
 }
@@ -171,8 +181,9 @@ impl Plugin for CompactionSummaryPlugin {
     }
     fn uses(&self) -> &'static [&'static str] {
         // `compaction` because it fills that slot; `llm` for the context window
-        // the trigger measures against; `llm-utility` for the summary itself.
-        &["compaction", "llm", "llm-utility"]
+        // the trigger measures against; `llm-utility` for the summary itself;
+        // `agent-notice-sink` for what the trigger says about a resumed session.
+        &["compaction", "llm", "llm-utility", "agent-notice-sink"]
     }
     fn provides(&self) -> &'static [&'static str] {
         &["compaction"]
@@ -192,7 +203,12 @@ impl Plugin for CompactionSummaryPlugin {
             .map_err(|e| e.to_string())?;
         // The same trigger the model-free row mounts. Without it a swapped-in
         // strategy would be one that never fires.
-        loop_policy::mount_compaction_trigger(ctx, row.threshold);
+        loop_policy::mount_compaction_trigger_with_policy(
+            ctx,
+            row.threshold,
+            None,
+            loop_policy::ResumePolicy::parse(&row.resume_policy),
+        );
         Ok(())
     }
 }
@@ -489,10 +505,25 @@ pub async fn attempt_with_sent_prompt(
         };
     }
     let before = context_size(&crate::session::derive_messages(&events));
-    let after = context_size(&crate::session::derive_messages(&with_decision(
-        &events, &decision,
-    )));
-    if after < before {
+    let projected = crate::session::derive_messages(&with_decision(&events, &decision));
+    // Source-order mapping and pairing protection can move the cut. Refuse
+    // a lossy fallback if the actual log projection still cannot be sent.
+    if decision.through != 0 && diagnostic == Some(CompactionDiagnostic::SummaryIncomplete) {
+        if let Some(limit) = ask.history_limit {
+            let replay = provider.is_none_or(|p| p.replays_reasoning());
+            let size: u64 = projected
+                .iter()
+                .map(|m| u64::from(m.estimate_wire_tokens(replay)))
+                .sum();
+            if size >= u64::from(limit) {
+                return CompactionAttempt {
+                    decision: None,
+                    diagnostic,
+                };
+            }
+        }
+    }
+    if context_size(&projected) < before {
         CompactionAttempt {
             decision: Some(decision),
             diagnostic,

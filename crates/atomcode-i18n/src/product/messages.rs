@@ -36,6 +36,12 @@ pub enum Msg<'a> {
     /// verbatim server error so user-supplied API keys (sk-...) get
     /// the diagnostic detail.
     ChatAuthExpired,
+    /// A credential refreshed moments ago was refused as well (401), so the
+    /// login itself is probably fine. Carries what the server said. `detail`
+    /// comes last: a front end recognises the message by the part before it.
+    ChatFreshAuthRejected {
+        detail: &'a str,
+    },
     /// An OpenAI-compatible request reached a path the server does not have
     /// (404 / 405): almost always a base_url missing its version path. Names
     /// the address that was asked, the version path to try when the base_url
@@ -108,6 +114,7 @@ pub enum Msg<'a> {
     /// endpoint is reachable from a browser but the client was reset — likely a
     /// proxy/firewall path difference. Points at the actionable knobs.
     NetworkConnectHint,
+    LoginProxyRefused,
     /// Hint for a login connection failure when the resolver configuration is
     /// unreadable. Static musl builds fall back to `127.0.0.1` in that case, so
     /// name resolution — not a proxy — is what fails, and the hint names that.
@@ -266,11 +273,6 @@ pub enum Msg<'a> {
     /// have to type a message to discover the dead-end.
     StatusOfficialBuildRequired,
     StatusUpgradeHint {
-        version: &'a str,
-    },
-    /// Right-aligned status-row hint, HarmonyBrew variant: a newer version
-    /// exists, upgrade via the package manager rather than `/upgrade`.
-    StatusUpgradeHintPm {
         version: &'a str,
     },
     StatusModelNotConfigured,
@@ -1111,9 +1113,6 @@ pub enum Msg<'a> {
     },
 
     // ── /upgrade ──
-    /// Shown when `/upgrade` (or rollback) is invoked in a HarmonyBrew-managed
-    /// build: self-update is disabled, point the user at `brew upgrade`.
-    UpgradePackageManaged,
     /// `/upgrade` again after one already installed a new binary whose restart
     /// was put off (the person chose to stay when asked about background
     /// sessions): nothing to download, only to restart.
@@ -2743,6 +2742,10 @@ pub enum Msg<'a> {
     GitAuthLoaded {
         count: usize,
     },
+    /// The screen loads registered keys behind itself; said only on failure.
+    GitAuthAutoLoadFailed,
+    /// Registering a key needs an agent the system can identify.
+    GitAuthAgentUnidentified,
     GitAuthForgotten,
     GitAuthPassphrasePrompt,
     /// Shown when `git-auth remember` is driven through a pipe instead of a

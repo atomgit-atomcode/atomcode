@@ -112,6 +112,13 @@ pub struct ProviderError {
     pub retry_after_secs: Option<u64>,
 }
 
+/// Whether a status says the server side failed, rather than refused the
+/// request. Relayed inside an open stream, it interrupts the reply the way a
+/// dropped connection does: what already arrived is real and can be continued.
+pub fn is_server_failure_status(status: Option<u16>) -> bool {
+    matches!(status, Some(500 | 502 | 503 | 504 | 529))
+}
+
 impl ProviderError {
     /// A 400 that said nothing; see [`EMPTY_BAD_REQUEST_CODE`].
     pub fn empty_bad_request(message: String) -> Self {

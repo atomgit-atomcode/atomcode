@@ -10,7 +10,6 @@ interface WorkspaceValue {
   sessionId: string | null;
   cwd: string;
   repository?: boolean;
-  stats?: ReadonlyMap<string, { additions: number; deletions: number }>;
   /** Paths Git currently reports as changed (working tree, not this turn's history). */
   changed?: ReadonlySet<string>;
 }
@@ -28,20 +27,19 @@ export function ArtifactWorkspaceProvider({ value, version, children }: {
     const cwd = value.cwd;
     if (!sessionId) return;
     let stopped = false;
-    workbenchRequest<{ path: string; stats?: { additions: number; deletions: number } }[]>(
-      'git?' + new URLSearchParams({session_id: sessionId, stats: 'true'}),
+    workbenchRequest<{ path: string }[]>(
+      'git?' + new URLSearchParams({session_id: sessionId}),
     ).then(rows => {
       if (stopped) return;
-      const stats = new Map(rows.filter(row => row.stats).map(row => [row.path, row.stats!]));
       const changed = new Set(rows.map(row => row.path));
-      setResult({sessionId, cwd, repository: true, stats, changed});
+      setResult({sessionId, cwd, repository: true, changed});
     }).catch(() => {
       if (!stopped) setResult({sessionId, cwd, repository: false});
     });
     return () => { stopped = true; };
   }, [value.sessionId, value.cwd, version]);
   const current = result?.sessionId === value.sessionId && result?.cwd === value.cwd ? result : null;
-  return <ArtifactWorkspace.Provider value={{...value, repository: current?.repository, stats: current?.stats, changed: current?.changed}}>{children}</ArtifactWorkspace.Provider>;
+  return <ArtifactWorkspace.Provider value={{...value, repository: current?.repository, changed: current?.changed}}>{children}</ArtifactWorkspace.Provider>;
 }
 
 export function TurnArtifactsCard({ artifacts, sessionId, cwd }: {
@@ -68,21 +66,26 @@ export function TurnArtifactsCard({ artifacts, sessionId, cwd }: {
   // else does.
   const hostOpen = (path: string): boolean =>
     openWithHost(resolveArtifactPath(path, cwd ?? scope?.cwd ?? ''));
-  return <section class="turn-artifacts" aria-label={t('chat.modifiedFiles', { count: artifacts.length })}>
+  const title = artifacts[0]?.measured
+    ? t('chat.modifiedFiles', { count: artifacts.length })
+    : t('chat.toolFiles', { count: artifacts.length });
+  const changedFile = scope && artifacts.find(file => scope.changed?.has(artifactDisplayPath(file.path, scope.cwd)));
+  return <section class="turn-artifacts" aria-label={title}>
     <div class="turn-artifacts-header">
       <svg class="turn-artifacts-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 14h8M8 17h5" />
       </svg>
-      <strong>{t('chat.modifiedFiles', { count: artifacts.length })}</strong>
-      {scope?.repository && route && <button type="button" class="turn-artifacts-changes"
-        onClick={() => route(workspaceRelativePath(artifacts[0].path, scope.cwd) ?? artifactDisplayPath(artifacts[0].path, scope.cwd), 'diff')}>
-        {t('chat.viewChanges')}
+      <strong>{title}</strong>
+      {scope?.repository && changedFile && route && <button type="button" class="turn-artifacts-changes"
+        onClick={() => route(workspaceRelativePath(changedFile.path, scope.cwd) ?? artifactDisplayPath(changedFile.path, scope.cwd), 'diff')}>
+        {t('chat.currentDiff')}
       </button>}
     </div>
     <ul class="turn-artifacts-list">
       {(expanded ? artifacts : artifacts.slice(0, 3)).map(artifact => {
         const path = artifactDisplayPath(artifact.path, scope?.cwd);
-        const stats = scope?.stats?.get(path);
+        // The workbench reports the current checkout, never a historical count.
+        const stats = artifact.measured;
         const workspacePath = scope ? workspaceRelativePath(artifact.path, scope.cwd) : null;
         const open = route ? () => route(workspacePath ?? artifact.path, 'content') : undefined;
         const diff = route && scope?.repository && workspacePath && scope.changed?.has(workspacePath)
@@ -92,7 +95,8 @@ export function TurnArtifactsCard({ artifacts, sessionId, cwd }: {
           onClick={() => { if (hostOpen(artifact.path)) return; open?.(); }}
           disabled={!open && !cwd}>
           <span class="turn-artifact-path">{path}</span>
-          {stats && <span class="turn-artifact-stats"><span class="turn-artifact-added">+{stats.additions}</span><span class="turn-artifact-removed">-{stats.deletions}</span></span>}
+          {artifact.measured?.binary ? <span class="turn-artifact-stats">{t('chat.binaryFile')}</span>
+            : stats && <span class="turn-artifact-stats"><span class="turn-artifact-added">+{stats.additions}</span><span class="turn-artifact-removed">-{stats.deletions}</span></span>}
         </button>
         {diff && <button type="button" class="turn-artifact-diff" onClick={diff}
           title={t('chat.viewFileDiffTitle', { path })} aria-label={t('chat.viewFileDiffTitle', { path })}>

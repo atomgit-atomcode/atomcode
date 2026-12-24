@@ -392,6 +392,46 @@
   overflow-wrap: anywhere;
 }
 
+.turn-process {
+  width: 100%;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-medium);
+  padding: 4px 8px;
+  font-size: 0.92em;
+  color: var(--app-secondary-foreground, inherit);
+}
+
+.turn-process summary {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--app-secondary-foreground, inherit);
+  list-style: none;
+}
+
+.turn-process summary::before {
+  content: '▸';
+  font-size: 0.8em;
+  opacity: 0.7;
+}
+
+.turn-process[open] summary::before {
+  content: '▾';
+}
+
+.processing-title {
+  font-weight: 500;
+}
+
+.turn-process-content {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .reasoning-block {
   width: 100%;
   border: 1px solid var(--app-input-border);
@@ -669,25 +709,75 @@
 .markdown-root .ansi-fg-bright-cyan { color: var(--vscode-terminal-ansiBrightCyan, #0598bc); }
 .markdown-root .ansi-fg-bright-white { color: var(--vscode-terminal-ansiBrightWhite, #a5a5a5); }
 
-/* GFM tables are often wider than the VS Code sidebar. Keep the message in
-   bounds and make the table itself horizontally scrollable. */
-.markdown-root table {
-  display: block;
-  width: max-content;
+/* GFM tables wrap by default and match the message width; the toggle button
+   lets a wide table expand to its natural width and scroll horizontally. */
+.markdown-root .md-table-wrap {
+  position: relative;
+  max-width: 100%;
+  margin: 0.5em 0;
+  padding-top: 24px;
+}
+
+.markdown-root .md-table-toggle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  font-size: 0.8em;
+  line-height: 1.5;
+  color: var(--app-secondary-foreground);
+  background: color-mix(in srgb, var(--app-tool-background), var(--app-primary-background) 30%);
+  border: 1px solid var(--app-primary-border-color);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.markdown-root .md-table-toggle:hover {
+  color: var(--app-primary-foreground);
+  border-color: var(--app-link-color);
+}
+
+.markdown-root .md-table-toggle-collapse { display: none; }
+.markdown-root .md-table-wrap.is-expanded .md-table-toggle-expand { display: none; }
+.markdown-root .md-table-wrap.is-expanded .md-table-toggle-collapse { display: inline; }
+
+.markdown-root .md-table-scroll {
   max-width: 100%;
   overflow-x: auto;
+}
+
+.markdown-root .md-table-wrap table {
+  display: table;
+  width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
-  margin: 0.5em 0;
+  margin: 0;
   font-size: 0.95em;
 }
 
-.markdown-root th,
-.markdown-root td {
+.markdown-root .md-table-wrap th,
+.markdown-root .md-table-wrap td {
   border: 1px solid var(--app-primary-border-color);
   padding: 5px 10px;
   text-align: left;
   vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.markdown-root .md-table-wrap.is-expanded table {
+  width: max-content;
+  max-width: none;
+}
+
+.markdown-root .md-table-wrap.is-expanded th,
+.markdown-root .md-table-wrap.is-expanded td {
   white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .markdown-root th {
@@ -698,6 +788,7 @@
 .markdown-root tbody tr:nth-child(even) td {
   background: color-mix(in srgb, var(--app-secondary-background), transparent 55%);
 }
+
 
 /* === Code Block === */
 .code-block-wrapper {

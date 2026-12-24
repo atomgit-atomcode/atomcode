@@ -12,7 +12,7 @@
 //! [`atomcode_host_api::HostConnection`] and never learns whose runtime is
 //! behind it.
 
-use atomcode_i18n::screen::{t as tr, Msg as SMsg};
+use atomcode_i18n::screen::{t as tr, t_verbatim as tr_verbatim, Msg as SMsg};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -544,6 +544,21 @@ fn attach_inner(
                     watched.announce(HostEvent::ModeChanged {
                         session,
                         mode: host_mode(mode),
+                    });
+                }
+                CodingRuntimeEvent::QueueChanged { items, removed } => {
+                    let session = watched.session.lock().expect("session poisoned").clone();
+                    watched.announce(HostEvent::QueueChanged {
+                        session,
+                        removed,
+                        items: items
+                            .into_iter()
+                            .map(|item| atomcode_host_api::QueuedMessage {
+                                receipt: item.receipt,
+                                text: item.text,
+                                images: item.images,
+                            })
+                            .collect(),
                     });
                 }
                 other => {
@@ -1939,14 +1954,11 @@ impl RuntimeControl {
         // 的会话是看不见的——选择器宁可多列一行。
         // Work done in the background for another conversation (a review) is
         // not offered: its result went back to that conversation.
+        let dirs = atomcode_capabilities::session::WorkingDirs::of(&scan.entries);
         let all: Vec<(String, StoredSession)> = scan
             .entries
             .into_iter()
-            .filter(|entry| {
-                entry.has_conversation()
-                    && !entry.delegated()
-                    && entry.working_directory_available()
-            })
+            .filter(|entry| entry.has_conversation() && !entry.delegated() && dirs.available(entry))
             .map(|entry| {
                 (
                     entry.project_bucket,
@@ -1997,11 +2009,15 @@ impl RuntimeControl {
         };
         let mut sessions = scope_sessions(all, working_dir.as_deref(), here_bucket.as_deref());
         // Only the rows the picker shows are probed: a lease and a log tail each.
-        for session in &mut sessions {
-            if let Some(bucket) = buckets.get(&session.id) {
-                let bucket = SessionManager::with_root(sessions_root.join(bucket));
-                session.held = held_activity(&bucket, &session.id);
-                session.title = heading(&bucket, &session.id, session.title.take());
+        let probed = atomcode_capabilities::session::side_by_side(&sessions, |session| {
+            let bucket = SessionManager::with_root(sessions_root.join(buckets.get(&session.id)?));
+            let held = held_activity(&bucket, &session.id);
+            Some((held, heading(&bucket, &session.id, session.title.clone())))
+        });
+        for (session, probed) in sessions.iter_mut().zip(probed) {
+            if let Some((held, title)) = probed {
+                session.held = held;
+                session.title = title;
             }
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -2624,10 +2640,14 @@ impl HostControl for RuntimeControl {
                         .map(|point| atomcode_host_api::RewindPoint {
                             turn: point.turn_id,
                             prompt: point.prompt_preview,
-                            // The ledger already carries a line count per file;
-                            // it used to be thrown away here and counted, which
-                            // left a screen able to say "3 files" and nothing
-                            // about which.
+                            file_totals: point.file_totals.map(|t| {
+                                atomcode_host_api::RewindTotals {
+                                    count: t.count,
+                                    additions: t.additions,
+                                    deletions: t.deletions,
+                                    binary: t.binary,
+                                }
+                            }),
                             changes: point
                                 .files
                                 .into_iter()
@@ -3076,6 +3096,43 @@ impl HostControl for RuntimeControl {
                 );
                 Ok(HostReply::Done)
             }
+            HostCommand::Retitle { session } => {
+                self.addressed(&session)?;
+                let app = self.front_end.app().ok_or(HostError::Unavailable)?;
+                let agent = Feed::find(&app, &session).ok_or(HostError::NotFound)?;
+                let namer = app
+                    .service::<atomcode_harness::seams::SessionTitleSvc>()
+                    .ok_or(HostError::Unavailable)?;
+                let log = agent.session();
+                let requested_at = log.last_seq();
+                let result = namer.retitle(&log).await;
+                // The same id may now belong to a replacement App after resume
+                // or provider reload. Never publish into a detached session.
+                let stale = || HostError::Failed {
+                    message: tr(SMsg::RetitleStale).into_owned(),
+                };
+                self.addressed(&session).map_err(|_| stale())?;
+                let current = self
+                    .front_end
+                    .app()
+                    .and_then(|app| Feed::find(&app, &session));
+                if !current.is_some_and(|live| Arc::ptr_eq(&live, &agent)) {
+                    return Err(stale());
+                }
+                let title = result.ok_or_else(|| HostError::Failed {
+                    message: tr(SMsg::RetitleFailed).into_owned(),
+                })?;
+                let note = tr_verbatim(SMsg::Retitled { title: &title }).into_owned();
+                if !atomcode_harness::session::commit_generated_title(
+                    agent.ctx(),
+                    &log,
+                    title,
+                    atomcode_harness::session::TitleRequest::Retitle(requested_at),
+                ) {
+                    return Err(stale());
+                }
+                Ok(HostReply::DoneWithNote { note })
+            }
             HostCommand::Reload { session } => {
                 self.addressed(&session)?;
                 // The configuration first: with it where it was, what follows is
@@ -3275,7 +3332,7 @@ impl HostControl for RuntimeControl {
                     windows: windows
                         .into_iter()
                         .map(|w| atomcode_host_api::UsageWindow {
-                            label: w.reset_label,
+                            label: window_label(w.window_size_seconds, w.reset_label),
                             exhausted: w.quota_exhausted,
                             resets_at: w.reset_at_display,
                             resets_in_seconds: w.seconds_until_reset,
@@ -3320,6 +3377,25 @@ impl HostControl for RuntimeControl {
                 .await
                 .map_err(|message| HostError::Failed { message })?;
                 Ok(HostReply::Hooks { value })
+            }
+            HostCommand::Queue {
+                session,
+                receipt,
+                text,
+                images,
+            } => {
+                self.addressed(&session)?;
+                let input = UserInput { text, images };
+                let answer = self
+                    .handle
+                    .enqueue(receipt, input.clone())
+                    .await
+                    .map_err(refused)?;
+                // With no turn to wait for it went out now, like any message.
+                if matches!(answer, atomcode_coding::SubmitReceipt::Started { .. }) {
+                    self.services.echo_local_input(&input);
+                }
+                Ok(HostReply::Done)
             }
             HostCommand::FollowUp { session, args } => {
                 self.addressed(&session)?;
@@ -3535,6 +3611,25 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// A usage window's name as the status row says it — "5h", "7d" — read off
+/// the window's own length. The account service's `reset_label` is a sentence
+/// ("当前窗口结束即重置额度（每 5 小时一个窗口）") meant for its own page; on a
+/// one-line status row it crowds out everything else. The short units read the
+/// same in every language. Only a window whose length the service did not
+/// report falls back to the sentence.
+fn window_label(size_seconds: i64, reset_label: String) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match size_seconds {
+        s if s <= 0 => reset_label,
+        s if s % DAY == 0 => format!("{}d", s / DAY),
+        s if s % HOUR == 0 => format!("{}h", s / HOUR),
+        s if s % MINUTE == 0 => format!("{}m", s / MINUTE),
+        _ => reset_label,
     }
 }
 
@@ -4505,5 +4600,23 @@ mod heading_tests {
             heading(&store, id, Some("发布前检查".into())).as_deref(),
             Some("发布前检查")
         );
+    }
+}
+
+#[cfg(test)]
+mod window_label_tests {
+    use super::window_label;
+
+    #[test]
+    fn a_window_is_named_by_its_length_not_the_services_sentence() {
+        let sentence = || "当前窗口结束即重置额度（每 5 小时一个窗口）".to_string();
+        assert_eq!(window_label(18_000, sentence()), "5h");
+        assert_eq!(window_label(86_400, sentence()), "1d");
+        assert_eq!(window_label(604_800, sentence()), "7d");
+        assert_eq!(window_label(30 * 86_400, sentence()), "30d");
+        assert_eq!(window_label(1_800, sentence()), "30m");
+        // A length nobody reported: the service's own words beat an invented name.
+        assert_eq!(window_label(0, sentence()), sentence());
+        assert_eq!(window_label(7_777, sentence()), sentence());
     }
 }

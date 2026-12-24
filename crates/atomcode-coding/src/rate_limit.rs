@@ -207,6 +207,10 @@ pub fn decide_from_windows(windows: &[RateLimitWindow], hint: &RateLimitHint) ->
         return RateLimitDecision::from_hint(hint);
     };
     let secs = w.seconds_until_reset.max(0) as u64;
+    if secs == 0 {
+        // Due to have reopened, and still refusing: how long is a guess again.
+        return RateLimitDecision::from_hint(hint);
+    }
     if secs <= RATE_LIMIT_AUTO_WAIT_SECS {
         RateLimitDecision::WaitAndRetry { secs }
     } else {
@@ -596,6 +600,21 @@ mod tests {
     fn near_reset_waits() {
         let d = decide_from_windows(&[win(90, true)], &hint());
         assert_eq!(d, RateLimitDecision::WaitAndRetry { secs: 90 });
+    }
+
+    #[test]
+    fn a_window_past_its_reset_does_not_retry_at_once() {
+        let mut again = hint();
+        again.retry_after_secs = None;
+        for (attempt, expected) in [(1, 2..=4), (3, 9..=15)] {
+            again.attempt = attempt;
+            let RateLimitDecision::WaitAndRetry { secs } =
+                decide_from_windows(&[win(0, true)], &again)
+            else {
+                panic!("a window that reopened is worth another try")
+            };
+            assert!(expected.contains(&secs), "attempt {attempt}: {secs}s");
+        }
     }
 
     #[test]

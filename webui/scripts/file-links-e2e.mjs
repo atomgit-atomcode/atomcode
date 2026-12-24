@@ -14,7 +14,7 @@ const content=`[Image](file:///fixture/%E5%AE%A3%E4%BC%A0%20%E5%9B%BE.png) · [S
 [Website](https://example.com/output.png) · [Unsafe](javascript:alert(1)) · [Remote](file://server/share.png)
 
 [Raw HTML](./sample.html) · [Guide](./docs/guide.md) · [Both](./both.ts) · [Unchanged](./clean.ts) · [Symlink parent](file:///fixture/alias/../target.txt)`;
-const full=[{role:'user',content:'Show the generated files',source_seq:2},
+const full=[{role:'user',content:'Show the generated files',source_seq:2,created_at:1700000000000},
   {role:'assistant',tool_calls:[{id:'generated-script',name:'write_file',arguments:'{"file_path":"./gen_share_card.py","content":"print(1)"}'}]},
   {role:'tool',tool_result:{call_id:'generated-script',success:true,summary:'Written'}},
   ...Array.from({length:6},(_,i)=>[
@@ -23,7 +23,7 @@ const full=[{role:'user',content:'Show the generated files',source_seq:2},
   ]).flat(),
   {role:'assistant',content}];
 const clients=new Set(), previews=[], diffs=[], writes=[];
-let switches=0, releaseSlow, notGit=false;
+let switches=0, releaseSlow, notGit=false, tooMany=false;
 const snapshot=()=>({type:'snapshot',session_id:id,session_name:meta.name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages:full});
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://localhost'), path=url.pathname;
@@ -70,7 +70,13 @@ const server=createServer(async(req,res)=>{
   if(path==='/project')return json({working_dir:'/fixture',project_hash:'fixture'});
   if(path==='/config')return json({providers:[],notifications:{enabled:false}});
   if(path==='/models')return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
-  if(path.endsWith('/transcript'))return json({session_id:id,turns:[]});
+  if(path.endsWith('/transcript'))return json({session_id:id,turns:[{
+    turn_id:1,started_at:1700000000000,user:'Show the generated files',assistant:'Done',undone:false,
+    file_changes:notGit ? {status:'unavailable'} : tooMany ? {status:'summarized',count:25000,additions:8,deletions:3,binary:2} : {status:'measured',files:[
+      {path:'gen_share_card.py',additions:8,deletions:1,binary:false},
+      ...Array.from({length:6},(_,i)=>({path:`src/deeply/nested/directory/generated-file-${i}.ts`,additions:1,deletions:0,binary:false})),
+    ]},
+  }]});
   if(path==='/live/mode')return json({mode:'build'});
   if(path==='/live/session')return json({success:true,session_id:id});
   if(path==='/live/switch_session'){switches++;return json({ok:true});}
@@ -85,6 +91,31 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 const emit=event=>{for(const client of clients)client.write(`data: ${JSON.stringify(event)}\n\n`);};
 try {
+ // Restored prompts can carry a previous turn's timestamp when a system
+ // message counted by the runtime is absent from the on-disk projection.
+ {
+  const page=await browser.newPage();
+  await page.addInitScript(()=>localStorage.setItem('atomcode.lang','en'));
+  const saved=full.splice(0,full.length,...[8,9].flatMap(turn=>[
+    {role:'user',content:'Continue',source_seq:turn*10,turn_id:turn,created_at:8000},
+    {role:'assistant',content:'Reply '+turn,created_at:turn*1000+500},
+  ]));
+  await page.route('**/transcript?summary=true',route=>route.fulfill({json:{session_id:id,turns:[8,9].map(turn=>({
+    turn_id:turn,started_at:turn*1000,user:'Continue',assistant:'Reply '+turn,undone:false,
+    file_changes:{status:'measured',files:Array.from({length:turn===8?21:6},(_,i)=>({
+      path:'turn-'+turn+'-'+i+'.txt',additions:1,deletions:0,binary:false,
+    }))},
+  }))}}));
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?sync=1&session='+id);
+  const cards=page.locator('.turn-artifacts');
+  await cards.nth(1).waitFor({timeout:8000});
+  assert.match(await cards.nth(0).innerText(),/Files modified this turn: 21/);
+  assert.match(await cards.nth(1).innerText(),/Files modified this turn: 6/);
+  assert.match(await cards.nth(1).innerText(),/turn-9-0\.txt/);
+  await page.close();
+  full.splice(0,full.length,...saved);
+  console.log('PASS: restored prompts bind file cards by log turn even with a stale timestamp');
+ }
  for(const width of [1200,390]){
   const page=await browser.newPage({viewport:{width,height:900}}), errors=[];
   page.on('pageerror',error=>errors.push(error.message));
@@ -123,12 +154,13 @@ try {
   assert.ok(alignment.body&&Math.abs(alignment.card-alignment.body)<3,`card width: ${JSON.stringify(alignment)}`);
   await card.getByRole('button',{name:'Show 4 more files'}).click();
   assert.equal(await card.locator('.turn-artifact-chip').count(),7);
-  await card.locator('.turn-artifact-added').filter({hasText:'+12'}).waitFor();
+  await card.locator('.turn-artifact-added').filter({hasText:'+8'}).waitFor();
+  assert.equal(await card.getByText('+12',{exact:true}).count(),0,'current Git totals must not overwrite a turn');
   assert.equal(await card.getByText('+999',{exact:true}).count(),0);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   await card.getByRole('button',{name:'Show fewer files'}).click();
   await card.screenshot({path:`/tmp/atomcode-artifact-card-${width}.png`});
-  await card.getByRole('button',{name:'View changes',exact:true}).click();
+  await card.getByRole('button',{name:'Current Git diff',exact:true}).click();
   await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'gen_share_card.py'}).waitFor();await close();
   await card.locator('.turn-artifact-chip').first().click();await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();await noModal();
   await close();await page.locator('.workbench-toggle').click();
@@ -199,8 +231,18 @@ try {
   await page.screenshot({path:`/tmp/atomcode-unified-history-${width}.png`});await close();
   await page.locator('.turn-artifact-chip').first().click();await preview().locator('pre').waitFor();
   assert.equal(previews.at(-1).session,history.id);assert.equal(switches,before);assert.equal(writes.length,writesBefore);await close();
+  tooMany=true;
+  await page.goto(original);await link('Script').waitFor();
+  await page.getByText('Files changed this turn: 25000 (+8 -3, 2 binary). Too many to list.',{exact:true}).waitFor();
+  await card.getByText('Files touched by tools: 7',{exact:true}).waitFor();
+  tooMany=false;
   notGit=true;
-  await page.goto(original);await link('Script').waitFor();await read('Script');
+  await page.goto(original);await link('Script').waitFor();
+  await page.getByText('File changes unavailable for this turn',{exact:true}).waitFor();
+  await card.getByText('Files touched by tools: 7',{exact:true}).waitFor();
+  assert.equal(await card.locator('.turn-artifact-diff').count(),0);
+  await card.locator('.turn-artifact-chip').first().click();
+  await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();
   await panel.getByRole('button',{name:'Current Git diff',exact:true}).click();
   await panel.getByText(/not a Git repository/).waitFor();await close();notGit=false;
 

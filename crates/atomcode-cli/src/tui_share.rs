@@ -584,6 +584,7 @@ pub fn row_layer() -> String {
 
 /// 挂上 `/webui`、`/sync`、`/desktop`。
 pub struct ShareRow {
+    pub festive: Option<String>,
     pub config_path: std::path::PathBuf,
 }
 
@@ -610,6 +611,7 @@ impl atomcode_plexus::Plugin for ShareRow {
             .require::<atomcode_tui::plugin::CommandsSvc>()
             .map_err(|e| e.to_string())?;
         commands.add(Arc::new(ShareCommands {
+            festive: self.festive.clone(),
             config_path: self.config_path.clone(),
         }))?;
         // 填在这里而不是 `attach` 里:屏幕的循环启动时就要取这条缝,而那时
@@ -624,6 +626,7 @@ impl atomcode_plexus::Plugin for ShareRow {
 }
 
 struct ShareCommands {
+    festive: Option<String>,
     config_path: std::path::PathBuf,
 }
 
@@ -719,7 +722,7 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
                 let mut launched = crate::webui_relay::launch(
                     &options.host,
                     options.port,
-                    sync,
+                    atomcode_daemon::WebuiPage::new(sync, self.festive.as_deref()),
                     options.open_browser,
                     options.remote,
                 )
@@ -1149,6 +1152,7 @@ mod tests {
         );
 
         let commands = ShareCommands {
+            festive: None,
             config_path: std::path::PathBuf::new(),
         };
         let known: Vec<String> = commands

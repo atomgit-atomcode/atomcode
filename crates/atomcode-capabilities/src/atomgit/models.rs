@@ -117,6 +117,8 @@ pub struct Issue {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub html_url: String,

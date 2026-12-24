@@ -152,6 +152,10 @@ impl Parser {
         if self.deadline.map_or(false, |d| Instant::now() >= d) {
             let event = match self.buffer.as_slice() {
                 b"\x1b" => Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into()))),
+                b"\x1b_" => Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('_'),
+                    KeyModifiers::ALT,
+                )))),
                 b"\x1b]" => Some(InternalEvent::Event(Event::Key(KeyEvent::new(
                     KeyCode::Char(']'),
                     KeyModifiers::ALT,
@@ -185,12 +189,33 @@ impl Parser {
         // per-byte `Instant::now()` would only repeat the same timestamp.
         let now = Instant::now();
         for (idx, &byte) in input.iter().enumerate() {
-            if self.buffer.starts_with(b"\x1b]") {
+            // Kitty APC replies share OSC's bounded string handling. Only
+            // ESC _ G opens an APC, so Alt+_ still works as a normal key.
+            if self.buffer == b"\x1b_" && byte != b'G' {
+                // Resolve the key before interpreting a following ESC or BEL
+                // as a control string terminator. Reprocess that byte below.
+                self.internal_events
+                    .push_back(InternalEvent::Event(Event::Key(KeyEvent::new(
+                        KeyCode::Char('_'),
+                        KeyModifiers::ALT,
+                    ))));
+                self.reset();
+            }
+            let apc = self.buffer.starts_with(b"\x1b_");
+            if apc || self.buffer.starts_with(b"\x1b]") {
                 self.deadline = Some(now + Self::OSC_WAIT);
                 if byte == 7 || (self.osc_escape && byte == b'\\') {
                     if !self.osc_discard {
                         let end = self.buffer.len() - usize::from(self.osc_escape);
-                        if let Some(event) = parse_color(&self.buffer[2..end]) {
+                        let payload = &self.buffer[2..end];
+                        let event = if apc {
+                            payload.strip_prefix(b"Gi=53101;").map(|status| {
+                                InternalEvent::KittyGraphics(self.osc_escape && status == b"OK")
+                            })
+                        } else {
+                            parse_color(payload)
+                        };
+                        if let Some(event) = event {
                             self.internal_events.push_back(event);
                         }
                     }
@@ -204,7 +229,7 @@ impl Parser {
                     self.buffer.push(0x1b);
                 } else {
                     self.osc_escape = byte == 0x1b;
-                    if self.buffer.len() == 2 {
+                    if !apc && self.buffer.len() == 2 {
                         // Alt+] followed by non-OSC text is still ordinary input.
                         if !byte.is_ascii_digit() && byte != 0x1b {
                             self.internal_events
@@ -213,11 +238,9 @@ impl Parser {
                                     KeyModifiers::ALT,
                                 ))));
                             self.reset();
-                        } else {
-                            self.deadline = Some(now + Self::OSC_WAIT);
                         }
                     }
-                    if self.buffer.starts_with(b"\x1b]") {
+                    if !self.buffer.is_empty() {
                         if self.buffer.len() < Self::OSC_LIMIT {
                             self.buffer.push(byte);
                         } else {
@@ -228,7 +251,7 @@ impl Parser {
                 }
             }
             self.buffer.push(byte);
-            if self.buffer == b"\x1b" || self.buffer == b"\x1b]" {
+            if self.buffer == b"\x1b" || self.buffer == b"\x1b]" || self.buffer == b"\x1b_" {
                 self.deadline = Some(now + Self::ESC_WAIT);
                 continue;
             }
@@ -319,6 +342,63 @@ fn parse_color(payload: &[u8]) -> Option<InternalEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_underscore_before_an_arrow_preserves_both_keys() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1b_\x1b[A", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![
+                InternalEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('_'),
+                    KeyModifiers::ALT
+                ))),
+                InternalEvent::Event(Event::Key(KeyCode::Up.into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn kitty_replies_are_framed_and_matched_across_reads() {
+        let mut parser = Parser::default();
+        for byte in b"a\x1b_Gi=53101;OK\x1b\\\x1b_Gi=2;OK\x1b\\\x1b_Gi=53101;EINVAL\x1b\\b" {
+            parser.advance(&[*byte], false);
+        }
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![
+                InternalEvent::Event(Event::Key(KeyCode::Char('a').into())),
+                InternalEvent::KittyGraphics(true),
+                InternalEvent::KittyGraphics(false),
+                InternalEvent::Event(Event::Key(KeyCode::Char('b').into())),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "bracketed-paste")]
+    fn pasted_kitty_response_is_literal_and_alt_underscore_survives() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1b[200~\x1b_Gi=53101;OK\x1b\\\x1b[201~\x1b_x", false);
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Paste(
+                "\x1b_Gi=53101;OK\x1b\\".into()
+            )))
+        );
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('_'),
+                KeyModifiers::ALT
+            ))))
+        );
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Char('x').into())))
+        );
+    }
 
     #[test]
     fn color_format_boundaries_and_unknown_osc() {
@@ -679,7 +759,8 @@ mod tests {
         p.advance(b"\x1b[200~ab", false);
         let started = p.paste_started.expect("the paste records when it began");
         assert!(
-            p.deadline.map_or(false, |d| d <= started + Parser::PASTE_LIMIT),
+            p.deadline
+                .map_or(false, |d| d <= started + Parser::PASTE_LIMIT),
             "the idle deadline never reaches past the limit"
         );
         p.paste_started = Some(Instant::now() - Parser::PASTE_LIMIT);

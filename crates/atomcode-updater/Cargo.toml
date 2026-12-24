@@ -6,11 +6,6 @@ license.workspace = true
 description = "Self-update mechanics (check / download / verify / self-replace / re-exec) for the atomcode binary. Shared by the tuix and cli frontends; extracted out of the retiring atomcode-core."
 publish = false
 
-[features]
-# Package-managed builds (e.g. the HarmonyBrew formula): upgrades are the package
-# manager's job, so is_package_managed() returns true and run_upgrade short-circuits.
-distro-pm = []
-
 [dependencies]
 anyhow = "1"
 # `StreamExt::next` on the reqwest byte-stream during download.

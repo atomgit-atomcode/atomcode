@@ -147,13 +147,38 @@ impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
 
 /// Patch only permissions.allow under an advisory writer lock, then atomically
 /// replace the file. Broken policy and symlinks are errors, never empty settings.
+/// The lock one rule write holds, let go explicitly.
+///
+/// Closing the file is not enough on Unix: a child process being started at that
+/// moment has a copy of the descriptor until it execs, and the lock lives as long
+/// as any copy does. The next save, right behind this one, was refused as busy.
+struct WriterLock(std::fs::File);
+
+impl WriterLock {
+    fn take(path: &Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 fn save_exact_rule(
     path: &Path,
     rule: &str,
     sensitive: &atomcode_capabilities::tools::SensitivePaths,
     cwd: &Path,
 ) -> Result<(), String> {
-    use fs2::FileExt;
     use std::io::Write;
     let operation = || -> Result<(), Box<dyn std::error::Error>> {
         let directory = path.parent().ok_or("missing project settings directory")?;
@@ -170,13 +195,7 @@ fn save_exact_rule(
         {
             return Err("invalid permission writer lock".into());
         }
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.try_lock_exclusive()?;
+        let _lock = WriterLock::take(&lock_path)?;
         let mut value = match std::fs::symlink_metadata(path) {
             Ok(meta)
                 if meta.is_file()
@@ -429,6 +448,19 @@ mod tests {
             assert!(save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_write_frees_its_lock_though_a_starting_child_still_has_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("permission-rules.lock");
+        let lock = WriterLock::take(&path).unwrap();
+        // What a fork leaves in the child until it execs.
+        let _inherited = lock.0.try_clone().unwrap();
+        assert!(WriterLock::take(&path).is_err());
+        drop(lock);
+        assert!(WriterLock::take(&path).is_ok());
     }
 
     #[cfg(unix)]

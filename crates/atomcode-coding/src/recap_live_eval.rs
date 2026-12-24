@@ -71,6 +71,10 @@ impl LlmProvider for Observed {
     fn context_window(&self) -> u32 {
         self.provider.context_window()
     }
+
+    fn compaction_window(&self) -> u32 {
+        self.provider.compaction_window()
+    }
     fn effort_levels(&self) -> Vec<String> {
         self.provider.effort_levels()
     }

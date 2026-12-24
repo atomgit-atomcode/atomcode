@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -76,7 +76,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>8 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>10 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="configuration">Configuration</h1>
       <p class="lede">AtomCode's config is TOML, supports any number of providers side by side, and lets you switch on the fly. This page explains every field and shows examples for common providers.</p>
@@ -322,6 +322,45 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
       <h2 id="ui-keybindings">TUI shortcuts</h2>
       <p>Set <code>newline = ["alt+j", "ctrl+j"]</code> under <code>[ui.keybindings]</code> to customize newline chords. You can also search for “newline” in <code>/config</code> and record a chord or type its name. Changes apply immediately. See <a href="./keybindings.html#custom-newline">Custom newline shortcuts</a>.</p>
+
+      <h2 id="ui-footer">TUI status bar</h2>
+      <p>Which fields the bottom status bar shows, in what order and in what colours, is set under <code>[ui.footer]</code>. The easier way is to search for “status bar” in <code>/config</code>; changes apply immediately:</p>
+      <ul>
+        <li><strong>Status bar fields</strong>: Enter opens the field list. Space shows or hides a field, <code>Alt+↑/↓</code> reorders, Enter saves, <code>Ctrl+D</code> restores the defaults.</li>
+        <li><strong>Status bar colors</strong>: Enter opens the list, each entry drawn in its own colour. Enter on one to choose <code>auto</code>, a theme colour, or “custom…” to type <code>0</code>–<code>255</code> / <code>#rrggbb</code>.</li>
+      </ul>
+      <pre><code>[ui.footer]
+segments = ["mode", "model", "branch", "ctx", "cache", "clock", "activity"]
+colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "muted" }</code></pre>
+      <p>In a hand-edited file, an unknown field or colour is skipped and the bar still draws.</p>
+      <table>
+        <thead><tr><th>Field</th><th>Shows</th></tr></thead>
+        <tbody>
+          <tr><td><code>mode</code></td><td>Permission mode badge (hidden in ask mode)</td></tr>
+          <tr><td><code>member</code></td><td>The team member being viewed</td></tr>
+          <tr><td><code>model</code></td><td>Model name, with the thinking level</td></tr>
+          <tr><td><code>cwd</code></td><td>Working directory path; the default row shows “project [branch]” inside a git repository</td></tr>
+          <tr><td><code>project</code></td><td>Project name</td></tr>
+          <tr><td><code>branch</code></td><td>Git branch; shown on its own once you choose your own fields</td></tr>
+          <tr><td><code>ctx</code></td><td>Context usage</td></tr>
+          <tr><td><code>cache</code></td><td>Session cache hit rate</td></tr>
+          <tr><td><code>tokens</code></td><td>Session tokens in / out</td></tr>
+          <tr><td><code>turns</code></td><td>Turn count</td></tr>
+          <tr><td><code>tools</code></td><td>Tool calls</td></tr>
+          <tr><td><code>elapsed</code></td><td>Time the current turn has run (while running)</td></tr>
+          <tr><td><code>clock</code></td><td>Current time</td></tr>
+          <tr><td><code>session</code></td><td>Session name</td></tr>
+          <tr><td><code>loop</code></td><td><code>/loop</code> progress</td></tr>
+          <tr><td><code>allowance</code></td><td>Allowance warning when it is nearly used up</td></tr>
+          <tr><td><code>quota</code></td><td>Every allowance window, e.g. “5h 32% · weekly 10%”; yellow from 80% and red from 95% on the fullest</td></tr>
+          <tr><td><code>activity</code></td><td>Working animation</td></tr>
+          <tr><td><code>update</code></td><td>New version notice (only when there is room)</td></tr>
+          <tr><td><code>version</code></td><td>Current version</td></tr>
+          <tr><td><code>jobs</code></td><td>Background shell jobs (always at the right edge)</td></tr>
+        </tbody>
+      </table>
+      <p>The default is <code>mode, member, model, cwd, branch, ctx, cache, loop, allowance, activity, update, jobs</code>, which shows the directory and branch together as “project [branch]”. Once you choose your own fields, <code>cwd</code> is the directory alone and <code>branch</code> is separate; changing only colours keeps them together. A field with nothing to say takes no room. When the row does not fit it never wraps, and each field is shown whole or hidden: the default row shrinks the directory to the project name, then hides context usage and the cache rate; a row you ordered hides fields from the end of your list. The model always stays. The <code>!</code> shell-mode hint and the Ctrl+C exit prompt are not affected.</p>
+      <p>A colour is a theme name (<code>brand</code>, <code>accent</code>, <code>muted</code>, <code>faint</code>, <code>secondary</code>, <code>success</code>, <code>warning</code>, <code>error</code>, <code>mode</code> — these follow the light / dark theme), a <code>0</code>–<code>255</code> index or <code>#rrggbb</code>; a terminal without that colour depth gets the nearest colour it has. <code>separator</code> colours the separators; <code>auto</code> keeps the field's own colour. Note that a fixed colour on <code>ctx</code> stops it turning yellow and red as the window fills.</p>
 
       <h2 id="next-steps">Next steps</h2>
       <ul>

@@ -163,16 +163,19 @@ impl RateLimitDecision {
             };
         }
         match hint.retry_after_secs {
-            Some(s) if s <= RATE_LIMIT_AUTO_WAIT_SECS => {
-                RateLimitDecision::WaitAndRetry { secs: s }
-            }
-            None => {
+            // Zero says nothing about when: a server that answers `Retry-After: 0`
+            // to every request, or a date already past by this machine's clock,
+            // would have the whole allowance spent in one burst.
+            None | Some(0) => {
                 let shift = hint.attempt.saturating_sub(1).min(4);
                 let base = 3u64 << shift;
                 let factor = 0.75 + 0.5 * jitter.clamp(0.0, 1.0);
                 RateLimitDecision::WaitAndRetry {
                     secs: ((base as f64) * factor).round().max(1.0) as u64,
                 }
+            }
+            Some(s) if s <= RATE_LIMIT_AUTO_WAIT_SECS => {
+                RateLimitDecision::WaitAndRetry { secs: s }
             }
             _ => RateLimitDecision::Pause {
                 reset_at_display: String::new(),
@@ -600,20 +603,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_retry_after_uses_bounded_incident_backoff() {
+    fn a_missing_or_zero_retry_after_uses_bounded_incident_backoff() {
         for (attempt, secs) in [(1, 3), (2, 6), (3, 12), (4, 24), (5, 48), (6, 48)] {
-            assert_eq!(
-                RateLimitDecision::from_hint_with_jitter(
-                    &RateLimitHint {
-                        http_status: Some(429),
-                        retry_after_secs: None,
-                        terminal: false,
-                        attempt,
-                    },
-                    0.5
-                ),
-                RateLimitDecision::WaitAndRetry { secs },
-            );
+            for retry_after_secs in [None, Some(0)] {
+                assert_eq!(
+                    RateLimitDecision::from_hint_with_jitter(
+                        &RateLimitHint {
+                            http_status: Some(429),
+                            retry_after_secs,
+                            terminal: false,
+                            attempt,
+                        },
+                        0.5
+                    ),
+                    RateLimitDecision::WaitAndRetry { secs },
+                );
+            }
         }
     }
 

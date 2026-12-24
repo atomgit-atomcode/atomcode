@@ -18,8 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::events::{ToolBatch, ToolExec, ToolsExecuteBatch};
-use crate::exec::execute_one;
-use crate::seams::ToolsSvc;
+use crate::exec::ResolvedCall;
 
 /// Guards `Semaphore::new`, which asserts on absurd permit counts.
 const CEILING: usize = 256;
@@ -75,7 +74,6 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
         // A member's tool catalog is local to its realm (including tell_parent).
         // Scheduling a batch must not switch execution back to the lead's catalog.
         let agent_ctx = crate::agent::scoped(&self.ctx);
-        let toolbox = agent_ctx.service::<ToolsSvc>();
         let gate = Arc::new(tokio::sync::RwLock::new(()));
         let permits = Arc::new(tokio::sync::Semaphore::new(
             self.max_parallel.clamp(1, CEILING),
@@ -83,13 +81,6 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
 
         let mut ordered: FuturesOrdered<BoxFuture<'_, ToolResult>> = FuturesOrdered::new();
         for call in batch.calls.clone() {
-            // Read the tool's claim about itself *before* the future starts, so
-            // the classification cannot change under a concurrent unmount.
-            let parallel_safe = toolbox
-                .as_ref()
-                .and_then(|t| t.get(&call.name))
-                .map(|tool| tool.parallel_safe(&call.arguments))
-                .unwrap_or(false);
             let gate = gate.clone();
             let permits = permits.clone();
             let cancel = batch.cancel.clone();
@@ -103,6 +94,8 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
                 authorization: crate::events::Authorization::No,
                 working_dir: working_dir.clone(),
             };
+            let resolved = ResolvedCall::new(&ctx, exec);
+            let parallel_safe = resolved.parallel_safe();
             ordered.push_back(Box::pin(async move {
                 let _permit = permits.acquire().await.expect("semaphore open");
                 let _barrier = if parallel_safe {
@@ -116,7 +109,7 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
                 if cancel.is_cancelled() {
                     return crate::exec::error_result(&id, "(cancelled before it started)");
                 }
-                execute_one(&ctx, cancel, working_dir, exec).await
+                resolved.run(&ctx, cancel, working_dir).await
             }));
         }
 
@@ -139,7 +132,7 @@ impl Plugin for ParallelToolsPlugin {
         &["tools"]
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["stream-recovery-progress"]
+        &["stream-recovery-progress", "tool-args-repair"]
     }
     fn description(&self) -> &'static str {
         "overlap the tool calls that declare themselves safe to overlap"

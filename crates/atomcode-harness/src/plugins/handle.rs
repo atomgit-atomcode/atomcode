@@ -473,7 +473,8 @@ impl Projector {
                     crate::session::NoticeKind::CompactionDegraded
                     | crate::session::NoticeKind::ConfigSkipped
                     | crate::session::NoticeKind::MemberNotRestored
-                    | crate::session::NoticeKind::SessionInterrupted => {
+                    | crate::session::NoticeKind::SessionInterrupted
+                    | crate::session::NoticeKind::ResumedContextHeavy => {
                         AgentEvent::Warning(detail.clone())
                     }
                 }]
@@ -1978,10 +1979,13 @@ async fn compact(
     // never shrinks.
     let (count_before, bytes_before) = measure_compaction_context(&log.derive_messages());
     let ask = crate::seams::CompactionAsk {
+        history_limit: None,
         trigger: trigger.clone(),
+        // The window the automatic trigger measures against, so a fold asked for
+        // by hand keeps no more than an automatic one would.
         window: ctx
             .service::<LlmSvc>()
-            .map(|p| p.context_window())
+            .map(|p| p.compaction_window())
             .unwrap_or(0),
         used_tokens: log.last_prompt_tokens(),
     };
@@ -1995,9 +1999,7 @@ async fn compact(
         _ = stop.cancelled() => {
             let _ = events.send(AgentEvent::CompactionFailed {
                 trigger,
-                error: atomcode_kernel::checkpoint::CompactionCheckpointError::new(
-                    "stopped before it finished",
-                ),
+                error: atomcode_kernel::checkpoint::CompactionCheckpointError::stopped(),
             });
             return;
         }
@@ -2143,6 +2145,7 @@ impl UserInterface for HandleFrontEnd {
 pub struct Wire {
     pub commands: mpsc::UnboundedSender<AgentCommand>,
     pub events: mpsc::UnboundedSender<AgentEvent>,
+    opening_inputs: bool,
     command_rx: mpsc::UnboundedReceiver<AgentCommand>,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
 }
@@ -2153,6 +2156,7 @@ pub fn wire() -> Wire {
     Wire {
         commands,
         events,
+        opening_inputs: false,
         command_rx,
         event_rx,
     }
@@ -2220,6 +2224,7 @@ fn attach(
     let Wire {
         commands,
         events,
+        opening_inputs,
         command_rx,
         event_rx,
     } = wire;
@@ -2263,10 +2268,19 @@ fn attach(
         if committed.session != session_id {
             return;
         }
-        let projected = fold
-            .lock()
-            .expect("projector poisoned")
-            .project_at(committed.seq, &committed.event);
+        let mut projector = fold.lock().expect("projector poisoned");
+        // A catalog command can put a message directly in this agent's
+        // inbox. A driver sharing the turn needs the actual opening input
+        // in order, ahead of the first response, even when it didn't send it.
+        // Steers already have their own projection. Never echo injections.
+        if opening_inputs
+            && !projector.stepped_this_turn
+            && matches!(committed.event, SessionEvent::UserMessage { .. })
+        {
+            let _ = out.send(AgentEvent::Fact(Box::new(committed.clone())));
+        }
+        let projected = projector.project_at(committed.seq, &committed.event);
+        drop(projector);
         for event in projected {
             let _ = out.send(event);
         }
@@ -2327,6 +2341,9 @@ fn attach(
 
 #[derive(Debug, Deserialize)]
 struct HandleRow {
+    /// Subscribe to just the user fact opening each turn on this handle.
+    #[serde(default)]
+    opening_inputs: bool,
     /// How long a question waits before it is treated as unanswered. A driver
     /// that has gone away must not hold a turn open forever.
     #[serde(default = "default_ask_timeout")]
@@ -2340,6 +2357,7 @@ fn default_ask_timeout() -> u64 {
 impl Default for HandleRow {
     fn default() -> Self {
         Self {
+            opening_inputs: false,
             ask_timeout_secs: default_ask_timeout(),
         }
     }
@@ -2371,13 +2389,16 @@ impl Plugin for AgentHandlePlugin {
     fn provides(&self) -> &'static [&'static str] {
         // A driver renders prompts and answers them, so it fills the asking
         // seams too — and the standalone rows that would otherwise claim them
-        // must stand down.
+        // must stand down. `agent-notice-sink` is the non-persisted display
+        // path: the driver's own event channel, so a once-only hint reaches the
+        // connected driver without touching the session log.
         &[
             "ui",
             "agent-handle",
             "user-questions",
             "approval",
             "tool-driver",
+            "agent-notice-sink",
         ]
     }
     fn description(&self) -> &'static str {
@@ -2386,6 +2407,30 @@ impl Plugin for AgentHandlePlugin {
 
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         mount_handle(ctx, config, true).await
+    }
+}
+
+/// The `agent-notice-sink` provider: the driver's own event channel.
+struct DriverNoticeSink {
+    asker: Arc<Asker>,
+}
+
+impl crate::seams::AgentNoticeSink for DriverNoticeSink {
+    fn describe(&self) -> String {
+        "the driver's event channel, for non-persisted display notices".into()
+    }
+    fn hint(&self, session: &str, detail: String) {
+        // One handle, one conversation: the events carry no session, so a
+        // member's or a delegated child's hint would read as the lead's.
+        let delegated = self
+            .asker
+            .ctx
+            .service::<AgentsSvc>()
+            .and_then(|agents| agents.by_session(session))
+            .is_some_and(|agent| agent.parent().is_some());
+        if !delegated {
+            self.asker.emit(AgentEvent::Hint(detail));
+        }
     }
 }
 
@@ -2412,7 +2457,17 @@ impl Plugin for QuestionsHandlePlugin {
         &["tools", "llm", "compaction", "session-defaults", "commands"]
     }
     fn provides(&self) -> &'static [&'static str] {
-        &["ui", "agent-handle", "user-questions", "tool-driver"]
+        // `agent-notice-sink` because this row shares `mount_handle` with
+        // `ui-handle`, which fills that seam unconditionally — declaring it
+        // here keeps the audit honest (ProvidedButNotDeclared) and the capability
+        // map complete for a tree mounted on this row.
+        &[
+            "ui",
+            "agent-handle",
+            "user-questions",
+            "tool-driver",
+            "agent-notice-sink",
+        ]
     }
     fn description(&self) -> &'static str {
         "the AgentHandle protocol, asking the driver questions; approvals are the tree's own rows"
@@ -2430,7 +2485,8 @@ async fn mount_handle(ctx: &Context, config: &Value, approvals: bool) -> Result<
         serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
     };
 
-    let wire = wire();
+    let mut wire = wire();
+    wire.opening_inputs = row.opening_inputs;
     let asker = Arc::new(Asker::new(
         ctx.clone(),
         wire.events.clone(),
@@ -2458,6 +2514,15 @@ async fn mount_handle(ctx: &Context, config: &Value, approvals: bool) -> Result<
     // already there.
     let _ = ctx
         .provide::<UserQuestionsSvc>(asker.clone())
+        .map_err(|e| e.to_string())?;
+    // The non-persisted display seam, filled alongside the asking seams: the
+    // driver's own event channel, so a once-only hint reaches the connected
+    // driver without touching the session log (and without coupling a display
+    // fact to the session format version).
+    let _ = ctx
+        .provide::<crate::seams::AgentNoticeSinkSvc>(Arc::new(DriverNoticeSink {
+            asker: asker.clone(),
+        }))
         .map_err(|e| e.to_string())?;
     if approvals {
         let _ = ctx

@@ -225,3 +225,40 @@ test('session load rebuilds projection, while switch and clear remove stale todo
   state = chatReducer(state, { type: 'CLEAR_CHAT' });
   assert.deepEqual(state.activeTodos, []);
 });
+
+test('every new user request starts with an empty task list', () => {
+  let state = chatReducer(
+    { ...initialState, messages: [], activeTodos: [{ content: '旧任务', status: 'pending' }] },
+    { type: 'ADD_USER_MESSAGE', text: '你好' },
+  );
+  assert.deepEqual(state.activeTodos, []);
+
+  // Even inside an existing conversation, the next request must not show the
+  // previous turn's task list.
+  state = chatReducer(
+    {
+      ...initialState,
+      messages: [{ id: 'a1', role: 'assistant', text: 'done', timestamp: 1 }],
+      activeTodos: [{ content: '上一轮任务', status: 'completed' }],
+    },
+    { type: 'ADD_USER_MESSAGE', text: '继续' },
+  );
+  assert.deepEqual(state.activeTodos, []);
+
+  // A queued follow-up becomes the next request and clears the list too.
+  state = chatReducer(
+    {
+      ...initialState,
+      activeTodos: [{ content: '上一轮任务', status: 'in_progress' }],
+      queuedMessages: [{ id: 'q1', role: 'user', text: '排队消息', queued: true, timestamp: 1 }],
+    },
+    { type: 'queuedMessageSent', id: 'q1', text: '排队消息' },
+  );
+  assert.deepEqual(state.activeTodos, []);
+
+  state = chatReducer(
+    { ...initialState, messages: [], activeTodos: [{ content: '旧任务', status: 'in_progress' }] },
+    { type: 'START_GENERATION' },
+  );
+  assert.deepEqual(state.activeTodos, []);
+});

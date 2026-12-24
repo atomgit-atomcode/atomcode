@@ -71,6 +71,7 @@ uuid = { version = "1", features = ["v4"] }
 tokio-util = "0.7"
 tracing = "0.1"
 sha2 = "0.10"
+ring = "0.17"
 # Runtime packages ship as a `.tar.gz` bundle: one file to fetch, one file to
 # verify. Both crates are already in the workspace lock (via other deps), so
 # this adds no new download.

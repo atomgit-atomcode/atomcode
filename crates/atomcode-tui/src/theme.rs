@@ -1145,6 +1145,7 @@ mod tests {
             Color::Ansi(n) => Some(caps.palette.rendered(n)),
             Color::Role(_) => unreachable!("resolution does not produce a role"),
             Color::Picture(_) => unreachable!("resolution does not produce a picture colour"),
+            Color::Chosen(..) => unreachable!("resolution does not produce a chosen colour"),
             Color::Ground => unreachable!("resolution does not produce the ground"),
         }
     }

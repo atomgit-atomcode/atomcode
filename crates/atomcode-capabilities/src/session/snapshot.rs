@@ -106,6 +106,7 @@ pub struct SnapshotHook {
     dirs: crate::ProductDirs,
     session_id: String,
     working_dir: String,
+    workspace_prefix: Option<std::path::PathBuf>,
     lease: Option<SessionLease>,
     accum: Mutex<TurnAccum>,
     persistence_status: SnapshotPersistenceStatus,
@@ -117,6 +118,8 @@ type PendingCapture = Arc<Shared<BoxFuture<'static, Result<Option<String>, Strin
 
 #[derive(Default)]
 struct RewindState {
+    // Hand off this capture once, independently of rewind retention/GC.
+    observation: Option<(u64, super::events::TurnFiles)>,
     checkpoint: Option<Arc<WorkspaceCheckpoint>>,
     unavailable: Option<CodeRewindUnavailable>,
     transaction_unavailable: Option<String>,
@@ -165,6 +168,7 @@ struct PendingRewindPoint {
     prompt_number: usize,
     prompt_preview: String,
     before_tree: Option<String>,
+    head: Arc<std::sync::OnceLock<String>>,
     capture: Option<PendingCapture>,
 }
 
@@ -234,6 +238,15 @@ struct ModelAttribution {
 }
 
 impl SnapshotHook {
+    pub fn take_turn_files(&self, turn: u64) -> super::events::TurnFiles {
+        let mut state = self.rewind.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .observation
+            .take()
+            .filter(|(id, _)| *id == turn)
+            .map_or(super::events::TurnFiles::Unavailable, |(_, files)| files)
+    }
+
     pub fn new(
         mgr: Arc<SessionManager>,
         session_id: impl Into<String>,
@@ -308,6 +321,15 @@ impl SnapshotHook {
             mgr,
             dirs: dirs.clone(),
             session_id,
+            // Rewind operates on the full repository. UI file links are scoped
+            // to the directory from which the session was opened.
+            workspace_prefix: rewind.checkpoint.as_ref().and_then(|cp| {
+                std::fs::canonicalize(&working_dir)
+                    .ok()?
+                    .strip_prefix(cp.worktree())
+                    .ok()
+                    .map(std::path::Path::to_owned)
+            }),
             working_dir,
             lease: None,
             accum: Mutex::new(TurnAccum::default()),
@@ -820,6 +842,31 @@ impl SnapshotHook {
         }
     }
 
+    // A refused size check has not written anything. Retry only that case;
+    // the caller restores both old points and pins on any persistence failure.
+    fn save_completed_ledger(&self, ledger: &mut RewindLedger) -> super::SessionResult<()> {
+        let save = |ledger: &RewindLedger| match &self.lease {
+            Some(lease) => self.mgr.save_rewind_ledger_with_lease(lease, ledger),
+            None => self.mgr.save_rewind_ledger(&self.session_id, ledger),
+        };
+        match save(ledger) {
+            Err(SessionStoreError::TooLarge {
+                kind: "rewind ledger",
+                limit,
+                ..
+            }) => {
+                ledger
+                    .fit_file_details(limit)
+                    .map_err(|error| SessionStoreError::Corrupt {
+                        kind: "rewind ledger",
+                        message: error.to_string(),
+                    })?;
+                save(ledger)
+            }
+            result => result,
+        }
+    }
+
     fn replace_rewind_points_locked(
         &self,
         rewind: &mut RewindState,
@@ -1033,6 +1080,21 @@ fn reindex_compacted_sidecars(
 }
 
 impl SnapshotHook {
+    /// How many of `messages` the session keeps, which is what its index
+    /// counts: a log does not hold the system prompt, a snapshot does.
+    fn stored_count(&self, messages: &[Message]) -> u32 {
+        let events = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| self.mgr.is_event_session(lease.id()));
+        let count = if events {
+            super::events::without_system_prompt(messages).len()
+        } else {
+            messages.len()
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     fn save_compaction(&self, snapshot: &SessionSnapshot) -> Result<(), SessionStoreError> {
         if let Some(lease) = &self.lease {
             return self.mgr.commit_native_runtime_mutation(
@@ -1040,6 +1102,7 @@ impl SnapshotHook {
                 snapshot,
                 |current_snapshot, meta, presentation| {
                     reindex_compacted_sidecars(current_snapshot, snapshot, meta, presentation);
+                    meta.message_count = self.stored_count(&snapshot.messages);
                     Ok(())
                 },
             );
@@ -1137,7 +1200,10 @@ impl LifecycleHooks for SnapshotHook {
         let capture_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());
+        let head = Arc::new(std::sync::OnceLock::new());
         let capture = capture_pin.clone().map(|pin| {
+            let head = head.clone();
+            let repo = checkpoint.clone();
             let cancel = cancel.clone();
             let span = tracing::Span::current();
             let job = tokio::task::spawn_blocking(move || {
@@ -1150,6 +1216,11 @@ impl LifecycleHooks for SnapshotHook {
                     Err(WorkspaceCheckpointError::CaptureCancelled) => Ok(None),
                     result => result.map_err(|error| error.to_string()),
                 };
+                if matches!(result, Ok(Some(_))) {
+                    if let Some(id) = repo.and_then(|repo| repo.turn_head(&budget)) {
+                        let _ = head.set(id);
+                    }
+                }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 span.in_scope(|| {
                     if let Err(error) = &result {
@@ -1199,6 +1270,7 @@ impl LifecycleHooks for SnapshotHook {
                 prompt_number,
                 prompt_preview,
                 before_tree: None,
+                head,
                 capture,
             });
         }
@@ -1284,6 +1356,7 @@ impl LifecycleHooks for SnapshotHook {
         let after_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());
+        let mut imported = std::collections::BTreeSet::new();
         let completed_rewind = match pending {
             Some(pending) => {
                 let workspace = match (pending.before_tree, checkpoint) {
@@ -1297,7 +1370,10 @@ impl LifecycleHooks for SnapshotHook {
                                 return Ok(None);
                             };
                             let files = checkpoint.diff_with_budget(&before_tree, &after_tree, Some(&budget))?;
-                            Ok::<_, WorkspaceCheckpointError>(Some((before_tree, after_tree, files)))
+                            let synced = pending.head.get().filter(|_| !files.is_empty()).and_then(|id| {
+                                checkpoint.imported_paths(id, &before_tree, &after_tree, &budget)
+                            });
+                            Ok::<_, WorkspaceCheckpointError>(Some((before_tree, after_tree, files, synced)))
                         })
                         .await
                         .unwrap_or_else(|error| {
@@ -1314,7 +1390,10 @@ impl LifecycleHooks for SnapshotHook {
                     _ => None,
                 };
                 let (before_tree, after_tree, files) = workspace
-                    .map(|(before, after, files)| (Some(before), Some(after), files))
+                    .map(|(before, after, files, synced)| {
+                        imported = synced.unwrap_or_default();
+                        (Some(before), Some(after), files)
+                    })
                     .unwrap_or_else(|| (None, None, Vec::new()));
                 Some(RewindPoint {
                     turn_id,
@@ -1322,11 +1401,36 @@ impl LifecycleHooks for SnapshotHook {
                     prompt_preview: pending.prompt_preview,
                     before_tree,
                     after_tree,
+                    file_totals: None,
                     files,
                 })
             }
             None => None,
         };
+        let observation = match (&completed_rewind, &self.workspace_prefix) {
+            (Some(point), Some(prefix))
+                if point.after_tree.is_some() && point.before_tree.is_some() =>
+            {
+                let files = point
+                    .files
+                    .iter()
+                    .filter(|file| !imported.contains(&file.path))
+                    .filter_map(|file| {
+                        let path = std::path::Path::new(&file.path).strip_prefix(prefix).ok()?;
+                        Some(super::FileChangeSummary {
+                            path: path.to_str()?.to_owned(),
+                            ..file.clone()
+                        })
+                    })
+                    .collect();
+                super::events::TurnFiles::Measured { files }
+            }
+            _ => super::events::TurnFiles::Unavailable,
+        };
+        self.rewind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observation = Some((turn_id, observation));
         let now = now_ms();
         let (
             duration_ms,
@@ -1366,11 +1470,12 @@ impl LifecycleHooks for SnapshotHook {
             .unwrap_or_default();
 
         let msg_count = convo.messages.len();
+        let stored_count = self.stored_count(&convo.messages);
         let update_meta = |meta: &mut SessionMeta| {
             meta.auto_name_from_messages(&convo.messages);
             meta.updated_at = now;
             meta.turn_count = meta.turn_count.saturating_add(1);
-            meta.message_count = msg_count as u32;
+            meta.message_count = stored_count;
             // Only legacy position-only stats can be judged by message count.
             // Native stats have stable turn ids and are reindexed exclusively by
             // the explicit compaction/undo seams.
@@ -1478,14 +1583,12 @@ impl LifecycleHooks for SnapshotHook {
                     }
                 }
             }
-            let ledger = RewindLedger {
+            let mut ledger = RewindLedger {
                 version: LEDGER_VERSION,
-                points: rewind.points.clone(),
+                points: std::mem::take(&mut rewind.points),
             };
-            let saved = match &self.lease {
-                Some(lease) => self.mgr.save_rewind_ledger_with_lease(lease, &ledger),
-                None => self.mgr.save_rewind_ledger(&self.session_id, &ledger),
-            };
+            let saved = self.save_completed_ledger(&mut ledger);
+            rewind.points = ledger.points;
             if let Err(error) = saved {
                 if let Some(checkpoint) = rewind.checkpoint.as_ref().filter(|_| has_workspace) {
                     if let Ok(missing) = checkpoint.retain_points_report(&previous_points) {
@@ -1596,6 +1699,91 @@ mod tests {
                 std::fs::read(hook.mgr.events_path(&hook.session_id).unwrap()).unwrap(),
                 before,
                 "checkpoint retention must not rewrite or append conversation facts"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn turn_files_exclude_rebased_updates_but_rewind_keeps_them() {
+        let (hook, _manager, _root, work, _) = workspace_hook("turn-rebase");
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
+        git(&work, &["checkout", "-qb", "upstream"]);
+        std::fs::write(work.join("remote"), "other work\n").unwrap();
+        git(&work, &["add", "remote"]);
+        git(&work, &["commit", "-qm", "upstream"]);
+        git(&work, &["checkout", "-qb", "local", "HEAD^"]);
+        // The previous turn had already written tracked.txt.
+        let mut conversation = convo_with(1);
+        hook.turn_start(&mut conversation).await;
+        hook.wait_for_checkpoint().await.unwrap();
+        git(&work, &["commit", "-qam", "docs"]);
+        git(&work, &["rebase", "upstream"]);
+        std::fs::write(work.join("generated"), "rebuilt\n").unwrap();
+        git(&work, &["add", "generated"]);
+        git(&work, &["commit", "--amend", "--no-edit", "-q"]);
+        hook.turn_complete(
+            &conversation,
+            &StopReason::Stopped,
+            &TurnCtx {
+                turn_id: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(hook.rewind_points()[0].files.len(), 2);
+        let super::super::events::TurnFiles::Measured { files } = hook.take_turn_files(1) else {
+            panic!("expected a measured turn")
+        };
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["generated"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn turn_files_keep_local_edits_across_pull_and_merge() {
+        for integrate in [
+            &["pull", "--ff-only", ".", "upstream"][..],
+            &["merge", "--no-ff", "--no-edit", "upstream"][..],
+        ] {
+            let (hook, _manager, _root, work, _) = workspace_hook("turn-merge");
+            git(&work, &["config", "user.name", "Test"]);
+            git(&work, &["config", "user.email", "test@example.invalid"]);
+            git(&work, &["config", "commit.gpgsign", "false"]);
+            git(&work, &["checkout", "-qb", "upstream"]);
+            std::fs::write(work.join("remote"), "other work\n").unwrap();
+            std::fs::write(work.join("shared"), "imported\n").unwrap();
+            git(&work, &["add", "remote", "shared"]);
+            git(&work, &["commit", "-qm", "upstream"]);
+            git(&work, &["checkout", "-qb", "local", "HEAD^"]);
+            let mut conversation = convo_with(1);
+            hook.turn_start(&mut conversation).await;
+            hook.wait_for_checkpoint().await.unwrap();
+            git(&work, integrate);
+            std::fs::write(work.join("shared"), "local version\n").unwrap();
+            std::fs::write(work.join("tracked.txt"), "local commit\n").unwrap();
+            git(&work, &["commit", "-qam", "local"]);
+            hook.turn_complete(
+                &conversation,
+                &StopReason::Stopped,
+                &TurnCtx {
+                    turn_id: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let super::super::events::TurnFiles::Measured { files } = hook.take_turn_files(1)
+            else {
+                panic!("expected a measured turn")
+            };
+            assert_eq!(
+                files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                ["shared", "tracked.txt"],
+                "{integrate:?}"
             );
         }
     }
@@ -1778,6 +1966,9 @@ mod tests {
         assert_eq!(points[1].turn_id, 2);
         assert!(points[1].before_tree.is_none() && points[1].after_tree.is_none());
         assert!(points[1].files.is_empty());
+        assert!(
+            matches!(hook.take_turn_files(2), super::super::events::TurnFiles::Measured {files} if files.len()==1 && files[0].path=="tracked.txt")
+        );
         assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
         assert!(!manager.has_inflight_snapshot(id));
         assert!(hook.persistence_status.take_auxiliary_warning().is_none());
@@ -1822,6 +2013,98 @@ mod tests {
             std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
             "after 2\n"
         );
+    }
+
+    fn build_outputs(count: usize) -> Vec<FileChangeSummary> {
+        (0..count)
+            .map(|i| FileChangeSummary {
+                path: format!("target/debug/incremental/测试/{i:06}-sample.o"),
+                additions: u64::from(i % 2 == 0),
+                deletions: 0,
+                binary: i % 2 != 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oversized_single_turn_keeps_older_details_and_round_trips() {
+        let id = "huge-turn";
+        let (hook, manager, _root) = hook(id);
+        let mut old = rewind_point(1, 1);
+        old.files = build_outputs(3);
+        let mut large = rewind_point(2, 2);
+        large.files = build_outputs(75000);
+        let mut ledger = RewindLedger {
+            version: LEDGER_VERSION,
+            points: vec![old.clone(), large],
+        };
+        assert!(matches!(
+            manager.save_rewind_ledger(id, &ledger),
+            Err(SessionStoreError::TooLarge { .. })
+        ));
+        hook.save_completed_ledger(&mut ledger).unwrap();
+        assert_eq!(manager.load_rewind_ledger(id).unwrap(), ledger);
+        assert_eq!(ledger.points[0], old);
+        assert!(ledger.points[1].files.is_empty());
+        let totals = ledger.points[1].file_totals.unwrap();
+        assert_eq!(
+            (totals.count, totals.binary, totals.additions),
+            (75000, 37500, 37500)
+        );
+        assert_eq!(ledger.points[1].before_tree, old.before_tree);
+        assert_eq!(ledger.points[1].after_tree, old.after_tree);
+        ledger.points[1].files = build_outputs(1);
+        assert!(ledger.validate().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn cumulative_ledger_keeps_newest_details_and_restores_from_summarized_trees() {
+        let id = "cumulative-rewind";
+        let (hook, manager, _root, worktree, dirs) = workspace_hook(id);
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut meta = SessionMeta::new(id, worktree.to_str().unwrap(), now_ms());
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new(id),
+                &meta,
+            )
+            .unwrap();
+        let hook = hook.with_lease(lease);
+        finish_workspace_turn(&hook, &worktree, 1).await;
+        finish_workspace_turn(&hook, &worktree, 2).await;
+        // Inflate only display rows; both workspace trees are real.
+        {
+            let mut state = hook.rewind.lock().unwrap();
+            for point in &mut state.points {
+                point.files = build_outputs(25000);
+            }
+        }
+        finish_workspace_turn(&hook, &worktree, 3).await;
+        assert_eq!(hook.persistence_status.take_auxiliary_warning(), None);
+        let points = hook.rewind_points();
+        assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].file_totals.unwrap().count, 25000);
+        assert_eq!(points[1].files.len(), 25000);
+        assert_eq!(points[2].files[0].path, "tracked.txt");
+        drop(hook);
+        let hook = SnapshotHook::new(manager.clone(), id, worktree.to_str().unwrap(), &dirs)
+            .with_lease(manager.acquire_lease(id).unwrap());
+        assert_eq!(hook.rewind_points(), points);
+        let receipt = hook.begin_rewind(&points[0], true, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "first baseline\n"
+        );
+        hook.compensate_rewind(receipt).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "after 3\n"
+        );
+        assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1893,6 +2176,7 @@ mod tests {
             prompt_number: 1,
             prompt_preview: "hi".into(),
             before_tree: None,
+            head: Default::default(),
             capture: Some(capture),
         });
     }
@@ -2044,6 +2328,7 @@ mod tests {
             prompt_preview: format!("prompt {prompt_number}"),
             before_tree: Some("a".repeat(40)),
             after_tree: Some("b".repeat(40)),
+            file_totals: None,
             files: Vec::new(),
         }
     }
@@ -2411,6 +2696,47 @@ mod tests {
         CompactionCheckpoint::save(&hook, &snapshot).expect("checkpoint save");
 
         assert_eq!(manager.load_snapshot("compact-now").unwrap(), snapshot);
+    }
+
+    /// A log does not hold the system prompt, and its index does not count it.
+    #[tokio::test]
+    async fn an_event_session_does_not_count_the_system_prompt() {
+        let (_, manager, _dir) = hook("counted");
+        let lease = manager.acquire_lease("counted").unwrap();
+        let mut meta = SessionMeta::new("counted", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new("counted"),
+                &meta,
+            )
+            .unwrap();
+        let held = vec![Message::user("go"), Message::assistant("ok", vec![])];
+        manager
+            .append_conversation_change(&lease, &held, 1)
+            .unwrap();
+        let hook =
+            SnapshotHook::new(manager.clone(), "counted", "/p", &test_dirs()).with_lease(lease);
+        let mut sent = vec![Message::system("You are a coding agent")];
+        sent.extend(held);
+        let mut convo = Conversation::new();
+        convo.messages = sent;
+        let snapshot = SessionSnapshot::from_conversation(&convo);
+
+        hook.turn_complete(
+            &convo,
+            &StopReason::Stopped,
+            &TurnCtx {
+                turn_id: 1,
+                ..TurnCtx::default()
+            },
+        )
+        .await;
+        assert_eq!(manager.read_meta("counted").unwrap().message_count, 2);
+
+        hook.save_compaction(&snapshot).unwrap();
+        assert_eq!(manager.read_meta("counted").unwrap().message_count, 2);
     }
 
     #[test]

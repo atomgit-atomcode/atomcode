@@ -988,8 +988,10 @@ async fn a_stored_session_is_listed_and_resumed_with_its_history() {
     );
 }
 
+/// A `task` child whose turn ended is not kept: its report is in the lead's
+/// conversation. One cut off with its process is, and stays readable.
 #[tokio::test]
-async fn a_resumed_lead_can_list_and_replay_a_retained_task() {
+async fn a_resumed_lead_lists_and_replays_only_the_task_that_was_cut_off() {
     let env = env();
     let mut connection = connected_with(&env, SubagentPolicy::Enabled).await;
     let lead = connection.session.clone();
@@ -1007,6 +1009,7 @@ async fn a_resumed_lead_can_list_and_replay_a_retained_task() {
         .send(message("delegate one task"))
         .unwrap();
     through_turn(&mut connection).await;
+    let cut_off = a_task_cut_off_under(&env, &lead);
 
     let Ok(HostReply::SessionChanged { session: fresh }) = connection
         .control
@@ -1060,17 +1063,54 @@ async fn a_resumed_lead_can_list_and_replay_a_retained_task() {
     let [task] = sessions.as_slice() else {
         panic!("retained tasks: {sessions:?}");
     };
-    assert_eq!(task.label.as_deref(), Some("Audit parser"));
+    assert_eq!(
+        (&task.id, task.label.as_deref()),
+        (&cut_off, Some("Audit lexer"))
+    );
     connection.commands.send(subscribe(&task.id)).unwrap();
     let history = until(&mut connection, |event| {
         matches!(event, AgentEvent::Fact(fact) if fact.session == task.id
-            && matches!(fact.event, SessionEvent::TurnEnd { .. }))
+            && matches!(fact.event, SessionEvent::UserMessage { .. }))
     })
     .await;
     assert_eq!(
         user_messages(&history, &task.id),
-        ["Read the parser and report."]
+        ["Read the lexer and report."]
     );
+}
+
+/// What a process that died during a delegated task leaves in the store: the
+/// child's log, begun and with no end of its turn.
+fn a_task_cut_off_under(env: &Env, lead: &str) -> String {
+    use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+    use atomcode_kernel::session::{LoggedEvent, SessionHeader};
+    let store = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let id = "sub-cut-off";
+    let lease = store.acquire_lease(id).unwrap();
+    let mut header = SessionHeader::new(id);
+    header.parent = Some(lead.to_string());
+    header.label = Some("Audit lexer".into());
+    let mut meta = SessionMeta::new(id, store.read_meta(lead).unwrap().working_dir, 1);
+    meta.owner = StorageOwner::Native;
+    meta.parent = header.parent.clone();
+    store.create_event_session(&lease, &header, &meta).unwrap();
+    let events = [
+        SessionEvent::TurnStart { turn: 1 },
+        SessionEvent::UserMessage {
+            turn: 1,
+            text: "Read the lexer and report.".into(),
+            images: Vec::new(),
+        },
+    ];
+    let logged: Vec<_> = (1..)
+        .zip(events)
+        .map(|(seq, event)| LoggedEvent { seq, at: 1, event })
+        .collect();
+    store.append_events(&lease, &logged).unwrap();
+    id.to_string()
 }
 
 /// Interactive `/resume` must not strand a person merely because another
@@ -1882,16 +1922,111 @@ async fn an_undo_to_a_named_point_goes_back_to_before_that_turn() {
 /// same-session rebuild ADR 0022 rules out.
 #[tokio::test]
 async fn an_undo_reaches_the_subscriber_as_a_fact_and_rebuilds_nothing() {
+    undone_live(&env(), Vec::new(), vec![message("first thing")]).await;
+}
+
+/// The same in a repository with changes in it, where every input is preceded
+/// by what was observed about the workspace: that goes back with the input.
+#[tokio::test]
+async fn an_undo_in_a_dirty_repository_rebuilds_nothing_either() {
     let env = env();
-    let (mut connection, front_end) = connected_as(&env, SubagentPolicy::Disabled, None).await;
+    dirty_repository(&env);
+    let mut connection = undone_live(&env, Vec::new(), vec![message("first thing")]).await;
+
+    connection.commands.send(message("instead")).unwrap();
+    through_turn(&mut connection).await;
+    let requests = env.script.requests.lock().unwrap();
+    let observed = |messages: &[Message]| {
+        messages
+            .iter()
+            .filter(|m| atomcode_capabilities::worktree_status::is_start_reminder(&m.text))
+            .count()
+    };
+    let (_, asked) = requests
+        .iter()
+        .rfind(|(_, messages)| messages.iter().any(|m| m.text == "instead"))
+        .unwrap();
+    assert_eq!(observed(asked), 1, "{asked:#?}");
+}
+
+/// The same when the input brought a skill with it, invoked by name or matched
+/// to the task, in a repository with changes in it: the skill's text was for
+/// that input. Not the first input: what the session is told once when it
+/// starts stays, and is ahead of that one.
+#[tokio::test]
+async fn an_undo_takes_back_the_skill_its_input_brought() {
+    let invoked = AgentCommand::Invoke {
+        id: "skill".into(),
+        session: String::new(),
+        name: "skills".into(),
+        args: "steps now".into(),
+        images: Vec::new(),
+    };
+    for (input, body) in [
+        (invoked, "SKILL BODY"),
+        (
+            message("排查一下为什么程序崩溃"),
+            "Automatically loaded static skill",
+        ),
+    ] {
+        let env = env();
+        dirty_repository(&env);
+        let skills = env.project.path().join("skills");
+        std::fs::create_dir_all(skills.join("steps")).unwrap();
+        std::fs::write(
+            skills.join("steps/SKILL.md"),
+            "---\nname: steps\ndescription: test\n---\nSKILL BODY",
+        )
+        .unwrap();
+        let mut connection =
+            undone_live(&env, vec![skills], vec![message("first thing"), input]).await;
+        let had = |messages: &[Message]| messages.iter().any(|m| m.text.contains(body));
+        let last = |env: &Env| {
+            let requests = env.script.requests.lock().unwrap();
+            let asked = requests
+                .iter()
+                .rfind(|(_, m)| m.iter().any(|m| m.text == "first thing"));
+            asked.unwrap().1.clone()
+        };
+        assert!(had(&last(&env)), "the setup brought no {body}");
+        connection.commands.send(message("instead")).unwrap();
+        through_turn(&mut connection).await;
+        let asked = last(&env);
+        assert!(asked.iter().any(|m| m.text == "instead"));
+        assert!(!had(&asked), "{asked:#?}");
+    }
+}
+
+fn dirty_repository(env: &Env) {
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "--template="])
+        .current_dir(env.project.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(env.project.path().join("new.txt"), "new").unwrap();
+}
+
+/// Say each of `inputs`, undo the last, and hold that it was one fact in the
+/// log and no rebuild.
+async fn undone_live(
+    env: &Env,
+    skills: Vec<std::path::PathBuf>,
+    inputs: Vec<AgentCommand>,
+) -> HostConnection {
+    let (mut connection, front_end) =
+        connected_full(env, SubagentPolicy::Disabled, None, skills).await;
     let session = connection.session.clone();
     connection.commands.send(subscribe(&session)).unwrap();
-    connection.commands.send(message("first thing")).unwrap();
-    let seen = [
-        through_turn(&mut connection).await,
-        quiet(&mut connection).await,
-    ]
-    .concat();
+    let mut seen = Vec::new();
+    for mut input in inputs {
+        if let AgentCommand::Invoke { session: to, .. } = &mut input {
+            to.clone_from(&session);
+        }
+        connection.commands.send(input).unwrap();
+        seen.extend(through_turn(&mut connection).await);
+    }
+    seen.extend(quiet(&mut connection).await);
     let latest = last_seen(&seen, &session);
     let apps = front_end.apps_fed();
 
@@ -1940,6 +2075,7 @@ async fn an_undo_reaches_the_subscriber_as_a_fact_and_rebuilds_nothing() {
         apps,
         "an undo on the live session rebuilt nothing"
     );
+    connection
 }
 
 /// Every fact an undo puts in the log reaches the subscriber — also when the
@@ -3040,6 +3176,146 @@ async fn a_mode_change_is_broadcast_to_watchers_in_the_contracts_own_words() {
         }),
         "the runtime's `Build` did not come back as the contract's `Ask`"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retitle_rejects_a_late_model_after_rename_or_session_change() {
+    use atomcode_harness::{feed::Feed, seams::LlmUtilitySvc};
+    #[derive(Default)]
+    struct DelayedTitle(tokio::sync::Notify, tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl LlmProvider for DelayedTitle {
+        fn model_name(&self) -> &str {
+            "delayed-title"
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            self.0.notify_one();
+            self.1.notified().await;
+            Ok(Box::pin(futures::stream::iter([
+                StreamEvent::TextDelta("late result".into()),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+    let env = env();
+    std::fs::write(
+        env._home.path().join("config.toml"),
+        "[ui]\nai_session_naming = true\n",
+    )
+    .unwrap();
+    let (connection, front) = connected_as(&env, SubagentPolicy::Disabled, None).await;
+    let session = connection.session.clone();
+    let control = &connection.control;
+    let app = front.app().unwrap();
+    let provider = Arc::new(DelayedTitle::default());
+    let _service = app.provide::<LlmUtilitySvc>(provider.clone()).unwrap();
+    let agent = Feed::find(&app, &session).unwrap();
+    let log = agent.session();
+    // Pre-name it so the first-prompt policy cannot consume our delayed call.
+    let rename = |name: &str| HostCommand::Rename {
+        session: session.clone(),
+        title: name.into(),
+    };
+    control.call(rename("original")).await.unwrap();
+    atomcode_harness::session::commit(
+        agent.ctx(),
+        &log,
+        SessionEvent::UserMessage {
+            turn: 1,
+            text: "a new topic".into(),
+            images: vec![],
+        },
+    );
+    for action in [
+        rename("manual"),
+        HostCommand::NewSession {
+            session: session.clone(),
+        },
+    ] {
+        let pending = control.call(HostCommand::Retitle {
+            session: session.clone(),
+        });
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("expected a pending title, got {result:?}"),
+            _ = provider.0.notified() => {}
+        }
+        control.call(action).await.unwrap();
+        provider.1.notify_one();
+        assert!(matches!(pending.await, Err(HostError::Failed { .. })));
+        assert_eq!(log.title().as_deref(), Some("manual"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retitle_persists_the_newest_prompt_as_an_explicit_choice() {
+    let env = env();
+    std::fs::write(
+        env._home.path().join("config.toml"),
+        "[ui]\nai_session_naming = false\n",
+    )
+    .unwrap();
+    let (mut connection, front) = connected_as(&env, SubagentPolicy::Disabled, None).await;
+    let session = connection.session.clone();
+    let retitle = || HostCommand::Retitle {
+        session: session.clone(),
+    };
+    assert!(matches!(
+        connection.control.call(retitle()).await,
+        Err(HostError::Failed { .. })
+    ));
+    for text in ["first topic", "current topic"] {
+        connection.commands.send(message(text)).unwrap();
+        through_turn(&mut connection).await;
+    }
+    let control = &connection.control;
+    control
+        .call(HostCommand::Rename {
+            session: session.clone(),
+            title: "old choice".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(control.call(retitle()).await, Ok(HostReply::DoneWithNote { note }) if note.contains("current topic"))
+    );
+    let Ok(HostReply::SessionChanged { session: second }) = control
+        .call(HostCommand::NewSession {
+            session: session.clone(),
+        })
+        .await
+    else {
+        panic!("new session")
+    };
+    let Ok(HostReply::Sessions { sessions, .. }) = control
+        .call(HostCommand::ListSessions { working_dir: None })
+        .await
+    else {
+        panic!("session catalog")
+    };
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.id == session && s.title.as_deref() == Some("current topic")),
+        "{sessions:?}"
+    );
+    control
+        .call(HostCommand::Resume {
+            session: second,
+            target: session.clone(),
+        })
+        .await
+        .unwrap();
+    let log = atomcode_harness::feed::Feed::find(&front.app().unwrap(), &session)
+        .unwrap()
+        .session();
+    assert_eq!(log.title().as_deref(), Some("current topic"));
+    assert!(log.read_events(|events| events.iter().any(|entry| matches!(&entry.event, SessionEvent::Titled { title, user_set: true, .. } if title == "current topic"))));
 }
 
 /// The catalog a person picks a model from, the name they give the session, and

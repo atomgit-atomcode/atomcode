@@ -22,7 +22,7 @@
 #[cfg(feature = "tools")]
 pub(crate) mod detail;
 mod task_probe;
-pub use task_probe::{inspect, WorktreeStatus};
+pub use task_probe::{inspect, is_start_reminder, WorktreeStatus};
 
 use std::path::Path;
 use std::process::Command;

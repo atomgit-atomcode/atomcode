@@ -186,6 +186,15 @@ pub struct ModelProfileConfig {
     pub supports_vision: Option<bool>,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+    /// The budget window compaction pressure is measured against, when it should
+    /// be smaller than the physical `context_window`. A model with a 1M physical
+    /// window on a paid account can be configured to compact as if its window
+    /// were 256k: the trigger, the drain gate and the recent-keep budget all
+    /// scale from this number, while overflow recovery and usage reporting stay
+    /// on the physical window. Unset, `0`, or not smaller than `context_window`
+    /// means no budget. See `docs/context-window-budget.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     /// Per-model capability rank for the `task` subagent's strong/weak routing
@@ -265,6 +274,31 @@ pub struct ModelProfileConfig {
     pub rank: Option<u32>,
 }
 
+impl ModelProfileConfig {
+    /// `effective_window` when it is a real compaction budget: positive and
+    /// smaller than what the model can hold.
+    pub fn compaction_budget(&self) -> Option<usize> {
+        self.effective_window
+            .filter(|budget| (1..self.context_window).contains(budget))
+    }
+
+    /// What to tell the person when `effective_window` is set to a value that
+    /// cannot be a budget and is therefore ignored. `id` is the selection id.
+    pub fn effective_window_problem(&self, id: &str) -> Option<String> {
+        match self.effective_window? {
+            0 => Some(format!(
+                "model `{id}` has effective_window = 0; it is ignored"
+            )),
+            budget if budget > self.context_window => Some(format!(
+                "model `{id}` has effective_window = {budget}, above its context_window = {}; \
+                 it is ignored",
+                self.context_window
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// The order a list of models is shown in: by account, then an account's
 /// ranked models first by [`ModelProfileConfig::rank`], then by model name.
 /// One key for every list, so `/provider` and `/model` never disagree.
@@ -299,6 +333,10 @@ pub struct ResolvedModelConfig {
     /// Final capability after applying the profile override and Auto fallback.
     pub supports_vision: bool,
     pub context_window: usize,
+    /// The profile's `effective_window` when it is a real budget: positive and
+    /// smaller than `context_window`. `None` leaves compaction pressure on the
+    /// physical window.
+    pub effective_window: Option<usize>,
     pub max_tokens: Option<usize>,
     pub system_prompt: Option<String>,
     pub user_agent: Option<String>,

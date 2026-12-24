@@ -31,12 +31,14 @@ async function main() {
     'session-list-regression.test.ts',
     'search.test.ts',
     'todo-regression.test.ts',
+    'turn-grouping.test.ts',
     'tab-title-truncation.test.ts',
     'daemon-client-token.test.ts',
     'daemon-client-token-retry.test.ts',
     'effort-levels.test.ts',
     'cue-context.test.ts',
     'cue-transport.test.ts',
+    'clipboard-files.test.ts',
   ];
 
   // Keep going after the first failure: stopping there hides the real state of every file

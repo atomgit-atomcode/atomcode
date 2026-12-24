@@ -127,6 +127,10 @@ impl LlmProvider for TimedProvider {
         self.inner.context_window()
     }
 
+    fn compaction_window(&self) -> u32 {
+        self.inner.compaction_window()
+    }
+
     fn supports_vision(&self) -> bool {
         self.inner.supports_vision()
     }

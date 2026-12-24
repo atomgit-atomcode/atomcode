@@ -18,6 +18,29 @@ fn authentication_expired(error: &str) -> bool {
         .any(|locale| error == t_with(locale, Msg::ChatAuthExpired))
 }
 
+/// The localized headline of a refreshed credential being refused, without the
+/// server's own words (those stay in the expandable detail).
+fn fresh_credential_rejected(error: &str) -> Option<String> {
+    use atomcode_i18n::product::{t, t_with, Locale, Msg};
+    let error = error
+        .trim()
+        .strip_prefix("provider error: ")
+        .unwrap_or(error.trim());
+    let headline = Msg::ChatFreshAuthRejected { detail: "" };
+    [Locale::En, Locale::ZhCn]
+        .into_iter()
+        .any(|locale| error.starts_with(t_with(locale, headline.clone()).trim_end()))
+        .then(|| {
+            let text = t(headline).into_owned();
+            // Drop the trailing "The server said:" label along with its value.
+            let end = text.trim_end().trim_end_matches([':', '：']);
+            let end = end.rfind(['。', '.']).map_or(end.len(), |at| {
+                at + end[at..].chars().next().map_or(0, char::len_utf8)
+            });
+            text[..end].to_string()
+        })
+}
+
 fn status(error: &str) -> Option<u16> {
     // Read an explicit outer status, never digits in model names or stack traces.
     let error = error
@@ -48,10 +71,23 @@ fn system_proxy_refresh_failed(error: &str) -> bool {
         || detail == "system proxy refresh timed out"
 }
 
+fn model_proxy_failed(error: &str) -> bool {
+    let detail = error
+        .trim()
+        .trim_start_matches("provider error: ")
+        .trim_start_matches("open failed: ");
+    detail.starts_with("model proxy misconfigured: ")
+        // i18n-exempt: protocol marker, classified not shown
+        || detail.starts_with("无法通过模型代理 ")
+}
+
 pub(crate) fn reason(error: &str) -> String {
     if authentication_expired(error) {
         return atomcode_i18n::product::t(atomcode_i18n::product::Msg::ChatAuthExpired)
             .into_owned();
+    }
+    if let Some(headline) = fresh_credential_rejected(error) {
+        return headline;
     }
     let lower = error.to_ascii_lowercase();
     let code = status(error);
@@ -69,6 +105,7 @@ pub(crate) fn reason(error: &str) -> String {
         }
         None if partial_reply_preserved(error) => Msg::ProviderPartialReply,
         None if system_proxy_refresh_failed(error) => Msg::ProviderSystemProxyReadFailed,
+        None if model_proxy_failed(error) => Msg::ProviderModelProxyFailed,
         None if lower.contains("without sending tls close_notify") => Msg::ProviderTlsInterrupted,
         // i18n-exempt: protocol marker, classified not shown
         None if error.contains("等待模型服务响应头") => Msg::ProviderResponseTimeout,
@@ -112,7 +149,7 @@ fn partial_reply_preserved(error: &str) -> bool {
 }
 
 pub(crate) fn advice(error: &str) -> String {
-    if authentication_expired(error) {
+    if authentication_expired(error) || fresh_credential_rejected(error).is_some() {
         return reason(error);
     }
     let action = match status(error) {
@@ -120,6 +157,7 @@ pub(crate) fn advice(error: &str) -> String {
         Some(403) => Msg::ProviderCheckAccess,
         None if partial_reply_preserved(error) => Msg::ProviderContinueReply,
         None if system_proxy_refresh_failed(error) => Msg::ProviderCheckSystemProxy,
+        None if model_proxy_failed(error) => Msg::ProviderCheckModelProxy,
         None if reason(error) == t(Msg::ProviderConnectionTimeout)
             || reason(error) == t(Msg::ProviderTlsInterrupted) =>
         {
@@ -219,6 +257,17 @@ mod tests {
     }
 
     #[test]
+    fn a_model_proxy_failure_names_the_setting_to_check() {
+        for error in [
+            "open failed: 无法通过模型代理 http://h:1 连接模型服务。详情: error sending request",
+            "provider error: model proxy misconfigured: the model proxy has no address",
+        ] {
+            assert_eq!(reason(error), t(Msg::ProviderModelProxyFailed));
+            assert!(advice(error).contains("/config"));
+        }
+    }
+
+    #[test]
     fn transport_summaries_preserve_the_phase_and_recovery_action() {
         let tls = "open failed: peer closed connection without sending TLS close_notify";
         assert_eq!(reason(tls), t(Msg::ProviderTlsInterrupted));
@@ -293,6 +342,26 @@ mod tests {
         // An arbitrary provider key rejection must not suggest product login.
         assert!(!advice("HTTP 401: invalid API key").contains("/login"));
         assert!(!authentication_expired("server says please /login"));
+    }
+
+    #[test]
+    fn a_refused_fresh_login_is_not_reported_as_an_expired_one() {
+        use atomcode_i18n::product::{t_with, Locale, Msg as ProductMsg};
+        for locale in [Locale::En, Locale::ZhCn] {
+            let raw = t_with(
+                locale,
+                ProductMsg::ChatFreshAuthRejected {
+                    detail: "token rejected",
+                },
+            );
+            for error in [raw.to_string(), format!("provider error: {raw}")] {
+                let shown = advice(&error);
+                assert!(shown.contains("401") && shown.contains("/login"), "{shown}");
+                assert!(!shown.contains("token rejected"), "{shown}");
+                assert!(shown.ends_with(['.', '。']), "{shown}");
+                assert!(!authentication_expired(&error));
+            }
+        }
     }
 
     #[test]

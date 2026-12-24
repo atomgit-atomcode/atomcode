@@ -578,6 +578,7 @@ export const initialState: ChatState = {
   sessions: [],
   activeSessionId: undefined,
   activeProjectHash: undefined,
+  historySessionId: undefined,
   contextFiles: [],
   tokenCount: undefined,
   historyOpen: false,
@@ -622,7 +623,14 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         images: action.images,
         timestamp: Date.now(),
       };
-      return { ...state, messages: [...state.messages, msg] };
+      // Every new user request starts with a fresh task list: if this turn
+      // needs tasks the model creates them again; a previous turn's list (or an
+      // earlier conversation's) must not linger into it.
+      return {
+        ...state,
+        messages: [...state.messages, msg],
+        activeTodos: [],
+      };
     }
 
     case 'ADD_QUEUED_MESSAGE': {
@@ -645,6 +653,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         ...state,
         messages: [...state.messages, { ...queued, text: action.text, queued: false }],
         queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
+        activeTodos: [],
       };
     }
 
@@ -694,11 +703,15 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         streaming: true,
         timestamp: Date.now(),
       };
+      // First turn of a conversation with no assistant output yet: clear any
+      // stale task list so a new conversation starts empty.
+      const startsNewConversation = !state.messages.some((message) => message.role === 'assistant');
       return {
         ...state,
         isGenerating: true,
         recoveryLocked: false,
         persistenceWarning: undefined,
+        activeTodos: startsNewConversation ? [] : state.activeTodos,
         messages: [...state.messages, assistant],
       };
     }
@@ -1040,7 +1053,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     // ─── Session management ─────────────────────────
     case 'CLEAR_CHAT':
-      return { ...state, messages: [], queuedMessages: [], activeTodos: [], tokenCount: undefined, contextFiles: [], isGenerating: false, recoveryLocked: false, persistenceWarning: undefined };
+      return { ...state, messages: [], queuedMessages: [], activeTodos: [], tokenCount: undefined, contextFiles: [], isGenerating: false, recoveryLocked: false, persistenceWarning: undefined, historySessionId: undefined };
 
     case 'SET_MODELS': {
       const hasCurrent = action.models.some((m) => m.provider === state.currentProvider);
@@ -1198,6 +1211,31 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
     case 'LOAD_SESSION_MESSAGES': {
       // Convert daemon message format to our ChatMessage format
       const messages: ChatMessage[] = [];
+      const priorMessages = action.sessionId && action.sessionId === state.historySessionId
+        ? state.messages
+        : [];
+      const canReuseId = (
+        previous: ChatMessage | undefined,
+        role: ChatMessage['role'],
+        text: string,
+        toolCalls: ToolCallData[],
+        reasoningContent: string,
+      ): boolean => {
+        if (!previous || previous.streaming) return false;
+        if (previous.role !== role || previous.text !== text) return false;
+        const previousTools = previous.toolCalls ?? [];
+        if (previousTools.length !== toolCalls.length) return false;
+        for (let index = 0; index < previousTools.length; index++) {
+          const before = previousTools[index];
+          const after = toolCalls[index];
+          if (before.id !== after.id || before.name !== after.name || before.args !== after.args) return false;
+        }
+        const previousReasoning = (previous.blocks ?? [])
+          .filter((block) => block.type === 'reasoning')
+          .map((block) => block.content)
+          .join('');
+        return previousReasoning === reasoningContent;
+      };
 
       for (const [rawIndex, m] of action.messages.entries()) {
         const role = normalizeRole(m.role);
@@ -1214,7 +1252,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           const callId = m.tool_result?.call_id;
           const output = textFromContent(m.content);
 
-          if (lastAssistant.toolCalls && output) {
+          if (lastAssistant.toolCalls && (output || m.tool_result)) {
             const targetIndex = callId
               ? lastAssistant.toolCalls.findIndex((tool) => tool.id === callId)
               : lastAssistant.toolCalls.findIndex((tool) => tool.output === undefined);
@@ -1226,7 +1264,8 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
                   ? {
                       ...tool,
                       output,
-                      success: m.tool_result?.success ?? true,
+                      // Legacy output alone cannot prove a verification succeeded.
+                      success: m.tool_result?.success,
                       status: (m.tool_result?.success === false ? 'error' : 'done') as 'done' | 'error',
                     }
                   : tool,
@@ -1274,10 +1313,19 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
             ? [{ media_type: 'image/png', data: '', missing: true }]
             : undefined;
 
+        const restored = role === 'assistant'
+          ? action.restoredReasoning?.find((r) => r.index === rawIndex)
+          : undefined;
+        const restoredReasoningContent = restored?.content ?? '';
+        const candidate = priorMessages[messages.length];
+        const messageId = canReuseId(candidate, role, displayText, toolCalls, restoredReasoningContent)
+          ? candidate.id
+          : nextId();
         const message: ChatMessage = {
-          id: nextId(),
+          id: messageId,
           role,
           text: displayText,
+          ...(internalOrigin === 'verify_cadence' ? { verificationRound: true } : {}),
           toolCalls,
           artifacts: role === 'assistant' && m.artifacts && m.artifacts.length > 0
             ? m.artifacts.map(mapHistoryArtifact)
@@ -1291,9 +1339,6 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         // Reasoning is not part of the persisted history; the reload payload
         // carries it keyed by raw message index. It is inserted before the
         // first answer content — thinking precedes what it produced.
-        const restored = role === 'assistant'
-          ? action.restoredReasoning?.find((r) => r.index === rawIndex)
-          : undefined;
         if (restored?.content && built.blocks) {
           const at = built.blocks.findIndex((b) => b.type !== 'reasoning');
           const insertAt = at < 0 ? built.blocks.length : at;
@@ -1324,6 +1369,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         activeTodos: todos,
         isGenerating: false,
         persistenceWarning: undefined,
+        historySessionId: action.sessionId ?? state.historySessionId,
       };
     }
 
@@ -1400,6 +1446,18 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       return { ...state, messages: msgs };
     }
 
+    case 'PERMISSION_RESOLVED': {
+      const msgs = [...state.messages];
+      const index = lastAssistantIndex(msgs);
+      if (index >= 0) {
+        msgs[index] = updatePermissionBlock(msgs[index], action.id, (request) =>
+          request.approvalId === action.approvalId && (request.status === 'pending' || request.status === 'submitting')
+            ? { ...request, status: 'resolved', error: undefined }
+            : request);
+      }
+      return { ...state, messages: msgs };
+    }
+
     case 'PERMISSION_RESPONSE_RESULT': {
       const msgs = [...state.messages];
       const last = msgs[msgs.length - 1];
@@ -1411,7 +1469,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           if (action.success) {
             return { ...request, status: request.decision === 'deny' ? 'denied' : 'allowed', error: undefined };
           }
-          if (request.status === 'expired') return request;
+          if (request.status === 'expired' || request.status === 'resolved') return request;
           return {
             ...request,
             status: action.expired ? 'expired' : 'pending',

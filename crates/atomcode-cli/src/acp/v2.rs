@@ -307,10 +307,10 @@ fn event_to_update_at(
                 .content(tool_result_contents(message, &[])),
         )),
         AgentEvent::ToolResult { result } => Some(tool_result_update(result, Vec::new(), false)),
-        AgentEvent::Usage(meta) => Some(SessionUpdate::UsageUpdate(UsageUpdate::new(
-            u64::from(meta.used_tokens),
-            u64::from(meta.ctx_window),
-        ))),
+        AgentEvent::Usage(meta) => Some(SessionUpdate::UsageUpdate(
+            UsageUpdate::new(u64::from(meta.used_tokens), u64::from(meta.ctx_window))
+                .meta(super::translate::usage_meta(meta.tokens)),
+        )),
         _ => None,
     }
 }
@@ -1742,9 +1742,9 @@ mod tests {
         use atomcode_kernel::message::MessageMeta;
         let meta = MessageMeta {
             tokens: atomcode_kernel::stream::TokenUsage {
-                prompt: 1,
+                prompt: 100,
                 completion: 1,
-                cached: 0,
+                cached: 75,
             },
             elapsed_ms: 1,
             reasoning_elapsed_ms: 0,
@@ -1764,6 +1764,12 @@ mod tests {
         assert_eq!(v["sessionUpdate"], "usage_update");
         assert_eq!(v["used"], 100);
         assert_eq!(v["size"], 200_000);
+        assert_eq!(
+            v["_meta"]["atomcode.usage"],
+            serde_json::json!({
+                "promptTokens": 100, "cachedTokens": 75, "cacheHitRate": 0.75
+            })
+        );
     }
 
     #[test]

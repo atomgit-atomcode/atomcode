@@ -98,10 +98,103 @@ fn an_invalid_worker_request_never_creates_a_profile_or_prints_credentials() {
         .arg("__ssh-key-worker")
         .arg(&profile)
         .arg("0")
+        .arg(std::process::id().to_string())
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
     assert!(!profile.exists());
+}
+
+/// One registered key, and an agent whose queue is full: a worker loading that
+/// key is held in `connect`, which only Linux makes wait.
+#[cfg(target_os = "linux")]
+fn a_key_behind_a_full_agent() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::os::unix::net::UnixListener,
+) {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("auth")).unwrap();
+    std::fs::write(
+        root.path().join("auth/ssh-keys.json"),
+        r#"{"version":1,"keys":[{"path":"/k","digest":"d","namespace":"n","lifetime_secs":null,"active":true}]}"#,
+    )
+    .unwrap();
+    let socket = root.path().join("agent");
+    let agent = UnixListener::bind(&socket).unwrap();
+    // Fill the queue: the connection that has to wait stays behind, waiting.
+    let (filled, progress) = std::sync::mpsc::channel();
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(stream) = UnixStream::connect(&path) {
+            held.push(stream);
+            let _ = filled.send(());
+        }
+    });
+    while progress.recv_timeout(Duration::from_millis(500)).is_ok() {}
+    (root, socket, agent)
+}
+
+/// A host can be gone before its worker has started. The parent the worker then
+/// finds is not the one that asked for it, and it does nothing: the registry
+/// here is held by an agent that never answers, so going on would hang.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_worker_whose_host_is_already_gone_ends_at_once() {
+    use std::time::{Duration, Instant};
+    let (root, socket, _agent) = a_key_behind_a_full_agent();
+    let started = Instant::now();
+    // This process is the parent, and not the host that is named.
+    let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("atomcode"))
+        .arg("__ssh-key-worker")
+        .arg(root.path())
+        .args(["0", "1"])
+        .env("SSH_AUTH_SOCK", &socket)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// A host that is killed runs none of its own cleanup, so the worker has to
+/// notice by itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_worker_does_not_outlive_a_killed_host() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    // Alive and not a zombie waiting for whoever adopted it.
+    let running = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    };
+    let (root, socket, _agent) = a_key_behind_a_full_agent();
+    let mut host = std::process::Command::new("sh")
+        .args(["-c", "\"$0\" __ssh-key-worker \"$1\" 0 $$ & echo $!; wait"])
+        .arg(assert_cmd::cargo::cargo_bin("atomcode"))
+        .arg(root.path())
+        .env("SSH_AUTH_SOCK", &socket)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut worker = String::new();
+    std::io::BufReader::new(host.stdout.take().unwrap())
+        .read_line(&mut worker)
+        .unwrap();
+    let worker = worker.trim();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(running(worker), "the worker is held by its agent");
+
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(worker) {
+        assert!(Instant::now() < deadline, "the worker outlived its host");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

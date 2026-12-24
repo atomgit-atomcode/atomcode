@@ -1,3 +1,5 @@
+import { relayPage } from '../lib/transport';
+import { QuotaRing, useQuota } from './QuotaRing';
 import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
@@ -8,7 +10,7 @@ import { ScheduleIcon } from './Automation';
 // collapses to an icon rail).
 
 import { useSkills, refreshSkills } from '../skills';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { listSessions, listProjectSessions, searchSessions, getMcpStatus, getMcpSession, setMcpSession, postLiveMcpTrust, getSession, getProjects, updateProject, McpStatusInfo, SessionMetaWithProject, ProjectInfo } from '../api';
 import { useT, useSettings, SettingsSection, Theme } from '../settings';
@@ -390,6 +392,18 @@ export function Sidebar({
   const t = useT();
   const { theme, setTheme, lang, setLang } = useSettings();
   const auth = useAuth();
+  const signedIn = auth.loggedIn && !auth.expired;
+  const accountName = auth.user?.name || auth.user?.username || t('sidebar.settings');
+  const quota = useQuota(signedIn ? auth.user?.username ?? '' : null, !!runningSessionId);
+  const avatar = (
+    <span class="login-avatar" aria-hidden="true">
+      {accountName.slice(0, 1).toUpperCase()}
+      {auth.user?.avatar_url && (
+        <img class="login-avatar-img" src={auth.user.avatar_url} alt="" referrerpolicy="no-referrer"
+          key={auth.user.avatar_url} onError={e => { e.currentTarget.style.display = 'none'; }} />
+      )}
+    </span>
+  );
   // Bottom-bar login button's idle label: distinct copy when credentials are
   // present-but-dead vs signed-out. Shared by the tooltip and the visible text
   // (they only diverge while a login is in flight).
@@ -409,6 +423,7 @@ export function Sidebar({
   const [workspaceAction, setWorkspaceAction] = useState<{ project: ProjectInfo; action: 'remove' | 'clear' } | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [pinning, setPinning] = useState(false);
+  const [catalogReady, setCatalogReady] = useState(false);
   const [projectCatalogFailed, setProjectCatalogFailed] = useState(false);
   const [viewMode, setViewMode] = useState<SidebarViewMode>(() =>
     loadSidebarViewMode(sidebarStorage()),
@@ -533,6 +548,13 @@ export function Sidebar({
   // Guards against out-of-order reloads and lazy bucket responses after a mode
   // switch. Workspace mode loads only expanded project buckets.
   const loadEpochRef = useRef(0);
+  const catalogAbort = useRef<AbortController | null>(null);
+  function invalidateCatalog() {
+    loadEpochRef.current += 1;
+    catalogAbort.current?.abort();
+    catalogAbort.current = null;
+  }
+  useEffect(() => invalidateCatalog, []);
   const projectRequestRef = useRef(new Map<string, number>());
   // 纯作用域切换（projectHash 变化）且目标 bucket 已加载过时，跳过整表重载：
   // 直接展开已有数据，避免每次点击其他项目的会话都清空列表重刷闪动。
@@ -561,7 +583,7 @@ export function Sidebar({
       return next;
     });
     try {
-      const list = await listProjectSessions(hash);
+      const list = await listProjectSessions(hash, catalogAbort.current?.signal);
       if (epoch !== loadEpochRef.current || projectRequestRef.current.get(hash) !== request) return;
       replaceProjectSessions(hash, list);
       setLoadedProjects((current) => new Set(current).add(hash));
@@ -592,7 +614,10 @@ export function Sidebar({
   }
 
   function loadSessions() {
-    const epoch = ++loadEpochRef.current;
+    invalidateCatalog();
+    const epoch = loadEpochRef.current;
+    const controller = new AbortController();
+    catalogAbort.current = controller;
     setLoading(true);
     setLoadingProjects(new Set());
     flatLoadedRef.current = false;
@@ -605,19 +630,19 @@ export function Sidebar({
           setFailedProjects(new Set());
           // 目标 bucket 不等 getProjects：立即开始加载，避免切换作用域后先出现
           // 空窗、再延迟出「加载中」的闪动；但保留该 promise，让本次 load 的
-          // 收尾等它落定，避免其迟到响应在失败清空列表后又回灌会话。
+          // 收尾等它落定。目录请求失败时仍保留已加载的会话。
           const target = projectHash ? loadProjectBucket(projectHash, epoch) : Promise.resolve();
           let nextProjects: ProjectInfo[];
           try {
-            nextProjects = await getProjects();
+            nextProjects = await getProjects(controller.signal);
           } catch (error) {
-            // getProjects 失败：先让在途的目标 bucket 落定（其写入随后会被下方
-            // .catch 清空），保证 load 结束时没有在途 bucket。
+            // Wait for the independent bucket read even when the catalog fails.
             await target.catch(() => {});
             throw error;
           }
           if (epoch !== loadEpochRef.current) return null;
           setProjects(nextProjects);
+          setCatalogReady(true);
           setProjectCatalogFailed(false);
           // 清理已不存在的项目 bucket，但不整表清空 —— 可见列表保持原样就地
           // 更新，避免重载/删除时整表刷新闪动。
@@ -645,7 +670,7 @@ export function Sidebar({
           ]);
           return null;
         })()
-      : listSessions();
+      : listSessions(controller.signal);
     load
       .then((list) => {
         if (epoch !== loadEpochRef.current) return; // superseded by a newer load
@@ -660,12 +685,12 @@ export function Sidebar({
       })
       .catch(() => {
         if (epoch !== loadEpochRef.current) return;
-        setSessions([]);
         if (viewMode === 'workspace') {
           // Catalog presentation facts outlive a failed refresh. In particular,
           // do not resurrect a hidden current workspace via its fallback row.
           setProjectCatalogFailed(true);
-          setLoadedProjects(new Set());
+        } else {
+          setSessions([]);
         }
       })
       .finally(() => {
@@ -694,7 +719,7 @@ export function Sidebar({
       loadedProjectsRef.current.has(projectHash)
     ) {
       // 使在途加载失效，避免旧响应覆盖已展开的 bucket。
-      loadEpochRef.current += 1;
+      invalidateCatalog();
       setLoading(false);
       return;
     }
@@ -711,26 +736,37 @@ export function Sidebar({
     if (hashes.length === 0) return;
     return pollSessionActivity({
       hashes,
-      delay: SESSION_ACTIVITY_POLL_MS,
+      delay: relayPage ? 15_000 : SESSION_ACTIVITY_POLL_MS,
       hidden: () => document.hidden,
       load: listProjectSessions,
       apply: (hash, list) => {
-        const activity = new Map(list.map((session) => [session.id, session.activity]));
+        const activity = new Map(list.map((session) => [session.id, session]));
         setSessions((current) => {
           let changed = false;
           const next = current.map((session) => {
             if (session.project_hash !== hash || !activity.has(session.id)) return session;
             const now = activity.get(session.id);
-            if (now === session.activity) return session;
+            if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place
+              && now?.in_terminal === session.in_terminal) return session;
             changed = true;
-            return { ...session, activity: now };
+            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place, in_terminal: now?.in_terminal };
           });
           return changed ? next : current;
         });
       },
       schedule: (task, delay) => {
-        const timer = window.setTimeout(task, delay);
-        return () => window.clearTimeout(timer);
+        const run = () => {
+          window.clearTimeout(timer);
+          document.removeEventListener('visibilitychange', visible);
+          task();
+        };
+        const visible = () => { if (!document.hidden) run(); };
+        const timer = window.setTimeout(run, delay);
+        if (relayPage) document.addEventListener('visibilitychange', visible);
+        return () => {
+          window.clearTimeout(timer);
+          document.removeEventListener('visibilitychange', visible);
+        };
       },
     });
   }, [viewMode, collapsed, expandedProjects, loadedProjects]);
@@ -830,7 +866,7 @@ export function Sidebar({
   useEffect(() => {
     if (viewMode === 'workspace') return;
     getProjects()
-      .then(next => { setProjects(next); setProjectCatalogFailed(false); })
+      .then(next => { setProjects(next); setCatalogReady(true); setProjectCatalogFailed(false); })
       .catch(() => setProjectCatalogFailed(true));
   }, [reloadKey, viewMode]);
 
@@ -910,7 +946,7 @@ export function Sidebar({
     // large history progressively slow. Invalidate any older in-flight list
     // response so it cannot resurrect the deleted row; normal reload triggers
     // still reconcile the complete list later.
-    loadEpochRef.current += 1;
+    invalidateCatalog();
     setLoading(false);
     setSessions((current) => current.filter((item) => item.id !== session.id));
     setSearchResults((current) => current.filter((item) => item.id !== session.id));
@@ -942,23 +978,37 @@ export function Sidebar({
   }
 
   // Settings menu: fixed-anchored above its button; close on outside/scroll/resize.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!settingsMenuOpen) return;
     const close = () => setSettingsMenuOpen(false);
-    const onDown = (e: MouseEvent) => {
+    const onScroll = (e: Event) => {
+      if (!(e.target instanceof Node && settingsMenuRef.current?.contains(e.target))) close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        close();
+        document.querySelector<HTMLElement>('.sidebar-settings-btn, .rail-btn-settings')?.focus();
+      }
+    };
+    const onOutside = (e: Event) => {
       const el = e.target as HTMLElement;
       if (settingsMenuRef.current?.contains(el)) return;
       // Clicks on a settings trigger are handled by its own toggle.
       if (el.closest?.('.sidebar-settings-btn, .rail-btn-settings')) return;
       close();
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onOutside);
+    document.addEventListener('focusin', onOutside);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
+    document.addEventListener('keydown', onKey);
+    if (document.activeElement?.matches(':focus-visible')) settingsMenuRef.current?.querySelector('button')?.focus({ preventScroll: true });
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onOutside);
+      document.removeEventListener('focusin', onOutside);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
+      document.removeEventListener('keydown', onKey);
     };
   }, [settingsMenuOpen]);
 
@@ -971,7 +1021,7 @@ export function Sidebar({
     }
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     // Anchor the menu's bottom just above the button (it opens upward).
-    setSettingsMenuPos({ left: rect.left, bottom: window.innerHeight - rect.top + 4 });
+    setSettingsMenuPos({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 256)), bottom: window.innerHeight - rect.top + 4 });
     setSettingsSub(null);
     setSettingsMenuOpen(true);
   }
@@ -1185,7 +1235,24 @@ export function Sidebar({
         ref={settingsMenuRef}
         style={{ left: `${settingsMenuPos.left}px`, bottom: `${settingsMenuPos.bottom}px` }}
       >
-        <div class="group-by-menu-title">{t('sidebar.settings')}</div>
+        {signedIn ? (
+          <>
+            <div class="settings-account">
+              {avatar}
+              <div>
+                <div class="login-name" title={accountName}>{accountName}</div>
+                {quota.plan && <div class="login-name settings-plan">{quota.plan}</div>}
+              </div>
+            </div>
+            <div class="settings-menu-divider" />
+          </>
+        ) : <div class="group-by-menu-title">{t('sidebar.settings')}</div>}
+        {onOpenRemote && (
+          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenRemote(); }}>
+            <SmartphoneIcon />
+            <span>{t('settings.menuRemote')}</span>
+          </button>
+        )}
 
         {/* 主题：选项少，直接内联展开二级菜单 */}
         <button
@@ -1243,6 +1310,12 @@ export function Sidebar({
           <ModelGlyph />
           <span>{t('settings.menuModel')}</span>
         </button>
+        {onOpenPackages && (
+          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenPackages(); }}>
+            <PackageIcon />
+            <span>{t('pkg.title')}</span>
+          </button>
+        )}
         <button class="item-menu-row" onClick={() => chooseSettings('plugins')}>
           <PluginGlyph />
           <span>{t('plugins.title')}</span>
@@ -1252,13 +1325,12 @@ export function Sidebar({
           <BellGlyph />
           <span>{t('settings.menuNotifications')}</span>
         </button>
-        {/* 远程访问入口已移到侧栏底部栏（见下方 sidebar-bottom 的 Remote Btn）。 */}
 
         {/* 退出登录：放在组最下面，仅登录后显示（头像/登录入口在侧栏底部栏）。 */}
         {auth.loggedIn && (
           <>
             <div class="settings-menu-divider" />
-            <button class="item-menu-row" onClick={auth.doLogout}>
+            <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); auth.doLogout(); }}>
               <AccountGlyph />
               <span>{auth.labels.signOut}</span>
             </button>
@@ -1396,7 +1468,10 @@ export function Sidebar({
     bucket.push(session);
     sessionsByProject.set(hash, bucket);
   }
-  const availableProjects = projectHash && !projects.some((project) => project.hash === projectHash)
+  // A missing catalog cannot tell us whether this workspace was hidden.
+  const fallbackHash = catalogReady && projectHash && !projects.some(project => project.hash === projectHash)
+    ? projectHash : null;
+  const availableProjects = fallbackHash && projectHash
     ? [{
         hash: projectHash,
         name: dirName(cwd || ''),
@@ -1466,6 +1541,20 @@ export function Sidebar({
     ? filtered.find((s) => s.id === menuFor) ?? sessions.find((s) => s.id === menuFor) ?? null
     : null;
 
+  const ring = quota.windows?.length ? <QuotaRing key={quota.account} quota={quota} /> : null;
+  const accountMenu = (
+    <button type="button"
+      class={collapsed ? 'rail-btn rail-btn-settings' : signedIn ? 'sidebar-account sidebar-settings-btn' : 'sidebar-icon-btn sidebar-settings-btn'}
+      onClick={e => toggleSettingsMenu(e as unknown as MouseEvent)}
+      title={signedIn ? accountName : t('sidebar.settings')}
+      aria-label={signedIn ? accountName + ' · ' + t('sidebar.settings') : t('sidebar.settings')}
+      aria-expanded={settingsMenuOpen}
+    >
+      {signedIn ? avatar : <GearIcon />}
+      {signedIn && !collapsed && <span class="login-name">{accountName}</span>}
+    </button>
+  );
+
   // Rail (collapsed desktop): a narrow icon rail instead of hiding the sidebar.
   if (collapsed) {
     return (
@@ -1514,36 +1603,10 @@ export function Sidebar({
               <BranchIcon />
             </button>
           )}
-          {onOpenPackages && (
-            <button
-              class="rail-btn"
-              onClick={onOpenPackages}
-              title={t('sidebar.packages')}
-              aria-label={t('sidebar.packages')}
-            >
-              <PackageIcon />
-            </button>
-          )}
         </nav>
         <div class="sidebar-rail-bottom">
-          {onOpenRemote && (
-            <button
-              class="rail-btn"
-              onClick={onOpenRemote}
-              title={t('settings.menuRemote')}
-              aria-label={t('settings.menuRemote')}
-            >
-              <SmartphoneIcon />
-            </button>
-          )}
-          <button
-            class="rail-btn rail-btn-settings"
-            onClick={(e) => toggleSettingsMenu(e as unknown as MouseEvent)}
-            title={t('sidebar.settings')}
-            aria-label={t('sidebar.settings')}
-          >
-            <GearIcon />
-          </button>
+          {ring}
+          {accountMenu}
         </div>
         {renderSettingsMenu()}
       </aside>
@@ -1611,25 +1674,22 @@ export function Sidebar({
           {mcpCount > 0 && <span class="sidebar-action-badge">{mcpCount}</span>}
           <span class="sidebar-action-caret"><ChevronDownIcon /></span>
         </button>
-        {onOpenSourceControl && (
-          <button class="sidebar-action" onClick={onOpenSourceControl}>
-            <span class="sidebar-action-icon"><BranchIcon /></span>
-            <span class="sidebar-action-label">{t('sidebar.sourceControl')}</span>
-          </button>
-        )}
-        {onOpenPackages && (
-          <button class="sidebar-action" onClick={onOpenPackages}>
-            <span class="sidebar-action-icon"><PackageIcon /></span>
-            <span class="sidebar-action-label">{t('sidebar.packages')}</span>
-          </button>
-        )}
       </div>
 
       <div class="session-group-header">
         <span class="session-group-label">
           {t(viewMode === 'workspace' ? 'sidebar.workspace' : 'sidebar.sessions')}
         </span>
-        <span class="session-group-spacer" />
+        {onOpenSourceControl && (
+          <button
+            class="group-by-btn"
+            onClick={() => { setViewMenuOpen(false); onOpenSourceControl(); }}
+            title={t('sidebar.sourceControl')}
+            aria-label={t('sidebar.sourceControl')}
+          >
+            <BranchIcon />
+          </button>
+        )}
         <div class="group-by-control" ref={viewMenuRef}>
           <button
             class={'group-by-btn' + (viewMenuOpen ? ' on' : '')}
@@ -1711,7 +1771,8 @@ export function Sidebar({
                 >
                   <span class="sidebar-project-icon"><FolderIcon /></span>
                   <span class="sidebar-project-name">{project.name || dirName(project.working_dir)}</span>
-                  <span class="sidebar-project-count">({project.session_count})</span>
+                  <span class="sidebar-project-count">({project.hash === fallbackHash && !loadedProjects.has(project.hash)
+                    ? '…' : project.session_count})</span>
                 </button>
                 {project.pinned && <span class="sidebar-project-pinned" title={t('workspace.pinned')} aria-label={t('workspace.pinned')}>📌</span>}
                 <button
@@ -1789,29 +1850,7 @@ export function Sidebar({
         </div>
       )}
       <div class="sidebar-bottom">
-        {auth.loggedIn && !auth.expired ? (
-          <div
-            class="sidebar-account"
-            title={auth.user?.name || auth.user?.username || 'account'}
-          >
-            <span class="login-avatar">
-              {auth.user?.avatar_url ? (
-                <img
-                  class="login-avatar-img"
-                  src={auth.user.avatar_url}
-                  alt=""
-                  referrerpolicy="no-referrer"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = 'none';
-                  }}
-                />
-              ) : (
-                (auth.user?.name || auth.user?.username || 'A').slice(0, 1).toUpperCase()
-              )}
-            </span>
-            <span class="login-name">{auth.user?.name || auth.user?.username || 'account'}</span>
-          </div>
-        ) : (
+        {!signedIn && (
           <button
             class={auth.expired ? 'sidebar-account-btn sidebar-account-btn--expired' : 'sidebar-account-btn'}
             onClick={auth.startLogin}
@@ -1822,25 +1861,8 @@ export function Sidebar({
             <span class="login-name">{auth.busy ? auth.labels.signingIn : loginIdleLabel}</span>
           </button>
         )}
-        <span class="sidebar-bottom-spacer" />
-        {onOpenRemote && (
-          <button
-            class="sidebar-icon-btn"
-            onClick={onOpenRemote}
-            title={t('settings.menuRemote')}
-            aria-label={t('settings.menuRemote')}
-          >
-            <SmartphoneIcon />
-          </button>
-        )}
-        <button
-          class="sidebar-icon-btn sidebar-settings-btn"
-          onClick={(e) => toggleSettingsMenu(e as unknown as MouseEvent)}
-          title={t('sidebar.settings')}
-          aria-label={t('sidebar.settings')}
-        >
-          <GearIcon />
-        </button>
+        {accountMenu}
+        {ring}
       </div>
       {renderSettingsMenu()}
       {renderSkillsMenu()}

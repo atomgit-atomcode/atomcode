@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { postMessage } from '../vscode';
@@ -28,7 +28,7 @@ interface MarkdownProps {
 export function markdownToHtml(
   content: string,
   streaming = false,
-  labels: { copy?: string } = {},
+  labels: { copy?: string; expandTable?: string; collapseTable?: string } = {},
 ): string {
   const renderer = new marked.Renderer();
   renderer.code = function (code: string, infostring?: string) {
@@ -36,6 +36,20 @@ export function markdownToHtml(
   };
   renderer.html = function (html: string) {
     return escapeHtml(html);
+  };
+  let tableIndex = 0;
+  const renderDefaultTable = renderer.table.bind(renderer);
+  renderer.table = function (header: string, body: string) {
+    const expandLabel = escapeHtml(labels.expandTable ?? 'Expand table columns');
+    const collapseLabel = escapeHtml(labels.collapseTable ?? 'Collapse table columns');
+    const table = renderDefaultTable(header, body);
+    return `<div class="md-table-wrap"><button type="button" class="md-table-toggle" data-action="toggle-table"` +
+      ` data-table-index="${tableIndex++}" aria-expanded="false"` +
+      ` data-expand-label="${expandLabel}" data-collapse-label="${collapseLabel}"` +
+      ` title="${expandLabel}" aria-label="${expandLabel}">` +
+      `<span class="md-table-toggle-expand">${expandLabel}</span>` +
+      `<span class="md-table-toggle-collapse">${collapseLabel}</span>` +
+      `</button><div class="md-table-scroll">${table}</div></div>\n`;
   };
   const renderDefaultLink = renderer.link.bind(renderer);
   renderer.link = function (href: string, title: string | null | undefined, text: string) {
@@ -47,8 +61,19 @@ export function markdownToHtml(
   return marked.parse(source, { renderer }) as string;
 }
 
+function setTableExpanded(button: HTMLElement, expanded: boolean) {
+  button.closest('.md-table-wrap')?.classList.toggle('is-expanded', expanded);
+  const label = (expanded ? button.dataset.collapseLabel : button.dataset.expandLabel) ?? '';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', String(expanded));
+}
+
 export function Markdown({ content, streaming = false, searchQuery }: MarkdownProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  // Streaming appends rows and search inserts marks. Both replace the HTML,
+  // but table order within this Markdown block remains stable.
+  const expandedTables = useRef(new Set<string>());
   const t = useT();
 
   const handleActions = useCallback((e: MouseEvent) => {
@@ -61,7 +86,18 @@ export function Markdown({ content, streaming = false, searchQuery }: MarkdownPr
       return;
     }
     const btn = target.closest('.copy-button') as HTMLElement | null;
-    if (!btn) return;
+    if (!btn) {
+      const tableToggle = target.closest('.md-table-toggle') as HTMLElement | null;
+      if (tableToggle) {
+        const index = tableToggle.dataset.tableIndex;
+        if (index === undefined) return;
+        const expanded = !expandedTables.current.has(index);
+        if (expanded) expandedTables.current.add(index);
+        else expandedTables.current.delete(index);
+        setTableExpanded(tableToggle, expanded);
+      }
+      return;
+    }
     const wrapper = btn.closest('.code-block-wrapper') as HTMLElement | null;
     if (!wrapper) return;
     const codeEl = wrapper.querySelector('pre code');
@@ -89,12 +125,23 @@ export function Markdown({ content, streaming = false, searchQuery }: MarkdownPr
   }, [handleActions]);
 
   const html = useMemo(() => {
-    const raw = markdownToHtml(content, streaming, { copy: t('assistant.copy') });
+    const raw = markdownToHtml(content, streaming, {
+      copy: t('assistant.copy'),
+      expandTable: t('table.expand'),
+      collapseTable: t('table.collapse'),
+    });
     const highlighted = searchQuery && searchQuery.trim()
       ? highlightHtml(raw, searchQuery)
       : raw;
     return DOMPurify.sanitize(highlighted);
   }, [content, streaming, t, searchQuery]);
+
+  useLayoutEffect(() => {
+    if (!expandedTables.current.size) return;
+    containerRef.current?.querySelectorAll<HTMLElement>('.md-table-toggle').forEach(button => {
+      if (expandedTables.current.has(button.dataset.tableIndex ?? '')) setTableExpanded(button, true);
+    });
+  }, [html]);
 
   return (
     <div ref={containerRef} className="markdown-root" dangerouslySetInnerHTML={{ __html: html }} />

@@ -1,4 +1,4 @@
-import { apiFetch, hasRelayPairing } from './lib/transport';
+import { apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED_EVENT } from './lib/transport';
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
@@ -14,12 +14,11 @@ import './index.css';
 import { AuthRequired } from './components/AuthRequired';
 import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
-import { signedIn, probeWebuiAccess } from './lib/compat';
+import { type WebuiAccess, probeWebuiAccess } from './lib/compat';
 import { createAccessRecovery } from './lib/accessRecovery';
-import { getToken } from './api';
+import { getToken, type ProjectState } from './api';
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { UNAUTHORIZED_EVENT } from './components/LoginButton';
 
 /**
  * The app, or — when the daemon does not know this page — where to get the
@@ -31,16 +30,29 @@ import { UNAUTHORIZED_EVENT } from './components/LoginButton';
  * unmounting an already-open App: one failed relay request is not permanent
  * evidence of a missing link.
  */
-function Root({ signedIn: initially }: { signedIn: boolean }) {
+function Root({ initial }: { initial: WebuiAccess | 'checking' }) {
+  // Initial project/session loads only run on mount. Wait out a relay outage
+  // before starting them, but keep an already running app and its draft.
+  const initially = initial === 'allowed' || (!relayPage && initial === 'unavailable');
+  const [access, setAccess] = useState(initial);
+  const project = useRef<ProjectState>();
   const [ok, setOk] = useState(initially);
   const [mounted, setMounted] = useState(initially);
   const [checking, setChecking] = useState(false);
   const recoveryRef = useRef<ReturnType<typeof createAccessRecovery> | null>(null);
   useEffect(() => {
+    if (relayPage && !hasRelayPairing()) return;
     const recovery = createAccessRecovery({
-      probe: () => probeWebuiAccess(apiFetch, getToken()),
+      probe: () => probeWebuiAccess(apiFetch, getToken(), relayPage ? 6000 : 3000,
+        relayPage && !project.current ? value => {
+          if (value && typeof value === 'object' && 'working_dir' in value && typeof value.working_dir === 'string'
+              && 'project_hash' in value && typeof value.project_hash === 'string') {
+            project.current = value as ProjectState;
+          }
+        } : undefined),
       onChecking: setChecking,
       onResult: (result) => {
+        setAccess(result);
         if (result === 'allowed') { setMounted(true); setOk(true); }
         else if (result === 'denied') setOk(false);
         // An offline relay is not evidence that the browser lost authorization.
@@ -66,9 +78,10 @@ function Root({ signedIn: initially }: { signedIn: boolean }) {
   return <>
     {/* Preserve drafts, subscriptions and scroll intent during access recovery.
         Protected requests still require the existing server-side credentials. */}
-    {mounted && <div style={{ display: 'contents', visibility: ok ? 'visible' : 'hidden' }} aria-hidden={!ok}><App /></div>}
+    {mounted && <div style={{ display: 'contents', visibility: ok ? 'visible' : 'hidden' }} aria-hidden={!ok}><App initialProject={project.current} /></div>}
     {!ok && <div class="auth-required-overlay"><AuthRequired
-      recovering={mounted || hasRelayPairing()}
+      recovering={mounted}
+      relayStatus={relayPage ? (!hasRelayPairing() ? 'missing' : access === 'checking' ? 'checking' : access === 'unavailable' ? 'waiting' : 'denied') : undefined}
       checking={checking}
       onRetry={() => { void recoveryRef.current?.check(); }}
     /></div>}
@@ -123,11 +136,16 @@ function NoticeStack() {
   );
 }
 
-void signedIn(apiFetch, getToken()).then((ok) => {
+// Start the longer relay probe once, inside Root. Don't leave a blank page
+// while a sleeping host or a slow network is being checked.
+const bootstrap = relayPage
+  ? Promise.resolve<WebuiAccess | 'checking'>(hasRelayPairing() ? 'checking' : 'denied')
+  : probeWebuiAccess(apiFetch, getToken());
+void bootstrap.then((initial) => {
   render(
     <SettingsProvider>
       <NoticeStack />
-      <Root signedIn={ok} />
+      <Root initial={initial} />
     </SettingsProvider>,
     document.getElementById('app')!,
   );

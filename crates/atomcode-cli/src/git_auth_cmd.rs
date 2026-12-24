@@ -118,6 +118,14 @@ async fn inspect(cwd: &Path) -> Report {
     }
 }
 
+/// The one refusal a person can act on, in their language.
+pub(crate) fn in_words(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<atomcode_auth::git_ssh::AgentUnidentified>() {
+        return anyhow::anyhow!(t(Msg::GitAuthAgentUnidentified).into_owned());
+    }
+    error
+}
+
 pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
     let report = inspect(&std::env::current_dir()?).await;
     let (active, pending) = atomcode_auth::git_ssh::registration_status(root)?;
@@ -166,7 +174,8 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
             tokio::task::spawn_blocking(move || {
                 atomcode_auth::git_ssh::remember(&root, &key, lifetime, secret)
             })
-            .await??;
+            .await?
+            .map_err(in_words)?;
             println!("{}", t(Msg::GitAuthRemembered));
         }
         GitAuthCli::Unlock => {

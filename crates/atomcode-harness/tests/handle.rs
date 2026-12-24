@@ -728,11 +728,11 @@ async fn malformed_tool_names_get_one_retry_despite_changing_suffixes() {
     let dir = scratch("malformed-tool-name");
     std::fs::write(dir.join("input.txt"), "CORRECTED_CALL_RAN").unwrap();
     let script = replay(
-        r#"{ calls = [ { name = "todowriteough11z35b</argValue>", args = {} } ] },
-           { calls = [ { name = "todowriteough11z36b</argValue>", args = {} } ] },
-           { calls = [ { name = "read_file</argValue>", args = {} } ] },
+        r#"{ calls = [ { name = "todowriteitr=1</arg_value>", args = {} } ] },
+           { calls = [ { name = "todowriteitr=2</arg_value>", args = {} } ] },
+           { calls = [ { name = "read_file</arg_key>", args = {} } ] },
            { calls = [ { name = "read_file", args = { file_path = "input.txt" } },
-                       { name = "todowriteough11z37b</argValue>", args = {} } ] },
+                       { name = "todowriteitr=3</arg_value>", args = {} } ] },
            { text = "Corrected." }"#,
     );
     let app = start(tree(&dir, &script, &[])).await;
@@ -1461,6 +1461,50 @@ async fn a_delegated_child_does_not_appear_in_the_parents_stream() {
             AgentEvent::ToolResult { result } if result.content.contains("CHILDONLY")
         )),
         "delegation reports back through its result"
+    );
+}
+
+/// A hint carries no session on the wire, so only the driver's own
+/// conversation may use the channel: a child's would read as the parent's.
+#[tokio::test]
+async fn a_hint_reaches_the_driver_only_from_its_own_conversation() {
+    use atomcode_harness::seams::{AgentNoticeSinkSvc, AgentsSvc};
+    let dir = scratch("hint");
+    let app = start(tree(&dir, &replay(r#"{ text = "Hi." }"#), &[])).await;
+    let mut handle = handle_of(&app);
+    let lead = app.context().only_session().unwrap();
+    let _child = app
+        .context()
+        .service::<AgentsSvc>()
+        .unwrap()
+        .create(
+            &app.context(),
+            atomcode_harness::agent::CreateAgent::new()
+                .id("the-child")
+                .parent(lead.id()),
+        )
+        .await
+        .unwrap();
+
+    let sink = app.context().service::<AgentNoticeSinkSvc>().unwrap();
+    sink.hint("the-child", "about the child".into());
+    sink.hint(lead.id(), "about the lead".into());
+    handle.commands.send(message("hi")).unwrap();
+    let hints: Vec<String> = drain_turn(&mut handle)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Hint(detail) => Some(detail),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hints, ["about the lead"]);
+    assert!(
+        !lead.events().iter().any(|logged| matches!(
+            logged.event,
+            atomcode_harness::session::SessionEvent::Notice { .. }
+        )),
+        "a hint is not a fact of the session"
     );
 }
 

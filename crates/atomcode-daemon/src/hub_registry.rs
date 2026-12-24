@@ -55,7 +55,7 @@ pub fn registry() -> &'static HubRegistry {
 ///
 /// It carries a broadcast channel, so building one per request would allocate
 /// and drop a channel for nothing.
-fn unbound_hub() -> Arc<LiveViewHub> {
+pub(crate) fn unbound_hub() -> Arc<LiveViewHub> {
     static UNBOUND: OnceLock<Arc<LiveViewHub>> = OnceLock::new();
     UNBOUND.get_or_init(|| Arc::new(LiveViewHub::new())).clone()
 }
@@ -279,6 +279,21 @@ impl HubRegistry {
             Some(hub) => hub.clone(),
             None => unbound_hub(),
         }
+    }
+
+    /// Every hub this registry holds, each once.
+    ///
+    /// A hub that moved to another session is reachable under its old name and
+    /// its new one, so the names are not the hubs: counting through them would
+    /// count a runtime twice.
+    pub fn distinct(&self) -> Vec<Arc<LiveViewHub>> {
+        let mut hubs: Vec<Arc<LiveViewHub>> = Vec::new();
+        for hub in self.lock().hubs.values() {
+            if !hubs.iter().any(|seen| Arc::ptr_eq(seen, hub)) {
+                hubs.push(hub.clone());
+            }
+        }
+        hubs
     }
 
     /// The current session id, if there is one.

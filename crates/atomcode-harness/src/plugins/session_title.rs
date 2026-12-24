@@ -23,6 +23,7 @@ use atomcode_plexus::{Context, Plugin};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::events::SessionEventCommitted;
 use crate::seams::{AgentsSvc, LlmUtilitySvc, ModelsSvc, SessionTitle, SessionTitleSvc};
@@ -35,12 +36,21 @@ fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, St
     serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))
 }
 
-/// The first thing the person said.
-fn first_prompt(log: &SessionLog) -> Option<String> {
-    log.events().into_iter().find_map(|e| match e.event {
-        SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
+/// Select from retained history before model-context compaction. A raw reverse
+/// scan can send a retracted prompt to the title provider after an undo.
+fn prompts(events: &[crate::session::LoggedEvent]) -> impl Iterator<Item = &str> {
+    crate::session::retained_events(events).filter_map(|entry| match &entry.event {
+        SessionEvent::UserMessage { text, .. } => user_prompt(text),
         _ => None,
     })
+}
+
+fn first_prompt(log: &SessionLog) -> Option<String> {
+    log.read_events(|events| prompts(events).next().map(str::to_owned))
+}
+
+fn recent_prompt(log: &SessionLog) -> Option<String> {
+    log.read_events(|events| prompts(events).last().map(str::to_owned))
 }
 
 /// Cut a candidate down to a title: one line, no quotes, bounded.
@@ -85,6 +95,10 @@ impl SessionTitle for FirstPromptTitle {
 
     async fn title(&self, log: &crate::session::SessionLog) -> Option<String> {
         tidy(&first_prompt(log)?, self.max_words, self.max_bytes)
+    }
+
+    async fn retitle(&self, log: &crate::session::SessionLog) -> Option<String> {
+        tidy(&recent_prompt(log)?, self.max_words, self.max_bytes)
     }
 }
 
@@ -298,6 +312,13 @@ impl SessionTitle for ModelTitle {
             .and_then(|raw| tidy(&raw, self.max_words, self.max_bytes));
         named.or_else(|| tidy(&first, self.max_words, self.max_bytes))
     }
+
+    async fn retitle(&self, log: &SessionLog) -> Option<String> {
+        let latest = recent_prompt(log)?;
+        // Unlike initial naming, an explicit retry may replace a chosen name.
+        // Never overwrite it with raw prompt text when the model failed.
+        tidy(&self.ask(&latest).await?, self.max_words, self.max_bytes)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -374,6 +395,11 @@ impl Plugin for ModelTitlePlugin {
 /// gave one, or a resume brought one back) is left alone, and that is checked
 /// again just before committing, so a name typed while the model was thinking
 /// still wins.
+///
+/// The request ends with the tree: it holds the session's log and its agent, so
+/// one left running would keep a session that was closed or deleted held (and
+/// its store's lease with it) until the model answered. A session it leaves
+/// unnamed is named from its next prompt.
 pub struct TitleOnFirstPromptPlugin;
 
 #[async_trait]
@@ -392,6 +418,11 @@ impl Plugin for TitleOnFirstPromptPlugin {
         // One request in flight per session: steering in the first turn
         // commits a second user message before the first title is back.
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let withdrawn = CancellationToken::new();
+        let _ = ctx.effect({
+            let withdrawn = withdrawn.clone();
+            move || withdrawn.cancel()
+        });
         let _ = ctx
             .clone()
             .on_emit::<SessionEventCommitted>(move |committed: &Committed| {
@@ -420,27 +451,19 @@ impl Plugin for TitleOnFirstPromptPlugin {
                 let done = in_flight.clone();
                 let id = committed.session.clone();
                 let agent_ctx = agent.ctx().clone();
+                let request = crate::session::TitleRequest::FirstPrompt(committed.seq);
+                let withdrawn = withdrawn.clone();
                 tokio::spawn(async move {
-                    let title = titler.title(&log).await;
+                    let title = tokio::select! {
+                        biased;
+                        () = withdrawn.cancelled() => return,
+                        title = titler.title(&log) => title,
+                    };
                     done.lock().expect("titles poisoned").remove(&id);
                     let Some(title) = title else {
                         return;
                     };
-                    // The person may have named it while we were asking.
-                    if log.title().is_some() {
-                        return;
-                    }
-                    crate::session::commit(
-                        &agent_ctx,
-                        &log,
-                        // Auto-guessed from the first prompt — not a name the person
-                        // chose, so drivers keep it out of any "user named this" chrome.
-                        SessionEvent::Titled {
-                            turn: log.current_turn(),
-                            title,
-                            user_set: false,
-                        },
-                    );
+                    crate::session::commit_generated_title(&agent_ctx, &log, title, request);
                 });
             });
         Ok(())
@@ -737,6 +760,222 @@ config = {{ max_bytes = {max_bytes} }}
             title_from(provider, first, 80).await.as_deref(),
             Some(first)
         );
+    }
+
+    /// `/retitle` on the no-model namer reads the NEWEST prompt, not the first:
+    /// a conversation that drifted should be named for where it ended up. A
+    /// single-message session titles the same either way; an empty log still
+    /// yields nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn first_prompt_namer_retitles_from_the_newest_prompt() {
+        let titler = FirstPromptTitle {
+            max_words: 8,
+            max_bytes: 80,
+        };
+        let log = SessionLog::new("retitle-first");
+        log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "先修个登录 bug".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::UserMessage {
+            turn: 2,
+            text: "现在改成优化算子性能".into(),
+            images: vec![],
+        });
+        // Automatic title still reads the FIRST prompt ...
+        assert_eq!(titler.title(&log).await.as_deref(), Some("先修个登录 bug"));
+        // ... but a retitle reads the newest.
+        assert_eq!(
+            titler.retitle(&log).await.as_deref(),
+            Some("现在改成优化算子性能")
+        );
+        // An empty log has nothing to name, either way.
+        let empty = SessionLog::new("retitle-empty");
+        assert_eq!(titler.title(&empty).await, None);
+        assert_eq!(titler.retitle(&empty).await, None);
+    }
+
+    #[test]
+    fn late_titles_do_not_replace_newer_choices_or_retracted_prompts() {
+        use crate::session::{
+            commit_generated_title, RewindScope,
+            TitleRequest::{FirstPrompt, Retitle},
+        };
+        let app = App::new(PluginRegistry::new(), ConfigTree::empty());
+        let ctx = app.context();
+        let log = SessionLog::new("pending-title");
+        let (to, _) = log.record(SessionEvent::TurnStart { turn: 1 });
+        let (request, _) = log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "original".into(),
+            images: vec![],
+        });
+        // An automatic title is lower priority, even if it finishes first.
+        assert!(commit_generated_title(
+            &ctx,
+            &log,
+            "auto".into(),
+            FirstPrompt(request)
+        ));
+        assert!(commit_generated_title(
+            &ctx,
+            &log,
+            "chosen".into(),
+            Retitle(request)
+        ));
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "late auto".into(),
+            FirstPrompt(request)
+        ));
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "late retry".into(),
+            Retitle(request)
+        ));
+        let before_undo = log.last_seq();
+        log.record(SessionEvent::Rewound {
+            turn: 1,
+            to,
+            scope: RewindScope::Conversation,
+        });
+        let after_undo = log.last_seq();
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "withdrawn".into(),
+            Retitle(before_undo)
+        ));
+        assert_eq!(log.last_seq(), after_undo);
+        assert_eq!(log.title().as_deref(), Some("chosen"));
+    }
+
+    #[test]
+    fn automatic_title_cannot_publish_a_withdrawn_first_prompt() {
+        use crate::session::{commit_generated_title, TitleRequest};
+        let app = App::new(PluginRegistry::new(), ConfigTree::empty());
+        let log = SessionLog::new("withdrawn-first");
+        let (seq, _) = log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "withdrawn".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::Interrupted {
+            turn: 1,
+            undone: true,
+        });
+        assert!(!commit_generated_title(
+            &app.context(),
+            &log,
+            "late".into(),
+            TitleRequest::FirstPrompt(seq)
+        ));
+        assert_eq!(log.title(), None);
+    }
+
+    #[test]
+    fn retitle_only_considers_retained_prompts() {
+        use crate::session::RewindScope;
+        for scope in [
+            RewindScope::Code,
+            RewindScope::Conversation,
+            RewindScope::Both,
+        ] {
+            let log = SessionLog::new("rewind-title");
+            for (turn, prompt) in [(1, "visible"), (2, "second"), (3, "withdrawn")] {
+                log.record(SessionEvent::TurnStart { turn });
+                log.record(SessionEvent::UserMessage {
+                    turn,
+                    text: prompt.into(),
+                    images: vec![],
+                });
+            }
+            log.record(SessionEvent::Interrupted {
+                turn: 3,
+                undone: true,
+            });
+            assert_eq!(recent_prompt(&log).as_deref(), Some("second"));
+            let to = log.events()[2].seq;
+            log.record(SessionEvent::Rewound { turn: 3, to, scope });
+            let expected = if scope.takes_back_conversation() {
+                "visible"
+            } else {
+                "second"
+            };
+            assert_eq!(recent_prompt(&log).as_deref(), Some(expected));
+            log.record(SessionEvent::Rewound {
+                turn: 3,
+                to: log.events()[0].seq,
+                scope: RewindScope::Conversation,
+            });
+            assert_eq!(recent_prompt(&log), None);
+            assert_eq!(first_prompt(&log), None);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn model_namer_retitles_from_the_newest_prompt() {
+        let recording = Arc::new(RecordingProvider::new(vec![
+            vec![
+                StreamEvent::TextDelta("算子性能优化冲刺".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![StreamEvent::Malformed],
+        ]));
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(Utility(recording.clone())))
+            .register(Arc::new(ModelTitlePlugin));
+        let layer = Layer::from_toml(
+            r#"
+[[insert]]
+name = "title-test-utility"
+[[insert]]
+name = "session-title-model"
+config = { max_bytes = 80 }
+"#,
+        )
+        .unwrap();
+        let mut app = App::new(registry, ConfigTree::from_layers([layer]).unwrap());
+        app.start().await.unwrap();
+        let log = SessionLog::new("retitle-model");
+        log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "先修个登录 bug".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::UserMessage {
+            turn: 2,
+            text: "现在改成优化算子性能".into(),
+            images: vec![],
+        });
+        let namer = app.context().service::<SessionTitleSvc>().unwrap();
+        assert_eq!(
+            namer.retitle(&log).await.as_deref(),
+            Some("算子性能优化冲刺")
+        );
+        // A failed explicit request must not silently substitute the prompt.
+        assert_eq!(namer.retitle(&log).await, None);
+        // The model was asked about the NEWEST prompt, not the first.
+        let (messages, _, _) = recording.recorded().first().cloned().unwrap();
+        let user = messages
+            .iter()
+            .find(|m| m.role == atomcode_kernel::message::Role::User)
+            .expect("a user message was sent");
+        assert!(
+            user.text.contains("现在改成优化算子性能"),
+            "retitle must ask about the newest prompt: {}",
+            user.text
+        );
+        assert!(
+            !user.text.contains("先修个登录 bug"),
+            "retitle must not ask about the stale first prompt: {}",
+            user.text
+        );
+        app.stop();
     }
 
     #[test]

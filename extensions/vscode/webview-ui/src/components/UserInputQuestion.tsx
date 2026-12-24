@@ -177,23 +177,6 @@ export function UserInputQuestion({ request }: UserInputQuestionProps) {
           })}
         </div>
       ) : null}
-      {mode === 'multiple' && (
-        <div className="user-input-actions">
-          <button
-            className="user-input-submit"
-            disabled={selected.length === 0 && !text.trim()}
-            onClick={() => respond(
-              false,
-              selected.filter((idx) => idx < (request.options?.length ?? 0)).map((idx) => request.options![idx].label),
-              text || null,
-            )}
-          >
-            {t('userInput.submit')}
-          </button>
-        </div>
-      )}
-      {/* `custom` is normalized to true on the daemon; only an explicit false
-          (legacy wire data) suppresses the free-form escape hatch. */}
       {request.custom !== false && (
         <textarea
           className="user-input-text"
@@ -203,25 +186,21 @@ export function UserInputQuestion({ request }: UserInputQuestionProps) {
           onChange={(e) => setText(e.target.value)}
         />
       )}
-      {(mode === 'text' || mode === 'single') && (
-        <div className="user-input-actions">
-          <button
-            className="user-input-submit"
-            disabled={!text.trim() && selected.length === 0}
-            onClick={() => respond(
-              false,
-              // `mode: 'text'` can still carry options (older wire data); a
-              // click there only toggles selection, so the submit must not
-              // silently drop what the user picked.
-              selected.filter((idx) => idx < (request.options?.length ?? 0)).map((idx) => request.options![idx].label),
-              text,
-            )}
-          >
-            {t('userInput.submit')}
-          </button>
-        </div>
-      )}
       <div className="user-input-actions">
+        <button
+          className="user-input-submit"
+          disabled={selected.length === 0 && !text.trim()}
+          onClick={() => respond(
+            false,
+            // `mode: 'text'` / `mode: 'single'` can still carry options (older
+            // wire data); a click there only toggles selection, so the submit
+            // must not silently drop what the user picked.
+            selected.filter((idx) => idx < (request.options?.length ?? 0)).map((idx) => request.options![idx].label),
+            mode === 'multiple' ? (text || null) : text,
+          )}
+        >
+          {t('userInput.submit')}
+        </button>
         <button className="user-input-decline" onClick={() => respond(true, [], null)}>
           {t('userInput.decline')}
         </button>

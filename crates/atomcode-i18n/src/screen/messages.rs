@@ -292,6 +292,8 @@ pub enum Msg<'a> {
     },
     /// A picture is on the clipboard, and `ctrl+v` takes it.
     InputClipboardImage,
+    /// A local Mac terminal may consume Cmd+V without sending any input.
+    InputClipboardImageMac,
     /// A picture is on the clipboard, on a terminal that keeps `ctrl+v` for its
     /// own text paste: `ctrl+alt+v` or `/paste` take it.
     InputClipboardImageAltOrCommand,
@@ -430,6 +432,7 @@ pub enum Msg<'a> {
     /// The last row of the list: where the session is now, and the way out for
     /// someone who opened the panel and changed their mind.
     RewindPanelCurrent,
+    RewindPanelDetailsOmitted,
     RewindPanelNoCodeChanges,
     RewindPanelFiles {
         files: usize,
@@ -623,6 +626,7 @@ pub enum Msg<'a> {
     CmdAboutModel,
     CmdAboutAutonomy,
     CmdAboutRename,
+    CmdAboutRetitle,
     CmdAboutDiff,
     CmdAboutMode,
     CmdAboutCd,
@@ -730,6 +734,36 @@ pub enum Msg<'a> {
         keys: &'a str,
     },
     KeybindingsMenu,
+    /// The status-bar field picker's heading and keys (`/config`).
+    FooterFieldsMenu,
+    /// The fields as they will be shown, in order: `model › cwd › ctx`.
+    FooterFieldsOrder {
+        order: &'a str,
+    },
+    /// Enter with nothing ticked.
+    FooterFieldsNone,
+    /// What one status-bar field shows, by its `[ui.footer]` id.
+    FooterFieldAbout {
+        id: &'a str,
+    },
+    /// The status-bar colour list's heading and keys.
+    FooterColorsMenu,
+    /// The colour choices for one field.
+    FooterColorPick {
+        field: &'a str,
+    },
+    /// The separator between fields, as the colour list names it.
+    FooterSeparator,
+    /// The field's own colour.
+    FooterColorAuto,
+    /// Type a colour rather than pick one.
+    FooterColorCustom,
+    /// What to type for a custom colour.
+    FooterColorCustomPrompt,
+    /// A typed colour that is not one.
+    FooterColorInvalid {
+        value: &'a str,
+    },
     KeybindingsCapture,
     KeybindingsConfirm {
         key: &'a str,
@@ -1229,6 +1263,12 @@ pub enum Msg<'a> {
     RenamedTo {
         title: &'a str,
     },
+    Retitled {
+        title: &'a str,
+    },
+    RetitleFailed,
+    RetitleStale,
+    RetitleTakesNoArgs,
 
     // ── MCP servers, reloading and signing in (`commands.rs`) ──
     McpNoneConfigured,
@@ -1460,6 +1500,12 @@ pub enum Msg<'a> {
 
     // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
     SettingsNoMatch,
+    /// The holiday decoration's greetings (`festive.rs`), for 2027.
+    FestiveNewYear,
+    FestiveSpring,
+    /// What a lantern has on it, two cells wide in every language. Blank where
+    /// the language does not imply a Chinese font on the machine.
+    FestiveLantern,
     SettingsAbove {
         above: usize,
     },
@@ -1734,6 +1780,8 @@ pub enum Msg<'a> {
     MouseHandedBackArrowScrollAtStart,
     /// The terminal reports no mouse (HarmonyOS): what works instead, at start.
     MouseUnreportedAtStart,
+    /// tmux has its mouse off, at start and on ctrl-g. The command comes before
+    /// the reason: the tip row is one line and cuts at its end.
     MouseDisabledByTmux,
     /// ctrl-g on a terminal that reports no mouse.
     MouseUnreported,
@@ -1865,6 +1913,13 @@ pub enum Msg<'a> {
         what: &'a str,
     },
     AskRefuseChoice,
+    TurnFiles {
+        count: usize,
+    },
+    TurnBinaryFiles {
+        count: usize,
+    },
+    TurnFilesUnavailable,
     TurnRounds {
         steps: u32,
     },
@@ -1880,6 +1935,16 @@ pub enum Msg<'a> {
     SessionCached {
         pct: u64,
     },
+    /// The session's tokens sent and received, on the status row
+    /// (`[ui.footer]` field `tokens`). Both already formatted (`1.2M`).
+    StatusTokens {
+        input: &'a str,
+        output: &'a str,
+    },
+    /// The session's turn count, on the status row (field `turns`).
+    StatusTurns {
+        turns: u64,
+    },
     StopProviderError,
     ProviderBusy,
     ProviderUnavailable,
@@ -1889,6 +1954,8 @@ pub enum Msg<'a> {
     ProviderConnectionError,
     ProviderSystemProxyReadFailed,
     ProviderCheckSystemProxy,
+    ProviderModelProxyFailed,
+    ProviderCheckModelProxy,
     ProviderResponseTimeout,
     ProviderConnectionTimeout,
     ProviderTlsInterrupted,
@@ -2520,6 +2587,10 @@ pub enum Msg<'a> {
     ProxyPickerTitle {
         current: &'a str,
     },
+    /// Follows the title when model requests have a proxy of their own.
+    ProxyPickerModel {
+        mode: &'a str,
+    },
     ProxyFollowSystemAbout,
     ProxyDefaultProxyAbout {
         captured: &'a str,
@@ -2541,6 +2612,17 @@ pub enum Msg<'a> {
     /// Header above the type-ahead queue: lines typed while a turn runs, folded
     /// in at the next tool-call boundary (or flushed immediately with Esc).
     SteeringQueued,
+    /// Header above the messages queued with `/queue` (or a WebUI card) to run
+    /// as turns of their own after the current one (issue #1909).
+    QueueWaiting,
+    /// `/queue` in the command menu.
+    CmdAboutQueue,
+    /// `/queue` with nothing after it.
+    QueueWhat,
+    /// The runtime refused a `/queue`.
+    QueueRefused {
+        reason: &'a str,
+    },
 
     // ── a command the phone or the browser asked this screen to run (`remote.rs`) ──
     /// Said on the terminal too, so the person at the keyboard knows the far

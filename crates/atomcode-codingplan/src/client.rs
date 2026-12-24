@@ -15,34 +15,6 @@ use anyhow::{anyhow, Context, Result};
 use super::types::{ClaimResponse, ModelEntry, PlanType, StatusResponse};
 use atomcode_auth as auth;
 
-/// Apply the process proxy policy to a blocking reqwest client builder, inlined here so the
-/// leaf needs no `atomcode-core` (core's `proxy::apply_blocking_proxy_policy` lived there
-/// because it needs reqwest, which the config leaf can't carry). Honors NoProxy mode; leaves
-/// reqwest's env-based proxy detection intact otherwise. Fail-open (any non-NoProxy → builder).
-fn apply_blocking_proxy_policy(
-    builder: reqwest::blocking::ClientBuilder,
-    force_tls12: bool,
-) -> reqwest::blocking::ClientBuilder {
-    let builder = atomcode_auth::dns::apply_blocking(builder);
-    atomcode_config::proxy::ensure_runtime_initialized();
-    let builder = if std::env::var(atomcode_config::proxy::MODE_ENV)
-        .ok()
-        .as_deref()
-        == Some(atomcode_config::proxy::ProxyMode::NoProxy.as_str())
-    {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    // Cap at TLS 1.2 when a TLS-1.3-hostile network has been detected/requested
-    // (some paths RST the TLS 1.3 handshake to *.atomgit.com → os error 10054).
-    if force_tls12 {
-        builder.max_tls_version(reqwest::tls::Version::TLS_1_2)
-    } else {
-        builder
-    }
-}
-
 /// Return the CodingPlan REST API base URL.
 ///
 /// Resolved by [`atomcode_config::endpoints::codingplan_api_base`]: the
@@ -88,34 +60,26 @@ impl std::error::Error for AuthExpired {}
 /// "stale token" looks like — anywhere we want to decide "rerun OAuth?"
 /// goes through here.
 pub fn is_auth_expired(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.is::<AuthExpired>())
+    err.is::<AuthExpired>() || err.chain().any(|cause| cause.is::<AuthExpired>())
+}
+
+fn token_error(error: anyhow::Error) -> anyhow::Error {
+    if auth::classify_auth_recovery_error(&error)
+        == auth::AuthRecoveryFailureKind::ReauthenticationRequired
+    {
+        error.context(AuthExpired { status: 401 })
+    } else {
+        error
+    }
 }
 
 /// Token-authenticated blocking REST client for CodingPlan endpoints.
 pub struct Client {
-    /// Replaced once when a connect-level failure latches the TLS 1.2 fallback.
-    /// `reqwest::blocking::Client` is cheap to clone; the lock is held only long
-    /// enough to take that clone, never across network I/O.
-    http: std::sync::RwLock<reqwest::blocking::Client>,
+    http: auth::http::BrokerClient,
     token: String,
 }
 
 impl Client {
-    fn build_http_client(force_tls12: bool) -> reqwest::Result<reqwest::blocking::Client> {
-        apply_blocking_proxy_policy(reqwest::blocking::Client::builder(), force_tls12)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(10))
-            .user_agent(atomcode_auth::ATOMCODE_USER_AGENT)
-            .build()
-    }
-
-    fn http(&self) -> reqwest::blocking::Client {
-        self.http
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
     /// Send once with the current client. For a managed-service connect failure,
     /// try a freshly built TLS-1.2 client exactly once; only a successful
     /// transport round-trip proves the downgrade and latches it process-wide.
@@ -124,33 +88,24 @@ impl Client {
         url: &str,
         fallback_attempted: &std::cell::Cell<bool>,
         build_request: F,
-    ) -> reqwest::Result<reqwest::blocking::Response>
+    ) -> Result<reqwest::blocking::Response>
     where
-        F: Fn(reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+        F: Fn(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
     {
         let was_capped = atomcode_config::tls::should_cap_url(url);
-        match build_request(self.http()).send() {
+        match self.http.for_request(was_capped)?.send(&build_request) {
             Err(first)
                 if atomcode_config::tls::should_try_fallback(
                     url,
                     was_capped,
-                    first.is_connect(),
+                    auth::http::warrants_tls_retry(&first),
                 ) && !fallback_attempted.replace(true) =>
             {
-                let fresh = Self::build_http_client(true)?;
-                match build_request(fresh.clone()).send() {
-                    Ok(response) => {
-                        atomcode_config::tls::latch_managed_tls12();
-                        *self
-                            .http
-                            .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
-                        Ok(response)
-                    }
-                    Err(fallback) => Err(fallback),
-                }
+                let response = self.http.for_request(true)?.send(build_request)?;
+                atomcode_config::tls::latch_managed_tls12();
+                Ok(response)
             }
-            other => other,
+            other => Ok(other?),
         }
     }
 
@@ -165,40 +120,15 @@ impl Client {
                 "not logged in — run `atomcode login` (or the codingplan flow) first"
             ));
         }
-        // If the local access token can't be made valid (expired and the
-        // broker refused our refresh_token, or the file is malformed),
-        // there's no way to proceed without a fresh OAuth round-trip.
-        // Surface as `AuthExpired` so the orchestrator triggers the same
-        // recovery path it uses for an API-side 401, instead of bailing
-        // with a generic "build client" error that callers can't act on.
-        let token = match auth::get_valid_token(user_dir) {
-            Ok(t) => t,
-            Err(e) => {
-                return Err(anyhow::Error::new(AuthExpired { status: 401 })
-                    .context(format!("local token unusable: {:#}", e)));
-            }
-        };
-        // Timeouts are critical here: `/status` and the background drift
-        // monitor both call these endpoints synchronously from the TUI
-        // event loop, and without a cap a slow / unreachable gateway
-        // hangs the entire UI until the OS eventually gives up (minutes
-        // on a VPN flap). 5s connect + 10s total covers every realistic
-        // latency for a healthy path and fails fast otherwise — the
-        // error surfaces as a benign "status fetch failed" line next to
-        // the rest of the status report.
-        // NOTE: do NOT fall back to `Client::new()` on build failure — that
-        // helper *panics* if the TLS backend / resolver can't initialize,
-        // and with `panic = "abort"` (see workspace Cargo.toml) a panic here
-        // kills the whole process instead of surfacing as a recoverable
-        // error. `builder().build()` returns the same failure as a catchable
-        // `Err`, so propagate it and let the orchestrator render a clean
-        // "status fetch failed" line.
-        let http = Self::build_http_client(atomcode_config::tls::should_cap_url(&api_base_url()))
-            .context("failed to build CodingPlan HTTP client")?;
-        Ok(Self {
-            http: std::sync::RwLock::new(http),
-            token,
-        })
+        // A failed transport is not evidence that the broker rejected a token.
+        Self::with_token(auth::get_valid_token(user_dir).map_err(token_error)?)
+    }
+
+    pub(crate) fn with_token(token: String) -> Result<Self> {
+        let http =
+            auth::http::BrokerClient::new(atomcode_config::tls::should_cap_url(&api_base_url()))
+                .context("failed to build CodingPlan HTTP client")?;
+        Ok(Self { http, token })
     }
 
     /// `POST /coding-plan/claim-v2` — claim a specific CodingPlan tier.
@@ -400,7 +330,10 @@ const CODING_PLAN_RETRY_BACKOFFS: [std::time::Duration; 2] = [
 /// never processed the first attempt (an HTTP error STATUS would come back as `Ok(resp)`, not
 /// a send `Err`). Also walks the source chain for a transient transport `io::Error` (a stale
 /// keep-alive reset, etc. — the "error sending request" class).
-fn is_transient_send_error(e: &reqwest::Error) -> bool {
+fn is_transient_send_error(error: &anyhow::Error) -> bool {
+    let Some(e) = error.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
     use std::error::Error;
     if e.is_timeout() || e.is_connect() || e.is_request() {
         return true;
@@ -506,6 +439,56 @@ mod tests {
         );
         assert_eq!(r, Err("always"));
         assert_eq!(calls.get(), 2, "1 backoff ⇒ 1 retry ⇒ 2 attempts total");
+    }
+
+    #[test]
+    fn refresh_transport_failure_does_not_restart_login() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/oauth/refresh"))
+            .send()
+            .unwrap_err();
+        let error =
+            token_error(anyhow::Error::new(error).context("Token expired and refresh failed"));
+        assert!(!is_auth_expired(&error));
+        assert_eq!(
+            auth::classify_auth_recovery_error(&error),
+            auth::AuthRecoveryFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn missing_credentials_still_restart_login() {
+        let home = tempfile::tempdir().unwrap();
+        let mut auth = auth::AuthInfo {
+            access_token: "expired".into(),
+            token_type: "Bearer".into(),
+            refresh_token: None,
+            expires_in: Some(1),
+            created_at: 1,
+            user: auth::UserInfo {
+                id: "1".into(),
+                username: "fixture".into(),
+                name: None,
+                email: None,
+                avatar_url: None,
+            },
+        };
+        auth::save_auth(home.path(), &auth).unwrap();
+        let error = Client::from_stored_auth(home.path()).err().unwrap();
+        assert!(is_auth_expired(&error));
+
+        auth.access_token.clear();
+        auth.expires_in = None;
+        auth::save_auth(home.path(), &auth).unwrap();
+        let error = Client::from_stored_auth(home.path()).err().unwrap();
+        assert!(is_auth_expired(&error));
     }
 
     /// `AuthExpired` must Display identically to the legacy

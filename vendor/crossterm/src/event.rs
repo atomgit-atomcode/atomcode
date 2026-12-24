@@ -163,10 +163,23 @@ pub(crate) fn lock_internal_event_reader() -> MappedMutexGuard<'static, Internal
 pub fn query_terminal_colors(
     timeout: Duration,
 ) -> std::io::Result<Vec<(u8, Option<u8>, (u8, u8, u8))>> {
+    query_terminal_capabilities(timeout, false).map(|(colors, _)| colors)
+}
+
+/// Ask for colours and optionally test direct Kitty graphics in the same raw-mode
+/// exchange. The 1x1 RGB query neither stores nor displays an image.
+#[cfg(unix)]
+pub fn query_terminal_capabilities(
+    timeout: Duration,
+    probe_kitty: bool,
+) -> std::io::Result<(Vec<(u8, Option<u8>, (u8, u8, u8))>, bool)> {
     use std::io::Write;
     let mut reader = lock_internal_event_reader();
     let mut out = std::io::stdout();
-    reader.query_colors(timeout, || {
+    reader.query_colors(timeout, probe_kitty, || {
+        if probe_kitty {
+            out.write_all(b"\x1b_Gi=53101,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\\")?;
+        }
         out.write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\")?;
         for slot in 0..16 {
             write!(out, "\x1b]4;{slot};?\x1b\\")?;
@@ -1500,6 +1513,9 @@ pub(crate) enum InternalEvent {
     /// A terminal colour reply (OSC kind, optional palette slot, RGB).
     #[cfg(unix)]
     TerminalColor(u8, Option<u8>, (u8, u8, u8)),
+    /// Result of the Kitty graphics capability query.
+    #[cfg(unix)]
+    KittyGraphics(bool),
     /// A cursor position (`col`, `row`).
     #[cfg(unix)]
     CursorPosition(u16, u16),

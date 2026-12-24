@@ -54,6 +54,9 @@ pub mod document;
 /// Safe, UI-neutral catalog of editable non-provider settings.
 pub mod settings;
 
+/// The fields and colours `[ui.footer]` may name.
+pub mod footer;
+
 /// Writing provider accounts and model profiles into the config *document*,
 /// without disturbing the rest of a person's file.
 pub mod provider_edit;

@@ -865,11 +865,17 @@ struct CompactionTailPatch {
     /// the model-free row reads it: `compaction-coding`, which the product swaps
     /// in, keeps recent turns by token budget.
     keep_turns: u32,
+    /// `[compaction].resume_policy`, carried to both compaction rows so the
+    /// resumed-session check behaves the same whichever strategy stands.
+    /// Omitted when unset; the rows then keep their default (`"prompt"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_policy: Option<String>,
 }
 
 #[derive(serde::Serialize)]
-struct AskTimeoutPatch {
+struct HandlePatch {
     ask_timeout_secs: u64,
+    opening_inputs: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -902,24 +908,21 @@ pub fn names_sessions_with_a_model(cfg: &crate::CodingAgentConfig) -> bool {
 }
 
 pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
-    config_rows_with_effort(cfg, false)
+    config_rows_for(cfg, false)
 }
 
 pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
-    config_rows_with_effort(cfg, true)
+    config_rows_for(cfg, true)
 }
 
-fn config_rows_with_effort(
-    cfg: &crate::CodingAgentConfig,
-    provider_effort: bool,
-) -> Result<Layer, String> {
+fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
     let search = cfg
         .tool_search
         .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
         .map_err(|e| e.to_string())?;
-    let mut out = model_rows(cfg, provider_effort)?
+    let mut out = model_rows(cfg, runtime)?
         .patch(
             "tool-code-review",
             serde_json::json!({"auto_review": cfg.auto_review}),
@@ -1077,14 +1080,16 @@ fn config_rows_with_effort(
                 token_limit: cfg.compact_token_limit,
                 stub_recent_budget: cfg.compact_stub_recent_budget,
                 keep_turns: 2,
+                resume_policy: cfg.compact_resume_policy.clone(),
             },
         )
         .map_err(|e| e.to_string())?
         // How long a question to the person waits. `0` parks until answered.
         .patch(
             "ui-handle",
-            AskTimeoutPatch {
+            HandlePatch {
                 ask_timeout_secs: cfg.request_timeout.map(|d| d.as_secs().max(1)).unwrap_or(0),
+                opening_inputs: runtime,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1327,6 +1332,10 @@ impl LlmProvider for MountedProvider {
         self.snapshot().0.context_window()
     }
 
+    fn compaction_window(&self) -> u32 {
+        self.snapshot().0.compaction_window()
+    }
+
     fn supports_vision(&self) -> bool {
         self.snapshot().0.supports_vision()
     }
@@ -1358,7 +1367,9 @@ impl LlmProvider for MountedProvider {
     > {
         let (provider, effort) = self.snapshot();
         let mut options = options.clone();
-        options.reasoning_effort = options.reasoning_effort.or(effort);
+        if !options.prefer_no_thinking {
+            options.reasoning_effort = options.reasoning_effort.or(effort);
+        }
         provider.chat_stream(messages, tools, &options).await
     }
 }
@@ -2395,6 +2406,7 @@ fn compose_hosted(
                     .as_ref()
                     .map(|stored| (stored.store.clone(), stored.status.clone())),
                 cwd: working_dir.to_path_buf(),
+                background_start: host.front_end.is_some(),
             }),
     ));
     registry.register(Arc::new(InjectProvider(providers.clone())));
@@ -3624,7 +3636,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Chat
     ) -> Result<atomcode_harness::events::ModelResponse, atomcode_harness::events::RequestError>
     {
         let options = &mut req.options;
-        if options.reasoning_effort.is_none() {
+        if !options.prefer_no_thinking && options.reasoning_effort.is_none() {
             options.reasoning_effort = self.reasoning_effort;
         }
         if options.max_tokens.is_none() {

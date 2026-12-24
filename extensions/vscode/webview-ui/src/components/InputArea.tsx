@@ -5,9 +5,15 @@ import { imageDataUrl } from '../utils/format';
 import { SlashPicker } from './SlashPicker';
 import { ModelSelector } from './ModelSelector';
 import { ModeSelector } from './ModeSelector';
-import { TodoPanel } from './TodoPanel';
 import { mountChatInputFocus, restoreChatInput } from '../utils/chatInputFocus';
 import { postMessage } from '../vscode';
+import {
+  fileObjectPath,
+  matchPastedFilePaths,
+  pathBasename,
+  plainTextFilePaths,
+  uriListPaths,
+} from '../utils/clipboardFiles';
 import { ImageData, SkillInfo } from '../state/types';
 import { useT } from '../i18n';
 import {
@@ -33,6 +39,15 @@ const MAX_IMAGES = 6;
 const MAX_IMAGE_MB = 2;
 const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
 const MAX_INPUT_HISTORY = 100;
+
+function arrayBufferToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
 
 function fileToImageData(file: File): Promise<ImageData | null> {
   return new Promise((resolve) => {
@@ -118,10 +133,14 @@ export function InputArea() {
         historyIndexRef.current = -1;
         insertAtCursor(e.data.text);
       }
+      if (e.data?.type === 'pasteFileNotFound') {
+        setAttachError(t('input.pastedFileNotFound', { name: e.data.fileName ?? '' }));
+        textareaRef.current?.focus();
+      }
     }
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -466,27 +485,102 @@ export function InputArea() {
     textareaRef.current?.focus();
   }, []);
 
+  const MAX_PASTED_FILE_BYTES = 1_000_000;
+
+  const attachPastedFile = useCallback(async (file: File, absolutePath: string | null) => {
+    if (file.size > MAX_PASTED_FILE_BYTES) {
+      setAttachError(t('input.pastedFileTooLarge', { name: file.name }));
+      return;
+    }
+    let bytes: Uint8Array | null = null;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      bytes = null;
+    }
+    if (bytes) {
+      let binary = false;
+      for (let index = 0; index < bytes.length; index += 1) {
+        if (bytes[index] === 0) {
+          binary = true;
+          break;
+        }
+      }
+      if (!binary) {
+        const content = new TextDecoder('utf-8').decode(bytes);
+        if (content) {
+          // Chromium backs pasted OS files with real content — send text inline,
+          // no filesystem access needed.
+          postMessage({ type: 'attachFileContent', fileName: file.name, content });
+          return;
+        }
+      }
+    }
+    if (absolutePath) {
+      // No readable inline content, but the clipboard carried the absolute
+      // path: the extension host reads it directly, so files outside the
+      // workspace (another drive included) attach just like workspace files.
+      postMessage({ type: 'attachFile', path: absolutePath });
+      return;
+    }
+    // No known path: let the host try the OS clipboard and the workspace
+    // first, then fall back to the bytes carried by the pasted File object
+    // (works across platforms and remote extension hosts).
+    const fallbackBase64 = bytes ? arrayBufferToBase64(bytes) : undefined;
+    postMessage({
+      type: 'attachPastedFile',
+      fileNames: [file.name],
+      ...(fallbackBase64 !== undefined ? { base64: fallbackBase64 } : {}),
+    });
+  }, [t]);
+
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
-    const files: File[] = [];
+    const imageFiles: File[] = [];
+    const otherFiles: File[] = [];
     for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) files.push(file);
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      if (file.type.startsWith('image/')) {
+        imageFiles.push(file);
+      } else {
+        otherFiles.push(file);
       }
     }
-    if (files.length > 0) {
-      e.preventDefault();
-      void addImageFiles(files);
+    // Files copied in the OS file manager may surface as file:// URIs or as
+    // plain-text paths — both carry the absolute location, which is what makes
+    // pasting a file from another drive work.
+    const uriPaths = uriListPaths(e.clipboardData?.getData('text/uri-list') || '');
+    const plainPaths = otherFiles.length > 0
+      ? plainTextFilePaths(e.clipboardData?.getData('text/plain') || '')
+      : [];
+    const imageNames = new Set(imageFiles.map((file) => file.name));
+    const candidates = [...uriPaths, ...plainPaths]
+      .filter((candidate) => !imageNames.has(pathBasename(candidate)));
+
+    const paired: Array<{ file: File; path: string | null }> = [];
+    const needPath: File[] = [];
+    for (const file of otherFiles) {
+      const ownPath = fileObjectPath(file);
+      if (ownPath) paired.push({ file, path: ownPath });
+      else needPath.push(file);
     }
-  }, [addImageFiles]);
+    const { files: matched, unmatchedCandidates } = matchPastedFilePaths(needPath, candidates);
+    paired.push(...matched);
+
+    if (imageFiles.length === 0 && otherFiles.length === 0 && candidates.length === 0) return;
+    e.preventDefault();
+    if (imageFiles.length > 0) void addImageFiles(imageFiles);
+    for (const { file, path } of paired) void attachPastedFile(file, path);
+    for (const path of unmatchedCandidates) postMessage({ type: 'attachFile', path });
+  }, [addImageFiles, attachPastedFile]);
 
   const hasText = Boolean(text.trim() || pendingImages.length > 0);
 
   return (
     <div className="input-container" ref={containerRef}>
-      {state.activeTodos.length > 0 && <TodoPanel items={state.activeTodos} />}
       <div className="input-box" ref={inputBoxRef}>
         {showSlash && (
           <SlashPicker

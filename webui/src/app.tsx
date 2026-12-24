@@ -4,7 +4,8 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 // VSCode design system: timeline messages, violet brand, floating input.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { createBrowseRefresh, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, leavesRunning, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { terminalFollow } from './lib/terminalFollow';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
@@ -16,6 +17,7 @@ import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
 import { SourceControl } from './components/SourceControl';
 import { PackageBrowser } from './components/PackageBrowser';
+import type { ProjectState } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
@@ -65,7 +67,7 @@ let workbenchRequestSeq = 0;
 /** How often a browsed session's holder is asked what it is doing. */
 const BROWSE_ACTIVITY_POLL_MS = 3_000;
 
-export function App() {
+export function App({ initialProject }: { initialProject?: ProjectState } = {}) {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [retainedWorkbenches,setRetainedWorkbenches] = useState<string[]>([]);
   const retainWorkbench = useCallback((id:string,retain:boolean) => {
@@ -96,6 +98,23 @@ export function App() {
   // What the runtime holding the browsed session (another terminal) is doing
   // with it; re-read while browsing so the view follows it there.
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
+  const browseAtEnd = useRef(false);
+  const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
+  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false, mayLeaveRunning: false, terminalAsks: false });
+  const [newChatHeld, setNewChatHeld] = useState(false);
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean; terminalAsks: boolean }) => {
+    runtimeState.current = state;
+    if (!state.shared || !state.compacting) setNewChatHeld(false);
+  }, []);
+  // A new conversation or directory rebinds a shared runtime that has no terminal
+  // to keep the old one, which drops a running compression. Refuse before
+  // anything is created, and say why.
+  function heldByCompaction(): boolean {
+    if (!runtimeState.current.shared || !runtimeState.current.compacting) return false;
+    setNewChatHeld(true);
+    setSidebarOpen(false);
+    return true;
+  }
   const [browseForkError, setBrowseForkError] = useState<string | null>(null);
   const [executionActive, setExecutionActive] = useState(false);
   const executionActiveRef = useRef(false);
@@ -103,6 +122,9 @@ export function App() {
     executionActiveRef.current = active;
     setExecutionActive(active);
   }, []);
+  /** Whether the bound session keeps this page from opening `target` now. */
+  const boundHolds = (target: SessionMetaWithProject) => executionActiveRef.current
+    && !leavesRunning(runtimeState.current, target.in_terminal === true);
   // Bound runtime identity; history browsing never changes this value.
   const [sessionId, setSessionId] = useState<string | null>(null);
   const sessionIdentityRef = useRef(sessionId);
@@ -115,12 +137,12 @@ export function App() {
   // 真实标题也要等回合落盘后自动命名）。其 id 与真实会话对齐后，列表刷新会用真实条目
   // 覆盖它（Sidebar 按 id 去重，真实条目优先），标题随之从「前 10 字」换成自动命名。
   const [optimisticSession, setOptimisticSession] = useState<SessionMetaWithProject | null>(null);
-  const [cwd, setCwd] = useState('');
+  const [cwd, setCwd] = useState(initialProject?.working_dir ?? '');
   // Physical session-bucket hash of the current project. The sidebar scopes its
   // list by this (see Sidebar `projectHash`), not by the `cwd` string, so a
   // session whose stored `working_dir` was restamped by the daemon's global
   // working_dir can't leak into the wrong project. Tracked alongside `cwd`.
-  const [projectHash, setProjectHash] = useState('');
+  const [projectHash, setProjectHash] = useState(initialProject?.project_hash ?? '');
   const [pending, setPending] = useState<any | null>(null);
   const [showCwd, setShowCwd] = useState(false);
   const [showAutomation, setShowAutomation] = useState(false);
@@ -315,7 +337,7 @@ export function App() {
       .catch(() => {
         /* 配置不可用时继续使用前端默认值 */
       });
-    getProject()
+    if (!initialProject) getProject()
       .then((p) => {
         if (cancelled) return;
         if (p.working_dir) setCwd((c) => c || p.working_dir);
@@ -355,7 +377,7 @@ export function App() {
     let cancelled = false;
     resolveSession(urlSid)
       .then((found) => {
-        if (cancelled || !found) return;
+        if (cancelled || urlSessionRef.current !== urlSid || !found) return;
         setSessionId(found.id);
         setActiveSession(found);
         if (found.working_dir) setCwd(found.working_dir);
@@ -399,9 +421,16 @@ export function App() {
     };
   }, [sessionId]);
 
+  // A delayed URL lookup (including a relay retry) must not undo explicit navigation.
+  function supersedeRestore() {
+    urlSessionRef.current = null;
+    setRestoring(false);
+  }
+
   // 在指定目录下创建一个新会话并切过去（落地、侧栏可见）。
   // 先重置画布回落地页给即时反馈，再异步建会话；失败则停在落地页。
   function openNewSession(targetCwd: string | undefined) {
+    supersedeRestore();
     setBrowseSession(null);
     setSessionId(null);
     setActiveSession(null);
@@ -432,12 +461,15 @@ export function App() {
   }
 
   function handleNewSession() {
+    if (!runtimeState.current.mayLeaveRunning && heldByCompaction()) return;
     setSidebarOpen(false);
     openNewSession(cwd || undefined);
   }
 
   function handleSelectSession(session: SessionMetaWithProject) {
-    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current, browseSession !== null, session.activity != null);
+    const disposition = sessionSelectionDisposition(sessionId, session.id, boundHolds(session),
+      heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared,
+        session.in_terminal === true && terminalFollow().leads()));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
     if (disposition === 'browse') {
       setBrowseSession(session); setSidebarOpen(false); return;
@@ -446,6 +478,7 @@ export function App() {
   }
 
   function activateSession(session: SessionMetaWithProject) {
+    supersedeRestore();
     sessionIdentityRef.current = session.id;
     setBrowseSession(null);
     setOptimisticSession(null);
@@ -462,6 +495,7 @@ export function App() {
   // 切换工作目录：复用运行时已打开的会话；独立网页服务才另外创建会话。
   // 也是「切换项目」下拉选中另一个项目时的入口（真正切进去，而非只浏览）。
   function handlePickCwd(path: string, openedSessionId?: string) {
+    supersedeRestore();
     setSidebarOpen(false);
     setCwd(path);
     // A same-directory /cd can retain the current session. Keep its metadata
@@ -485,6 +519,7 @@ export function App() {
   // beat; here openNewSession's response re-pins projectHash directly, so an
   // already-expanded project stays open.
   function handleNewInProject(path: string) {
+    if (!runtimeState.current.mayLeaveRunning && heldByCompaction()) return;
     setSidebarOpen(false);
     setCwd(path);
     openNewSession(path || undefined);
@@ -524,23 +559,44 @@ export function App() {
   }
 
   useEffect(() => {
-    setBrowseActivity(browseSession?.activity ?? null);
+    setBrowseActivity(browseSession && heldElsewhere(browseSession.activity, browseSession.opens_in_place, runtimeState.current.shared,
+      browseSession.in_terminal === true && terminalFollow().leads())
+      ? browseSession.activity ?? null : null);
     setBrowseForkError(null);
+  }, [browseSession?.id, browseSession?.project_hash]);
+
+  // Follow who holds the watched session. Once the bound one has finished and
+  // nobody else holds this one, the read-only card has nothing left to protect:
+  // open it for typing — unless the person is reading back, or has its files open.
+  useEffect(() => {
     const hash = browseSession?.project_hash;
     const id = browseSession?.id;
     if (!hash || !id) return;
+    const idleSince = executionActive ? null : performance.now();
+    let settled = false;
     const refresh = createBrowseRefresh({
       needed: () => true,
       ready: () => !document.hidden,
-      read: () => getSessionActivity(hash, id),
-      apply: setBrowseActivity,
+      read: () => {
+        // Judged when asked: an answer from before the wait proves nothing.
+        settled = idleSince !== null && performance.now() - idleSince >= AUTO_CONTINUE_SETTLE_MS;
+        return getSessionActivity(hash, id);
+      },
+      apply: ({ activity, opensInPlace, inTerminal }) => {
+        const held = heldElsewhere(activity, opensInPlace, runtimeState.current.shared,
+          inTerminal && terminalFollow().leads());
+        setBrowseActivity(held ? activity : null);
+        if (settled && !held && browseSession && !executionActiveRef.current && !runtimeState.current.pendingWork
+          && browseAtEnd.current && !forkingRef.current && historyWorkbench !== id) activateSession(browseSession);
+      },
     });
     const read = () => { void refresh.run(); };
     read();
+    const settle = window.setTimeout(read, AUTO_CONTINUE_SETTLE_MS + 50);
     const timer = window.setInterval(read, BROWSE_ACTIVITY_POLL_MS);
     document.addEventListener('visibilitychange', read);
-    return () => { refresh.stop(); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
-  }, [browseSession?.id, browseSession?.project_hash]);
+    return () => { refresh.stop(); window.clearTimeout(settle); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
+  }, [browseSession?.id, browseSession?.project_hash, executionActive, historyWorkbench]);
 
   // A read-only workspace belongs to one browsed session: leaving it (another
   // session, or back to the bound one) closes it instead of revealing it later.
@@ -690,7 +746,7 @@ export function App() {
         onSessionDeleted={handleSessionDeleted}
         onPickSkill={(name) => { setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }}
         onOpenRemote={() => setSettingsSection('remote')}
-        onOpenCwd={() => setShowCwd(true)}
+        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
         onOpenPackages={openPackages}
       />
@@ -818,6 +874,7 @@ export function App() {
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
           <div class="session-chat-column">
+          {newChatHeld && <div class="session-fork-notice" role="status"><span>{t('context.newChatHeld')}</span></div>}
           {forkNotice?.id === sessionId && <div class="session-fork-notice" role="status"><span>{forkNotice.text}</span></div>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
             sessionId: displayedSessionId,
@@ -827,8 +884,10 @@ export function App() {
             browseSession={browseSession}
             onExecutionState={reportExecution}
             onReturnToBound={() => setBrowseSession(null)}
-            onContinueBrowse={() => { if (!executionActiveRef.current && browseSession) activateSession(browseSession); }}
+            onContinueBrowse={() => { if (browseSession && !boundHolds(browseSession)) activateSession(browseSession); }}
             browseActivity={browseActivity}
+            onBrowseReadingEnd={reportReadingEnd}
+            onRuntimeState={reportRuntime}
             onForkBrowse={() => void handleForkBrowse()}
             browseForking={forking}
             browseForkError={browseForkError}
@@ -845,7 +904,7 @@ export function App() {
             restoring={restoring}
             onLiveTurnDone={() => setSessionListVersion((v) => v + 1)}
             onOptimisticSession={handleOptimisticSession}
-            onOpenCwd={() => setShowCwd(true)}
+            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
             skillInsert={skillInsert}

@@ -92,6 +92,7 @@ fn strategy(summarizer: Option<Arc<Summarizer>>) -> OverflowCompaction {
 
 fn ask(trigger: CompactTrigger, window: u32, used_tokens: u32) -> CompactionAsk {
     CompactionAsk {
+        history_limit: None,
         trigger,
         window,
         used_tokens,

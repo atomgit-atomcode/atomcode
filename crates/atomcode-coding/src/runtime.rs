@@ -12,6 +12,8 @@ mod loop_quota_tests;
 
 mod live_view;
 pub use live_view::RuntimeLiveView;
+mod queue;
+pub use queue::{QueuedAction, QueuedPreview};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -126,6 +128,9 @@ pub struct ReasoningEffortTransition {
 pub enum CodingRuntimeEvent {
     /// A kernel observation that is not owned as a runtime terminal/request.
     Agent(AgentEvent),
+    /// Display input opening a user turn. Only commands without a driver
+    /// echo need this on the public stream; ordinary submits seed the view.
+    TurnInput(UserInput),
     /// Structured Team Agent lifecycle projection. Drivers consume this typed
     /// event instead of parsing tool output or progress strings.
     Team {
@@ -150,6 +155,16 @@ pub enum CodingRuntimeEvent {
     /// preprocessing rewrites them.
     SteerAcknowledged {
         inputs: Vec<UserInput>,
+    },
+    /// The messages queued to run after the current turn changed. Always the
+    /// whole list, oldest first (`runtime/queue.rs`).
+    QueueChanged {
+        items: Vec<QueuedPreview>,
+        /// Receipts deleted from the list just now. They are never answered
+        /// under their receipt, so this is the only word that they are gone;
+        /// every other message that leaves the list is answered (`Accepted`
+        /// when a turn takes it, `Rejected` when it is handed back).
+        removed: Vec<atomcode_kernel::event::CommandId>,
     },
     /// A potentially slow compaction strategy has started.
     CompactionStarted {
@@ -591,6 +606,9 @@ impl Drop for RewindTransactionGuard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotUndoResult {
     pub snapshot: SessionSnapshot,
+    /// The log's injections ahead of the prompt that went back with it, for
+    /// `events_to_undo`.
+    pub taken_back: Vec<u64>,
     pub restored_prompt: String,
     pub target_n: usize,
     pub prompts_before: usize,
@@ -1152,6 +1170,12 @@ pub enum SubmitReceipt {
         generation: u64,
         turn_id: u64,
     },
+    /// Queued to run after the turn `turn_id` (`runtime/queue.rs`). Answered
+    /// later under the driver's receipt, like any other send.
+    Queued {
+        generation: u64,
+        turn_id: u64,
+    },
     /// The submit was taken — it opened a turn, or was aimed at the running one —
     /// and then was stopped before anything reached the agent (a picture still
     /// being read when the person pressed stop). The stop that overtook it is
@@ -1324,6 +1348,10 @@ struct RuntimeEventEmitter {
     unclaimed: Mutex<Vec<atomcode_kernel::event::CommandId>>,
     internal_display_receipts: Mutex<BTreeSet<atomcode_kernel::event::CommandId>>,
     latest_goal: Mutex<Option<GoalProgress>>,
+    /// Messages queued to run after the current turn. Kept beside `unclaimed`
+    /// because both are receipts owed an answer, and every way an agent is
+    /// lost answers both (`withdraw_unclaimed`).
+    queue: Mutex<queue::InputQueue>,
 }
 
 fn project_team_event(
@@ -1357,6 +1385,82 @@ impl RuntimeEventEmitter {
             unclaimed: Mutex::new(Vec::new()),
             internal_display_receipts: Mutex::new(BTreeSet::new()),
             latest_goal: Mutex::new(None),
+            queue: Mutex::new(queue::InputQueue::default()),
+        }
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, queue::InputQueue> {
+        self.queue.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn publish_queue(&self) {
+        self.publish_queue_removing(Vec::new());
+    }
+
+    fn publish_queue_removing(&self, removed: Vec<atomcode_kernel::event::CommandId>) {
+        let items = self.queue().previews();
+        let _ = self.send(CodingRuntimeEvent::QueueChanged { items, removed });
+    }
+
+    fn enqueue(&self, receipt: atomcode_kernel::event::CommandId, input: UserInput) {
+        self.queue().push(receipt, input);
+        self.publish_queue();
+    }
+
+    /// Take one queued message out, to steer it or drop it.
+    fn take_queued(&self, receipt: &str, action: QueuedAction) -> Option<queue::QueuedInput> {
+        let taken = self.queue().take(receipt)?;
+        match action {
+            QueuedAction::Remove => self.publish_queue_removing(vec![taken.receipt.clone()]),
+            QueuedAction::Steer => self.publish_queue(),
+        }
+        Some(taken)
+    }
+
+    /// One queued message whose submit was refused on the way out: answered
+    /// as a withdrawal, then the list, which closes every batch of them.
+    fn hand_back_queued(&self, receipt: atomcode_kernel::event::CommandId) {
+        {
+            let mut queue = self.queue();
+            queue.dispatch_failed(&receipt);
+            queue.answered(&receipt, false);
+        }
+        let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+            command: receipt,
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        self.publish_queue();
+    }
+
+    /// Every hand-back of queued words is followed by a `QueueChanged`: front
+    /// ends that collect the withdrawals put them back together at it, so they
+    /// keep their order (`webui` `flushWithdrawn`).
+    fn answer_withdrawn(&self, items: Vec<queue::QueuedInput>) {
+        if items.is_empty() {
+            return;
+        }
+        for item in items {
+            let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                command: item.receipt,
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            }));
+        }
+        self.publish_queue();
+    }
+
+    /// The runtime is idle: the next queued message to start, if one is due.
+    fn next_queued(&self) -> Option<queue::QueuedInput> {
+        let next = self.queue().next();
+        match next {
+            queue::NextQueued::Nothing => None,
+            queue::NextQueued::Dispatch(item) => {
+                self.publish_queue();
+                Some(item)
+            }
+            queue::NextQueued::Withdraw(items) => {
+                self.answer_withdrawn(items);
+                None
+            }
         }
     }
 
@@ -1389,6 +1493,36 @@ impl RuntimeEventEmitter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // A queued message was waiting for this agent's turn to end, and the
+        // agent is gone with the turn. The list also closes the hand-back of a
+        // message sent on out of the queue that was among those withdrawn
+        // above.
+        let items = self.queue().take_all();
+        let owed = self.queue().take_owed_list();
+        if items.is_empty() && !owed {
+            return;
+        }
+        for item in items {
+            let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                command: item.receipt,
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            }));
+        }
+        self.publish_queue();
+    }
+
+    /// Connected drivers already echo the submit under its own receipt.
+    /// Order the late-join copy with turn events, even for a message the
+    /// queue dispatched itself after its original caller returned.
+    fn seed_turn_input(&self, generation: u64, input: UserInput) {
+        if let Some(tagged) = &self.tagged {
+            let _ = tagged.send(GenerationTaggedRuntimeEvent {
+                view_only: true,
+                view_seed: None,
+                generation,
+                event: CodingRuntimeEvent::TurnInput(input),
+            });
+        }
     }
 
     fn carry_live_view(&self, generation: u64) {
@@ -1454,6 +1588,7 @@ impl RuntimeEventEmitter {
     }
 
     fn send(&self, event: CodingRuntimeEvent) -> Result<(), ()> {
+        let turn_finished = matches!(event, CodingRuntimeEvent::TurnFinished(_));
         if let CodingRuntimeEvent::TurnFinished(completion) = &event {
             let (id, outcome) = match completion {
                 TurnCompletion::Completed {
@@ -1463,6 +1598,7 @@ impl RuntimeEventEmitter {
                     (*turn_id, StopReason::InternalError)
                 }
             };
+            self.queue().turn_finished(outcome);
             if let Some((_, reply)) = self
                 .followup_terminal
                 .lock()
@@ -1491,6 +1627,13 @@ impl RuntimeEventEmitter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .retain(|owed| owed != command);
+            self.queue().answered(
+                command,
+                matches!(
+                    &event,
+                    CodingRuntimeEvent::Agent(AgentEvent::Rejected { .. })
+                ),
+            );
         }
         let raw_sent = self.raw.send(event.clone()).is_ok();
         let tagged_sent = self
@@ -1507,6 +1650,13 @@ impl RuntimeEventEmitter {
                     .is_ok()
             })
             .unwrap_or(false);
+        // A stop withdraws the steers still in the inbox (a message steered
+        // out of the queue among them) before the turn's end: the list after
+        // the end closes that batch, as it closes every other hand-back. Only
+        // when one was: no list is owed after an ordinary turn.
+        if turn_finished && self.queue().take_owed_list() {
+            self.publish_queue();
+        }
         if raw_sent || tagged_sent {
             Ok(())
         } else {
@@ -2125,7 +2275,7 @@ pub async fn compact_snapshot(
     };
     let floor = conversation.sacred_floor();
     let (recorded_window, used_tokens, _) = conversation.last_pressure();
-    let live_window = provider.context_window();
+    let live_window = provider.compaction_window();
     let ctx_window = if live_window > 0 {
         live_window
     } else {
@@ -2428,7 +2578,7 @@ impl CodingRuntimeHandle {
                 let (done, _result) = oneshot::channel();
                 CodingRuntimeControl::Submit {
                     invocation: None,
-                    generation,
+                    generation: SubmitGeneration::Live(generation),
                     input,
                     receipt: None,
                     extra_context: None,
@@ -2592,7 +2742,7 @@ impl CodingRuntimeHandle {
         let sent = self
             .tx
             .send(CodingRuntimeControl::Submit {
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input,
                 invocation: Some((session.clone(), name)),
                 receipt: Some(receipt),
@@ -2621,7 +2771,7 @@ impl CodingRuntimeHandle {
         generation: u64,
         input: UserInput,
     ) -> Result<SubmitReceipt, RuntimeError> {
-        self.deliver_at_generation(generation, None, input, None)
+        self.deliver_at_generation(SubmitGeneration::Pinned(generation), None, input, None)
             .await
     }
 
@@ -2648,6 +2798,74 @@ impl CodingRuntimeHandle {
         self.deliver(None, input, context).await
     }
 
+    /// Queue a message to run as its own turn after the current one ends
+    /// normally (`runtime/queue.rs`). With no turn running, it starts one now,
+    /// exactly like [`Self::submit_tagged`].
+    pub async fn enqueue(
+        &self,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        self.enqueue_with(
+            SubmitGeneration::Live(runtime_state_generation(state)),
+            receipt,
+            input,
+        )
+        .await
+    }
+
+    /// As [`Self::enqueue`], refused unless the runtime is still at
+    /// `generation`: a message queued for one session never lands in another
+    /// that replaced it meanwhile (as [`Self::submit_at_generation`]).
+    pub async fn enqueue_at_generation(
+        &self,
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        self.enqueue_with(SubmitGeneration::Pinned(generation), receipt, input)
+            .await
+    }
+
+    async fn enqueue_with(
+        &self,
+        generation: SubmitGeneration,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Enqueue {
+                generation,
+                receipt,
+                input,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// 引导 or remove one queued message. `Ok(false)` when it is not queued any
+    /// more: it has already started, or someone else acted on it first.
+    pub async fn queued_action(
+        &self,
+        receipt: atomcode_kernel::event::CommandId,
+        action: QueuedAction,
+    ) -> Result<bool, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::QueuedAction {
+                generation: runtime_state_generation(state),
+                receipt,
+                action,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
     async fn deliver(
         &self,
         receipt: Option<atomcode_kernel::event::CommandId>,
@@ -2656,7 +2874,7 @@ impl CodingRuntimeHandle {
     ) -> Result<SubmitReceipt, RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         self.deliver_at_generation(
-            runtime_state_generation(state),
+            SubmitGeneration::Live(runtime_state_generation(state)),
             receipt,
             input,
             extra_context,
@@ -2666,15 +2884,12 @@ impl CodingRuntimeHandle {
 
     async fn deliver_at_generation(
         &self,
-        generation: u64,
+        generation: SubmitGeneration,
         receipt: Option<atomcode_kernel::event::CommandId>,
         input: UserInput,
         extra_context: Option<String>,
     ) -> Result<SubmitReceipt, RuntimeError> {
         let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("runtime_deliver");
-        // Kept for the live view: whoever attaches mid-turn must be told which
-        // prompt started the work, and the command below consumes the original.
-        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
@@ -2691,12 +2906,6 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
         timing.returned();
-        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
-            let mut view = self.live_view.lock().expect("live view poisoned");
-            if let Some(view) = view.as_mut() {
-                view.record_turn_input(echo);
-            }
-        }
         result
     }
 
@@ -2712,7 +2921,7 @@ impl CodingRuntimeHandle {
         self.tx
             .send(CodingRuntimeControl::Submit {
                 invocation: None,
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input: UserInput::from(text),
                 receipt: None,
                 extra_context: None,
@@ -2738,7 +2947,7 @@ impl CodingRuntimeHandle {
         self.tx
             .send(CodingRuntimeControl::Submit {
                 invocation: None,
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input: UserInput::from(text),
                 receipt: None,
                 extra_context: None,
@@ -2819,6 +3028,23 @@ impl CodingRuntimeHandle {
             .as_ref()
             .filter(|view| view.generation == status.generation)?;
         Some(view.has_pending_blocking_request())
+    }
+
+    /// Whether stopping this runtime would cut something short: a turn, a goal
+    /// or loop that is only between two of them, a compaction, or messages
+    /// waiting in the queue. A runtime that ended has nothing left to go on.
+    pub fn has_unfinished_work(&self) -> bool {
+        match self.status().phase {
+            RuntimePhase::InTurn | RuntimePhase::WaitingApproval => true,
+            RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed => false,
+            RuntimePhase::Ready | RuntimePhase::Reconfiguring | RuntimePhase::AwaitingProvider => {
+                self.live_view
+                    .lock()
+                    .expect("live view poisoned")
+                    .as_ref()
+                    .is_some_and(|view| view.has_work_between_turns())
+            }
+        }
     }
 
     /// Read the sequenced presentation view without waiting for an agent turn.
@@ -3551,7 +3777,13 @@ impl CodingRuntimeHandle {
     pub async fn undo_to_prompt(&self, nth: Option<usize>) -> Result<UndoResult, RuntimeError> {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, nth)?;
+        let undo = self
+            .undo_target(
+                generation,
+                original.revision,
+                UndoTo::Prompt(original.undo_snapshot.clone(), nth),
+            )
+            .await?;
         self.apply_undo(
             generation,
             original.revision,
@@ -3572,7 +3804,7 @@ impl CodingRuntimeHandle {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
         let undo = self
-            .undo_target(generation, original.revision, turn)
+            .undo_target(generation, original.revision, UndoTo::Turn(turn))
             .await?;
         self.apply_undo(
             generation,
@@ -3584,19 +3816,20 @@ impl CodingRuntimeHandle {
         .await
     }
 
-    /// The conversation before `turn`, as the control loop reads it off the log.
+    /// The conversation an undo goes back to, as the control loop reads it off
+    /// the log.
     async fn undo_target(
         &self,
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
     ) -> Result<SnapshotUndoResult, RuntimeError> {
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::UndoTarget {
                 generation,
                 expected_revision,
-                turn,
+                to,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -3619,6 +3852,7 @@ impl CodingRuntimeHandle {
                 code_rewound_to,
                 original,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -3811,8 +4045,12 @@ impl CodingRuntimeHandle {
         }
         let undo = if scope.restores_conversation() {
             Some(
-                self.undo_target(catalog.generation.0, catalog.revision, point.turn_id)
-                    .await?,
+                self.undo_target(
+                    catalog.generation.0,
+                    catalog.revision,
+                    UndoTo::Turn(point.turn_id),
+                )
+                .await?,
             )
         } else {
             None
@@ -4311,7 +4549,11 @@ impl CodingRuntime {
                         Some(tagged) => {
                             if tagged.view_only {
                                 if let Some(view) = task_handle.live_view.lock().expect("live view poisoned").as_mut() {
-                                    if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
+                                    if let CodingRuntimeEvent::TurnInput(input) = tagged.event {
+                                        if view.generation == tagged.generation {
+                                            view.record_turn_input(input);
+                                        }
+                                    } else if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
                                         let sequence = view.sequence;
                                         view.observe(&SequencedRuntimeEvent { generation: tagged.generation, sequence: sequence.unwrap_or(0), event: tagged.event }, tagged.view_seed);
                                         view.sequence = sequence;
@@ -4469,6 +4711,55 @@ pub struct CodingRuntimeControlReceiver {
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Send a queued message on as an ordinary submit under its own receipt.
+///
+/// A refusal is reported back to the owner loop (`QueuedDispatchFailed`), which
+/// answers the receipt: nobody else awaits this submit. `false` when the
+/// runtime's control channel is gone.
+fn forward_queued(
+    controls: &CodingRuntimeControlReceiver,
+    generation: u64,
+    receipt: atomcode_kernel::event::CommandId,
+    input: UserInput,
+) -> bool {
+    let Some(tx) = controls.submit_tx.upgrade() else {
+        return false;
+    };
+    let (done, result) = oneshot::channel();
+    let sent = tx
+        .send(CodingRuntimeControl::Submit {
+            generation: SubmitGeneration::Pinned(generation),
+            input,
+            invocation: None,
+            extra_context: None,
+            receipt: Some(receipt.clone()),
+            from: None,
+            expected_session: None,
+            followup_terminal: None,
+            done,
+        })
+        .is_ok();
+    if !sent {
+        return false;
+    }
+    let weak = controls.submit_tx.clone();
+    drop(tx);
+    tokio::spawn(async move {
+        let delivered = matches!(
+            result.await,
+            Ok(Ok(
+                SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. }
+            ))
+        );
+        if !delivered {
+            if let Some(tx) = weak.upgrade() {
+                let _ = tx.send(CodingRuntimeControl::QueuedDispatchFailed { receipt });
+            }
+        }
+    });
+    true
+}
+
 impl CodingRuntimeControlReceiver {
     /// The stop as it stands: cloned before a long await, so firing it later
     /// reaches that await.
@@ -4486,6 +4777,33 @@ impl CodingRuntimeControlReceiver {
 impl CodingRuntimeControlReceiver {
     pub async fn recv(&mut self) -> Option<CodingRuntimeControl> {
         self.rx.recv().await
+    }
+}
+
+/// Only live driver input can follow an in-place provider patch. Prepared
+/// requests, peer notes and controller work belong to their exact generation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum SubmitGeneration {
+    Live(u64),
+    Pinned(u64),
+}
+
+impl SubmitGeneration {
+    fn requested(self) -> u64 {
+        match self {
+            Self::Pinned(generation) | Self::Live(generation) => generation,
+        }
+    }
+
+    fn accepts(self, current: u64, switches: &std::ops::RangeInclusive<u64>) -> bool {
+        match self {
+            Self::Pinned(requested) => requested == current,
+            Self::Live(requested) => {
+                requested == current
+                    || (*switches.end() == current && switches.contains(&requested))
+            }
+        }
     }
 }
 
@@ -4511,7 +4829,7 @@ pub enum CodingRuntimeControl {
         generation: u64,
     },
     Submit {
-        generation: u64,
+        generation: SubmitGeneration,
         input: UserInput,
         invocation: Option<(String, String)>,
         /// Runtime-authored context admitted with this exact input.
@@ -4531,6 +4849,31 @@ pub enum CodingRuntimeControl {
         expected_session: Option<String>,
         followup_terminal: Option<FollowupWaiter>,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
+    },
+    /// Queue a message to run after the current turn (`runtime/queue.rs`).
+    /// With no turn to wait for, it is an ordinary submit.
+    Enqueue {
+        generation: SubmitGeneration,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+        done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
+    },
+    /// Steer or remove one queued message. `false` when it is no longer queued.
+    QueuedAction {
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        action: QueuedAction,
+        done: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    /// The submit the queue sent for `receipt` was refused. Self-sent, no waiter.
+    QueuedDispatchFailed {
+        receipt: atomcode_kernel::event::CommandId,
+    },
+    /// The submit an idle enqueue turned into was refused, and its caller was
+    /// told so directly: nothing to answer, only the queue's note of it to drop.
+    /// Self-sent, no waiter.
+    QueuedSubmitRefused {
+        receipt: atomcode_kernel::event::CommandId,
     },
     Respond {
         generation: u64,
@@ -4738,6 +5081,7 @@ pub enum CodingRuntimeControl {
         code_rewound_to: Option<u64>,
         original: Arc<SessionSnapshot>,
         truncated: SessionSnapshot,
+        taken_back: Vec<u64>,
         restored_prompt: String,
         target_n: usize,
         prompts_before: usize,
@@ -4752,7 +5096,7 @@ pub enum CodingRuntimeControl {
     UndoTarget {
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
         done: oneshot::Sender<Result<SnapshotUndoResult, RuntimeError>>,
     },
     /// Whether a goal or a loop is running, and how far it has got.
@@ -5268,6 +5612,9 @@ fn spawn_runtime_owner_with_optional_agent(
             .set_event_sender(team_event_tx.clone());
     }
     let mut generation = 0;
+    // Only the in-place provider swap extends this range. Any other generation
+    // bump invalidates it automatically, even if the session id stays the same.
+    let mut model_generations = generation..=generation;
     let event_generation = Arc::new(AtomicU64::new(generation));
     let runtime_event_tx = RuntimeEventEmitter::new(
         runtime_event_tx,
@@ -5305,6 +5652,9 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut next_turn_id = 0u64;
         let mut conversation_revision = 0u64;
         let mut active_turn = None;
+        // Log turn awaiting an opener the driver did not submit. The runtime's
+        // turn id can span several log turns and is not interchangeable with it.
+        let mut unsubmitted_turn = None;
         let mut turn_model_before_selection: Option<(u64, u64, RunningModelIdentity)> = None;
         let mut mode_model_return: Option<crate::mode_models::SavedModeModel> = None;
         // Keep each request kind until its correlated response is delivered.
@@ -5407,6 +5757,24 @@ fn spawn_runtime_owner_with_optional_agent(
             if follow_up_epoch != generation {
                 follow_up_elapsed = std::time::Duration::ZERO;
                 follow_up_epoch = generation;
+            }
+            // Nothing running and nothing held: a message queued during the
+            // turn that just ended is due now, or handed back if that turn did
+            // not end by itself (`runtime/queue.rs`).
+            if native_protocol
+                && active_turn.is_none()
+                && held_turn.is_none()
+                && !cancel_pending
+                && pending_requests.is_empty()
+                && pending_policy_intervention.is_none()
+                && persistence_failure.is_none()
+            {
+                if let Some(item) = runtime_event_tx.next_queued() {
+                    runtime_event_tx.queue().forwarded(item.receipt.clone());
+                    if !forward_queued(&controls, generation, item.receipt.clone(), item.input) {
+                        runtime_event_tx.hand_back_queued(item.receipt);
+                    }
+                }
             }
             if follow_up.as_ref().is_some_and(|pending| {
                 pending.generation != generation
@@ -6460,6 +6828,124 @@ fn spawn_runtime_owner_with_optional_agent(
                             );
                         }
                     }
+                    Some(CodingRuntimeControl::Enqueue { generation: requested, receipt, input, done }) => {
+                        if !native_protocol || !requested.accepts(generation, &model_generations) {
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let turn = active_turn.or(held_turn.as_ref().map(|(turn, ..)| *turn));
+                        if turn.is_none() && runtime_event_tx.queue().idle() {
+                            // Nothing to wait for: an ordinary submit, answered
+                            // to the caller as one. Held as the one being
+                            // dispatched until it arrives, so a second message
+                            // queued before then waits behind it instead of
+                            // also finding the runtime idle and steering into
+                            // the turn this one opens.
+                            let Some(tx) = controls.submit_tx.upgrade() else {
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
+                            };
+                            {
+                                let mut queue = runtime_event_tx.queue();
+                                queue.dispatching(receipt.clone());
+                                queue.forwarded(receipt.clone());
+                            }
+                            // A refusal reaches the caller as this answer and
+                            // never as a `Rejected`, so nothing else would cross
+                            // the receipt off `forwarded`.
+                            let (submit_done, submit_result) = oneshot::channel();
+                            if let Err(refused) = tx.send(CodingRuntimeControl::Submit {
+                                generation: requested,
+                                input,
+                                invocation: None,
+                                extra_context: None,
+                                receipt: Some(receipt.clone()),
+                                from: None,
+                                expected_session: None,
+                                followup_terminal: None,
+                                done: submit_done,
+                            }) {
+                                drop(refused);
+                                {
+                                    let mut queue = runtime_event_tx.queue();
+                                    queue.dispatch_failed(&receipt);
+                                    queue.answered(&receipt, false);
+                                }
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
+                            }
+                            let weak = controls.submit_tx.clone();
+                            drop(tx);
+                            tokio::spawn(async move {
+                                let result = submit_result
+                                    .await
+                                    .unwrap_or(Err(RuntimeError::Unavailable));
+                                if !matches!(
+                                    result,
+                                    Ok(SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. })
+                                ) {
+                                    if let Some(tx) = weak.upgrade() {
+                                        let _ = tx.send(CodingRuntimeControl::QueuedSubmitRefused { receipt });
+                                    }
+                                }
+                                let _ = done.send(result);
+                            });
+                            continue;
+                        }
+                        if !agent_available {
+                            let error = provider_unavailable_reason
+                                .map(RuntimeError::ProviderUnavailable)
+                                .unwrap_or(RuntimeError::Unavailable);
+                            let _ = done.send(Err(error));
+                            continue;
+                        }
+                        if cancel_pending {
+                            let _ = done.send(Err(RuntimeError::CancellationPending));
+                            continue;
+                        }
+                        runtime_event_tx.enqueue(receipt, input);
+                        let _ = done.send(Ok(SubmitReceipt::Queued {
+                            generation,
+                            turn_id: turn.unwrap_or(next_turn_id),
+                        }));
+                    }
+                    Some(CodingRuntimeControl::QueuedAction { generation: requested, receipt, action, done }) => {
+                        if !native_protocol || requested != generation {
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let Some(item) = runtime_event_tx.take_queued(&receipt, action) else {
+                            let _ = done.send(Ok(false));
+                            continue;
+                        };
+                        if action == QueuedAction::Remove {
+                            let _ = done.send(Ok(true));
+                            continue;
+                        }
+                        // 引导: an ordinary submit from here, so it is a steer
+                        // when a turn runs, and opens the next turn when the one
+                        // it was waiting for has just ended. In that case the
+                        // rest wait for the turn it opens.
+                        if active_turn.is_none() && held_turn.is_none() {
+                            runtime_event_tx.queue().dispatching(receipt.clone());
+                        }
+                        runtime_event_tx.queue().forwarded(receipt.clone());
+                        if !forward_queued(&controls, generation, receipt.clone(), item.input) {
+                            // Already off the list: handed back, not lost.
+                            runtime_event_tx.hand_back_queued(receipt);
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let _ = done.send(Ok(true));
+                    }
+                    Some(CodingRuntimeControl::QueuedDispatchFailed { receipt }) => {
+                        runtime_event_tx.hand_back_queued(receipt);
+                    }
+                    Some(CodingRuntimeControl::QueuedSubmitRefused { receipt }) => {
+                        let mut queue = runtime_event_tx.queue();
+                        queue.dispatch_failed(&receipt);
+                        queue.answered(&receipt, false);
+                    }
                     Some(CodingRuntimeControl::Submit {
                         invocation,
                         generation: request_generation,
@@ -6471,8 +6957,10 @@ fn spawn_runtime_owner_with_optional_agent(
                         followup_terminal,
                         done,
                     }) => {
-                        tracing::debug!(phase = "runtime_submit_received", generation = request_generation, process_id = std::process::id(), "request preparation timing");
-                        if !native_protocol || request_generation != generation {
+                        runtime_event_tx.queue().arrived(driver_receipt.as_deref());
+                        tracing::debug!(phase = "runtime_submit_received", generation = request_generation.requested(), current_generation = generation, process_id = std::process::id(), "request preparation timing");
+                        if !native_protocol || !request_generation.accepts(generation, &model_generations) {
+                            tracing::warn!(requested = ?request_generation, current_generation = generation, native_protocol, "runtime submit refused");
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
@@ -6748,6 +7236,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         let original_steer_input = (matches!(receipt, SubmitReceipt::Steered { .. })
                             && held_turn.is_none())
                             .then(|| input.clone());
+                        // Capture the person's words and original images before
+                        // local context and vision rewrite them. Never show a
+                        // peer report as input or replace the opener on a steer.
+                        let opening_input = (matches!(receipt, SubmitReceipt::Started { .. })
+                            && from.is_none()).then(|| input.clone());
                         // Local context is what the driver queued to ride the person's
                         // next turn. A note is not that turn: spending the queue on a
                         // message nobody typed would hand it to the wrong request.
@@ -6887,6 +7380,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(extra) = recovery_context { context.push_str("\n\n"); context.push_str(&extra); }
                             target.send_contextual(input.text, atomcode_harness::agent::MessageOrigin::User,
                                 input.images, driver_receipt, (context, origin));
+                            if let Some(display) = opening_input {
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(display));
+                            }
                             kernel_turn_open = true;
                             let _ = done.send(Ok(receipt));
                             continue;
@@ -6931,6 +7427,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             None => command,
                         };
                         if send_agent_command(&agent, command) {
+                            if let Some(input) = opening_input {
+                                runtime_event_tx.seed_turn_input(generation, input);
+                            }
                             if !internal_display_receipt {
                                 if let Some(id) = driver_receipt {
                                     runtime_event_tx.receipt_sent(id);
@@ -7000,7 +7499,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let Some(tx) = controls.submit_tx.upgrade() else { let _ = done.send(Err(RuntimeError::Unavailable)); continue; };
                             let (submitted, accepted) = oneshot::channel();
                             let expected_session = resources.as_ref().and_then(|r| r.parts.session.as_ref()).map(|s| s.id.clone());
-                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
+                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation: SubmitGeneration::Pinned(generation), input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             }
@@ -7149,7 +7648,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::UndoTarget {
                         generation: request_generation,
                         expected_revision,
-                        turn,
+                        to,
                         done,
                     }) => {
                         if request_generation != generation
@@ -7165,8 +7664,44 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
-                        let events = session_events(runtime);
-                        let _ = done.send(events.and_then(|events| undo_to_turn_in_log(&events, turn)));
+                        let target = match session_events(runtime) {
+                            Ok(events) => match to {
+                                UndoTo::Turn(turn) => undo_to_turn_in_log(&events, turn),
+                                UndoTo::Prompt(snapshot, nth) => {
+                                    undo_snapshot_to_prompt(&snapshot, &events, nth)
+                                }
+                            },
+                            // Nothing has changed yet, so a read that failed once
+                            // is only refused. A session that is no longer whole
+                            // stops the runtime, as it does in `ApplyUndo`.
+                            Err(error) => {
+                                if let Some(health) = native_session_health_error(runtime).await {
+                                    let message = format!(
+                                        "the session log could not be read for an undo; runtime stopped: {error}; canonical native session health check failed: {health}"
+                                    );
+                                    persistence_failure = Some(message.clone());
+                                    let _ = send_agent_command(&agent, AgentCommand::Shutdown);
+                                    agent = None;
+                                    agent_available = false;
+                                    controls.state.store(
+                                        runtime_phase_state(generation, RuntimePhase::Failed),
+                                        Ordering::Release,
+                                    );
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
+                                        AgentEvent::Error {
+                                            message,
+                                            http_status: None,
+                                            code: None,
+                                            retryable: None,
+                                            retry_after_secs: None,
+                                            ends_turn: false,
+                                        },
+                                    ));
+                                }
+                                Err(error)
+                            }
+                        };
+                        let _ = done.send(target);
                     }
                     // The two controllers live as locals of this loop, which is
                     // why this is a message rather than a field somebody reads:
@@ -7702,6 +8237,15 @@ fn spawn_runtime_owner_with_optional_agent(
                             && request_generation == generation
                             && agent_available
                         {
+                            // Between turns a `/compact` may be all there is to
+                            // stop, and the branches below tell the agent only
+                            // about a turn. Its own end reports the compaction.
+                            if compactions.is_active()
+                                && !kernel_turn_open
+                                && (active_turn.is_none() || held_turn.is_some())
+                            {
+                                let _ = send_agent_command(&agent, AgentCommand::Cancel);
+                            }
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.team_manager.stop_all().await;
                             }
@@ -8691,7 +9235,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // Keep the generation receipt ordered even when two
                                 // drivers select concurrently. This is the same agent,
                                 // so its active steer correlations remain valid.
+                                let first = if *model_generations.end() == generation {
+                                    *model_generations.start()
+                                } else {
+                                    generation
+                                };
                                 generation = generation.wrapping_add(1);
+                                model_generations = first..=generation;
                                 if active_turn.is_none() {
                                     pending_steer_acknowledgements.clear();
                                 }
@@ -9369,7 +9919,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let forking = matches!(&target, ReprepareTarget::Fork { .. });
-                        if forking && (active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some()
+                        if forking && (active_turn.is_some() || compactions.is_active() || !pending_requests.is_empty() || held_turn.is_some()
                             || pending_mcp_reconnect.is_some() || background_jobs.pending() || background_jobs.uncollected()
                             || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
                             let _ = done.send(Err(RuntimeError::Busy));
@@ -9495,7 +10045,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                 | ReconfigureKind::ResumeSession
                                 | ReconfigureKind::ChangeDirectory
                         );
-                        if active_turn.is_some() && (reuses_current_session || changes_session) {
+                        // A compaction between turns is work of this session's too:
+                        // replacing the agent would drop it unfinished. A person
+                        // who would rather leave stops it first (`Cancel`).
+                        if (active_turn.is_some() && (reuses_current_session || changes_session))
+                            || (agent_available && compactions.is_active() && changes_session)
+                        {
                             resources = Some(runtime);
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
@@ -9864,6 +10419,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         code_rewound_to,
                         original,
                         truncated,
+                        taken_back,
                         restored_prompt,
                         target_n,
                         prompts_before,
@@ -9889,11 +10445,12 @@ fn spawn_runtime_owner_with_optional_agent(
                         // nothing is rebuilt (`docs/adr/0022` §2) — as long as
                         // the log can say the change; see `live_can_say`.
                         let live = live_root_agent(&runtime)
-                            .filter(|live| live_can_say(live, &truncated.messages));
+                            .filter(|live| live_can_say(live, &truncated.messages, &taken_back));
                         let undo_sidecars = match persist_runtime_undo(
                             &mut runtime,
                             Some(original.as_ref()),
                             &truncated,
+                            &taken_back,
                             live.as_ref(),
                         ) {
                             Ok(sidecars) => sidecars,
@@ -10166,7 +10723,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let live = (active_turn.is_none() && !compactions.is_active())
                             .then(|| live_root_agent(&runtime))
                             .flatten()
-                            .filter(|live| live_can_say(live, &snapshot.messages));
+                            .filter(|live| live_can_say(live, &snapshot.messages, &[]));
                         if let Some(live) = live {
                             let original = current_runtime_snapshot(&runtime)
                                 .or_else(|| runtime.parts.runtime_resume_snapshot());
@@ -10174,6 +10731,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 &mut runtime,
                                 original.as_ref(),
                                 &snapshot,
+                                &[],
                                 Some(&live),
                             ) {
                                 Ok(_) => {
@@ -10285,6 +10843,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             &mut runtime,
                             original.as_ref(),
                             &snapshot,
+                            &[],
                             None,
                         );
                         let candidate = match persisted.as_ref() {
@@ -10536,8 +11095,8 @@ fn spawn_runtime_owner_with_optional_agent(
                             // to "what is a turn".
                             let (started, _) = oneshot::channel();
                             let _ = recovery_tx.send(CodingRuntimeControl::Submit {
-                        invocation: None,
-                                generation: request_generation,
+                                invocation: None,
+                                generation: SubmitGeneration::Pinned(request_generation),
                                 input: UserInput { text: condition, images },
                                 receipt: None,
                                 extra_context: None,
@@ -10690,8 +11249,8 @@ fn spawn_runtime_owner_with_optional_agent(
                             // at all in the model-paced form.
                             let (started, _) = oneshot::channel();
                             let _ = recovery_tx.send(CodingRuntimeControl::Submit {
-                        invocation: None,
-                                generation: request_generation,
+                                invocation: None,
+                                generation: SubmitGeneration::Pinned(request_generation),
                                 input: UserInput::from(prompt),
                                 receipt: None,
                                 extra_context: None,
@@ -11043,6 +11602,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 ));
                             }
                             AgentEvent::TurnComplete { reason, provider_failure, .. } => {
+                                unsubmitted_turn = None;
                                 if let Some(failure) = provider_failure {
                                     main_failure_retryable = Some(transient_provider_failure(Some(failure.retryable), failure.http_status, failure.code.as_deref(), failure.retry_after_secs));
                                     main_retry_after_secs = failure.retry_after_secs;
@@ -11549,7 +12109,17 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(event));
                             }
-                            AgentEvent::TurnStarted { .. } => {
+                            AgentEvent::Fact(fact) if matches!(fact.event, atomcode_kernel::session::SessionEvent::UserMessage { .. }) => {
+                                // Regular submissions already echo the original input
+                                // (before vision and local-context preprocessing).
+                                if let atomcode_kernel::session::SessionEvent::UserMessage { turn, text, images } = fact.event {
+                                    if unsubmitted_turn == Some(turn) {
+                                        unsubmitted_turn = None;
+                                        let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(UserInput { text, images }));
+                                    }
+                                }
+                            }
+                            AgentEvent::TurnStarted { turn } => {
                                 // Team reports may open an authorized kernel turn
                                 // without a user submit. Supersede the old quota wait,
                                 // but keep the loop and the same logical iteration.
@@ -11581,6 +12151,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // turn to account for — without an
                                 // `active_turn`, a cancel reads it as idle,
                                 // answers `Ok` and never reaches the kernel.
+                                unsubmitted_turn = turn.filter(|_| active_turn.is_none());
                                 if active_turn.is_none() {
                                     next_turn_id = next_turn_id.wrapping_add(1);
                                     active_turn = Some(next_turn_id);
@@ -11991,9 +12562,15 @@ fn reject_runtime_control_with_error(
         CodingRuntimeControl::ApprovedMemberTurn { done, .. } => {
             let _ = done.send(Err(error));
         }
-        CodingRuntimeControl::Submit { done, .. } => {
+        CodingRuntimeControl::Submit { done, .. } | CodingRuntimeControl::Enqueue { done, .. } => {
             let _ = done.send(Err(error));
         }
+        CodingRuntimeControl::QueuedAction { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        // Self-sent: the queue that sent it goes with the runtime.
+        CodingRuntimeControl::QueuedDispatchFailed { .. }
+        | CodingRuntimeControl::QueuedSubmitRefused { .. } => {}
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
         CodingRuntimeControl::PluginCommands { done, .. } => {
@@ -12940,6 +13517,7 @@ fn build_goal_evaluator_provider(
                 evaluator.model = resolved.model.clone();
                 evaluator.provider_type = resolved.provider_type.clone();
                 evaluator.context_window = resolved.context_window as u32;
+                evaluator.effective_window = resolved.effective_window.map(|value| value as u32);
                 evaluator.chat_options.max_tokens = resolved.max_tokens.map(|value| value as u32);
                 evaluator.thinking_type = resolved.thinking_type.clone();
                 evaluator.thinking_keep = resolved.thinking_keep.clone();
@@ -13031,7 +13609,7 @@ fn harness_host_state(
 
     // Everything the chain's `prepare` + `assemble` hang on the kernel agent that
     // the rows do not already carry, as the same objects.
-    let hooks = crate::host_rows::HostHooks::new();
+    let hooks = crate::host_rows::HostHooks::with_snapshot(parts.snapshot_hook());
     // The current-date tail: a per-turn `<system-reminder>` carrying today's date, appended
     // AFTER the cached prefix. It is the SOLE date source — the persona no longer bakes a
     // wall-clock date into the system prompt, because a date at the FRONT of the request
@@ -13041,9 +13619,6 @@ fn harness_host_state(
         "status-reminder",
         Arc::new(atomcode_capabilities::session::StatusReminderHook::new()),
     );
-    if let Some(snapshot) = parts.snapshot_hook() {
-        hooks.insert("native-snapshot", snapshot);
-    }
     let mcp = parts.mcp_publication();
     let middleware = crate::host_rows::HostMiddleware::new();
     if let Some(telemetry) = &config.telemetry {
@@ -13654,6 +14229,9 @@ struct NativeUndoSidecars {
     /// Where the session's log stood before the change was appended: what a
     /// rollback cuts it back to.
     events_mark: Option<u64>,
+    /// The conversation the log said once the change was appended, which a
+    /// rollback finds in the store unless somebody else has written since.
+    left: Option<SessionSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -13941,7 +14519,7 @@ impl RuntimeCommands for CodingRuntimeHandle {
         let (done, receipt) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
-                generation,
+                generation: SubmitGeneration::Pinned(generation),
                 input: UserInput::from(text),
                 invocation: None,
                 receipt: None,
@@ -14075,16 +14653,24 @@ impl RuntimeCommands for CodingRuntimeHandle {
 /// make a *restore* send something to the model. So a candidate the log cannot
 /// say goes the other way, through a rebuilt runtime, which is what a
 /// conversation that did not come out of this log always needed.
-fn live_can_say(live: &atomcode_harness::agent::Agent, target: &[Message]) -> bool {
+fn live_can_say(
+    live: &atomcode_harness::agent::Agent,
+    target: &[Message],
+    taken_back: &[u64],
+) -> bool {
     use atomcode_harness::session::SessionEvent;
-    atomcode_capabilities::session::events::events_to_become(&live.session().events(), target)
-        .iter()
-        .all(|event| {
-            matches!(
-                event,
-                SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
-            )
-        })
+    atomcode_capabilities::session::events::events_to_undo(
+        &live.session().events(),
+        target,
+        taken_back,
+    )
+    .iter()
+    .all(|event| {
+        matches!(
+            event,
+            SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
+        )
+    })
 }
 
 /// The conversation's own agent, live in the mounted tree — what a change to
@@ -14183,14 +14769,16 @@ fn persist_runtime_undo(
     runtime: &mut RuntimeResources,
     expected_snapshot: Option<&SessionSnapshot>,
     snapshot: &SessionSnapshot,
+    taken_back: &[u64],
     live: Option<&Arc<atomcode_harness::agent::Agent>>,
 ) -> Result<Option<NativeUndoSidecars>, NativePersistenceError> {
     let Some(binding) = runtime.parts.session.as_ref() else {
         runtime.parts.set_runtime_resume(snapshot.clone());
         if let Some(live) = live {
-            let change = atomcode_capabilities::session::events::events_to_become(
+            let change = atomcode_capabilities::session::events::events_to_undo(
                 &live.session().events(),
                 &snapshot.messages,
+                taken_back,
             );
             commit_into_live_log(runtime, live, change)?;
         }
@@ -14227,6 +14815,7 @@ fn persist_runtime_undo(
                     archived_turn_stats: Vec::new(),
                     removed_presentation: Vec::new(),
                     events_mark: None,
+                    left: None,
                 };
                 // A log session's change is planned first, so the turns it
                 // leaves standing decide which statistics go; it is appended
@@ -14236,10 +14825,12 @@ fn persist_runtime_undo(
                         binding.manager.plan_conversation_change(
                             &binding.id,
                             &snapshot.messages,
+                            taken_back,
                             u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
                         )
                     })
                     .transpose()?;
+                sidecars.left = plan.as_ref().map(|plan| plan.snapshot());
                 let visible = plan.as_ref().map(|plan| plan.visible_turns());
                 sidecars.archived_turn_stats =
                     meta.archive_turn_stats_where(|stat| match &visible {
@@ -14271,7 +14862,9 @@ fn persist_runtime_undo(
                         sidecars.removed_presentation.push((index, entry));
                     }
                 }
-                meta.message_count = message_count;
+                meta.message_count = plan
+                    .as_ref()
+                    .map_or(message_count, |plan| plan.message_count());
                 meta.turn_count = u32::try_from(meta.turn_stats.len()).map_err(|_| {
                     SessionStoreError::Corrupt {
                         kind: "session mutation",
@@ -14328,7 +14921,9 @@ fn restore_runtime_undo(
         archived_turn_stats,
         removed_presentation,
         events_mark,
+        left,
     } = sidecars;
+    let expected_current_snapshot = left.as_ref().unwrap_or(expected_current_snapshot);
     let mut snapshot_conflict = false;
     binding
         .manager
@@ -14443,24 +15038,73 @@ async fn native_session_health_error(runtime: &RuntimeResources) -> Option<Strin
 
 struct RuntimeUndoPlan {
     truncated: Vec<Message>,
+    taken_back: Vec<u64>,
     restored_prompt: String,
     target_n: usize,
     prompts_before: usize,
 }
 
+/// What an undo goes back to before.
+pub enum UndoTo {
+    /// The log's turn.
+    Turn(u64),
+    /// The `nth` prompt of this conversation, or its last.
+    Prompt(Arc<SessionSnapshot>, Option<usize>),
+}
+
+/// Going back to before the `nth` prompt of `snapshot`. `events` is the log it
+/// was projected from, which knows what a message no longer says: that a text
+/// ahead of a prompt is the skill the prompt invoked.
 pub fn undo_snapshot_to_prompt(
     snapshot: &SessionSnapshot,
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<SnapshotUndoResult, RuntimeError> {
-    let plan = compute_runtime_undo(&snapshot.messages, nth)?;
+    let plan = compute_runtime_undo(&snapshot.messages, events, nth)?;
     let mut truncated = snapshot.clone();
     truncated.messages = plan.truncated;
     Ok(SnapshotUndoResult {
-        snapshot: truncated,
+        snapshot: as_the_log_will_say(events, truncated, &plan.taken_back),
+        taken_back: plan.taken_back,
         restored_prompt: plan.restored_prompt,
         target_n: plan.target_n,
         prompts_before: plan.prompts_before,
     })
+}
+
+/// `target` as `events` will project it once the undo is appended. A memory
+/// stands for the session and outlives the turn it was put in, so one that
+/// `target` left out with that turn is still there afterwards: handed back
+/// without it, the conversation would not be the one opened again.
+fn as_the_log_will_say(
+    events: &[atomcode_harness::session::LoggedEvent],
+    mut target: SessionSnapshot,
+    taken_back: &[u64],
+) -> SessionSnapshot {
+    use atomcode_capabilities::session::events::{events_to_undo, same_conversation, snapshot_of};
+    if events.is_empty() {
+        return target;
+    }
+    let next = events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+    let mut after = events.to_vec();
+    after.extend(
+        (next..)
+            .zip(events_to_undo(events, &target.messages, taken_back))
+            .map(|(seq, event)| atomcode_harness::session::LoggedEvent { seq, at: 0, event }),
+    );
+    let said = snapshot_of(&after).messages;
+    if !same_conversation(&said, &target.messages) {
+        // The log does not hold the system prompt.
+        target.messages.retain({
+            let mut leading = true;
+            move |m| {
+                leading &= m.role == atomcode_kernel::message::Role::System && !m.synthetic;
+                leading
+            }
+        });
+        target.messages.extend(said);
+    }
+    target
 }
 
 /// Going back to before `turn`, worked out on the session LOG.
@@ -14498,13 +15142,24 @@ pub fn undo_to_turn_in_log(
     if atomcode_harness::session::rewound_turns(events).contains(&turn) {
         return Err(unavailable());
     }
-    let to = events
+    let start = events
         .iter()
-        .find_map(|logged| {
-            matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn)
-                .then_some(logged.seq)
-        })
+        .position(|logged| matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn))
         .ok_or_else(unavailable)?;
+    let to = events[start].seq;
+    // In a log converted from a snapshot, or committed again, what was given for
+    // the turn's input is ahead of its start, and goes back with it.
+    let taken_back: Vec<u64> = events[..start]
+        .iter()
+        .rev()
+        .map_while(|logged| match &logged.event {
+            SessionEvent::Injected { origin, text, .. } => {
+                Some(is_for_one_input(origin, text).then_some(logged.seq))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let restored_prompt = events
         .iter()
         .find_map(|logged| match &logged.event {
@@ -14513,6 +15168,7 @@ pub fn undo_to_turn_in_log(
         })
         .unwrap_or_default();
     let mut rewound = events.to_vec();
+    rewound.retain(|logged| !taken_back.contains(&logged.seq));
     rewound.push(LoggedEvent {
         seq: events.iter().map(|e| e.seq).max().unwrap_or(0) + 1,
         at: 0,
@@ -14531,12 +15187,17 @@ pub fn undo_to_turn_in_log(
             })
             .count()
     };
-    let snapshot = atomcode_capabilities::session::events::snapshot_of(&rewound);
+    let snapshot = as_the_log_will_say(
+        events,
+        atomcode_capabilities::session::events::snapshot_of(&rewound),
+        &taken_back,
+    );
     Ok(SnapshotUndoResult {
         target_n: prompts(&snapshot) + 1,
         prompts_before: prompts(&atomcode_capabilities::session::events::snapshot_of(events)),
         restored_prompt,
         snapshot,
+        taken_back,
     })
 }
 
@@ -14585,8 +15246,72 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
         .collect()
 }
 
+/// Whether what `origin` injected was put there for one input alone: what was
+/// observed about the workspace, or a skill it invoked or was matched to.
+///
+/// An invoked skill has an origin of its own. The other two are reminders among
+/// others, told apart by their words, and only among those: whatever an extension
+/// or a teammate said is theirs. A continuation counts as one, being what every
+/// injection becomes in a log rebuilt from a snapshot (`events_from_snapshot`).
+fn is_for_one_input(origin: &atomcode_harness::session::InjectionOrigin, text: &str) -> bool {
+    use atomcode_harness::session::InjectionOrigin;
+    match origin {
+        InjectionOrigin::Skill { .. } => true,
+        InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
+            atomcode_capabilities::worktree_status::is_start_reminder(text)
+                || atomcode_capabilities::skills::auto_load::is_context(text)
+        }
+        _ => false,
+    }
+}
+
+/// Which of the messages from `opening` up to the `nth` prompt (from 0) were
+/// put there for that prompt alone, each as the event it was made from: that
+/// event says who put it there.
+fn given_for_one_input(
+    opening: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
+    nth: usize,
+) -> Vec<Option<u64>> {
+    use atomcode_harness::session::{derive_traced, SessionEvent};
+    let traced = derive_traced(events);
+    let prompt = traced
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.message.role == atomcode_kernel::message::Role::User && !t.message.synthetic
+        })
+        .nth(nth)
+        .map(|(index, _)| index);
+    // The same stretch of the log's own projection, message for message.
+    let sources = prompt
+        .and_then(|prompt| prompt.checked_sub(opening.len()).map(|from| from..prompt))
+        .map(|stretch| &traced[stretch]);
+    let origin_of = |index: usize, message: &Message| {
+        let traced = &sources?[index];
+        if traced.message.text != message.text {
+            return None;
+        }
+        events.iter().find_map(|logged| match &logged.event {
+            SessionEvent::Injected { origin, .. } if logged.seq == traced.source.seq() => {
+                Some((logged.seq, origin))
+            }
+            _ => None,
+        })
+    };
+    opening
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let (seq, origin) = origin_of(index, message)?;
+            is_for_one_input(origin, &message.text).then_some(seq)
+        })
+        .collect()
+}
+
 fn compute_runtime_undo(
     messages: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<RuntimeUndoPlan, RuntimeError> {
     let prompt_indices: Vec<usize> = messages
@@ -14609,8 +15334,27 @@ fn compute_runtime_undo(
             available,
         });
     };
+    // What was put there for this input goes back with it: left behind, it would
+    // belong to an input that is no longer there, and the log could not say the
+    // change as the turn taken back (`live_can_say`). Anything else that rode in
+    // ahead of the prompt stays: what a session is told once when it starts is
+    // not told again.
+    let opening = messages[..index]
+        .iter()
+        .rposition(|message| !message.synthetic)
+        .map_or(0, |last| last + 1);
+    let given = given_for_one_input(&messages[opening..index], events, target - 1);
+    let mut truncated = messages[..opening].to_vec();
+    truncated.extend(
+        messages[opening..index]
+            .iter()
+            .zip(&given)
+            .filter(|(_, given)| given.is_none())
+            .map(|(message, _)| message.clone()),
+    );
     Ok(RuntimeUndoPlan {
-        truncated: messages[..index].to_vec(),
+        truncated,
+        taken_back: given.into_iter().flatten().collect(),
         restored_prompt: messages[index].text.clone(),
         target_n: target,
         prompts_before: available,
@@ -19937,7 +20681,7 @@ mod tests {
             })
             .unwrap();
         let original = snapshot_task.await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         handle.compact(Some("in flight".into())).unwrap();
         assert!(matches!(
@@ -19953,6 +20697,7 @@ mod tests {
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -25232,8 +25977,8 @@ type = "openai"
         let (_home, _project, _generated, runtime, point) = mutating_rewind_runtime(false).await;
         let catalog = runtime.handle.rewind_points().await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo =
-            undo_snapshot_to_prompt(&original.undo_snapshot, Some(point.prompt_number)).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], Some(point.prompt_number))
+            .unwrap();
         let target_snapshot = undo.snapshot.clone();
         let (done, result) = oneshot::channel();
         runtime
@@ -25511,7 +26256,7 @@ type = "openai"
         }
 
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         runtime
             .handle
@@ -25537,6 +26282,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -25574,7 +26320,7 @@ type = "openai"
         start.prepare.session = crate::SessionMode::Resume(id.into());
         let runtime = CodingRuntime::start(start).await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], None).unwrap();
         let newer = SessionSnapshot::new(vec![
             Message::user("first prompt"),
             Message::assistant("first answer", Vec::new()),
@@ -25620,6 +26366,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.undo_snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -25738,6 +26485,157 @@ type = "openai"
         runtime.handle.shutdown().await.unwrap();
     }
 
+    /// The index counts the conversation the log holds, also where a memory
+    /// outlives the turns that go: after an undo, after a restore the live log
+    /// can say and one it cannot, and still after the next turn and a reopen.
+    #[tokio::test]
+    #[serial_test::serial(atomcode_home)]
+    async fn the_index_counts_what_the_log_holds_after_a_change() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            project.path(),
+            &crate::config::product_dirs_from_env(),
+        );
+        for how in ["undo", "restore-said", "restore-rebuilt"] {
+            let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+            memory.synthetic = true;
+            let initial = SessionSnapshot::new(vec![
+                Message::user("first"),
+                Message::assistant("ok", Vec::new()),
+                memory,
+                Message::user("second"),
+                Message::assistant("ok", Vec::new()),
+            ]);
+            persist_native_session(&manager, how, project.path(), &initial);
+            let open = || {
+                let mut start = native_start(false);
+                start.agent.working_dir = project.path().to_path_buf();
+                start.prepare.session = crate::SessionMode::Resume(how.into());
+                CodingRuntime::start(start)
+            };
+            let agree = |when: &str| {
+                let held = manager.load_snapshot(how).unwrap().messages;
+                let indexed = manager.read_meta(how).unwrap().message_count;
+                assert_eq!(indexed as usize, held.len(), "{how}, {when}: {held:?}");
+                held
+            };
+            let mut runtime = open().await.unwrap();
+            let mut target = manager.load_snapshot(how).unwrap();
+            target.messages.truncate(2);
+            match how {
+                "undo" => runtime
+                    .handle
+                    .undo_to_prompt(Some(2))
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                "restore-said" => runtime
+                    .handle
+                    .restore_snapshot(target)
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                _ => {
+                    target.messages.push(Message::user("replacement"));
+                    target
+                        .messages
+                        .push(Message::assistant("replaced", Vec::new()));
+                    runtime
+                        .handle
+                        .restore_snapshot(target)
+                        .await
+                        .map(|_| ())
+                        .unwrap()
+                }
+            }
+            let held = agree("changed");
+            assert!(held.iter().any(|m| m.text.starts_with("=== MEMORY")));
+            runtime
+                .handle
+                .submit(UserInput::from("next"))
+                .await
+                .unwrap();
+            while !matches!(
+                next_native_event(&mut runtime).await,
+                CodingRuntimeEvent::TurnFinished(_)
+            ) {}
+            runtime.handle.shutdown().await.unwrap();
+            drop(runtime);
+            agree("after a turn");
+            let runtime = open().await.unwrap();
+            runtime.handle.shutdown().await.unwrap();
+            agree("opened again");
+        }
+    }
+
+    /// An undo or a restore whose rebuild fails is taken back, also where a memory
+    /// outlives the turns that go: the store is held against what the log said.
+    #[tokio::test]
+    #[serial_test::serial(atomcode_home)]
+    async fn a_failed_change_past_a_memory_is_rolled_back() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        for restore in [false, true] {
+            let id = if restore {
+                "restore-past-a-memory"
+            } else {
+                "undo-past-a-memory"
+            };
+            let manager = atomcode_capabilities::session::SessionManager::for_project(
+                project.path(),
+                &crate::config::product_dirs_from_env(),
+            );
+            let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+            memory.synthetic = true;
+            let initial = SessionSnapshot::new(vec![
+                Message::synthetic_user("kept"),
+                Message::synthetic_user(atomcode_capabilities::skills::auto_load::context(
+                    "debugging",
+                    "body",
+                )),
+                Message::synthetic_user("kept too"),
+                Message::user("first"),
+                Message::assistant("ok", Vec::new()),
+                memory,
+                Message::user("second"),
+                Message::assistant("ok", Vec::new()),
+            ]);
+            persist_native_session(&manager, id, project.path(), &initial);
+            let mut start = native_start(false);
+            start.agent.working_dir = project.path().to_path_buf();
+            start.prepare.session = crate::SessionMode::Resume(id.into());
+            start.provider_factory = Arc::new(FailSecondBuildFactory {
+                builds: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let runtime = CodingRuntime::start(start).await.unwrap();
+            let before = manager.load_snapshot(id).unwrap();
+
+            let changed = if restore {
+                let mut target = before.clone();
+                target.messages.truncate(5);
+                target.messages.push(Message::user("replacement"));
+                runtime.handle.restore_snapshot(target).await.map(|_| ())
+            } else {
+                runtime.handle.undo_to_prompt(Some(1)).await.map(|_| ())
+            };
+
+            assert!(
+                matches!(changed, Err(RuntimeError::ReconfigureFailed(_))),
+                "restore {restore}: {changed:?}"
+            );
+            assert_eq!(
+                runtime.handle.status().phase,
+                RuntimePhase::Ready,
+                "restore {restore}"
+            );
+            assert_eq!(manager.load_snapshot(id).unwrap().messages, before.messages);
+            runtime.handle.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(atomcode_home)]
     async fn native_undo_rollback_merges_concurrent_sidecar_updates() {
@@ -25853,10 +26751,15 @@ type = "openai"
 
         let mut truncated = original_snapshot.clone();
         truncated.messages.truncate(2);
-        let receipt =
-            persist_runtime_undo(&mut resources, Some(&original_snapshot), &truncated, None)
-                .unwrap()
-                .expect("native undo must retain a sidecar rollback receipt");
+        let receipt = persist_runtime_undo(
+            &mut resources,
+            Some(&original_snapshot),
+            &truncated,
+            &[],
+            None,
+        )
+        .unwrap()
+        .expect("native undo must retain a sidecar rollback receipt");
         assert_eq!(
             manager.load_snapshot(id).unwrap().messages,
             truncated.messages
@@ -25933,6 +26836,7 @@ type = "openai"
             &mut resources,
             Some(&original_snapshot),
             &second_truncated,
+            &[],
             None,
         )
         .unwrap()
@@ -25994,13 +26898,491 @@ type = "openai"
         snapshot.turn_counter = 9;
         snapshot.request_counter = 12;
 
-        let undo = undo_snapshot_to_prompt(&snapshot, Some(2)).unwrap();
+        let undo = undo_snapshot_to_prompt(&snapshot, &[], Some(2)).unwrap();
 
         assert_eq!(undo.restored_prompt, "second");
         assert_eq!(undo.prompts_before, 2);
         assert_eq!(undo.snapshot.messages.len(), 3);
         assert_eq!(undo.snapshot.turn_counter, 9);
         assert_eq!(undo.snapshot.request_counter, 12);
+    }
+
+    /// A log of turns, each what was injected ahead of its prompt and the prompt.
+    fn log_of(
+        turns: &[(&[(&str, atomcode_harness::session::InjectionOrigin)], &str)],
+    ) -> Vec<atomcode_harness::session::LoggedEvent> {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let mut events = Vec::new();
+        for (turn, (injected, prompt)) in (1..).zip(turns) {
+            events.push(SessionEvent::TurnStart { turn });
+            for (text, origin) in *injected {
+                events.push(SessionEvent::Injected {
+                    turn,
+                    text: text.to_string(),
+                    origin: origin.clone(),
+                });
+            }
+            events.push(SessionEvent::UserMessage {
+                turn,
+                text: prompt.to_string(),
+                images: Vec::new(),
+            });
+        }
+        (1..)
+            .zip(events)
+            .map(|(seq, event)| LoggedEvent { seq, at: 1, event })
+            .collect()
+    }
+
+    /// The texts left by an undo to before the `nth` prompt of `log`.
+    fn left_by_undo(log: &[atomcode_harness::session::LoggedEvent], nth: usize) -> Vec<String> {
+        let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+        let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+        let messages = undone.snapshot.messages.into_iter();
+        messages.map(|message| message.text).collect()
+    }
+
+    #[test]
+    fn an_undo_takes_back_what_was_given_for_its_input_and_no_other_reminder() {
+        use atomcode_harness::session::InjectionOrigin::{Reminder, Skill};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let invoked = Skill { name: "x".into() };
+        let log = log_of(&[
+            (&[(&observed, Reminder)], "first"),
+            (
+                &[
+                    ("another reminder", Reminder),
+                    (&observed, Reminder),
+                    ("the skill's body", invoked),
+                    (&matched, Reminder),
+                ],
+                "second",
+            ),
+        ]);
+        assert_eq!(
+            left_by_undo(&log, 2),
+            [&observed, "first", "another reminder"]
+        );
+        assert!(left_by_undo(&log, 1).is_empty());
+    }
+
+    /// What a message is, its own event says: neither a skill of the same words
+    /// that still stands nor one already taken back makes a reminder a skill.
+    #[test]
+    fn a_reminder_that_reads_like_a_skill_elsewhere_in_the_log_stays() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Reminder, Skill},
+            LoggedEvent, RewindScope, SessionEvent,
+        };
+        let skill = || ("same words", Skill { name: "x".into() });
+        let log = log_of(&[
+            (&[skill()], "first"),
+            (&[("same words", Reminder), skill()], "second"),
+        ]);
+        assert_eq!(left_by_undo(&log, 2), ["same words", "first", "same words"]);
+
+        let mut log = log_of(&[(&[skill()], "first")]);
+        let next = log.len() as u64 + 1;
+        log.push(LoggedEvent {
+            seq: next,
+            at: 1,
+            event: SessionEvent::Rewound {
+                turn: 1,
+                to: 1,
+                scope: RewindScope::Conversation,
+            },
+        });
+        for (seq, mut logged) in (next + 1..).zip(log_of(&[(&[("same words", Reminder)], "again")]))
+        {
+            logged.seq = seq;
+            log.push(logged);
+        }
+        assert_eq!(left_by_undo(&log, 1), ["same words"]);
+    }
+
+    /// An extension may say anything, the words of a matched skill or of the
+    /// workspace reminder included: what it said is still its own. A session
+    /// rebuilt from a snapshot no longer knows who said it, and goes by the words.
+    #[test]
+    fn what_an_extension_said_stays_whatever_it_reads_like() {
+        use atomcode_harness::session::InjectionOrigin::{Continuation, Extension, Reminder};
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        for text in [
+            atomcode_capabilities::skills::auto_load::context("debugging", "body"),
+            atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+                .reminder(1)
+                .unwrap(),
+        ] {
+            let log = log_of(&[(&[(&text, extension.clone()), (&text, Reminder)], "first")]);
+            assert_eq!(left_by_undo(&log, 1), [text.as_str()]);
+            let log = log_of(&[(&[(&text, Continuation)], "first")]);
+            assert!(left_by_undo(&log, 1).is_empty());
+        }
+    }
+
+    /// An undo the log cannot say commits the conversation again. The next one
+    /// still knows what is an extension's and what is a skill's.
+    #[test]
+    fn an_undo_after_an_undo_still_knows_who_said_what() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Extension, Reminder, Skill},
+            LoggedEvent,
+        };
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let append = |log: &mut Vec<LoggedEvent>, more: Vec<_>| {
+            for event in more {
+                let seq = log.len() as u64 + 1;
+                log.push(LoggedEvent { seq, at: 1, event });
+            }
+        };
+        let undo = |log: &mut Vec<LoggedEvent>, nth| {
+            let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+            let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+            let messages = undone.snapshot.messages;
+            let change = atomcode_capabilities::session::events::events_to_undo(
+                log,
+                &messages,
+                &undone.taken_back,
+            );
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            append(log, change);
+            let replayed = atomcode_capabilities::session::events::snapshot_of(log);
+            assert!(atomcode_capabilities::session::events::same_conversation(
+                &replayed.messages,
+                &messages
+            ));
+            let texts = messages.into_iter().map(|message| message.text);
+            texts.collect::<Vec<String>>()
+        };
+
+        let mut log = log_of(&[(&[(&matched, extension.clone())], "first")]);
+        assert_eq!(undo(&mut log, 1), [matched.as_str()]);
+        let instead = log_of(&[(&[], "instead")]);
+        append(&mut log, instead.into_iter().map(|l| l.event).collect());
+        assert_eq!(left_by_undo(&log, 1), [matched.as_str()]);
+
+        let skill = Skill { name: "x".into() };
+        // A turn that opened is taken back from its start, not from inside it.
+        let inside = [
+            ("kept", extension.clone()),
+            ("the skill's body", skill.clone()),
+        ];
+        let mut log = log_of(&[(&inside, "first")]);
+        assert_eq!(undo(&mut log, 1), ["kept"]);
+        assert!(atomcode_harness::session::rewound_turns(&log).contains(&1));
+
+        // Two that read alike: the one that stays is itself, in either order.
+        let (of_skill, reminder) = (("same", skill.clone()), ("same", Reminder));
+        for both in [
+            [of_skill.clone(), reminder.clone()],
+            [reminder.clone(), of_skill.clone()],
+        ] {
+            let mut log = log_of(&[(&both, "first")]);
+            assert_eq!(undo(&mut log, 1), ["same"]);
+            let instead = log_of(&[(&[], "instead")]);
+            append(&mut log, instead.into_iter().map(|l| l.event).collect());
+            assert_eq!(left_by_undo(&log, 1), ["same"]);
+        }
+
+        let mut log = log_of(&[
+            (&[("kept", extension.clone())], "first"),
+            (
+                &[("kept", extension.clone()), ("the skill's body", skill)],
+                "second",
+            ),
+            (&[("kept", extension)], "third"),
+        ]);
+        undo(&mut log, 3);
+        assert_eq!(left_by_undo(&log, 2), ["kept", "first", "kept"]);
+    }
+
+    /// A log converted from a snapshot has what was given for a prompt ahead of
+    /// its turn's start rather than inside the turn. It goes back all the same,
+    /// what stays is there once, and what is replayed is what was planned.
+    #[test]
+    fn an_undo_in_a_converted_log_takes_back_what_is_ahead_of_the_turn() {
+        use atomcode_harness::session::LoggedEvent;
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        for given in [
+            &[observed.as_str()][..],
+            &["kept", &observed][..],
+            &[&observed, "kept"][..],
+        ] {
+            let kept: Vec<&str> = given.iter().copied().filter(|t| *t == "kept").collect();
+            let mut messages = Vec::new();
+            for prompt in ["first", "second"] {
+                messages.extend(given.iter().map(|text| Message::synthetic_user(*text)));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let log = atomcode_capabilities::session::events::events_from_snapshot(
+                &SessionSnapshot::new(messages),
+                1,
+            );
+            let before_first = kept.clone();
+            let before_second = [given, &["first", "ok"], &kept].concat();
+            for (n, left) in [(1, before_first), (2, before_second)] {
+                let snapshot = atomcode_capabilities::session::events::snapshot_of(&log);
+                for undone in [
+                    undo_snapshot_to_prompt(&snapshot, &log, Some(n)).unwrap(),
+                    undo_to_turn_in_log(&log, n as u64).unwrap(),
+                ] {
+                    let change = atomcode_capabilities::session::events::events_to_undo(
+                        &log,
+                        &undone.snapshot.messages,
+                        &undone.taken_back,
+                    );
+                    // Nothing to keep after it: back to one place in the log.
+                    let one_fact = given.last() != Some(&"kept");
+                    assert_eq!(change.len() == 1, one_fact, "{change:?}");
+                    let mut after = log.clone();
+                    for event in change {
+                        let seq = after.len() as u64 + 1;
+                        after.push(LoggedEvent { seq, at: 1, event });
+                    }
+                    let replayed = atomcode_capabilities::session::events::snapshot_of(&after);
+                    let texts = |snapshot: &SessionSnapshot| -> Vec<String> {
+                        let messages = snapshot.messages.iter();
+                        messages.map(|message| message.text.clone()).collect()
+                    };
+                    assert_eq!(texts(&undone.snapshot), left);
+                    assert_eq!(texts(&replayed), left);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_keeps_the_first_rewind_point_when_memory_follows_a_retained_note() {
+        use atomcode_capabilities::session::{events::same_conversation, SessionManager};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(2)
+            .unwrap();
+        let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+        memory.synthetic = true;
+        for (later, by_turn) in [(false, false), (false, true), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || SessionManager::with_root(home.path().join("0123456789abcdef"));
+            let mut messages = vec![
+                Message::user("first"),
+                Message::assistant("ok", vec![]),
+                Message::synthetic_user(&observed),
+                Message::synthetic_user("kept"),
+            ];
+            if !later {
+                messages.push(memory.clone());
+            }
+            messages.extend([Message::user("second"), Message::assistant("ok", vec![])]);
+            if later {
+                messages.extend([
+                    memory.clone(),
+                    Message::user("third"),
+                    Message::assistant("ok", vec![]),
+                ]);
+            }
+            persist_native_session(
+                &manager(),
+                "old",
+                home.path(),
+                &SessionSnapshot::new(messages),
+            );
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let log = store.load_events("old").unwrap();
+            let undo = if by_turn {
+                undo_to_turn_in_log(&log, 2).unwrap()
+            } else {
+                undo_snapshot_to_prompt(&opened.snapshot, &log, Some(2)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undo.snapshot.messages, &undo.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            let log = store.load_events("old").unwrap();
+            let first = undo_to_turn_in_log(&log, 1).unwrap();
+            assert_eq!(first.restored_prompt, "first");
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                &undo.snapshot.messages
+            ));
+            assert!(
+                same_conversation(
+                    &opened.snapshot.messages,
+                    &[
+                        Message::user("first"),
+                        Message::assistant("ok", vec![]),
+                        Message::synthetic_user("kept"),
+                        memory.clone(),
+                    ]
+                ),
+                "later {later}, by turn {by_turn}"
+            );
+            let plan = store
+                .plan_conversation_change("old", &first.snapshot.messages, &first.taken_back, 3)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                std::slice::from_ref(&memory)
+            ));
+        }
+    }
+
+    /// A session of the old format that had been compacted, converted, undone,
+    /// written and opened again: its summary is there once, and it is the one
+    /// that stood, also when the session was compacted again since.
+    #[test]
+    fn an_undo_in_a_converted_session_keeps_one_summary() {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let stands = |text: &str| {
+            let mut message = Message::system(text);
+            message.synthetic = true;
+            message
+        };
+        let memory = "=== MEMORY ===\n- prefers tabs";
+        // What stands ahead of the first turn, and between the two.
+        let sessions = [
+            (&["SUMMARY"][..], &[][..]),
+            (&["SUMMARY", memory][..], &[][..]),
+            (&["SUMMARY"][..], &[memory][..]),
+            (&[][..], &[memory][..]),
+        ];
+        let undos = [
+            (false, 1, false),
+            (false, 1, true),
+            (false, 2, false),
+            (false, 2, true),
+            // The first prompt is folded away by the second compaction.
+            (true, 2, false),
+            (true, 2, true),
+        ];
+        for ((first, between), (again, n, by_turn)) in sessions
+            .into_iter()
+            .flat_map(|session| undos.map(|undo| (session, undo)))
+        {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || {
+                atomcode_capabilities::session::SessionManager::with_root(
+                    home.path().join("0123456789abcdef"),
+                )
+            };
+            let mut messages: Vec<Message> = Vec::new();
+            for (standing, prompt) in [(first, "first"), (between, "second")] {
+                messages.extend(standing.iter().map(|text| stands(text)));
+                messages.push(Message::synthetic_user(&observed));
+                messages.push(Message::synthetic_user("kept"));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let old = SessionSnapshot::new(messages);
+            persist_native_session(&manager(), "old", home.path(), &old);
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            store.open_for_resume(&lease).unwrap();
+            assert!(store.is_event_session("old"));
+
+            let mut log = store.load_events("old").unwrap();
+            if again {
+                let through = log
+                    .iter()
+                    .find(|e| matches!(e.event, SessionEvent::AssistantMessage { .. }))
+                    .unwrap()
+                    .seq;
+                let compacted = LoggedEvent {
+                    seq: log.iter().map(|e| e.seq).max().unwrap() + 1,
+                    at: 1,
+                    event: SessionEvent::Compacted {
+                        turn: 2,
+                        through,
+                        summary: "NEWER".into(),
+                        from: 0,
+                    },
+                };
+                store
+                    .append_events(&lease, std::slice::from_ref(&compacted))
+                    .unwrap();
+                log.push(compacted);
+            }
+            let snapshot = store.load_snapshot("old").unwrap();
+            let undone = if by_turn {
+                undo_to_turn_in_log(&log, n).unwrap()
+            } else {
+                let nth = if again { 1 } else { n as usize };
+                undo_snapshot_to_prompt(&snapshot, &log, Some(nth)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undone.snapshot.messages, &undone.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let mut texts: Vec<&str> = opened
+                .snapshot
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect();
+            // What the undo hands back is what is opened again.
+            let handed: Vec<&str> = undone
+                .snapshot
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect();
+            assert_eq!(
+                handed, texts,
+                "{first:?} {between:?} again {again}, before {n}, by turn {by_turn}"
+            );
+            // By turn, a compaction made since is taken back with the turn.
+            let newer = again && !by_turn;
+            let mut left = first.to_vec();
+            if newer {
+                left.retain(|text| *text == memory);
+                left.insert(0, "NEWER");
+            } else if n == 2 {
+                left.extend([observed.as_str(), "kept", "first", "ok"]);
+            }
+            // A memory stands for the session: an undo to before it keeps it.
+            left.extend(between);
+            left.push("kept");
+            if n == 1 {
+                texts.sort_unstable();
+                left.sort_unstable();
+            }
+            assert_eq!(
+                texts, left,
+                "{first:?} {between:?} again {again}, before {n}, by turn {by_turn}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -27326,5 +28708,384 @@ type = "openai"
             std::fs::read(source.events_path(&reference.id).unwrap()).unwrap()
         );
         handle.shutdown().await.unwrap();
+    }
+
+    // --- Queued messages (issue #1909, `runtime/queue.rs`) -----------------
+
+    async fn queue_runtime() -> (
+        CodingRuntimeHandle,
+        mpsc::UnboundedReceiver<AgentCommand>,
+        mpsc::UnboundedSender<AgentEvent>,
+        mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+        KernelRuntimeAdapter,
+    ) {
+        let (agent, commands, events) = fake_agent();
+        let (handle, controls) = coding_runtime_control_channel();
+        let (runtime_tx, runtime_rx) = mpsc::unbounded_channel();
+        let adapter = spawn_runtime_owner_with_protocol(
+            agent, controls, runtime_tx, true, true, None, None, None,
+        );
+        (handle, commands, events, runtime_rx, adapter)
+    }
+
+    /// The kernel answers a turn's end and the snapshot the runtime asks for.
+    async fn end_turn(
+        commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+        reason: StopReason,
+    ) {
+        events
+            .send(AgentEvent::TurnComplete {
+                provider_failure: None,
+                turn: None,
+                reason,
+            })
+            .unwrap();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), commands.recv()).await {
+                Ok(Some(AgentCommand::Snapshot)) => break,
+                Ok(Some(_)) => {}
+                other => panic!("the runtime did not ask for the turn's snapshot: {other:?}"),
+            }
+        }
+        events
+            .send(AgentEvent::Snapshot {
+                snapshot: SessionSnapshot::new(vec![Message::assistant("done", vec![])]),
+            })
+            .unwrap();
+    }
+
+    /// The next message the agent is handed, by its driver receipt.
+    async fn next_tagged(commands: &mut mpsc::UnboundedReceiver<AgentCommand>) -> Option<String> {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), commands.recv()).await
+            {
+                Ok(Some(AgentCommand::Tagged { id, .. })) => return Some(id),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// Everything the runtime says within a short quiet window.
+    async fn drain_events(
+        rx: &mut mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+    ) -> Vec<CodingRuntimeEvent> {
+        let mut out = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            out.push(event);
+        }
+        out
+    }
+
+    fn last_queue(events: &[CodingRuntimeEvent]) -> Option<Vec<String>> {
+        events.iter().rev().find_map(|event| match event {
+            CodingRuntimeEvent::QueueChanged { items, .. } => {
+                Some(items.iter().map(|item| item.text.clone()).collect())
+            }
+            _ => None,
+        })
+    }
+
+    fn rejected(events: &[CodingRuntimeEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, error })
+                    if *error == atomcode_kernel::event::CommandError::NotRunning =>
+                {
+                    Some(command.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn with_no_turn_running_a_queued_message_simply_starts_one() {
+        let (handle, mut commands, _events, _rx, adapter) = queue_runtime().await;
+        let receipt = handle
+            .enqueue("q-1".into(), UserInput::from("now"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(receipt, SubmitReceipt::Started { .. }),
+            "{receipt:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Two messages queued at once on an idle runtime: the first opens the
+    /// turn, the second waits for it. Before the first was held as dispatching,
+    /// both found the runtime idle and the second steered into the first's turn.
+    #[tokio::test]
+    async fn two_messages_queued_at_once_on_an_idle_runtime_keep_their_order() {
+        let (handle, mut commands, events, _rx, adapter) = queue_runtime().await;
+        let (first, second) = tokio::join!(
+            handle.enqueue("q-1".into(), UserInput::from("first")),
+            handle.enqueue("q-2".into(), UserInput::from("second")),
+        );
+        assert!(
+            matches!(first, Ok(SubmitReceipt::Started { .. })),
+            "{first:?}"
+        );
+        assert!(
+            matches!(second, Ok(SubmitReceipt::Queued { .. })),
+            "the second must wait, not steer: {second:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        assert_eq!(next_tagged(&mut commands).await, None);
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-2"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// A message queued for a generation the runtime has left is refused, never
+    /// queued into the session that replaced it.
+    #[tokio::test]
+    async fn a_message_queued_for_another_generation_is_refused() {
+        let (handle, mut commands, _events, _rx, adapter) = queue_runtime().await;
+        let current = runtime_state_generation(handle.state.load(Ordering::Acquire));
+        let answer = handle
+            .enqueue_at_generation(current + 1, "q-1".into(), UserInput::from("stale"))
+            .await;
+        assert!(
+            matches!(answer, Err(RuntimeError::Unavailable)),
+            "{answer:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await, None);
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_messages_wait_for_the_turn_and_then_run_one_turn_each() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+
+        for (receipt, text) in [("q-1", "then this"), ("q-2", "and this")] {
+            let answer = handle
+                .enqueue(receipt.into(), UserInput::from(text))
+                .await
+                .unwrap();
+            assert!(matches!(answer, SubmitReceipt::Queued { .. }), "{answer:?}");
+        }
+        assert_eq!(
+            next_tagged(&mut commands).await,
+            None,
+            "a queued message must not reach the running turn"
+        );
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["then this".to_string(), "and this".to_string()])
+        );
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        assert_eq!(next_tagged(&mut commands).await, None, "one per turn");
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["and this".to_string()])
+        );
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-2"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_hands_its_queue_back_instead_of_running_it() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        handle
+            .enqueue("q-2".into(), UserInput::from("b"))
+            .await
+            .unwrap();
+        let _ = drain_events(&mut rx).await;
+
+        end_turn(&mut commands, &events, StopReason::Cancelled).await;
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1", "q-2"], "answered in queue order");
+        assert_eq!(last_queue(&said), Some(Vec::new()));
+        assert_eq!(next_tagged(&mut commands).await, None, "nothing runs");
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_a_queued_message_hands_it_to_the_running_turn() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        handle
+            .enqueue("q-2".into(), UserInput::from("b"))
+            .await
+            .unwrap();
+
+        assert!(handle
+            .queued_action("q-2".into(), QueuedAction::Steer)
+            .await
+            .unwrap());
+        assert_eq!(
+            next_tagged(&mut commands).await.as_deref(),
+            Some("q-2"),
+            "to the agent now, without a stop"
+        );
+        assert!(
+            !handle
+                .queued_action("q-2".into(), QueuedAction::Steer)
+                .await
+                .unwrap(),
+            "not queued any more"
+        );
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["a".to_string()])
+        );
+
+        // The rest still waits for the turn.
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_removed_message_leaves_the_list_without_being_handed_back() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+
+        assert!(handle
+            .queued_action("q-1".into(), QueuedAction::Remove)
+            .await
+            .unwrap());
+        let said = drain_events(&mut rx).await;
+        assert_eq!(last_queue(&said), Some(Vec::new()));
+        assert!(
+            rejected(&said).is_empty(),
+            "a removal is not a withdrawal: {said:?}"
+        );
+        // Never answered under its receipt, so the list is the only word that
+        // it is gone: front ends holding it by receipt let it go here.
+        let removed = said.iter().rev().find_map(|event| match event {
+            CodingRuntimeEvent::QueueChanged { removed, .. } => Some(removed.clone()),
+            _ => None,
+        });
+        assert_eq!(removed, Some(vec!["q-1".to_string()]));
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await, None);
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Whether a hand-back is followed by the list that closes its batch:
+    /// front ends gather withdrawals and restore them at the next list.
+    fn closed_by_a_list(events: &[CodingRuntimeEvent], receipt: &str) -> bool {
+        let Some(at) = events.iter().position(|event| {
+            matches!(event, CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) if command == receipt)
+        }) else {
+            return false;
+        };
+        events[at..]
+            .iter()
+            .any(|event| matches!(event, CodingRuntimeEvent::QueueChanged { .. }))
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_refused_on_its_way_out_is_handed_back_with_a_list() {
+        let (handle, _commands, _events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .tx
+            .send(CodingRuntimeControl::QueuedDispatchFailed {
+                receipt: "q-1".into(),
+            })
+            .unwrap();
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1"]);
+        assert!(closed_by_a_list(&said, "q-1"), "{said:?}");
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Steered out of the queue, then withdrawn from the inbox by a stop before
+    /// the model took it: the turn's end brings the list that closes the batch.
+    #[tokio::test]
+    async fn a_steered_message_a_stop_withdraws_is_closed_by_the_turn_s_list() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("now please"))
+            .await
+            .unwrap();
+        assert!(handle
+            .queued_action("q-1".into(), QueuedAction::Steer)
+            .await
+            .unwrap());
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        let _ = drain_events(&mut rx).await;
+
+        events
+            .send(AgentEvent::Rejected {
+                command: "q-1".into(),
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            })
+            .unwrap();
+        end_turn(&mut commands, &events, StopReason::Cancelled).await;
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1"]);
+        assert!(closed_by_a_list(&said, "q-1"), "{said:?}");
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_agent_hands_the_queue_back() {
+        let (handle, mut commands, _events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        let _ = drain_events(&mut rx).await;
+
+        let (second, mut second_commands, _second_events) = fake_agent();
+        adapter.replace_agent(second).await.unwrap();
+        let said = drain_events(&mut rx).await;
+        assert!(rejected(&said).contains(&"q-1".to_string()), "{said:?}");
+        assert_eq!(next_tagged(&mut second_commands).await, None);
+        adapter.shutdown().await.unwrap();
     }
 }

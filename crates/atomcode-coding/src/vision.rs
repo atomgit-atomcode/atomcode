@@ -59,60 +59,75 @@ pub async fn run_vl_caption(
     };
     let messages = vec![Message::user_with_images(prompt, images.to_vec())];
 
-    // Idle (no-progress) timeout, NOT wall-clock: a healthy slow gateway keeps
-    // producing chunks; only abort when nothing arrives for IDLE_TIMEOUT.
-    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-    let mut stream = match vl_provider
-        .chat_stream(&messages, &[], &ChatOptions::default())
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            return PreprocessOutcome::Failed {
-                reason: format!("VL '{vl_model}' stream init failed: {}", e.message),
-            };
-        }
-    };
-
-    let mut buf = String::new();
-    loop {
-        let next = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-            Ok(n) => n,
-            Err(_) => {
-                return PreprocessOutcome::Failed {
-                    reason: format!(
-                        "VL '{vl_model}' no progress for {}s",
-                        IDLE_TIMEOUT.as_secs()
-                    ),
-                };
-            }
-        };
-        match next {
-            None => break,
-            Some(StreamEvent::TextDelta(s)) => buf.push_str(&s),
-            Some(StreamEvent::Done { .. }) => break,
-            Some(StreamEvent::Error(e)) => {
-                return PreprocessOutcome::Failed {
-                    reason: format!("VL '{vl_model}' call error: {}", e.message),
-                };
-            }
-            // One-shot OCR call: reasoning / usage / tool-call variants are not
-            // actionable here (no tools passed). Drop them.
-            Some(_) => {}
+    // A caption is read-only. Retry once on a transient failure, with a fresh
+    // buffer so partial OCR from the first attempt cannot enter the prompt.
+    let mut result = caption_attempt(vl_provider.as_ref(), &messages).await;
+    if let Err(error) = &result {
+        if error.retryable {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            result = caption_attempt(vl_provider.as_ref(), &messages).await;
         }
     }
+    match result {
+        Ok(text) => PreprocessOutcome::Replaced { text, vl_model },
+        Err(error) => PreprocessOutcome::Failed {
+            reason: format!("VL '{vl_model}': {}", error.reason),
+        },
+    }
+}
 
+struct CaptionError {
+    reason: String,
+    retryable: bool,
+}
+
+impl From<atomcode_kernel::stream::ProviderError> for CaptionError {
+    fn from(error: atomcode_kernel::stream::ProviderError) -> Self {
+        // This reaches the UI. Never echo upstream bodies, URLs or credentials.
+        // Rate limits and authentication replays belong to the adapter.
+        Self {
+            reason: error.http_status.map_or_else(
+                || "request failed".into(),
+                |status| format!("HTTP {status}"),
+            ),
+            retryable: error.retryable
+                && error.retry_after_secs.is_none()
+                && matches!(error.http_status, None | Some(408 | 500..=599)),
+        }
+    }
+}
+
+async fn caption_attempt(
+    provider: &dyn LlmProvider,
+    messages: &[Message],
+) -> Result<String, CaptionError> {
+    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut stream = provider
+        .chat_stream(messages, &[], &ChatOptions::default())
+        .await?;
+    let mut buf = String::new();
+    loop {
+        match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
+            Err(_) => {
+                return Err(CaptionError {
+                    reason: "no progress for 30s".into(),
+                    retryable: true,
+                })
+            }
+            Ok(Some(StreamEvent::TextDelta(s))) => buf.push_str(&s),
+            Ok(Some(StreamEvent::Error(error))) => return Err(error.into()),
+            Ok(Some(StreamEvent::Done { .. }) | None) => break,
+            Ok(Some(_)) => {}
+        }
+    }
     let trimmed = buf.trim();
     if trimmed.is_empty() {
-        PreprocessOutcome::Failed {
-            reason: format!("VL '{vl_model}' returned empty response"),
-        }
+        Err(CaptionError {
+            reason: "empty response".into(),
+            retryable: true,
+        })
     } else {
-        PreprocessOutcome::Replaced {
-            text: trimmed.to_string(),
-            vl_model,
-        }
+        Ok(trimmed.to_string())
     }
 }
 
@@ -185,7 +200,7 @@ mod tests {
         assert!(!should_skip(false, true), "text model + images → run");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn run_vl_caption_accumulates_deltas_into_replaced() {
         let p = Arc::new(ScriptedProvider {
             events: vec![
@@ -205,7 +220,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn run_vl_caption_stream_error_is_failed() {
         let p = Arc::new(ScriptedProvider {
             events: vec![StreamEvent::Error(perr("mid boom"))],
@@ -218,7 +233,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn run_vl_caption_empty_is_failed() {
         let p = Arc::new(ScriptedProvider {
             events: vec![StreamEvent::Done { truncated: false }],
@@ -229,5 +244,62 @@ mod tests {
             matches!(out, PreprocessOutcome::Failed { .. }),
             "empty response → Failed"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn transient_failure_restarts_caption_without_partial_text() {
+        struct Recover(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl LlmProvider for Recover {
+            fn model_name(&self) -> &str {
+                "vl"
+            }
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _: &[ToolDef],
+                _: &ChatOptions,
+            ) -> Result<futures::stream::BoxStream<'static, StreamEvent>, ProviderError>
+            {
+                assert_eq!(messages.len(), 1);
+                let events = match self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                    0 => vec![
+                        StreamEvent::TextDelta("partial".into()),
+                        StreamEvent::Error(ProviderError {
+                            retryable: true,
+                            http_status: Some(503),
+                            ..perr("private")
+                        }),
+                    ],
+                    1 => vec![
+                        StreamEvent::TextDelta("CYAN-731".into()),
+                        StreamEvent::Done { truncated: false },
+                    ],
+                    _ => panic!("unexpected extra request"),
+                };
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+        let out = run_vl_caption(
+            Arc::new(Recover(Default::default())),
+            "vl".into(),
+            "read",
+            &[img()],
+        )
+        .await;
+        assert!(matches!(out, PreprocessOutcome::Replaced {text,..} if text == "CYAN-731"));
+    }
+
+    #[test]
+    fn caption_does_not_replay_auth_or_rate_limits_or_echo_response_bodies() {
+        for status in [400, 401, 403, 429] {
+            let error = CaptionError::from(ProviderError {
+                retryable: true,
+                http_status: Some(status),
+                ..perr("private")
+            });
+            assert!(!error.retryable);
+            assert_eq!(error.reason, format!("HTTP {status}"));
+        }
     }
 }

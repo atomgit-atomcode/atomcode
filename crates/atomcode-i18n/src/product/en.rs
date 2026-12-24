@@ -108,8 +108,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::ChatAuthExpired =>
             "Authentication expired — please run /login to sign in again".into(),
-        Msg::NetworkConnectHint =>
-            "Network connect failed. If this works in a browser you may be behind a proxy/firewall: configure a proxy with /proxy or set HTTPS_PROXY, or open the login URL above in a browser to finish. Press Esc to skip and /login later.".into(),
+        Msg::ChatFreshAuthRejected { detail } =>
+            format!("The server refused a login credential that was just refreshed (HTTP 401), so the problem may be on its side. Try again shortly; if it keeps happening, run /login. The server said: {detail}").into(),
+        Msg::NetworkConnectHint => "Connection failed. Check your network, firewall and proxy settings (/proxy or HTTPS_PROXY), then retry /login.".into(),
+        Msg::LoginProxyRefused => "Proxy connection refused. Check that the proxy is running on the configured port. If direct access is allowed, use /proxy no_proxy and retry /login.".into(),
         Msg::NetworkConnectHintNoResolver =>
             "Network connect failed, and /etc/resolv.conf is not readable on this host. Termux uses $PREFIX/etc/resolv.conf as a fallback; check its nameserver entries, network and proxy settings. A temporary alternative is to mount a valid configuration: proot -b $PREFIX/etc/resolv.conf:/etc/resolv.conf atomcode.".into(),
         Msg::CpSetupHeader =>
@@ -231,8 +233,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "CodingPlan needs the official build".into(),
         Msg::StatusUpgradeHint { version } =>
             format!("↑ {version} available · /upgrade").into(),
-        Msg::StatusUpgradeHintPm { version } =>
-            format!("↑ {version} available · brew upgrade atomcode").into(),
         Msg::StatusModelNotConfigured =>
             "(not configured)".into(),
         Msg::StatusClipboardImageHint =>
@@ -937,8 +937,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("git diff failed: {}", error).into(),
 
         // ── /upgrade ──
-        Msg::UpgradePackageManaged =>
-            "This build is managed by HarmonyBrew. Run `brew upgrade atomcode` to upgrade.".into(),
         Msg::InstalledBinaryChangedHint => "This window runs the old version · restart to apply".into(),
         Msg::InstalledBinaryChanged => "This window still runs the old version. Exit normally and use the session resume command shown on exit to start the updated version.".into(),
         Msg::UpgradeRestartPending =>
@@ -1730,7 +1728,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliAboutMarketplaceRemove => "Drop a registered marketplace".into(),
         Msg::CliAboutMarketplaceUpdate => "Re-pull a registered marketplace and refresh its plugin index".into(),
         Msg::CliAboutMarketplaceList => "List registered marketplaces".into(),
-        Msg::CliAboutMcpAdd => "Add or replace a stdio MCP server".into(),
+        Msg::CliAboutMcpAdd => "Add or replace a stdio or HTTP MCP server".into(),
         Msg::CliAboutMcpAddGithubOauth => "Add GitHub remote MCP server using OAuth".into(),
         Msg::CliAboutMcpLogin => "Complete OAuth login for a remote MCP server".into(),
         Msg::CliAboutMcpLogout => "Remove saved OAuth credentials for a remote MCP server".into(),
@@ -2171,6 +2169,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 
         Msg::GitAuthRemembered => "Passphrase saved in the OS keyring. The key is loaded in the current agent with the requested lifetime; future hosts will attempt automatic loading.".into(),
         Msg::GitAuthLoaded { count } => format!("Loaded {count} registered SSH keys into the existing agent.").into(),
+        Msg::GitAuthAutoLoadFailed => "Registered SSH keys could not be loaded automatically. Check that the OS keyring is unlocked, then run /git-auth unlock to retry.".into(),
+        Msg::GitAuthAgentUnidentified => "Could not confirm that the running SSH agent is the system's OpenSSH agent, so the passphrase was not saved and the key was not loaded. On Linux, remembering a passphrase is not supported yet: run ssh-add <key path> in a terminal, then start AtomCode from that terminal.".into(),
         Msg::GitAuthForgotten => "Saved passphrase removed and automatic loading disabled. Already-loaded keys remain usable until removed from each agent or their lifetime expires; remove this identity externally for immediate revocation.".into(),
         Msg::GitAuthPassphrasePrompt => "SSH key passphrase (hidden): ".into(),
         Msg::GitAuthRememberTerminalOnly => "Run remember yourself in an external terminal; passphrases are never accepted through arguments or piped stdin".into(),

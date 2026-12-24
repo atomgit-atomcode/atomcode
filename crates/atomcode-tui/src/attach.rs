@@ -46,7 +46,7 @@ struct Inner {
 }
 
 /// The `[Image #N]` marker for one number.
-fn marker(n: usize) -> String {
+pub(crate) fn marker(n: usize) -> String {
     format!("[Image #{n}]")
 }
 
@@ -59,7 +59,7 @@ fn marker(n: usize) -> String {
 /// digits. The text is what a person typed, so it is routinely Chinese —
 /// arithmetic on it is exactly what killed the TUI four times (see
 /// `gates/tui-string-slice.sh`).
-fn marker_hits(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
+pub(crate) fn marker_hits(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     const OPEN: &str = "[Image #";
     let mut hits = Vec::new();
     let mut from = 0;
@@ -203,7 +203,7 @@ impl Attachments {
 
     /// The shared handle behind [`image_at`], so re-attaching a recalled picture
     /// can reuse the bytes instead of cloning them.
-    fn image_shared(&self, n: usize) -> Option<Arc<ImageContent>> {
+    pub(crate) fn image_shared(&self, n: usize) -> Option<Arc<ImageContent>> {
         self.inner
             .gallery
             .iter()
@@ -387,21 +387,10 @@ pub fn load_image_file(path: &std::path::Path) -> Option<ImageContent> {
     Some(ImageContent { media_type, data })
 }
 
-/// The image a paste should attach: a file path the text names, else the picture
-/// the clipboard is holding.
-///
-/// Cmd+V is swallowed by the terminal and arrives as a bracketed paste (never the
-/// `AttachImage` key Ctrl+V is bound to), so a screenshot pasted with Cmd+V is not
-/// a path at all — it has to be recovered from the live clipboard, the same bytes
-/// Ctrl+V reads. A Finder-copied file, by contrast, pastes its path, which
-/// [`image_from_path`] handles.
-///
-/// The clipboard is consulted ONLY when the paste carried no text of its own: a
-/// pure image arrives as an empty bracketed paste, while a paste WITH text is
-/// that text. macOS pasteboards are multi-type — a text selection can sit beside
-/// an image — and grabbing that image would silently drop what was typed, so a
-/// non-empty paste is always kept as text (Ctrl+V remains the way to force the
-/// image).
+/// A terminal can paste an image path or send an empty bracketed paste for a
+/// screenshot. Only a blank paste may consult the clipboard. Text and images
+/// can coexist on a Mac pasteboard, so ordinary text must survive intact.
+/// If the terminal consumes Cmd+V without sending anything, this is never called.
 pub fn image_for_paste(text: &str, surface: &dyn crate::surface::Surface) -> Option<ImageContent> {
     if let Some(image) = image_from_path(text) {
         return Some(image);
@@ -849,11 +838,8 @@ mod tests {
         );
     }
 
-    // Cmd+V is swallowed by the terminal and arrives as a bracketed paste, not
-    // the `AttachImage` key, so a screenshot pasted with Cmd+V has to be
-    // recovered from the live clipboard — the same bytes Ctrl+V reads.
     #[test]
-    fn a_paste_recovers_the_clipboard_image_when_the_text_is_not_a_path() {
+    fn a_blank_paste_recovers_the_clipboard_image_and_prose_stays_text() {
         let surface = crate::surface::Headless::new(10, 2);
         surface.set_clipboard_image(ImageContent {
             media_type: "image/png".into(),

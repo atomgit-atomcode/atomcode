@@ -586,6 +586,11 @@ pub enum AgentEvent {
     ReasoningDiscarded,
     /// Non-fatal advisory (e.g. a truncated response). The turn still completes.
     Warning(String),
+    /// Something to tell the person once, now, that the session log does not
+    /// record. Apart from [`Self::Warning`] because a front end that draws the
+    /// log already shows what a `Warning` repeats and skips it; nothing else
+    /// will ever say this one.
+    Hint(String),
     /// A partial response timed out after replay-unsafe output had already been
     /// observed. The kernel preserved that output and opened a fresh continuation
     /// inside the SAME turn instead of replaying the original request.

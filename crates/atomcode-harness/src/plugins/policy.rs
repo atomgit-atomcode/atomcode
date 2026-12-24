@@ -1,16 +1,8 @@
 //! Policy plugins: everything the loop deliberately does not know about.
 //!
-//! All three attach to the same `tools/execute` waterfall, and the order they
-//! are listed in the config is the order they wrap the execution:
-//!
-//! ```text
-//! repair-args  -> approval -> result-cap -> [ the tool runs ]
-//!      rewrites      gates       truncates on the way back out
-//! ```
-//!
-//! Repair must precede approval, so a human (or a rule) approves the exact bytes
-//! that will execute. That is a real ordering contract, and it is expressed by
-//! `prepend` plus row order rather than by a hardcoded chain in the loop.
+//! Argument repair runs on the execution copy before scheduling, receipt
+//! lookup and policy preparation. The approval and result-cap rows wrap the
+//! tools/execute waterfall. Neither may see a different type than the tool.
 
 use std::sync::Arc;
 
@@ -26,17 +18,14 @@ use crate::seams::{ApprovalPolicy, ApprovalSvc, Decision, ToolsSvc};
 
 // ---- argument repair ----------------------------------------------------
 
-struct RepairArgs;
-
-#[async_trait]
-impl BeforeWaterfall<ToolsExecute> for RepairArgs {
-    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
-        let repaired = repair_tool_args(&exec.call.name, &exec.call.arguments);
-        if repaired != exec.call.arguments {
-            exec.call.arguments = repaired;
-        }
-        None
-    }
+// A waterfall listener would be too late for dispatch preparation and
+// recovery. Keep the normalizer optional and scoped to the mounted row.
+pub(crate) struct RepairArgs;
+impl atomcode_plexus::ServiceKey for RepairArgs {
+    const NAME: &'static str = "tool-args-repair";
+    const MODE: atomcode_plexus::SeamMode = atomcode_plexus::SeamMode::Core;
+    const TITLE: &'static str = "Repair malformed tool argument JSON";
+    type Face = fn(&str, &str) -> String;
 }
 
 pub struct RepairArgsPlugin;
@@ -46,13 +35,16 @@ impl Plugin for RepairArgsPlugin {
     fn name(&self) -> &'static str {
         "tool-args-repair"
     }
+    fn provides(&self) -> &'static [&'static str] {
+        &["tool-args-repair"]
+    }
     fn description(&self) -> &'static str {
         "normalize model-produced tool arguments before anything inspects them"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        // Prepended: no policy listener may see arguments that differ from the
-        // ones the tool will actually receive.
-        let _ = ctx.on_before_waterfall::<ToolsExecute>(Arc::new(RepairArgs), true);
+        let _ = ctx
+            .provide::<RepairArgs>(Arc::new(repair_tool_args))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }

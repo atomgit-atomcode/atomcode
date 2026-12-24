@@ -90,6 +90,13 @@ pub enum LiveViewEvent {
         client_input_ids: Vec<Option<String>>,
     },
     CommandOutput(String),
+    /// A message this hub queued for a browser was handed back by the runtime
+    /// (the turn before it was stopped or failed, or the agent went away), so
+    /// the browser that queued it puts the words back in its composer.
+    QueueWithdrawn {
+        client_input_id: String,
+        input: UserInput,
+    },
     /// A driver successfully delivered the response for a previously published
     /// runtime request. This is view coordination owned by the live hub, not a
     /// second runtime terminal: peers use it to dismiss the matching prompt.
@@ -102,10 +109,15 @@ pub enum LiveViewEvent {
 
 #[derive(Clone, Debug)]
 pub struct LiveObservation {
+    /// Monotonic time the hub first saw this event, preserved across joins.
+    pub observed_at: tokio::time::Instant,
     pub binding_id: u64,
     pub generation: u64,
     pub cursor: u64,
     pub event: LiveViewEvent,
+    /// A session change that left the previous session's runtime to itself,
+    /// rather than moving that runtime: what was queued there still runs.
+    pub handed_over: bool,
 }
 
 pub struct LiveJoin {
@@ -119,6 +131,8 @@ pub struct LiveJoin {
     pub loop_progress: Option<atomcode_coding::LoopProgress>,
     pub pending_turn_model: Option<atomcode_coding::runtime::RunningModelIdentity>,
     pub replay: Vec<LiveObservation>,
+    /// Messages browsers queued here that were handed back, oldest first.
+    pub withdrawn: Vec<(String, UserInput)>,
     pub receiver: broadcast::Receiver<LiveObservation>,
 }
 
@@ -227,6 +241,36 @@ struct HubState {
     turn_active: bool,
     last_runtime_sequence: Option<u64>,
     pending_web_steers: VecDeque<PendingWebSteer>,
+    /// What each queued message (issue #1909) says, by receipt, until a turn
+    /// takes it or it is handed back. Echoed as the person's message when it is
+    /// taken, because a queued message reaches the runtime without this hub.
+    /// `true` when a browser queued it here (its receipt is its client id).
+    queued_echo: HashMap<String, (UserInput, bool)>,
+    /// Browsers' messages the runtime handed back, for the page that queued one
+    /// and was elsewhere when it happened. It takes back only its own, once.
+    withdrawn: VecDeque<(String, UserInput)>,
+}
+
+/// How many handed-back messages are kept for a page that is away.
+const WITHDRAWN_KEPT: usize = 50;
+
+/// Whether a browser queued the message with this receipt. The runtime's own
+/// list says no more than the receipt once a hub took over its view.
+fn queued_by_browser(receipt: &str) -> bool {
+    receipt.starts_with("web-")
+}
+
+impl HubState {
+    /// A compaction is under way, in a turn or between turns. Its start is kept
+    /// for late joiners exactly as long as it runs.
+    fn compacting(&self) -> bool {
+        self.replay.iter().any(|observation| {
+            matches!(
+                observation.event,
+                LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+            )
+        })
+    }
 }
 
 fn sampled_goal_progress(state: &HubState) -> Option<atomcode_coding::GoalProgress> {
@@ -363,10 +407,18 @@ fn retain_session_requests(state: &mut HubState) {
     state.pending_requests.retain(|_, request| {
         atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload)
     });
-    state.replay.retain(|observation| {
-        matches!(&observation.event,
-        LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request))
-            if state.pending_requests.contains_key(&request.id))
+    state.replay.retain(|observation| match &observation.event {
+        LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)) => {
+            state.pending_requests.contains_key(&request.id)
+        }
+        // A prompt may arrive while a manual compaction still owns the log.
+        LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. }) => true,
+        // The queue outlives the turn it waited for (issue #1909): the message
+        // that opens the next turn leaves the rest waiting, and a tab that
+        // joins then must still see and act on them. Only the latest list is
+        // ever kept (`publish`).
+        LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { .. }) => true,
+        _ => false,
     });
 }
 
@@ -638,6 +690,13 @@ impl LiveViewHub {
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval
         );
         next.last_runtime_sequence = view.sequence;
+        // The runtime's own account: it also knows what happened before `events`.
+        next.withdrawn = view
+            .withdrawn
+            .into_iter()
+            .filter(|(receipt, _)| queued_by_browser(receipt))
+            .map(|(receipt, text)| (receipt, UserInput::from(text)))
+            .collect();
         let binding = next
             .binding
             .as_ref()
@@ -671,6 +730,7 @@ impl LiveViewHub {
             // where to reconnect; a new subscriber gets only the new baseline.
             state.next_cursor += 1;
             let _ = self.events.send(LiveObservation {
+                observed_at: tokio::time::Instant::now(),
                 binding_id: previous.id,
                 generation: previous.generation,
                 cursor: state.next_cursor,
@@ -681,6 +741,7 @@ impl LiveViewHub {
                         working_dir: binding.working_dir.clone(),
                     },
                 )),
+                handed_over: true,
             });
         }
         // The registry is told **after** this hub's lock is released: the
@@ -782,6 +843,31 @@ impl LiveViewHub {
         self.events.receiver_count() > 0
     }
 
+    /// Whether its turn stands still until the person answers: an approval or a
+    /// question. One the turn went on without does not count.
+    pub fn waits_for_answer(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.values().any(|request| {
+            !atomcode_capabilities::tools::request_user_input::is_continued_question(
+                &request.kind,
+                &request.payload,
+            )
+        })
+    }
+
+    /// Whether stopping this hub's runtime would cut something short: a turn,
+    /// a goal or loop that is only between two of them, a compaction, a queue.
+    pub fn work_in_progress(&self) -> bool {
+        let between_turns = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.loop_progress.is_some()
+                || state.goal_progress.as_ref().is_some_and(|goal| goal.active)
+                || state.compacting()
+                || !state.queued_echo.is_empty()
+        };
+        between_turns || self.turn_in_progress()
+    }
+
     pub fn join(&self) -> Result<LiveJoin, HubError> {
         self.join_for_provider(None)
     }
@@ -814,6 +900,7 @@ impl LiveViewHub {
             goal_progress: sampled_goal_progress(&state),
             loop_progress: sampled_loop_progress(&state),
             replay: state.replay.clone(),
+            withdrawn: state.withdrawn.iter().cloned().collect(),
             receiver,
         })
     }
@@ -859,6 +946,8 @@ impl LiveViewHub {
         state.loop_progress = None;
         state.pending_requests.clear();
         state.pending_web_steers.clear();
+        state.queued_echo.clear();
+        state.withdrawn.clear();
         state.last_runtime_sequence = None;
         Ok(())
     }
@@ -900,6 +989,8 @@ impl LiveViewHub {
         state.loop_progress = None;
         state.pending_requests.clear();
         state.pending_web_steers.clear();
+        state.queued_echo.clear();
+        state.withdrawn.clear();
         state.last_runtime_sequence = None;
         state.turn_active = false;
         Ok(())
@@ -1041,6 +1132,152 @@ impl LiveViewHub {
             .await
     }
 
+    /// Queue a browser's message to run after the current turn (issue #1909).
+    /// With no turn running it is an ordinary submit, echoed as one; queued, it
+    /// is echoed when a turn takes it.
+    pub async fn enqueue_confirmed_with_echo_for(
+        &self,
+        binding: &LiveBinding,
+        runtime_input: UserInput,
+        echo_input: UserInput,
+        client_input_id: String,
+    ) -> Result<SubmitReceipt, HubError> {
+        let handle = self.bound_handle_for(binding)?;
+        {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(error) = &state.snapshot_error {
+                return Err(HubError::SnapshotUnavailable(error.clone()));
+            }
+            let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
+            if current.identity.id != binding.id
+                || current.identity.generation != binding.generation
+            {
+                return Err(HubError::StaleBinding);
+            }
+        }
+        // Known before the runtime can answer under this receipt: a queued
+        // message can be taken by the next turn before this call returns.
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .queued_echo
+            .insert(client_input_id.clone(), (echo_input.clone(), true));
+        // Pinned to the generation the binding was checked at, as an ordinary
+        // submit is: a session that replaced it meanwhile refuses the message
+        // rather than queueing it as its own.
+        let receipt = handle
+            .enqueue_at_generation(binding.generation, client_input_id.clone(), runtime_input)
+            .await;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let receipt = match receipt {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                state.queued_echo.remove(&client_input_id);
+                return Err(HubError::RuntimeRejected(error.to_string()));
+            }
+        };
+        self.settle_enqueued_locked(&mut state, binding, receipt, echo_input, client_input_id)
+    }
+
+    /// The runtime's answer to a browser's queued message, once it is back.
+    ///
+    /// When it went out at once, whichever of this answer and the runtime's
+    /// `Accepted` under the same receipt reaches the hub first opens the turn
+    /// and echoes the message; the other does nothing. Opening the turn retires
+    /// the requests and replay of the turn before, so it must not run again
+    /// after `Accepted` did: by then the new turn's own replay and approvals
+    /// may already be here.
+    fn settle_enqueued_locked(
+        &self,
+        state: &mut HubState,
+        binding: &LiveBinding,
+        receipt: SubmitReceipt,
+        echo_input: UserInput,
+        client_input_id: String,
+    ) -> Result<SubmitReceipt, HubError> {
+        let receipt_generation = match receipt {
+            SubmitReceipt::Started { generation, .. }
+            | SubmitReceipt::Steered { generation, .. }
+            | SubmitReceipt::Queued { generation, .. }
+            | SubmitReceipt::NotSent { generation, .. } => generation,
+        };
+        let (current_binding_id, current_generation) = state
+            .binding
+            .as_ref()
+            .map(|current| (current.identity.id, current.identity.generation))
+            .ok_or(HubError::Unbound)?;
+        if current_binding_id != binding.id {
+            state.queued_echo.remove(&client_input_id);
+            return Err(HubError::StaleBinding);
+        }
+        if current_generation != receipt_generation {
+            state.queued_echo.remove(&client_input_id);
+            return Err(HubError::RuntimeGenerationChanged {
+                expected: receipt_generation,
+                actual: current_generation,
+            });
+        }
+        if matches!(receipt, SubmitReceipt::NotSent { .. }) {
+            state.queued_echo.remove(&client_input_id);
+            return Ok(receipt);
+        }
+        if matches!(receipt, SubmitReceipt::Queued { .. }) {
+            return Ok(receipt);
+        }
+        if matches!(receipt, SubmitReceipt::Steered { .. }) {
+            // Another send opened a turn first and this one became a steer. It
+            // is not the model's until it is folded in, and a stop can still
+            // withdraw it: left to its receipt's answer, `Accepted` at the fold
+            // (echoed then) or `Rejected` (handed back to the tab that queued it).
+            state.turn_active = true;
+            return Ok(receipt);
+        }
+        // Went out now (a turn of its own, or a steer when another send opened
+        // a turn first). Echoed once: by this answer, or already by the
+        // runtime's `Accepted` under the same receipt if that came first.
+        if state.queued_echo.remove(&client_input_id).is_some() {
+            if matches!(receipt, SubmitReceipt::Started { .. }) {
+                retain_session_requests(state);
+            }
+            state.turn_active = true;
+            self.publish_view_locked(
+                state,
+                LiveViewEvent::InputAccepted {
+                    input: echo_input,
+                    client_input_id: Some(client_input_id),
+                    turn_id: match receipt {
+                        SubmitReceipt::Started { turn_id, .. } => Some(turn_id),
+                        _ => None,
+                    },
+                },
+                true,
+            );
+        }
+        Ok(receipt)
+    }
+
+    /// 引导 or remove one queued message, from a browser.
+    pub async fn queued_action(
+        &self,
+        client_input_id: String,
+        action: atomcode_coding::QueuedAction,
+    ) -> Result<bool, HubError> {
+        let (_, handle) = self.bound_handle()?;
+        let applied = handle
+            .queued_action(client_input_id.clone(), action)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))?;
+        if applied && action == atomcode_coding::QueuedAction::Remove {
+            // Removed messages are never answered under their receipt.
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .queued_echo
+                .remove(&client_input_id);
+        }
+        Ok(applied)
+    }
+
     /// Preserve the binding captured before HTTP input preparation. Both the
     /// hub identity and the runtime generation must still match at admission.
     pub async fn submit_confirmed_with_echo_for(
@@ -1084,6 +1321,7 @@ impl LiveViewHub {
         let receipt_generation = match receipt {
             SubmitReceipt::Started { generation, .. }
             | SubmitReceipt::Steered { generation, .. }
+            | SubmitReceipt::Queued { generation, .. }
             | SubmitReceipt::NotSent { generation, .. } => generation,
         };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -1700,7 +1938,7 @@ impl LiveViewHub {
 
     pub fn cancel(&self) -> Result<(), HubError> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.turn_active {
+        if !state.turn_active && !state.compacting() {
             return Err(HubError::NoActiveTurn);
         }
         Self::dispatch_locked(&state, DriverCommand::Cancel)
@@ -1745,7 +1983,7 @@ impl LiveViewHub {
     pub async fn cancel_confirmed(&self, session: Option<&str>) -> Result<(), HubError> {
         let binding = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if !state.turn_active {
+            if !state.turn_active && !state.compacting() {
                 return Err(HubError::NoActiveTurn);
             }
             if let Some(error) = &state.snapshot_error {
@@ -1768,31 +2006,44 @@ impl LiveViewHub {
         binding: &LiveBinding,
         envelope: SequencedRuntimeEvent,
     ) -> Result<(), HubError> {
+        let sequence = Some(envelope.sequence);
+        self.publish_event(binding, envelope.generation, sequence, envelope.event)
+    }
+
+    /// `sequence` is the runtime's own number, or `None` for an event the host
+    /// says itself: that one neither checks nor moves the watermark, or the
+    /// runtime's next event would be dropped as already seen.
+    fn publish_event(
+        &self,
+        binding: &LiveBinding,
+        generation: u64,
+        sequence: Option<u64>,
+        event: CodingRuntimeEvent,
+    ) -> Result<(), HubError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
         if current.identity.id != binding.id {
             return Err(HubError::StaleBinding);
         }
-        if envelope.generation < current.identity.generation {
+        if generation < current.identity.generation {
             return Err(HubError::StaleEvent);
         }
-        if state
-            .last_runtime_sequence
-            .is_some_and(|last| envelope.sequence <= last)
-        {
-            return Err(HubError::StaleEvent);
+        if let (Some(sequence), Some(last)) = (sequence, state.last_runtime_sequence) {
+            if sequence <= last {
+                return Err(HubError::StaleEvent);
+            }
         }
-        if envelope.generation > current.identity.generation {
+        if generation > current.identity.generation {
             let carries_turn = matches!(
-                &envelope.event,
+                &event,
                 CodingRuntimeEvent::ProviderSelectionPending { current: Some(_) }
             );
             let current = state.binding.as_mut().expect("binding checked above");
-            current.identity.generation = envelope.generation;
+            current.identity.generation = generation;
             if carries_turn {
                 // A safe provider patch retains this agent, turn and requests.
                 for observation in &mut state.replay {
-                    observation.generation = envelope.generation;
+                    observation.generation = generation;
                 }
             } else {
                 state.replay.clear();
@@ -1806,9 +2057,23 @@ impl LiveViewHub {
                 state.snapshot_error = None;
             }
         }
-        state.last_runtime_sequence = Some(envelope.sequence);
+        state.last_runtime_sequence = sequence.or(state.last_runtime_sequence);
 
-        let event = envelope.event;
+        if let CodingRuntimeEvent::TurnInput(input) = event {
+            // The same sequenced input reaches already connected browsers and
+            // those attaching after the first tool has started.
+            state.turn_active = true;
+            self.publish_view_locked(
+                &mut state,
+                LiveViewEvent::InputAccepted {
+                    input,
+                    client_input_id: None,
+                    turn_id: None,
+                },
+                true,
+            );
+            return Ok(());
+        }
         if let CodingRuntimeEvent::ModeChanged { mode } = &event {
             state.mode = *mode;
         }
@@ -1863,7 +2128,95 @@ impl LiveViewHub {
             }
             _ => None,
         };
-        let mut replay = state.turn_active;
+        // Queued messages (issue #1909) reach the runtime without this hub, so
+        // their echo and their hand-back are published from the runtime's own
+        // answers under their receipts.
+        let mut queue_views = Vec::new();
+        match &event {
+            CodingRuntimeEvent::QueueChanged { items, removed } => {
+                // Deleted: never answered under its receipt.
+                for receipt in removed {
+                    state.queued_echo.remove(receipt);
+                }
+                for item in items {
+                    state
+                        .queued_echo
+                        .entry(item.receipt.clone())
+                        .or_insert_with(|| {
+                            (
+                                UserInput::from(item.text.clone()),
+                                queued_by_browser(&item.receipt),
+                            )
+                        });
+                }
+            }
+            CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+                command,
+                turn,
+                steered,
+            }) => {
+                if let Some((input, from_web)) = state.queued_echo.remove(command) {
+                    // A turn this message opens starts here for the views, as
+                    // an ordinary submit's does at its answer: this is the
+                    // first the hub hears of it, ahead of anything the turn
+                    // raises (`settle_enqueued_locked`).
+                    if !*steered && turn.is_some() {
+                        retain_session_requests(&mut state);
+                    }
+                    state.turn_active = true;
+                    queue_views.push(LiveViewEvent::InputAccepted {
+                        input,
+                        client_input_id: from_web.then(|| command.clone()),
+                        turn_id: if *steered { None } else { *turn },
+                    });
+                }
+            }
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) => {
+                if let Some((input, from_web)) = state.queued_echo.remove(command) {
+                    if from_web {
+                        if state.withdrawn.len() == WITHDRAWN_KEPT {
+                            state.withdrawn.pop_front();
+                        }
+                        state.withdrawn.push_back((command.clone(), input.clone()));
+                        queue_views.push(LiveViewEvent::QueueWithdrawn {
+                            client_input_id: command.clone(),
+                            input,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Manual compression can run between turns. Keep its progress for
+        // late joiners without inventing a turn; a stop asks `compacting`.
+        let starting = matches!(&event, CodingRuntimeEvent::CompactionStarted { .. });
+        if starting
+            || matches!(
+                &event,
+                CodingRuntimeEvent::CompactionFinished { .. }
+                    | CodingRuntimeEvent::TurnFinished(_)
+                    | CodingRuntimeEvent::RuntimeStopped(_)
+            )
+        {
+            state.replay.retain(|observation| {
+                !matches!(
+                    observation.event,
+                    LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+                )
+            });
+        }
+        let mut replay = state.turn_active || starting;
+        if matches!(&event, CodingRuntimeEvent::QueueChanged { .. }) {
+            // Only the latest list matters to a tab that reconnects, and it must
+            // reach one that reconnects between two queued turns.
+            state.replay.retain(|observation| {
+                !matches!(
+                    &observation.event,
+                    LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { .. })
+                )
+            });
+            replay = true;
+        }
         if matches!(
             &event,
             CodingRuntimeEvent::GoalChanged(_) | CodingRuntimeEvent::LoopChanged(_)
@@ -2076,6 +2429,8 @@ impl LiveViewHub {
                     state.loop_progress = None;
                     state.pending_requests.clear();
                     state.pending_web_steers.clear();
+                    state.queued_echo.clear();
+                    state.withdrawn.clear();
                     state.turn_active = false;
                 }
             }
@@ -2110,6 +2465,9 @@ impl LiveViewHub {
         // bytes were removed above before this projection enters replay.
         if !matches!(&event, CodingRuntimeEvent::SteerAcknowledged { .. }) {
             self.publish_view_locked(&mut state, LiveViewEvent::Runtime(event), replay);
+        }
+        for view in queue_views {
+            self.publish_view_locked(&mut state, view, true);
         }
         if let Some((count, inputs, client_input_ids)) = mapped_steer {
             self.publish_view_locked(
@@ -2153,21 +2511,15 @@ impl LiveViewHub {
         binding: &LiveBinding,
         event: CodingRuntimeEvent,
     ) -> Result<(), HubError> {
-        let envelope = {
+        let generation = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
             if current.identity.id != binding.id {
                 return Err(HubError::StaleBinding);
             }
-            SequencedRuntimeEvent {
-                generation: current.control.status().generation,
-                sequence: state
-                    .last_runtime_sequence
-                    .map_or(0, |sequence| sequence.wrapping_add(1)),
-                event,
-            }
+            current.control.status().generation
         };
-        self.publish(binding, envelope)
+        self.publish_event(binding, generation, None, event)
     }
 
     /// Seed controller-only state when an already-running embedded TUI is
@@ -2417,10 +2769,12 @@ impl LiveViewHub {
         };
         state.next_cursor += 1;
         let observation = LiveObservation {
+            observed_at: tokio::time::Instant::now(),
             binding_id: binding.identity.id,
             generation: binding.identity.generation,
             cursor: state.next_cursor,
             event,
+            handed_over: false,
         };
         if replay {
             state.replay.push(observation.clone());
@@ -2512,6 +2866,292 @@ mod tests {
         session_change_is_noop, HubError, HubState, LiveBinding, LiveRuntimeControl, LiveViewEvent,
         LiveViewHub, PendingRequest, PendingWebSteer,
     };
+
+    /// A browser's queued message that went out at once, when the runtime's
+    /// `Accepted` reaches the hub before the enqueue call returns: the turn
+    /// was opened and echoed there, and the late answer must neither echo it
+    /// again nor retire what the new turn already raised.
+    #[test]
+    fn a_late_answer_to_a_queued_message_leaves_the_turn_it_opened_alone() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-1".into(), (UserInput::from("go"), true));
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: binding.generation,
+                sequence: 1,
+                event: CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+                    command: "web-1".into(),
+                    turn: Some(2),
+                    steered: false,
+                }),
+            },
+        )
+        .unwrap();
+        // The new turn asks for an approval before the answer is back.
+        hub.state.lock().unwrap().pending_requests.insert(
+            7,
+            PendingRequest {
+                approval_id: None,
+                kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+                payload: serde_json::json!({}),
+            },
+        );
+
+        let mut state = hub.state.lock().unwrap();
+        hub.settle_enqueued_locked(
+            &mut state,
+            &binding,
+            atomcode_coding::SubmitReceipt::Started {
+                generation: binding.generation,
+                turn_id: 2,
+            },
+            UserInput::from("go"),
+            "web-1".into(),
+        )
+        .unwrap();
+        assert!(
+            state.pending_requests.contains_key(&7),
+            "the new turn's approval survives the late answer"
+        );
+        let replayed = state
+            .replay
+            .iter()
+            .filter(|observation| matches!(observation.event, LiveViewEvent::InputAccepted { .. }))
+            .count();
+        assert_eq!(replayed, 1, "a reconnecting tab still sees the message");
+        assert!(state.turn_active);
+        drop(state);
+
+        let mut echoes = 0;
+        while let Ok(observation) = peer.try_recv() {
+            if matches!(observation.event, LiveViewEvent::InputAccepted { .. }) {
+                echoes += 1;
+            }
+        }
+        assert_eq!(echoes, 1, "echoed once");
+    }
+
+    /// A queued message that became a steer (another send opened the turn
+    /// first) is not echoed by its answer: a stop can still withdraw it before
+    /// the fold, and then it goes back to the tab that queued it.
+    #[test]
+    fn a_queued_message_that_became_a_steer_can_still_be_handed_back() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-1".into(), (UserInput::from("also this"), true));
+        {
+            let mut state = hub.state.lock().unwrap();
+            hub.settle_enqueued_locked(
+                &mut state,
+                &binding,
+                atomcode_coding::SubmitReceipt::Steered {
+                    generation: binding.generation,
+                    turn_id: 4,
+                },
+                UserInput::from("also this"),
+                "web-1".into(),
+            )
+            .unwrap();
+            assert!(state.turn_active);
+        }
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: binding.generation,
+                sequence: 1,
+                event: CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                    command: "web-1".into(),
+                    error: atomcode_kernel::event::CommandError::NotRunning,
+                }),
+            },
+        )
+        .unwrap();
+        let mut echoed = 0;
+        let mut withdrawn = Vec::new();
+        while let Ok(observation) = peer.try_recv() {
+            match observation.event {
+                LiveViewEvent::InputAccepted { .. } => echoed += 1,
+                LiveViewEvent::QueueWithdrawn {
+                    client_input_id, ..
+                } => withdrawn.push(client_input_id),
+                _ => {}
+            }
+        }
+        assert_eq!(echoed, 0, "not the model's yet");
+        assert_eq!(withdrawn, ["web-1"]);
+    }
+
+    /// A queued message opening the next turn leaves the rest waiting: a tab
+    /// that joins then still gets the list from the replay.
+    #[test]
+    fn a_tab_joining_after_a_queued_turn_began_still_sees_the_rest_waiting() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-a".into(), (UserInput::from("a"), true));
+        let item = |receipt: &str| atomcode_coding::QueuedPreview {
+            receipt: receipt.into(),
+            text: receipt.into(),
+            images: 0,
+        };
+        for (sequence, event) in [
+            CodingRuntimeEvent::QueueChanged {
+                items: vec![item("web-b"), item("web-c")],
+                removed: Vec::new(),
+            },
+            CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+                command: "web-a".into(),
+                turn: Some(3),
+                steered: false,
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: binding.generation,
+                    sequence: sequence as u64 + 1,
+                    event,
+                },
+            )
+            .unwrap();
+        }
+        let waiting: Vec<Vec<String>> = hub
+            .join()
+            .unwrap()
+            .replay
+            .into_iter()
+            .filter_map(|observation| match observation.event {
+                LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. }) => {
+                    Some(items.into_iter().map(|item| item.receipt).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![vec!["web-b".to_string(), "web-c".to_string()]]
+        );
+    }
+
+    /// Issue #1909: a queued message reaches the runtime without the hub, so
+    /// the hub echoes it when a turn takes it (whoever queued it) and hands it
+    /// back to the browser that queued it when the runtime withdraws it.
+    #[test]
+    fn queued_messages_are_echoed_when_taken_and_handed_back_when_withdrawn() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        // A browser's own queued message (what `enqueue_confirmed_with_echo_for`
+        // records before the runtime can answer under it).
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-1".into(), (UserInput::from("from the browser"), true));
+        let mut sequence = 0;
+        let mut send = |event: CodingRuntimeEvent| {
+            sequence += 1;
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: binding.generation,
+                    sequence,
+                    event,
+                },
+            )
+            .unwrap();
+        };
+        send(CodingRuntimeEvent::QueueChanged {
+            items: vec![
+                atomcode_coding::QueuedPreview {
+                    receipt: "web-1".into(),
+                    text: "from the browser".into(),
+                    images: 0,
+                },
+                atomcode_coding::QueuedPreview {
+                    receipt: "tui-7".into(),
+                    text: "from the terminal".into(),
+                    images: 0,
+                },
+            ],
+            removed: Vec::new(),
+        });
+        send(CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+            command: "tui-7".into(),
+            turn: Some(4),
+            steered: false,
+        }));
+        send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+            command: "web-1".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+
+        let mut echoed = Vec::new();
+        let mut withdrawn = Vec::new();
+        while let Ok(observation) = peer.try_recv() {
+            match observation.event {
+                LiveViewEvent::InputAccepted {
+                    input,
+                    client_input_id,
+                    turn_id,
+                } => echoed.push((input.text, client_input_id, turn_id)),
+                LiveViewEvent::QueueWithdrawn {
+                    client_input_id,
+                    input,
+                } => withdrawn.push((client_input_id, input.text)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            echoed,
+            vec![("from the terminal".to_string(), None, Some(4))],
+            "the terminal's message is drawn when its turn takes it"
+        );
+        assert_eq!(
+            withdrawn,
+            vec![("web-1".to_string(), "from the browser".to_string())]
+        );
+        let returning = hub.join().unwrap().withdrawn;
+        assert!(
+            matches!(&returning[..], [(id, input)] if id == "web-1" && input.text == "from the browser"),
+            "a page that was elsewhere still gets its words back"
+        );
+        assert!(hub.state.lock().unwrap().queued_echo.is_empty());
+
+        // A deletion is never answered: the list's `removed` lets go of it.
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-2".into(), (UserInput::from("never mind"), true));
+        send(CodingRuntimeEvent::QueueChanged {
+            items: Vec::new(),
+            removed: vec!["web-2".into()],
+        });
+        assert!(hub.state.lock().unwrap().queued_echo.is_empty());
+    }
 
     #[test]
     fn replacing_a_running_view_notifies_old_peers_and_rejects_old_events() {
@@ -3350,6 +3990,7 @@ mod tests {
         assert_eq!(hub.pending_count_of_kind("approval"), 2);
         assert_eq!(hub.pending_count_of_kind("other"), 1);
         assert_eq!(hub.pending_count_of_kind("absent"), 0);
+        assert!(hub.waits_for_answer());
 
         hub.state
             .lock()
@@ -3357,6 +3998,23 @@ mod tests {
             .pending_requests
             .clear();
         assert_eq!(hub.pending_count_of_kind("approval"), 0);
+        assert!(!hub.waits_for_answer());
+
+        // A question the turn went on without holds nothing up.
+        hub.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending_requests
+            .insert(
+                4,
+                PendingRequest {
+                    approval_id: None,
+                    kind: atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
+                        .into(),
+                    payload: serde_json::json!({ "goal_question_pending": true }),
+                },
+            );
+        assert!(!hub.waits_for_answer());
     }
 
     #[tokio::test]
@@ -4510,6 +5168,82 @@ mod tests {
         ));
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_compaction_replays_until_finished_without_starting_a_turn() {
+        use atomcode_coding::runtime::{CompactionCompletion, CompactionOutcome};
+        let hub = LiveViewHub::new();
+        let (control, commands) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let trigger = atomcode_kernel::message::CompactTrigger::Manual { focus: None };
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionStarted {
+                trigger: trigger.clone(),
+            },
+        )
+        .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(98)).await;
+        let join = hub.join().unwrap();
+        assert_eq!(join.replay.len(), 1);
+        assert!(matches!(
+            join.replay[0].event,
+            LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+        ));
+        assert_eq!(join.replay[0].observed_at.elapsed().as_secs(), 98);
+        assert!(!hub.turn_in_progress());
+        hub.cancel()
+            .expect("a compaction between turns can be stopped");
+        assert!(matches!(
+            commands.lock().unwrap().as_slice(),
+            [DriverCommand::Cancel]
+        ));
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Completed(CompactionOutcome::from_kernel(
+                    trigger, 1, 0, 100, 100, false, None,
+                )),
+            },
+        )
+        .unwrap();
+        assert!(hub.join().unwrap().replay.is_empty());
+        assert_eq!(hub.cancel().unwrap_err(), HubError::NoActiveTurn);
+    }
+
+    /// The host says a mode change of its own when a terminal session is
+    /// shared; it must not use up the number of the runtime's next event.
+    #[test]
+    fn an_unsequenced_event_does_not_swallow_the_runtimes_next_one() {
+        let hub = LiveViewHub::new();
+        let (control, _) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let sequenced = |sequence| SequencedRuntimeEvent {
+            generation: binding.generation,
+            sequence,
+            event: CodingRuntimeEvent::CompactionStarted {
+                trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            },
+        };
+        hub.publish(&binding, sequenced(19)).unwrap();
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::ModeChanged {
+                mode: atomcode_coding::RuntimeMode::Plan,
+            },
+        )
+        .unwrap();
+        hub.publish(&binding, sequenced(20)).unwrap();
+        assert_eq!(
+            hub.publish(&binding, sequenced(20)).unwrap_err(),
+            HubError::StaleEvent,
+            "the runtime's own numbers still deduplicate"
+        );
+    }
+
     #[test]
     fn dispatch_routes_manual_compact_to_bound_runtime() {
         let hub = LiveViewHub::new();
@@ -5117,8 +5851,8 @@ mod tests {
         hub.detach(&binding).unwrap();
     }
 
-    /// The other side of the same rule: an idle runtime keeps a finished turn's
-    /// input in its live view, and attaching then must not replay it as a prompt.
+    /// Even if a stale input survives in a sampled view, an idle runtime
+    /// must never replay it as a new prompt.
     #[test]
     fn an_idle_attach_does_not_replay_a_finished_prompt() {
         let hub = LiveViewHub::new();

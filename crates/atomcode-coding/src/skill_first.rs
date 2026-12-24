@@ -19,7 +19,9 @@
 /// The reminder itself, apart from the shape it is delivered in.
 pub(crate) const SKILL_FIRST_BODY: &str =
     "Before you explore the codebase, plan, or propose a solution: check the \
-\"=== AVAILABLE SKILLS ===\" catalog above. If this request matches a skill's description \
+\"=== AVAILABLE SKILLS ===\" catalog above. Respect skill opt-outs. Follow any already supplied workflow without reloading it. \
+For issue triage, read the report first and match the task itself, not the hosting platform. \
+If this request matches a skill's description \
 shown in that catalog, you MUST call `use_skill` with that exact listed name NOW and let it \
 drive. Never infer a skill name merely from the task type. If no listed description matches, \
 proceed normally without `use_skill`.";

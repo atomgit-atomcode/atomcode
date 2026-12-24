@@ -516,35 +516,57 @@ body {
   margin-right: 2px;
 }
 
-/* 排队中的用户消息：弱化显示，附「排队中」标签与撤回按钮。 */
-.user-message-wrapper.queued .user-message-bubble {
-  opacity: 0.7;
-  border-style: dashed;
+/* 回合中排队的消息（issue #1909）：输入框顶部一张卡片一条，可「引导」进当前回合或删除。 */
+.queued-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: -2px -4px 0;
 }
-.queued-head {
+.queued-card {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-medium, 8px);
+  background: rgba(128, 128, 128, 0.06);
+  font-size: 0.875rem;
 }
-.queued-tag {
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(128, 128, 128, 0.11); background: color-mix(in srgb, var(--app-brand), transparent 82%);
-  color: var(--app-brand);
+.queued-card-icon {
+  flex-shrink: 0;
+  color: var(--app-tertiary-foreground);
 }
-.queued-remove {
-  margin-left: auto;
+.queued-card-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queued-card-images {
+  color: var(--app-tertiary-foreground);
+}
+.queued-card-steer,
+.queued-card-remove {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--app-tertiary-foreground);
   cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font: inherit;
+  line-height: 1.2;
+}
+.queued-card-steer:hover,
+.queued-card-remove:hover {
+  color: var(--app-input-foreground);
+  background: rgba(128, 128, 128, 0.12);
+}
+.queued-card-remove {
   font-size: 1rem;
-  line-height: 1;
-  padding: 0 2px;
 }
 .steer-pending-status {
   align-self: flex-end;
@@ -725,19 +747,25 @@ body {
    status with its own icon. No card chrome — only a subtle hover background. */
 .tool-body {
   margin: 0;
+  width: 100%;
   max-width: 100%;
+  min-width: 0;
   font-size: 1em;
 }
 
 .tool-header {
   display: flex;
   align-items: center;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 5px 6px;
   gap: 8px;
   border-radius: var(--corner-radius-small);
   cursor: pointer;
   user-select: none;
   min-width: 0;
+  overflow: hidden;
 }
 
 .tool-header:hover { background: var(--app-list-hover-background); }
@@ -765,15 +793,24 @@ body {
   font-size: 0.875rem;
   color: var(--app-primary-foreground);
   /* No text-transform: `displayToolName` already cases names correctly
-     (PascalCase for builtins, lowercase `mcp · server · tool` for MCP). */
-  flex-shrink: 0;
+     (PascalCase for builtins, lowercase `mcp · server · tool` for MCP).
+     Shrinkable and capped to half the row: a long intent heading must not push
+     the command preview or the status past the container edge. */
+  flex: 0 1 auto;
+  max-width: 50%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-name-secondary {
   /* Grow to fill the row between the tool name and the status so the command
      preview uses the available width (no big blank gap) and shows as much as
-     fits; CSS ellipsis trims the rest. Full args are available on expand. */
-  flex: 1 1 auto;
+     fits; CSS ellipsis trims the rest. Full args are available on expand.
+     Zero basis keeps the preview from claiming intrinsic width before the
+     name has had its share on narrow screens. */
+  flex: 1 1 0%;
   color: var(--app-tertiary-foreground);
   font-size: 0.8125rem;
   font-family: var(--app-monospace-font-family);
@@ -1101,6 +1138,33 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .todo-progress-chevron { transition: none; }
   .todo-progress-item.in_progress .todo-progress-ring { animation: none; }
+}
+
+.conversation-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.conversation-activity::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--app-brand);
+}
+.conversation-activity [role="status"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: auto;
+}
+.conversation-activity-hint {
+  padding: 0 6px 3px 21px;
+  font-size: 0.8125rem;
 }
 
 /* Centered responsive input column (input box + cwd breadcrumb below it; see --app-content-max-width). */
@@ -1537,12 +1601,12 @@ body {
 
 /* --- Workspace section label --- */
 .session-group-header {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 10px 8px 4px;
 }
-.session-group-spacer { flex: 1; }
 
 /* Workspace projects are peer rows in the scrollable list. */
 .sidebar-project {
@@ -1660,15 +1724,21 @@ body {
 }
 .sidebar-project-sessions { padding-left: 18px; }
 .session-group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   letter-spacing: 0.5px;
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--app-tertiary-foreground);
 }
 
-.group-by-control { position: relative; flex-shrink: 0; }
+.group-by-control { flex-shrink: 0; }
 
 .group-by-btn {
+  flex-shrink: 0;
   width: 26px;
   height: 24px;
   display: flex;
@@ -1689,8 +1759,8 @@ body {
 .group-by-menu {
   position: absolute;
   top: 100%;
-  right: 0;
-  margin-top: 4px;
+  right: 8px;
+  max-width: calc(100% - 16px);
   min-width: 160px;
   background: var(--app-menu-background);
   border: 1px solid var(--app-menu-border);
@@ -1951,17 +2021,17 @@ body {
 .sidebar-bottom {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   padding: 10px 12px;
   border-top: 1px solid var(--app-primary-border-color);
   flex-shrink: 0;
 }
-.sidebar-bottom-spacer { flex: 1; min-width: 0; }
 
-/* Icon buttons (remote / settings) in the bottom bar + collapsed rail bottom. */
+
+/* Icon buttons (quota / settings) in the bottom bar + collapsed rail bottom. */
 .sidebar-icon-btn {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1976,9 +2046,9 @@ body {
   background: var(--app-ghost-button-hover-background);
   color: var(--app-primary-foreground);
 }
-.sidebar-icon-btn svg { flex-shrink: 0; }
+.sidebar-icon-btn svg, .sidebar-rail-bottom svg { width: 18px; height: 18px; flex-shrink: 0; }
 
-/* Collapsed rail: bottom-anchored icon group (remote + settings). */
+/* Collapsed rail: bottom-anchored icon group (quota + account). */
 .sidebar-rail-bottom {
   margin-top: auto;
   display: flex;
@@ -1988,28 +2058,68 @@ body {
   padding-bottom: 8px;
 }
 
-/* Account entry in the sidebar bottom bar (left of remote/settings): a static
-   avatar+name chip when logged in, or a "sign in" button when not. Logout
-   itself lives in the settings menu. */
+/* Account-wide usage. Float above the footer even when the rail is 52px wide. */
+.sidebar-rail-bottom .rail-btn { width: 32px; height: 32px; }
+.quota-ring[data-level="1"], .quota-window[data-level="1"] { --quota-color: var(--app-warning-accent); }
+.quota-ring:is([data-level="2"],[data-level="3"]),
+.quota-window:is([data-level="2"],[data-level="3"]) { --quota-color: var(--app-error-foreground); }
+.quota-ring svg { color: var(--quota-color, currentColor); }
+.quota-ring[aria-expanded="true"] { background: var(--app-ghost-button-hover-background); }
+.quota-panel, .quota-hint {
+  position: fixed;
+  z-index: 120;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  border: 1px solid var(--app-primary-border-color);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 12%);
+  background: var(--app-layer-1-background);
+  color: var(--app-primary-foreground);
+  font-size: .8125rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.quota-hint {
+  left: 12px;
+  bottom: 54px;
+  padding: 6px 12px;
+  pointer-events: none;
+  border-radius: 16px;
+}
+.quota-panel {
+  width: 240px;
+  padding: 8px 14px 14px;
+  max-height: calc(100vh - 150px);
+  max-height: calc(100dvh - 150px);
+  overflow: auto;
+  border-radius: 12px;
+}
+.quota-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.quota-row strong { font-weight: 600; }
+.quota-row button { margin-right: -6px; }
+.quota-row button:disabled { opacity: .45; cursor: wait; }
+.quota-window { margin-top: 10px; }
+.quota-track { margin: 7px 0; height: 5px; border-radius: 5px; background: var(--app-primary-border-color); }
+.quota-track > div { height: 100%; border-radius: inherit; background: var(--quota-color, var(--app-brand)); }
+.quota-reset { font-size: .75rem; color: var(--app-secondary-foreground); overflow-wrap: anywhere; }
+
+/* The account doubles as the settings trigger. Keep sign-in separate. */
 .sidebar-account,
 .sidebar-account-btn {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: 150px;
+  flex: 1;
   height: 32px;
   padding: 0 8px;
   border-radius: var(--corner-radius-small);
   color: var(--app-secondary-foreground);
   font-size: 0.875rem;
-}
-.sidebar-account-btn {
   border: none;
   background: transparent;
   cursor: pointer;
 }
-.sidebar-account-btn:hover {
+.sidebar-account:hover, .sidebar-account[aria-expanded="true"], .sidebar-account-btn:hover {
   background: var(--app-ghost-button-hover-background);
   color: var(--app-primary-foreground);
 }
@@ -2022,6 +2132,7 @@ body {
 
 /* Account avatar — used by the bottom-bar chip (initial letter or avatar img). */
 .login-avatar {
+  position: relative;
   width: 20px;
   height: 20px;
   border-radius: 50%;
@@ -2035,10 +2146,24 @@ body {
   flex-shrink: 0;
   overflow: hidden;
 }
-.login-avatar-img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
+.login-avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
 
-/* Settings popup (3 entries), opens upward from the settings button. */
-.settings-menu { min-width: 180px; }
+/* Account menu opens upward from the footer, including on a short screen. */
+.settings-menu {
+  width: min(248px, calc(100vw - 16px));
+  max-height: calc(100vh - 78px);
+  max-height: calc(100dvh - 78px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border-radius: 16px;
+}
+.settings-menu > * { flex-shrink: 0; }
+.settings-menu .item-menu-row { border-radius: 9px; }
+.settings-account { display: flex; gap: 9px; align-items: center; padding: 6px 10px; font-size: .875rem; }
+.settings-account > div { min-width: 0; }
+.settings-account .login-avatar { width: 26px; height: 26px; }
+.settings-plan { color: var(--app-secondary-foreground); font-size: .8125rem; }
 
 /* Skills popup (opens downward below the sidebar Skills action). */
 .skills-menu { max-height: 320px; overflow-y: auto; max-width: 320px; min-height: 0; }
@@ -3956,6 +4081,75 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   margin-bottom: min(8vh, 96px);
 }
 
+/* Holiday greeting above the brand, with a compact version during chat. */
+.landing-festive {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  pointer-events: none;
+  font-size: clamp(1.125rem, 1rem + 0.55vw, 1.5rem);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.035em;
+  text-align: center;
+  text-wrap: balance;
+  color: var(--app-primary-foreground);
+  color: color-mix(in srgb, var(--app-brand) 68%, var(--app-primary-foreground));
+}
+.landing-festive-art {
+  width: 420px;
+  max-width: 100%;
+  aspect-ratio: 5 / 1;
+}
+/* A tall landing must remain scrollable from its first pixel. */
+@media (height > 620px) {
+  .landing-inner:has(.landing-festive) { align-self: safe center; }
+}
+/* Keep the greeting outside the scroller so a synced conversation opens
+   at its latest message without scrolling the decoration out of view. */
+.festive-compact {
+  flex: none;
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 4px 12px;
+  font-size: clamp(0.9375rem, 0.875rem + 0.25vw, 1.0625rem);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.festive-compact .landing-festive-art[data-side] {
+  width: min(72px, 18vw);
+  aspect-ratio: 2;
+}
+.festive-compact .landing-festive-art {
+  width: min(160px, 35vw);
+  min-width: 0;
+}
+@media (max-width: 480px) {
+  /* Clear the floating menu and workspace controls on narrow screens. */
+  .landing-inner .landing-festive { padding-top: 24px; }
+}
+@media (max-width: 480px) and (height > 620px) {
+  .landing-inner:has(.landing-festive) {
+    margin-bottom: 0;
+    gap: 12px;
+  }
+}
+@media (max-height: 620px) {
+  .landing-festive:not([data-preview]) { display: none; }
+  .landing-inner:has(.landing-festive[data-preview]) {
+    align-self: safe center;
+    margin-bottom: 0;
+    gap: 12px;
+  }
+  .landing-festive[data-preview]:not(.festive-compact) .landing-festive-art { width: 200px; }
+}
+@media (max-height: 420px) {
+  .landing-festive[data-preview] .landing-festive-art { display: none; }
+}
+
 /* Brand: diamond logo + serif wordmark. */
 .landing-brand {
   display: flex;
@@ -4621,15 +4815,28 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .live-goal-actions button { min-height: 32px; }
 }
 
-.goal-recovery-status,
-.chat-recovery-status {
+.goal-recovery-status {
   padding: 8px 12px;
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
 }
-.chat-recovery-status {
-  color: var(--app-error-foreground, currentColor);
+.connection-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-secondary-foreground);
+  font-size: 12px;
+}
+button.connection-status {
+  border: 0;
+  background: transparent;
+  color: var(--app-brand);
+  cursor: pointer;
+  padding: 4px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -4645,6 +4852,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 /* Access recovery covers the mounted app without discarding draft or layout. */
 .auth-required-overlay { position: fixed; inset: 0; z-index: 1000; overflow: auto; background: var(--app-primary-background, #fff); }
 .btn-auth-retry { min-height: 44px; padding: 8px 16px; border: 1px solid var(--app-input-border); border-radius: 8px; background: var(--app-input-background); color: inherit; cursor: pointer; }
+.relay-pair { margin: 16px 0 8px; }
+.relay-pair input { box-sizing: border-box; width: 100%; min-height: 44px; margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--app-input-border); border-radius: 8px; background: var(--app-input-background); color: inherit; font-size: 16px; }
+.relay-pair [role="alert"] { color: var(--app-error-foreground); }
 .btn-auth-retry:disabled { opacity: .6; cursor: wait; }
 
 /*
@@ -4686,6 +4896,19 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .session-reference-chips,
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-turn-controls > .btn-send {
     display: none;
+  }
+  /* Keep connection recovery reachable in the compact row without expanding it. */
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-footer-primary:has(.connection-status) {
+    display: flex;
+    grid-column: 2;
+    grid-row: 1;
+    max-width: 45vw;
+  }
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-footer-primary > :not(.connection-status) {
+    display: none;
+  }
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held):has(.connection-status) .input-turn-controls {
+    grid-column: 3;
   }
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-turn-controls {
     grid-column: 2;

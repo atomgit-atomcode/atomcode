@@ -102,6 +102,22 @@ pub async fn start_native_runtime_with_session(
         session,
         atomcode_coding::ProviderBootstrap::Required,
         None,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn start_fork_runtime(
+    cfg: CodingRuntimeConfig,
+    lease: atomcode_capabilities::session::SessionLease,
+) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
+{
+    start_native_runtime_with_session_bootstrap(
+        cfg,
+        SessionMode::Resume(lease.id().to_owned()),
+        atomcode_coding::ProviderBootstrap::Required,
+        None,
+        Some(lease),
     )
     .await
 }
@@ -111,6 +127,7 @@ async fn start_native_runtime_with_session_bootstrap(
     session: SessionMode,
     bootstrap: atomcode_coding::ProviderBootstrap,
     image_preprocessor: Option<std::sync::Arc<dyn atomcode_coding::ImagePreprocessor>>,
+    fork_lease: Option<atomcode_capabilities::session::SessionLease>,
 ) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
 {
     let image_preprocessor = daemon_image_preprocessor(&cfg, image_preprocessor);
@@ -121,7 +138,11 @@ async fn start_native_runtime_with_session_bootstrap(
                 &coding_cfg.working_dir,
                 &atomcode_coding::config::product_dirs_from_env(),
             );
-            let lease = manager.acquire_lease(&id).map_err(|error| {
+            let lease = match fork_lease {
+                Some(lease) => manager.validate_active_lease(&lease).map(|()| lease),
+                None => manager.acquire_lease(&id),
+            }
+            .map_err(|error| {
                 atomcode_coding::RuntimeStartError::Prepare(std::io::Error::from(error))
             })?;
             crate::legacy_convert::converge_session(&manager, &lease).map_err(|error| {
@@ -277,6 +298,7 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
             SessionMode::ExternalSnapshot { id, snapshot },
             bootstrap,
             image_preprocessor,
+            None,
         )
         .await;
         let (runtime, _) = match runtime {

@@ -138,6 +138,24 @@ pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, 
     ))
 }
 
+/// Per-call statistics. A zero cached count also represents missing provider
+/// data, and context occupancy can outlive the call that measured it.
+pub(super) fn usage_meta(
+    tokens: atomcode_kernel::stream::TokenUsage,
+) -> Option<Map<String, Value>> {
+    if tokens.cached == 0 || tokens.cached > tokens.prompt {
+        return None;
+    }
+    Some(Map::from_iter([(
+        "atomcode.usage".into(),
+        json!({
+            "promptTokens": tokens.prompt,
+            "cachedTokens": tokens.cached,
+            "cacheHitRate": f64::from(tokens.cached) / f64::from(tokens.prompt),
+        }),
+    )]))
+}
+
 pub(super) fn event_to_update_at(
     ev: &AgentEvent,
     message_id: Option<&str>,
@@ -193,10 +211,10 @@ pub(super) fn event_to_update_at(
         // pricing table on this path — fabricating a currency amount would be
         // misleading. See `commands.rs::usage_text` ("cost requires a pricing
         // table") for the same stance on the text side.
-        AgentEvent::Usage(meta) => Some(SessionUpdate::UsageUpdate(UsageUpdate::new(
-            u64::from(meta.used_tokens),
-            u64::from(meta.ctx_window),
-        ))),
+        AgentEvent::Usage(meta) => Some(SessionUpdate::UsageUpdate(
+            UsageUpdate::new(u64::from(meta.used_tokens), u64::from(meta.ctx_window))
+                .meta(usage_meta(meta.tokens)),
+        )),
         _ => None,
     }
 }
@@ -297,12 +315,32 @@ mod tests {
     }
 
     #[test]
+    fn usage_without_reliable_cache_counts_keeps_original_wire_shape() {
+        for (prompt, cached) in [(0, 0), (100, 0), (0, 10), (100, 101)] {
+            let mut meta = atomcode_kernel::message::MessageMeta {
+                used_tokens: 4200,
+                ctx_window: 200_000,
+                ..Default::default()
+            };
+            meta.tokens.prompt = prompt;
+            meta.tokens.cached = cached;
+            let update = event_to_update(&AgentEvent::Usage(meta), None).unwrap();
+            assert_eq!(
+                serde_json::to_value(update).unwrap(),
+                json!({
+                    "sessionUpdate": "usage_update", "used": 4200, "size": 200_000
+                })
+            );
+        }
+    }
+
+    #[test]
     fn usage_maps_to_session_usage_update() {
         let meta = atomcode_kernel::message::MessageMeta {
             tokens: atomcode_kernel::stream::TokenUsage {
                 prompt: 100,
                 completion: 50,
-                cached: 0,
+                cached: 75,
             },
             elapsed_ms: 100,
             reasoning_elapsed_ms: 10,
@@ -322,6 +360,12 @@ mod tests {
         let v = serde_json::to_value(&u).unwrap();
         assert_eq!(v["used"], 4200);
         assert_eq!(v["size"], 200_000);
+        assert_eq!(
+            v["_meta"]["atomcode.usage"],
+            serde_json::json!({
+                "promptTokens": 100, "cachedTokens": 75, "cacheHitRate": 0.75
+            })
+        );
     }
 
     #[test]

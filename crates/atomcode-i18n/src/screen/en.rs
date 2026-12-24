@@ -235,6 +235,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::InputAnswerKeys => "password · hidden · enter to send · esc to withhold".into(),
         Msg::InputHistoryNth { nth, total } => format!("history {nth}/{total}").into(),
         Msg::InputClipboardImage => "Image in clipboard · ctrl+v to paste".into(),
+        Msg::InputClipboardImageMac => "Image on clipboard · Ctrl+V or /paste to attach".into(),
         Msg::InputClipboardImageAltOrCommand => {
             "Image in clipboard · ctrl+alt+v or /paste".into()
         }
@@ -310,6 +311,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  nothing to go back to yet".into(),
         Msg::RewindPanelStopWaiting => "stop watching".into(),
         Msg::RewindPanelCurrent => "(current)".into(),
+        Msg::RewindPanelDetailsOmitted => "file details omitted".into(),
         Msg::RewindPanelNoCodeChanges => "no code changes".into(),
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),
@@ -470,6 +472,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutModel => "which model this session uses from now on; pick one from a list with no id".into(),
         Msg::CmdAboutAutonomy => "whether it is running on its own (goal / loop), which round it is on and how long it has taken".into(),
         Msg::CmdAboutRename => "give this session another name".into(),
+        Msg::CmdAboutRetitle => "name this session from what the conversation turned out to be about (retry a missing or failed automatic name)".into(),
         Msg::CmdAboutDiff => "what this session did to the workspace; with no file it lists the changed ones to pick from".into(),
         Msg::CmdAboutMode => "change what gets asked: plan looks without touching, ask asks before sensitive files, changes outside the workspace and temp dir, and risky commands, edits asks only before sensitive files and risky commands, auto asks only before scheduled-task changes; with no argument it says which one is on".into(),
         Msg::CmdAboutCd => "work in another directory (starts a new session); pin / unpin marks the ones you come back to".into(),
@@ -542,6 +545,41 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FileIsEmpty { path } => format!("{path} is empty").into(),
         Msg::FileUnreadable { path, error } => format!("cannot read {path}: {error}").into(),
         Msg::KeybindingsMenu => "Newline shortcuts · ↑/↓ select · Enter/A add · M type names\nDelete remove · Ctrl+D restore defaults · Esc back".into(),
+        Msg::FooterFieldsMenu => "Status bar fields · ↑/↓ move · Space show/hide · Alt+↑/↓ reorder\nEnter save · Ctrl+D restore defaults · Esc back".into(),
+        Msg::FooterFieldsOrder { order } => format!("Shown in this order: {order}").into(),
+        Msg::FooterFieldsNone => "Tick at least one field".into(),
+        Msg::FooterFieldAbout { id } => match id {
+            "mode" => "permission mode badge (hidden in ask mode)",
+            "member" => "team member being viewed",
+            "model" => "model name and thinking level",
+            "cwd" => "working directory (in the default row: project [branch])",
+            "project" => "project name",
+            "branch" => "git branch",
+            "ctx" => "context usage",
+            "cache" => "session cache hit rate",
+            "tokens" => "session tokens in / out",
+            "turns" => "turn count",
+            "tools" => "tool calls",
+            "elapsed" => "time the current turn has run",
+            "clock" => "current time",
+            "session" => "session name",
+            "loop" => "/loop progress",
+            "allowance" => "allowance warning when nearly used up",
+            "quota" => "every allowance window, e.g. 5h 32% · weekly 10%",
+            "activity" => "working animation",
+            "update" => "new version notice, when there is room",
+            "version" => "current version",
+            "jobs" => "background shell jobs, at the right edge",
+            _ => "",
+        }
+        .into(),
+        Msg::FooterColorsMenu => "Status bar colours · ↑/↓ move · Enter choose a colour\nCtrl+D restore all defaults · Esc back".into(),
+        Msg::FooterColorPick { field } => format!("Colour for {field} · ↑/↓ move · Enter choose · Esc back").into(),
+        Msg::FooterSeparator => "separator".into(),
+        Msg::FooterColorAuto => "auto (the field's own colour)".into(),
+        Msg::FooterColorCustom => "custom… (0-255 or #rrggbb)".into(),
+        Msg::FooterColorCustomPrompt => "Type 0-255 or #rrggbb · Enter confirm · Esc back".into(),
+        Msg::FooterColorInvalid { value } => format!("Not a colour: {value} (use 0-255 or #rrggbb)").into(),
         Msg::KeybindingsCapture => "Press a shortcut… Esc cancels; Tab types its name.\nF1–F24, Alt+J, etc. supported; conflicts are reported.\nIf the IDE intercepts it, release the IDE shortcut or use manual entry.".into(),
         Msg::KeybindingsConfirm { key } => format!("Detected: {key} · Enter saves · Esc cancels").into(),
         Msg::KeybindingsManual => "Type names separated by commas (f3, alt+j)\nF1–F24, Alt+J, etc. supported; conflicts are reported.\nEnter saves · Esc cancels · Ctrl+U clears".into(),
@@ -554,9 +592,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
   ── Input ──
     Enter                           send the message
     Shift+Enter / Ctrl+J            insert a new line
-    Ctrl+W                          delete the previous word
+    Ctrl+W / Ctrl+Backspace         delete the previous word (Option+Backspace on Mac)
     Ctrl+D                          delete forward; when idle and empty, press twice to quit
     Ctrl+B / Ctrl+F                 move one character left / right
+    Ctrl+Left / Ctrl+Right          move one word left / right (also Alt+Left / Alt+Right, Alt+B / Alt+F)
     Ctrl+A / Ctrl+E                 start / end of the current line
     Ctrl+U / Ctrl+K                 delete to line start / end
     Ctrl+Z                          suspend to the shell, fg to return (not on Windows)
@@ -841,6 +880,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ThinkingSet { value } => format!("thinking: {value}").into(),
         Msg::RenameNeedsName => "it needs a name: /rename <name>".into(),
         Msg::RenamedTo { title } => format!("this session is now called “{title}”").into(),
+        Msg::Retitled { title } => format!("named this session “{title}” from what it turned out to be about").into(),
+        Msg::RetitleFailed => "No usable prompt or title generation failed. The title is unchanged. Retry /retitle or use /rename <name>.".into(),
+        Msg::RetitleStale => "The session, conversation or title changed. The generated title was not applied.".into(),
+        Msg::RetitleTakesNoArgs => "/retitle takes no name: it derives one from the conversation — use /rename <name> to type your own".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "no MCP server is configured".into(),
@@ -988,6 +1031,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  no setting matches".into(),
+        Msg::FestiveNewYear => "Happy New Year 2027".into(),
+        Msg::FestiveSpring => "Happy Lunar New Year".into(),
+        Msg::FestiveLantern => "  ".into(),
         Msg::SettingsAbove { above } => format!("{above} more above").into(),
         Msg::SettingsBelow { below, arrow } => format!("{below} more below {arrow}").into(),
         Msg::SettingsTitle => "Settings".into(),
@@ -1119,7 +1165,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · the whole conversation ──".into(),
         Msg::RawBottom => "── the whole conversation, above: select, scroll and search it with the terminal · any key returns to atomcode ──".into(),
         Msg::MouseHandedBack => "mouse handed back · ctrl+g take it · /raw select across screens · wheel scroll · ↑↓/ctrl+p/n history · ctrl+t open · ctrl+o thinking".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse=off · application mouse stays off · enable mouse in tmux and restart to use application scrolling".into(),
+        Msg::MouseDisabledByTmux => "tmux mouse is off · run tmux set -g mouse on, then restart AtomCode · otherwise scrolling may recall old input".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ scroll · Ctrl+P / Ctrl+N history · Ctrl+R search\nTerminal keeps mouse for selection · Ctrl+G take mouse".into(),
         Msg::MouseUnreportedAtStart => "Input history: Ctrl+P previous · Ctrl+N next · Ctrl+R search\n/keys for all shortcuts · terminal keeps mouse; drag to select".into(),
         Msg::MouseUnreported => "this terminal reports no mouse, so it keeps it · drag to select · wheel scroll · Ctrl+P/N input history".into(),
@@ -1217,10 +1263,15 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewoundToTurn { what, turn } => format!("↶ {what} was taken back to before turn {turn}").into(),
         Msg::RewoundEarlier { what } => format!("↶ {what} was taken back to before an earlier turn").into(),
         Msg::AskRefuseChoice => "refuse".into(),
+        Msg::TurnFiles { count } => format!("Files changed this turn: {count}").into(),
+        Msg::TurnBinaryFiles { count } => format!("Binary files: {count}").into(),
+        Msg::TurnFilesUnavailable => "File change statistics unavailable".into(),
         Msg::TurnRounds { steps } => format!("{steps} rounds").into(),
         Msg::TurnTools { tools } => format!("{tools} tools").into(),
         Msg::TurnCached { pct } => format!("{pct}% cached").into(),
         Msg::SessionCached { pct } => format!("cache {pct}%").into(),
+        Msg::StatusTokens { input, output } => format!("{input} in / {output} out").into(),
+        Msg::StatusTurns { turns } => format!("{turns} turns").into(),
         Msg::StopProviderError => "Model service error · this model request failed".into(),
         Msg::ProviderBusy => "Model service is busy".into(),
         Msg::ProviderUnavailable => "Model service is unavailable".into(),
@@ -1228,6 +1279,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderAuthenticationFailed => "Model service authentication failed".into(),
         Msg::ProviderRateLimitError => "Model service rate limit reached".into(),
         Msg::ProviderConnectionError => "Cannot connect to the model service".into(),
+        Msg::ProviderModelProxyFailed => "Could not reach the model service through the model proxy.".into(),
+        Msg::ProviderCheckModelProxy => "Check Model proxy and Model proxy address in /config.".into(),
         Msg::ProviderSystemProxyReadFailed => "Could not read the system proxy settings.".into(),
         Msg::ProviderCheckSystemProxy => "Check the system proxy address and port. If your network allows direct connections, run /proxy no_proxy and try again.".into(),
         Msg::ProviderResponseTimeout => "The model service did not respond in time".into(),
@@ -1671,6 +1724,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("Deleted {deleted} old sessions, skipped {skipped}, and could not finish {failed}. Removed {removed} of session files.").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("Outbound proxy (now: {current})").into(),
+        Msg::ProxyPickerModel { mode } => format!("; model requests use their own setting, {mode} (change it in /config)").into(),
         Msg::ProxyFollowSystemAbout => {
             "follow environment/system proxies; model requests go direct if a local proxy stops, and reconnect when it returns (default)".into()
         }
@@ -1694,9 +1748,15 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("The proxy setting was not written to the config file: {error}").into()
         }
         Msg::SteeringQueued => {
-            "Queued — sent after the next tool call (press Ctrl+X to interrupt and send now)"
+            "Steering — folded in after the next tool call (press Ctrl+X to interrupt and send now)"
                 .into()
         }
+        Msg::QueueWaiting => "Queued — each runs as its own turn after this one ends".into(),
+        Msg::CmdAboutQueue => {
+            "Queue a message to run after the current turn, instead of steering it in".into()
+        }
+        Msg::QueueWhat => "Usage: /queue <message>".into(),
+        Msg::QueueRefused { reason } => format!("Could not queue: {reason}").into(),
         Msg::RemoteRan { command } => format!("(the other end ran {command})").into(),
         Msg::RemoteDesktopOnly => {
             "That one has to be typed on this machine. From there you can use:".into()

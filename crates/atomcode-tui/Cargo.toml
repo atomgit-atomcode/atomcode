@@ -62,6 +62,11 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+# Decoding and re-encoding pictures: the macOS clipboard child reads a PNG or
+# JPEG the pasteboard already holds, and the composer's attachment preview makes
+# a small PNG thumbnail on every platform. The same crate and version
+# `atomcode-capabilities`'s `tools` feature already builds, so nothing new is built.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Reading the clipboard. The surface is the only row allowed to talk to the
 # terminal, and the clipboard is the terminal's — so the platform lives here,
@@ -75,7 +80,6 @@ arboard = "3"
 # before asking `arboard`, which always requests TIFF and so makes a lazy owner
 # render one just for this read. The same versions `arboard` already pulls in.
 [target.'cfg(target_os = "macos")'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }

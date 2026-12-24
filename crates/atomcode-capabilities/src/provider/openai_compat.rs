@@ -89,6 +89,69 @@ fn url_host(url: &str) -> &str {
     host_port.split(':').next().unwrap_or(host_port)
 }
 
+// Chat and Responses share these endpoint-specific controls. Keep the
+// allowlist narrow: the same name on a proxy need not accept vendor fields.
+pub(super) fn disable_reasoning(
+    body: &mut Map<String, Value>,
+    cfg: &OpenAiCompatConfig,
+    model: &str,
+    responses: bool,
+) -> bool {
+    let host = url_host(&cfg.base_url).to_ascii_lowercase();
+    let name = model.to_ascii_lowercase();
+    match host.as_str() {
+        // AtomGit accepts the DeepSeek switch but still generates reasoning.
+        // Prefer the advertised minimum there. Qwen4 exposes a separate off level.
+        "llm-api.atomgit.com"
+            if !responses && name == "qwen4-35b-a3b" && cfg.supports_reasoning_effort =>
+        {
+            body.insert("reasoning_effort".into(), json!("off"));
+        }
+        "llm-api.atomgit.com" if name == "deepseek-v4.1-flash-1214" => return false,
+        "openrouter.ai"
+            if !responses
+                && matches!(
+                    name.as_str(),
+                    "nvidia/nemotron-3-ultra-550b-a55b:free"
+                        | "nvidia/nemotron-3.5-super-vl:free"
+                        | "nvidia/nemotron-3.5-lightning:free"
+                ) =>
+        {
+            body.insert("reasoning".into(), json!({"enabled":false}));
+        }
+        "token-plan.cn-beijing.maas.aliyuncs.com"
+        | "coding.dashscope.aliyuncs.com"
+        | "dashscope.aliyuncs.com"
+        | "dashscope-intl.aliyuncs.com"
+        | "dashscope-us.aliyuncs.com"
+        | "cn-hongkong.dashscope.aliyuncs.com"
+            if matches!(name.as_str(), "qwen4-max" | "qwen4-35b-a3b") =>
+        {
+            body.insert("enable_thinking".into(), json!(false));
+        }
+        "api.openai.com" if matches!(name.as_str(), "gpt-5.1" | "gpt-5.2" | "gpt-5.4") => {
+            if responses {
+                body.insert("reasoning".into(), json!({"effort":"none"}));
+            } else {
+                body.insert("reasoning_effort".into(), json!("none"));
+            }
+        }
+        "api.deepseek.com" if responses && reason_effort_applicable(model) => {
+            body.insert("reasoning".into(), json!({"effort":"none"}));
+        }
+        _ if !responses
+            && (cfg.thinking_type.is_some()
+                || cfg.thinking_keep.is_some()
+                || (host == "llm-api.atomgit.com" && name == "glm5.3-flash")
+                || (host == "api.deepseek.com" && reason_effort_applicable(model))) =>
+        {
+            body.insert("thinking".into(), json!({"type":"disabled"}));
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub fn is_openrouter_url(url: &str) -> bool {
     atomcode_config::endpoints::host_matches_domain(url_host(url), "openrouter.ai")
 }
@@ -356,6 +419,30 @@ pub struct OpenAiCompatProvider {
 }
 
 impl OpenAiCompatProvider {
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+        effort_known_unsupported: bool,
+    ) -> Value {
+        let mut body = build_request_body(
+            &self.cfg.model,
+            messages,
+            tools,
+            options,
+            &self.cfg,
+            self.policy,
+            self.reasoning_field.get(),
+        );
+        // A summary can encode off/none even when options have no effort.
+        // Apply the session's rejection to the final wire field.
+        if effort_known_unsupported {
+            body.as_object_mut().unwrap().remove("reasoning_effort");
+        }
+        body
+    }
+
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self, ProviderError> {
         let policy = cfg
             .reasoning_policy
@@ -728,10 +815,11 @@ impl SwappableClient {
         let mut current = self.current.write().unwrap_or_else(|p| p.into_inner());
         if current.2 != proxy {
             let fresh = (self.build)(current.1, proxy.as_ref())?;
-            if proxy
-                .as_ref()
-                .is_some_and(|cfg| cfg.http.is_none() && cfg.https.is_none())
-            {
+            if proxy.as_ref().is_some_and(|cfg| {
+                cfg.mode == atomcode_config::proxy::ProxyMode::FollowSystem
+                    && cfg.http.is_none()
+                    && cfg.https.is_none()
+            }) {
                 tracing::info!("代理路由已更新，正在直连（本地代理恢复后会自动重新使用）");
             } else {
                 tracing::info!("network proxy route refreshed; connection pool rebuilt");
@@ -795,7 +883,7 @@ impl LlmProvider for OpenAiCompatProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         // If this provider's gateway already rejected `reasoning_effort` earlier
-        // this session, strip it up front so the same 400 isn't re-triggered on
+        // this session, strip it before serialization so the same 400 isn't re-triggered on
         // every turn (see `effort_unsupported`).
         let effort_known_unsupported = self
             .effort_unsupported
@@ -810,24 +898,7 @@ impl LlmProvider for OpenAiCompatProvider {
         } else {
             "sent"
         };
-        let stripped_opts;
-        let options = if effort_known_unsupported && options.reasoning_effort.is_some() {
-            let mut o = options.clone();
-            o.reasoning_effort = None;
-            stripped_opts = o;
-            &stripped_opts
-        } else {
-            options
-        };
-        let body = build_request_body(
-            &self.cfg.model,
-            messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-            self.reasoning_field.get(),
-        );
+        let body = self.request_body(messages, tools, options, effort_known_unsupported);
         super::record_request_diagnostics(
             self.cfg.wire_dump_dir.as_deref(),
             &self.cfg.model,
@@ -842,7 +913,7 @@ impl LlmProvider for OpenAiCompatProvider {
         timing.span().in_scope(|| tracing::info!(request_id = timing.id, model = %self.cfg.model,
             reasoning_effort = body.get("reasoning_effort").and_then(serde_json::Value::as_str).unwrap_or("omitted"),
             adapter_requested_effort = requested_effort.map(ReasoningEffort::as_str).unwrap_or("omitted"),
-            reasoning_effort_disposition = effort_disposition,
+            reasoning_effort_disposition = if options.prefer_no_thinking { "prefer_no_thinking" } else { effort_disposition },
             thinking_type = body.pointer("/thinking/type").and_then(serde_json::Value::as_str).unwrap_or("omitted"),
             enable_thinking = ?body.get("enable_thinking").and_then(serde_json::Value::as_bool),
             max_tokens = ?body.get("max_tokens").and_then(serde_json::Value::as_u64),
@@ -892,7 +963,12 @@ impl LlmProvider for OpenAiCompatProvider {
             // actionable error instead of the raw `field ReasoningEffort invalid`.
             // Guarded on `!effort_known_unsupported` so we never loop: once the
             // field is stripped, any further 400 is a different problem.
-            Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
+            // A request-local downgrade must never disable effort for subsequent turns.
+            Err(e)
+                if !options.prefer_no_thinking
+                    && !effort_known_unsupported
+                    && is_reasoning_effort_rejection(&e) =>
+            {
                 self.effort_unsupported
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 timing.open_failed(&e);
@@ -931,6 +1007,7 @@ impl LlmProvider for OpenAiCompatProvider {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let header_request_id = upstream_request_id(resp.headers()).map(str::to_string);
                 let mut dec = SseDecoder::new()
                     .reading(&url, &content_type)
                     .hearing(reasoning_field.clone());
@@ -968,6 +1045,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                 if retry::is_replay_sensitive_event(&ev)
                                     || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                 {
+                                    if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                        pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                    }
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 watchdog.observe(&ev);
@@ -1001,6 +1081,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                     if retry::is_replay_sensitive_event(&ev)
                                         || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                     {
+                                        if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                            pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                        }
                                         for metadata in pending_metadata.drain(..) { yield metadata; }
                                     }
                                     watchdog.observe(&ev);
@@ -1087,6 +1170,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                 if retry::is_replay_sensitive_event(&ev)
                                     || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                 {
+                                    if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                        pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                    }
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 watchdog.observe(&ev);
@@ -1229,6 +1315,35 @@ fn authentication_expired_error(code: u16) -> ProviderError {
     }
 }
 
+/// How long to wait before the one resend after a refreshed credential was
+/// itself refused: long enough for a gateway's instances to agree on it.
+const FRESH_CREDENTIAL_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(2)
+};
+
+/// A credential obtained moments ago was refused too. Signing in again would
+/// only produce another one like it, so this does not claim the login expired;
+/// it keeps what the server said, which is what the gateway's owner needs.
+fn fresh_credential_rejected_error(code: u16, body: &str, bearer: Option<&str>) -> ProviderError {
+    // Before extraction, which shortens a long body and could cut a token in two.
+    let detail = match bearer.filter(|bearer| !bearer.is_empty()) {
+        Some(bearer) => extract_error_detail(&body.replace(bearer, "[redacted]")),
+        None => extract_error_detail(body),
+    };
+    ProviderError {
+        retryable: false,
+        message: atomcode_config::i18n::t(atomcode_config::i18n::Msg::ChatFreshAuthRejected {
+            detail: detail.trim(),
+        })
+        .into_owned(),
+        http_status: Some(code),
+        code: Some("fresh_credential_rejected".to_string()),
+        ..Default::default()
+    }
+}
+
 /// Open one chat/completions stream, retrying the OPEN (transient status /
 /// transport) per `policy`. Builds the request fresh each attempt so a signer
 /// (if any) re-auths with a new nonce/timestamp. Returns the live `Response` on
@@ -1283,6 +1398,7 @@ async fn open_stream_attempts(
     let mut timeout_pool_refreshed = false;
     let mut tls12_probe = false;
     let mut auth_recovery_attempted = false;
+    let mut fresh_credential_resent = false;
     let mut first_wire_attempt = true;
     loop {
         // The caller reserved the first OPEN at its provider boundary. The
@@ -1436,16 +1552,34 @@ async fn open_stream_attempts(
                                     }
                                 }
                             } else {
-                                let _ = resp.bytes().await;
-                                return Err(authentication_expired_error(code));
+                                let body = client
+                                    .headers
+                                    .redact(&resp.text().await.unwrap_or_default());
+                                // The gateway's instances can disagree about a
+                                // valid token for a moment. One resend, and only
+                                // if the shared allowance still has an attempt:
+                                // running out must not hide this 401.
+                                let attempt_left = request_recovery.map_or(true, |budget| {
+                                    let state = budget.snapshot();
+                                    state.attempts < state.max_attempts
+                                });
+                                if !fresh_credential_resent && attempt_left {
+                                    fresh_credential_resent = true;
+                                    tokio::time::sleep(FRESH_CREDENTIAL_WAIT).await;
+                                    continue;
+                                }
+                                return Err(fresh_credential_rejected_error(
+                                    code,
+                                    &body,
+                                    rejected.bearer.as_deref(),
+                                ));
                             }
                         }
                     }
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
                         && attempt < policy.max_attempts
                     {
-                        let wait = retry::parse_retry_after(resp.headers())
-                            .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                        let wait = retry::open_retry_wait(resp.headers(), attempt, policy);
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
@@ -1778,17 +1912,20 @@ fn build_request_body(
             }
         }
     }
-    if let Some(effort) = options.reasoning_effort {
-        if cfg.supports_reasoning_effort {
+    if !options.prefer_no_thinking || !disable_reasoning(&mut body, cfg, model, false) {
+        if let Some(effort) = options
+            .reasoning_effort
+            .filter(|_| cfg.supports_reasoning_effort)
+        {
             body.insert("reasoning_effort".into(), json!(effort_str(effort)));
         }
-    }
-    // Kimi-family `thinking` object — only when configured (omitted otherwise so non-Kimi
-    // gateways don't 400 on an unknown top-level key). Port of v1's `thinking_body_value`.
-    if let Some(thinking) =
-        thinking_body_value(cfg.thinking_type.as_deref(), cfg.thinking_keep.as_deref())
-    {
-        body.insert("thinking".into(), thinking);
+        if !options.prefer_no_thinking {
+            if let Some(thinking) =
+                thinking_body_value(cfg.thinking_type.as_deref(), cfg.thinking_keep.as_deref())
+            {
+                body.insert("thinking".into(), thinking);
+            }
+        }
     }
     if !tools.is_empty() {
         let t: Vec<Value> = tools
@@ -2490,6 +2627,17 @@ impl SseDecoder {
             ..Default::default()
         }));
         out
+    }
+
+    /// The response header's request id, for a reply that ended with nothing in
+    /// it and never named itself: the only handle left on what went wrong.
+    fn missing_response_id(&mut self, header: &Option<String>) -> Option<StreamEvent> {
+        if self.response_id_seen {
+            return None;
+        }
+        let id = header.clone()?;
+        self.response_id_seen = true;
+        Some(StreamEvent::ResponseId(id))
     }
 
     /// Finalize an explicit completion, flushing buffered tool calls and usage.
@@ -3458,8 +3606,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
-            .expect(2)
+            .respond_with(ResponseTemplate::new(401).set_body_string(
+                r#"{"error":{"message":"Gitcode auth: token rejected (token-1)"}}"#,
+            ))
+            .expect(3)
             .mount(&server)
             .await;
 
@@ -3478,9 +3628,112 @@ mod tests {
             .err()
             .expect("a second 401 must terminate recovery");
         assert_eq!(error.http_status, Some(401));
-        assert_eq!(error.code.as_deref(), Some("authentication_expired"));
-        assert!(error.message.contains("/login"));
+        assert_eq!(error.code.as_deref(), Some("fresh_credential_rejected"));
+        assert!(!error.retryable);
+        assert!(
+            error.message.contains("Gitcode auth: token rejected"),
+            "what the gateway said is the evidence: {}",
+            error.message
+        );
+        assert!(!error.message.contains("token-1"), "{}", error.message);
         assert_eq!(signer.recoveries.load(Ordering::SeqCst), 1);
+    }
+
+    /// #1300: one gateway instance refuses the token another one accepts.
+    #[tokio::test]
+    async fn a_fresh_credential_refused_once_is_resent() {
+        // `None`: no shared allowance. `Some(2)`: it runs out at the second
+        // 401, which must surface as itself and not as an exhausted budget.
+        for total in [Some(2), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("token rejected"))
+                .up_to_n_times(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                ))
+                .mount(&server)
+                .await;
+            let signer = std::sync::Arc::new(RecoveringSigner {
+                generation: AtomicUsize::new(0),
+                recoveries: AtomicUsize::new(0),
+            });
+            let mut cfg =
+                OpenAiCompatConfig::new("unused", format!("{}/v1", server.uri()), "test-model");
+            cfg.request_signer = Some(signer.clone());
+            let budget = total.map(|total| {
+                let budget = atomcode_kernel::provider::RequestRecoveryBudget::new(
+                    total,
+                    Duration::from_secs(60),
+                );
+                budget.try_attempt().unwrap();
+                budget
+            });
+            let options = ChatOptions {
+                request_recovery: budget,
+                ..Default::default()
+            };
+            let result = OpenAiCompatProvider::new(cfg)
+                .unwrap()
+                .chat_stream(&[Message::user("hi")], &[], &options)
+                .await;
+            if total.is_some() {
+                let error = result.err().expect("no attempt left to resend with");
+                assert_eq!(error.code.as_deref(), Some("fresh_credential_rejected"));
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            } else {
+                let events: Vec<_> = result.expect("the resend is accepted").collect().await;
+                assert!(events
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok")));
+                assert_eq!(server.received_requests().await.unwrap().len(), 3);
+            }
+            assert_eq!(signer.recoveries.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// An empty reply carries the header's request id when its body named none;
+    /// a reply with an id of its own keeps that one.
+    #[tokio::test]
+    async fn an_empty_reply_is_identified_by_the_response_header() {
+        for (body, expected) in [
+            ("", "req-header-1"),
+            ("data: [DONE]\n\n", "req-header-1"),
+            (
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[]}\n\ndata: [DONE]\n\n",
+                "chatcmpl-1",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-request-id", "req-header-1")
+                        .set_body_raw(body, "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            let provider =
+                OpenAiCompatProvider::new(OpenAiCompatConfig::new("k", server.uri(), "m")).unwrap();
+            let events: Vec<_> = provider
+                .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            let ids: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::ResponseId(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, [expected], "{body:?}");
+        }
     }
 
     async fn recovery_failure(kind: RecoveryFailure) -> ProviderError {
@@ -4723,6 +4976,7 @@ mod tests {
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
             request_recovery: None,
+            prefer_no_thinking: false,
             reasoning_loop_guard: None,
         };
         let tools = vec![ToolDef {
@@ -4993,6 +5247,203 @@ mod tests {
             ReasoningField::ReasoningContent,
         );
         assert_eq!(body["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn rejected_effort_stays_absent_even_when_a_summary_would_send_off() {
+        let mut cfg =
+            OpenAiCompatConfig::new("k", "https://llm-api.atomgit.com/v1", "Qwen4-35B-A3B");
+        cfg.supports_reasoning_effort = true;
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            ..Default::default()
+        };
+        let request =
+            |rejected| provider.request_body(&[Message::user("summary")], &[], &opts, rejected);
+        assert!(request(false).get("reasoning_effort").is_some());
+        assert!(request(true).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn summary_controls_depend_on_both_gateway_and_model() {
+        let atom = "https://llm-api.atomgit.com/v1";
+        let router = "https://openrouter.ai/api/v1";
+        let aliyun = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+        let low = json!({"reasoning_effort":"low"});
+        let disabled = json!({"reasoning":{"enabled":false}});
+        for (base, model, fallback, expected) in [
+            (atom, "deepseek-v4.1-flash-1214", true, low.clone()),
+            (
+                "https://api.deepseek.com/v1",
+                "deepseek-v4-flash",
+                true,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                atom,
+                "Qwen4-35B-A3B",
+                true,
+                json!({"reasoning_effort":"off"}),
+            ),
+            (atom, "lumen-alpha", true, low.clone()),
+            (atom, "lumen-alpha-flash", true, low.clone()),
+            (
+                atom,
+                "glm5.3-flash",
+                true,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                atom,
+                "GLM5.3-Flash",
+                false,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "https://proxy.example/v1",
+                "glm5.3-flash",
+                true,
+                low.clone(),
+            ),
+            (atom, "minimax-m3.1-flash", true, low.clone()),
+            (atom, "lumen-lite", false, json!({})),
+            (
+                "https://llm-auto-api.atomgit.com/v1",
+                "smart-speed",
+                false,
+                json!({}),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                false,
+                disabled.clone(),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3.5-super-vl:free",
+                false,
+                disabled.clone(),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3.5-lightning:free",
+                false,
+                disabled,
+            ),
+            (router, "particle-ai/particle-1:free", false, json!({})),
+            (
+                router,
+                "baidu/ernie-5.5-flash-preview:free",
+                false,
+                json!({}),
+            ),
+            (
+                "http://localhost/v1",
+                "SparkLLM/Spark-X2.5-1.7B-GGUF-Q4_K_M",
+                false,
+                json!({}),
+            ),
+            (aliyun, "qwen4-max", false, json!({"enable_thinking":false})),
+            (
+                aliyun,
+                "Qwen4-35B-A3B",
+                true,
+                json!({"enable_thinking":false}),
+            ),
+            (aliyun, "qwen3.8-2.4t-a95b", false, json!({})),
+            (
+                "https://api.openai.com/v1",
+                "gpt-5.4",
+                true,
+                json!({"reasoning_effort":"none"}),
+            ),
+            (
+                "https://api.openai.com/v1",
+                "gpt-5.4-pro",
+                true,
+                low.clone(),
+            ),
+            (
+                "https://api.openai.com.example/v1",
+                "gpt-5.4",
+                true,
+                low.clone(),
+            ),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("k", base, model);
+            cfg.supports_reasoning_effort = fallback;
+            let request = |prefer_no_thinking| {
+                let opts = ChatOptions {
+                    prefer_no_thinking,
+                    reasoning_effort: fallback.then_some(ReasoningEffort::Low),
+                    ..Default::default()
+                };
+                let mut body = build_request_body(
+                    model,
+                    &[],
+                    &[],
+                    &opts,
+                    &cfg,
+                    ReasoningPolicy::Exclude,
+                    ReasoningField::ReasoningContent,
+                );
+                body.as_object_mut().unwrap().retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "thinking" | "enable_thinking" | "reasoning" | "reasoning_effort"
+                    )
+                });
+                body
+            };
+            assert_eq!(request(true), expected, "{base} {model}");
+            assert_eq!(
+                request(false),
+                if fallback { low.clone() } else { json!({}) },
+                "{base} {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_thinking_only_sends_a_switch_for_known_dialects() {
+        for (model, configured) in [
+            ("deepseek-v4.1-flash-1214", false),
+            ("kimi-k2", true),
+            ("other", false),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("k", "https://x", model);
+            cfg.supports_reasoning_effort = true;
+            if configured {
+                cfg.thinking_type = Some("enabled".into());
+                cfg.thinking_keep = Some("all".into());
+            }
+            let request = |prefer_no_thinking| {
+                build_request_body(
+                    model,
+                    &[],
+                    &[],
+                    &ChatOptions {
+                        prefer_no_thinking,
+                        reasoning_effort: Some(ReasoningEffort::Low),
+                        ..Default::default()
+                    },
+                    &cfg,
+                    ReasoningPolicy::Exclude,
+                    ReasoningField::ReasoningContent,
+                )
+            };
+            let body = request(true);
+            if !configured {
+                assert!(body.get("thinking").is_none());
+                assert_eq!(body["reasoning_effort"], "low");
+            } else {
+                assert_eq!(body["thinking"], json!({"type":"disabled"}));
+                assert!(body.get("reasoning_effort").is_none());
+            }
+            assert_eq!(request(false)["reasoning_effort"], "low");
+        }
     }
 
     #[test]

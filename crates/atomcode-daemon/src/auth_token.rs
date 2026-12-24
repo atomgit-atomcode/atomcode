@@ -76,6 +76,12 @@ impl WebuiTokenStore {
         Self::default()
     }
 
+    /// Clones of the same running server share a credential set, even when
+    /// another server can bind the same port on a different interface.
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// 生成并登记一个新 token，返回其字符串。
     pub fn mint(&self) -> String {
         let token = Uuid::new_v4().simple().to_string();
