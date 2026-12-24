@@ -522,6 +522,46 @@ function testLiveStreamEventsWaitForPanelReadiness() {
   assert.deepEqual(posted, [{ type: 'text', content: 'once' }]);
 }
 
+function testReplaySkipsLateReasoningBehindAnswer() {
+  const provider = new ChatViewProvider({ fsPath: '/extension' } as never, {} as never);
+  const posted: unknown[] = [];
+  const webview = { postMessage: (message: unknown) => { posted.push(message); } };
+  const unsafeProvider = provider as unknown as {
+    _replayStreamBuffer: (
+      sessionId: string,
+      rt: {
+        isGenerating: boolean;
+        streamGeneration: number;
+        queuedMessages: unknown[];
+        eventBuffer: Array<{ type: string; data: Record<string, unknown> }>;
+      },
+      webview: typeof webview,
+      fromIndex?: number,
+    ) => number;
+  };
+  const rt = {
+    isGenerating: true,
+    streamGeneration: 3,
+    queuedMessages: [],
+    eventBuffer: [
+      { type: 'userMessage', data: { text: 'hi' } },
+      { type: 'reasoning', data: { content: '正常思考' } },
+      { type: 'text', data: { content: '最终回答' } },
+      { type: 'reasoning', data: { content: '迟到思考' } },
+    ],
+  };
+  const replayed = unsafeProvider._replayStreamBuffer('session-a', rt, webview, 0);
+  assert.equal(replayed, 4);
+  assert.deepEqual(
+    posted.map((message) => (message as { type: string }).type),
+    ['userMessage', 'resumeStreaming', 'reasoning', 'text'],
+  );
+  assert.deepEqual(
+    posted.filter((message) => (message as { type: string }).type === 'reasoning'),
+    [{ type: 'reasoning', content: '正常思考' }],
+  );
+}
+
 function testReadyCatchUpReplaysEventsThatArrivedDuringInitialization() {
   const provider = new ChatViewProvider({ fsPath: '/extension' } as never, {} as never);
   const webview = { postMessage: (message: unknown) => { posted.push(message); } };
@@ -2904,6 +2944,7 @@ Promise.resolve()
   .then(testRestoredPanelWithoutProjectHashResolvesBeforeLoadingHistory)
   .then(testProjectHashResolutionFallsBackOnlyWithinTheCurrentWorkspace)
   .then(testLiveStreamEventsWaitForPanelReadiness)
+  .then(testReplaySkipsLateReasoningBehindAnswer)
   .then(testReadyCatchUpReplaysEventsThatArrivedDuringInitialization)
   .then(testReadyCatchUpReplaysReplacementGenerationFromStart)
   .then(testTerminalArrivingDuringReadyReplayIsDeliveredOnceAfterCatchUp)

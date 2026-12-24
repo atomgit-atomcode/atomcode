@@ -32,6 +32,7 @@ async function main() {
     'search.test.ts',
     'todo-regression.test.ts',
     'turn-grouping.test.ts',
+    'stream-buffer.test.ts',
     'tab-title-truncation.test.ts',
     'daemon-client-token.test.ts',
     'daemon-client-token-retry.test.ts',

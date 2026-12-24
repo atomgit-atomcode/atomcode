@@ -395,3 +395,138 @@ async fn cancelling_a_stream_delivers_buffered_real_reasoning_before_cancelled()
     handle.commands.send(AgentCommand::Shutdown).unwrap();
     handle.task.await.unwrap();
 }
+
+/// A gateway/retry can deliver reasoning deltas AFTER the round's visible text.
+/// The reasoning must still ride the stored message for the next request, but it
+/// must never be streamed behind the answer: drivers render the live Reasoning
+/// channel in arrival order, so a late event shows up as a second "thinking"
+/// block after the final reply.
+#[tokio::test]
+async fn late_reasoning_after_answer_is_stored_not_streamed_behind_it() {
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            StreamEvent::TextDelta("final answer".into()),
+            StreamEvent::Reasoning("late reasoning".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let calls = provider.calls();
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[]))
+        .build()
+        .spawn();
+
+    handle
+        .commands
+        .send(AgentCommand::SendMessage {
+            text: "first".into(),
+            images: vec![],
+        })
+        .unwrap();
+    let mut reasoning = String::new();
+    let mut answer = String::new();
+    let mut reasoning_after_answer = false;
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            AgentEvent::Reasoning(delta) => {
+                if !answer.is_empty() {
+                    reasoning_after_answer = true;
+                }
+                reasoning.push_str(&delta);
+            }
+            AgentEvent::TextDelta(delta) => answer.push_str(&delta),
+            AgentEvent::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(answer, "final answer");
+    assert!(
+        !reasoning_after_answer,
+        "late reasoning must not stream after the answer"
+    );
+    assert!(
+        reasoning.is_empty(),
+        "the live reasoning channel must not replay late reasoning; got {reasoning:?}"
+    );
+
+    drive(&mut handle, "inspect history").await;
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    handle.task.await.unwrap();
+
+    let calls = calls.lock().unwrap();
+    let history = &calls[1].0;
+    let stored = history
+        .iter()
+        .find(|message| message.role == Role::Assistant && message.text == "final answer")
+        .expect("turn 1's answer must be persisted");
+    assert_eq!(
+        stored.reasoning.as_deref(),
+        Some("late reasoning"),
+        "late reasoning stays stored for the next request even though it is not streamed"
+    );
+}
+
+/// A placeholder-looking suffix that only settles at round end used to be
+/// emitted after all text deltas (the end-of-round flush). Even with no visible
+/// text after the answer, that late flush must stay off the live channel.
+#[tokio::test]
+async fn unresolved_reasoning_prefix_after_answer_is_not_flushed_behind_it() {
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            StreamEvent::TextDelta("answer".into()),
+            // Prefix of "(no reasoning detected)" that never resolves before Done.
+            StreamEvent::Reasoning("no reasoning".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let calls = provider.calls();
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[]))
+        .build()
+        .spawn();
+
+    handle
+        .commands
+        .send(AgentCommand::SendMessage {
+            text: "first".into(),
+            images: vec![],
+        })
+        .unwrap();
+    let mut reasoning = String::new();
+    let mut answer = String::new();
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            AgentEvent::Reasoning(delta) => reasoning.push_str(&delta),
+            AgentEvent::TextDelta(delta) => answer.push_str(&delta),
+            AgentEvent::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(answer, "answer");
+    assert!(
+        reasoning.is_empty(),
+        "an unresolved prefix must not flush after the answer; got {reasoning:?}"
+    );
+
+    drive(&mut handle, "inspect history").await;
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    handle.task.await.unwrap();
+
+    let calls = calls.lock().unwrap();
+    let history = &calls[1].0;
+    let stored = history
+        .iter()
+        .find(|message| message.role == Role::Assistant && message.text == "answer")
+        .expect("turn 1's answer must be persisted");
+    assert_eq!(stored.reasoning.as_deref(), Some("no reasoning"));
+}
