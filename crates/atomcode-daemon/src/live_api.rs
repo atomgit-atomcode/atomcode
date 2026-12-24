@@ -1248,7 +1248,12 @@ pub(crate) enum LiveWireEvent {
         images: Vec<crate::ImageData>,
     },
     #[serde(rename = "session_switched")]
-    SessionSwitched { session_id: String },
+    SessionSwitched {
+        session_id: String,
+        /// The session left behind keeps its runtime, and with it its queue.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        handed_over: bool,
+    },
     /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
     /// tab only updates its title when IT is viewing that session — the live
     /// broadcast reaches every subscribed tab, so an unscoped update would flip
@@ -1297,6 +1302,9 @@ impl NativeLiveWireProjector {
         observation: crate::live_hub::LiveObservation,
     ) -> Option<LiveWireEvent> {
         let mut wire = self.project(observation.event)?;
+        if let LiveWireEvent::SessionSwitched { handed_over, .. } = &mut wire {
+            *handed_over = observation.handed_over;
+        }
         if let LiveWireEvent::ContextCompacting {
             active: true,
             elapsed_ms,
@@ -1745,7 +1753,10 @@ impl NativeLiveWireProjector {
                 self.session_id = session_id.clone();
                 self.working_dir = Some(changed.working_dir);
                 self.summary_count = None;
-                LiveWireEvent::SessionSwitched { session_id }
+                LiveWireEvent::SessionSwitched {
+                    session_id,
+                    handed_over: false,
+                }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::WorkingDirectoryChanged(
                 working_dir,
@@ -2220,6 +2231,33 @@ pub(crate) async fn live_stream(
         )) {
             let _ = tx.send((projector.session_id.clone(), w));
         }
+    }
+    // Ahead of the replay: the list of what still waits closes a hand-back.
+    let handed_back = !join.withdrawn.is_empty();
+    for (client_input_id, input) in join.withdrawn {
+        if let Some(wire) = projector.project(crate::live_hub::LiveViewEvent::QueueWithdrawn {
+            client_input_id,
+            input,
+        }) {
+            let _ = tx.send((projector.session_id.clone(), wire));
+        }
+    }
+    let queue_listed = join.replay.iter().any(|observation| {
+        matches!(
+            observation.event,
+            crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::QueueChanged { .. }
+            )
+        )
+    });
+    if handed_back && !queue_listed {
+        let _ = tx.send((
+            projector.session_id.clone(),
+            LiveWireEvent::QueueChanged {
+                items: Vec::new(),
+                removed: Vec::new(),
+            },
+        ));
     }
     for observation in join.replay {
         if let Some(mut wire) = projector.project_observation(observation) {

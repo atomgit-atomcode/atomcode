@@ -105,8 +105,9 @@ export function App() {
     runtimeState.current = state;
     if (!state.shared || !state.compacting) setNewChatHeld(false);
   }, []);
-  // A new conversation or directory rebinds the shared runtime, which drops a
-  // running compression. Refuse before anything is created, and say why.
+  // A new conversation or directory rebinds a shared runtime that has no terminal
+  // to keep the old one, which drops a running compression. Refuse before
+  // anything is created, and say why.
   function heldByCompaction(): boolean {
     if (!runtimeState.current.shared || !runtimeState.current.compacting) return false;
     setNewChatHeld(true);
@@ -452,7 +453,7 @@ export function App() {
   }
 
   function handleNewSession() {
-    if (heldByCompaction()) return;
+    if (!runtimeState.current.mayLeaveRunning && heldByCompaction()) return;
     setSidebarOpen(false);
     openNewSession(cwd || undefined);
   }
@@ -508,7 +509,7 @@ export function App() {
   // beat; here openNewSession's response re-pins projectHash directly, so an
   // already-expanded project stays open.
   function handleNewInProject(path: string) {
-    if (heldByCompaction()) return;
+    if (!runtimeState.current.mayLeaveRunning && heldByCompaction()) return;
     setSidebarOpen(false);
     setCwd(path);
     openNewSession(path || undefined);

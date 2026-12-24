@@ -2626,6 +2626,45 @@ async fn disconnecting_webui_does_not_abandon_a_preparing_session_switch() {
     rig.quit().await;
 }
 
+/// Between two rounds a loop runs no turn. A page taking the terminal to another
+/// session used to retire the runtime there and end the loop with it (#1905).
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn shared_navigation_keeps_a_loop_that_waits_for_its_next_round() {
+    let (rig, history) = a_history_and_fresh_foreground().await;
+    let looping = rig.client.root();
+    rig.term.type_line("/loop 1h hello");
+    rig.until_screen("answer 2").await;
+    rig.until("the round is over", |rig| rig.client.root_settled())
+        .await;
+    share(&rig).await;
+    atomcode_daemon::native_live::resume_or_fork_session(history.clone())
+        .await
+        .unwrap();
+    rig.until("history opened", |rig| rig.client.root() == history)
+        .await;
+    assert!(
+        rig.background().await.iter().any(|s| s.session == looping),
+        "the loop's session goes on in the background"
+    );
+    let back = atomcode_daemon::native_live::resume_or_fork_session(looping.clone())
+        .await
+        .unwrap();
+    assert_eq!(back.forked_from, None);
+    rig.until("back at the loop", |rig| rig.client.root() == looping)
+        .await;
+    assert!(
+        matches!(rig.control().call(HostCommand::Autonomy { session: looping.clone() }).await,
+        Ok(HostReply::Autonomy { running: Some(running) }) if running.kind == "loop")
+    );
+    assert!(atomcode_daemon::native_live::join()
+        .unwrap()
+        .loop_progress
+        .is_some());
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(atomcode_home)]
 async fn shared_history_navigation_keeps_an_idle_parent_until_its_result_comes_home() {

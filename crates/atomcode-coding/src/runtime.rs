@@ -3030,6 +3030,23 @@ impl CodingRuntimeHandle {
         Some(view.has_pending_blocking_request())
     }
 
+    /// Whether stopping this runtime would cut something short: a turn, a goal
+    /// or loop that is only between two of them, a compaction, or messages
+    /// waiting in the queue. A runtime that ended has nothing left to go on.
+    pub fn has_unfinished_work(&self) -> bool {
+        match self.status().phase {
+            RuntimePhase::InTurn | RuntimePhase::WaitingApproval => true,
+            RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed => false,
+            RuntimePhase::Ready | RuntimePhase::Reconfiguring | RuntimePhase::AwaitingProvider => {
+                self.live_view
+                    .lock()
+                    .expect("live view poisoned")
+                    .as_ref()
+                    .is_some_and(|view| view.has_work_between_turns())
+            }
+        }
+    }
+
     /// Read the sequenced presentation view without waiting for an agent turn.
     pub fn live_view(&self) -> Result<RuntimeLiveView, RuntimeError> {
         let view = self.live_view.lock().expect("live view poisoned");

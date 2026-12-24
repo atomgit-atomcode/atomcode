@@ -55,6 +55,22 @@ test('a session switch after a reload hands back only what is still waiting', ()
   assert.equal(storage.data.size, 0);
 });
 
+test('a queue left running is not handed back, and only by its own session later', () => {
+  const own = new OwnQueued(memoryStorage());
+  own.set('web-1', 'queued in A', [{ media_type: 'image/png', data: 'x' }], 'A');
+  own.leave();
+  own.set('web-2', 'queued in B', [], 'B');
+  assert.deepEqual(own.takeAll(new Set(), 'B').map((entry) => entry.text), ['queued in B']);
+  assert.ok(own.has('web-1'));
+  // The runtime of A hands it back on return, pictures from this tab's copy.
+  assert.equal(own.take('web-1')?.images.length, 1);
+  assert.equal(own.take('web-1'), undefined);
+  // One A's runtime said nothing about has run meanwhile.
+  own.set('web-3', 'ran while away', [], 'A');
+  own.leave();
+  assert.deepEqual(own.takeAll(new Set(), 'A'), []);
+});
+
 test('pictures over the quota are dropped from storage, never the words', () => {
   const storage = memoryStorage();
   const full = {
@@ -67,5 +83,6 @@ test('pictures over the quota are dropped from storage, never the words', () => 
   new OwnQueued(full).set('web-1', 'with a picture', [{ media_type: 'image/png', data: 'x' }]);
   const reloaded = new OwnQueued(full);
   assert.ok(reloaded.has('web-1'));
-  assert.deepEqual(reloaded.takeAll(new Set(['web-1'])), [{ text: 'with a picture', images: [] }]);
+  assert.deepEqual(reloaded.takeAll(new Set(['web-1'])), [{ text: 'with a picture', images: [], session: null }]);
+
 });

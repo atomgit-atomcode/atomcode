@@ -1391,7 +1391,8 @@ export type LiveWireEvent =
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
   | { type: 'queue_changed'; items: LiveQueuedItem[]; removed?: string[] }
   | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
-  | { type: 'session_switched'; session_id: string }
+  /** `handed_over`: the session left behind keeps its runtime, and its queue. */
+  | { type: 'session_switched'; session_id: string; handed_over?: boolean }
   | { type: 'session_renamed'; session_id: string; name: string }
   | { type: 'working_dir'; working_dir: string }
   | { type: 'command_output'; text: string };

@@ -168,15 +168,13 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
-                // A runtime with a turn running is not idle: it belongs to
+                // A runtime with a turn running, or a goal, loop, compaction or
+                // queue still to go on, is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
                 // work. It goes back into the map.
-                if matches!(
-                    runtime.handle.status().phase,
-                    RuntimePhase::InTurn
-                        | RuntimePhase::WaitingApproval
-                        | RuntimePhase::Reconfiguring
-                ) {
+                if runtime.handle.has_unfinished_work()
+                    || runtime.handle.status().phase == RuntimePhase::Reconfiguring
+                {
                     owner.insert(hub_id, runtime);
                     continue;
                 }

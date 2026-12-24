@@ -731,6 +731,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
   const liveQueueRef = useRef(liveQueue);
   liveQueueRef.current = liveQueue;
+  // Messages on their way to that queue: until it has them, leaving loses them.
+  const [queueSending, setQueueSending] = useState(0);
   const [ownQueued] = useState(() => new OwnQueued(tabStorage()));
   // What the last hand-back put at the head of the composer: the next one goes
   // after it while it is still there (`handBackDraft`).
@@ -1284,6 +1286,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
 
       finishRelaySwitch();
+      // With a terminal the session left keeps its runtime, and its queue.
+      if (syncRef.current && terminalView !== null) ownQueued.leave();
       historyAbortRef.current?.abort();
       activeIdRef.current = sessionId;
       todoTitlesRef.current.clear();
@@ -2365,13 +2369,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
       setLiveQueue([]);
-      // Switching sessions withdraws the runtime's queue, and the answers for
-      // the session left behind may never reach this view: what this tab
-      // queued comes back to the composer here.
-      withdrawnRef.current.push(...ownQueued.takeAll(
-        new Set(liveQueueRef.current.map((item) => item.client_input_id)),
-      ));
-      flushWithdrawn();
+      // Moving the runtime to another session withdraws its queue, and the
+      // answers for the session left behind may never reach this view: what
+      // this tab queued comes back to the composer here. Handed over, the
+      // session keeps its runtime and the queue runs on there.
+      if (e.handed_over) ownQueued.leave();
+      else {
+        withdrawnRef.current.push(...ownQueued.takeAll(
+          new Set(liveQueueRef.current.map((item) => item.client_input_id)),
+          liveSessionIdRef.current,
+        ));
+        flushWithdrawn();
+      }
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
@@ -2547,8 +2556,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // never run. Only this tab's own; the tab that queued it restores it,
         // with the words and pictures the runtime held.
         if (!ownQueued.has(e.client_input_id)) break;
-        ownQueued.delete(e.client_input_id);
-        withdrawnRef.current.push({ text: e.text, images: e.images });
+        // A runtime left and come back to remembers the words, not the pictures.
+        const own = ownQueued.take(e.client_input_id);
+        withdrawnRef.current.push({ text: e.text, images: e.images.length ? e.images : own?.images ?? [] });
         break;
       }
       case 'steered': {
@@ -2803,7 +2813,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
   async function queueLive(text: string, images: ImageData[]) {
     const id = 'web-' + randomId();
-    ownQueued.set(id, text, images);
+    ownQueued.set(id, text, images, activeIdRef.current);
+    setQueueSending((count) => count + 1);
     setLiveQueue((items) => items.some((item) => item.client_input_id === id)
       ? items
       : [...items, { client_input_id: id, text, images: images.length }]);
@@ -2843,6 +2854,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
       reportFailure(t('chat.connError', { msg: String(error) }));
+    } finally {
+      setQueueSending((count) => count - 1);
     }
   }
 
@@ -5731,12 +5744,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     || (sync ? liveQueue : queued).length > 0;
   // With a terminal embedded the turn keeps its runtime when this page moves on.
   // So does a question the runtime asked: it is shown again on coming back.
-  // Anything only this page would lose holds it: another card, a queue, a goal,
-  // or a message not yet taken up (leaving hands that back as a draft).
+  // A goal, a loop, a compression and the queue are the runtime's and go on too.
+  // Anything only this page would lose holds it: another card, or something
+  // sent that the runtime has not taken up yet.
   const runtimeAsks = hasBlockingInteraction && (blockingInteraction === livePermissionCard
     || (blockingInteraction === userInputCard && userInputReq?.response_transport === 'live'));
-  const mayLeaveRunning = sync && terminalView !== null && busy && (!hasBlockingInteraction || runtimeAsks)
-    && !pendingWork && pendingSteers.length === 0;
+  const mayLeaveRunning = sync && terminalView !== null && (!hasBlockingInteraction || runtimeAsks)
+    && pendingSteers.length === 0 && queueSending === 0 && commandSince === null;
   const terminalAsks = hasBlockingInteraction && terminalView === 'here';
   useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning, terminalAsks }); },
     [sync, pendingWork, compacting, mayLeaveRunning, terminalAsks, onRuntimeState]);

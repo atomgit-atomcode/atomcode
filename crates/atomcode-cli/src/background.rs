@@ -1806,10 +1806,12 @@ impl Background {
 
     /// An idle parent still owns the destination for an unfinished delegation.
     /// Keep it alive until the result is committed, rather than retiring it as
-    /// an ordinary idle history tab during a shared navigation.
+    /// an ordinary idle history tab during a shared navigation. The same goes
+    /// for a goal or loop between turns, a compaction and queued messages:
+    /// they go on in the background.
     fn retain_front(state: &State) -> bool {
         let session = state.front.control.session_id();
-        in_turn(&state.front)
+        state.front.control.runtime().has_unfinished_work()
             || state.slots.iter().any(|slot| {
                 slot.origin == session
                     && matches!(*slot.mark.lock().expect("mark poisoned"), Mark::Pending(_))

@@ -115,6 +115,9 @@ pub struct LiveObservation {
     pub generation: u64,
     pub cursor: u64,
     pub event: LiveViewEvent,
+    /// A session change that left the previous session's runtime to itself,
+    /// rather than moving that runtime: what was queued there still runs.
+    pub handed_over: bool,
 }
 
 pub struct LiveJoin {
@@ -128,6 +131,8 @@ pub struct LiveJoin {
     pub loop_progress: Option<atomcode_coding::LoopProgress>,
     pub pending_turn_model: Option<atomcode_coding::runtime::RunningModelIdentity>,
     pub replay: Vec<LiveObservation>,
+    /// Messages browsers queued here that were handed back, oldest first.
+    pub withdrawn: Vec<(String, UserInput)>,
     pub receiver: broadcast::Receiver<LiveObservation>,
 }
 
@@ -241,6 +246,18 @@ struct HubState {
     /// taken, because a queued message reaches the runtime without this hub.
     /// `true` when a browser queued it here (its receipt is its client id).
     queued_echo: HashMap<String, (UserInput, bool)>,
+    /// Browsers' messages the runtime handed back, for the page that queued one
+    /// and was elsewhere when it happened. It takes back only its own, once.
+    withdrawn: VecDeque<(String, UserInput)>,
+}
+
+/// How many handed-back messages are kept for a page that is away.
+const WITHDRAWN_KEPT: usize = 50;
+
+/// Whether a browser queued the message with this receipt. The runtime's own
+/// list says no more than the receipt once a hub took over its view.
+fn queued_by_browser(receipt: &str) -> bool {
+    receipt.starts_with("web-")
 }
 
 impl HubState {
@@ -673,6 +690,13 @@ impl LiveViewHub {
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval
         );
         next.last_runtime_sequence = view.sequence;
+        // The runtime's own account: it also knows what happened before `events`.
+        next.withdrawn = view
+            .withdrawn
+            .into_iter()
+            .filter(|(receipt, _)| queued_by_browser(receipt))
+            .map(|(receipt, text)| (receipt, UserInput::from(text)))
+            .collect();
         let binding = next
             .binding
             .as_ref()
@@ -717,6 +741,7 @@ impl LiveViewHub {
                         working_dir: binding.working_dir.clone(),
                     },
                 )),
+                handed_over: true,
             });
         }
         // The registry is told **after** this hub's lock is released: the
@@ -831,12 +856,14 @@ impl LiveViewHub {
     }
 
     /// Whether stopping this hub's runtime would cut something short: a turn,
-    /// or a goal or loop that is only between two of them.
+    /// a goal or loop that is only between two of them, a compaction, a queue.
     pub fn work_in_progress(&self) -> bool {
         let between_turns = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.loop_progress.is_some()
                 || state.goal_progress.as_ref().is_some_and(|goal| goal.active)
+                || state.compacting()
+                || !state.queued_echo.is_empty()
         };
         between_turns || self.turn_in_progress()
     }
@@ -873,6 +900,7 @@ impl LiveViewHub {
             goal_progress: sampled_goal_progress(&state),
             loop_progress: sampled_loop_progress(&state),
             replay: state.replay.clone(),
+            withdrawn: state.withdrawn.iter().cloned().collect(),
             receiver,
         })
     }
@@ -918,6 +946,8 @@ impl LiveViewHub {
         state.loop_progress = None;
         state.pending_requests.clear();
         state.pending_web_steers.clear();
+        state.queued_echo.clear();
+        state.withdrawn.clear();
         state.last_runtime_sequence = None;
         Ok(())
     }
@@ -959,6 +989,8 @@ impl LiveViewHub {
         state.loop_progress = None;
         state.pending_requests.clear();
         state.pending_web_steers.clear();
+        state.queued_echo.clear();
+        state.withdrawn.clear();
         state.last_runtime_sequence = None;
         state.turn_active = false;
         Ok(())
@@ -2110,7 +2142,12 @@ impl LiveViewHub {
                     state
                         .queued_echo
                         .entry(item.receipt.clone())
-                        .or_insert_with(|| (UserInput::from(item.text.clone()), false));
+                        .or_insert_with(|| {
+                            (
+                                UserInput::from(item.text.clone()),
+                                queued_by_browser(&item.receipt),
+                            )
+                        });
                 }
             }
             CodingRuntimeEvent::Agent(AgentEvent::Accepted {
@@ -2137,6 +2174,10 @@ impl LiveViewHub {
             CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) => {
                 if let Some((input, from_web)) = state.queued_echo.remove(command) {
                     if from_web {
+                        if state.withdrawn.len() == WITHDRAWN_KEPT {
+                            state.withdrawn.pop_front();
+                        }
+                        state.withdrawn.push_back((command.clone(), input.clone()));
                         queue_views.push(LiveViewEvent::QueueWithdrawn {
                             client_input_id: command.clone(),
                             input,
@@ -2389,6 +2430,7 @@ impl LiveViewHub {
                     state.pending_requests.clear();
                     state.pending_web_steers.clear();
                     state.queued_echo.clear();
+                    state.withdrawn.clear();
                     state.turn_active = false;
                 }
             }
@@ -2732,6 +2774,7 @@ impl LiveViewHub {
             generation: binding.identity.generation,
             cursor: state.next_cursor,
             event,
+            handed_over: false,
         };
         if replay {
             state.replay.push(observation.clone());
@@ -3089,6 +3132,11 @@ mod tests {
         assert_eq!(
             withdrawn,
             vec![("web-1".to_string(), "from the browser".to_string())]
+        );
+        let returning = hub.join().unwrap().withdrawn;
+        assert!(
+            matches!(&returning[..], [(id, input)] if id == "web-1" && input.text == "from the browser"),
+            "a page that was elsewhere still gets its words back"
         );
         assert!(hub.state.lock().unwrap().queued_echo.is_empty());
 
