@@ -1,5 +1,5 @@
 import { canReplacePairing } from '../lib/relayDraft';
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { relayPairingTarget } from '../lib/transport';
 import { useT } from '../settings';
 
@@ -19,8 +19,16 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
   const t = useT();
   const [replaceLink, setReplaceLink] = useState(false);
   const [invalid, setInvalid] = useState(false);
-  if (relayStatus === 'checking') {
-    return <div class="auth-required" role="status">{t('auth.recover.checking')}</div>;
+  const [grace, setGrace] = useState(relayStatus === 'checking');
+  useEffect(() => {
+    if (!grace) return;
+    const timer = window.setTimeout(() => setGrace(false), 3000);
+    return () => clearTimeout(timer);
+  }, [grace]);
+  if (relayStatus === 'checking' || (grace && relayStatus === 'waiting')) {
+    return <div class="auth-required" role="status" aria-label={t('auth.recover.checking')}>
+      <span class="history-loading-spinner" aria-hidden="true" />
+    </div>;
   }
   return (
     <div class="auth-required">

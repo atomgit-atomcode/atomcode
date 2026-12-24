@@ -4,6 +4,7 @@ import {connectConversationStop, watchConversationStop} from '../lib/dshShortcut
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
+import { ConnectionStatus } from './ConnectionStatus';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
 import { MessageImages } from './MessageImages';
@@ -1517,9 +1518,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           transitionChatRecovery({ type: 'active_check_failed' });
           if (!syncRef.current) setBusy(false);
           setQueued([]);
-          // The persistent composer status already explains the pause.
-          // Allow a later metadata/session refresh to retry discovery.
-          loadedForRef.current = null;
+          // Retry only discovery, without reloading the conversation.
         }
 
         if (nextHint) setHistoryHint(nextHint);
@@ -1583,6 +1582,47 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // A fork may resolve its metadata later within the same project bucket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.id, activeSession?.project_hash]);
+
+  // Only retry a failed discovery read. Lost submissions and failed stops
+  // have different semantics and still require explicit reconciliation.
+  const retryDiscovery = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!sessionId || chatRecovery !== 'discovery_failed') return;
+    const revision = chatRecoveryRevision.current;
+    const generation = sessionGenerationRef.current;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && activeIdRef.current === sessionId
+      && sessionGenerationRef.current === generation && chatRecoveryRevision.current === revision;
+    let pending = false;
+    let delay = 2000;
+    let timer: number;
+    const check = async () => {
+      if (pending || !current()) return;
+      clearTimeout(timer);
+      pending = true;
+      try {
+        const active = (await getActiveChatSessions(controller.signal)).includes(sessionId);
+        if (!current()) return;
+        if (!active && requestIdRef.current === sessionId) requestIdRef.current = null;
+        transitionChatRecovery({ type: 'active_check_succeeded', active });
+      } catch {
+        if (!current()) return;
+        delay = Math.min(15000, delay * 2);
+        timer = window.setTimeout(check, delay);
+      } finally {
+        pending = false;
+      }
+    };
+    retryDiscovery.current = check;
+    timer = window.setTimeout(check, delay);
+    window.addEventListener('online', check);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      window.removeEventListener('online', check);
+      retryDiscovery.current = null;
+    };
+  }, [sessionId, chatRecovery]);
 
   // How close to the bottom (px) still counts as "at the bottom" — a small slack so
   // sub-pixel rounding / layout jitter during streaming doesn't wrongly release follow.
@@ -4074,10 +4114,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
-    if (sync && relayWaiting) {
-      setAttachError(t('sync.relayNotSent'));
-      return;
-    }
+    if ((sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -4189,11 +4226,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       compactCommandRef.current || compactingRef.current,
     );
     if (disposition === 'blocked') { heldByCompaction(); return; }
-
-    if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
-      pushCommandNotice(t('chat.recoveryBlocked'));
-      return;
-    }
 
     // 清空输入框（无论立即发送还是排队）。
     setInput('');
@@ -5189,10 +5221,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // session is still unknown, there is no stop button to press: offering one
   // that cannot say what it would stop is worse than offering none.
   const stopSessionId = liveSessionIdRef.current;
+  const discovering = chatRecovery === 'checking' || chatRecovery === 'discovery_failed';
+  const waitingForConnection = (sync && relayWaiting) || discovering;
+  const sendReady = recoveryPolicy.allowSend && !waitingForConnection;
   const canStop = (sync
     ? Boolean(stopSessionId)
     : true) &&
-    (busy || (recoveryPolicy.allowStop && chatRecovery !== 'checking') || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+    (busy || (recoveryPolicy.allowStop && !discovering) || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   // A `/compact` between turns has no turn to stop, only itself: the live
   // runtime's when sharing, this window's own `/command` otherwise.
   const canStopCompaction = !canStop && (sync
@@ -5200,7 +5235,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     : Boolean(sessionId) && commandSince !== null);
   const canContinue = !awaitingConversation && cancelledTurn && cancelledTurn.session === sessionId
     && cancelledTurn.generation === sessionGenerationRef.current && cancelledTurn.sync === sync
-    && (!sync || stopSessionId === sessionId) && !busy && !canStop && recoveryPolicy.allowSend
+    && (!sync || stopSessionId === sessionId) && !busy && !canStop && sendReady
     && !input.trim() && !attachments.length && !(sync ? liveQueue : queued).length;
   function continueTurn() {
     // A new SSE turn or a session switch may precede the next render.
@@ -5248,7 +5283,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || relayWaiting || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5277,10 +5312,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         <span>{t('sync.previousDraft')}</span>
         <button type="button" class="btn-auth-retry" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
         <button type="button" class="btn-auth-retry" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
-      </div>}
-      {relayWaiting && <div class="input-attach-error" role="status">
-        {t(relaySessionMissing ? 'sync.sessionMissing' : 'sync.relayWaiting')}
-        <button type="button" class="btn-auth-retry" onClick={() => startLiveStream()}>{t('auth.recover.retry')}</button>
       </div>}
       {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
       {attachError && (
@@ -5428,8 +5459,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               <path d="M20 17H4" />
             </svg>
           </button>
+          {waitingForConnection ? (
+            <ConnectionStatus key={sessionId ?? ''} missing={relayWaiting && relaySessionMissing}
+              retry={sync && relayWaiting ? startLiveStream
+                : chatRecovery === 'discovery_failed' ? () => retryDiscovery.current?.() : undefined} />
+          ) : !recoveryPolicy.allowSend && (
+            <span class="connection-status" role="status"
+              title={t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}>
+              {t(chatRecovery === 'detached_active' ? 'chat.backgroundActive' : 'chat.statusUnknown')}
+            </span>
+          )}
           <span class="footer-spacer" />
-          {tokens && (
+          {sendReady && tokens && (
             <span class="footer-tokens">
               {(tokens.total / 1000).toFixed(1)}k tokens
             </span>
@@ -5496,7 +5537,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             {canStop || canStopCompaction ? (
               <>
                 {/* /live folds this into the active turn; /chat queues it for the next turn. */}
-                {recoveryPolicy.allowSend && (input.trim() || pendingImages.length > 0) && (
+                {sendReady && (input.trim() || pendingImages.length > 0) && (
                   <button
                     class="btn-send"
                     onClick={sendMessage}
@@ -5527,9 +5568,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               <button
                 class="btn-send"
                 onClick={sendMessage}
-                disabled={compacting || !recoveryPolicy.allowSend || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
-                title={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
-                aria-label={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
+                disabled={compacting || !sendReady || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
+                title={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
+                aria-label={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
               >
                 ↑
               </button>
@@ -6134,11 +6175,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         </div>
       )}
       <div class="input-container">
-        {(chatRecovery === 'terminal_unknown' || chatRecovery === 'detached_active') && (
-          <div class="chat-recovery-status" role="alert">
-            {t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}
-          </div>
-        )}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}

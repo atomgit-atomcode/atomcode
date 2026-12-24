@@ -4815,15 +4815,28 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .live-goal-actions button { min-height: 32px; }
 }
 
-.goal-recovery-status,
-.chat-recovery-status {
+.goal-recovery-status {
   padding: 8px 12px;
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
 }
-.chat-recovery-status {
-  text-align: center;
+.connection-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-secondary-foreground);
+  font-size: 12px;
+}
+button.connection-status {
+  border: 0;
+  background: transparent;
+  color: var(--app-brand);
+  cursor: pointer;
+  padding: 4px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -4883,6 +4896,19 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .session-reference-chips,
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-turn-controls > .btn-send {
     display: none;
+  }
+  /* Keep connection recovery reachable in the compact row without expanding it. */
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-footer-primary:has(.connection-status) {
+    display: flex;
+    grid-column: 2;
+    grid-row: 1;
+    max-width: 45vw;
+  }
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-footer-primary > :not(.connection-status) {
+    display: none;
+  }
+  .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held):has(.connection-status) .input-turn-controls {
+    grid-column: 3;
   }
   .input-box.can-collapse:not(:focus-within):not(.has-input-detail):not(:has(.model-dropdown, .attach-popover)):not(.toolbar-held) .input-turn-controls {
     grid-column: 2;

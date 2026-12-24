@@ -209,13 +209,23 @@ export async function stopChat(requestId: string): Promise<void> {
   if (!resp.ok) throw await failure(resp);
 }
 
-export async function getActiveChatSessions(): Promise<string[]> {
-  const resp = await startupRead('/chat/active', { headers: authHeaders() });
-  const body: unknown = await readJson(resp);
-  if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
-    throw new Error('active chats returned an invalid payload');
+export async function getActiveChatSessions(signal?: AbortSignal): Promise<string[]> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(cancel, 8000);
+  try {
+    const resp = await startupRead('/chat/active', { signal: controller.signal, headers: authHeaders() });
+    const body: unknown = await readJson(resp);
+    if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
+      throw new Error('active chats returned an invalid payload');
+    }
+    return body;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
   }
-  return body;
 }
 
 /**

@@ -178,10 +178,45 @@ try {
   await refresh.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(new URL(refresh.url()).searchParams.get('session'), id.slice(0,8));
   await refresh.close();
+
+  // A longer discovery outage must not appear as a running operation or lose a draft.
+  const interrupted = await browser.newPage({viewport:{width:390,height:840}});
+  interrupted.setDefaultTimeout(10000);
+  let unavailable = true, probes = 0, posts = 0;
+  interrupted.on('request', req => {
+    if (['/api/chat','/api/live/message'].includes(new URL(req.url()).pathname)) posts++;
+  });
+  await interrupted.route('**/api/chat/active', route => {
+    probes++;
+    return unavailable ? route.fulfill({status:503,json:{}}) : route.continue();
+  });
+  await interrupted.goto(origin + '/webui/?session=' + id + fragment);
+  await interrupted.getByText('Images received',{exact:true}).waitFor();
+  const draftBox = interrupted.locator('.message-input');
+  await draftBox.fill('not submitted');
+  const height = await interrupted.locator('.input-box').evaluate(el=>el.offsetHeight);
+  await interrupted.locator('.connection-status').waitFor();
+  assert(probes >= 3);
+  assert.equal(await interrupted.locator('.btn-stop,.chat-recovery-status').count(),0);
+  assert.equal(await interrupted.locator('.btn-send').isDisabled(),true);
+  assert.equal(await interrupted.locator('.input-box').evaluate(el=>el.offsetHeight),height);
+  await draftBox.blur();
+  await interrupted.locator('.connection-status').waitFor();
+  assert.equal(await interrupted.locator('.connection-status').evaluate(el=>el.getBoundingClientRect().right <= innerWidth),true);
+  await draftBox.focus();
+  unavailable = false;
+  await interrupted.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await interrupted.locator('.btn-send:enabled').waitFor();
+  assert.equal(await interrupted.locator('.connection-status').count(),0);
+  assert.equal(await draftBox.inputValue(),'not submitted');
+  assert.equal(posts,0);
+  await interrupted.close();
   let status = 503;
   await paired.route('**/api/project', route => status === 200
     ? route.continue() : route.fulfill({status, json:{}}));
   await paired.goto(link);
+  await paired.locator('.auth-required[role=status]').waitFor();
+  assert.equal(await paired.locator('.auth-required-card').count(), 0);
   await paired.locator('.auth-required-card [role=status]').waitFor();
   assert.equal(await paired.locator('.relay-pair').count(), 0);
   assert.equal(new URL(paired.url()).hash, '');
@@ -274,7 +309,7 @@ try {
     await box.press('Enter');
     await remote.getByRole('alert').filter({hasText:code==='gateway'?'Delivery unknown':'Message not delivered'}).waitFor();
     if(code === 'daemon_busy') await remote.getByText(/Relay busy/).waitFor();
-    if(sync) await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
+    if(sync) await remote.locator('.btn-send:enabled').waitFor();
     assert.equal(await box.inputValue(),'keep this draft');
     assert.equal(await remote.locator('.input-thumb').count(),1);
     assert.equal(submissions.length,1);

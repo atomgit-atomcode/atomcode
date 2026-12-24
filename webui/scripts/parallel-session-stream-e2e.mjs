@@ -86,34 +86,42 @@ try {
   });
   await remote.goto(`http://127.0.0.1:${server.address().port}/webui/?sync=1&session=parallel-terminal#relay=fixture-route-0001&token=fixture-token-0001`);
   await remote.getByText(`History of ${terminal.id}`,{exact:true}).waitFor();
-  let switches = 0, failures = 0;
+  let switches = 0, failures = 0, restored = false;
   await remote.route('**/api/live/switch_session', route => {
     switches++;
     return route.fulfill({status:502, body:'Bad gateway'});
   });
   await remote.route('**/api/live?*', route => {
-    if (failures >= 8) return route.continue();
+    if (restored) return route.continue();
     failures++;
     return failures===1 ? route.fulfill({status:502, body:'Bad gateway'})
       : route.fulfill({status:404, json:{error:'session unavailable'}});
 
   });
   await remote.locator('.session-item-main').filter({hasText:beside.name}).click();
-  await remote.getByText(/Reconnecting to the relay/).waitFor();
+  await remote.waitForFunction(() => document.querySelector('.btn-send')?.disabled);
+  assert.equal(await remote.locator('.connection-status').count(),0);
+  const initialHeight = await remote.locator('.input-box').evaluate(el=>el.offsetHeight);
   const input = remote.locator('.message-input');
   await input.fill('keep me');
   await input.press('Enter');
+  await remote.locator('.connection-status').waitFor();
+  assert.equal(await remote.locator('.input-box').evaluate(el=>el.offsetHeight),initialHeight);
+  assert.equal(await remote.locator('.input-attach-error').count(),0);
   // A browser online event should interrupt a pending backoff immediately.
   for(let i=0; i<80 && failures < 8; i++) {
     await remote.evaluate(() => window.dispatchEvent(new Event('online')));
     await remote.waitForTimeout(100);
   }
-  assert.equal(failures,8);
+  assert(failures >= 8);
   assert.equal(new URL(remote.url()).searchParams.get('sync'),'1');
-  await remote.getByText(/Session unavailable/).waitFor();
-  await remote.getByRole('button',{name:'Reconnect',exact:true}).click();
+  const retry = remote.getByRole('button',{name:'Session unavailable · Retry'});
+  await retry.waitFor({timeout:12000});
+  assert.equal(await remote.locator('.input-box').evaluate(el=>el.offsetHeight),initialHeight);
+  restored = true;
+  await retry.click();
   await remote.getByText(`History of ${beside.id}`,{exact:true}).waitFor();
-  await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
+  await remote.locator('.connection-status').waitFor({state:'hidden'});
   assert.equal(await input.inputValue(),'keep me');
   assert.deepEqual(sent,[]);
   assert.equal(switches,1);
@@ -143,7 +151,7 @@ try {
   await remote.waitForTimeout(500);
   assert.deepEqual(opened,[]);
   assert.equal(await remote.locator('.btn-sync').getAttribute('aria-pressed'),'false');
-  assert.equal(await remote.getByText(/Reconnecting to the relay/).count(),0);
+  assert.equal(await remote.locator('.connection-status').count(),0);
   console.log('PASS: late switch failure does not undo explicit detach');
   console.log('A conversation opened beside the terminal shows its replies without a refresh');
 } finally {await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
