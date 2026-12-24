@@ -27120,6 +27120,91 @@ type = "openai"
         }
     }
 
+    #[test]
+    fn undo_keeps_the_first_rewind_point_when_memory_follows_a_retained_note() {
+        use atomcode_capabilities::session::{events::same_conversation, SessionManager};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(2)
+            .unwrap();
+        let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+        memory.synthetic = true;
+        for (later, by_turn) in [(false, false), (false, true), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || SessionManager::with_root(home.path().join("0123456789abcdef"));
+            let mut messages = vec![
+                Message::user("first"),
+                Message::assistant("ok", vec![]),
+                Message::synthetic_user(&observed),
+                Message::synthetic_user("kept"),
+            ];
+            if !later {
+                messages.push(memory.clone());
+            }
+            messages.extend([Message::user("second"), Message::assistant("ok", vec![])]);
+            if later {
+                messages.extend([
+                    memory.clone(),
+                    Message::user("third"),
+                    Message::assistant("ok", vec![]),
+                ]);
+            }
+            persist_native_session(
+                &manager(),
+                "old",
+                home.path(),
+                &SessionSnapshot::new(messages),
+            );
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let log = store.load_events("old").unwrap();
+            let undo = if by_turn {
+                undo_to_turn_in_log(&log, 2).unwrap()
+            } else {
+                undo_snapshot_to_prompt(&opened.snapshot, &log, Some(2)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undo.snapshot.messages, &undo.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            let log = store.load_events("old").unwrap();
+            let first = undo_to_turn_in_log(&log, 1).unwrap();
+            assert_eq!(first.restored_prompt, "first");
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                &undo.snapshot.messages
+            ));
+            assert!(
+                same_conversation(
+                    &opened.snapshot.messages,
+                    &[
+                        Message::user("first"),
+                        Message::assistant("ok", vec![]),
+                        Message::synthetic_user("kept"),
+                        memory.clone(),
+                    ]
+                ),
+                "later {later}, by turn {by_turn}"
+            );
+            let plan = store
+                .plan_conversation_change("old", &first.snapshot.messages, &first.taken_back, 3)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                std::slice::from_ref(&memory)
+            ));
+        }
+    }
+
     /// A session of the old format that had been compacted, converted, undone,
     /// written and opened again: its summary is there once, and it is the one
     /// that stood, also when the session was compacted again since.

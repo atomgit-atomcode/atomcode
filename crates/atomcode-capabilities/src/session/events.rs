@@ -2355,6 +2355,7 @@ pub fn events_to_undo(
     }
     let wanted = as_compared(target);
     let mut agrees: Option<(SeqNo, usize)> = None;
+    let mut trailing_memory = None;
     let mut probe = events.to_vec();
     for to in places {
         if taken_back.iter().any(|seq| *seq < to) {
@@ -2370,8 +2371,39 @@ pub fn events_to_undo(
         if left == wanted {
             return vec![rewound(to)];
         }
-        if agrees.is_none() && wanted.starts_with(&left) {
+        if agrees.is_some() {
+            continue;
+        }
+        if wanted.starts_with(&left) {
             agrees = Some((to, left.len()));
+        } else if let Some((last, before)) = left.split_last() {
+            // Rewinding across a memory refresh leaves it at the end of the
+            // projection, even when notes that preceded it must be put back.
+            // The latest memory replaces its predecessor, so the suffix can
+            // restore its position without withdrawing the preceding turns.
+            if last.role == Role::System
+                && last.synthetic
+                && last.text.starts_with(MEMORY_INJECTION_HEADER)
+                && wanted.starts_with(before)
+                && events.iter().any(|e| {
+                    e.seq >= to
+                        && matches!(
+                            e.event,
+                            SessionEvent::Injected {
+                                origin: InjectionOrigin::Memory,
+                                ..
+                            }
+                        )
+                })
+            {
+                agrees = Some((to, before.len()));
+                // A prompt undo can cut off the refresh itself. Keep it after
+                // the retained notes, unless the target already supplies it.
+                let rest = &wanted[before.len()..];
+                if !rest.is_empty() && rest.iter().all(|m| m.synthetic && m.role == Role::User) {
+                    trailing_memory = Some(last.clone());
+                }
+            }
         }
     }
     if let Some(summary) = target
@@ -2422,7 +2454,9 @@ pub fn events_to_undo(
         .iter()
         .filter(|m| m.role == Role::User && !m.synthetic)
         .count();
-    let mut reseeded = events_from_snapshot(&SessionSnapshot::new(rest.to_vec()), 1);
+    let mut suffix = rest.to_vec();
+    suffix.extend(trailing_memory);
+    let mut reseeded = events_from_snapshot(&SessionSnapshot::new(suffix), 1);
     keep_origins(&mut reseeded, events, taken_back, from, prompts);
     let mut change = vec![rewound(from)];
     probe.push(LoggedEvent {
