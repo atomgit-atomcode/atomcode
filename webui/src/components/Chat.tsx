@@ -12,7 +12,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayOfflineError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
@@ -825,6 +825,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const restored = draftAttachments(images, sessionId);
     setAttachments(current => [...restored, ...current]);
   }
+  const [relayWaiting, setRelayWaiting] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [hooksOpen, setHooksOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -1828,6 +1829,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // events. Backoff caps the retry rate; after a run of failures (daemon
     // genuinely gone) we fall back to non-sync so the user isn't stuck.
     let attempt = 0;
+    let offlineAttempts = 0;
     const scheduleReconnect = (startedAt: number, error?: unknown) => {
       // Superseded by a newer stream (session switch / manual toggle / watchdog)
       // — that one owns reconnection now.
@@ -1839,8 +1841,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // whole conversation). NB: do NOT reset on every byte — the snapshot's
       // first byte would pin backoff at 1s forever.
       if (Date.now() - startedAt >= 30000) attempt = 0;
-      attempt += 1;
-      // A snapshot beyond the event limit can replay on every reconnect.
+      // Waiting for a sleeping host must not exhaust the ordinary failure
+      // budget. Only reconnect the read-only subscription, never a submission.
+      const offline = error instanceof RelayOfflineError;
+      if (offline) {
+        setRelayWaiting(true);
+        attempt = 0;
+        offlineAttempts = Math.min(offlineAttempts + 1, 5);
+      } else {
+        attempt += 1;
+        offlineAttempts = 0;
+      }
       if (error instanceof SseEventTooLargeError || attempt > 6) {
         stopLiveStream();
         liveLifecycleRef.current = createLiveLifecycleState();
@@ -1856,7 +1867,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         pushNoticeToLastAssistant(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message);
         return;
       }
-      const delay = Math.min(1000 * 2 ** (attempt - 1), 15000);
+      const delay = Math.min(1000 * 2 ** ((offline ? offlineAttempts : attempt) - 1), 15000);
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
         if (!controller.signal.aborted) run();
@@ -1869,6 +1880,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // Abort alone does not retract a callback already queued by the old
           // reader. Controller identity is the live-stream generation fence.
           if (liveAbortRef.current === controller && !controller.signal.aborted) {
+            offlineAttempts = 0;
+            setRelayWaiting(false);
             onLiveEvent(event);
           }
         },
@@ -1886,6 +1899,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function stopLiveStream() {
+    setRelayWaiting(false);
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
     if (reconnectTimerRef.current !== null) {
@@ -2692,6 +2706,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         showOversizedDraft(text, images);
         return;
       }
+      if (error instanceof RelayOfflineError) {
+        restoreRelayDraft(text, images);
+        return;
+      }
       if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
       reportFailure(t('chat.connError', { msg: String(error) }));
@@ -2728,6 +2746,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setAttachError(t('attach.visionFailed', { reason }));
     }
     return true;
+  }
+
+  function restoreRelayDraft(text: string, images: ImageData[]) {
+    restoreDraft(text, images);
+    setAttachError(t('sync.relayNotSent'));
+    // A half-open SSE subscription can look connected after a laptop wakes.
+    // Reuse the existing reconnect loop, including its generation fence.
+    if (sync && reconnectTimerRef.current === null) {
+      setRelayWaiting(true);
+      startLiveStream();
+    }
   }
 
   function showOversizedDraft(text: string, images: ImageData[]) {
@@ -3678,6 +3707,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           showOversizedDraft(text, images);
           return false;
         }
+        if (error instanceof RelayOfflineError) {
+          restoreRelayDraft(text, images);
+          return false;
+        }
         if (restoreRejectedImage(error, text, images)) return false;
         if (steering) restoreDraft(text, images);
         setQueued([]);
@@ -3772,6 +3805,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         controller.signal.aborted,
       );
       const aborted = err instanceof Error && err.name === 'AbortError';
+      if (stillCurrent && !started && err instanceof RelayOfflineError) {
+        setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+        setBusy(false);
+        notificationTurnActiveRef.current = false;
+        turnStartedAtRef.current = null;
+        returnQueued();
+        restoreRelayDraft(text, images);
+        return false;
+      }
       if (stillCurrent && err instanceof ApiCallError && err.status === 413) {
         setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
         setBusy(false);
@@ -5008,7 +5050,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || relayWaiting || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5033,6 +5075,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />,
         document.body,
       )}
+      {relayWaiting && <div class="input-attach-error" role="status">{t('sync.relayWaiting')}</div>}
       {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
       {attachError && (
         <div class="input-attach-error" role="alert">

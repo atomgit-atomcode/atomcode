@@ -17,7 +17,7 @@ const full=[
 const clients=new Set();
 const snapshot=()=>({type:'snapshot',session_id:id,session_name:meta.name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages:full});
 const server=createServer(async(req,res)=>{
-  const path=new URL(req.url,'http://localhost').pathname;
+  const path=new URL(req.url,'http://localhost').pathname.replace(/^\/(api|webui)\//,'/');
   const json=data=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
   if(path==='/live'){
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
@@ -123,6 +123,49 @@ try {
     assert.equal(submissions[2].body.message,'Describe this image');
     assert.equal(await page.locator('.input-thumb').count(),0);
   }
+  // Only the explicit relay rejection proves a message never reached
+  // AtomCode. Cover both live submit and standalone chat without real secrets.
+  for (const sync of [true, false]) {
+    const remote=await browser.newPage();
+    remote.on('pageerror',error=>errors.push(error.message));
+    await remote.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
+    const submissions=[];
+    const endpoint=sync?'/api/live/message':'/api/chat';
+    await remote.route('**'+endpoint,async route=>{
+      submissions.push(route.request().postDataJSON());
+      if(submissions.length===1) {
+        await route.fulfill({status:503,json:{error:{code:'daemon_offline',message:'offline'}}});
+      } else if(sync) {
+        await route.fulfill({json:{accepted:true}});
+      } else {
+        await route.fulfill({contentType:'text/event-stream',body:'data: {"type":"stopped"}\n\n'});
+      }
+    });
+    await remote.goto(`http://127.0.0.1:${server.address().port}/webui/?sync=${Number(sync)}&session=${id}#relay=fixture-route-0001&token=fixture-token-0001`);
+    await remote.getByText('Images received',{exact:true}).waitFor();
+    const box=remote.locator('.message-input');
+    await box.fill('keep this draft');
+    await box.evaluate((input,data)=>{
+      const clipboardData=new DataTransfer();
+      clipboardData.items.add(new File([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],'test.png',{type:'image/png'}));
+      input.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    },png);
+    await remote.locator('.input-thumb').waitFor();
+    await box.press('Enter');
+    await remote.getByRole('alert').filter({hasText:'Message not delivered'}).waitFor();
+    if(sync) await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
+    assert.equal(await box.inputValue(),'keep this draft');
+    assert.equal(await remote.locator('.input-thumb').count(),1);
+    assert.equal(submissions.length,1);
+    const sent=remote.waitForResponse(response=>response.url().endsWith(endpoint)&&response.ok());
+    await box.press('Enter');
+    await sent;
+    assert.equal(submissions.length,2);
+    assert.deepEqual(submissions[1].images,submissions[0].images);
+    assert.equal(submissions[1].message,'keep this draft');
+    await remote.close();
+  }
+  console.log('PASS: relay offline draft restoration and manual resend');
   assert.deepEqual(errors,[]);
   console.log('PASS: image previews, large clipboard upload, localized 413, rejected vision input and draft retry');
 } finally {
