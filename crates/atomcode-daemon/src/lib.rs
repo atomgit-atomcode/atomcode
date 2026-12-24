@@ -1166,6 +1166,9 @@ pub struct MessageInfo {
     /// Stable original user-event identity, present only for verified native projections.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_seq: Option<u64>,
+    /// Verified user event's turn. Never inferred from message offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_spec_pinned: bool,
     pub role: String,
@@ -1314,6 +1317,7 @@ impl MessageInfo {
         }
         Self {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: role.into(),
             content,
@@ -3833,7 +3837,12 @@ fn snapshot_message_timestamp(
     message: &atomcode_kernel::message::Message,
     index: usize,
     turn_timestamps: &TurnTimestamps,
+    source_turn: Option<u64>,
 ) -> Option<u64> {
+    // Runtime positions may include a system prefix omitted on replay.
+    if let Some(turn) = source_turn {
+        return turn_timestamps.get(&turn)?.started_at;
+    }
     let direct_turn_id = message
         .meta
         .as_ref()
@@ -3890,7 +3899,8 @@ pub(crate) fn attach_snapshot_message_timestamps(
         .zip(snapshot.messages.iter())
         .enumerate()
     {
-        info.created_at = snapshot_message_timestamp(meta, message, index, turn_timestamps);
+        info.created_at =
+            snapshot_message_timestamp(meta, message, index, turn_timestamps, info.turn_id);
     }
 }
 
@@ -3914,14 +3924,31 @@ fn read_todo_sidecar_for_detail(
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UserSource {
+    seq: u64,
+    turn: u64,
+    pinned: bool,
+}
+
+impl MessageInfo {
+    fn attach_user_source(&mut self, source: Option<UserSource>) {
+        if let Some(source) = source {
+            self.source_seq = Some(source.seq);
+            self.turn_id = Some(source.turn).filter(|id| *id != 0);
+            self.task_spec_pinned = source.pinned;
+        }
+    }
+}
+
 /// Source IDs are derived from one native event projection. A snapshot that is
 /// stale relative to that projection gets no IDs rather than guessed matches.
 pub(crate) fn snapshot_spec_sources(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     working_dir: &std::path::Path,
     id: &str,
-) -> Vec<(Option<u64>, bool)> {
-    let unknown = vec![(None, false); snapshot.messages.len()];
+) -> Vec<Option<UserSource>> {
+    let unknown = vec![None; snapshot.messages.len()];
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let scan = NativeSessionManager::scan_catalog(&root);
@@ -3945,12 +3972,12 @@ pub(crate) fn snapshot_spec_sources(
 fn spec_sources_from_events(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     events: &[atomcode_kernel::session::LoggedEvent],
-) -> Vec<(Option<u64>, bool)> {
+) -> Vec<Option<UserSource>> {
     use atomcode_kernel::{
         message::Role,
         session::{derive_traced, retained_events, retention, Provenance, SessionEvent},
     };
-    let mut result = vec![(None, false); snapshot.messages.len()];
+    let mut result = vec![None; snapshot.messages.len()];
     let projected = derive_traced(events);
     let Some(head) = snapshot.messages.len().checked_sub(projected.len()) else {
         return result;
@@ -3970,14 +3997,21 @@ fn spec_sources_from_events(
     {
         return result;
     }
-    let originals: std::collections::BTreeSet<_> = retained_events(events)
-        .filter_map(|e| matches!(e.event, SessionEvent::UserMessage { .. }).then_some(e.seq))
+    let originals: std::collections::BTreeMap<_, _> = retained_events(events)
+        .filter_map(|e| match e.event {
+            SessionEvent::UserMessage { turn, .. } => Some((e.seq, turn)),
+            _ => None,
+        })
         .collect();
     let pins = retention::active_sources(events);
     for (index, item) in projected.iter().enumerate() {
         if let Provenance::Event(seq) = item.source {
-            if originals.contains(&seq) {
-                result[head + index] = (Some(seq), pins.contains_key(&seq));
+            if let Some(&turn) = originals.get(&seq) {
+                result[head + index] = Some(UserSource {
+                    seq,
+                    turn,
+                    pinned: pins.contains_key(&seq),
+                });
             }
         }
     }
@@ -4009,7 +4043,7 @@ fn merge_catalog_session_messages_for_display(
         Some(manager) => manager
             .load_events(&session.meta.id)
             .map(|events| spec_sources_from_events(&session.snapshot, &events))
-            .unwrap_or_else(|_| vec![(None, false); session.snapshot.messages.len()]),
+            .unwrap_or_else(|_| vec![None; session.snapshot.messages.len()]),
         None => snapshot_spec_sources(
             &session.snapshot,
             std::path::Path::new(&session.meta.working_dir),
@@ -4053,6 +4087,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -4098,9 +4133,14 @@ fn merge_catalog_session_messages_for_display(
             {
                 result.images = images.clone();
             }
-            (info.source_seq, info.task_spec_pinned) = spec_sources[index];
-            info.created_at =
-                snapshot_message_timestamp(&session.meta, message, index, turn_timestamps);
+            info.attach_user_source(spec_sources[index]);
+            info.created_at = snapshot_message_timestamp(
+                &session.meta,
+                message,
+                index,
+                turn_timestamps,
+                info.turn_id,
+            );
             attach_native_display_images(
                 &mut info,
                 &display_manager,
@@ -4120,6 +4160,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -10696,14 +10737,26 @@ mod tests {
             },
         );
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "ambiguous open turns must not manufacture a start clock"
         );
         running.remove(&3);
         session.meta.turn_stats[0].position_valid = false;
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "a rewritten positional prefix is not a reliable clock boundary"
         );
@@ -14911,6 +14964,7 @@ done
         fn msg(role: &str, images: Option<Vec<ImageData>>) -> MessageInfo {
             MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: role.into(),
                 content: String::new(),
@@ -15895,6 +15949,63 @@ mod task_spec_source_tests {
     use super::*;
     use atomcode_kernel::session::{retention, InjectionOrigin, LoggedEvent, SessionEvent};
     #[test]
+    fn restored_user_turn_takes_precedence_over_shifted_runtime_positions() {
+        use atomcode_capabilities::session::{SessionMeta, TurnStat};
+        use atomcode_kernel::message::SessionSnapshot;
+        let events = [8, 9].map(|turn| LoggedEvent {
+            seq: turn * 10,
+            at: turn * 1000,
+            event: SessionEvent::UserMessage {
+                turn,
+                text: "continue".into(),
+                images: vec![],
+            },
+        });
+        let snapshot =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&events));
+        let mut meta = SessionMeta::new("shifted", "/project", 1);
+        // The runtime had an extra system message, so offset 1 looks like turn 8.
+        meta.turn_stats.push(TurnStat {
+            turn_id: 8,
+            after_message: 2,
+            position_valid: true,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 1,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1000,
+            model_usage: Vec::new(),
+        });
+        let times = TurnTimestamps::from([8, 9].map(|turn| {
+            (
+                turn,
+                TurnTimestamp {
+                    started_at: Some(turn * 1000),
+                    completed_at: Some(turn * 1000 + 500),
+                },
+            )
+        }));
+        let mut messages: Vec<_> = snapshot
+            .messages
+            .iter()
+            .map(MessageInfo::from_kernel)
+            .collect();
+        for (message, source) in messages
+            .iter_mut()
+            .zip(spec_sources_from_events(&snapshot, &events))
+        {
+            message.attach_user_source(source);
+        }
+        attach_snapshot_message_timestamps(&mut messages, &snapshot, &meta, &times);
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(wire[0]["turn_id"], 8);
+        assert_eq!(wire[1]["turn_id"], 9);
+        assert_eq!(wire[1]["created_at"], 9000);
+    }
+
+    #[test]
     fn source_buttons_use_native_event_ids_even_when_user_text_is_identical() {
         let text = "identical original text";
         let event = |seq, event| LoggedEvent { seq, at: 0, event };
@@ -15943,10 +16054,18 @@ mod task_spec_source_tests {
         assert_eq!(
             spec_sources_from_events(&snapshot, &events),
             vec![
-                (None, false),
-                (Some(1), false),
-                (None, false),
-                (Some(3), true)
+                None,
+                Some(UserSource {
+                    seq: 1,
+                    turn: 1,
+                    pinned: false
+                }),
+                None,
+                Some(UserSource {
+                    seq: 3,
+                    turn: 2,
+                    pinned: true
+                })
             ]
         );
         snapshot
@@ -15957,7 +16076,7 @@ mod task_spec_source_tests {
         assert!(
             spec_sources_from_events(&snapshot, &events)
                 .iter()
-                .all(|(seq, _)| seq.is_none()),
+                .all(Option::is_none),
             "a stale projection must not guess identities from individual matching texts"
         );
     }

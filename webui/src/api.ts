@@ -499,6 +499,8 @@ export interface ToolResultInfo {
 }
 
 export interface SessionMessage {
+  /** Original user turn from the verified event-log projection. */
+  turn_id?: number;
   source_seq?: number;
   task_spec_pinned?: boolean;
   role: 'system' | 'user' | 'assistant' | 'tool';

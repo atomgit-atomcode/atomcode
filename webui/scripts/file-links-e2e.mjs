@@ -91,6 +91,31 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 const emit=event=>{for(const client of clients)client.write(`data: ${JSON.stringify(event)}\n\n`);};
 try {
+ // Restored prompts can carry a previous turn's timestamp when a system
+ // message counted by the runtime is absent from the on-disk projection.
+ {
+  const page=await browser.newPage();
+  await page.addInitScript(()=>localStorage.setItem('atomcode.lang','en'));
+  const saved=full.splice(0,full.length,...[8,9].flatMap(turn=>[
+    {role:'user',content:'Continue',source_seq:turn*10,turn_id:turn,created_at:8000},
+    {role:'assistant',content:'Reply '+turn,created_at:turn*1000+500},
+  ]));
+  await page.route('**/transcript?summary=true',route=>route.fulfill({json:{session_id:id,turns:[8,9].map(turn=>({
+    turn_id:turn,started_at:turn*1000,user:'Continue',assistant:'Reply '+turn,undone:false,
+    file_changes:{status:'measured',files:Array.from({length:turn===8?21:6},(_,i)=>({
+      path:'turn-'+turn+'-'+i+'.txt',additions:1,deletions:0,binary:false,
+    }))},
+  }))}}));
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?sync=1&session='+id);
+  const cards=page.locator('.turn-artifacts');
+  await cards.nth(1).waitFor({timeout:8000});
+  assert.match(await cards.nth(0).innerText(),/Files modified this turn: 21/);
+  assert.match(await cards.nth(1).innerText(),/Files modified this turn: 6/);
+  assert.match(await cards.nth(1).innerText(),/turn-9-0\.txt/);
+  await page.close();
+  full.splice(0,full.length,...saved);
+  console.log('PASS: restored prompts bind file cards by log turn even with a stale timestamp');
+ }
  for(const width of [1200,390]){
   const page=await browser.newPage({viewport:{width,height:900}}), errors=[];
   page.on('pageerror',error=>errors.push(error.message));

@@ -2059,6 +2059,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         loaded.push({
           role: 'user',
           sourceSeq: msg.source_seq,
+          turnId: msg.turn_id,
           specPinned: msg.task_spec_pinned,
           parts: [{ kind: 'text', text: displayUser.text }],
           images: displayUser.images,

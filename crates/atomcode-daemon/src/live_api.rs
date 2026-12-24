@@ -2124,7 +2124,7 @@ pub(crate) async fn live_stream(
             .ok()
             .map(|events| crate::tool_images::from_events(&join.snapshot, &events))
             .unwrap_or_default();
-        for (index, ((info, (seq, pinned)), raw)) in snapshot_messages
+        for (index, ((info, source), raw)) in snapshot_messages
             .iter_mut()
             .zip(sources)
             .zip(&join.snapshot.messages)
@@ -2135,8 +2135,7 @@ pub(crate) async fn live_stream(
             {
                 result.images = images.clone();
             }
-            info.source_seq = seq;
-            info.task_spec_pinned = pinned;
+            info.attach_user_source(source);
             crate::attach_native_display_images(
                 info,
                 &display_manager,
@@ -4481,6 +4480,7 @@ mod tests {
     fn missing_user_msg() -> crate::MessageInfo {
         crate::MessageInfo {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: "user".into(),
             content: "识别一下".into(),
