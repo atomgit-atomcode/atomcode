@@ -1104,7 +1104,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · 本会话全文 ──".into(),
         Msg::RawBottom => "── 以上是本会话全文:可用终端自己的拖选、滚动、搜索 · 按任意键回到 atomcode ──".into(),
         Msg::MouseHandedBack => "鼠标已交还终端 · ctrl+g 收回 · /raw 跨屏选 · 滚轮滚动 · ↑↓/ctrl+p/n 历史 · ctrl+t 展开 · ctrl+o 思考".into(),
-        Msg::MouseDisabledByTmux => "tmux 鼠标未开 · 运行 tmux set -g mouse on 后重启 AtomCode · 以免滚动翻出旧消息".into(),
+        Msg::MouseDisabledByTmux => "tmux 鼠标未开 · 运行 tmux set -g mouse on 即可用滚轮 · 多窗格时不自动接管，滚动可能翻出旧消息".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ 滚动对话 · Ctrl+P / Ctrl+N 翻历史 · Ctrl+R 搜索\n终端保留鼠标，可直接拖选 · Ctrl+G 收回".into(),
         Msg::MouseUnreportedAtStart => "输入历史：Ctrl+P 上一条 · Ctrl+N 下一条 · Ctrl+R 搜索\n/keys 查看全部快捷键 · 终端保留鼠标，可直接拖选".into(),
         Msg::MouseUnreported => "这个终端不上报鼠标,鼠标留给终端 · 直接拖选 · 滚轮翻页 · Ctrl+P/N 翻输入历史".into(),

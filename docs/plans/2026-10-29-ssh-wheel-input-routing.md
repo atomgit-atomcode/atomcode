@@ -61,3 +61,11 @@ real Terminal setter now uses the same effective reporting/tmux gate. The
 1860-case TUI suite passed after that fix; an additional isolated-process test
 constructs the real Terminal without a tty, refreshes its settings under a
 disabled launch policy and verifies capture stays off. That test also passed.
+
+Update for v5.3.2: tmux mouse=off no longer keeps the mouse from AtomCode by
+itself. tmux passes reports to a pane that asks for them even then, so AtomCode
+takes the mouse while its pane is the only one showing (one pane, or zoomed) and
+leaves it to the terminal beside other panes, where taking it would stop plain
+drag selection in the neighbours. The answer is asked for again every two seconds
+and on resize or focus changes, not once per launch. This differs from Codex on
+purpose, which leaves the mouse alone under any tmux mouse=off.

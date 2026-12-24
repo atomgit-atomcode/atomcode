@@ -224,6 +224,13 @@ pub trait Surface: Send + Sync {
         false
     }
 
+    /// Whether it is allowed to be ours may have changed
+    /// ([`crate::caps::mouse_reported`]): give it up, or take it if that is
+    /// what was last asked for. Returns whether it changed hands.
+    fn recheck_mouse(&self) -> bool {
+        false
+    }
+
     /// Ask for the pointer's *free* motion — the pointer crossing cells with
     /// nothing held — or stop asking for it.
     ///
@@ -475,6 +482,8 @@ pub struct Headless {
     /// exactly the way the terminal's is, so a test cannot pass on a pair of
     /// flags that the terminal would never have been put into.
     grab: std::sync::atomic::AtomicBool,
+    /// Whether the mouse was last asked for, allowed or not.
+    wanted: std::sync::atomic::AtomicBool,
     hover: std::sync::atomic::AtomicBool,
     /// Which setting of the mouse tracker this surface last said it was in.
     state: std::sync::atomic::AtomicU8,
@@ -505,6 +514,7 @@ impl Headless {
             title: Mutex::new(None),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
+            wanted: std::sync::atomic::AtomicBool::new(true),
             hover: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::atomic::AtomicU8::new(pointer_state(crate::ansi::Pointer::Buttons)),
             escapes: Mutex::new(Vec::new()),
@@ -801,7 +811,8 @@ impl Surface for Headless {
     fn set_mouse(&self, on: bool) {
         use std::sync::atomic::Ordering;
         // Settings updates and explicit toggles share the same effective gate:
-        // a confirmed tmux mouse=off must not be bypassed by a later refresh.
+        // what tmux keeps from us must not be bypassed by a later refresh.
+        self.wanted.store(on, Ordering::SeqCst);
         let on = on && crate::caps::mouse_reported();
         if self.grab.swap(on, Ordering::SeqCst) == on {
             return;
@@ -815,6 +826,11 @@ impl Surface for Headless {
     }
     fn mouse(&self) -> bool {
         self.grab.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn recheck_mouse(&self) -> bool {
+        let before = self.mouse();
+        self.set_mouse(self.wanted.load(std::sync::atomic::Ordering::SeqCst));
+        self.mouse() != before
     }
     fn set_motion(&self, on: bool) {
         use std::sync::atomic::Ordering;
@@ -873,6 +889,8 @@ pub struct Terminal {
     state: std::sync::atomic::AtomicU8,
     /// Whether the pointer is ours at all.
     grab: std::sync::atomic::AtomicBool,
+    /// Whether the mouse was last asked for, allowed or not.
+    wanted: std::sync::atomic::AtomicBool,
     /// Whether the thing that follows the pointer asked for free motion.
     hover: std::sync::atomic::AtomicBool,
     caps: crate::caps::Caps,
@@ -1321,10 +1339,8 @@ impl Terminal {
         // used to keep the *asked-for* value while the terminal was told off,
         // so the first re-statement took the mouse back and selection died.
         let link_terminal = link_pointer::detect();
-        let (_, mouse) = starting_pointer(
-            mouse && crate::caps::take_mouse_at_start(),
-            crate::caps::mouse_reported(),
-        );
+        let wanted = mouse && crate::caps::take_mouse_at_start();
+        let (_, mouse) = starting_pointer(wanted, crate::caps::mouse_reported());
         let pointer = ansi::Pointer::from_intents(
             mouse,
             link_terminal != link_pointer::TerminalKind::Unsupported,
@@ -1365,6 +1381,7 @@ impl Terminal {
             raw: true,
             state: std::sync::atomic::AtomicU8::new(pointer_state(pointer)),
             grab: std::sync::atomic::AtomicBool::new(mouse),
+            wanted: std::sync::atomic::AtomicBool::new(wanted),
             hover: std::sync::atomic::AtomicBool::new(false),
             caps,
             painted: LastPainted::default(),
@@ -2824,6 +2841,7 @@ impl Surface for Terminal {
         use std::sync::atomic::Ordering;
         // Apply the same capability/tmux gate as startup and explicit Ctrl+G,
         // including settings refreshes that call the surface directly.
+        self.wanted.store(on, Ordering::SeqCst);
         let on = on && crate::caps::mouse_reported();
         if self.grab.swap(on, Ordering::SeqCst) == on {
             return;
@@ -2843,6 +2861,11 @@ impl Surface for Terminal {
     }
     fn mouse(&self) -> bool {
         self.grab.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn recheck_mouse(&self) -> bool {
+        let before = self.mouse();
+        self.set_mouse(self.wanted.load(std::sync::atomic::Ordering::SeqCst));
+        self.mouse() != before
     }
     /// Turn free motion on or off.
     ///
@@ -3629,6 +3652,7 @@ mod tests {
             raw: false,
             state: std::sync::atomic::AtomicU8::new(pointer_state(ansi::Pointer::Terminal)),
             grab: std::sync::atomic::AtomicBool::new(false),
+            wanted: std::sync::atomic::AtomicBool::new(false),
             hover: std::sync::atomic::AtomicBool::new(false),
             caps: crate::caps::Caps::default(),
             painted: LastPainted::default(),

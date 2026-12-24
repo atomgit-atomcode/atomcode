@@ -1029,7 +1029,8 @@ pub struct UiConfig {
     /// events too, so a wheel cannot be confused with input-history arrows.
     /// Explicit PuTTY/browser terminals prefer native selection at startup;
     /// ATOMCODE_MOUSE=1 opts in there when enabled here. Ctrl+G toggles it live.
-    /// A confirmed tmux mouse=off disables capture until this process restarts.
+    /// In a tmux with `mouse off` it is taken while AtomCode's pane is the only
+    /// one showing, and left to the terminal beside other panes.
     #[serde(default = "default_mouse")]
     pub mouse: bool,
     /// Conversation scrollbar visibility in the full-screen UI; read at startup.

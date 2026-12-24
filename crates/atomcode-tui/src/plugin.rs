@@ -1629,6 +1629,8 @@ pub(crate) struct SwitchResult {
 }
 
 enum Wake {
+    /// tmux was asked again whether the mouse may be ours.
+    TmuxMouse,
     ResumeList {
         request: u64,
         session: String,
@@ -2396,7 +2398,7 @@ impl UserInterface for Tui {
             .and_then(|notices| notices.welcome_note.clone());
         let launcher_note_pending = welcome_note.is_some();
         let native_mouse_notice = (!self.surface.mouse()).then(|| {
-            t(if crate::tmux_mouse::disabled() {
+            t(if crate::tmux_mouse::left_to_terminal() {
                 Msg::MouseDisabledByTmux
             } else if !crate::caps::mouse_reported() {
                 Msg::MouseUnreportedAtStart
@@ -2468,6 +2470,30 @@ impl UserInterface for Tui {
         // its opening prefix when the model becomes known; later pages always
         // go below that prefix, independent of event arrival order.
         let mut owes_opening = true;
+        // Panes are split and closed, and `mouse` flipped, while we run. A
+        // split also resizes this pane, which asks at once: the drag that
+        // selects in the new pane should not have to wait for the next beat.
+        let ask_tmux = Arc::new(tokio::sync::Notify::new());
+        if crate::tmux_mouse::inside() {
+            let (wake, ask) = (wake_tx.clone(), ask_tmux.clone());
+            let mut known = crate::tmux_mouse::left_to_terminal();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(TMUX_MOUSE_EVERY) => {}
+                        _ = ask.notified() => {}
+                    }
+                    let Ok(left) = tokio::task::spawn_blocking(crate::tmux_mouse::refresh).await
+                    else {
+                        break;
+                    };
+                    let changed = std::mem::replace(&mut known, left) != left;
+                    if wake.is_closed() || (changed && wake.send(Wake::TmuxMouse).is_err()) {
+                        break;
+                    }
+                }
+            });
+        }
         let mut setup_opening: Option<crate::module::Opening> = None;
 
         // Input comes from the surface when it has its own — that is what a
@@ -2922,6 +2948,9 @@ impl UserInterface for Tui {
                 }
                 other => (other, None, None),
             };
+            if matches!(woke, Wake::Input(Input::Resize(..) | Input::Focus(_))) {
+                ask_tmux.notify_one();
+            }
             if matches!(woke, Wake::EdgeScroll) {
                 edge_due = None;
             }
@@ -3337,6 +3366,19 @@ impl UserInterface for Tui {
                     stale = true;
                 }
                 Wake::PullBgQuestion => self.pour_bg_question(),
+                Wake::TmuxMouse => {
+                    if self.surface.recheck_mouse() {
+                        let why = if self.surface.mouse() {
+                            Msg::MouseTaken
+                        } else {
+                            self.end_drags();
+                            Msg::MouseDisabledByTmux
+                        };
+                        self.host
+                            .say_for(t(why).into_owned(), false, MOUSE_NOTICE_MS);
+                        stale = true;
+                    }
+                }
                 Wake::Tick => {
                     {
                         let mut m = self.host.moment.write().expect("moment poisoned");
@@ -4787,6 +4829,15 @@ impl Tui {
             }
             _ => false,
         }
+    }
+
+    /// The mouse was handed back: the release of a drag under way will never be
+    /// reported, so what waits for it stops here. A selection stays.
+    fn end_drags(&self) {
+        *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.edge_scroll = None;
+        m.scrollbar_dragging = false;
     }
 
     /// Carry a conversation selection's head to the pointer, scrolling the
@@ -10872,7 +10923,7 @@ impl Tui {
                 // Nothing to take on a terminal that reports no mouse: taking it
                 // would only stop the terminal's own selection.
                 if !self.surface.mouse() && !crate::caps::mouse_reported() {
-                    let why = if crate::tmux_mouse::disabled() {
+                    let why = if crate::tmux_mouse::left_to_terminal() {
                         Msg::MouseDisabledByTmux
                     } else {
                         Msg::MouseUnreported
@@ -10883,6 +10934,9 @@ impl Tui {
                 }
                 let on = !self.surface.mouse();
                 self.surface.set_mouse(on);
+                if !on {
+                    self.end_drags();
+                }
                 let text = if on {
                     t(Msg::MouseTaken).into_owned()
                 } else if single_arrow_scroll_enabled() {
@@ -13643,6 +13697,8 @@ const EDGE_SCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(
 /// How long the mouse notices stay on the tip row: long enough to read the
 /// keys in them, short enough that they are gone before they are furniture.
 const MOUSE_NOTICE_MS: u64 = 5_000;
+/// How often tmux is asked again whether the mouse may be ours.
+const TMUX_MOUSE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 // ---- the rows -----------------------------------------------------------
 

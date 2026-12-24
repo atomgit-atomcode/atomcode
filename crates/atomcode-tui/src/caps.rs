@@ -349,16 +349,14 @@ pub fn cell_background_for(
 /// `[ui] mouse = true` as well, since that defaults off on HarmonyOS
 /// (`atomcode_config::config::default_mouse`).
 ///
-/// A confirmed tmux mouse=off also keeps capture disabled for this launch.
-/// Read once and kept — a launch-time environment variable, and this is asked
-/// per arrow burst, not once per screen.
+/// A tmux with its mouse off keeps it from us too while other panes are beside
+/// ours ([`crate::tmux_mouse`]); that part can change while we run.
 pub fn mouse_reported() -> bool {
-    static REPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REPORTED.get_or_init(|| wheel_may_send_arrows() && !crate::tmux_mouse::disabled())
+    wheel_may_send_arrows() && !crate::tmux_mouse::left_to_terminal()
 }
 
 /// Whether a burst of arrows can be this terminal's wheel, the mouse being the
-/// terminal's. Not [`mouse_reported`]: tmux with `mouse off` keeps the mouse
+/// terminal's. Not [`mouse_reported`]: tmux with `mouse off` can keep the mouse
 /// from us, but the terminal around it still turns its wheel into arrows and
 /// tmux passes them on.
 pub(crate) fn wheel_may_send_arrows() -> bool {

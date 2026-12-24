@@ -24,6 +24,12 @@ For whoever edits this file; this block is never shown.
 - Compiled into the binary; rebuild to see a change.
 -->
 
+## v5.3.2
+
+### Changes
+
+- **The wheel works in tmux without any setup**: with tmux's mouse off, AtomCode now takes the mouse while its pane is the only one showing in the window (or is zoomed), so the wheel scrolls the conversation instead of recalling old input. Beside other panes the mouse is still left to the terminal, so text there can be selected by dragging. It switches by itself when panes are split or closed or tmux's mouse setting changes, with no restart. `Ctrl+G`, `--no-mouse` and `[ui] mouse = false` work as before.
+
 ## v5.3.1 (2026-12-24)
 
 ### Overview

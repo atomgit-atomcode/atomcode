@@ -11238,18 +11238,18 @@ async fn the_wheel_as_arrows_scrolls_while_the_mouse_is_handed_back() {
     let _ = task.await;
 }
 
-/// tmux with `mouse off` keeps the mouse from the app, but the terminal around
-/// it still sends its wheel as arrows: a burst scrolls the conversation there
+/// tmux with `mouse off` keeps the mouse from the app beside other panes, but
+/// the terminal around it still sends its wheel as arrows: a burst scrolls the conversation there
 /// too, and a lone ↑ is still the key that recalls.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
-    // A child, because tmux's answer is asked for once per process.
+    // A child, for a tmux of its own.
     if std::env::var_os(IN_TMUX).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = scratch("tmux-mouse-off");
         let tmux = bin.join("tmux");
-        std::fs::write(&tmux, "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::write(&tmux, "#!/bin/sh\necho 0 2\n").unwrap();
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path =
@@ -11282,7 +11282,7 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     let task = s.open().await;
     // The start says how to turn it on, whole on an 80-column screen: under the
     // welcome, and on the one-line tip row.
-    let how = "运行 tmux set -g mouse on 后重启 AtomCode";
+    let how = "运行 tmux set -g mouse on 即可用滚轮";
     until(&s, how).await;
     assert_eq!(s.screen().matches(how).count(), 2, "{}", s.screen());
     s.term.type_line("REMEMBERED-PROMPT");
@@ -11310,6 +11310,117 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     s.term.press(KeyPress::plain(Key::Up));
     s.quiet().await;
     assert!(recalled(&s), "{}", s.screen());
+    task.abort();
+    let _ = task.await;
+}
+
+/// With tmux's mouse off the app takes the mouse while it is alone in its
+/// window, gives it up when a pane is split off beside it, and takes it again
+/// once it may — unless the person gave it up themselves.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mouse_follows_the_panes_of_a_tmux_with_its_mouse_off() {
+    let Some(bin) = std::env::var_os("ATOMCODE_TEST_TMUX_ANSWER") else {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = scratch("tmux-panes");
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\ncat \"${0%/*}/answer\"\n").unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join("answer"), "0 1\n").unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_mouse_follows_the_panes_of_a_tmux_with_its_mouse_off",
+                "--nocapture",
+            ])
+            .env(IN_TMUX, "1")
+            .env("ATOMCODE_TEST_TMUX_ANSWER", &bin)
+            .env("PATH", path)
+            .env("TMUX", "/nowhere,1,0")
+            .env("TMUX_PANE", "%0")
+            .env_remove("ATOMCODE_MOUSE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let answer = |text: &str| {
+        // Replaced whole, so a question asked meanwhile never reads half.
+        let bin = std::path::Path::new(&bin);
+        std::fs::write(bin.join("next"), text).unwrap();
+        std::fs::rename(bin.join("next"), bin.join("answer")).unwrap();
+    };
+    async fn becomes(s: &Session, ours: bool) {
+        for _ in 0..200 {
+            if s.term.mouse() == ours {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("mouse ours should become {ours}:\n{}", s.screen());
+    }
+    let dir = scratch("tmux-panes-follow");
+    let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
+    let task = s.open().await;
+    assert!(s.term.mouse(), "alone in the window");
+    assert!(!s.screen().contains("tmux 鼠标未开"), "{}", s.screen());
+
+    answer("0 2\n");
+    becomes(&s, false).await;
+    until(&s, "tmux 鼠标未开").await;
+    answer("0 1\n");
+    becomes(&s, true).await;
+    answer("0 2\n");
+    becomes(&s, false).await;
+    answer("1 2\n");
+    becomes(&s, true).await;
+
+    // Given up in the middle of a drag held at the edge, whose release will
+    // never be reported: the conversation stops scrolling.
+    s.term.type_line("count to sixty");
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    use atomcode_tui::surface::Click;
+    let stream = s.term.last().unwrap().part("stream").unwrap().rect;
+    s.term
+        .pointer(Click::Press, stream.x + 2, stream.bottom() - 4);
+    s.term.pointer(Click::Drag, stream.x, stream.y);
+    answer("0 2\n");
+    s.term.focus(true);
+    becomes(&s, false).await;
+    let shown = || -> Vec<String> {
+        let screen = s.screen();
+        screen
+            .lines()
+            .filter(|line| line.contains("LINE-"))
+            .map(String::from)
+            .collect()
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let stopped = shown();
+    assert!(!stopped.is_empty() && !stopped.iter().any(|line| line.contains("LINE-01")));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(shown(), stopped);
+    answer("0 1\n");
+    becomes(&s, true).await;
+
+    // Given up by hand, it stays given up whatever tmux does.
+    s.term.press(KeyPress::ctrl('g'));
+    becomes(&s, false).await;
+    answer("0 2\n");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    answer("0 1\n");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!s.term.mouse());
     task.abort();
     let _ = task.await;
 }
