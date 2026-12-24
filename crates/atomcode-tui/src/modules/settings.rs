@@ -272,7 +272,8 @@ enum Row {
 #[cfg(test)]
 use chrome::BORDER_COL;
 
-/// The holiday decoration at the head of the Usage page, on a day for one.
+/// The holiday decoration at the head of a page that has one
+/// ([`Tab::festive`]), on a day for one.
 fn festive(moment: &Moment, w: usize) -> Vec<Line> {
     let Some(season) = moment.season() else {
         return Vec::new();
@@ -388,6 +389,10 @@ fn rows_for(
         return rows;
     }
 
+    if panel.tab.festive() {
+        rows.extend(festive.into_iter().map(Row::Festive));
+    }
+
     // The other pages are not the settings list, so the search box goes with
     // them: a filter with nothing to filter would be a box that collects
     // characters and changes nothing.
@@ -396,7 +401,6 @@ fn rows_for(
     // done", which is a question about the past and is read rather than acted
     // on. They were one page until it grew past the panel twice over.
     if panel.tab == Tab::Usage {
-        rows.extend(festive.into_iter().map(Row::Festive));
         rows.push(Row::Blank);
         rows.extend(
             allowance_lines(usage)
@@ -2507,6 +2511,47 @@ mod tests {
             calls_used: used.map(|_| 420),
             call_limit: Some(1000),
         }
+    }
+
+    /// Every page that is read has the decoration, and it plays once for all of
+    /// them: moving between them does not start it again. A click on Stats'
+    /// inner pages still lands on them, under it.
+    #[test]
+    fn the_pages_that_are_read_share_one_decoration_and_the_settings_have_none() {
+        use crate::moment::Timestamp;
+        use crate::settings::Tab;
+        let _locale = crate::i18n::test_lock();
+        let greeting = crate::festive::greeting(crate::festive::Season::NewYear);
+        let mut m = stats_page(crate::settings::UsagePage::default());
+        m.festive_preview = Some(crate::festive::Season::NewYear);
+        m.now = Timestamp::millis(1_000);
+        for (at, tab) in [Tab::Status, Tab::Usage, Tab::Stats]
+            .into_iter()
+            .enumerate()
+        {
+            m.settings_panel.as_mut().unwrap().show(tab);
+            m.now = Timestamp::millis(1_000 + at as u64 * 500);
+            m.settle_festive();
+            assert_eq!(m.festive_since, Some(Timestamp::millis(1_000)), "{tab:?}");
+            let rows = drawn(&m, 80, 60);
+            assert!(rows.iter().any(|row| row.contains(&greeting)), "{tab:?}");
+        }
+        let vp = Viewport::new(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 80,
+                h: 60,
+            },
+            &m,
+        );
+        let pages = geometry(&m, &vp).pages.expect("Stats has inner pages");
+        assert!(drawn(&m, 80, 60)[pages].contains(&crate::settings::StatsPage::Models.label()));
+
+        m.settings_panel.as_mut().unwrap().show(Tab::Config);
+        m.settle_festive();
+        assert!(m.festive_since.is_none());
+        assert!(!drawn(&m, 80, 60).iter().any(|row| row.contains(&greeting)));
     }
 
     /// The holiday decoration heads the page on its dates, and gives way first:

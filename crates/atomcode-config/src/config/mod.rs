@@ -1057,9 +1057,9 @@ pub struct UiConfig {
     /// off keeps the launch quiet, and `/changelog` still answers.
     #[serde(default = "default_true")]
     pub whats_new: bool,
-    /// The holiday decoration on the welcome block and `/usage`: fireworks at
-    /// New Year, lanterns at Spring Festival. Up on its own dates only; off
-    /// keeps the screen plain on those too. Default on.
+    /// The holiday decoration on the welcome block and the panel's Status, Usage
+    /// and Stats pages: fireworks at New Year, lanterns at Spring Festival. Up on
+    /// its own dates only; off keeps the screen plain on those too. Default on.
     #[serde(default = "default_true")]
     pub festive: bool,
     /// After a turn a person was away from, or that ran long, one dim line

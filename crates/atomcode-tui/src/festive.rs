@@ -1,8 +1,9 @@
 //! The holiday decoration: fireworks at New Year, lanterns at Spring Festival.
 //!
-//! Four rows, on the welcome block and at the head of `/usage`, on the dates in
-//! [`WINDOWS`] and nowhere else. It is ornament, so it always gives way: no room
-//! means only the greeting, or nothing, and `[ui] festive = false` turns it off.
+//! Four rows, on the welcome block and at the head of the settings panel's
+//! Status, Usage and Stats pages, on the dates in [`WINDOWS`] and nowhere else.
+//! It is ornament, so it always gives way: no room means only the greeting, or
+//! nothing, and `[ui] festive = false` turns it off.
 //!
 //! What the terminal cannot draw is drawn plainer, never left as boxes:
 //!

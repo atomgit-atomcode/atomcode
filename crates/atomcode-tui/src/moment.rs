@@ -599,7 +599,7 @@ pub struct Moment {
     pub tick: u64,
     /// Click-triggered mascot playback; UI-only, never persisted as a fact.
     pub mascot_started: Option<Timestamp>,
-    /// When the Usage page came up with the holiday decoration on it, for the
+    /// When the panel came up with the holiday decoration on it, for the
     /// decoration's one-time animation ([`Moment::settle_festive`]).
     pub festive_since: Option<Timestamp>,
     /// The decoration asked for by name for this launch (`--festive`), to look
@@ -1293,14 +1293,14 @@ impl Moment {
         crate::festive::season_at(self.unix_ms.filter(|_| on)?)
     }
 
-    /// Start the Usage page's decoration when the page comes up, and forget it
-    /// when the page goes. Read off what is on screen, once a frame, so every
-    /// way onto the page is covered without being named.
+    /// Start the panel's decoration when a page that has one comes up, and forget
+    /// it when the panel leaves those pages. Read off what is on screen, once a
+    /// frame, so every way onto a page is covered without being named.
     pub fn settle_festive(&mut self) {
         let up = self
             .settings_panel
             .as_ref()
-            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage)
+            .is_some_and(|panel| panel.tab.festive())
             && self.season().is_some();
         self.festive_since = up.then(|| self.festive_since.unwrap_or(self.now));
     }

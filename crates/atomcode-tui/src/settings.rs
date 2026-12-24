@@ -498,6 +498,12 @@ impl Tab {
         }
     }
 
+    /// Whether the holiday decoration (`crate::festive`) heads this page: the
+    /// pages that are read. The settings list needs its rows.
+    pub fn festive(self) -> bool {
+        self != Tab::Config
+    }
+
     /// What the tab row says on it.
     ///
     /// English, and the same word the command is: `config` is what a person
