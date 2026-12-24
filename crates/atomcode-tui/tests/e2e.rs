@@ -11247,14 +11247,20 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     // A child, because tmux's answer is asked for once per process.
     if std::env::var_os(IN_TMUX).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
-        let bin = scratch("tmux-mouse-off");
-        let tmux = bin.join("tmux");
+        let bin = tempfile::tempdir().unwrap();
+        let tmux = bin.path().join("tmux");
         std::fs::write(&tmux, "#!/bin/sh\necho 0\n").unwrap();
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // On macOS the first execution of a newly written script can exceed
+        // the real tmux query's 150 ms deadline. Warm up this fixture only.
+        let probe = std::process::Command::new(&tmux).output().unwrap();
+        assert!(probe.status.success(), "{probe:?}");
+        assert_eq!(probe.stdout, b"0\n");
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let path =
-            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
-                .unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -11918,7 +11924,6 @@ async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {
     s.term.type_line("/read");
     until(&s, "Esc 返回").await;
     assert!(s.term.last().unwrap().part("sheet").is_some());
-    until(&s, "READ-OUTPUT-0").await;
     // Where the sheet stands: the first row its header says is on screen.
     let first_row = |screen: &str| -> usize {
         screen
@@ -11927,15 +11932,22 @@ async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {
             .and_then(|rest| rest.trim().split('-').next()?.parse().ok())
             .unwrap_or_else(|| panic!("no reader header:\n{screen}"))
     };
-    let first_page = first_row(&s.screen());
-    s.term.press(KeyPress::ctrl('f'));
-    s.quiet().await;
-    let before_end = s.screen();
-    // A page forward, and not yet at the end. Checked on the header rather than
-    // on a reply row: the welcome block sits above the reply in the sheet, and
-    // its height is not this test's business.
-    assert!(first_row(&before_end) > first_page, "{before_end}");
-    assert!(!before_end.contains("READ-OUTPUT-99"), "{before_end}");
+    let mut page = part_text(&s, "sheet");
+    assert_eq!(first_row(&page), 1, "{page}");
+    // The welcome and cwd can fill the first page. Always exercise Ctrl+F
+    // and require forward progress until we see the beginning of the reply.
+    loop {
+        let from = first_row(&page);
+        let saw_start = page.contains("READ-OUTPUT-0");
+        s.term.press(KeyPress::ctrl('f'));
+        s.quiet().await;
+        page = part_text(&s, "sheet");
+        assert!(first_row(&page) > from, "{page}");
+        assert!(!page.contains("READ-OUTPUT-99"), "{page}");
+        if saw_start || page.contains("READ-OUTPUT-0") {
+            break;
+        }
+    }
     s.term.press(KeyPress::plain(Key::End));
     until(&s, "READ-OUTPUT-99").await;
     s.term.press(KeyPress::plain(Key::Esc));

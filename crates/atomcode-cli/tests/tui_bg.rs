@@ -512,6 +512,22 @@ impl Rig {
         panic!("`{needle}` never came on screen:\n{}", self.term.text());
     }
 
+    /// The tool row can show the question before the runtime is waiting for
+    /// an answer. Only the ask panel signals that the person can reply.
+    async fn until_question(&self, question: &str) {
+        self.until(&format!("ask panel shows `{question}`"), |rig| {
+            rig.term.last().is_some_and(|frame| {
+                frame.part("ask").is_some_and(|panel| {
+                    panel
+                        .lines
+                        .iter()
+                        .any(|line| line.plain().contains(question))
+                })
+            })
+        })
+        .await;
+    }
+
     async fn until_screen_lacks(&self, needle: &str) {
         for _ in 0..400 {
             if !self.term.text().contains(needle) {
@@ -1260,7 +1276,7 @@ async fn resume_history_does_not_move_a_foreground_waiting_for_input() {
     let (rig, history) = a_history_and_fresh_foreground().await;
     let current = rig.client.root();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let result = rig
         .control()
         .call(HostCommand::Resume {
@@ -1271,7 +1287,7 @@ async fn resume_history_does_not_move_a_foreground_waiting_for_input() {
     assert!(matches!(result, Err(HostError::Busy { .. })), "{result:?}");
     assert_eq!(rig.client.root(), current);
     assert!(rig.background().await.is_empty());
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.quit().await;
 }
 
@@ -1389,13 +1405,13 @@ async fn a_question_arriving_during_resume_preparation_keeps_its_foreground() {
     rig.until("A stopped its old turn", |rig| rig.client.root_settled())
         .await;
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.spawn_gate.send(true).unwrap();
     let result = switching.await.unwrap();
     assert!(matches!(result, Err(HostError::Busy { .. })), "{result:?}");
     assert_eq!(rig.client.root(), current);
     assert!(rig.background().await.is_empty());
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.quit().await;
 }
 
@@ -2390,7 +2406,7 @@ async fn a_shared_switch_rejected_by_approval_keeps_the_binding_and_task() {
     let target = rig.background().await[0].session.clone();
     share(&rig).await;
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let _ = shared_question_id().await;
     let old = atomcode_daemon::native_live::binding().unwrap();
     let refused = atomcode_daemon::native_live::resume_or_fork_session(target.clone()).await;
@@ -2412,7 +2428,7 @@ async fn answering_in_webui_releases_the_switch_guard_before_the_turn_finishes()
     let target = rig.background().await[0].session.clone();
     share(&rig).await;
     rig.term.type_line("ask me slow");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let id = shared_question_id().await;
     atomcode_daemon::native_live::respond_confirmed(id, serde_json::Value::Null)
         .await
@@ -2757,9 +2773,8 @@ async fn a_question_asked_in_the_background_is_asked_again_on_return() {
         rig.client.root() == asking
     })
     .await;
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     // Enter takes the first option — only if the question is really up.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     rig.term.press(KeyPress::plain(Key::Enter));
     rig.until("the answered turn goes on to the model", |rig| {
         rig.script.count.load(Ordering::SeqCst) > before
@@ -2839,7 +2854,7 @@ async fn bg_is_refused_while_a_question_waits() {
     let rig = Rig::new().await;
     let first = rig.client.root();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let refused = rig
         .control()
         .call(HostCommand::Background {
@@ -2867,7 +2882,7 @@ async fn foreground_is_refused_while_the_current_session_waits_for_an_answer() {
     .await;
     let target = rig.background().await[0].session.clone();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let result = rig
         .control()
         .call(HostCommand::Foreground {
@@ -3004,8 +3019,7 @@ async fn a_background_session_waiting_for_an_answer_is_told_on_the_foreground() 
 
     let before = rig.script.count.load(Ordering::SeqCst);
     rig.term.type_line("/bg 1");
-    rig.until_screen("Which one?").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.until_question("Which one?").await;
     rig.term.press(KeyPress::plain(Key::Enter));
     rig.until("answered", |rig| {
         rig.script.count.load(Ordering::SeqCst) > before
@@ -3405,7 +3419,7 @@ async fn a_background_batch_comes_out_as_a_batch() {
     .await;
     // 批是一块面板、一页一条：第一条在屏幕上就说明它整批都提上来了
     // （只提第一条的话，`batch_for` 根本不会被走到）。
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
 }
 
 /// **在前台回答后台的问询，答案真的到了那个会话**：它接着跑，人没有离开自己那段对话。
@@ -3425,7 +3439,7 @@ async fn answering_it_from_the_foreground_sends_the_answer_to_that_session() {
     let title = rig.background().await[0].title.clone().unwrap_or_default();
 
     // 它在当前这块屏上等着 —— 不用 /bg 切过去。
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.until_screen(&t(Msg::BgAsker {
         slot: 1,
         title: &title,
@@ -3468,7 +3482,7 @@ async fn a_dropped_background_question_is_withdrawn_not_refused() {
     })
     .await;
     let target = rig.background().await[0].session.clone();
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
 
     // 问询面板亮着,键会被它吃掉——直接调宿主命令,而不是把 `/bg drop 1` 打进输入框。
     rig.control()
