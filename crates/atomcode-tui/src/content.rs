@@ -3715,8 +3715,17 @@ impl FileTotals {
         observation: atomcode_capabilities::session::events::TurnFiles,
     ) -> Self {
         use atomcode_capabilities::session::events::TurnFiles;
-        let TurnFiles::Measured { files } = observation else {
-            return Self::Unavailable;
+        let files = match observation {
+            TurnFiles::Measured { files } => files,
+            TurnFiles::Summarized(totals) => {
+                return Self::Measured {
+                    count: totals.count,
+                    added: totals.additions,
+                    removed: totals.deletions,
+                    binary: totals.binary,
+                }
+            }
+            TurnFiles::Unavailable => return Self::Unavailable,
         };
         let (added, removed) = files
             .iter()

@@ -283,7 +283,7 @@ pub struct RewindTotals {
 }
 
 impl RewindTotals {
-    fn from_files(files: &[FileChangeSummary]) -> Self {
+    pub(super) fn from_files(files: &[FileChangeSummary]) -> Self {
         let mut totals = Self {
             count: files.len(),
             additions: 0,

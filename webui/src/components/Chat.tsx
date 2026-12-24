@@ -6157,7 +6157,12 @@ function AssistantMessageView({
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
   const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
-  const filesUnavailable = isLastInTurn && !streaming && fileChanges?.status === 'unavailable';
+  const filesNote = !isLastInTurn || streaming ? null
+    : fileChanges?.status === 'unavailable' ? t('chat.filesUnavailable')
+    : fileChanges?.status === 'summarized' ? t('chat.filesSummarized', {
+      count: fileChanges.count, added: fileChanges.additions, removed: fileChanges.deletions, binary: fileChanges.binary,
+    })
+    : null;
   const sources = isLastInTurn && !streaming && !isError && webSources
     ? visibleWebSources(webSources, text)
     : [];
@@ -6219,7 +6224,7 @@ function AssistantMessageView({
   const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
     ? groups.hidden.has(part.tool.id) : part.kind === 'text' && !part.text.trim());
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesUnavailable && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
@@ -6260,7 +6265,7 @@ function AssistantMessageView({
           </ul>
         </section>
       )}
-      {filesUnavailable && <div class="tool-progress">{t('chat.filesUnavailable')}</div>}
+      {filesNote && <div class="tool-progress">{filesNote}</div>}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}

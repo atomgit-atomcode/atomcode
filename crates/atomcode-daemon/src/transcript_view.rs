@@ -434,6 +434,14 @@ mod tests {
                         binary: false,
                     }],
                 },
+                100 => {
+                    TurnFiles::Summarized(atomcode_capabilities::session::rewind::RewindTotals {
+                        count: 25000,
+                        additions: 7,
+                        deletions: 6,
+                        binary: 5,
+                    })
+                }
                 101 => TurnFiles::Unavailable,
                 _ => TurnFiles::Measured { files: Vec::new() },
             };
@@ -465,6 +473,13 @@ mod tests {
         let wire = serde_json::to_value(turns).unwrap();
         assert_eq!(wire[0]["file_changes"]["files"][0]["path"], "real.txt");
         assert_eq!(wire[1]["file_changes"]["files"], serde_json::json!([]));
+        assert_eq!(
+            wire[99]["file_changes"],
+            serde_json::json!({
+                "status": "summarized", "count": 25000,
+                "additions": 7, "deletions": 6, "binary": 5
+            })
+        );
         assert_eq!(wire[100]["file_changes"]["status"], "unavailable");
         let detail = load(&manager, id, &[1], None, true, true).unwrap();
         assert_eq!(

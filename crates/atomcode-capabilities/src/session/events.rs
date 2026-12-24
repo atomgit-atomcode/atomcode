@@ -44,22 +44,31 @@ pub enum TurnFiles {
     Measured {
         files: Vec<super::FileChangeSummary>,
     },
+    /// Measured, but the list was too long to keep in the log.
+    Summarized(super::rewind::RewindTotals),
     Unavailable,
 }
+
+/// The largest file list one turn may leave in the log, roughly 2,500 paths.
+/// The log is append-only and capped, so a repository that tracks its build
+/// output would otherwise spend megabytes of it on every turn.
+const MAX_TURN_FILES_BYTES: usize = 256 * 1024;
 
 impl TurnFiles {
     const NS: &'static str = "atomcode.workspace";
     const KIND: &'static str = "turn.files.v1";
 
     pub fn into_event(self, session: &str, turn: u64) -> SessionEvent {
-        // Never let an unusually large checkout make an event unreadable.
-        let data = if serde_json::to_vec(&self)
-            .is_ok_and(|bytes| bytes.len() <= MAX_JSONL_LINE_BYTES / 2)
-        {
-            serde_json::json!(self)
-        } else {
-            serde_json::json!(Self::Unavailable)
+        let kept = match self {
+            Self::Measured { files }
+                if serde_json::to_vec(&files)
+                    .map_or(true, |bytes| bytes.len() > MAX_TURN_FILES_BYTES) =>
+            {
+                Self::Summarized(super::rewind::RewindTotals::from_files(&files))
+            }
+            other => other,
         };
+        let data = serde_json::json!(kept);
         SessionEvent::ExtensionFact {
             turn,
             ns: Self::NS.into(),
@@ -5537,6 +5546,46 @@ mod tests {
             let all = [skill.clone(), peer.clone(), last];
             assert_eq!(origins(&other, taken_back), all);
         }
+    }
+
+    /// A turn over a repository that tracks its build output leaves its totals
+    /// in the log, not megabytes of paths; one of ordinary size keeps its list.
+    #[test]
+    fn a_turn_with_too_many_files_leaves_only_its_totals_in_the_log() {
+        let list = |count: usize| {
+            (0..count)
+                .map(|i| crate::session::FileChangeSummary {
+                    path: format!("target/debug/incremental/测试/{i:06}-sample.o"),
+                    additions: u64::from(i % 2 == 0),
+                    deletions: 0,
+                    binary: i % 2 != 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let read = |files: Vec<_>| {
+            let event = TurnFiles::Measured { files }.into_event("s", 1);
+            let bytes = serde_json::to_vec(&event).unwrap();
+            assert!(bytes.len() < MAX_TURN_FILES_BYTES + 1024);
+            TurnFiles::from_event(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+        };
+
+        let files = list(1000);
+        assert_eq!(read(files.clone()), TurnFiles::Measured { files });
+        let totals = crate::session::rewind::RewindTotals {
+            count: 75000,
+            additions: 37500,
+            deletions: 0,
+            binary: 37500,
+        };
+        assert_eq!(read(list(75000)), TurnFiles::Summarized(totals));
+
+        // A long list an earlier build already wrote is still read in full.
+        let long = TurnFiles::Measured { files: list(5000) };
+        let mut event = TurnFiles::Unavailable.into_event("s", 1);
+        if let SessionEvent::ExtensionFact { data, .. } = &mut event {
+            *data = serde_json::json!(long);
+        }
+        assert_eq!(TurnFiles::from_event(&event), Some(long));
     }
 
     /// A turn committed again is over. After a compaction that kept the first

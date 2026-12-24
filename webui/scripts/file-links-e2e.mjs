@@ -23,7 +23,7 @@ const full=[{role:'user',content:'Show the generated files',source_seq:2,created
   ]).flat(),
   {role:'assistant',content}];
 const clients=new Set(), previews=[], diffs=[], writes=[];
-let switches=0, releaseSlow, notGit=false;
+let switches=0, releaseSlow, notGit=false, tooMany=false;
 const snapshot=()=>({type:'snapshot',session_id:id,session_name:meta.name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages:full});
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://localhost'), path=url.pathname;
@@ -72,7 +72,7 @@ const server=createServer(async(req,res)=>{
   if(path==='/models')return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
   if(path.endsWith('/transcript'))return json({session_id:id,turns:[{
     turn_id:1,started_at:1700000000000,user:'Show the generated files',assistant:'Done',undone:false,
-    file_changes:notGit ? {status:'unavailable'} : {status:'measured',files:[
+    file_changes:notGit ? {status:'unavailable'} : tooMany ? {status:'summarized',count:25000,additions:8,deletions:3,binary:2} : {status:'measured',files:[
       {path:'gen_share_card.py',additions:8,deletions:1,binary:false},
       ...Array.from({length:6},(_,i)=>({path:`src/deeply/nested/directory/generated-file-${i}.ts`,additions:1,deletions:0,binary:false})),
     ]},
@@ -206,6 +206,11 @@ try {
   await page.screenshot({path:`/tmp/atomcode-unified-history-${width}.png`});await close();
   await page.locator('.turn-artifact-chip').first().click();await preview().locator('pre').waitFor();
   assert.equal(previews.at(-1).session,history.id);assert.equal(switches,before);assert.equal(writes.length,writesBefore);await close();
+  tooMany=true;
+  await page.goto(original);await link('Script').waitFor();
+  await page.getByText('Files changed this turn: 25000 (+8 -3, 2 binary). Too many to list.',{exact:true}).waitFor();
+  await card.getByText('Files touched by tools: 7',{exact:true}).waitFor();
+  tooMany=false;
   notGit=true;
   await page.goto(original);await link('Script').waitFor();
   await page.getByText('File changes unavailable for this turn',{exact:true}).waitFor();

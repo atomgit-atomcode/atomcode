@@ -2236,6 +2236,15 @@ mod tests {
             end(3),
             SessionEvent::TurnStart { turn: 4 },
             end(4),
+            SessionEvent::TurnStart { turn: 5 },
+            TurnFiles::Summarized(atomcode_capabilities::session::rewind::RewindTotals {
+                count: 25000,
+                additions: 7,
+                deletions: 6,
+                binary: 5,
+            })
+            .into_event("s", 5),
+            end(5),
         ]);
         let lines: Vec<String> = s
             .slots()
@@ -2257,6 +2266,10 @@ mod tests {
         assert!(!lines[1].contains("文件"));
         assert!(lines[2].contains("文件变更统计不可用"));
         assert!(!lines[3].contains("文件"));
+        assert!(
+            lines[4].contains("25000 个文件 +7 -6") && lines[4].contains("5 个二进制"),
+            "{lines:?}"
+        );
     }
 
     #[test]
