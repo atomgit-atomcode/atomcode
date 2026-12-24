@@ -1215,6 +1215,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderAuthenticationFailed => "模型服务身份验证失败".into(),
         Msg::ProviderRateLimitError => "模型服务限流".into(),
         Msg::ProviderConnectionError => "无法连接模型服务".into(),
+        Msg::ProviderModelProxyFailed => "无法通过模型代理连接模型服务。".into(),
+        Msg::ProviderCheckModelProxy => "请在 /config 中检查「模型代理」和「模型代理地址」。".into(),
         Msg::ProviderSystemProxyReadFailed => "无法读取系统代理设置。".into(),
         Msg::ProviderCheckSystemProxy => "请检查系统代理的地址和端口。如果当前网络允许直连，可输入 /proxy no_proxy 后重试。".into(),
         Msg::ProviderResponseTimeout => "模型服务未及时响应".into(),
@@ -1633,6 +1635,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("已删除 {deleted} 个旧会话，跳过 {skipped} 个，{failed} 个未能完成。移除了 {removed} 的会话文件。").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("出站代理（现在：{current}）").into(),
+        Msg::ProxyPickerModel { mode } => format!("；模型请求单独设置为 {mode}，在 /config 中修改").into(),
         Msg::ProxyFollowSystemAbout => "跟随环境和系统代理；模型请求在本地代理关闭时自动直连，恢复后重新使用（默认）".into(),
         Msg::ProxyDefaultProxyAbout { captured } => {
             format!("把这次启动时的代理固定写进配置，以后每次都用它：{captured}").into()

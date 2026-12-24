@@ -1952,6 +1952,8 @@ pub enum Msg<'a> {
     ProviderConnectionError,
     ProviderSystemProxyReadFailed,
     ProviderCheckSystemProxy,
+    ProviderModelProxyFailed,
+    ProviderCheckModelProxy,
     ProviderResponseTimeout,
     ProviderConnectionTimeout,
     ProviderTlsInterrupted,
@@ -2582,6 +2584,10 @@ pub enum Msg<'a> {
     ProxyTakes,
     ProxyPickerTitle {
         current: &'a str,
+    },
+    /// Follows the title when model requests have a proxy of their own.
+    ProxyPickerModel {
+        mode: &'a str,
     },
     ProxyFollowSystemAbout,
     ProxyDefaultProxyAbout {

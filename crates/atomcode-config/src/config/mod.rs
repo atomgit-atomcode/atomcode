@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::proxy::ProxyConfig;
+use crate::proxy::{ModelProxyConfig, ProxyConfig};
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 
 /// The `[telemetry]` section of `config.toml`: what the person said about
@@ -2412,6 +2412,9 @@ pub struct NotificationConfig {
 pub struct NetworkConfig {
     #[serde(default)]
     pub proxy: ProxyConfig,
+    /// A separate route for model requests; absent means the same as `proxy`.
+    #[serde(default, skip_serializing_if = "ModelProxyConfig::is_unset")]
+    pub model_proxy: ModelProxyConfig,
     /// Maximum retries after the initial model request. Native coding shares
     /// this allowance across OPEN, rate-limit and stream recovery; explicit
     /// values override the provider total-attempt setting. `None` uses five
@@ -2812,6 +2815,29 @@ fn render_network_section(cfg: &NetworkConfig) -> String {
     match &cfg.proxy.no_proxy {
         Some(v) => out.push_str(&format!("no_proxy = \"{}\"\n", escape_toml(v))),
         None => out.push_str("# no_proxy = \"localhost,127.0.0.1\"\n"),
+    }
+    out.push_str(
+        "\n# Optional: a separate proxy for model requests only. Without it they use the\n",
+    );
+    out.push_str("# proxy above. Modes: inherit, follow_system, default_proxy, no_proxy.\n");
+    let model = &cfg.model_proxy;
+    if model.is_unset() {
+        out.push_str("# [network.model_proxy]\n");
+        out.push_str("# mode = \"default_proxy\"\n");
+        out.push_str("# all = \"http://10.0.0.2:7890\"\n");
+    } else {
+        out.push_str("[network.model_proxy]\n");
+        out.push_str(&format!("mode = \"{}\"\n", model.mode().as_str()));
+        for (key, value) in [
+            ("http", &model.http),
+            ("https", &model.https),
+            ("all", &model.all),
+            ("no_proxy", &model.no_proxy),
+        ] {
+            if let Some(value) = value {
+                out.push_str(&format!("{key} = \"{}\"\n", escape_toml(value)));
+            }
+        }
     }
     out
 }
@@ -4456,6 +4482,22 @@ model = "missing-type"
         assert!(rendered.contains("enabled = true"));
         assert!(rendered.contains("min_duration_secs = 8"));
         assert!(rendered.contains("background_only = true"));
+    }
+
+    #[test]
+    fn a_rewritten_file_keeps_the_model_proxy() {
+        let text = "[model_proxy]\nall = 'http://u:p@h:1'\nno_proxy = 'corp'\n";
+        let cfg: NetworkConfig = toml::from_str(text).unwrap();
+        #[derive(serde::Deserialize)]
+        struct File {
+            network: NetworkConfig,
+        }
+        let back: File = toml::from_str(&render_network_section(&cfg)).unwrap();
+        assert_eq!(back.network.model_proxy.all, cfg.model_proxy.all);
+        assert_eq!(back.network.model_proxy.no_proxy, cfg.model_proxy.no_proxy);
+        assert_eq!(back.network.model_proxy.mode(), cfg.model_proxy.mode());
+        let unset = render_network_section(&NetworkConfig::default());
+        assert!(unset.contains("\n# [network.model_proxy]\n"));
     }
 
     #[test]

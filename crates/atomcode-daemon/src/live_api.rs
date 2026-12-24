@@ -358,6 +358,8 @@ pub(crate) fn chat_runtime_config(
     working_dir: &Path,
     telemetry: Arc<Telemetry>,
 ) -> atomcode_coding::CodingRuntimeConfig {
+    // This configuration was just read, so its model proxy is the current one.
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
     let resolved = config.provider_config_for_selection(provider_name);

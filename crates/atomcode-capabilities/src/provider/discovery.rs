@@ -436,7 +436,7 @@ fn ollama_connection_failure(
 /// Conservatively withhold startup diagnostics when a proxy could be the
 /// failed peer. Exact/domain bypasses are known direct; unhandled CIDR bypasses
 /// retain the generic transport error rather than guessing which peer failed.
-fn discovery_proxy_may_apply(
+pub(super) fn discovery_proxy_may_apply(
     url: &reqwest::Url,
     policy: Option<&atomcode_config::proxy::ProxyConfig>,
 ) -> bool {

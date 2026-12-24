@@ -1,4 +1,4 @@
-//! Request-local routes for follow-system mode. No persisted or process-env writes.
+//! Request-local routes: follow-system mode, and the model proxy when one is set. No persisted or process-env writes.
 
 use atomcode_config::proxy::ProxyConfig;
 use atomcode_kernel::stream::ProviderError;
@@ -38,11 +38,18 @@ async fn refresh_with_deadline(
 /// Run on the blocking pool: OS resolution may launch scutil, and TCP probes
 /// must never block the agent executor or its cancellation path.
 fn refresh() -> Result<Option<ProxyConfig>, ProviderError> {
-    atomcode_config::proxy::refreshed_follow_system_config()
+    atomcode_config::proxy::refreshed_model_config()
         .map_err(|error| proxy_refresh_error(error.as_ref()))
 }
 
 fn proxy_refresh_error(error: &(dyn std::error::Error + 'static)) -> ProviderError {
+    if let Some(why) = error.downcast_ref::<atomcode_config::proxy::ModelProxyError>() {
+        return ProviderError {
+            code: Some("model_proxy_misconfigured".into()),
+            message: format!("model proxy misconfigured: {why}"),
+            ..Default::default()
+        };
+    }
     let reason = error.downcast_ref::<atomcode_config::system_proxy::ProxyReadError>();
     // Only the classified leaf error is safe to display. Never echo an unknown
     // source error: it may include proxy URLs or credentials.
@@ -77,7 +84,7 @@ pub(super) fn apply(
         }
         .map_err(|_| ProviderError {
             // Proxy URLs can carry credentials; never include the source error.
-            message: "invalid follow-system proxy configuration".into(),
+            message: "invalid proxy configuration".into(),
             ..Default::default()
         })?
         .no_proxy(reqwest::NoProxy::from_string(

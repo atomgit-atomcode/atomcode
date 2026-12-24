@@ -6798,6 +6798,7 @@ async fn process_chat_request(
     // Load config
     let config = atomcode_config::ConfigStore::default_store().read()?.config;
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.

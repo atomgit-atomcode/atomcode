@@ -71,6 +71,16 @@ fn system_proxy_refresh_failed(error: &str) -> bool {
         || detail == "system proxy refresh timed out"
 }
 
+fn model_proxy_failed(error: &str) -> bool {
+    let detail = error
+        .trim()
+        .trim_start_matches("provider error: ")
+        .trim_start_matches("open failed: ");
+    detail.starts_with("model proxy misconfigured: ")
+        // i18n-exempt: protocol marker, classified not shown
+        || detail.starts_with("无法通过模型代理 ")
+}
+
 pub(crate) fn reason(error: &str) -> String {
     if authentication_expired(error) {
         return atomcode_i18n::product::t(atomcode_i18n::product::Msg::ChatAuthExpired)
@@ -95,6 +105,7 @@ pub(crate) fn reason(error: &str) -> String {
         }
         None if partial_reply_preserved(error) => Msg::ProviderPartialReply,
         None if system_proxy_refresh_failed(error) => Msg::ProviderSystemProxyReadFailed,
+        None if model_proxy_failed(error) => Msg::ProviderModelProxyFailed,
         None if lower.contains("without sending tls close_notify") => Msg::ProviderTlsInterrupted,
         // i18n-exempt: protocol marker, classified not shown
         None if error.contains("等待模型服务响应头") => Msg::ProviderResponseTimeout,
@@ -146,6 +157,7 @@ pub(crate) fn advice(error: &str) -> String {
         Some(403) => Msg::ProviderCheckAccess,
         None if partial_reply_preserved(error) => Msg::ProviderContinueReply,
         None if system_proxy_refresh_failed(error) => Msg::ProviderCheckSystemProxy,
+        None if model_proxy_failed(error) => Msg::ProviderCheckModelProxy,
         None if reason(error) == t(Msg::ProviderConnectionTimeout)
             || reason(error) == t(Msg::ProviderTlsInterrupted) =>
         {
@@ -242,6 +254,17 @@ mod tests {
 
     fn plain(lines: Vec<Line>) -> String {
         lines.iter().map(Line::plain).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_model_proxy_failure_names_the_setting_to_check() {
+        for error in [
+            "open failed: 无法通过模型代理 http://h:1 连接模型服务。详情: error sending request",
+            "provider error: model proxy misconfigured: the model proxy has no address",
+        ] {
+            assert_eq!(reason(error), t(Msg::ProviderModelProxyFailed));
+            assert!(advice(error).contains("/config"));
+        }
     }
 
     #[test]

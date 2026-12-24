@@ -1,7 +1,8 @@
 //! UI-neutral catalog for safely editable settings.
 //!
 //! The catalog deliberately contains no model, provider, account, endpoint, or
-//! credential fields. Drivers can render it without learning the full `Config`
+//! credential fields. The one address in it, the model proxy's, may carry an
+//! account; [`SettingSpec::value`] hides it. Drivers can render it without learning the full `Config`
 //! schema, while writes remain document-level patches through `ConfigStore`.
 //! The one current-model setting exposed by `/config` uses the explicit helper
 //! below instead of entering the static catalog, because its TOML path depends
@@ -103,6 +104,8 @@ const LANGUAGES: &[&str] = &["auto", "en", "zh_CN"];
 const SHELL_GUARD_POLICIES: &[&str] = &["prompt", "strict", "off"];
 const SUBAGENT_LEVELS: &[&str] = &["off", "read-only", "accept-edits", "auto"];
 const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
+const PROXY_MODES: &[&str] = &["follow_system", "no_proxy", "default_proxy"];
+const MODEL_PROXY_MODES: &[&str] = &["inherit", "follow_system", "no_proxy", "default_proxy"];
 const SCROLLBARS: &[&str] = &["auto", "always", "hidden"];
 
 pub static SETTINGS: &[SettingSpec] = &[
@@ -341,6 +344,33 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "循环最大轮数",
         aliases: &["loop"],
         kind: SettingKind::Integer { min: 0, max: 10000 },
+        apply: ApplyPolicy::NextTurn,
+    },
+    SettingSpec {
+        id: "network.proxy.mode",
+        path: &["network", "proxy", "mode"],
+        label_en: "Network proxy (default_proxy = pinned address)",
+        label_zh: "网络代理（default_proxy 为固定代理）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Choice(PROXY_MODES),
+        apply: ApplyPolicy::AgentReassemble,
+    },
+    SettingSpec {
+        id: "network.model_proxy.mode",
+        path: &["network", "model_proxy", "mode"],
+        label_en: "Model proxy (inherit = same as network proxy)",
+        label_zh: "模型代理（inherit 与网络代理相同）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Choice(MODEL_PROXY_MODES),
+        apply: ApplyPolicy::NextTurn,
+    },
+    SettingSpec {
+        id: MODEL_PROXY_ADDRESS,
+        path: &["network", "model_proxy", "all"],
+        label_en: "Model proxy address (entering one turns it on)",
+        label_zh: "模型代理地址（填写后即启用）",
+        aliases: &["proxy", "代理", "network", "网络"],
+        kind: SettingKind::Text,
         apply: ApplyPolicy::NextTurn,
     },
     SettingSpec {
@@ -659,8 +689,33 @@ impl SettingSpec {
                 .any(|alias| alias.to_lowercase().contains(&query))
     }
 
+    /// The choices that would work now. A pinned proxy is left out while there
+    /// is no address to pin: a front end steps through these one at a time, and
+    /// one that always refuses would block the way to the rest.
+    pub fn choices(&self, config: &Config) -> Vec<&'static str> {
+        let SettingKind::Choice(values) = self.kind else {
+            return Vec::new();
+        };
+        let pinnable = match self.id {
+            "network.proxy.mode" => {
+                config.network.proxy.has_address()
+                    || crate::proxy::ProxyConfig::capture_from_env().has_address()
+            }
+            "network.model_proxy.mode" => config.network.model_proxy.has_address(),
+            _ => true,
+        };
+        values
+            .iter()
+            .copied()
+            .filter(|value| pinnable || *value != "default_proxy")
+            .collect()
+    }
+
     pub fn value(&self, config: &Config) -> String {
         match self.id {
+            "network.proxy.mode" => config.network.proxy.mode.as_str().into(),
+            "network.model_proxy.mode" => config.network.model_proxy.mode().as_str().into(),
+            MODEL_PROXY_ADDRESS => config.network.model_proxy.shown_address(),
             "webui.port" => config
                 .webui
                 .port
@@ -792,6 +847,20 @@ impl SettingSpec {
     }
 
     pub fn patch(&self, document: &mut DocumentMut, input: &str) -> Result<()> {
+        if self.id == MODEL_PROXY_ADDRESS {
+            return patch_model_proxy_address(document, input.trim());
+        }
+        if input == "default_proxy" {
+            match self.id {
+                "network.model_proxy.mode" if !has_proxy_address(document, "model_proxy") => {
+                    bail!(crate::proxy::ModelProxyError::MissingAddress)
+                }
+                "network.proxy.mode" if !has_proxy_address(document, "proxy") => {
+                    pin_launch_proxy(document)?
+                }
+                _ => {}
+            }
+        }
         if self.id == "ui.keybindings.newline" {
             if input.trim() == "default" {
                 self.reset(document);
@@ -904,12 +973,101 @@ impl SettingSpec {
     }
 
     pub fn reset(&self, document: &mut DocumentMut) {
+        if self.id == MODEL_PROXY_ADDRESS {
+            clear_model_proxy_address(document);
+            return;
+        }
+        // An address left without a mode would switch the proxy back on.
+        if self.id == "network.model_proxy.mode" && has_proxy_address(document, "model_proxy") {
+            set_path(document, self.path, value("inherit"));
+            return;
+        }
         remove_path(document, self.path);
         if self.id == "ui.truncate_resumed_history"
             && integer_at_path(document, &["ui", "history_replay_max_rows"]) == Some(0)
         {
             remove_path(document, &["ui", "history_replay_max_rows"]);
         }
+    }
+}
+
+/// The model proxy's address. Never shown with the account it may carry.
+const MODEL_PROXY_ADDRESS: &str = "network.model_proxy.all";
+
+fn proxy_value(document: &DocumentMut, section: &str, key: &str) -> Option<String> {
+    document
+        .get("network")?
+        .get(section)?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn has_proxy_address(document: &DocumentMut, section: &str) -> bool {
+    ["http", "https", "all"]
+        .iter()
+        .any(|key| proxy_value(document, section, key).is_some())
+}
+
+/// Pin the proxy this process was launched with, as `/proxy default_proxy` does.
+fn pin_launch_proxy(document: &mut DocumentMut) -> Result<()> {
+    let captured = crate::proxy::ProxyConfig::capture_from_env();
+    if !captured.has_address() {
+        bail!("there is no proxy to pin: none was set when this program started");
+    }
+    for (key, address) in [
+        ("http", captured.http),
+        ("https", captured.https),
+        ("all", captured.all),
+        ("no_proxy", captured.no_proxy),
+    ] {
+        if let Some(address) = address {
+            set_path(document, &["network", "proxy", key], value(address));
+        }
+    }
+    Ok(())
+}
+
+/// One address for every model request, and the switch that puts it to use: an
+/// address that did nothing until a second setting changed would look broken.
+fn patch_model_proxy_address(document: &mut DocumentMut, input: &str) -> Result<()> {
+    if input.is_empty() {
+        clear_model_proxy_address(document);
+        return Ok(());
+    }
+    // An editor opens on the shown address. Saving it untouched must not write
+    // the hidden account over the real one.
+    let current = ["all", "https", "http"]
+        .iter()
+        .find_map(|key| proxy_value(document, "model_proxy", key));
+    let address = match current {
+        Some(current) if crate::proxy::masked_address(&current) == input => current,
+        _ if input.contains("***@") => {
+            bail!("enter the account in full; the shown address hides it")
+        }
+        _ => crate::proxy::check_address(input)?,
+    };
+    for key in ["http", "https"] {
+        remove_path(document, &["network", "model_proxy", key]);
+    }
+    set_path(document, &["network", "model_proxy", "all"], value(address));
+    set_path(
+        document,
+        &["network", "model_proxy", "mode"],
+        value("default_proxy"),
+    );
+    Ok(())
+}
+
+/// Without an address a pinned proxy cannot work, so that mode goes with it.
+fn clear_model_proxy_address(document: &mut DocumentMut) {
+    for key in ["http", "https", "all"] {
+        remove_path(document, &["network", "model_proxy", key]);
+    }
+    if proxy_value(document, "model_proxy", "mode").as_deref() == Some("default_proxy") {
+        remove_path(document, &["network", "model_proxy", "mode"]);
     }
 }
 
@@ -1022,6 +1180,48 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_model_proxy_turns_on_with_its_address_and_never_shows_the_account() {
+        use super::*;
+        let spec = |id: &str| SETTINGS.iter().find(|spec| spec.id == id).unwrap();
+        let (mode, address) = (spec("network.model_proxy.mode"), spec(MODEL_PROXY_ADDRESS));
+        let source = "# keep me\n[network.proxy]\nmode = \"no_proxy\"\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        let read =
+            |document: &DocumentMut| -> Config { toml::from_str(&document.to_string()).unwrap() };
+        assert_eq!(mode.value(&read(&document)), "inherit");
+        assert!(!mode.choices(&read(&document)).contains(&"default_proxy"));
+        assert!(mode.patch(&mut document, "default_proxy").is_err());
+        assert!(address.patch(&mut document, "socks5://h:1").is_err());
+        assert_eq!(document.to_string(), source, "a refusal writes nothing");
+
+        address
+            .patch(&mut document, "http://me:secret@h:1")
+            .unwrap();
+        let config = read(&document);
+        assert_eq!(mode.value(&config), "default_proxy");
+        assert_eq!(address.value(&config), "http://***@h:1");
+        assert!(mode.choices(&config).contains(&"default_proxy"));
+        assert_eq!(config.network.proxy.mode.as_str(), "no_proxy");
+
+        // Saved untouched, the account stays; half of it is refused.
+        address.patch(&mut document, "http://***@h:1").unwrap();
+        assert!(address.patch(&mut document, "http://***@h:2").is_err());
+        assert!(document.to_string().contains("me:secret@h:1"));
+
+        // Back to the default keeps the address without using it.
+        mode.reset(&mut document);
+        assert_eq!(mode.value(&read(&document)), "inherit");
+        mode.patch(&mut document, "default_proxy").unwrap();
+        address.reset(&mut document);
+        let config = read(&document);
+        assert_eq!(mode.value(&config), "inherit");
+        assert_eq!(address.value(&config), "");
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[network.proxy]"));
+    }
+
     #[test]
     fn the_status_row_is_configured_as_lists_and_refuses_typos() {
         use super::*;
@@ -1304,13 +1504,18 @@ mod tests {
                         max: 4_294_967_295
                     }
                 );
+            // How to reach the model, not which one or with what key. The
+            // address may carry an account, which `value` hides.
+            let model_route = ["network.model_proxy.mode", MODEL_PROXY_ADDRESS]
+                .contains(&setting.id)
+                && setting.path.join(".") == setting.id;
             let identity = std::iter::once(setting.id)
                 .chain(setting.path.iter().copied())
                 .collect::<Vec<_>>()
                 .join(".")
                 .to_lowercase();
             for forbidden in SECRET_VALUE_WORDS.iter().chain(CONCEPT_WORDS) {
-                if *forbidden == "token" && public_budget {
+                if *forbidden == "token" && public_budget || *forbidden == "model" && model_route {
                     continue;
                 }
                 assert!(
