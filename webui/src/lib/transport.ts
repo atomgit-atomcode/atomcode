@@ -1,3 +1,4 @@
+import { canReplacePairing } from './relayDraft.ts';
 import { previewSeason } from './festive.ts';
 
 /** Browser-only relay credentials. No URL query, cookies or localStorage. */
@@ -85,7 +86,9 @@ if (relayPage) {
   // A pasted URL differing only by its fragment does not restart the app.
   // Reload so the new transport and all subscriptions use the same pairing.
   window.addEventListener('hashchange', () => {
-    if (hasPairing(new URLSearchParams(location.hash.slice(1)))) location.reload();
+    if (!hasPairing(new URLSearchParams(location.hash.slice(1)))) return;
+    if (canReplacePairing()) location.reload();
+    else history.replaceState(null, '', location.pathname + location.search);
   });
   let storage: Storage | undefined;
   try { storage = sessionStorage; } catch { /* memory-only */ }
@@ -163,7 +166,19 @@ export function createApiFetch(
   };
 }
 
+export const UNAUTHORIZED_EVENT = 'atomcode:unauthorized';
+
 export const apiFetch = createApiFetch(relayPage, relay);
 
 /** UI may explain a rejected existing link without exposing either secret. */
 export function hasRelayPairing(): boolean { return relay !== null; }
+
+// Compare the route across a full reload without copying a credential
+// into draft storage. Without Web Crypto, require manual recovery.
+export async function relayRouteTag(): Promise<string | null> {
+  if (!relay) return null;
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(relay.route));
+    return btoa(String.fromCharCode(...new Uint8Array(digest)));
+  } catch { return null; }
+}

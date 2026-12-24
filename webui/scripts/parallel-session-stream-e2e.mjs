@@ -94,7 +94,9 @@ try {
   await remote.route('**/api/live?*', route => {
     if (failures >= 8) return route.continue();
     failures++;
-    return route.fulfill({status:502, body:'Bad gateway'});
+    return failures===1 ? route.fulfill({status:502, body:'Bad gateway'})
+      : route.fulfill({status:404, json:{error:'session unavailable'}});
+
   });
   await remote.locator('.session-item-main').filter({hasText:beside.name}).click();
   await remote.getByText(/Reconnecting to the relay/).waitFor();
@@ -108,7 +110,8 @@ try {
   }
   assert.equal(failures,8);
   assert.equal(new URL(remote.url()).searchParams.get('sync'),'1');
-  await remote.evaluate(() => window.dispatchEvent(new Event('online')));
+  await remote.getByText(/Session unavailable/).waitFor();
+  await remote.getByRole('button',{name:'Reconnect',exact:true}).click();
   await remote.getByText(`History of ${beside.id}`,{exact:true}).waitFor();
   await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
   assert.equal(await input.inputValue(),'keep me');
@@ -117,7 +120,7 @@ try {
   await remote.locator('.btn-send').click();
   await remote.getByText(`Reply in ${beside.id}`,{exact:true}).waitFor();
   assert.deepEqual(sent,['/api/live/message']);
-  console.log('PASS: relay session switch, repeated 502s, online recovery and manual send');
+  console.log('PASS: relay session switch, repeated 404s after 502, online recovery and manual send');
 
   // Explicitly detach before a late switch response arrives.
   await remote.unroute('**/api/live/switch_session');

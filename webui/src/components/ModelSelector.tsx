@@ -1,3 +1,4 @@
+import { relayPage } from '../lib/transport';
 import { ModelCardDialog } from './ModelCardDialog';
 import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { getModels, ModelInfo, postLiveReasoningEffort, ReasoningEffortError } from '../api';
@@ -120,8 +121,10 @@ export function ModelSelector({
 
   useEffect(() => {
     let active = true;
+    let pending = false;
     const refresh = () => {
-      if (openRef.current || effortOpenRef.current) return;
+      if (pending || (relayPage && document.hidden) || openRef.current || effortOpenRef.current) return;
+      pending = true;
       getModels().then((next) => {
         if (!active) return;
         if (openRef.current || effortOpenRef.current) return;
@@ -130,10 +133,10 @@ export function ModelSelector({
           const defaultModel = next.find((model) => model.is_default) ?? next[0];
           if (defaultModel) onDefaultChange?.(defaultModel.provider);
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { pending = false; });
     };
     refresh();
-    const timer = window.setInterval(refresh, 2_000);
+    const timer = window.setInterval(refresh, relayPage ? 15_000 : 2_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refresh();
     };

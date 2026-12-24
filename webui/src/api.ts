@@ -1,4 +1,4 @@
-import { apiFetch, ApiStreamInterruptedError, hasRelayPairing } from './lib/transport.ts';
+import { apiFetch, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -60,6 +60,11 @@ async function readJson<T>(r: Response): Promise<T> {
  * page from a proxy is not shown — only its status.
  */
 export async function failure(r: Response): Promise<ApiCallError> {
+  // Ask Root to revalidate /project immediately. A provider or another
+  // endpoint refusing a request is not proof that pairing was lost.
+  if (hasRelayPairing() && (r.status === 401 || r.status === 403)) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  }
   const status = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
   const text = await r.text().catch(() => '');
   let said = '';

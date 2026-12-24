@@ -126,6 +126,7 @@ try {
   // Start with the host offline. A refresh must not mount an empty app or
   // require a new link when the original pairing is still available.
   const paired = await browser.newPage();
+  await paired.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
   paired.on('pageerror', error => errors.push(error.message));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const fragment = '#relay=fixture-route-0001&token=fixture-token-0001';
@@ -158,12 +159,41 @@ try {
   await paired.waitForFunction(() => JSON.parse(sessionStorage.getItem('atomcode.webuiRelay.v1')).route.endsWith('0002'));
   await paired.locator('.message-input').waitFor();
   assert.equal(new URL(paired.url()).hash, '');
+  // Re-pairing to the same route and session recovers the composer. A new
+  // route with the same session id must not inherit it without user action.
+  await paired.getByText('Images received',{exact:true}).waitFor();
+  const draft = paired.locator('.message-input');
+  await draft.fill('draft before pairing');
+  await draft.evaluate((el,data)=>{
+    const dt=new DataTransfer();
+    dt.items.add(new File([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],'screen.png',{type:'image/png'}));
+    el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
+  },png);
+  await paired.locator('.input-thumb').waitFor();
+  for (const route of ['0002','0003']) {
+    status=401;
+    await paired.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await field.waitFor();
+    status=200;
+    await field.fill(link.replace('route-0001','route-'+route).replace('token-0001','token-'+route));
+    await Promise.all([paired.waitForEvent('load'),field.press('Enter')]);
+    await paired.getByText('Images received',{exact:true}).waitFor();
+    if (route==='0003') {
+      await paired.getByRole('button',{name:'Restore draft'}).waitFor();
+      assert.equal(await draft.inputValue(),'');
+      assert.equal(await paired.locator('.input-thumb').count(),0);
+      await paired.getByRole('button',{name:'Restore draft'}).click();
+    }
+    await paired.locator('.input-thumb').waitFor();
+    assert.equal(await draft.inputValue(),'draft before pairing');
+    assert.equal(await paired.evaluate(()=>sessionStorage.getItem('atomcode.relayDraft.v1')),null);
+  }
   await paired.close();
   console.log('PASS: relay startup retry, lost pairing and same-tab link replacement');
 
   // Only the explicit relay rejection proves a message never reached
   // AtomCode. Cover both live submit and standalone chat without real secrets.
-  for (const [sync, code] of [[true,'daemon_offline'],[false,'daemon_offline'],[true,'daemon_busy'],[false,'daemon_busy']]) {
+  for (const [sync, code] of [[true,'daemon_offline'],[false,'daemon_offline'],[true,'daemon_busy'],[false,'daemon_busy'],[true,'gateway'],[false,'gateway']]) {
     const remote=await browser.newPage();
     remote.on('pageerror',error=>errors.push(error.message));
     await remote.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
@@ -172,7 +202,8 @@ try {
     await remote.route('**'+endpoint,async route=>{
       submissions.push(route.request().postDataJSON());
       if(submissions.length===1) {
-        await route.fulfill({status:503,json:{error:{code,message:'not forwarded'}}});
+        if(code==='gateway') await route.fulfill({status:502,body:'Bad gateway'});
+        else await route.fulfill({status:503,json:{error:{code,message:'not forwarded'}}});
       } else if(sync) {
         await route.fulfill({json:{accepted:true}});
       } else {
@@ -190,12 +221,20 @@ try {
     },png);
     await remote.locator('.input-thumb').waitFor();
     await box.press('Enter');
-    await remote.getByRole('alert').filter({hasText:'Message not delivered'}).waitFor();
+    await remote.getByRole('alert').filter({hasText:code==='gateway'?'Delivery unknown':'Message not delivered'}).waitFor();
     if(code === 'daemon_busy') await remote.getByText(/Relay busy/).waitFor();
     if(sync) await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
     assert.equal(await box.inputValue(),'keep this draft');
     assert.equal(await remote.locator('.input-thumb').count(),1);
     assert.equal(submissions.length,1);
+    // Ambiguous delivery never authorizes an automatic retry. Standalone
+    // chat keeps its existing operation lock until explicitly reconciled.
+    if(code==='gateway') {
+      await remote.waitForTimeout(400);
+      assert.equal(submissions.length,1);
+      await remote.close();
+      continue;
+    }
     const sent=remote.waitForResponse(response=>response.url().endsWith(endpoint)&&response.ok());
     await box.press('Enter');
     await sent;

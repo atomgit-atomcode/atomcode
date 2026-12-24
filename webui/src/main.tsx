@@ -1,4 +1,4 @@
-import { apiFetch, hasRelayPairing, relayPage } from './lib/transport';
+import { apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED_EVENT } from './lib/transport';
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
@@ -19,7 +19,6 @@ import { createAccessRecovery } from './lib/accessRecovery';
 import { getToken } from './api';
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { UNAUTHORIZED_EVENT } from './components/LoginButton';
 
 /**
  * The app, or — when the daemon does not know this page — where to get the

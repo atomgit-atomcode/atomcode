@@ -1,3 +1,4 @@
+import { canReplacePairing } from '../lib/relayDraft';
 import { useState } from 'preact/hooks';
 import { relayPairingTarget } from '../lib/transport';
 import { useT } from '../settings';
@@ -28,6 +29,7 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
             const input = event.currentTarget.querySelector('input')!;
             const target = relayPairingTarget(input.value, location.origin);
             if (!target) { setInvalid(true); return; }
+            if (!canReplacePairing()) return;
             input.value = '';
             history.replaceState(null, '', target);
             location.reload();

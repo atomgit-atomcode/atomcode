@@ -1,3 +1,4 @@
+import { relayPage } from '../lib/transport';
 import { QuotaRing, useQuota } from './QuotaRing';
 import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
@@ -724,7 +725,7 @@ export function Sidebar({
     if (hashes.length === 0) return;
     return pollSessionActivity({
       hashes,
-      delay: SESSION_ACTIVITY_POLL_MS,
+      delay: relayPage ? 15_000 : SESSION_ACTIVITY_POLL_MS,
       hidden: () => document.hidden,
       load: listProjectSessions,
       apply: (hash, list) => {
@@ -742,8 +743,18 @@ export function Sidebar({
         });
       },
       schedule: (task, delay) => {
-        const timer = window.setTimeout(task, delay);
-        return () => window.clearTimeout(timer);
+        const run = () => {
+          window.clearTimeout(timer);
+          document.removeEventListener('visibilitychange', visible);
+          task();
+        };
+        const visible = () => { if (!document.hidden) run(); };
+        const timer = window.setTimeout(run, delay);
+        if (relayPage) document.addEventListener('visibilitychange', visible);
+        return () => {
+          window.clearTimeout(timer);
+          document.removeEventListener('visibilitychange', visible);
+        };
       },
     });
   }, [viewMode, collapsed, expandedProjects, loadedProjects]);

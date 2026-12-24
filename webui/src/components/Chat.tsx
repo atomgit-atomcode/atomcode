@@ -1,4 +1,5 @@
-import { hasRelayPairing, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
+import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
+import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
@@ -280,7 +281,7 @@ function messageHasTools(m: Message): boolean {
 function relayUnavailable(error: unknown): boolean {
   return hasRelayPairing() && (error === undefined || error instanceof ApiTransportError || error instanceof ApiStreamInterruptedError
     || (error instanceof ApiCallError
-      ? [401, 403, 408, 429].includes(error.status) || error.status >= 500
+      ? [401, 403, 404, 408, 429].includes(error.status) || error.status >= 500
       : error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')));
 }
 
@@ -835,6 +836,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     setAttachments(current => [...restored, ...current]);
   }
   const [relayWaiting, setRelayWaiting] = useState(false);
+  const [relaySessionMissing, setRelaySessionMissing] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [hooksOpen, setHooksOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -1888,6 +1890,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // budget. Only reconnect the read-only subscription, never a submission.
       const offline = relayUnavailable(error);
       if (offline) {
+        setRelaySessionMissing(error instanceof ApiCallError && error.status === 404);
         setRelayWaiting(true);
         attempt = 0;
         offlineAttempts = Math.min(offlineAttempts + 1, 5);
@@ -1926,6 +1929,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             if (event.type === 'snapshot') {
               finishRelaySwitch(event.session_id);
               offlineAttempts = 0;
+              setRelaySessionMissing(false);
               setRelayWaiting(false);
             }
             onLiveEvent(event);
@@ -1948,6 +1952,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     syncEpoch.current++;
     // Manual detach still needs the standalone history and active-chat checks.
     finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
+    setRelaySessionMissing(false);
     setRelayWaiting(false);
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
@@ -2782,6 +2787,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         restoreRelayDraft(text, images, error);
         return;
       }
+      if (relayUnavailable(error)) {
+        restoreUncertainDraft(text, images);
+        return;
+      }
       if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
       reportFailure(t('chat.connError', { msg: String(error) }));
@@ -2799,6 +2808,38 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       pushCommandNotice(t('chat.queueActionFailed', { msg: String(error) }));
     }
   }
+
+  // Only bridge explicit re-pairing in this tab. A new route, a different
+  // session, or an editor with new content always requires a manual choice.
+  const [previousDraft, setPreviousDraft] = useState(() => hasRelayPairing() ? takeRelayDraft() : null);
+  const [routeTag, setRouteTag] = useState<string | null>(null);
+  useEffect(() => {
+    if (hasRelayPairing()) void relayRouteTag().then(setRouteTag);
+  }, []);
+  useLayoutEffect(() => {
+    if (!hasRelayPairing()) return;
+    const save = (event: Event) => {
+      const owned = (!input || draft.owner === sessionId) && attachments.every(item => item.owner === sessionId);
+      const value = input || pendingImages.length ? {
+        text: input, images: pendingImages, routeTag, session: owned ? sessionId : null,
+        uncertain: attachError === t('sync.deliveryUnknown'),
+      } : previousDraft;
+      if (value && !saveRelayDraft(value) && !window.confirm(t('sync.discardConfirm'))) event.preventDefault();
+    };
+    window.addEventListener(BEFORE_REPAIR, save);
+    return () => window.removeEventListener(BEFORE_REPAIR, save);
+  }, [draft, attachments, sessionId, previousDraft, routeTag, attachError, t]);
+  function recoverPreviousDraft() {
+    if (!previousDraft) return;
+    restoreDraft(previousDraft.text, previousDraft.images);
+    if (previousDraft.uncertain) setAttachError(t('sync.deliveryUnknown'));
+    setPreviousDraft(null);
+  }
+  useEffect(() => {
+    if (!previousDraft || !routeTag || restoring || (sync && !liveSnapshotReady)) return;
+    if (sessionId && previousDraft.session === sessionId && previousDraft.routeTag === routeTag
+        && !input && !attachments.length) recoverPreviousDraft();
+  }, [previousDraft, routeTag, restoring, sync, liveSnapshotReady, sessionId, input, attachments]);
 
   function restoreDraft(text: string, images: ImageData[]) {
     setInput((current) => [text, current].filter(Boolean).join('\n'));
@@ -2818,6 +2859,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setAttachError(t('attach.visionFailed', { reason }));
     }
     return true;
+  }
+
+  function restoreUncertainDraft(text: string, images: ImageData[]) {
+    restoreDraft(text, images);
+    setAttachError(t('sync.deliveryUnknown'));
   }
 
   function restoreRelayDraft(text: string, images: ImageData[], error: RelayRejectedError) {
@@ -3767,10 +3813,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
       } catch (error) {
         if (requestGeneration !== sessionGenerationRef.current) return false;
-        // Roll back the optimistic append — the send never reached the server.
+        // The HTTP response may be lost even after an authoritative SSE echo.
         const echoIndex = pendingSelfEchoRef.current.findIndex(
           (pending) => pending.id === pendingSteer.id,
         );
+        if (echoIndex < 0 && relayUnavailable(error)) {
+          setPendingSteers(pending => pending.filter(item => item.id !== pendingSteer.id));
+          return true;
+        }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
         setMessages((prev) => prev.filter((message) => message.pendingSteerId !== pendingSteer.id));
         setPendingSteers((pending) => pending.filter((item) => item.id !== pendingSteer.id));
@@ -3785,6 +3835,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
         if (error instanceof RelayRejectedError) {
           restoreRelayDraft(text, images, error);
+          return false;
+        }
+        if (relayUnavailable(error)) {
+          returnQueued();
+          restoreUncertainDraft(text, images);
           return false;
         }
         if (restoreRejectedImage(error, text, images)) return false;
@@ -3925,6 +3980,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (stillCurrent) {
         setBusy(false);
         returnQueued(); // 连接错误：与 stopped/error 一致，排队消息退回输入框
+        if (!aborted && !started && relayUnavailable(err)) restoreUncertainDraft(text, images);
         // 中止/连接错误时流被掐断，不会再有 done/stopped 事件 → 兜底清掉审批卡片，
         // 否则点「停止」时若正挂着审批卡片，它会一直残留。
         onPermissionResolved?.(null);
@@ -5130,7 +5186,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || relayWaiting || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || relayWaiting || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5155,7 +5211,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />,
         document.body,
       )}
-      {relayWaiting && <div class="input-attach-error" role="status">{t('sync.relayWaiting')}</div>}
+      {previousDraft && <div class="input-attach-error" role="status">
+        <span>{t('sync.previousDraft')}</span>
+        <button type="button" class="btn-auth-retry" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
+        <button type="button" class="btn-auth-retry" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
+      </div>}
+      {relayWaiting && <div class="input-attach-error" role="status">
+        {t(relaySessionMissing ? 'sync.sessionMissing' : 'sync.relayWaiting')}
+        <button type="button" class="btn-auth-retry" onClick={() => startLiveStream()}>{t('auth.recover.retry')}</button>
+      </div>}
       {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
       {attachError && (
         <div class="input-attach-error" role="alert">
