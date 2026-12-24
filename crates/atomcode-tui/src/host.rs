@@ -7881,7 +7881,19 @@ impl Host {
         if before.rect.is_empty() || after.is_empty() {
             return;
         }
-        let distance = before.scroll.saturating_add(usize::from(before.rect.h));
+        // A question with no panel to ride holds the foot of the pane at every
+        // scroll position, so its rows are not the conversation's on either side.
+        let question = |width| {
+            if self.ask_panel_mounted() {
+                0
+            } else {
+                self.fallback_ask_lines(width, usize::MAX, &m).len()
+            }
+        };
+        let (asked_before, asked_after) = (question(before.rect.w), question(after.w));
+        let distance = before
+            .scroll
+            .saturating_add(usize::from(before.rect.h).saturating_sub(asked_before));
         let caps = crate::block::ShapeCaps::of(&m.caps).with_diff_wrap(!m.clip_diff);
         let target = {
             let stream = self.stream.read().expect("stream poisoned");
@@ -7924,8 +7936,13 @@ impl Host {
             }
         };
         let (total, tail) = self.stream_height_in(after, &m);
-        let rows = usize::from(self.stream_rows(new, &m));
-        m.scroll.0 = (target + tail).min(total).saturating_sub(rows);
+        let bottom = (target + tail + asked_after).min(total);
+        // Whether the pane gives a row to the prompt header depends on where it
+        // is scrolled to, so ask again from the position just worked out.
+        for _ in 0..2 {
+            let rows = usize::from(self.stream_rows(new, &m));
+            m.scroll.0 = bottom.saturating_sub(rows);
+        }
     }
 
     /// The box the conversation gets on a screen of `size`.
@@ -12480,6 +12497,83 @@ mod tests {
         h.reanchor_after_resize(wide, narrow);
         assert_eq!(h.moment.read().unwrap().scroll.0, 0);
         assert!(visible(narrow).contains("MSG59"));
+    }
+
+    /// Thirty turns of a prompt and a reply whose words are numbered, so the top
+    /// row says exactly where the reader is.
+    fn numbered_conversation(h: &Host) {
+        for i in 0..30 {
+            h.absorb(&SessionEvent::UserMessage {
+                turn: i,
+                text: format!("ask {i}"),
+                images: Vec::new(),
+            });
+            h.absorb(&SessionEvent::AssistantMessage {
+                turn: i,
+                round: 0,
+                text: (0..90)
+                    .map(|w| format!("w{i:02}x{w:02}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
+    }
+
+    /// The numbered words on screen, top to bottom.
+    fn numbered_words(h: &Host, size: (u16, u16)) -> Vec<String> {
+        stream_rows(h, size)
+            .join(" ")
+            .split_whitespace()
+            .filter(|word| word.starts_with('w') && word.contains('x'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Dragging an edge resizes once per column. The row the prompt header takes
+    /// comes and goes on the way, and must not cost the reader a line each time.
+    #[test]
+    fn dragging_the_edge_there_and_back_returns_to_the_same_line() {
+        for back in [15, 64, 85] {
+            let h = host();
+            numbered_conversation(&h);
+            let mut size = (120, 24);
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(back);
+            let before = numbered_words(&h, size);
+            for width in (60..120).rev().chain(61..=120) {
+                let to = (width, 24);
+                h.reanchor_after_resize(size, to);
+                size = to;
+                let _ = stream_rows(&h, size);
+            }
+            assert_eq!(numbered_words(&h, size), before, "scrolled back {back}");
+        }
+    }
+
+    /// With no ask panel mounted the question sits at the foot of the pane, and
+    /// is not part of what the reader has scrolled past.
+    #[test]
+    fn resize_keeps_the_reading_line_above_a_question_with_no_panel() {
+        for back in [15, 43, 85, 134] {
+            let h = host();
+            numbered_conversation(&h);
+            drop(h.asks.push(atomcode_harness::seams::Question::plain(
+                format!("Allow this? {}", "because it matters ".repeat(12)),
+                &["yes", "no"],
+            )));
+            assert!(!h.ask_panel_mounted());
+            let (wide, narrow) = ((120, 30), (60, 30));
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(back);
+            let before = numbered_words(&h, wide);
+            h.reanchor_after_resize(wide, narrow);
+            // The place inside a message is an estimate: within a row or two.
+            let near = &before[..24];
+            let top = numbered_words(&h, narrow)[0].clone();
+            assert!(near.contains(&top), "{back}: {top} is not in {near:?}");
+        }
     }
 
     /// The screen row the call's own header is drawn on.
