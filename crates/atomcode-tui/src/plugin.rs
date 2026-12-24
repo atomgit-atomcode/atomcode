@@ -2779,6 +2779,10 @@ impl UserInterface for Tui {
                         let opened = self
                             .host
                             .open_conversation(crate::block::Coord::default(), &open);
+                        if opened && season.is_some() {
+                            let mut m = self.host.moment.write().expect("moment poisoned");
+                            m.welcome_since = Some(m.now);
+                        }
                         if opened && setup_view.is_some() {
                             setup_opening = Some(open);
                         }
@@ -2889,11 +2893,11 @@ impl UserInterface for Tui {
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
                     timer = Some(timer.map_or(left, |every| every.min(left)));
                 }
-                if let Some(left) = m
-                    .festive_since
-                    .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)))
-                {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                for since in [m.welcome_since, m.festive_since].into_iter().flatten() {
+                    if let Some(left) = crate::festive::next_frame(m.now.0.saturating_sub(since.0))
+                    {
+                        timer = Some(timer.map_or(left, |every| every.min(left)));
+                    }
                 }
             }
             if self.host.mcp_needs_poll() {

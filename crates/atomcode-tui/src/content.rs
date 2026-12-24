@@ -162,8 +162,7 @@ pub struct WelcomeBlock {
     /// (`OpeningNotices::welcome_note`).
     pub note: Option<String>,
     pub model_setup: Option<crate::model_setup::SetupView>,
-    /// The holiday decoration under the header (`crate::festive`), finished: a
-    /// settled block does not move.
+    /// The holiday decoration under the header. Only its paint animates.
     pub season: Option<crate::festive::Season>,
 }
 
@@ -449,6 +448,25 @@ impl Content for WelcomeBlock {
         true
     }
 
+    fn animate_opening(&self, ctx: &RenderCtx, elapsed: u64, lines: &mut [Line]) {
+        let Some(season) = self.season else { return };
+        // The banner is the section between the header and the mascot.
+        // Repaint only its ornaments, never reflow tips or rebuild a login QR.
+        let Some(banner) = lines.split_mut(|line| line.spans.is_empty()).nth(1) else {
+            return;
+        };
+        let Some(first) = banner.first() else { return };
+        let inset = first.spans[0].width();
+        let width = first.width() - inset;
+        let art = crate::festive::rows(season, width, (&ctx.caps).into(), Some(elapsed));
+        if art.len() > 1 && art.len() == banner.len() {
+            for (row, frame) in banner.iter_mut().zip(art) {
+                row.spans.truncate(1);
+                row.spans.extend(frame.spans);
+            }
+        }
+    }
+
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
         let w = ctx.width as usize;
         // Nothing fits inside the padding, so there is no block — not a block of
@@ -508,6 +526,7 @@ impl Content for WelcomeBlock {
                 }
             }
         }
+        let facts_end = below.len();
         // Under them, dim and without a bullet: an aside about the screen, not
         // a fact about the session.
         // Separate the asides from the session facts with one blank row.
@@ -570,6 +589,28 @@ impl Content for WelcomeBlock {
             }
         }
 
+        // ---- Two columns only when the widest tip actually fits ----
+        //
+        // Tuix's criterion, and its reason: tip rows are not truncated, so two
+        // columns that do not fit get hard-wrapped by the terminal and the
+        // alignment of the column breaks. It used a fixed underestimate once and
+        // that is precisely what happened on a narrow terminal.
+        let gap = 4usize;
+        let left_w = if left.is_empty() {
+            PAD
+        } else {
+            // From the art, so a fork's taller or wider mascot lines the tips
+            // up beside it without touching this calculation.
+            if uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref()) {
+                PAD + crate::terminal_image::MASCOT_WIDTH as usize
+            } else {
+                PAD + self.brand.mascot.as_ref().map_or(0, Mascot::cells)
+            }
+        };
+        let tips_col = left_w + gap;
+        let tips_w = right.iter().map(Line::width).max().unwrap_or(0);
+        let two_columns = !left.is_empty() && !right.is_empty() && content_w >= tips_col + tips_w;
+
         let mut rows: Vec<Line> = Vec::new();
 
         // ---- The header: brand on the left, version · licence on the right ----
@@ -583,8 +624,20 @@ impl Content for WelcomeBlock {
         let brand_w = width::str_width(brand);
         let right_w = width::str_width(&right_txt);
         let brand_style = Style::new().fg(Color::role(Role::Brand));
-        if content_w > brand_w + right_w {
-            let fill = content_w - brand_w - right_w;
+        // Keep a pair of ornaments even with very short tips. The version
+        // and brand share the group's edges, not the terminal's edges.
+        let body_w = if two_columns {
+            tips_col - PAD + tips_w
+        } else {
+            (left_w - PAD).max(tips_w)
+        };
+        let group_w = if self.season.is_some() {
+            body_w.max(brand_w + right_w + 4).max(44).min(content_w)
+        } else {
+            content_w
+        };
+        if group_w > brand_w + right_w {
+            let fill = group_w - brand_w - right_w;
             rows.push(Line::from_spans(vec![
                 Span::raw(pad.clone()),
                 Span::styled(brand.to_string(), brand_style),
@@ -606,38 +659,20 @@ impl Content for WelcomeBlock {
         rows.push(Line::empty());
 
         if let Some(season) = self.season {
-            let art = crate::festive::rows(season, content_w, (&ctx.caps).into(), None);
-            if !art.is_empty() {
+            centre_welcome(&mut rows, w, group_w, PAD);
+            let art = crate::festive::rows(season, group_w, (&ctx.caps).into(), None);
+            if let Some(first) = art.first() {
+                let inset = w.saturating_sub(first.width()) / 2;
                 for mut line in art {
-                    line.spans.insert(0, Span::raw(pad.clone()));
+                    line.spans
+                        .insert(0, Span::raw(" ".repeat(inset)).decoration());
                     rows.push(line);
                 }
                 rows.push(Line::empty());
             }
         }
 
-        // ---- Two columns only when the widest tip actually fits ----
-        //
-        // Tuix's criterion, and its reason: tip rows are not truncated, so two
-        // columns that do not fit get hard-wrapped by the terminal and the
-        // alignment of the column breaks. It used a fixed underestimate once and
-        // that is precisely what happened on a narrow terminal.
-        let gap = 4usize;
-        let left_w = if left.is_empty() {
-            PAD
-        } else {
-            // From the art, so a fork's taller or wider mascot lines the tips
-            // up beside it without touching this calculation.
-            if uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref()) {
-                PAD + crate::terminal_image::MASCOT_WIDTH as usize
-            } else {
-                PAD + self.brand.mascot.as_ref().map_or(0, Mascot::cells)
-            }
-        };
-        let tips_col = left_w + gap;
-        let right_w = right.iter().map(Line::width).max().unwrap_or(0);
-        let two_columns = !left.is_empty() && !right.is_empty() && content_w >= tips_col + right_w;
-
+        let body_start = rows.len();
         if two_columns {
             for i in 0..left.len().max(right.len()) {
                 let mut line = left.get(i).cloned().unwrap_or_else(Line::empty);
@@ -662,10 +697,22 @@ impl Content for WelcomeBlock {
                 rows.push(line);
             }
         }
+        if self.season.is_some() {
+            centre_welcome(&mut rows[body_start..], w, body_w, PAD);
+            let (facts, notes) = below.split_at_mut(facts_end);
+            centre_welcome(facts, w, group_w, 0);
+            centre_welcome(notes, w, group_w, 0);
+        }
         rows.append(&mut below);
-
+        let setup_start = rows.len();
         use crate::model_setup::SetupView;
         if let Some(setup) = self.model_setup.as_ref() {
+            // Keep instructions readable without narrowing the QR and URL below.
+            let content_w = if self.season.is_some() {
+                content_w.min(76)
+            } else {
+                content_w
+            };
             rows.push(Line::empty());
             let heading = if matches!(setup, SetupView::Provider) {
                 Msg::ModelSetupProvider
@@ -813,6 +860,10 @@ impl Content for WelcomeBlock {
             rows.extend(cancel);
         }
 
+        if self.season.is_some() {
+            centre_welcome(&mut rows[setup_start..], w, group_w, PAD);
+        }
+
         // A trailing blank, so whatever arrives next (a connection notice, an
         // upgrade hint) does not butt against the last row. Tuix keeps one too.
         rows.push(Line::empty());
@@ -824,6 +875,31 @@ impl Content for WelcomeBlock {
             return Vec::new();
         }
         rows
+    }
+}
+
+/// Keep a section's internal columns intact. An unusually long path or
+/// notice can use extra room without moving the banner or clipping text.
+fn centre_welcome(rows: &mut [Line], width: usize, group: usize, existing_pad: usize) {
+    let widest = rows
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(existing_pad);
+    let shift = (width.saturating_sub(group.max(widest)) / 2).saturating_sub(existing_pad);
+    if shift == 0 {
+        return;
+    }
+    for row in rows {
+        if row.spans.is_empty() {
+            continue;
+        }
+        row.spans
+            .insert(0, Span::raw(" ".repeat(shift)).decoration());
+        if let Some(image) = &mut row.image {
+            image.rect.x += shift as u16;
+        }
     }
 }
 
@@ -4931,10 +5007,113 @@ mod tests {
             assert!(after.iter().all(|row| row.width() <= usize::from(width)));
             let kept: Vec<_> = after.iter().map(Line::plain).collect();
             for row in &before {
+                // The version moves in from the terminal edge, and session
+                // facts are inset to line up with the brand.
+                let text = row.plain();
                 assert!(
-                    kept.contains(&row.plain()),
+                    kept.iter()
+                        .any(|line| line.split_whitespace().eq(text.split_whitespace())),
                     "lost at {width}: {}",
                     row.plain()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn festive_welcome_stays_together_on_a_wide_terminal() {
+        let _locale = crate::i18n::test_lock();
+        for season in [
+            crate::festive::Season::NewYear,
+            crate::festive::Season::Spring,
+        ] {
+            let mut block = welcome();
+            block.season = Some(season);
+            block.tips = vec![
+                ("/webui".into(), "在浏览器打开同步会话".into()),
+                ("/provider".into(), "添加自定义模型".into()),
+                ("/remember".into(), "让它记住一件事".into()),
+                ("/loop".into(), "循环执行提示词".into()),
+                ("/goal".into(), "为本次会话设定目标".into()),
+            ];
+            let wide = block.lines(&wctx(230, true));
+            let mut with_note = welcome();
+            with_note.season = Some(season);
+            with_note.tips.clone_from(&block.tips);
+            with_note.note = Some("A long release notice ".repeat(7));
+            let noted = with_note.lines(&wctx(230, true));
+            assert_eq!(wide[..wide.len() - 1], noted[..wide.len() - 1]);
+
+            let greeting = crate::festive::greeting(season);
+            let banner = wide.iter().find(|l| l.plain().contains(&greeting)).unwrap();
+            let inset = banner.spans[0].width();
+            assert!((banner.width() + inset).abs_diff(230) <= 1);
+            assert_eq!(
+                wide[0].width(),
+                wide.iter()
+                    .find(|l| l.plain().contains("/webui"))
+                    .unwrap()
+                    .width()
+            );
+            let narrow = block.lines(&wctx(90, true));
+            assert_eq!(wide.len(), narrow.len());
+            for (a, b) in wide.iter().zip(narrow) {
+                assert_eq!(a.plain().trim_start(), b.plain().trim_start());
+                if !a.spans.is_empty() {
+                    assert_eq!(a.width(), b.width() + 70);
+                }
+            }
+            for width in [24, 40, 58, 90, 230] {
+                let lines = block.lines(&wctx(width, true));
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn first_run_holiday_animation_keeps_choices_and_image_stationary() {
+        let _locale = crate::i18n::test_lock();
+        for season in [
+            crate::festive::Season::NewYear,
+            crate::festive::Season::Spring,
+        ] {
+            let block = WelcomeBlock {
+                season: Some(season),
+                model_setup: Some(crate::model_setup::SetupView::Choose {
+                    second: true,
+                    expired: false,
+                }),
+                ..welcome()
+            };
+            let mut ctx = wctx(180, true);
+            ctx.caps.graphics = crate::caps::Graphics::ITerm2;
+            let settled = block.lines(&ctx);
+            let frame_at = |elapsed| {
+                let mut lines = settled.clone();
+                block.animate_opening(&ctx, elapsed, &mut lines);
+                lines
+            };
+            let first = frame_at(0);
+            let mid = frame_at(600);
+            assert_ne!(first, mid);
+            assert_ne!(mid, settled);
+            assert_eq!(frame_at(2400), settled);
+            let image = settled.iter().find_map(|line| line.image.as_ref()).unwrap();
+            assert!(image.rect.x > 50);
+            let title = settled
+                .iter()
+                .position(|line| line.plain().contains(t(Msg::ModelSetupTitle).as_ref()))
+                .unwrap();
+            assert!(settled[title].plain().starts_with(&" ".repeat(45)));
+            for frame in [first, mid] {
+                assert_eq!(&frame[title..], &settled[title..]);
+                assert_eq!(
+                    frame.iter().map(Line::width).collect::<Vec<_>>(),
+                    settled.iter().map(Line::width).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    frame.iter().find_map(|l| l.image.as_ref()).unwrap().rect,
+                    image.rect
                 );
             }
         }

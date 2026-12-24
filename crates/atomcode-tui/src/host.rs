@@ -1973,6 +1973,7 @@ impl Host {
         let mut m = self.moment.write().expect("moment poisoned");
         m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
+        m.welcome_since = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
         m.scroll = crate::moment::ScrollPos::BOTTOM;
@@ -7212,10 +7213,18 @@ impl Host {
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let lines = match slot.rows_at(&ctx).1 {
+                let mut lines = match slot.rows_at(&ctx).1 {
                     Some(lines) => lines,
                     None => Arc::new(block.content.lines(&ctx)),
                 };
+                if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
+                    let elapsed = moment.now.0.saturating_sub(since.0);
+                    block.content.animate_opening(
+                        &ctx,
+                        elapsed,
+                        Arc::make_mut(&mut lines).as_mut_slice(),
+                    );
+                }
                 // A Head preview clips the drawing to the two ends, with the
                 // muted fold note between them — the row the index counted as
                 // one of `head_rows`, so the count and the picture agree. The

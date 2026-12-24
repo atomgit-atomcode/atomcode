@@ -599,6 +599,8 @@ pub struct Moment {
     pub tick: u64,
     /// Click-triggered mascot playback; UI-only, never persisted as a fact.
     pub mascot_started: Option<Timestamp>,
+    /// Separate from the settings panel, which can open during playback.
+    pub welcome_since: Option<Timestamp>,
     /// When the panel came up with the holiday decoration on it, for the
     /// decoration's one-time animation ([`Moment::settle_festive`]).
     pub festive_since: Option<Timestamp>,
@@ -1297,6 +1299,9 @@ impl Moment {
     /// it when the panel leaves those pages. Read off what is on screen, once a
     /// frame, so every way onto a page is covered without being named.
     pub fn settle_festive(&mut self) {
+        self.welcome_since = self.welcome_since.filter(|since| {
+            crate::festive::next_frame(self.now.0.saturating_sub(since.0)).is_some()
+        });
         let up = self
             .settings_panel
             .as_ref()
