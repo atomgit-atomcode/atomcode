@@ -10,7 +10,7 @@ test('policy recovery acknowledgements never submit a model prompt', () => {
   const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
 
   assert.match(card, /const accepted = await onResolve\(action\)/);
-  assert.match(chat, /postLivePolicyInterventionResolution\(policyIntervention\.intervention_id, action\)/);
+  assert.match(chat, /postLivePolicyInterventionResolution\(\s*policyIntervention\.intervention_id,\s*action,/);
   assert.doesNotMatch(card, /onSubmit|COMPLETE_EXTERNALLY_MESSAGE|SKIP_STEP_MESSAGE/);
 });
 

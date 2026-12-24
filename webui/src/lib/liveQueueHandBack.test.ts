@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handBackDraft, OwnQueued } from './liveQueueHandBack';
+import { handBackDraft, OwnQueued } from './liveQueueHandBack.ts';
 
 function memoryStorage() {
   const data = new Map<string, string>();
