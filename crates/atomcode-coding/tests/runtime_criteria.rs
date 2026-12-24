@@ -9450,6 +9450,101 @@ async fn unavailable_dsh_does_not_prevent_native_start_or_model_requests() {
     }
 }
 
+/// A terminal's screen does not wait for the sidecar, and nothing the sidecar
+/// may govern gets ahead of it: a tool call made outside any step waits, and so
+/// does the first model request, which then carries the plugin's tool.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_terminal_starts_before_dsh_is_ready_and_its_first_step_waits_for_it() {
+    use atomcode_harness::seams::{ToolDispatchSvc, ToolsSvc};
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let front = atomcode_coding::front_end::FrontEnd::new();
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.prepare.front_end = Some(front.clone());
+    // The handshake is held, so a start that waited for it would take the
+    // host's ten-second limit and then come up without the plugin's tool.
+    let mut runtime = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        CodingRuntime::start(config),
+    )
+    .await
+    .expect("the screen must not wait for the sidecar")
+    .unwrap();
+
+    let app = front.app().unwrap();
+    let dispatch = app.service::<ToolDispatchSvc>().unwrap();
+    let read = app.service::<ToolsSvc>().unwrap().get("read_file").unwrap();
+    assert!(dispatch.applies(&read), "its policies are not known yet");
+    let call = atomcode_kernel::tool::ToolCall {
+        id: "outside-a-step".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    };
+    let mut outside = tokio::spawn({
+        let (dispatch, read) = (dispatch.clone(), read.clone());
+        async move { dispatch.prepare(&call, &read).await }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut outside)
+            .await
+            .is_err(),
+        "a call outside a step must wait for the sidecar"
+    );
+    assert!(recorder.requests.lock().unwrap().is_empty());
+
+    std::fs::write(root.join("release"), "").unwrap();
+    assert!(outside.await.unwrap().unwrap().is_none());
+    assert!(!dispatch.applies(&read), "settled: nothing governs it");
+    turn(&mut runtime, "hello").await;
+    assert!(
+        recorder.tools.lock().unwrap()[0]
+            .iter()
+            .any(|name| name == "dsh_probe"),
+        "the first request must carry the plugin's tool"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Without a screen to bring up, the start still includes the sidecar: a caller
+/// may list or run a plugin's tools the moment it returns.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_start_without_a_terminal_returns_with_dsh_ready() {
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let started = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh));
+    tokio::pin!(started);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1500), &mut started)
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join("release"), "").unwrap();
+    let runtime = started.await.unwrap();
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// Hold the installer's OS lock from another process through a complete
 /// runtime start and native read. Dropping stdin releases the child on panic.
 #[cfg(unix)]

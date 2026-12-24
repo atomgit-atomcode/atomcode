@@ -9,6 +9,9 @@ use tokio::time::Instant;
 
 struct State {
     live: Option<Arc<Runtime>>,
+    /// The first start is still running in the background. Which policies are
+    /// required is not known yet, so whatever they could govern waits for it.
+    first_start: bool,
     retry_at: Instant,
     failures: u32,
     tool_required: bool,
@@ -38,6 +41,7 @@ impl Supervisor {
         ctx: &Context,
         config: &Value,
         drive: Option<drive::Drive>,
+        background: bool,
     ) -> Result<(), String> {
         let host = Arc::new(Self {
             shadow_epoch: Default::default(),
@@ -66,6 +70,7 @@ impl Supervisor {
             catalog: Arc::downgrade(&ctx.require::<ToolsSvc>().map_err(|e| e.to_string())?),
             state: Mutex::new(State {
                 live: None,
+                first_start: false,
                 retry_at: Instant::now(),
                 failures: 0,
                 tool_required: false,
@@ -77,7 +82,16 @@ impl Supervisor {
             prompts: Default::default(),
             starting: Default::default(),
         });
-        host.ensure().await;
+        // Decided before any listener is registered: nothing may run between
+        // here and the start without knowing that it has to wait.
+        let background = background && {
+            let mut state = host.state.lock().unwrap();
+            state.first_start = !host.dormant(&state);
+            state.first_start
+        };
+        if !background {
+            host.ensure().await;
+        }
         let _ = ctx
             .provide::<ToolDispatchSvc>(host.clone())
             .map_err(|e| e.to_string())?;
@@ -152,6 +166,13 @@ impl Supervisor {
         // The team row may already have recreated idle members before this
         // optional host mounted. Subscribe first, then inspect the live registry.
         host.schedule_members();
+        if background {
+            let starting = host.clone();
+            tokio::spawn(async move {
+                starting.ensure().await;
+                starting.schedule_members();
+            });
+        }
         let diagnostic = host.clone();
         atomcode_harness::plugins::self_knowledge::describes_live(
             ctx,
@@ -164,6 +185,7 @@ impl Supervisor {
                 if configured.as_ref().is_ok_and(Vec::is_empty)
                     && state.live.is_none()
                     && state.reason.is_empty()
+                    && !state.first_start
                 {
                     return None;
                 }
@@ -186,6 +208,7 @@ impl Supervisor {
                         }
                     }
                     None if !state.reason.is_empty() => "Sidecar unavailable.".into(),
+                    None if state.first_start => "Sidecar is starting.".into(),
                     None => "DSH is dormant in this runtime.".into(),
                 };
                 Some(format!("DSH plugins: {configured} {status} Use `atomcode plugin list` for installed packages. Install with `atomcode plugin install dsh:<npm-spec>`, then authorize its Node code with `atomcode plugin trust dsh:<package>`. Revoke with `atomcode plugin untrust dsh:<package>`."))
@@ -240,6 +263,23 @@ impl Supervisor {
         self.state.lock().unwrap().live.clone()
     }
 
+    /// Nothing was ever installed: probe without creating a profile or backing
+    /// off the first installation. Any failure since keeps normal recovery.
+    fn dormant(&self, state: &State) -> bool {
+        state.live.is_none()
+            && state.failures == 0
+            && matches!(entry(&self.dirs).try_exists(), Ok(false))
+            && matches!(dsh_trust::policy_dir(&self.dirs).try_exists(), Ok(false))
+    }
+
+    /// Wait for a background first start, and join it if it has not begun.
+    async fn settled(&self) {
+        let pending = self.state.lock().unwrap().first_start;
+        if pending {
+            self.ensure().await;
+        }
+    }
+
     async fn ensure(&self) {
         self.ensure_for_revision(None).await;
     }
@@ -247,14 +287,9 @@ impl Supervisor {
     async fn ensure_for_revision(&self, revision: Option<u64>) {
         let _serial = self.starting.lock().await;
         {
-            let state = self.state.lock().unwrap();
-            // Probe an unused host without creating a profile or backing off
-            // the first installation. Preserve normal recovery after any failure.
-            if state.live.is_none()
-                && state.failures == 0
-                && matches!(entry(&self.dirs).try_exists(), Ok(false))
-                && matches!(dsh_trust::policy_dir(&self.dirs).try_exists(), Ok(false))
-            {
+            let mut state = self.state.lock().unwrap();
+            if self.dormant(&state) {
+                state.first_start = false;
                 return;
             }
             // An explicit catalogue read can follow a committed profile change
@@ -284,6 +319,7 @@ impl Supervisor {
                 old.withdraw_catalog();
             }
         }
+        let started = std::time::Instant::now();
         let mut seen = SeenPolicies::default();
         let activation = dsh_trust::lock_for_activation(&self.dirs);
         let profile_busy = activation.as_ref().is_err_and(|err| {
@@ -297,7 +333,9 @@ impl Supervisor {
             },
             Err(error) => Err(error.to_string()),
         };
+        crate::runtime::record_startup_phase("dsh_start", started.elapsed(), Some(result.is_ok()));
         let mut state = self.state.lock().unwrap();
+        state.first_start = false;
         match result {
             Ok(runtime) => {
                 if self.stop.is_cancelled() {
@@ -305,9 +343,21 @@ impl Supervisor {
                     runtime.withdraw_catalog();
                     return;
                 }
+                // A rewind while this start ran retired its journal, and had no
+                // live connection to drop. Drop it here; the next ensure starts
+                // one that reads the rewound log.
+                let outdated = runtime.journal.as_ref().is_some_and(|j| j.retired());
+                if outdated {
+                    runtime.rpc.disconnect();
+                }
                 state.live = Some(runtime);
                 state.failures = 0;
-                state.retry_at = Instant::now() + Duration::from_secs(1);
+                state.retry_at = Instant::now()
+                    + if outdated {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    };
                 state.reason.clear();
             }
             Err(reason) => {
@@ -380,13 +430,16 @@ impl ToolDispatch for Supervisor {
         state
             .live
             .as_ref()
-            .map_or(state.tool_required, |r| r.applies(tool))
+            .map_or(state.tool_required || state.first_start, |r| {
+                r.applies(tool)
+            })
     }
     async fn prepare(
         &self,
         call: &ToolCall,
         tool: &Arc<dyn Tool>,
     ) -> Result<Option<ToolPreparation>, String> {
+        self.settled().await;
         if let Some(live) = self.live() {
             return live.prepare(call, tool).await;
         }
@@ -429,6 +482,7 @@ impl Waterfall<AgentRequest> for Supervisor {
         req: &mut ModelRequest,
         next: Next<'_, AgentRequest>,
     ) -> Result<ModelResponse, RequestError> {
+        self.settled().await;
         if let Some(live) = self.live() {
             return live.handle(req, next).await;
         }

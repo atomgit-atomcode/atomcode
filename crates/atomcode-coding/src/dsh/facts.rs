@@ -51,6 +51,11 @@ impl Journal {
         child
     }
 
+    /// Whether a rewind has retired this journal since it was activated.
+    pub fn retired(&self) -> bool {
+        *self.current.lock().unwrap() != Some(self.epoch)
+    }
+
     pub fn check_drive_epoch(&self, epoch: &Value) -> anyhow::Result<()> {
         let _current = self.active()?;
         anyhow::ensure!(epoch == &json!(self.epoch), "obsolete shadow epoch");

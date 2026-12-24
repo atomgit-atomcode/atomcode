@@ -2407,6 +2407,7 @@ fn compose_hosted(
                     .as_ref()
                     .map(|stored| (stored.store.clone(), stored.status.clone())),
                 cwd: working_dir.to_path_buf(),
+                background_start: host.front_end.is_some(),
             }),
     ));
     registry.register(Arc::new(InjectProvider(providers.clone())));
