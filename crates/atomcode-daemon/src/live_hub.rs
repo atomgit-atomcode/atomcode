@@ -818,6 +818,17 @@ impl LiveViewHub {
         self.events.receiver_count() > 0
     }
 
+    /// Whether stopping this hub's runtime would cut something short: a turn,
+    /// or a goal or loop that is only between two of them.
+    pub fn work_in_progress(&self) -> bool {
+        let between_turns = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.loop_progress.is_some()
+                || state.goal_progress.as_ref().is_some_and(|goal| goal.active)
+        };
+        between_turns || self.turn_in_progress()
+    }
+
     pub fn join(&self) -> Result<LiveJoin, HubError> {
         self.join_for_provider(None)
     }

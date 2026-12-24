@@ -151,6 +151,7 @@ import {
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
+import { terminalFollow } from '../lib/terminalFollow';
 import {
   acknowledgeLiveSteers,
   isSteerPending,
@@ -329,7 +330,8 @@ interface PermissionRequestEvent {
 interface ChatProps {
   browseSession?: SessionMetaWithProject | null;
   onReturnToBound?: () => void;
-  onContinueBrowse?: () => void;
+  /** `leaveRunning`: the bound session's turn goes on without this page. */
+  onContinueBrowse?: (leaveRunning: boolean) => void;
   /** The browsed history is on screen at its end (nobody is reading back). */
   onBrowseReadingEnd?: (atEnd: boolean) => void;
   /** Whether this page shares the live runtime, and whether that runtime still
@@ -877,6 +879,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
   syncRef.current = sync;
+  // Whether the session shown is the one the embedded terminal shows. Null:
+  // no terminal, or not known before the first snapshot.
+  const [terminalView, setTerminalView] = useState<'here' | 'beside' | null>(null);
+  useLayoutEffect(() => {
+    if (!sync) setTerminalView(null);
+    terminalFollow().set(sync && terminalView === 'here');
+  }, [sync, terminalView]);
+  useEffect(() => () => terminalFollow().set(false), []);
+  // Beside the terminal a page is live, but on its own.
+  const synced = sync && terminalView !== 'beside';
   useLayoutEffect(() => {
     rememberRuntimeModel(null);
     // A selection made in standalone chat is not a pending shared-runtime switch.
@@ -1344,18 +1356,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
       // 无 id（新建）则不加载、直接落地。
       setLoading(sessionId != null && !cached);
-      // sync 模式：本端在侧栏切到另一个（已存在）会话时，请后端打开它。TUI 只在
-      // 目标是它自己持有的会话时跟随；其他会话在旁边另起运行时，TUI 不动。
+      // sync 模式：本端切到另一个会话时，请后端打开它。本窗口显示的正是 TUI 当前
+      // 会话、且没有别的窗口也在同步时，TUI 一起切过去；否则在旁边另起运行时，
+      // TUI 和别的窗口都不动。
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
         if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
         const epoch = syncEpoch.current;
-        const ready = postLiveSwitchSession(sessionId)
+        const ready = postLiveSwitchSession(sessionId, terminalFollow().leads() ? 'when_free' : undefined)
           .then((result) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
-            if (epoch !== syncEpoch.current) return !syncRef.current;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
             // Another atomcode held it, so the runtime opened a copy: follow it
             // there and say so — the original is untouched where it is open.
             if (result.ok && result.forkedFrom && result.sessionId) {
@@ -1409,7 +1423,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           })
           .catch((error) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
-            if (epoch !== syncEpoch.current) return !syncRef.current;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
             if (relayUnavailable(error)) {
               // The switch may have succeeded before its reply was lost.
               // Reconcile via the target's live snapshot, never repeat the POST.
@@ -2207,6 +2222,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setLoopSampledAt(Date.now());
       setLoopProgress(e.loop_progress ?? null);
       liveSessionIdRef.current = e.session_id || null;
+      setTerminalView(e.terminal ?? null);
       // Historical timestamps come from the daemon's native transcript projection.
       // Older sessions may not have transcript records; leave those timestamps absent
       // instead of relabelling the whole conversation with the reconnect wall clock.
@@ -2596,8 +2612,39 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   // ── Sync toggle: start / stop the live stream ──
+  /** Bring the terminal to the session shown here, which so far runs beside it. */
+  function takeTerminalAlong() {
+    const sid = activeIdRef.current;
+    if (!sid) return;
+    const epoch = syncEpoch.current;
+    const generation = sessionGenerationRef.current;
+    const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
+    postLiveSwitchSession(sid, 'now')
+      .then((result) => {
+        if (!current()) return;
+        if (result.ok && result.forkedFrom && result.sessionId) {
+          noticeAfterSwitchRef.current = { sessionId: result.sessionId, text: t('sync.sessionForked') };
+          setSessionSwitchNotice(noticeAfterSwitchRef.current.text);
+          onSessionId(result.sessionId);
+        } else if (!result.ok) {
+          setSessionSwitchNotice(result.activeTurn ? t('sync.followBusy') : t('sync.switchFailed', { error: result.error ?? '' }));
+        }
+        // The runtime this page streamed from was handed over — and may be gone
+        // even when the terminal then refused to move.
+        startLiveStream();
+      })
+      .catch((error) => {
+        if (!current()) return;
+        // The reply was lost, not necessarily the move: the snapshot tells.
+        if (relayUnavailable(error)) setRelayWaiting(true);
+        else setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
+        startLiveStream();
+      });
+  }
+
   function toggleSync() {
     if (compactingRef.current || compactCommandRef.current) return;
+    if (sync && terminalView === 'beside') { takeTerminalAlong(); return; }
     setSync((prev) => {
       const next = !prev;
       if (next) {
@@ -2627,7 +2674,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           const epoch = syncEpoch.current;
           const generation = sessionGenerationRef.current;
           const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
-          postLiveSwitchSession(sid)
+          postLiveSwitchSession(sid, 'now')
             .then((result) => {
               if (!current()) return;
               if (!result.ok) {
@@ -5341,12 +5388,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             onAddImages={addImageFiles}
           />
           <button
-            class={'btn-sync' + (sync ? ' active' : '')}
+            class={'btn-sync' + (synced ? ' active' : '')}
             disabled={compacting}
             onClick={toggleSync}
-            title={sync ? t('sync.on') : t('sync.off')}
+            title={terminalView === 'here' ? t('sync.follows') : terminalView === 'beside' ? t('sync.beside') : synced ? t('sync.on') : t('sync.off')}
             aria-label={t('sync.toggle')}
-            aria-pressed={sync}
+            aria-pressed={synced}
           >
             {/* lucide `arrow-left-right` — matches the pencil design's sync icon. */}
             <svg
@@ -5705,10 +5752,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const target = activeSession?.name || sessionId || '';
     // Held by another runtime: only a copy can be continued here.
     const held = browseActivity ?? null;
+    // With a terminal embedded the turn keeps its runtime when this page moves
+    // on. Anything only this page would lose (queue, goal, question) holds it.
+    const mayLeaveRunning = sync && terminalView !== null && busy && !hasBlockingInteraction && !pendingWork;
     const description = held === 'running' ? t('browse.heldRunning')
       : held === 'waiting' ? t('browse.heldWaiting')
       : held === 'open' ? t('browse.heldOpen')
-      : t(busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
+      : t(mayLeaveRunning ? 'browse.leaveRunning' : busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
@@ -5728,7 +5778,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <div class="session-browse-actions">
             <button class="session-browse-return" onClick={onReturnToBound}>{t(executing ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
             {!executing && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
-            {!executing && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
+            {(!executing || mayLeaveRunning) && !held && <button class="session-browse-continue" onClick={() => onContinueBrowse?.(mayLeaveRunning)}>{t('browse.continue')}</button>}
           </div>
         </div>
       </div>

@@ -2132,6 +2132,10 @@ pub struct SessionSummary {
     /// it is ([`native_live::opens_in_place`]). Only said of a held session.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub opens_in_place: bool,
+    /// Held by the embedded terminal, on screen or in a background slot: a page
+    /// the terminal follows can bring it to the terminal's front.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_terminal: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2245,6 +2249,7 @@ fn catalog_entry_to_session_summary(
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
         opens_in_place: false,
+        in_terminal: false,
     }
 }
 
@@ -2421,6 +2426,7 @@ fn project_sessions(
         .map(|(entry, activity)| SessionSummary {
             activity,
             opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+            in_terminal: activity.is_some() && native_live::terminal_holds(&entry.id),
             ..catalog_entry_to_session_summary(entry, &dirs)
         })
         .collect()
@@ -3282,7 +3288,8 @@ async fn get_todo_sources(
 
 /// GET /projects/:hash/sessions/:id/activity - What a runtime holding the
 /// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`,
-/// and `opens_in_place` when that runtime is this daemon's own.
+/// `opens_in_place` when that runtime is this daemon's own, and `in_terminal`
+/// when it is the embedded terminal's.
 ///
 /// One lease probe and a log tail, for a page watching a session another
 /// process holds; the listing answers the same for every row at once.
@@ -3296,13 +3303,15 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         let bucket = NativeSessionManager::with_root(root.join(&hash));
         let activity = bucket.activity(&id).map_err(std::io::Error::other)?;
         let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
-        Ok((activity, opens_in_place))
+        let in_terminal = activity.is_some() && native_live::terminal_holds(&id);
+        Ok((activity, opens_in_place, in_terminal))
     })
     .await
     {
-        Ok((activity, opens_in_place)) => Json(serde_json::json!({
+        Ok((activity, opens_in_place, in_terminal)) => Json(serde_json::json!({
             "activity": activity,
             "opens_in_place": opens_in_place,
+            "in_terminal": in_terminal,
         }))
         .into_response(),
         Err(error) => {

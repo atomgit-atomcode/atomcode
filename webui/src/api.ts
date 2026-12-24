@@ -430,6 +430,8 @@ export interface SessionMeta {
   activity?: SessionActivity;
   /** Held by the daemon's own runtime: a live page can switch to it as it is. */
   opens_in_place?: boolean;
+  /** Held by the embedded terminal: a page it follows can bring it to the front. */
+  in_terminal?: boolean;
 }
 
 export type SessionActivity = 'open' | 'running' | 'waiting';
@@ -437,6 +439,7 @@ export type SessionActivity = 'open' | 'running' | 'waiting';
 export interface SessionHolder {
   activity: SessionActivity | null;
   opensInPlace: boolean;
+  inTerminal: boolean;
 }
 
 export interface TeamMember {
@@ -604,11 +607,12 @@ export async function getSessionActivity(projectHash: string, sessionId: string)
   const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/activity`, {
     headers: authHeaders(),
   });
-  const body = await readJson(resp) as { activity?: unknown; opens_in_place?: unknown };
+  const body = await readJson(resp) as { activity?: unknown; opens_in_place?: unknown; in_terminal?: unknown };
   const activity = body?.activity;
   return {
     activity: activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null,
     opensInPlace: body?.opens_in_place === true,
+    inTerminal: body?.in_terminal === true,
   };
 }
 
@@ -1355,7 +1359,7 @@ export interface LiveLoopProgress {
 export type LiveWireEvent =
   | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
-  | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null })
+  | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null; terminal?: 'here' | 'beside' })
   | ({ type: 'goal_changed' } & LiveGoalProgress)
   | ({ type: 'loop_changed' } & LiveLoopProgress)
   | { type: 'provider'; provider: string; model?: string | null }
@@ -1591,6 +1595,9 @@ export async function postLiveCompact(sessionId?: string): Promise<{ accepted: b
 /** Ask the bound native runtime to resume an existing session. */
 export async function postLiveSwitchSession(
   sessionId: string,
+  /** Take the embedded terminal along: `now` because the person asked for it,
+   *  `when_free` only if that disturbs no other window or running task. */
+  follow?: 'now' | 'when_free',
 ): Promise<{
   ok: boolean;
   activeTurn: boolean;
@@ -1606,7 +1613,7 @@ export async function postLiveSwitchSession(
   const resp = await apiFetch('/live/switch_session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({ session_id: sessionId, ...(follow ? { follow } : {}) }),
   });
   const body = await readJson(resp) as {
     ok?: boolean;

@@ -1090,6 +1090,60 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
     })
 }
 
+/// Move the embedded terminal to `session`, for a page that follows it.
+///
+/// `Ok(None)` leaves the terminal where it is and the caller to its usual path:
+/// there is no terminal, it holds the session already, or — unless the person
+/// asked for exactly this (`now`) — the session is somebody else's view or is
+/// working on a runtime beside the terminal, which moving it would disturb.
+///
+/// A session the WebUI runs beside the terminal is handed over: that runtime is
+/// stopped first, or its lease would make the terminal open a copy. The headless
+/// lock is held until the terminal has arrived, so a page reconnecting to the
+/// session in between cannot take the lease back.
+pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resumed>, HubError> {
+    // Detached: a browser that goes away must not leave the handover half done.
+    tokio::spawn(async move {
+        let mut owner = headless().lock().await;
+        match embedded_binding() {
+            Some(terminal) if terminal.session_id != session && !terminal_holds(&session) => {}
+            _ => return Ok(None),
+        }
+        let beside = owner
+            .iter()
+            .find(|(_, runtime)| headless_session(runtime) == session)
+            .map(|(hub_id, runtime)| (*hub_id, runtime.hub.clone()));
+        if let Some((hub_id, hub)) = beside {
+            if !now && hub.has_watchers() {
+                return Ok(None);
+            }
+            if hub.work_in_progress() {
+                return if now {
+                    Err(HubError::ActiveTurn)
+                } else {
+                    Ok(None)
+                };
+            }
+            if let Some(runtime) = owner.remove(&hub_id) {
+                let _ = hub.unbind_retired(&runtime.binding);
+                hubs().forget_hub(&hub);
+                if !matches!(
+                    tokio::time::timeout(FORCE_RELEASE_SHUTDOWN_TIMEOUT, runtime.handle.shutdown())
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    return Err(HubError::RuntimeRejected(format!(
+                        "session {session} could not be handed to the terminal"
+                    )));
+                }
+            }
+        }
+        resume_or_fork_session(session).await.map(Some)
+    })
+    .await
+    .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?
+}
+
 /// The session a conversation opened beside the terminal runs in: `session`
 /// itself, or — when another atomcode process holds it — a copy of it, the same
 /// way [`resume_or_fork_session`] answers for the session being navigated.

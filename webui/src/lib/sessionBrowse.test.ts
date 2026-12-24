@@ -24,6 +24,8 @@ test("the daemon's own idle runtime is not another terminal, but only a live pag
   assert.equal(heldElsewhere('open', true, false), true);
   assert.equal(heldElsewhere('running', true, true), true);
   assert.equal(heldElsewhere('waiting', true, true), true);
+  // In a background slot of the terminal that follows this page.
+  assert.equal(heldElsewhere('running', false, true, true), false);
 });
 
 test('slow refreshes do not overlap or overwrite a newer page', async () => {

@@ -735,9 +735,10 @@ export function Sidebar({
           const next = current.map((session) => {
             if (session.project_hash !== hash || !activity.has(session.id)) return session;
             const now = activity.get(session.id);
-            if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place) return session;
+            if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place
+              && now?.in_terminal === session.in_terminal) return session;
             changed = true;
-            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place };
+            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place, in_terminal: now?.in_terminal };
           });
           return changed ? next : current;
         });

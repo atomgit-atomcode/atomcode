@@ -10,9 +10,11 @@ export function sessionSelectionDisposition(bound: string | null, selected: stri
 
 /** Whether a runtime this page cannot switch to holds the session. The daemon's
  *  own idle runtime is no obstacle to a `shared` (live) page: the switch joins
- *  it. A standalone page sends over `/chat`, which that runtime's lease refuses. */
-export function heldElsewhere(activity: SessionActivity | null | undefined, opensInPlace: boolean | undefined, shared: boolean): boolean {
-  if (activity == null) return false;
+ *  it. A standalone page sends over `/chat`, which that runtime's lease refuses.
+ *  `reachable`: the embedded terminal holds it and follows this page, so the
+ *  switch brings it to the terminal's front, running or not. */
+export function heldElsewhere(activity: SessionActivity | null | undefined, opensInPlace: boolean | undefined, shared: boolean, reachable = false): boolean {
+  if (activity == null || reachable) return false;
   return !(shared && opensInPlace === true && activity === 'open');
 }
 

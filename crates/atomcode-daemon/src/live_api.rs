@@ -1060,6 +1060,10 @@ pub(crate) enum LiveWireEvent {
         goal: Option<LiveGoalSnapshot>,
         #[serde(skip_serializing_if = "Option::is_none")]
         loop_progress: Option<atomcode_coding::LoopProgress>,
+        /// With a terminal embedded: `"here"` when this is the session it
+        /// shows, `"beside"` when the session runs next to it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terminal: Option<&'static str>,
     },
     #[serde(rename = "provider_selection_pending")]
     ProviderSelectionPending {
@@ -2184,6 +2188,13 @@ pub(crate) async fn live_stream(
             working_dir: snapshot_wd.to_string_lossy().to_string(),
             goal: initial_goal.as_ref().map(goal_snapshot),
             loop_progress: join.loop_progress.clone(),
+            terminal: crate::native_live::embedded_binding().map(|terminal| {
+                if terminal.session_id == join.binding.session_id {
+                    "here"
+                } else {
+                    "beside"
+                }
+            }),
         },
     ));
     if let Some(current) = join.pending_turn_model.clone() {
@@ -3035,11 +3046,26 @@ pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveSwitchSessionReq {
     pub session_id: String,
+    /// Whether the embedded terminal goes along. Absent: it stays, unless it
+    /// holds the session itself.
+    #[serde(default)]
+    pub follow: Option<TerminalFollow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalFollow {
+    /// The page shows the terminal's session and navigates: the terminal goes
+    /// along unless that would disturb the session's own runtime or viewers.
+    WhenFree,
+    /// The person asked for this session in the terminal.
+    Now,
 }
 
 /// POST /live/switch_session — webui 切到「已存在」的会话。
 ///
-/// 内嵌 TUI 只共享它自己持有的会话（前台或后台槽位）：切到这些会话时 TUI
+/// 页面开着同步（`follow`）时 TUI 一起切过去，原来在跑的任务转到 TUI 后台。
+/// 否则内嵌 TUI 只共享它自己持有的会话（前台或后台槽位）：切到这些会话时 TUI
 /// 跟随；切到其他会话则在旁边另起运行时，TUI 不动。
 ///
 /// `moved_from` 是被导航的运行时原来所在的会话：只有订阅着它的事件流会收到
@@ -3052,10 +3078,27 @@ pub(crate) async fn live_switch_session_endpoint(
     State(state): State<AppState>,
     Json(req): Json<LiveSwitchSessionReq>,
 ) -> impl IntoResponse {
-    // A terminal shares only its own session: another one is opened beside it
-    // rather than navigating the terminal away from what it is doing. The
-    // daemon's project view stays the terminal's, too.
-    if let Some(opened) = open_beside_terminal(&state, &req.session_id).await {
+    let before = crate::native_live::binding()
+        .ok()
+        .map(|binding| binding.session_id);
+    let moved = match req.follow {
+        Some(follow) => {
+            crate::native_live::move_terminal_to(
+                req.session_id.clone(),
+                follow == TerminalFollow::Now,
+            )
+            .await
+        }
+        None => Ok(None),
+    };
+    // Without a page that follows it, a terminal shares only its own session:
+    // another one is opened beside it rather than navigating the terminal away
+    // from what it is doing. The daemon's project view stays the terminal's, too.
+    let beside = match &moved {
+        Ok(None) => open_beside_terminal(&state, &req.session_id).await,
+        _ => None,
+    };
+    if let Some(opened) = beside {
         return Json(match opened {
             Ok((session_id, forked_from)) => serde_json::json!({
                 "ok": true,
@@ -3070,10 +3113,12 @@ pub(crate) async fn live_switch_session_endpoint(
             }),
         });
     }
-    let before = crate::native_live::binding()
-        .ok()
-        .map(|binding| binding.session_id);
-    match crate::native_live::resume_or_fork_session(req.session_id).await {
+    let resumed = match moved {
+        Ok(Some(resumed)) => Ok(resumed),
+        Ok(None) => crate::native_live::resume_or_fork_session(req.session_id).await,
+        Err(error) => Err(error),
+    };
+    match resumed {
         Ok(resumed) => {
             let moved_from = before.filter(|id| resumed.changed.session_id.as_ref() != Some(id));
             crate::update_project_state(

@@ -1954,14 +1954,18 @@ impl Background {
         across_projects: bool,
     ) -> Result<HostReply, HostError> {
         let _op = self.op.lock().await;
-        self.resume_locked(session, target, across_projects).await
+        self.resume_locked(session, target, across_projects, false)
+            .await
     }
 
+    /// `new_too`: a conversation with nothing said in it yet is a destination
+    /// as well — a page that just started one takes the terminal there.
     async fn resume_locked(
         &self,
         session: String,
         target: String,
         project_navigation: bool,
+        new_too: bool,
     ) -> Result<HostReply, HostError> {
         let front = {
             let state = self.state.lock().expect("background poisoned");
@@ -2013,7 +2017,11 @@ impl Background {
         let mut working_dir = front.working_dir_now().await;
         let entry = if project_navigation {
             let scan = crate::host::scan_session_catalog().await?;
-            let entry = find_switchable_entry(&scan.entries, &target)?;
+            let entry = if new_too {
+                crate::host::unique_stored_entry(&scan.entries, &target)?
+            } else {
+                find_switchable_entry(&scan.entries, &target)?
+            };
             if entry.needs_newer_version {
                 return Err(HostError::Failed {
                     message: "Update AtomCode before opening this session.".into(),
@@ -2563,7 +2571,7 @@ impl atomcode_daemon::native_live::EmbeddedSessions for Background {
     ) -> Result<atomcode_daemon::native_live::Resumed, atomcode_daemon::live_hub::HubError> {
         let _op = self.op.lock().await;
         let reply = self
-            .resume_locked(expected, target.clone(), true)
+            .resume_locked(expected, target.clone(), true, true)
             .await
             .map_err(embedded_navigation_error)?;
         // The operation already committed. Do not ask for another full replay:

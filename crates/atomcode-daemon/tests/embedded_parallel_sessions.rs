@@ -334,6 +334,63 @@ api_key = "test"
     assert_eq!(slot["moved_from"], "embedded-session");
     assert_eq!(*owner.switched_to.lock().unwrap(), ["background-slot"]);
 
+    // A page that follows the terminal takes it along, to a session nobody runs
+    // and to one the WebUI has been running beside it — whose runtime lets go
+    // first, or the terminal would find the lease held and open a copy.
+    let switch = |session: String, follow: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/live/switch_session"))
+                .json(&serde_json::json!({ "session_id": session, "follow": follow }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let moves = || owner.switched_to.lock().unwrap().split_off(1);
+    let idle = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project, "sync": true }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let followed = switch(idle.clone(), "when_free").await;
+    assert_eq!(followed["ok"], true, "{followed}");
+    assert_eq!(followed["session_id"], idle.as_str());
+    assert_eq!(followed["moved_from"], "embedded-session");
+    assert_eq!(moves(), [idle]);
+
+    // Another window watches this one: navigating there joins it and leaves the
+    // terminal alone; only asking for it in the terminal hands it over.
+    let watching = client
+        .get(format!("http://{addr}/live?session_id={third}"))
+        .send()
+        .await
+        .unwrap();
+    let joined = switch(third.clone(), "when_free").await;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!(joined["moved_from"], serde_json::Value::Null);
+    assert!(moves().is_empty(), "the terminal stayed put");
+    assert_eq!(first_sse_event(watching).await["terminal"], "beside");
+    let handed = switch(third.clone(), "now").await;
+    assert_eq!(handed["ok"], true, "{handed}");
+    assert_eq!(handed["moved_from"], "embedded-session");
+    assert_eq!(moves(), [third.clone()]);
+    assert!(
+        atomcode_daemon::native_live::binding_in(&third).is_none(),
+        "its runtime beside the terminal is gone"
+    );
+
     // Serving the other conversations moved the registry's "current" session,
     // but a request that names none — the phone's stop, an unscoped answer,
     // the terminal echoing its input — is still about the terminal's.
@@ -473,6 +530,15 @@ api_key = "test"
     let (status, busy_delete) = delete(second.clone()).await;
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{busy_delete}");
     assert_eq!(busy_delete["code"], "SESSION_BUSY", "{busy_delete}");
+    // Nor is it handed to the terminal: that would cut its turn short.
+    let handed = switch(second.clone(), "now").await;
+    assert_eq!(handed["ok"], false, "{handed}");
+    assert_eq!(handed["active_turn"], true, "{handed}");
+    let joined = switch(second.clone(), "when_free").await;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!(joined["moved_from"], serde_json::Value::Null);
+    assert!(moves().is_empty());
+    assert_eq!(health().await["active_live"], 2, "both still run");
     // A message queued in one conversation is taken back from that one. The
     // terminal's, which a request naming no session is about, never had it.
     let queued: serde_json::Value = client

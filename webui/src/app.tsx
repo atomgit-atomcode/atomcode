@@ -5,6 +5,7 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { terminalFollow } from './lib/terminalFollow';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
@@ -455,7 +456,8 @@ export function App() {
 
   function handleSelectSession(session: SessionMetaWithProject) {
     const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current,
-      heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared));
+      heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared,
+        session.in_terminal === true && terminalFollow().leads()));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
     if (disposition === 'browse') {
       setBrowseSession(session); setSidebarOpen(false); return;
@@ -543,7 +545,8 @@ export function App() {
   }
 
   useEffect(() => {
-    setBrowseActivity(browseSession && heldElsewhere(browseSession.activity, browseSession.opens_in_place, runtimeState.current.shared)
+    setBrowseActivity(browseSession && heldElsewhere(browseSession.activity, browseSession.opens_in_place, runtimeState.current.shared,
+      browseSession.in_terminal === true && terminalFollow().leads())
       ? browseSession.activity ?? null : null);
     setBrowseForkError(null);
   }, [browseSession?.id, browseSession?.project_hash]);
@@ -565,8 +568,9 @@ export function App() {
         settled = idleSince !== null && performance.now() - idleSince >= AUTO_CONTINUE_SETTLE_MS;
         return getSessionActivity(hash, id);
       },
-      apply: ({ activity, opensInPlace }) => {
-        const held = heldElsewhere(activity, opensInPlace, runtimeState.current.shared);
+      apply: ({ activity, opensInPlace, inTerminal }) => {
+        const held = heldElsewhere(activity, opensInPlace, runtimeState.current.shared,
+          inTerminal && terminalFollow().leads());
         setBrowseActivity(held ? activity : null);
         if (settled && !held && browseSession && !executionActiveRef.current && !runtimeState.current.pendingWork
           && browseAtEnd.current && !forkingRef.current && historyWorkbench !== id) activateSession(browseSession);
@@ -866,7 +870,7 @@ export function App() {
             browseSession={browseSession}
             onExecutionState={reportExecution}
             onReturnToBound={() => setBrowseSession(null)}
-            onContinueBrowse={() => { if (!executionActiveRef.current && browseSession) activateSession(browseSession); }}
+            onContinueBrowse={(leaveRunning) => { if ((leaveRunning || !executionActiveRef.current) && browseSession) activateSession(browseSession); }}
             browseActivity={browseActivity}
             onBrowseReadingEnd={reportReadingEnd}
             onRuntimeState={reportRuntime}
