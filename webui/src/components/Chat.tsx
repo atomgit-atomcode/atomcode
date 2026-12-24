@@ -277,6 +277,7 @@ function messageHasTools(m: Message): boolean {
 
 /** Max attached images per message. */
 const MAX_IMAGES = 6;
+const IMAGE_REJECTED = 'Image input rejected: ';
 /** Raw-size cap before we even try to decode; anything below is downscaled, not
  *  rejected (a phone photo is 3–8 MB and must still be attachable). */
 const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
@@ -2691,6 +2692,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         showOversizedDraft(text, images);
         return;
       }
+      if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
       reportFailure(t('chat.connError', { msg: String(error) }));
     }
@@ -2711,6 +2713,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function restoreDraft(text: string, images: ImageData[]) {
     setInput((current) => [text, current].filter(Boolean).join('\n'));
     restoreImages(images);
+  }
+
+  // The daemon rejects these before a turn or queue entry exists. Keep the
+  // picture with the original words, even if a new draft is already in progress.
+  function restoreRejectedImage(error: unknown, text: string, images: ImageData[]) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!images.length || !message.startsWith(IMAGE_REJECTED)) return false;
+    restoreDraft(text, images);
+    const reason = message.slice(IMAGE_REJECTED.length);
+    if (reason === 'no vision model configured') {
+      setAttachError(t('attach.visionRequired'));
+    } else {
+      setAttachError(t('attach.visionFailed', { reason }));
+    }
+    return true;
   }
 
   function showOversizedDraft(text: string, images: ImageData[]) {
@@ -3661,6 +3678,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           showOversizedDraft(text, images);
           return false;
         }
+        if (restoreRejectedImage(error, text, images)) return false;
         if (steering) restoreDraft(text, images);
         setQueued([]);
         reportFailure(t('chat.connError', { msg: String(error) }));
@@ -3696,6 +3714,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     requestIdRef.current = requestId;
     const requestGeneration = sessionGenerationRef.current;
     let keepStopAlias = false;
+    let started = false;
+    let imageRejected = false;
     const requestedSessionId = sessionId;
 
     try {
@@ -3722,7 +3742,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               controller.signal.aborted,
             )
           ) {
-            if (event.type === 'turn_started') onAccepted?.();
+            if (event.type === 'turn_started') {
+              started = true;
+              onAccepted?.();
+            }
+            if (!started && !imageRejected && event.type === 'error' && images.length &&
+                event.message.startsWith(IMAGE_REJECTED)) {
+              imageRejected = true;
+              setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+              transitionChatRecovery({ type: 'authoritative_terminal' });
+              setBusy(false);
+              notificationTurnActiveRef.current = false;
+              turnStartedAtRef.current = null;
+              returnQueued();
+              restoreRejectedImage(event.message, text, images);
+              return;
+            }
             handleEvent(event);
           }
         },
@@ -3794,7 +3829,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         !keepStopAlias
       ) requestIdRef.current = null;
     }
-    return !keepStopAlias;
+    return !keepStopAlias && !imageRejected;
   }
 
   function sendMessage() {

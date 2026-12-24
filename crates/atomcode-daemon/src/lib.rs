@@ -6837,7 +6837,6 @@ async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
-    publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
     // Key used to route interactive permission decisions back to this turn's
     // decider. We use the *actual* session id (not req.session_id, which may be
@@ -6870,7 +6869,7 @@ async fn process_chat_request(
                 ImageContent { media_type, data }
             })
             .collect();
-        let runtime_text = live_api::preprocess_image_caption(
+        let caption = live_api::preprocess_image_caption(
             &config,
             provider_config.accepts_images(),
             &working_dir,
@@ -6878,8 +6877,13 @@ async fn process_chat_request(
             Some(&session_id),
             &req.message,
             &images,
-        )
-        .await;
+        );
+        let runtime_text = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => req.message.clone(),
+            result = caption => result?,
+        };
+        publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
         let mut conv = conversation.lock().await;
         if images.is_empty() {

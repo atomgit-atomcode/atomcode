@@ -31,7 +31,7 @@ const server=createServer(async(req,res)=>{
   if(path==='/models')return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
   if(path.endsWith('/transcript'))return json({session_id:id,turns:[]});
   if(path==='/live/mode')return json({mode:'build'});
-  if(path==='/live/session')return json({success:true,session_id:id});
+  if(path==='/live/switch_session')return json({ok:true,session_id:id});
   if(path==='/sessions'||path==='/projects/fixture/sessions')return json([meta]);
   if(path==='/chat/active'||path==='/projects'||path==='/skills'||path.startsWith('/workbench/'))return json([]);
   try{
@@ -79,6 +79,10 @@ try {
       submissions.push({bytes:Buffer.byteLength(request.postData()),body:request.postDataJSON()});
       if(submissions.length===1){
         await route.fulfill({status:413,body:'Failed to buffer the request body: length limit exceeded'});
+      }else if(submissions.length===2){
+        const message="Image input rejected: VL 'test': HTTP 403";
+        if(sync) await route.fulfill({json:{accepted:false,error:message}});
+        else await route.fulfill({contentType:'text/event-stream',body:'data: '+JSON.stringify({type:'error',message})+'\n\n'});
       }else if(sync){
         await route.fulfill({json:{accepted:true}});
       }else{
@@ -106,15 +110,21 @@ try {
     assert.ok(submissions[0].bytes>2*1024*1024);
     assert.equal(submissions[0].body.images[0].data.length,4*Math.ceil(1_774_142/3));
     assert.equal(await page.getByText('length limit exceeded',{exact:false}).count(),0);
+    await composer.press('Enter');
+    await page.getByRole('alert').filter({hasText:'HTTP 403'}).waitFor();
+    assert.equal(await composer.inputValue(),'Describe this image');
+    assert.equal(await page.locator('.input-thumb').count(),1);
+    assert.equal(await bubbles.filter({hasText:'Describe this image'}).count(),0);
     const retry=page.waitForResponse(response=>response.url().endsWith(endpoint)&&response.ok());
     await composer.press('Enter');
     await retry;
-    assert.equal(submissions.length,2);
-    assert.equal(submissions[1].body.message,'Describe this image');
+    assert.equal(submissions.length,3);
+    assert.deepEqual(submissions[2].body.images,submissions[0].body.images);
+    assert.equal(submissions[2].body.message,'Describe this image');
     assert.equal(await page.locator('.input-thumb').count(),0);
   }
   assert.deepEqual(errors,[]);
-  console.log('PASS: image previews, large clipboard upload, localized 413, and draft retry');
+  console.log('PASS: image previews, large clipboard upload, localized 413, rejected vision input and draft retry');
 } finally {
   for(const client of clients)client.end(); await browser.close(); server.closeAllConnections(); server.close();
 }

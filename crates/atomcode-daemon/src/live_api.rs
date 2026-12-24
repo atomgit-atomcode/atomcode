@@ -2387,8 +2387,16 @@ pub(crate) async fn preprocess_image_input(
         match tokio::task::spawn_blocking(move || factory.build(&coding_cfg, sid.as_deref())).await
         {
             Ok(Ok(p)) => p,
-            _ => {
-                let reason = format!("VL provider '{vl_name}' build failed");
+            failure => {
+                use atomcode_coding::ProviderBuildError;
+                let detail = match failure {
+                    Ok(Err(ProviderBuildError::SourceBuildGatewayUnsupported { .. })) => {
+                        "this build cannot authenticate with the gateway"
+                    }
+                    Ok(Err(ProviderBuildError::Authentication(_))) => "authentication failed",
+                    _ => "provider setup failed",
+                };
+                let reason = format!("VL '{vl_model}': {detail}");
                 return (
                     atomcode_coding::UserInput {
                         text: fold_vl_failure(message),
@@ -2434,6 +2442,10 @@ pub(crate) async fn preprocess_image_input(
     }
 }
 
+// /chat (SSE error) and /live/message (rejected receipt) report the same
+// pre-submit failure. No conversation entry, sidecar or tool run on rejection.
+const IMAGE_REJECTED: &str = "Image input rejected: ";
+
 pub(crate) async fn preprocess_image_caption(
     config: &Config,
     supports_vision: bool,
@@ -2442,8 +2454,26 @@ pub(crate) async fn preprocess_image_caption(
     session_id: Option<&str>,
     message: &str,
     images: &[ImageContent],
-) -> String {
-    preprocess_image_input(
+) -> anyhow::Result<String> {
+    use atomcode_config::vision_preprocessor::{
+        vision_preprocessor_status, VisionPreprocessorStatus,
+    };
+    if images.is_empty() || supports_vision {
+        return Ok(message.to_owned());
+    }
+    match vision_preprocessor_status(config) {
+        VisionPreprocessorStatus::Resolved => {}
+        VisionPreprocessorStatus::Unconfigured => {
+            anyhow::bail!("{IMAGE_REJECTED}no vision model configured")
+        }
+        VisionPreprocessorStatus::Unresolvable => {
+            anyhow::bail!("{IMAGE_REJECTED}vision model not found")
+        }
+        VisionPreprocessorStatus::Unsupported => {
+            anyhow::bail!("{IMAGE_REJECTED}selected vision model does not accept images")
+        }
+    }
+    let (input, notice) = preprocess_image_input(
         config,
         supports_vision,
         working_dir,
@@ -2452,9 +2482,11 @@ pub(crate) async fn preprocess_image_caption(
         message,
         images,
     )
-    .await
-    .0
-    .text
+    .await;
+    if let Some(atomcode_coding::VisionNotice::Failed { reason }) = notice {
+        anyhow::bail!("{IMAGE_REJECTED}{reason}");
+    }
+    Ok(input.text)
 }
 
 /// Fold the `[图片识别失败]` marker into a caption (VL build/stream failure). The
@@ -2516,7 +2548,7 @@ fn stash_vl_display_images(
 
 /// 对 live 输入做视觉预处理：主模型不支持视觉时，用 VL 模型把图片转文字拼进 caption
 /// （原图始终保留在 MultiPart 里用于缩略图渲染）。与 `/chat` 路径共享
-/// [`preprocess_image_caption`]；任何 config/provider 加载失败都降级为原文，不阻断发送。
+/// [`preprocess_image_caption`]；无法确认图片可读时，在提交前拒绝本次发送。
 /// `provider_name` 为本轮已解析的 selection id；显式能力覆盖优先，Auto
 /// 才回退到模型名启发式判断。
 async fn preprocess_live_caption(
@@ -2526,20 +2558,20 @@ async fn preprocess_live_caption(
     session_id: Option<&str>,
     working_dir: &std::path::Path,
     telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>,
-) -> String {
+) -> anyhow::Result<String> {
     if images.is_empty() {
-        return message.to_string();
+        return Ok(message.to_string());
     }
     let config = match Config::load(&Config::default_path()) {
         Ok(c) => c,
-        Err(_) => return message.to_string(),
+        Err(_) => anyhow::bail!("{IMAGE_REJECTED}cannot read configuration"),
     };
     // The resolved model capability decides whether preprocessing is needed; the
     // one-off VL request rides `session_id` onto the same upstream account.
     let name = resolve_provider_name(&config, provider_name);
     let supports_vision = match config.provider_config_for_selection(&name) {
         Some(pc) => pc.accepts_images(),
-        None => return message.to_string(),
+        None => anyhow::bail!("{IMAGE_REJECTED}model not found"),
     };
     preprocess_image_caption(
         &config,
@@ -2677,7 +2709,7 @@ pub(crate) async fn live_message(
         .as_ref()
         .map(|model| model.provider.as_str())
         .unwrap_or(&provider_name);
-    let runtime_text = preprocess_live_caption(
+    let runtime_text = match preprocess_live_caption(
         &req.message,
         &original_images,
         Some(input_provider),
@@ -2685,7 +2717,15 @@ pub(crate) async fn live_message(
         &join.binding.working_dir,
         state.telemetry.clone(),
     )
-    .await;
+    .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            return Json(serde_json::json!({
+                "accepted": false, "error": error.to_string(), "provider_change_applied": provider_change_applied,
+            }))
+        }
+    };
     // VL preprocessing produced a caption ⇒ the runtime strips the image from the
     // conversation (it must never re-enter model context — see estimate_tokens). Stash the
     // originals in the display-only sidecar so a page refresh re-attaches the thumbnail.
@@ -4832,7 +4872,44 @@ mod tests {
             telemetry,
         )
         .await;
-        assert_eq!(out, "看下这个图片");
+        assert_eq!(out.unwrap(), "看下这个图片");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn caption_rejects_unavailable_vision_before_submitting_a_marker() {
+        let telemetry = atomcode_telemetry::Telemetry::init(
+            atomcode_telemetry::config::ResolvedConfig {
+                state: atomcode_telemetry::config::TelemetryState::Disabled("test"),
+                endpoint: String::new(),
+                atomcode_dir: std::env::temp_dir(),
+            },
+            "test".into(),
+        );
+        let mut config = Config::with_default_provider("text");
+        let images = [ImageContent {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }];
+        for selection in [None, Some("missing".to_owned())] {
+            config.vision_preprocessor_provider = selection;
+            let caption = |vision| {
+                preprocess_image_caption(
+                    &config,
+                    vision,
+                    Path::new("."),
+                    telemetry.clone(),
+                    None,
+                    "read",
+                    &images,
+                )
+            };
+            assert!(caption(false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with(IMAGE_REJECTED));
+            assert_eq!(caption(true).await.unwrap(), "read");
+        }
     }
 
     #[test]
