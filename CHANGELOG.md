@@ -70,6 +70,10 @@
 
 本节收录 [v5.3.1 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/55)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
 
+- [#1873 Code Review: Session Persistence Subsystem (`session/*`)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1873)
+- [#1887 Code Review: auth/ssh/oauth crate 剩余项跟踪（#1882 后续）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1887)
+- [#1890 ACP：建议补齐客户端可观测性与会话管理能力（压缩事件/MCP-over-ACP/session-list/缓存字段）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1890)
+- [#1891 [Feature] 每回合「改了哪些文件、改了多少行」应由 harness 确定性记录与展示，而不是靠模型报告](https://atomgit.com/atomgit_atomcode/atomcode/issues/1891)
 - [#1902 /webui 启动后默认不能选择模型，仅默认Qwen4, 在控制台下/login一次后再刷新web才可以出来glm5.3](https://atomgit.com/atomgit_atomcode/atomcode/issues/1902)
 - [#1903 webui中增加额度剩余功能，防止请求超限后中断任务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1903)
 - [#1904 TUI中/usage中显示的额度不能及时显示用量，只有每次重新/usage才显示实际用量](https://atomgit.com/atomgit_atomcode/atomcode/issues/1904)
@@ -78,6 +82,8 @@
 - [#1907 上下文压缩摘要不完整导致长会话无法继续，请求超出 context window 且压缩前后 token 数不变](https://atomgit.com/atomgit_atomcode/atomcode/issues/1907)
 - [#1908 [共创大赛][Bug] HarmonyOS 7中的两个展示问题](https://atomgit.com/atomgit_atomcode/atomcode/issues/1908)
 - [#1909 多条提示词要支持排队模式，当前仅支持插话模式](https://atomgit.com/atomgit_atomcode/atomcode/issues/1909)
+- [#1912 linux终端下执行提交推送后：(rewind ledger over budget: limit 4194304, got 7686670 (over by 3492366)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1912)
+- [#1913 [feature]关于代理的使用，希望有两套代理，一套应用于大模型调用的服务，一套用于本地业务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1913)
 
 ## v5.3.0 (2026-12-16)
 
