@@ -109,6 +109,8 @@ pub enum LiveViewEvent {
 
 #[derive(Clone, Debug)]
 pub struct LiveObservation {
+    /// Monotonic time the hub first saw this event, preserved across joins.
+    pub observed_at: tokio::time::Instant,
     pub binding_id: u64,
     pub generation: u64,
     pub cursor: u64,
@@ -239,6 +241,19 @@ struct HubState {
     /// taken, because a queued message reaches the runtime without this hub.
     /// `true` when a browser queued it here (its receipt is its client id).
     queued_echo: HashMap<String, (UserInput, bool)>,
+}
+
+impl HubState {
+    /// A compaction is under way, in a turn or between turns. Its start is kept
+    /// for late joiners exactly as long as it runs.
+    fn compacting(&self) -> bool {
+        self.replay.iter().any(|observation| {
+            matches!(
+                observation.event,
+                LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+            )
+        })
+    }
 }
 
 fn sampled_goal_progress(state: &HubState) -> Option<atomcode_coding::GoalProgress> {
@@ -379,6 +394,8 @@ fn retain_session_requests(state: &mut HubState) {
         LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)) => {
             state.pending_requests.contains_key(&request.id)
         }
+        // A prompt may arrive while a manual compaction still owns the log.
+        LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. }) => true,
         // The queue outlives the turn it waited for (issue #1909): the message
         // that opens the next turn leaves the rest waiting, and a tab that
         // joins then must still see and act on them. Only the latest list is
@@ -689,6 +706,7 @@ impl LiveViewHub {
             // where to reconnect; a new subscriber gets only the new baseline.
             state.next_cursor += 1;
             let _ = self.events.send(LiveObservation {
+                observed_at: tokio::time::Instant::now(),
                 binding_id: previous.id,
                 generation: previous.generation,
                 cursor: state.next_cursor,
@@ -1865,7 +1883,7 @@ impl LiveViewHub {
 
     pub fn cancel(&self) -> Result<(), HubError> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.turn_active {
+        if !state.turn_active && !state.compacting() {
             return Err(HubError::NoActiveTurn);
         }
         Self::dispatch_locked(&state, DriverCommand::Cancel)
@@ -1910,7 +1928,7 @@ impl LiveViewHub {
     pub async fn cancel_confirmed(&self, session: Option<&str>) -> Result<(), HubError> {
         let binding = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if !state.turn_active {
+            if !state.turn_active && !state.compacting() {
                 return Err(HubError::NoActiveTurn);
             }
             if let Some(error) = &state.snapshot_error {
@@ -1933,31 +1951,44 @@ impl LiveViewHub {
         binding: &LiveBinding,
         envelope: SequencedRuntimeEvent,
     ) -> Result<(), HubError> {
+        let sequence = Some(envelope.sequence);
+        self.publish_event(binding, envelope.generation, sequence, envelope.event)
+    }
+
+    /// `sequence` is the runtime's own number, or `None` for an event the host
+    /// says itself: that one neither checks nor moves the watermark, or the
+    /// runtime's next event would be dropped as already seen.
+    fn publish_event(
+        &self,
+        binding: &LiveBinding,
+        generation: u64,
+        sequence: Option<u64>,
+        event: CodingRuntimeEvent,
+    ) -> Result<(), HubError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
         if current.identity.id != binding.id {
             return Err(HubError::StaleBinding);
         }
-        if envelope.generation < current.identity.generation {
+        if generation < current.identity.generation {
             return Err(HubError::StaleEvent);
         }
-        if state
-            .last_runtime_sequence
-            .is_some_and(|last| envelope.sequence <= last)
-        {
-            return Err(HubError::StaleEvent);
+        if let (Some(sequence), Some(last)) = (sequence, state.last_runtime_sequence) {
+            if sequence <= last {
+                return Err(HubError::StaleEvent);
+            }
         }
-        if envelope.generation > current.identity.generation {
+        if generation > current.identity.generation {
             let carries_turn = matches!(
-                &envelope.event,
+                &event,
                 CodingRuntimeEvent::ProviderSelectionPending { current: Some(_) }
             );
             let current = state.binding.as_mut().expect("binding checked above");
-            current.identity.generation = envelope.generation;
+            current.identity.generation = generation;
             if carries_turn {
                 // A safe provider patch retains this agent, turn and requests.
                 for observation in &mut state.replay {
-                    observation.generation = envelope.generation;
+                    observation.generation = generation;
                 }
             } else {
                 state.replay.clear();
@@ -1971,9 +2002,8 @@ impl LiveViewHub {
                 state.snapshot_error = None;
             }
         }
-        state.last_runtime_sequence = Some(envelope.sequence);
+        state.last_runtime_sequence = sequence.or(state.last_runtime_sequence);
 
-        let event = envelope.event;
         if let CodingRuntimeEvent::ModeChanged { mode } = &event {
             state.mode = *mode;
         }
@@ -2078,7 +2108,25 @@ impl LiveViewHub {
             }
             _ => {}
         }
-        let mut replay = state.turn_active;
+        // Manual compression can run between turns. Keep its progress for
+        // late joiners without inventing a turn; a stop asks `compacting`.
+        let starting = matches!(&event, CodingRuntimeEvent::CompactionStarted { .. });
+        if starting
+            || matches!(
+                &event,
+                CodingRuntimeEvent::CompactionFinished { .. }
+                    | CodingRuntimeEvent::TurnFinished(_)
+                    | CodingRuntimeEvent::RuntimeStopped(_)
+            )
+        {
+            state.replay.retain(|observation| {
+                !matches!(
+                    observation.event,
+                    LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+                )
+            });
+        }
+        let mut replay = state.turn_active || starting;
         if matches!(&event, CodingRuntimeEvent::QueueChanged { .. }) {
             // Only the latest list matters to a tab that reconnects, and it must
             // reach one that reconnects between two queued turns.
@@ -2383,21 +2431,15 @@ impl LiveViewHub {
         binding: &LiveBinding,
         event: CodingRuntimeEvent,
     ) -> Result<(), HubError> {
-        let envelope = {
+        let generation = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
             if current.identity.id != binding.id {
                 return Err(HubError::StaleBinding);
             }
-            SequencedRuntimeEvent {
-                generation: current.control.status().generation,
-                sequence: state
-                    .last_runtime_sequence
-                    .map_or(0, |sequence| sequence.wrapping_add(1)),
-                event,
-            }
+            current.control.status().generation
         };
-        self.publish(binding, envelope)
+        self.publish_event(binding, generation, None, event)
     }
 
     /// Seed controller-only state when an already-running embedded TUI is
@@ -2647,6 +2689,7 @@ impl LiveViewHub {
         };
         state.next_cursor += 1;
         let observation = LiveObservation {
+            observed_at: tokio::time::Instant::now(),
             binding_id: binding.identity.id,
             generation: binding.identity.generation,
             cursor: state.next_cursor,
@@ -5019,6 +5062,82 @@ mod tests {
                 if matches!(&observation.event, LiveViewEvent::InputAccepted { input, .. }
                     if input.text == "typed in tui")
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_compaction_replays_until_finished_without_starting_a_turn() {
+        use atomcode_coding::runtime::{CompactionCompletion, CompactionOutcome};
+        let hub = LiveViewHub::new();
+        let (control, commands) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let trigger = atomcode_kernel::message::CompactTrigger::Manual { focus: None };
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionStarted {
+                trigger: trigger.clone(),
+            },
+        )
+        .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(98)).await;
+        let join = hub.join().unwrap();
+        assert_eq!(join.replay.len(), 1);
+        assert!(matches!(
+            join.replay[0].event,
+            LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+        ));
+        assert_eq!(join.replay[0].observed_at.elapsed().as_secs(), 98);
+        assert!(!hub.turn_in_progress());
+        hub.cancel()
+            .expect("a compaction between turns can be stopped");
+        assert!(matches!(
+            commands.lock().unwrap().as_slice(),
+            [DriverCommand::Cancel]
+        ));
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Completed(CompactionOutcome::from_kernel(
+                    trigger, 1, 0, 100, 100, false, None,
+                )),
+            },
+        )
+        .unwrap();
+        assert!(hub.join().unwrap().replay.is_empty());
+        assert_eq!(hub.cancel().unwrap_err(), HubError::NoActiveTurn);
+    }
+
+    /// The host says a mode change of its own when a terminal session is
+    /// shared; it must not use up the number of the runtime's next event.
+    #[test]
+    fn an_unsequenced_event_does_not_swallow_the_runtimes_next_one() {
+        let hub = LiveViewHub::new();
+        let (control, _) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let sequenced = |sequence| SequencedRuntimeEvent {
+            generation: binding.generation,
+            sequence,
+            event: CodingRuntimeEvent::CompactionStarted {
+                trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            },
+        };
+        hub.publish(&binding, sequenced(19)).unwrap();
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::ModeChanged {
+                mode: atomcode_coding::RuntimeMode::Plan,
+            },
+        )
+        .unwrap();
+        hub.publish(&binding, sequenced(20)).unwrap();
+        assert_eq!(
+            hub.publish(&binding, sequenced(20)).unwrap_err(),
+            HubError::StaleEvent,
+            "the runtime's own numbers still deduplicate"
+        );
     }
 
     #[test]

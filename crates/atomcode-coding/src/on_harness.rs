@@ -865,6 +865,11 @@ struct CompactionTailPatch {
     /// the model-free row reads it: `compaction-coding`, which the product swaps
     /// in, keeps recent turns by token budget.
     keep_turns: u32,
+    /// `[compaction].resume_policy`, carried to both compaction rows so the
+    /// resumed-session check behaves the same whichever strategy stands.
+    /// Omitted when unset; the rows then keep their default (`"prompt"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_policy: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1077,6 +1082,7 @@ fn config_rows_with_effort(
                 token_limit: cfg.compact_token_limit,
                 stub_recent_budget: cfg.compact_stub_recent_budget,
                 keep_turns: 2,
+                resume_policy: cfg.compact_resume_policy.clone(),
             },
         )
         .map_err(|e| e.to_string())?
@@ -1325,6 +1331,10 @@ impl LlmProvider for MountedProvider {
 
     fn context_window(&self) -> u32 {
         self.snapshot().0.context_window()
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.snapshot().0.compaction_window()
     }
 
     fn supports_vision(&self) -> bool {

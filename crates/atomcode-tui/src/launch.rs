@@ -33,6 +33,8 @@ pub struct Screen {
     pub mouse: bool,
     pub scrollbar: String,
     pub wrap_diff: bool,
+    /// Show this holiday decoration whatever the date: `newyear` or `spring`.
+    pub festive: Option<String>,
 }
 
 impl Default for Screen {
@@ -44,6 +46,7 @@ impl Default for Screen {
             mouse: true,
             scrollbar: "hidden".into(),
             wrap_diff: true,
+            festive: None,
         }
     }
 }
@@ -115,8 +118,14 @@ pub fn tree(screen: &Screen, extra: &[&str]) -> Result<ConfigTree, String> {
     if screen.mascot {
         layers.push("[[patch]]\nid = \"tui-panel-mascot\"\ndisabled = false\n".to_string());
     }
+    let festive = screen.festive.as_deref().map_or(String::new(), |season| {
+        format!(
+            ", festive = {}",
+            atomcode_harness::bundle::toml_string(season)
+        )
+    });
     layers.push(format!(
-        "[[patch]]\nid = \"ui\"\nconfig = {{ scrollbar = {:?}, wrap_diff = {} }}\n",
+        "[[patch]]\nid = \"ui\"\nconfig = {{ scrollbar = {:?}, wrap_diff = {}{festive} }}\n",
         screen.scrollbar, screen.wrap_diff
     ));
     layers.extend(extra.iter().map(|layer| layer.to_string()));

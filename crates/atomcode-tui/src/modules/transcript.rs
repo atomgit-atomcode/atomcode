@@ -72,6 +72,8 @@ struct Open {
     /// A compact view index, rebuilt on replay. It never grants permissions.
     skill_uses: Vec<(atomcode_harness::session::SeqNo, u64, String)>,
     skill_notices: Vec<String>,
+    /// Where the injections just folded began, while nothing else came since.
+    ahead: Option<atomcode_harness::session::SeqNo>,
 }
 
 /// Turns session facts into what a person reads.
@@ -79,8 +81,15 @@ struct Open {
 pub struct Transcript {
     open: Mutex<Open>,
     /// Which turn each `TurnStart` opened, by its sequence number: what an undo
-    /// names the turn it went back to by (`docs/adr/0024` §17).
-    turns: Mutex<Vec<(atomcode_harness::session::SeqNo, u64)>>,
+    /// names the turn it went back to by (`docs/adr/0024` §17). First in each is
+    /// where the injections right ahead of the start begin: in a log converted
+    /// from a snapshot, an undo goes back to one of those.
+    turns: Mutex<
+        Vec<(
+            std::ops::RangeInclusive<atomcode_harness::session::SeqNo>,
+            u64,
+        )>,
+    >,
     /// How many turns have ended cleanly, so far — the index into `DONE_LABELS`
     /// the next clean stop uses. Advanced only on a clean stop and only here, so
     /// the rotation is the same on live, replay and resume (it re-folds the same
@@ -253,6 +262,10 @@ impl Producer for Transcript {
         let mut open = self.open.lock().expect("transcript poisoned");
         let at = Coord::new(fact.turn(), 0);
         open.plan.absorb(fact);
+        let ahead = open.ahead.take();
+        if matches!(fact, SessionEvent::Injected { .. }) {
+            open.ahead = ahead.or(Some(logged.seq));
+        }
         // Request headers can repeat across attempts. A successful response or
         // new turn ends the group; timestamps come from the log for replay.
         match fact {
@@ -284,7 +297,7 @@ impl Producer for Transcript {
                 .lock()
                 .expect("transcript poisoned")
                 .iter()
-                .find(|(seq, _)| seq == to)
+                .find(|(at, _)| at.contains(to))
                 .is_some_and(|(_, turn)| {
                     self.unanswered
                         .lock()
@@ -310,7 +323,7 @@ impl Producer for Transcript {
                 self.turns
                     .lock()
                     .expect("transcript poisoned")
-                    .push((logged.seq, *turn));
+                    .push((ahead.unwrap_or(logged.seq)..=logged.seq, *turn));
                 // Where the turn's clock starts, for the duration its summary
                 // reports. Read off the fact rather than a clock, so replay is
                 // deterministic.
@@ -332,7 +345,7 @@ impl Producer for Transcript {
                     .lock()
                     .expect("transcript poisoned")
                     .iter()
-                    .find(|(seq, _)| *seq == *to)
+                    .find(|(at, _)| at.contains(to))
                     .map(|(_, turn)| *turn);
                 // The turns taken back take their part of the plan with them,
                 // as the panel's projection does.
@@ -2023,6 +2036,20 @@ mod tests {
             drawn.contains("对话与工作区"),
             "and how far it reached:\n{drawn}"
         );
+
+        // In a log converted from a snapshot, what was given for a turn is ahead
+        // of its start, and the undo goes back to there.
+        let mut converted = facts.to_vec();
+        converted.insert(
+            2,
+            SessionEvent::Injected {
+                turn: 1,
+                text: "given for the second".into(),
+                origin: atomcode_harness::session::InjectionOrigin::Continuation,
+            },
+        );
+        let drawn = line(&fold(&converted));
+        assert!(drawn.contains("第 2 轮"), "{drawn}");
 
         // A `to` that names no turn start — an undo whose turn the screen never
         // saw, which is what a resumed session can hand it — still draws a line.

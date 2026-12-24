@@ -258,6 +258,7 @@ impl Producer for Welcome {
             brand: self.brand.clone(),
             note: open.note.clone(),
             model_setup: open.model_setup.clone(),
+            season: open.season,
         }))
     }
 }

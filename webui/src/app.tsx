@@ -4,7 +4,7 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 // VSCode design system: timeline messages, violet brand, floating input.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { createBrowseRefresh, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, sessionSelectionDisposition } from './lib/sessionBrowse';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
@@ -96,6 +96,22 @@ export function App() {
   // What the runtime holding the browsed session (another terminal) is doing
   // with it; re-read while browsing so the view follows it there.
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
+  const browseAtEnd = useRef(false);
+  const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
+  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false });
+  const [newChatHeld, setNewChatHeld] = useState(false);
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean }) => {
+    runtimeState.current = state;
+    if (!state.shared || !state.compacting) setNewChatHeld(false);
+  }, []);
+  // A new conversation or directory rebinds the shared runtime, which drops a
+  // running compression. Refuse before anything is created, and say why.
+  function heldByCompaction(): boolean {
+    if (!runtimeState.current.shared || !runtimeState.current.compacting) return false;
+    setNewChatHeld(true);
+    setSidebarOpen(false);
+    return true;
+  }
   const [browseForkError, setBrowseForkError] = useState<string | null>(null);
   const [executionActive, setExecutionActive] = useState(false);
   const executionActiveRef = useRef(false);
@@ -432,12 +448,14 @@ export function App() {
   }
 
   function handleNewSession() {
+    if (heldByCompaction()) return;
     setSidebarOpen(false);
     openNewSession(cwd || undefined);
   }
 
   function handleSelectSession(session: SessionMetaWithProject) {
-    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current, browseSession !== null, session.activity != null);
+    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current,
+      heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
     if (disposition === 'browse') {
       setBrowseSession(session); setSidebarOpen(false); return;
@@ -485,6 +503,7 @@ export function App() {
   // beat; here openNewSession's response re-pins projectHash directly, so an
   // already-expanded project stays open.
   function handleNewInProject(path: string) {
+    if (heldByCompaction()) return;
     setSidebarOpen(false);
     setCwd(path);
     openNewSession(path || undefined);
@@ -524,23 +543,42 @@ export function App() {
   }
 
   useEffect(() => {
-    setBrowseActivity(browseSession?.activity ?? null);
+    setBrowseActivity(browseSession && heldElsewhere(browseSession.activity, browseSession.opens_in_place, runtimeState.current.shared)
+      ? browseSession.activity ?? null : null);
     setBrowseForkError(null);
+  }, [browseSession?.id, browseSession?.project_hash]);
+
+  // Follow who holds the watched session. Once the bound one has finished and
+  // nobody else holds this one, the read-only card has nothing left to protect:
+  // open it for typing — unless the person is reading back, or has its files open.
+  useEffect(() => {
     const hash = browseSession?.project_hash;
     const id = browseSession?.id;
     if (!hash || !id) return;
+    const idleSince = executionActive ? null : performance.now();
+    let settled = false;
     const refresh = createBrowseRefresh({
       needed: () => true,
       ready: () => !document.hidden,
-      read: () => getSessionActivity(hash, id),
-      apply: setBrowseActivity,
+      read: () => {
+        // Judged when asked: an answer from before the wait proves nothing.
+        settled = idleSince !== null && performance.now() - idleSince >= AUTO_CONTINUE_SETTLE_MS;
+        return getSessionActivity(hash, id);
+      },
+      apply: ({ activity, opensInPlace }) => {
+        const held = heldElsewhere(activity, opensInPlace, runtimeState.current.shared);
+        setBrowseActivity(held ? activity : null);
+        if (settled && !held && browseSession && !executionActiveRef.current && !runtimeState.current.pendingWork
+          && browseAtEnd.current && !forkingRef.current && historyWorkbench !== id) activateSession(browseSession);
+      },
     });
     const read = () => { void refresh.run(); };
     read();
+    const settle = window.setTimeout(read, AUTO_CONTINUE_SETTLE_MS + 50);
     const timer = window.setInterval(read, BROWSE_ACTIVITY_POLL_MS);
     document.addEventListener('visibilitychange', read);
-    return () => { refresh.stop(); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
-  }, [browseSession?.id, browseSession?.project_hash]);
+    return () => { refresh.stop(); window.clearTimeout(settle); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
+  }, [browseSession?.id, browseSession?.project_hash, executionActive, historyWorkbench]);
 
   // A read-only workspace belongs to one browsed session: leaving it (another
   // session, or back to the bound one) closes it instead of revealing it later.
@@ -690,7 +728,7 @@ export function App() {
         onSessionDeleted={handleSessionDeleted}
         onPickSkill={(name) => { setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }}
         onOpenRemote={() => setSettingsSection('remote')}
-        onOpenCwd={() => setShowCwd(true)}
+        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
         onOpenPackages={openPackages}
       />
@@ -818,6 +856,7 @@ export function App() {
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
           <div class="session-chat-column">
+          {newChatHeld && <div class="session-fork-notice" role="status"><span>{t('context.newChatHeld')}</span></div>}
           {forkNotice?.id === sessionId && <div class="session-fork-notice" role="status"><span>{forkNotice.text}</span></div>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
             sessionId: displayedSessionId,
@@ -829,6 +868,8 @@ export function App() {
             onReturnToBound={() => setBrowseSession(null)}
             onContinueBrowse={() => { if (!executionActiveRef.current && browseSession) activateSession(browseSession); }}
             browseActivity={browseActivity}
+            onBrowseReadingEnd={reportReadingEnd}
+            onRuntimeState={reportRuntime}
             onForkBrowse={() => void handleForkBrowse()}
             browseForking={forking}
             browseForkError={browseForkError}
@@ -845,7 +886,7 @@ export function App() {
             restoring={restoring}
             onLiveTurnDone={() => setSessionListVersion((v) => v + 1)}
             onOptimisticSession={handleOptimisticSession}
-            onOpenCwd={() => setShowCwd(true)}
+            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
             skillInsert={skillInsert}

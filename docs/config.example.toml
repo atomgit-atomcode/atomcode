@@ -501,8 +501,9 @@ theme = "auto"
 # timeout_secs = 30     # 1..300 seconds
 # max_entries = 100000 # 1..1000000 visited entries
 
-# AtomGit schemas are discovered through builtin_search by default.
-# Set false to include all AtomGit tool schemas in every model request.
+# Schemas of AtomGit and other low-frequency built-ins (scheduled tasks, debug,
+# patch files) are discovered through builtin_search by default. Set tool_search
+# to false to include them all in every model request.
 [tools.atomgit]
 # enabled = true
 # tool_search = true
@@ -530,6 +531,10 @@ theme = "auto"
 # account = "mixed"
 # model = "your-capable-model"
 # context_window = 128000
+# # Optional compaction budget: pressure (trigger/drain/recent-keep) is measured
+# # against this instead of context_window; overflow recovery stays on the physical
+# # window. Useful for a big-window model on a paid account. See docs/context-window-budget.md.
+# effective_window = 64000
 # capable_model = 5
 # [models.small]
 # account = "mixed"
@@ -543,6 +548,11 @@ theme = "auto"
 # [compaction]
 # token_limit = 200000       # Optional positive prompt-token threshold for earlier summarization.
 # stub_recent_budget = 100000 # Optional positive recent-history keep budget for tool-output stubs.
+# resume_policy = "prompt"   # What the first request of a resumed session does about its stored history:
+#                             # "off" (say nothing), "prompt" (default; say once that the context came
+#                             # back heavy), or "auto" (also fold old tool output first — model-free,
+#                             # so no summary bill). A resumed session's first request rides the whole
+#                             # stored history at the cold rate; this is the one moment to act on it.
 # Both are omitted by default and apply after the agent is rebuilt.
 # stub_recent_budget only adjusts the retained span when compaction is triggered;
 # it does not trigger compaction earlier or cap total prompt tokens. The gentle

@@ -60,7 +60,7 @@ pub fn live_current_approval_mode() -> ApprovalMode {
     *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
+pub(crate) fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
     match mode {
         ApprovalMode::Plan => atomcode_coding::RuntimeMode::Plan,
         ApprovalMode::Auto => atomcode_coding::RuntimeMode::Auto,
@@ -362,8 +362,12 @@ pub(crate) fn chat_runtime_config(
     // (which no longer lives in `config.providers`) still builds a runtime.
     let resolved = config.provider_config_for_selection(provider_name);
     let p = resolved.as_ref();
-    let (permission_rules, startup_warnings) =
+    let (permission_rules, mut startup_warnings) =
         atomcode_coding::config::permission_rules_from_config(&config.permissions);
+    // Only a model profile can state a compaction budget; a legacy provider
+    // entry has none.
+    let profile = config.models.get(provider_name);
+    startup_warnings.extend(profile.and_then(|m| m.effective_window_problem(provider_name)));
     atomcode_coding::CodingRuntimeConfig {
         require_approval_hook: false,
         startup_warnings,
@@ -373,6 +377,7 @@ pub(crate) fn chat_runtime_config(
             .compaction
             .stub_recent_budget
             .map(|limit| limit.get()),
+        compact_resume_policy: config.compaction.resume_policy.clone(),
         dirs: atomcode_coding::config::product_dirs_from_env(),
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
         base_url: p.and_then(|p| p.base_url.clone()).unwrap_or_default(),
@@ -396,6 +401,9 @@ pub(crate) fn chat_runtime_config(
         provider_name: provider_name.to_string(),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
+        effective_window: profile
+            .and_then(|m| m.compaction_budget())
+            .map(|value| value as u32),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
         mcp: true,
         telemetry: Some(telemetry),
@@ -532,6 +540,35 @@ impl ChatRuntimeEvents {
         }
     }
 }
+/// Bring the runtime to the mode chosen for this turn since it was admitted.
+/// Returns the choice the runtime refused, whose turn goes on in `applied`.
+async fn adopt_chosen_mode(
+    handle: &atomcode_coding::CodingRuntimeHandle,
+    changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>,
+    applied: &mut ApprovalMode,
+) -> Option<ApprovalMode> {
+    loop {
+        let chosen = *changes.borrow_and_update();
+        let mode = chosen.filter(|mode| mode != applied)?;
+        if let Err(error) = handle.set_mode(native_runtime_mode(mode)).await {
+            tracing::warn!("running turn kept its approval mode: {error}");
+            return Some(mode);
+        }
+        *applied = mode;
+    }
+}
+
+/// Resolves once the running turn is switched to Auto.
+async fn switched_to_auto(changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>) {
+    if changes
+        .wait_for(|mode| *mode == Some(ApprovalMode::Auto))
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Wait for a structured user-input answer. An interactive question waits for
 /// a human, so a configured `request_timeout` is honored as-is. `/chat` runs
 /// with `request_timeout = None`, though: waiting unbounded there would let an
@@ -720,6 +757,11 @@ pub(crate) async fn run_chat_turn_v2(
         text: user_text,
         images: user_images,
     };
+    // The mode can be switched while the runtime is starting. What was chosen
+    // before the bind is applied here; after it, `set_running_mode` does it.
+    let mut mode_changes = active_chats.mode_changes(&operation_id).await;
+    let mut applied_mode = approval_mode;
+    adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
     if let Err(error) = handle.submit(input).await {
         send_chat_runtime_error(&runtime_event_tx, format!("发送用户消息失败：{error}"));
         return;
@@ -728,6 +770,7 @@ pub(crate) async fn run_chat_turn_v2(
     active_chats
         .bind_runtime(&operation_id, &session_id, handle.clone())
         .await;
+    let refused_mode = adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
 
     let mut events = ChatRuntimeEvents {
         source: events,
@@ -770,6 +813,10 @@ pub(crate) async fn run_chat_turn_v2(
                     continue;
                 };
                 let explicit = request.payload["requires_explicit_approval"] == true;
+                let approval_mode = mode_changes
+                    .borrow()
+                    .filter(|mode| Some(*mode) != refused_mode)
+                    .unwrap_or(applied_mode);
                 let responder = perm_rx.as_mut().filter(|_| explicit || crate::approval_mode_requires_responder(approval_mode));
                 if responder.is_some() {
                     permission_routes.pending_call(&session_id, Some(&approval.call_id));
@@ -804,6 +851,11 @@ pub(crate) async fn run_chat_turn_v2(
                             }
                             PermissionDecision::Deny.into()
                         } => answer,
+                        // Auto would not have asked this. What needs the
+                        // person's own word is still theirs to answer.
+                        _ = switched_to_auto(&mut mode_changes), if !explicit => {
+                            PermissionDecision::AllowOnce.into()
+                        }
                     },
                 };
                 permission_routes.pending_call(&session_id, None);
@@ -965,7 +1017,14 @@ pub(crate) enum LiveWireEvent {
     ContextCompacting {
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utilization: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<String>,
+        /// Someone stopped it: not a failure, and the history is as it was.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
@@ -1227,6 +1286,22 @@ struct NativeLiveWireProjector {
 }
 
 impl NativeLiveWireProjector {
+    fn project_observation(
+        &mut self,
+        observation: crate::live_hub::LiveObservation,
+    ) -> Option<LiveWireEvent> {
+        let mut wire = self.project(observation.event)?;
+        if let LiveWireEvent::ContextCompacting {
+            active: true,
+            elapsed_ms,
+            ..
+        } = &mut wire
+        {
+            *elapsed_ms = Some(observation.observed_at.elapsed().as_millis() as u64);
+        }
+        Some(wire)
+    }
+
     fn project(&mut self, event: crate::live_hub::LiveViewEvent) -> Option<LiveWireEvent> {
         use atomcode_capabilities::tools::{
             request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
@@ -1237,10 +1312,20 @@ impl NativeLiveWireProjector {
         // Runtime owns compaction lifecycle and normalizes the raw kernel
         // events before drivers see them. Read its actual production seam.
         match &event {
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { .. }) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { trigger }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: true,
+                    elapsed_ms: None,
+                    utilization: match trigger {
+                        atomcode_kernel::message::CompactTrigger::Auto { utilization }
+                            if *utilization > 0.0 =>
+                        {
+                            Some(*utilization)
+                        }
+                        _ => None,
+                    },
                     diagnostic: None,
+                    stopped: false,
                 })
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1249,7 +1334,10 @@ impl NativeLiveWireProjector {
                 if let Some(message) = outcome.diagnostic_message() {
                     return Some(LiveWireEvent::ContextCompacting {
                         active: false,
+                        elapsed_ms: None,
+                        utilization: None,
                         diagnostic: Some(message),
+                        stopped: false,
                     });
                 }
                 if outcome.committed {
@@ -1267,7 +1355,10 @@ impl NativeLiveWireProjector {
                 }
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
+                    stopped: false,
                 });
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1275,7 +1366,21 @@ impl NativeLiveWireProjector {
             }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
+                    stopped: false,
+                })
+            }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
+                completion: CompactionCompletion::Failed { error, .. },
+            }) if error.is_stopped() => {
+                return Some(LiveWireEvent::ContextCompacting {
+                    active: false,
+                    elapsed_ms: None,
+                    utilization: None,
+                    diagnostic: None,
+                    stopped: true,
                 })
             }
             _ => {}
@@ -1408,7 +1513,9 @@ impl NativeLiveWireProjector {
                     total: (meta.tokens.prompt + meta.tokens.completion) as usize,
                 },
                 Kernel::Error { message, .. } => LiveWireEvent::Error { message },
-                Kernel::Warning(message) => LiveWireEvent::Warning { message },
+                Kernel::Warning(message) | Kernel::Hint(message) => {
+                    LiveWireEvent::Warning { message }
+                }
                 Kernel::ProviderRetry {
                     attempt,
                     max_attempts,
@@ -2102,7 +2209,7 @@ pub(crate) async fn live_stream(
         }
     }
     for observation in join.replay {
-        if let Some(mut wire) = projector.project(observation.event) {
+        if let Some(mut wire) = projector.project_observation(observation) {
             if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
                 *transition = None;
             }
@@ -2115,7 +2222,7 @@ pub(crate) async fn live_stream(
         loop {
             match rx.recv().await {
                 Ok(observation) if observation.binding_id == binding_id => {
-                    if let Some(w) = projector.project(observation.event) {
+                    if let Some(w) = projector.project_observation(observation) {
                         let scoped = (projector.session_id.clone(), w);
                         if tx.send(scoped).is_err() {
                             break;
@@ -3057,6 +3164,10 @@ pub(crate) struct LiveModeReq {
     pub previous_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub running: bool,
+    /// Sessions of this client with a `/chat` turn in flight, to switch as well.
+    /// Named rather than implied: another window's turn is not this one's.
+    #[serde(default)]
+    pub running_sessions: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -3067,6 +3178,11 @@ pub(crate) struct ApprovalModeResp {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<atomcode_config::mode_models::ModeSelection>,
+    /// Those of `running_sessions` whose turn could not be switched and goes on
+    /// in the mode it had (Plan can be bound to another model, and the model of
+    /// a running turn cannot change).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_unchanged: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3087,6 +3203,7 @@ pub(crate) async fn approval_mode_get(
         mode: mode.unwrap_or_else(live_current_approval_mode),
         error: None,
         selection: None,
+        running_unchanged: Vec::new(),
     })
 }
 
@@ -3212,6 +3329,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
             mode: live_current_approval_mode(),
             error: Some(error),
             selection: None,
+            running_unchanged: Vec::new(),
         },
         Ok(selection) => match match scope.clone() {
             Some(session) => apply_session_mode(state, session, req.mode).await,
@@ -3229,11 +3347,19 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                     }
                     .ok()
                 };
+                let mut running_unchanged = Vec::new();
+                for session in req.running_sessions {
+                    if let Err(error) = state.active_chats.set_running_mode(&session, mode).await {
+                        tracing::warn!("running turn kept its approval mode: {error}");
+                        running_unchanged.push(session);
+                    }
+                }
                 ApprovalModeResp {
                     ok: true,
                     mode,
                     error: None,
                     selection,
+                    running_unchanged,
                 }
             }
             Err(error) => ApprovalModeResp {
@@ -3241,6 +3367,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                 mode: live_current_approval_mode(),
                 error: Some(error),
                 selection: None,
+                running_unchanged: Vec::new(),
             },
         },
     }
@@ -4097,7 +4224,9 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert_eq!(serde_json::to_value(start).unwrap()["active"], true);
+        let wire = serde_json::to_value(start).unwrap();
+        assert_eq!(wire["active"], true);
+        assert!((wire["utilization"].as_f64().unwrap() - 0.9).abs() < 0.001);
         let done = projector
             .project(crate::live_hub::LiveViewEvent::Runtime(
                 CodingRuntimeEvent::CompactionFinished {

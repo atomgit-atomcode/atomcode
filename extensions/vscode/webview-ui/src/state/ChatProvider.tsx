@@ -332,6 +332,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             isDestructive: msg.isDestructive,
           });
           break;
+        case 'permissionResolved':
+          dispatch({ type: 'PERMISSION_RESOLVED', id: msg.id, approvalId: msg.approvalId });
+          break;
         case 'permissionResponseResult':
           dispatch({
             type: 'PERMISSION_RESPONSE_RESULT',

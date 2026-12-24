@@ -159,7 +159,8 @@ plexus_service!(MigrationSvc => dyn crate::migration::Migration, "tui-migration"
 /// tick, and each of those is a moment the screen is painted from.
 struct Clock {
     started: std::time::Instant,
-    unix_ms: Option<u64>,
+    /// Unix milliseconds by the machine's own clock.
+    wall: fn() -> Option<u64>,
 }
 
 impl Clock {
@@ -168,10 +169,12 @@ impl Clock {
     fn start() -> Self {
         Self {
             started: std::time::Instant::now(),
-            unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            wall: || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            },
         }
     }
 
@@ -186,9 +189,10 @@ impl Clock {
 
     fn stamp(&self, moment: &mut crate::moment::Moment) {
         moment.now = self.reading();
-        moment.unix_ms = self
-            .unix_ms
-            .map(|at| at.saturating_add(moment.now.as_millis()));
+        // Read each time, never a start plus `now`: the monotonic clock may stand
+        // still while the machine sleeps, and a screen left open overnight would
+        // go on showing yesterday.
+        moment.unix_ms = (self.wall)();
     }
 }
 
@@ -1707,6 +1711,9 @@ struct Row {
     scrollbar: crate::moment::ScrollbarMode,
     #[serde(default = "default_diff_wrap")]
     wrap_diff: bool,
+    /// A holiday decoration to show whatever the date, for looking at it.
+    #[serde(default)]
+    festive: Option<crate::festive::Season>,
 }
 
 fn default_diff_wrap() -> bool {
@@ -1717,6 +1724,7 @@ impl Default for Row {
         Self {
             scrollbar: Default::default(),
             wrap_diff: true,
+            festive: None,
         }
     }
 }
@@ -1948,6 +1956,9 @@ impl TeamRoster for Roster {
         out
     }
 }
+
+/// The shortest screen the welcome block is decorated on.
+const FESTIVE_MIN_ROWS: u16 = 30;
 
 /// Cached metadata for asynchronous session reference discovery.
 #[derive(Default)]
@@ -2714,9 +2725,16 @@ impl UserInterface for Tui {
                         || unready
                         || model_setup.as_ref().is_some_and(|setup| setup.required())
                     {
-                        let (cwd, providers) = {
-                            let m = self.host.moment.read().expect("moment poisoned");
-                            (m.cwd.clone(), m.providers.clone())
+                        let (cwd, providers, season) = {
+                            // Stamped here: this can run before the first paint.
+                            let mut m = self.host.moment.write().expect("moment poisoned");
+                            clock.stamp(&mut m);
+                            // Not on a short screen, where the welcome's own
+                            // words need the rows.
+                            let season = m
+                                .season()
+                                .filter(|_| self.surface.size().1 >= FESTIVE_MIN_ROWS);
+                            (m.cwd.clone(), m.providers.clone(), season)
                         };
                         // The welcome names the model the way the picker and the
                         // status row do: by the gateway's display alias when the
@@ -2754,6 +2772,7 @@ impl UserInterface for Tui {
                                 ),
                                 note: welcome_note.clone(),
                                 model_setup: setup_view.clone(),
+                                season,
                             };
                         // Spent only by a welcome that was drawn: a session whose
                         // history stood the welcome down leaves it for the next.
@@ -2801,7 +2820,11 @@ impl UserInterface for Tui {
                 // The reading the frame about to be painted is drawn from. Facts
                 // absorb against whatever the last one was — a frame at most out
                 // of date, and the only reading available between commits.
-                clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
+                {
+                    let mut m = self.host.moment.write().expect("moment poisoned");
+                    clock.stamp(&mut m);
+                    m.settle_festive();
+                }
                 self.refresh_mcp_request(false);
                 self.refresh_members();
                 // A question that arrived while the loop was asleep is brought
@@ -2864,6 +2887,12 @@ impl UserInterface for Tui {
             {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
+                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                }
+                if let Some(left) = m
+                    .festive_since
+                    .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)))
+                {
                     timer = Some(timer.map_or(left, |every| every.min(left)));
                 }
             }
@@ -3393,7 +3422,7 @@ impl UserInterface for Tui {
                     }
                     if arrows_scroll(
                         self.surface.mouse(),
-                        crate::caps::mouse_reported(),
+                        crate::caps::wheel_may_send_arrows(),
                         alternate_scroll || browser,
                         self.arrows_reach_the_composer()
                             && (browser || !(n == 1 && self.caret_moves_within_draft(up))),
@@ -9438,6 +9467,21 @@ impl Tui {
                 }
                 true
             }
+            // `AgentEvent::Warning` has no arm: its text is a fact in the log,
+            // which the transcript draws. A hint is in no log.
+            AgentEvent::Hint(detail) => {
+                // The lead's, so not a line in a member's transcript.
+                if self.client.session() != self.client.root() {
+                    self.host.say_for(detail, false, 6_000);
+                    return true;
+                }
+                let mut stream = self.host.stream.write().expect("stream poisoned");
+                stream.writer("commands").emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::NoticeBlock { detail }),
+                );
+                true
+            }
             // The other half of `Compacted`, and it used to fall through to
             // `_ => false`: a `/compact` that could not write its checkpoint
             // said nothing at all, so what a person saw was a command that did
@@ -9849,6 +9893,10 @@ impl Tui {
         if !matches!(action, Action::Escape) {
             m.disarm_escape();
         }
+        // The column up/down is keeping belongs to that run of presses.
+        if !matches!(action, Action::CaretUp | Action::CaretDown) {
+            m.caret_goal = None;
+        }
         let deleting = matches!(action, Action::Backspace | Action::DeleteForward);
         let had_selection = deleting && m.selection.is_some_and(|selection| !selection.is_empty());
         let selected_input = if deleting && m.stream_selection.is_none() {
@@ -10247,33 +10295,22 @@ impl Tui {
                 return false;
             }
             Action::DeleteWord => {
-                // A marker is one word: Ctrl+W with the caret just past (or inside)
-                // an `[Image #N]` removes the whole chip, never the `7]` tail that
-                // the space inside the marker would otherwise cut back to.
-                if let Some(span) = crate::attach::marker_spans(&m.input)
+                let caret = m.caret;
+                let from = crate::text::step_word(&m.input, caret, false);
+                // With the caret inside an `[Image #N]`, the whole marker goes:
+                // stopping at the caret would leave its `7]` tail as text.
+                let to = crate::attach::marker_spans(&m.input)
                     .into_iter()
-                    .find(|s| s.start < m.caret && m.caret <= s.end)
-                {
-                    m.input.replace_range(span.clone(), "");
-                    m.caret = span.start;
-                } else {
-                    let caret = m.caret;
-                    // Safe on the caret's invariant, not on luck: every writer of
-                    // `m.caret` above lands it on a character boundary — insert
-                    // adds `len_utf8`, the arrows and backspace walk to
-                    // `is_char_boundary`, a click goes through
-                    // `input::offset_at`, which adds the byte length of a
-                    // `take_width` prefix. Add a sixth writer and it must do the
-                    // same, or this is where it panics.
-                    #[allow(
-                        clippy::string_slice,
-                        reason = "the caret is kept on a character boundary by every writer of it"
-                    )]
-                    let head = m.input[..caret].trim_end();
-                    let cut = head.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                    m.input.replace_range(cut..caret, "");
-                    m.caret = cut;
-                }
+                    .find(|s| s.start < caret && caret < s.end)
+                    .map_or(caret, |s| s.end);
+                m.input.replace_range(from..to, "");
+                m.caret = from;
+            }
+            Action::CaretWordLeft => {
+                m.caret = crate::text::step_word(&m.input, m.caret, false);
+            }
+            Action::CaretWordRight => {
+                m.caret = crate::text::step_word(&m.input, m.caret, true);
             }
             Action::Clear => {
                 m.clear_composer();
@@ -10357,18 +10394,29 @@ impl Tui {
             Action::CaretUp | Action::CaretDown => {
                 use crate::modules::input;
                 let up = matches!(action, Action::CaretUp);
+                // Taken, so that leaving for the history drops it too.
+                let goal = m.caret_goal.take();
                 let w = input::layout_width(&m, self.surface.size().0);
                 let (row, col, rows) = input::caret_row(&m.input, m.caret, w);
                 let inside = if up { row > 0 } else { row + 1 < rows };
                 if inside {
                     // The column is kept, the way a text editor keeps it:
-                    // moving down and back up lands where it started.
+                    // moving down and back up lands where it started, even
+                    // when a row on the way was too short to hold it.
+                    let col = goal
+                        .filter(|goal| goal.caret == m.caret && goal.width == w)
+                        .map_or(col, |goal| goal.col);
                     let to = if up { row - 1 } else { row + 1 };
                     let landed = input::offset_at(&m.input, to, col, w);
                     // Vertical movement maps by column and can land between a
                     // marker's characters; snap it out so the chip invariant holds
                     // for Up/Down too, not only the horizontal arrows.
                     m.caret = crate::attach::snap_caret_out_of_marker(&m.input, landed);
+                    m.caret_goal = Some(crate::moment::CaretGoal {
+                        col,
+                        caret: m.caret,
+                        width: w,
+                    });
                 } else if up {
                     // 第一次往回翻的时候,把这个项目里别的会话打过的东西也拿来。
                     // 拿一次,而且只在有人真的去翻历史时才拿 —— 开机就扫一遍
@@ -11242,7 +11290,17 @@ impl Tui {
                 // this screen did not start (`/init`, `/setup`, a member's report
                 // waking the lead) and the instant between a send and its
                 // `TurnStarted`; without it esc armed a double-tap there.
-                if m.turn_in_flight() || !client.settled() {
+                let working = m.turn_in_flight() || !client.settled();
+                // A `/compact` between turns is all there is to stop. No prompt
+                // was running, so none comes back into the composer; its own end
+                // says it was stopped.
+                if m.compacting_since.is_some() && !working {
+                    m.disarm_escape();
+                    drop(m);
+                    self.stop_turn(client);
+                    return false;
+                }
+                if working {
                     m.disarm_escape();
                     // Marked here, on the key, not on `AgentEvent::Cancelled`: the
                     // kernel cancels a turn for its own reasons too (a mid-turn
@@ -13141,6 +13199,7 @@ fn dismisses_suggestion(action: &Action) -> bool {
             | Action::DeleteToEnd
             | Action::Clear
             | Action::CaretLeft
+            | Action::CaretWordLeft
             | Action::CaretHome
             | Action::CaretEnd
             | Action::CaretUp
@@ -13323,11 +13382,11 @@ fn single_arrow_scroll_enabled() -> bool {
 /// PageUp/PageDown always page the conversation.
 fn arrows_scroll(
     mouse_held: bool,
-    mouse_reported: bool,
+    wheel_may_send_arrows: bool,
     single_arrow_scroll: bool,
     would_scroll: bool,
 ) -> bool {
-    !mouse_held && (mouse_reported || single_arrow_scroll) && would_scroll
+    !mouse_held && (wheel_may_send_arrows || single_arrow_scroll) && would_scroll
 }
 
 fn input_wake(input: Input, approval: Option<ApprovalInput>) -> Wake {
@@ -13702,6 +13761,10 @@ impl Plugin for TuiUiPlugin {
         let (host, tui) = assemble(surface);
         host.moment.write().expect("moment poisoned").scrollbar_mode = row.scrollbar;
         host.moment.write().expect("moment poisoned").clip_diff = !row.wrap_diff;
+        host.moment
+            .write()
+            .expect("moment poisoned")
+            .festive_preview = row.festive;
         let _ = ctx
             .provide::<ModulesSvc>(host.modules.clone())
             .map_err(|e| e.to_string())?;
@@ -13891,6 +13954,29 @@ impl Plugin for HeadlessSurfacePlugin {
             .provide::<SurfaceSvc>(Headless::new(row.width, row.height))
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The machine slept: the monotonic clock barely moved, the date did.
+    #[test]
+    fn the_date_is_right_after_the_machine_has_slept() {
+        static WALL: AtomicU64 = AtomicU64::new(1_000);
+        const NIGHT: u64 = 8 * 60 * 60 * 1000;
+        let clock = super::Clock {
+            started: std::time::Instant::now(),
+            wall: || Some(WALL.load(Ordering::Relaxed)),
+        };
+        let mut moment = crate::moment::Moment::default();
+        clock.stamp(&mut moment);
+        assert_eq!(moment.unix_ms, Some(1_000));
+        WALL.fetch_add(NIGHT, Ordering::Relaxed);
+        clock.stamp(&mut moment);
+        assert_eq!(moment.unix_ms, Some(1_000 + NIGHT));
+        assert!(moment.now.as_millis() < NIGHT, "the screen's own count");
     }
 }
 
@@ -19049,6 +19135,7 @@ mod paste_habit_tests {
                 brand: Arc::new(crate::content::Brand::default()),
                 note: None,
                 model_setup: None,
+                season: None,
             }),
         );
         {
@@ -19836,6 +19923,113 @@ mod skills_menu_tests {
             tui.act(action, &tui.client);
             assert_eq!(host.moment.read().unwrap().history_at, None);
         }
+    }
+
+    /// The keys as a terminal reports them, through the shipped bindings.
+    #[test]
+    fn ctrl_and_alt_move_and_delete_by_word() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (host, tui) = screen();
+        let keys = crate::keymap::Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+        let hit = |code, mods| {
+            let input = crate::surface::from_crossterm(Event::Key(KeyEvent::new(code, mods)));
+            let Some(crate::surface::Input::Key(press)) = input else {
+                panic!("not a key: {input:?}")
+            };
+            tui.act(keys.resolve(press).expect("bound"), &tui.client);
+            let m = host.moment.read().unwrap();
+            (m.input.clone(), m.caret)
+        };
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        let line = "fix login";
+        for (code, mods) in [
+            (KeyCode::Left, ctrl),
+            (KeyCode::Left, alt),
+            (KeyCode::Char('b'), alt),
+        ] {
+            type_line(&host, line);
+            assert_eq!(hit(code, mods), (line.into(), 4));
+        }
+        for (code, mods) in [
+            (KeyCode::Right, ctrl),
+            (KeyCode::Right, alt),
+            (KeyCode::Char('f'), alt),
+        ] {
+            host.moment.write().unwrap().caret = 0;
+            assert_eq!(hit(code, mods), (line.into(), 3));
+        }
+        for (code, mods) in [
+            (KeyCode::Backspace, ctrl),
+            (KeyCode::Backspace, alt),
+            (KeyCode::Char('w'), ctrl),
+        ] {
+            type_line(&host, line);
+            assert_eq!(hit(code, mods), ("fix ".into(), 4));
+        }
+        // A plain Backspace over some SSH links is `^H`: one character.
+        type_line(&host, line);
+        assert_eq!(hit(KeyCode::Char('h'), ctrl).0, "fix logi");
+        // The line above is left alone.
+        type_line(&host, "first line\nsecond");
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "first line\n");
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "first line");
+        // A caret in the middle keeps what follows it.
+        type_line(&host, "请修复，页面");
+        host.moment.write().unwrap().caret = "请修复，".len();
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "请修复页面");
+    }
+
+    #[test]
+    fn deleting_a_word_takes_an_image_marker_whole_from_anywhere_in_it() {
+        let (host, tui) = screen();
+        let (before, marker, after) = ("看 ", "[Image #7]", " 这里");
+        for inside in 1..=marker.len() {
+            type_line(&host, &format!("{before}{marker}{after}"));
+            host.moment.write().unwrap().caret = before.len() + inside;
+            tui.act(Action::DeleteWord, &tui.client);
+            let m = host.moment.read().unwrap();
+            assert_eq!(m.input, format!("{before}{after}"), "{inside} bytes in");
+            assert_eq!(m.caret, before.len());
+        }
+        // In front of the marker, the word before it goes and the marker stays.
+        type_line(&host, &format!("{before}{marker}"));
+        host.moment.write().unwrap().caret = before.len();
+        tui.act(Action::DeleteWord, &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, marker);
+    }
+
+    #[test]
+    fn up_and_down_keep_their_column_past_a_short_row() {
+        let (host, tui) = screen();
+        let text = "first line\na\nthird line";
+        let caret = || host.moment.read().unwrap().caret;
+        type_line(&host, text);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), "first line\na".len());
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), "first line".len());
+        tui.act(Action::CaretDown, &tui.client);
+        tui.act(Action::CaretDown, &tui.client);
+        assert_eq!(caret(), text.len());
+        // Moving sideways picks a new column.
+        tui.act(Action::CaretUp, &tui.client);
+        tui.act(Action::CaretLeft, &tui.client);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), 0);
+        // So does a caret put somewhere without a key, as a click does.
+        type_line(&host, text);
+        tui.act(Action::CaretUp, &tui.client);
+        host.moment.write().unwrap().caret = "first line\na\nth".len();
+        tui.act(Action::CaretUp, &tui.client);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), 2);
+        // And a line recalled from the history starts afresh.
+        assert!(host.moment.read().unwrap().caret_goal.is_some());
+        host.moment.write().unwrap().history = Arc::new(vec!["older".into()]);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, "older");
+        assert_eq!(host.moment.read().unwrap().caret_goal, None);
     }
 
     #[test]
@@ -21131,6 +21325,16 @@ mod command_transport_tests {
             .unwrap()
             .policy_panel
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hint_is_drawn_and_a_warning_is_left_to_the_log() {
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let before = host.stream.read().unwrap().len();
+        assert!(!tui.on_event(AgentEvent::Warning("said by the log".into())));
+        assert_eq!(host.stream.read().unwrap().len(), before);
+        assert!(tui.on_event(AgentEvent::Hint("came back heavy".into())));
+        assert_eq!(host.stream.read().unwrap().len(), before + 1);
     }
 
     #[tokio::test]

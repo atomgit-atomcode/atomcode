@@ -448,7 +448,10 @@ mod tests {
         );
         assert!(hook.block(None).contains("=== GIT STATUS"));
         let root = hook.worktree_root_for(&nested).unwrap();
-        let dirs = crate::ProductDirs::new(repo.path().join("product"), ".startup-probe");
+        // Outside the repository: rewind refuses to keep its store in the tree
+        // it records.
+        let product = tempfile::tempdir().unwrap();
+        let dirs = crate::ProductDirs::new(product.path(), ".startup-probe");
         let checkpoint =
             super::super::WorkspaceCheckpoint::for_session_root(root, "probe", &dirs).unwrap();
         assert_eq!(checkpoint.worktree(), root);

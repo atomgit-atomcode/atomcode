@@ -130,6 +130,11 @@ pub enum NoticeKind {
     MemberNotRestored,
     /// A newly owned session contained an unfinished turn from a previous runtime.
     SessionInterrupted,
+    /// A resumed session came back with its context already heavy. No longer
+    /// written — a released reader refuses a log with a kind it does not know,
+    /// so this is said as `AgentEvent::Hint` instead — but development builds
+    /// did write it, and those logs still have to open.
+    ResumedContextHeavy,
 }
 
 /// Where a recovery notice stands, as numbers a screen can say in

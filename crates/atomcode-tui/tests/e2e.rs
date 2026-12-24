@@ -30,6 +30,20 @@ fn _isolate_atomcode_home() {
     atomcode_kernel::test_support::isolate_home();
 }
 
+/// Set in the child process of the one test that wants a tmux around it.
+const IN_TMUX: &str = "ATOMCODE_TEST_IN_TMUX";
+
+/// Run from a tmux pane, the screen asks that tmux whether its mouse is off —
+/// and with `mouse off`, tmux's default, these tests saw a terminal that never
+/// reports one. The answer must not depend on the shell the tests start from.
+#[ctor::ctor]
+fn _not_in_the_developers_tmux() {
+    if std::env::var_os(IN_TMUX).is_none() {
+        std::env::remove_var("TMUX");
+        std::env::remove_var("TMUX_PANE");
+    }
+}
+
 /// These frames are asserted in Chinese, for the reason the lib's own
 /// `_tests_assert_in_chinese` gives. `tests/language.rs` holds the other half.
 #[ctor::ctor]
@@ -8968,6 +8982,60 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
     task.abort();
 }
 
+/// `--festive` reaches the welcome as the `ui` row's `festive`, out of season.
+#[tokio::test]
+async fn a_holiday_decoration_can_be_previewed_by_name() {
+    let greeting = atomcode_tui::festive::greeting(atomcode_tui::festive::Season::Spring);
+    let dir = scratch("festive-preview");
+    let tall = "[[patch]]\nid = \"surface\"\nconfig = { width = 100, height = 45 }\n\
+                [[patch]]\nid = \"ui\"\nconfig = { festive = \"spring\" }\n";
+    let s = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[tall])).await;
+    let task = s.open().await;
+    until(&s, &greeting).await;
+    task.abort();
+    let _ = task.await;
+}
+
+/// One Escape stops a `/compact` run between turns — there is no turn to stop,
+/// and leaving the session is refused while it runs, so without this there is no
+/// way out of a summary that hangs. The last prompt was not running: it stays out
+/// of the composer.
+#[tokio::test]
+async fn escape_stops_a_compaction_between_turns() {
+    let dir = scratch("esc-stops-compaction");
+    let (s, agent) = start_with_agent_events(tree(&dir, &replay(r#"{ text = "ok" }"#), &[])).await;
+    let task = s.open().await;
+    s.term.type_line("EARLIER-PROMPT");
+    until(&s, "ok").await;
+    s.quiet().await;
+    agent
+        .send(atomcode_kernel::event::AgentEvent::CompactionStarted {
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+        })
+        .expect("the screen is listening");
+    until(&s, "正在压缩").await;
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    for _ in 0..100 {
+        if !part_text(&s, "live").contains("正在压缩") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !part_text(&s, "live").contains("正在压缩"),
+        "{}",
+        s.screen()
+    );
+    assert!(
+        !part_text(&s, "input").contains("EARLIER-PROMPT"),
+        "{}",
+        s.screen()
+    );
+    task.abort();
+    let _ = task.await;
+}
+
 /// A compaction the turn outlived stops saying 正在压缩.
 ///
 /// `Compacted`/`CompactionFailed` are not the only way a summary ends. When the
@@ -9909,6 +9977,7 @@ fn two_turns() -> atomcode_tui::rewind::RewindView {
             Point {
                 turn: 1,
                 prompt: "写个解析器".into(),
+                file_totals: None,
                 changes: vec![Change {
                     path: "parser.rs".into(),
                     additions: 484,
@@ -9919,12 +9988,46 @@ fn two_turns() -> atomcode_tui::rewind::RewindView {
             Point {
                 turn: 2,
                 prompt: "再加一个测试".into(),
+                file_totals: None,
                 changes: Vec::new(),
                 code: true,
             },
         ],
         None,
     )
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn rewind_offers_both_scopes_when_only_file_totals_fit() {
+    let dir = scratch("rewind-summary");
+    let mut point = two_turns().points()[0].clone();
+    point.changes.clear();
+    point.file_totals = Some(atomcode_capabilities::session::rewind::RewindTotals {
+        count: 75000,
+        additions: 484,
+        deletions: 12,
+        binary: 3,
+    });
+    let port = FakeRewind::new(
+        atomcode_tui::rewind::RewindView::new(vec![point], None),
+        None,
+    );
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.type_line("/rewind");
+    until(&s, "已省略文件明细").await;
+    assert!(s.screen().contains("75000 个文件 +484 -12"));
+    s.term.press(KeyPress::plain(Key::Up));
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "已还原 3 个文件").await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
 }
 
 /// **Esc twice pulls the rewind panel up.** The gesture a person reaches for
@@ -11131,6 +11234,82 @@ async fn the_wheel_as_arrows_scrolls_while_the_mouse_is_handed_back() {
         s.screen()
     );
 
+    task.abort();
+    let _ = task.await;
+}
+
+/// tmux with `mouse off` keeps the mouse from the app, but the terminal around
+/// it still sends its wheel as arrows: a burst scrolls the conversation there
+/// too, and a lone ↑ is still the key that recalls.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
+    // A child, because tmux's answer is asked for once per process.
+    if std::env::var_os(IN_TMUX).is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = scratch("tmux-mouse-off");
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off",
+                "--nocapture",
+            ])
+            .env(IN_TMUX, "1")
+            .env("PATH", path)
+            .env("TMUX", "/nowhere,1,0")
+            .env("TMUX_PANE", "%0")
+            .env_remove("ATOMCODE_MOUSE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let dir = scratch("tmux-wheel-arrows");
+    let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
+    s.term.set_mouse(false);
+    let task = s.open().await;
+    // The start says how to turn it on, whole on an 80-column screen: under the
+    // welcome, and on the one-line tip row.
+    let how = "运行 tmux set -g mouse on 后重启 AtomCode";
+    until(&s, how).await;
+    assert_eq!(s.screen().matches(how).count(), 2, "{}", s.screen());
+    s.term.type_line("REMEMBERED-PROMPT");
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    // Taking it is refused, so this really is the tmux case.
+    s.term.press(KeyPress::ctrl('g'));
+    until(&s, how).await;
+    assert!(!s.term.mouse());
+    let recalled = |s: &Session| part_text(s, "input").contains("REMEMBERED-PROMPT");
+
+    for _ in 0..4 {
+        s.term.arrows(true, 3);
+    }
+    s.quiet().await;
+    assert!(!recalled(&s), "{}", s.screen());
+    assert!(!s.screen().contains("LINE-60"), "{}", s.screen());
+
+    for _ in 0..4 {
+        s.term.arrows(false, 3);
+    }
+    s.quiet().await;
+    assert!(s.screen().contains("LINE-60"), "{}", s.screen());
+
+    s.term.press(KeyPress::plain(Key::Up));
+    s.quiet().await;
+    assert!(recalled(&s), "{}", s.screen());
     task.abort();
     let _ = task.await;
 }

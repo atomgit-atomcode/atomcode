@@ -145,6 +145,14 @@ pub(super) fn notice_with(
     }
 }
 
+/// Tell a person once, without recording it in the session log
+/// ([`crate::seams::AgentNoticeSink`]). Dropped when nobody is there to see it.
+pub(super) fn hint(ctx: &Context, session: &str, detail: String) {
+    if let Some(sink) = crate::agent::scoped(ctx).service::<crate::seams::AgentNoticeSinkSvc>() {
+        sink.hint(session, detail);
+    }
+}
+
 struct RateLimit {
     ctx: Context,
     max_waits: u32,
@@ -166,8 +174,12 @@ impl Waterfall<AgentRequest> for RateLimit {
                 Err(error) if error.is_rate_limited() && waits < self.max_waits => {
                     // A real `Retry-After` is authoritative; a guess is only a
                     // fallback. Waiting less than the server asked for is how a
-                    // client gets its limit extended.
-                    let wait = error.retry_after.unwrap_or(self.fallback);
+                    // client gets its limit extended. Zero names no time at
+                    // all, and would burn every wait at once.
+                    let wait = error
+                        .retry_after
+                        .filter(|wait| !wait.is_zero())
+                        .unwrap_or(self.fallback);
                     if wait > self.max_wait {
                         // The window resets further out than this turn should
                         // block for. Hand it back rather than hang.
@@ -853,6 +865,15 @@ impl Waterfall<AgentRequest> for StreamRecovery {
             let transport = error.code.as_deref()
                 == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE);
             let idle = error.code.as_deref() == Some(super::agent_loop::STREAM_IDLE_CODE);
+            // A gateway relaying its upstream's 5xx inside the open stream breaks
+            // a started reply just as a dropped connection does. Only once
+            // something streamed: before that it is a plain retry, which
+            // `llm-retry` owns.
+            let server_failed =
+                atomcode_kernel::stream::is_server_failure_status(error.http_status)
+                    && !error.context_overflow
+                    && (error.partial.is_some() || error.unexecuted_tool_output);
+            let interrupted = (error.http_status.is_none() && (transport || idle)) || server_failed;
             let has_text = error
                 .partial
                 .as_ref()
@@ -875,8 +896,7 @@ impl Waterfall<AgentRequest> for StreamRecovery {
             } else {
                 self.max_recoveries
             };
-            let eligible = error.http_status.is_none()
-                && (transport || idle)
+            let eligible = interrupted
                 && (!error.unexecuted_tool_output || proven_undispatched)
                 && (has_text || confirmed || proven_undispatched || reasoning_retry);
             let turn = session.current_turn();
@@ -921,7 +941,7 @@ impl Waterfall<AgentRequest> for StreamRecovery {
                 })
                 .flatten();
             let Some(attempt) = attempt else {
-                if error.http_status.is_none() && (transport || idle) {
+                if interrupted {
                     use atomcode_config::i18n::{t, Msg};
                     let why = if error.unexecuted_tool_output && !proven_undispatched {
                         Msg::StreamRecoveryUnsafeTools

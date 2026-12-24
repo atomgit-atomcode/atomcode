@@ -603,6 +603,9 @@ impl Drop for RewindTransactionGuard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotUndoResult {
     pub snapshot: SessionSnapshot,
+    /// The log's injections ahead of the prompt that went back with it, for
+    /// `events_to_undo`.
+    pub taken_back: Vec<u64>,
     pub restored_prompt: String,
     pub target_n: usize,
     pub prompts_before: usize,
@@ -2255,7 +2258,7 @@ pub async fn compact_snapshot(
     };
     let floor = conversation.sacred_floor();
     let (recorded_window, used_tokens, _) = conversation.last_pressure();
-    let live_window = provider.context_window();
+    let live_window = provider.compaction_window();
     let ctx_window = if live_window > 0 {
         live_window
     } else {
@@ -3758,7 +3761,13 @@ impl CodingRuntimeHandle {
     pub async fn undo_to_prompt(&self, nth: Option<usize>) -> Result<UndoResult, RuntimeError> {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, nth)?;
+        let undo = self
+            .undo_target(
+                generation,
+                original.revision,
+                UndoTo::Prompt(original.undo_snapshot.clone(), nth),
+            )
+            .await?;
         self.apply_undo(
             generation,
             original.revision,
@@ -3779,7 +3788,7 @@ impl CodingRuntimeHandle {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
         let undo = self
-            .undo_target(generation, original.revision, turn)
+            .undo_target(generation, original.revision, UndoTo::Turn(turn))
             .await?;
         self.apply_undo(
             generation,
@@ -3791,19 +3800,20 @@ impl CodingRuntimeHandle {
         .await
     }
 
-    /// The conversation before `turn`, as the control loop reads it off the log.
+    /// The conversation an undo goes back to, as the control loop reads it off
+    /// the log.
     async fn undo_target(
         &self,
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
     ) -> Result<SnapshotUndoResult, RuntimeError> {
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::UndoTarget {
                 generation,
                 expected_revision,
-                turn,
+                to,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -3826,6 +3836,7 @@ impl CodingRuntimeHandle {
                 code_rewound_to,
                 original,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -4018,8 +4029,12 @@ impl CodingRuntimeHandle {
         }
         let undo = if scope.restores_conversation() {
             Some(
-                self.undo_target(catalog.generation.0, catalog.revision, point.turn_id)
-                    .await?,
+                self.undo_target(
+                    catalog.generation.0,
+                    catalog.revision,
+                    UndoTo::Turn(point.turn_id),
+                )
+                .await?,
             )
         } else {
             None
@@ -5046,6 +5061,7 @@ pub enum CodingRuntimeControl {
         code_rewound_to: Option<u64>,
         original: Arc<SessionSnapshot>,
         truncated: SessionSnapshot,
+        taken_back: Vec<u64>,
         restored_prompt: String,
         target_n: usize,
         prompts_before: usize,
@@ -5060,7 +5076,7 @@ pub enum CodingRuntimeControl {
     UndoTarget {
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
         done: oneshot::Sender<Result<SnapshotUndoResult, RuntimeError>>,
     },
     /// Whether a goal or a loop is running, and how far it has got.
@@ -7598,7 +7614,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::UndoTarget {
                         generation: request_generation,
                         expected_revision,
-                        turn,
+                        to,
                         done,
                     }) => {
                         if request_generation != generation
@@ -7614,8 +7630,44 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
-                        let events = session_events(runtime);
-                        let _ = done.send(events.and_then(|events| undo_to_turn_in_log(&events, turn)));
+                        let target = match session_events(runtime) {
+                            Ok(events) => match to {
+                                UndoTo::Turn(turn) => undo_to_turn_in_log(&events, turn),
+                                UndoTo::Prompt(snapshot, nth) => {
+                                    undo_snapshot_to_prompt(&snapshot, &events, nth)
+                                }
+                            },
+                            // Nothing has changed yet, so a read that failed once
+                            // is only refused. A session that is no longer whole
+                            // stops the runtime, as it does in `ApplyUndo`.
+                            Err(error) => {
+                                if let Some(health) = native_session_health_error(runtime).await {
+                                    let message = format!(
+                                        "the session log could not be read for an undo; runtime stopped: {error}; canonical native session health check failed: {health}"
+                                    );
+                                    persistence_failure = Some(message.clone());
+                                    let _ = send_agent_command(&agent, AgentCommand::Shutdown);
+                                    agent = None;
+                                    agent_available = false;
+                                    controls.state.store(
+                                        runtime_phase_state(generation, RuntimePhase::Failed),
+                                        Ordering::Release,
+                                    );
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
+                                        AgentEvent::Error {
+                                            message,
+                                            http_status: None,
+                                            code: None,
+                                            retryable: None,
+                                            retry_after_secs: None,
+                                            ends_turn: false,
+                                        },
+                                    ));
+                                }
+                                Err(error)
+                            }
+                        };
+                        let _ = done.send(target);
                     }
                     // The two controllers live as locals of this loop, which is
                     // why this is a message rather than a field somebody reads:
@@ -8151,6 +8203,15 @@ fn spawn_runtime_owner_with_optional_agent(
                             && request_generation == generation
                             && agent_available
                         {
+                            // Between turns a `/compact` may be all there is to
+                            // stop, and the branches below tell the agent only
+                            // about a turn. Its own end reports the compaction.
+                            if compactions.is_active()
+                                && !kernel_turn_open
+                                && (active_turn.is_none() || held_turn.is_some())
+                            {
+                                let _ = send_agent_command(&agent, AgentCommand::Cancel);
+                            }
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.team_manager.stop_all().await;
                             }
@@ -9824,7 +9885,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let forking = matches!(&target, ReprepareTarget::Fork { .. });
-                        if forking && (active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some()
+                        if forking && (active_turn.is_some() || compactions.is_active() || !pending_requests.is_empty() || held_turn.is_some()
                             || pending_mcp_reconnect.is_some() || background_jobs.pending() || background_jobs.uncollected()
                             || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
                             let _ = done.send(Err(RuntimeError::Busy));
@@ -9950,7 +10011,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                 | ReconfigureKind::ResumeSession
                                 | ReconfigureKind::ChangeDirectory
                         );
-                        if active_turn.is_some() && (reuses_current_session || changes_session) {
+                        // A compaction between turns is work of this session's too:
+                        // replacing the agent would drop it unfinished. A person
+                        // who would rather leave stops it first (`Cancel`).
+                        if (active_turn.is_some() && (reuses_current_session || changes_session))
+                            || (agent_available && compactions.is_active() && changes_session)
+                        {
                             resources = Some(runtime);
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
@@ -10319,6 +10385,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         code_rewound_to,
                         original,
                         truncated,
+                        taken_back,
                         restored_prompt,
                         target_n,
                         prompts_before,
@@ -10344,11 +10411,12 @@ fn spawn_runtime_owner_with_optional_agent(
                         // nothing is rebuilt (`docs/adr/0022` §2) — as long as
                         // the log can say the change; see `live_can_say`.
                         let live = live_root_agent(&runtime)
-                            .filter(|live| live_can_say(live, &truncated.messages));
+                            .filter(|live| live_can_say(live, &truncated.messages, &taken_back));
                         let undo_sidecars = match persist_runtime_undo(
                             &mut runtime,
                             Some(original.as_ref()),
                             &truncated,
+                            &taken_back,
                             live.as_ref(),
                         ) {
                             Ok(sidecars) => sidecars,
@@ -10621,7 +10689,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let live = (active_turn.is_none() && !compactions.is_active())
                             .then(|| live_root_agent(&runtime))
                             .flatten()
-                            .filter(|live| live_can_say(live, &snapshot.messages));
+                            .filter(|live| live_can_say(live, &snapshot.messages, &[]));
                         if let Some(live) = live {
                             let original = current_runtime_snapshot(&runtime)
                                 .or_else(|| runtime.parts.runtime_resume_snapshot());
@@ -10629,6 +10697,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 &mut runtime,
                                 original.as_ref(),
                                 &snapshot,
+                                &[],
                                 Some(&live),
                             ) {
                                 Ok(_) => {
@@ -10740,6 +10809,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             &mut runtime,
                             original.as_ref(),
                             &snapshot,
+                            &[],
                             None,
                         );
                         let candidate = match persisted.as_ref() {
@@ -13401,6 +13471,7 @@ fn build_goal_evaluator_provider(
                 evaluator.model = resolved.model.clone();
                 evaluator.provider_type = resolved.provider_type.clone();
                 evaluator.context_window = resolved.context_window as u32;
+                evaluator.effective_window = resolved.effective_window.map(|value| value as u32);
                 evaluator.chat_options.max_tokens = resolved.max_tokens.map(|value| value as u32);
                 evaluator.thinking_type = resolved.thinking_type.clone();
                 evaluator.thinking_keep = resolved.thinking_keep.clone();
@@ -14112,6 +14183,9 @@ struct NativeUndoSidecars {
     /// Where the session's log stood before the change was appended: what a
     /// rollback cuts it back to.
     events_mark: Option<u64>,
+    /// The conversation the log said once the change was appended, which a
+    /// rollback finds in the store unless somebody else has written since.
+    left: Option<SessionSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -14533,16 +14607,24 @@ impl RuntimeCommands for CodingRuntimeHandle {
 /// make a *restore* send something to the model. So a candidate the log cannot
 /// say goes the other way, through a rebuilt runtime, which is what a
 /// conversation that did not come out of this log always needed.
-fn live_can_say(live: &atomcode_harness::agent::Agent, target: &[Message]) -> bool {
+fn live_can_say(
+    live: &atomcode_harness::agent::Agent,
+    target: &[Message],
+    taken_back: &[u64],
+) -> bool {
     use atomcode_harness::session::SessionEvent;
-    atomcode_capabilities::session::events::events_to_become(&live.session().events(), target)
-        .iter()
-        .all(|event| {
-            matches!(
-                event,
-                SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
-            )
-        })
+    atomcode_capabilities::session::events::events_to_undo(
+        &live.session().events(),
+        target,
+        taken_back,
+    )
+    .iter()
+    .all(|event| {
+        matches!(
+            event,
+            SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
+        )
+    })
 }
 
 /// The conversation's own agent, live in the mounted tree — what a change to
@@ -14641,14 +14723,16 @@ fn persist_runtime_undo(
     runtime: &mut RuntimeResources,
     expected_snapshot: Option<&SessionSnapshot>,
     snapshot: &SessionSnapshot,
+    taken_back: &[u64],
     live: Option<&Arc<atomcode_harness::agent::Agent>>,
 ) -> Result<Option<NativeUndoSidecars>, NativePersistenceError> {
     let Some(binding) = runtime.parts.session.as_ref() else {
         runtime.parts.set_runtime_resume(snapshot.clone());
         if let Some(live) = live {
-            let change = atomcode_capabilities::session::events::events_to_become(
+            let change = atomcode_capabilities::session::events::events_to_undo(
                 &live.session().events(),
                 &snapshot.messages,
+                taken_back,
             );
             commit_into_live_log(runtime, live, change)?;
         }
@@ -14685,6 +14769,7 @@ fn persist_runtime_undo(
                     archived_turn_stats: Vec::new(),
                     removed_presentation: Vec::new(),
                     events_mark: None,
+                    left: None,
                 };
                 // A log session's change is planned first, so the turns it
                 // leaves standing decide which statistics go; it is appended
@@ -14694,10 +14779,12 @@ fn persist_runtime_undo(
                         binding.manager.plan_conversation_change(
                             &binding.id,
                             &snapshot.messages,
+                            taken_back,
                             u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
                         )
                     })
                     .transpose()?;
+                sidecars.left = plan.as_ref().map(|plan| plan.snapshot());
                 let visible = plan.as_ref().map(|plan| plan.visible_turns());
                 sidecars.archived_turn_stats =
                     meta.archive_turn_stats_where(|stat| match &visible {
@@ -14729,7 +14816,9 @@ fn persist_runtime_undo(
                         sidecars.removed_presentation.push((index, entry));
                     }
                 }
-                meta.message_count = message_count;
+                meta.message_count = plan
+                    .as_ref()
+                    .map_or(message_count, |plan| plan.message_count());
                 meta.turn_count = u32::try_from(meta.turn_stats.len()).map_err(|_| {
                     SessionStoreError::Corrupt {
                         kind: "session mutation",
@@ -14786,7 +14875,9 @@ fn restore_runtime_undo(
         archived_turn_stats,
         removed_presentation,
         events_mark,
+        left,
     } = sidecars;
+    let expected_current_snapshot = left.as_ref().unwrap_or(expected_current_snapshot);
     let mut snapshot_conflict = false;
     binding
         .manager
@@ -14901,24 +14992,73 @@ async fn native_session_health_error(runtime: &RuntimeResources) -> Option<Strin
 
 struct RuntimeUndoPlan {
     truncated: Vec<Message>,
+    taken_back: Vec<u64>,
     restored_prompt: String,
     target_n: usize,
     prompts_before: usize,
 }
 
+/// What an undo goes back to before.
+pub enum UndoTo {
+    /// The log's turn.
+    Turn(u64),
+    /// The `nth` prompt of this conversation, or its last.
+    Prompt(Arc<SessionSnapshot>, Option<usize>),
+}
+
+/// Going back to before the `nth` prompt of `snapshot`. `events` is the log it
+/// was projected from, which knows what a message no longer says: that a text
+/// ahead of a prompt is the skill the prompt invoked.
 pub fn undo_snapshot_to_prompt(
     snapshot: &SessionSnapshot,
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<SnapshotUndoResult, RuntimeError> {
-    let plan = compute_runtime_undo(&snapshot.messages, nth)?;
+    let plan = compute_runtime_undo(&snapshot.messages, events, nth)?;
     let mut truncated = snapshot.clone();
     truncated.messages = plan.truncated;
     Ok(SnapshotUndoResult {
-        snapshot: truncated,
+        snapshot: as_the_log_will_say(events, truncated, &plan.taken_back),
+        taken_back: plan.taken_back,
         restored_prompt: plan.restored_prompt,
         target_n: plan.target_n,
         prompts_before: plan.prompts_before,
     })
+}
+
+/// `target` as `events` will project it once the undo is appended. A memory
+/// stands for the session and outlives the turn it was put in, so one that
+/// `target` left out with that turn is still there afterwards: handed back
+/// without it, the conversation would not be the one opened again.
+fn as_the_log_will_say(
+    events: &[atomcode_harness::session::LoggedEvent],
+    mut target: SessionSnapshot,
+    taken_back: &[u64],
+) -> SessionSnapshot {
+    use atomcode_capabilities::session::events::{events_to_undo, same_conversation, snapshot_of};
+    if events.is_empty() {
+        return target;
+    }
+    let next = events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+    let mut after = events.to_vec();
+    after.extend(
+        (next..)
+            .zip(events_to_undo(events, &target.messages, taken_back))
+            .map(|(seq, event)| atomcode_harness::session::LoggedEvent { seq, at: 0, event }),
+    );
+    let said = snapshot_of(&after).messages;
+    if !same_conversation(&said, &target.messages) {
+        // The log does not hold the system prompt.
+        target.messages.retain({
+            let mut leading = true;
+            move |m| {
+                leading &= m.role == atomcode_kernel::message::Role::System && !m.synthetic;
+                leading
+            }
+        });
+        target.messages.extend(said);
+    }
+    target
 }
 
 /// Going back to before `turn`, worked out on the session LOG.
@@ -14956,13 +15096,24 @@ pub fn undo_to_turn_in_log(
     if atomcode_harness::session::rewound_turns(events).contains(&turn) {
         return Err(unavailable());
     }
-    let to = events
+    let start = events
         .iter()
-        .find_map(|logged| {
-            matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn)
-                .then_some(logged.seq)
-        })
+        .position(|logged| matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn))
         .ok_or_else(unavailable)?;
+    let to = events[start].seq;
+    // In a log converted from a snapshot, or committed again, what was given for
+    // the turn's input is ahead of its start, and goes back with it.
+    let taken_back: Vec<u64> = events[..start]
+        .iter()
+        .rev()
+        .map_while(|logged| match &logged.event {
+            SessionEvent::Injected { origin, text, .. } => {
+                Some(is_for_one_input(origin, text).then_some(logged.seq))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let restored_prompt = events
         .iter()
         .find_map(|logged| match &logged.event {
@@ -14971,6 +15122,7 @@ pub fn undo_to_turn_in_log(
         })
         .unwrap_or_default();
     let mut rewound = events.to_vec();
+    rewound.retain(|logged| !taken_back.contains(&logged.seq));
     rewound.push(LoggedEvent {
         seq: events.iter().map(|e| e.seq).max().unwrap_or(0) + 1,
         at: 0,
@@ -14989,12 +15141,17 @@ pub fn undo_to_turn_in_log(
             })
             .count()
     };
-    let snapshot = atomcode_capabilities::session::events::snapshot_of(&rewound);
+    let snapshot = as_the_log_will_say(
+        events,
+        atomcode_capabilities::session::events::snapshot_of(&rewound),
+        &taken_back,
+    );
     Ok(SnapshotUndoResult {
         target_n: prompts(&snapshot) + 1,
         prompts_before: prompts(&atomcode_capabilities::session::events::snapshot_of(events)),
         restored_prompt,
         snapshot,
+        taken_back,
     })
 }
 
@@ -15043,8 +15200,72 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
         .collect()
 }
 
+/// Whether what `origin` injected was put there for one input alone: what was
+/// observed about the workspace, or a skill it invoked or was matched to.
+///
+/// An invoked skill has an origin of its own. The other two are reminders among
+/// others, told apart by their words, and only among those: whatever an extension
+/// or a teammate said is theirs. A continuation counts as one, being what every
+/// injection becomes in a log rebuilt from a snapshot (`events_from_snapshot`).
+fn is_for_one_input(origin: &atomcode_harness::session::InjectionOrigin, text: &str) -> bool {
+    use atomcode_harness::session::InjectionOrigin;
+    match origin {
+        InjectionOrigin::Skill { .. } => true,
+        InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
+            atomcode_capabilities::worktree_status::is_start_reminder(text)
+                || atomcode_capabilities::skills::auto_load::is_context(text)
+        }
+        _ => false,
+    }
+}
+
+/// Which of the messages from `opening` up to the `nth` prompt (from 0) were
+/// put there for that prompt alone, each as the event it was made from: that
+/// event says who put it there.
+fn given_for_one_input(
+    opening: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
+    nth: usize,
+) -> Vec<Option<u64>> {
+    use atomcode_harness::session::{derive_traced, SessionEvent};
+    let traced = derive_traced(events);
+    let prompt = traced
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.message.role == atomcode_kernel::message::Role::User && !t.message.synthetic
+        })
+        .nth(nth)
+        .map(|(index, _)| index);
+    // The same stretch of the log's own projection, message for message.
+    let sources = prompt
+        .and_then(|prompt| prompt.checked_sub(opening.len()).map(|from| from..prompt))
+        .map(|stretch| &traced[stretch]);
+    let origin_of = |index: usize, message: &Message| {
+        let traced = &sources?[index];
+        if traced.message.text != message.text {
+            return None;
+        }
+        events.iter().find_map(|logged| match &logged.event {
+            SessionEvent::Injected { origin, .. } if logged.seq == traced.source.seq() => {
+                Some((logged.seq, origin))
+            }
+            _ => None,
+        })
+    };
+    opening
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let (seq, origin) = origin_of(index, message)?;
+            is_for_one_input(origin, &message.text).then_some(seq)
+        })
+        .collect()
+}
+
 fn compute_runtime_undo(
     messages: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<RuntimeUndoPlan, RuntimeError> {
     let prompt_indices: Vec<usize> = messages
@@ -15067,8 +15288,27 @@ fn compute_runtime_undo(
             available,
         });
     };
+    // What was put there for this input goes back with it: left behind, it would
+    // belong to an input that is no longer there, and the log could not say the
+    // change as the turn taken back (`live_can_say`). Anything else that rode in
+    // ahead of the prompt stays: what a session is told once when it starts is
+    // not told again.
+    let opening = messages[..index]
+        .iter()
+        .rposition(|message| !message.synthetic)
+        .map_or(0, |last| last + 1);
+    let given = given_for_one_input(&messages[opening..index], events, target - 1);
+    let mut truncated = messages[..opening].to_vec();
+    truncated.extend(
+        messages[opening..index]
+            .iter()
+            .zip(&given)
+            .filter(|(_, given)| given.is_none())
+            .map(|(message, _)| message.clone()),
+    );
     Ok(RuntimeUndoPlan {
-        truncated: messages[..index].to_vec(),
+        truncated,
+        taken_back: given.into_iter().flatten().collect(),
         restored_prompt: messages[index].text.clone(),
         target_n: target,
         prompts_before: available,
@@ -20395,7 +20635,7 @@ mod tests {
             })
             .unwrap();
         let original = snapshot_task.await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         handle.compact(Some("in flight".into())).unwrap();
         assert!(matches!(
@@ -20411,6 +20651,7 @@ mod tests {
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -25690,8 +25931,8 @@ type = "openai"
         let (_home, _project, _generated, runtime, point) = mutating_rewind_runtime(false).await;
         let catalog = runtime.handle.rewind_points().await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo =
-            undo_snapshot_to_prompt(&original.undo_snapshot, Some(point.prompt_number)).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], Some(point.prompt_number))
+            .unwrap();
         let target_snapshot = undo.snapshot.clone();
         let (done, result) = oneshot::channel();
         runtime
@@ -25969,7 +26210,7 @@ type = "openai"
         }
 
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         runtime
             .handle
@@ -25995,6 +26236,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -26032,7 +26274,7 @@ type = "openai"
         start.prepare.session = crate::SessionMode::Resume(id.into());
         let runtime = CodingRuntime::start(start).await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], None).unwrap();
         let newer = SessionSnapshot::new(vec![
             Message::user("first prompt"),
             Message::assistant("first answer", Vec::new()),
@@ -26078,6 +26320,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.undo_snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -26196,6 +26439,157 @@ type = "openai"
         runtime.handle.shutdown().await.unwrap();
     }
 
+    /// The index counts the conversation the log holds, also where a memory
+    /// outlives the turns that go: after an undo, after a restore the live log
+    /// can say and one it cannot, and still after the next turn and a reopen.
+    #[tokio::test]
+    #[serial_test::serial(atomcode_home)]
+    async fn the_index_counts_what_the_log_holds_after_a_change() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            project.path(),
+            &crate::config::product_dirs_from_env(),
+        );
+        for how in ["undo", "restore-said", "restore-rebuilt"] {
+            let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+            memory.synthetic = true;
+            let initial = SessionSnapshot::new(vec![
+                Message::user("first"),
+                Message::assistant("ok", Vec::new()),
+                memory,
+                Message::user("second"),
+                Message::assistant("ok", Vec::new()),
+            ]);
+            persist_native_session(&manager, how, project.path(), &initial);
+            let open = || {
+                let mut start = native_start(false);
+                start.agent.working_dir = project.path().to_path_buf();
+                start.prepare.session = crate::SessionMode::Resume(how.into());
+                CodingRuntime::start(start)
+            };
+            let agree = |when: &str| {
+                let held = manager.load_snapshot(how).unwrap().messages;
+                let indexed = manager.read_meta(how).unwrap().message_count;
+                assert_eq!(indexed as usize, held.len(), "{how}, {when}: {held:?}");
+                held
+            };
+            let mut runtime = open().await.unwrap();
+            let mut target = manager.load_snapshot(how).unwrap();
+            target.messages.truncate(2);
+            match how {
+                "undo" => runtime
+                    .handle
+                    .undo_to_prompt(Some(2))
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                "restore-said" => runtime
+                    .handle
+                    .restore_snapshot(target)
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                _ => {
+                    target.messages.push(Message::user("replacement"));
+                    target
+                        .messages
+                        .push(Message::assistant("replaced", Vec::new()));
+                    runtime
+                        .handle
+                        .restore_snapshot(target)
+                        .await
+                        .map(|_| ())
+                        .unwrap()
+                }
+            }
+            let held = agree("changed");
+            assert!(held.iter().any(|m| m.text.starts_with("=== MEMORY")));
+            runtime
+                .handle
+                .submit(UserInput::from("next"))
+                .await
+                .unwrap();
+            while !matches!(
+                next_native_event(&mut runtime).await,
+                CodingRuntimeEvent::TurnFinished(_)
+            ) {}
+            runtime.handle.shutdown().await.unwrap();
+            drop(runtime);
+            agree("after a turn");
+            let runtime = open().await.unwrap();
+            runtime.handle.shutdown().await.unwrap();
+            agree("opened again");
+        }
+    }
+
+    /// An undo or a restore whose rebuild fails is taken back, also where a memory
+    /// outlives the turns that go: the store is held against what the log said.
+    #[tokio::test]
+    #[serial_test::serial(atomcode_home)]
+    async fn a_failed_change_past_a_memory_is_rolled_back() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        for restore in [false, true] {
+            let id = if restore {
+                "restore-past-a-memory"
+            } else {
+                "undo-past-a-memory"
+            };
+            let manager = atomcode_capabilities::session::SessionManager::for_project(
+                project.path(),
+                &crate::config::product_dirs_from_env(),
+            );
+            let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+            memory.synthetic = true;
+            let initial = SessionSnapshot::new(vec![
+                Message::synthetic_user("kept"),
+                Message::synthetic_user(atomcode_capabilities::skills::auto_load::context(
+                    "debugging",
+                    "body",
+                )),
+                Message::synthetic_user("kept too"),
+                Message::user("first"),
+                Message::assistant("ok", Vec::new()),
+                memory,
+                Message::user("second"),
+                Message::assistant("ok", Vec::new()),
+            ]);
+            persist_native_session(&manager, id, project.path(), &initial);
+            let mut start = native_start(false);
+            start.agent.working_dir = project.path().to_path_buf();
+            start.prepare.session = crate::SessionMode::Resume(id.into());
+            start.provider_factory = Arc::new(FailSecondBuildFactory {
+                builds: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let runtime = CodingRuntime::start(start).await.unwrap();
+            let before = manager.load_snapshot(id).unwrap();
+
+            let changed = if restore {
+                let mut target = before.clone();
+                target.messages.truncate(5);
+                target.messages.push(Message::user("replacement"));
+                runtime.handle.restore_snapshot(target).await.map(|_| ())
+            } else {
+                runtime.handle.undo_to_prompt(Some(1)).await.map(|_| ())
+            };
+
+            assert!(
+                matches!(changed, Err(RuntimeError::ReconfigureFailed(_))),
+                "restore {restore}: {changed:?}"
+            );
+            assert_eq!(
+                runtime.handle.status().phase,
+                RuntimePhase::Ready,
+                "restore {restore}"
+            );
+            assert_eq!(manager.load_snapshot(id).unwrap().messages, before.messages);
+            runtime.handle.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(atomcode_home)]
     async fn native_undo_rollback_merges_concurrent_sidecar_updates() {
@@ -26311,10 +26705,15 @@ type = "openai"
 
         let mut truncated = original_snapshot.clone();
         truncated.messages.truncate(2);
-        let receipt =
-            persist_runtime_undo(&mut resources, Some(&original_snapshot), &truncated, None)
-                .unwrap()
-                .expect("native undo must retain a sidecar rollback receipt");
+        let receipt = persist_runtime_undo(
+            &mut resources,
+            Some(&original_snapshot),
+            &truncated,
+            &[],
+            None,
+        )
+        .unwrap()
+        .expect("native undo must retain a sidecar rollback receipt");
         assert_eq!(
             manager.load_snapshot(id).unwrap().messages,
             truncated.messages
@@ -26391,6 +26790,7 @@ type = "openai"
             &mut resources,
             Some(&original_snapshot),
             &second_truncated,
+            &[],
             None,
         )
         .unwrap()
@@ -26452,13 +26852,406 @@ type = "openai"
         snapshot.turn_counter = 9;
         snapshot.request_counter = 12;
 
-        let undo = undo_snapshot_to_prompt(&snapshot, Some(2)).unwrap();
+        let undo = undo_snapshot_to_prompt(&snapshot, &[], Some(2)).unwrap();
 
         assert_eq!(undo.restored_prompt, "second");
         assert_eq!(undo.prompts_before, 2);
         assert_eq!(undo.snapshot.messages.len(), 3);
         assert_eq!(undo.snapshot.turn_counter, 9);
         assert_eq!(undo.snapshot.request_counter, 12);
+    }
+
+    /// A log of turns, each what was injected ahead of its prompt and the prompt.
+    fn log_of(
+        turns: &[(&[(&str, atomcode_harness::session::InjectionOrigin)], &str)],
+    ) -> Vec<atomcode_harness::session::LoggedEvent> {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let mut events = Vec::new();
+        for (turn, (injected, prompt)) in (1..).zip(turns) {
+            events.push(SessionEvent::TurnStart { turn });
+            for (text, origin) in *injected {
+                events.push(SessionEvent::Injected {
+                    turn,
+                    text: text.to_string(),
+                    origin: origin.clone(),
+                });
+            }
+            events.push(SessionEvent::UserMessage {
+                turn,
+                text: prompt.to_string(),
+                images: Vec::new(),
+            });
+        }
+        (1..)
+            .zip(events)
+            .map(|(seq, event)| LoggedEvent { seq, at: 1, event })
+            .collect()
+    }
+
+    /// The texts left by an undo to before the `nth` prompt of `log`.
+    fn left_by_undo(log: &[atomcode_harness::session::LoggedEvent], nth: usize) -> Vec<String> {
+        let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+        let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+        let messages = undone.snapshot.messages.into_iter();
+        messages.map(|message| message.text).collect()
+    }
+
+    #[test]
+    fn an_undo_takes_back_what_was_given_for_its_input_and_no_other_reminder() {
+        use atomcode_harness::session::InjectionOrigin::{Reminder, Skill};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let invoked = Skill { name: "x".into() };
+        let log = log_of(&[
+            (&[(&observed, Reminder)], "first"),
+            (
+                &[
+                    ("another reminder", Reminder),
+                    (&observed, Reminder),
+                    ("the skill's body", invoked),
+                    (&matched, Reminder),
+                ],
+                "second",
+            ),
+        ]);
+        assert_eq!(
+            left_by_undo(&log, 2),
+            [&observed, "first", "another reminder"]
+        );
+        assert!(left_by_undo(&log, 1).is_empty());
+    }
+
+    /// What a message is, its own event says: neither a skill of the same words
+    /// that still stands nor one already taken back makes a reminder a skill.
+    #[test]
+    fn a_reminder_that_reads_like_a_skill_elsewhere_in_the_log_stays() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Reminder, Skill},
+            LoggedEvent, RewindScope, SessionEvent,
+        };
+        let skill = || ("same words", Skill { name: "x".into() });
+        let log = log_of(&[
+            (&[skill()], "first"),
+            (&[("same words", Reminder), skill()], "second"),
+        ]);
+        assert_eq!(left_by_undo(&log, 2), ["same words", "first", "same words"]);
+
+        let mut log = log_of(&[(&[skill()], "first")]);
+        let next = log.len() as u64 + 1;
+        log.push(LoggedEvent {
+            seq: next,
+            at: 1,
+            event: SessionEvent::Rewound {
+                turn: 1,
+                to: 1,
+                scope: RewindScope::Conversation,
+            },
+        });
+        for (seq, mut logged) in (next + 1..).zip(log_of(&[(&[("same words", Reminder)], "again")]))
+        {
+            logged.seq = seq;
+            log.push(logged);
+        }
+        assert_eq!(left_by_undo(&log, 1), ["same words"]);
+    }
+
+    /// An extension may say anything, the words of a matched skill or of the
+    /// workspace reminder included: what it said is still its own. A session
+    /// rebuilt from a snapshot no longer knows who said it, and goes by the words.
+    #[test]
+    fn what_an_extension_said_stays_whatever_it_reads_like() {
+        use atomcode_harness::session::InjectionOrigin::{Continuation, Extension, Reminder};
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        for text in [
+            atomcode_capabilities::skills::auto_load::context("debugging", "body"),
+            atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+                .reminder(1)
+                .unwrap(),
+        ] {
+            let log = log_of(&[(&[(&text, extension.clone()), (&text, Reminder)], "first")]);
+            assert_eq!(left_by_undo(&log, 1), [text.as_str()]);
+            let log = log_of(&[(&[(&text, Continuation)], "first")]);
+            assert!(left_by_undo(&log, 1).is_empty());
+        }
+    }
+
+    /// An undo the log cannot say commits the conversation again. The next one
+    /// still knows what is an extension's and what is a skill's.
+    #[test]
+    fn an_undo_after_an_undo_still_knows_who_said_what() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Extension, Reminder, Skill},
+            LoggedEvent,
+        };
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let append = |log: &mut Vec<LoggedEvent>, more: Vec<_>| {
+            for event in more {
+                let seq = log.len() as u64 + 1;
+                log.push(LoggedEvent { seq, at: 1, event });
+            }
+        };
+        let undo = |log: &mut Vec<LoggedEvent>, nth| {
+            let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+            let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+            let messages = undone.snapshot.messages;
+            let change = atomcode_capabilities::session::events::events_to_undo(
+                log,
+                &messages,
+                &undone.taken_back,
+            );
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            append(log, change);
+            let replayed = atomcode_capabilities::session::events::snapshot_of(log);
+            assert!(atomcode_capabilities::session::events::same_conversation(
+                &replayed.messages,
+                &messages
+            ));
+            let texts = messages.into_iter().map(|message| message.text);
+            texts.collect::<Vec<String>>()
+        };
+
+        let mut log = log_of(&[(&[(&matched, extension.clone())], "first")]);
+        assert_eq!(undo(&mut log, 1), [matched.as_str()]);
+        let instead = log_of(&[(&[], "instead")]);
+        append(&mut log, instead.into_iter().map(|l| l.event).collect());
+        assert_eq!(left_by_undo(&log, 1), [matched.as_str()]);
+
+        let skill = Skill { name: "x".into() };
+        // A turn that opened is taken back from its start, not from inside it.
+        let inside = [
+            ("kept", extension.clone()),
+            ("the skill's body", skill.clone()),
+        ];
+        let mut log = log_of(&[(&inside, "first")]);
+        assert_eq!(undo(&mut log, 1), ["kept"]);
+        assert!(atomcode_harness::session::rewound_turns(&log).contains(&1));
+
+        // Two that read alike: the one that stays is itself, in either order.
+        let (of_skill, reminder) = (("same", skill.clone()), ("same", Reminder));
+        for both in [
+            [of_skill.clone(), reminder.clone()],
+            [reminder.clone(), of_skill.clone()],
+        ] {
+            let mut log = log_of(&[(&both, "first")]);
+            assert_eq!(undo(&mut log, 1), ["same"]);
+            let instead = log_of(&[(&[], "instead")]);
+            append(&mut log, instead.into_iter().map(|l| l.event).collect());
+            assert_eq!(left_by_undo(&log, 1), ["same"]);
+        }
+
+        let mut log = log_of(&[
+            (&[("kept", extension.clone())], "first"),
+            (
+                &[("kept", extension.clone()), ("the skill's body", skill)],
+                "second",
+            ),
+            (&[("kept", extension)], "third"),
+        ]);
+        undo(&mut log, 3);
+        assert_eq!(left_by_undo(&log, 2), ["kept", "first", "kept"]);
+    }
+
+    /// A log converted from a snapshot has what was given for a prompt ahead of
+    /// its turn's start rather than inside the turn. It goes back all the same,
+    /// what stays is there once, and what is replayed is what was planned.
+    #[test]
+    fn an_undo_in_a_converted_log_takes_back_what_is_ahead_of_the_turn() {
+        use atomcode_harness::session::LoggedEvent;
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        for given in [
+            &[observed.as_str()][..],
+            &["kept", &observed][..],
+            &[&observed, "kept"][..],
+        ] {
+            let kept: Vec<&str> = given.iter().copied().filter(|t| *t == "kept").collect();
+            let mut messages = Vec::new();
+            for prompt in ["first", "second"] {
+                messages.extend(given.iter().map(|text| Message::synthetic_user(*text)));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let log = atomcode_capabilities::session::events::events_from_snapshot(
+                &SessionSnapshot::new(messages),
+                1,
+            );
+            let before_first = kept.clone();
+            let before_second = [given, &["first", "ok"], &kept].concat();
+            for (n, left) in [(1, before_first), (2, before_second)] {
+                let snapshot = atomcode_capabilities::session::events::snapshot_of(&log);
+                for undone in [
+                    undo_snapshot_to_prompt(&snapshot, &log, Some(n)).unwrap(),
+                    undo_to_turn_in_log(&log, n as u64).unwrap(),
+                ] {
+                    let change = atomcode_capabilities::session::events::events_to_undo(
+                        &log,
+                        &undone.snapshot.messages,
+                        &undone.taken_back,
+                    );
+                    // Nothing to keep after it: back to one place in the log.
+                    let one_fact = given.last() != Some(&"kept");
+                    assert_eq!(change.len() == 1, one_fact, "{change:?}");
+                    let mut after = log.clone();
+                    for event in change {
+                        let seq = after.len() as u64 + 1;
+                        after.push(LoggedEvent { seq, at: 1, event });
+                    }
+                    let replayed = atomcode_capabilities::session::events::snapshot_of(&after);
+                    let texts = |snapshot: &SessionSnapshot| -> Vec<String> {
+                        let messages = snapshot.messages.iter();
+                        messages.map(|message| message.text.clone()).collect()
+                    };
+                    assert_eq!(texts(&undone.snapshot), left);
+                    assert_eq!(texts(&replayed), left);
+                }
+            }
+        }
+    }
+
+    /// A session of the old format that had been compacted, converted, undone,
+    /// written and opened again: its summary is there once, and it is the one
+    /// that stood, also when the session was compacted again since.
+    #[test]
+    fn an_undo_in_a_converted_session_keeps_one_summary() {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let stands = |text: &str| {
+            let mut message = Message::system(text);
+            message.synthetic = true;
+            message
+        };
+        let memory = "=== MEMORY ===\n- prefers tabs";
+        // What stands ahead of the first turn, and between the two.
+        let sessions = [
+            (&["SUMMARY"][..], &[][..]),
+            (&["SUMMARY", memory][..], &[][..]),
+            (&["SUMMARY"][..], &[memory][..]),
+            (&[][..], &[memory][..]),
+        ];
+        let undos = [
+            (false, 1, false),
+            (false, 1, true),
+            (false, 2, false),
+            (false, 2, true),
+            // The first prompt is folded away by the second compaction.
+            (true, 2, false),
+            (true, 2, true),
+        ];
+        for ((first, between), (again, n, by_turn)) in sessions
+            .into_iter()
+            .flat_map(|session| undos.map(|undo| (session, undo)))
+        {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || {
+                atomcode_capabilities::session::SessionManager::with_root(
+                    home.path().join("0123456789abcdef"),
+                )
+            };
+            let mut messages: Vec<Message> = Vec::new();
+            for (standing, prompt) in [(first, "first"), (between, "second")] {
+                messages.extend(standing.iter().map(|text| stands(text)));
+                messages.push(Message::synthetic_user(&observed));
+                messages.push(Message::synthetic_user("kept"));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let old = SessionSnapshot::new(messages);
+            persist_native_session(&manager(), "old", home.path(), &old);
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            store.open_for_resume(&lease).unwrap();
+            assert!(store.is_event_session("old"));
+
+            let mut log = store.load_events("old").unwrap();
+            if again {
+                let through = log
+                    .iter()
+                    .find(|e| matches!(e.event, SessionEvent::AssistantMessage { .. }))
+                    .unwrap()
+                    .seq;
+                let compacted = LoggedEvent {
+                    seq: log.iter().map(|e| e.seq).max().unwrap() + 1,
+                    at: 1,
+                    event: SessionEvent::Compacted {
+                        turn: 2,
+                        through,
+                        summary: "NEWER".into(),
+                        from: 0,
+                    },
+                };
+                store
+                    .append_events(&lease, std::slice::from_ref(&compacted))
+                    .unwrap();
+                log.push(compacted);
+            }
+            let snapshot = store.load_snapshot("old").unwrap();
+            let undone = if by_turn {
+                undo_to_turn_in_log(&log, n).unwrap()
+            } else {
+                let nth = if again { 1 } else { n as usize };
+                undo_snapshot_to_prompt(&snapshot, &log, Some(nth)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undone.snapshot.messages, &undone.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let mut texts: Vec<&str> = opened
+                .snapshot
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect();
+            // What the undo hands back is what is opened again.
+            let handed: Vec<&str> = undone
+                .snapshot
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect();
+            assert_eq!(
+                handed, texts,
+                "{first:?} {between:?} again {again}, before {n}, by turn {by_turn}"
+            );
+            // By turn, a compaction made since is taken back with the turn.
+            let newer = again && !by_turn;
+            let mut left = first.to_vec();
+            if newer {
+                left.retain(|text| *text == memory);
+                left.insert(0, "NEWER");
+            } else if n == 2 {
+                left.extend([observed.as_str(), "kept", "first", "ok"]);
+            }
+            // A memory stands for the session: an undo to before it keeps it.
+            left.extend(between);
+            left.push("kept");
+            if n == 1 {
+                texts.sort_unstable();
+                left.sort_unstable();
+            }
+            assert_eq!(
+                texts, left,
+                "{first:?} {between:?} again {again}, before {n}, by turn {by_turn}"
+            );
+        }
     }
 
     #[tokio::test]

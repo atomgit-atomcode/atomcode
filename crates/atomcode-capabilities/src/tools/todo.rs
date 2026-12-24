@@ -459,10 +459,8 @@ Call it in one of TWO ways:\n\
 • UPDATE ONE ITEM (preferred after the initial plan — do NOT resend the whole list): \
 `{\"action\":\"update\",\"id\":N,\"status\":\"in_progress|completed|pending\"}` changes ONE task (`id` is its number in \
 the list, e.g. `#3`); `{\"action\":\"add\",\"content\":\"…\"}` appends a new pending task.\n\
-EXACTLY ONE task stays `in_progress` (enforced automatically). When planning from detailed user guidance, use \
-todo_sources list to identify the original message(s) and attach source_seqs to the full plan. Never copy the patch \
-into a task title or guess the most recent message as its source. Incremental updates preserve these batch references. \
-Batch this update with the next substantive tool call in the SAME response whenever you are about to use one; do not spend a whole model round on a todo update by itself.";
+EXACTLY ONE task stays `in_progress` (enforced automatically). A plan made from detailed user guidance carries its source_seqs. Never copy a patch into a task title. \
+Send an update in the SAME response as the next substantive tool call; do not spend a whole model round on it.";
 
 #[async_trait]
 impl Tool for TodoTool {
@@ -480,21 +478,21 @@ impl Tool for TodoTool {
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "PLAN/RE-PLAN: the full task list — REPLACES the previous list. Omit when using action=add/update; their empty default array is ignored.",
+                    "description": "PLAN/RE-PLAN: the full task list. Omit when using action=add/update.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "content": { "type": "string", "description": "Brief, actionable task description." },
-                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Task status." }
+                            "content": { "type": "string" },
+                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
                         },
                         "required": ["content", "status"]
                     }
                 },
-                "action": { "type": "string", "enum": ["add", "update"], "description": "UPDATE ONE ITEM (do NOT resend the whole list): `add` a task, or `update` one task's status." },
-                "id": { "type": "integer", "description": "For action=update: the 1-based task number to change (as shown, e.g. #3)." },
+                "action": { "type": "string", "enum": ["add", "update"], "description": "UPDATE ONE ITEM: `add` a task, or `update` one task's status." },
+                "id": { "type": "integer", "description": "For action=update: the 1-based task number." },
                 "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "For action=update: the new status." },
                 "content": { "type": "string", "description": "For action=add: the new task description." },
-                "source_seqs": { "type":"array", "items":{"type":"integer"}, "maxItems":4, "description":"For a full plan: exact original user-message sequences returned by todo_sources list. Links this batch to original guidance without copying it. Omit for legacy/no-source plans; incremental edits retain the batch's existing sources." }
+                "source_seqs": { "type":"array", "items":{"type":"integer"}, "maxItems":4, "description":"For a full plan made from detailed user guidance: the exact message sequences todo_sources list returned; never guess one. Incremental edits keep them." }
             }
         })
     }

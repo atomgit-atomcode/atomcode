@@ -1,22 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createBrowseRefresh, sessionSelectionDisposition } from './sessionBrowse.ts';
+import { createBrowseRefresh, heldElsewhere, sessionSelectionDisposition } from './sessionBrowse.ts';
 
 test('an executing session can be left for history and returned to without rebinding', () => {
-  assert.equal(sessionSelectionDisposition('A', 'B', true, false), 'browse');
-  assert.equal(sessionSelectionDisposition('A', 'C', true, true), 'browse');
-  assert.equal(sessionSelectionDisposition('A', 'A', true, true), 'return');
+  assert.equal(sessionSelectionDisposition('A', 'B', true), 'browse');
+  assert.equal(sessionSelectionDisposition('A', 'C', true), 'browse');
+  assert.equal(sessionSelectionDisposition('A', 'A', true), 'return');
 });
 test('a session another runtime holds is watched, not taken', () => {
-  assert.equal(sessionSelectionDisposition('A', 'B', false, false, true), 'browse');
-  assert.equal(sessionSelectionDisposition(null, 'B', false, false, true), 'browse');
-  assert.equal(sessionSelectionDisposition('A', 'A', false, false, true), 'return');
-});
-test('completion does not turn subsequent historical navigation into runtime activation', () => {
   assert.equal(sessionSelectionDisposition('A', 'B', false, true), 'browse');
+  assert.equal(sessionSelectionDisposition(null, 'B', false, true), 'browse');
   assert.equal(sessionSelectionDisposition('A', 'A', false, true), 'return');
-  assert.equal(sessionSelectionDisposition('A', 'B', false, false), 'activate');
-  assert.equal(sessionSelectionDisposition(null, 'B', false, false), 'activate');
+});
+test('with the bound session idle, a free session opens ready to type in', () => {
+  assert.equal(sessionSelectionDisposition('A', 'B', false), 'activate');
+  assert.equal(sessionSelectionDisposition(null, 'B', false), 'activate');
+});
+test("the daemon's own idle runtime is not another terminal, but only a live page can join it", () => {
+  assert.equal(heldElsewhere(null, false, true), false);
+  assert.equal(heldElsewhere(undefined, undefined, false), false);
+  assert.equal(heldElsewhere('open', false, true), true);
+  assert.equal(heldElsewhere('open', true, true), false);
+  assert.equal(heldElsewhere('open', true, false), true);
+  assert.equal(heldElsewhere('running', true, true), true);
+  assert.equal(heldElsewhere('waiting', true, true), true);
 });
 
 test('slow refreshes do not overlap or overwrite a newer page', async () => {

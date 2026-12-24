@@ -1562,6 +1562,31 @@ async function testQueuedMessageDoesNotDrainWhileApprovalModeIsPending() {
   );
 }
 
+async function testModeSwitchReachesOnlyThisWindowsRunningTurns() {
+  const calls: unknown[][] = [];
+  const warnings: string[] = [];
+  let unchanged: string[] | undefined;
+  (vscodeMock.window as any).showWarningMessage = (message: string) => { warnings.push(message); };
+  const provider: any = new ChatViewProvider({ fsPath: '/extension' } as never, {
+    setApprovalMode: async (...args: unknown[]) => {
+      calls.push(args);
+      return { ok: true, mode: args[0], ...(unchanged ? { running_unchanged: unchanged } : {}) };
+    },
+  } as never);
+  provider._approvalModeState = { confirmedMode: 'build', displayMode: 'build' };
+  provider._sessionRuntimes.set('running', { isGenerating: true, queuedMessages: [], eventBuffer: [] });
+  provider._sessionRuntimes.set('idle', { isGenerating: false, queuedMessages: [], eventBuffer: [] });
+
+  await provider._setApprovalMode('bypass');
+  assert.deepEqual(calls, [['bypass', ['running']]]);
+  assert.deepEqual(warnings, []);
+
+  unchanged = ['running'];
+  await provider._setApprovalMode('plan');
+  assert.equal(provider._approvalModeState.confirmedMode, 'plan');
+  assert.equal(warnings.length, 1, 'a turn that kept its mode is not passed off as switched');
+}
+
 async function testAbnormalDoneDoesNotDrainQueuedMessages() {
   let callbacks: any;
   const client = {
@@ -2906,6 +2931,7 @@ Promise.resolve()
   .then(testDisposedPanelCannotBlockNewPanelSetupState)
   .then(testQueuedMessageDrainsForCompletedSessionWithoutFocusedPanel)
   .then(testQueuedMessageDoesNotDrainWhileApprovalModeIsPending)
+  .then(testModeSwitchReachesOnlyThisWindowsRunningTurns)
   .then(testAbnormalDoneDoesNotDrainQueuedMessages)
   .then(testCanonicalSessionRemapWithoutPanelDoesNotCreateAPhantomPanel)
   .then(testErrorQueuedForNotReadyPanelIsNotAlsoStoredForReplay)

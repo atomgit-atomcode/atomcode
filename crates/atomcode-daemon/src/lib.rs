@@ -183,7 +183,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use atomcode_auth as auth;
-use atomcode_capabilities::session::{SessionManager as NativeSessionManager, SessionStoreError};
+use atomcode_capabilities::session::{
+    SessionManager as NativeSessionManager, SessionStoreError, WorkingDirs,
+};
 use atomcode_coding::CodingRuntimeEvent;
 use atomcode_config::config::Config;
 use atomcode_telemetry::detect_repo_origin;
@@ -577,6 +579,9 @@ struct ActiveChatOperation {
     owner: ChatOwner,
     finished: CancellationToken,
     runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
+    /// The approval mode chosen while the turn runs; `None` until somebody
+    /// changes the one it was started with.
+    mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
     session_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
@@ -681,6 +686,7 @@ impl ActiveChatRegistry {
                 owner,
                 finished: CancellationToken::new(),
                 runtime: watch::channel(None).0,
+                mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
@@ -738,6 +744,63 @@ impl ActiveChatRegistry {
         }
         operation.runtime.send_replace(Some(handle));
         true
+    }
+
+    /// The mode changes [`Self::set_running_mode`] makes to one operation.
+    async fn mode_changes(
+        &self,
+        operation_id: &str,
+    ) -> watch::Receiver<Option<crate::approval_mode::ApprovalMode>> {
+        match self.inner.read().await.operations.get(operation_id) {
+            Some(operation) => operation.mode.subscribe(),
+            // Never changes: nobody can address an operation that is gone.
+            None => watch::channel(None).1,
+        }
+    }
+
+    /// Switch the mode of the turn a session is running, from its next approval
+    /// on. A session with no turn has nothing to switch, which is not an error.
+    ///
+    /// A turn whose runtime is still starting takes the mode when it is up (see
+    /// `run_chat_turn_v2`).
+    async fn set_running_mode(
+        &self,
+        session: &str,
+        mode: crate::approval_mode::ApprovalMode,
+    ) -> Result<(), atomcode_coding::RuntimeError> {
+        let (handle, chosen) = {
+            let index = self.inner.read().await;
+            let Some(operation) = index
+                .aliases
+                .get(session)
+                .and_then(|id| index.operations.get(id))
+                .filter(|op| op.owner == ChatOwner::Turn && !op.stopped)
+            else {
+                return Ok(());
+            };
+            let Some(handle) = operation.runtime.borrow().clone() else {
+                // Under the index lock, so `bind_runtime` cannot slip between
+                // the check and this: the turn reads it once it is bound.
+                operation.mode.send_replace(Some(mode));
+                return Ok(());
+            };
+            (handle, operation.mode.clone())
+        };
+        // Whoever answers approvals must never be more permissive than the
+        // runtime: it hears of a stricter mode first, and of Auto last.
+        let auto = mode == crate::approval_mode::ApprovalMode::Auto;
+        let before = (!auto).then(|| chosen.send_replace(Some(mode)));
+        let result = handle.set_mode(live_api::native_runtime_mode(mode)).await;
+        match (&result, before) {
+            (Ok(()), _) if auto => {
+                chosen.send_replace(Some(mode));
+            }
+            (Err(_), Some(before)) => {
+                chosen.send_replace(before);
+            }
+            _ => {}
+        }
+        result
     }
 
     async fn plugin_command_target(
@@ -913,6 +976,8 @@ pub struct AppState {
     pub(crate) terminals: workbench::Terminals,
     /// Admitted background chat operations and their session/request aliases.
     active_chats: ActiveChatRegistry,
+    /// `/compact` runs of sessions without a live runtime, for `/chat/stop`.
+    compactions: commands::RunningCompactions,
     /// In-flight OAuth login sessions (login_id -> entry)
     pub(crate) login_sessions: LoginSessionsStore,
     /// Serializes external OAuth attempt creation with capacity accounting.
@@ -2007,7 +2072,7 @@ fn projects_from_catalog(
     entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> Vec<ProjectInfo> {
-    let entries = visible_catalog_entries(root, entries, active);
+    let (entries, _) = visible_catalog_entries(root, entries, active);
     let mut by_project = std::collections::BTreeMap::<String, ProjectInfo>::new();
     for entry in entries {
         // A project is counted by what its session list shows.
@@ -2063,6 +2128,10 @@ pub struct SessionSummary {
     /// it. Absent when nobody holds it, and outside the per-project listing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<atomcode_capabilities::session::SessionActivity>,
+    /// Held by this daemon's own runtime, so a live page can switch to it as
+    /// it is ([`native_live::opens_in_place`]). Only said of a held session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opens_in_place: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2161,6 +2230,7 @@ mod catalog_diagnostic_log_tests {
 
 fn catalog_entry_to_session_summary(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionSummary {
     SessionSummary {
         id: entry.id.clone(),
@@ -2170,19 +2240,21 @@ fn catalog_entry_to_session_summary(
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
         message_count: entry.message_count,
         file_size: 0,
-        working_directory_available: entry.working_directory_available(),
+        working_directory_available: dirs.available(entry),
         scheduled: entry.origin
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
+        opens_in_place: false,
     }
 }
 
 fn catalog_entry_with_project(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionMetaWithProject {
     SessionMetaWithProject {
         project_hash: entry.project_bucket.clone(),
-        meta: catalog_entry_to_session_summary(entry),
+        meta: catalog_entry_to_session_summary(entry, dirs),
     }
 }
 
@@ -2231,6 +2303,7 @@ fn catalog_entry_is_visible(
     sessions_root: &std::path::Path,
     entry: &atomcode_capabilities::session::CatalogEntry,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
+    dirs: &WorkingDirs,
 ) -> bool {
     if active.is_some_and(|location| {
         location.id == entry.id && location.project_bucket == entry.project_bucket
@@ -2245,7 +2318,7 @@ fn catalog_entry_is_visible(
     if crate::native_live::background_session_hidden(&entry.id) {
         return false;
     }
-    if !entry.working_directory_available() {
+    if !dirs.available(entry) {
         return false;
     }
     if entry.has_conversation() {
@@ -2259,14 +2332,19 @@ fn catalog_entry_is_visible(
 }
 
 /// Every list and its project count use the same visibility and fork identity.
+/// Also returns the working directories as they were asked about, once for all rows.
 fn visible_catalog_entries(
     root: &std::path::Path,
     mut entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
-) -> Vec<atomcode_capabilities::session::CatalogEntry> {
-    entries.retain(|entry| catalog_entry_is_visible(root, entry, active));
+) -> (
+    Vec<atomcode_capabilities::session::CatalogEntry>,
+    WorkingDirs,
+) {
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| catalog_entry_is_visible(root, entry, active, &dirs));
     NativeSessionManager::collapse_fork_lineages(&mut entries);
-    entries
+    (entries, dirs)
 }
 
 static SESSION_CATALOG_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -2292,37 +2370,60 @@ where
 
 /// List sessions for a project
 fn list_sessions(project_hash: &str) -> std::io::Result<Vec<SessionSummary>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(project_sessions(
+        &root,
+        entries,
         project_hash,
         active.as_ref(),
-    )
+    ))
 }
 
+#[cfg(test)]
 fn list_sessions_in_root(
     sessions_root: &std::path::Path,
     project_hash: &str,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionSummary>> {
-    let entries = catalog_scan_in_root(sessions_root)?
-        .entries
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(project_sessions(
+        sessions_root,
+        entries,
+        project_hash,
+        active,
+    ))
+}
+
+/// One project's rows, out of a scan of the whole catalog.
+fn project_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    project_hash: &str,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionSummary> {
+    let entries = entries
         .into_iter()
         .filter(|entry| entry.project_bucket == project_hash)
         .collect();
-    let mut entries = visible_catalog_entries(sessions_root, entries, active);
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     let bucket = NativeSessionManager::with_root(sessions_root.join(project_hash));
-    Ok(entries
+    // One lease file each, whatever changed: a lock leaves no trace to go by.
+    let activity = atomcode_capabilities::session::side_by_side(&entries, |entry| {
+        session_activity(&bucket, &entry.id)
+    });
+    entries
         .iter()
-        .map(|entry| SessionSummary {
-            activity: session_activity(&bucket, &entry.id),
-            ..catalog_entry_to_session_summary(entry)
+        .zip(activity)
+        .map(|(entry, activity)| SessionSummary {
+            activity,
+            opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+            ..catalog_entry_to_session_summary(entry, &dirs)
         })
-        .collect())
+        .collect()
 }
 
 /// A listed session's activity. A probe that fails leaves the row unmarked
@@ -2339,29 +2440,36 @@ fn session_activity(
 
 /// List all sessions across all projects
 fn list_all_sessions() -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_all_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
-        active.as_ref(),
-    )
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(newest_sessions(&root, entries, active.as_ref()))
 }
 
+#[cfg(test)]
 fn list_all_sessions_in_root(
     sessions_root: &std::path::Path,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let mut entries = visible_catalog_entries(
-        sessions_root,
-        catalog_scan_in_root(sessions_root)?.entries,
-        active,
-    );
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(newest_sessions(sessions_root, entries, active))
+}
+
+/// The newest rows of every project, out of a scan of the whole catalog.
+fn newest_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionMetaWithProject> {
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     // Bound snapshot hydration to the same newest-50 surface the API returns.
     entries.truncate(50);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    Ok(entries.iter().map(catalog_entry_with_project).collect())
+    entries
+        .iter()
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
+        .collect()
 }
 
 /// Resolve a (possibly short) session id to its full record by scanning bucket
@@ -2386,8 +2494,9 @@ fn resolve_session_in_root(
             source,
         }
     })?;
-    scan.find(id_prefix)
-        .map(|entry| entry.as_ref().map(catalog_entry_with_project))
+    scan.find(id_prefix).map(|entry| {
+        entry.map(|entry| catalog_entry_with_project(&entry, &WorkingDirs::of([&entry])))
+    })
 }
 
 pub(crate) fn resolve_session_by_id(
@@ -2670,7 +2779,7 @@ fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) 
         // client must issue it again once the turn is done.
         HubError::ActiveTurn => (
             "not applied",
-            "The current session is still working on its turn. Try again in a moment.",
+            "The current session is still working (a turn or a compaction). Try again in a moment.",
         ),
         HubError::RuntimeRejected(reason) => ("rejected", reason.as_str()),
         HubError::Unbound => (
@@ -3172,7 +3281,8 @@ async fn get_todo_sources(
 }
 
 /// GET /projects/:hash/sessions/:id/activity - What a runtime holding the
-/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`.
+/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`,
+/// and `opens_in_place` when that runtime is this daemon's own.
 ///
 /// One lease probe and a log tail, for a page watching a session another
 /// process holds; the listing answers the same for every row at once.
@@ -3184,11 +3294,17 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
-        bucket.activity(&id).map_err(std::io::Error::other)
+        let activity = bucket.activity(&id).map_err(std::io::Error::other)?;
+        let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
+        Ok((activity, opens_in_place))
     })
     .await
     {
-        Ok(activity) => Json(serde_json::json!({ "activity": activity })).into_response(),
+        Ok((activity, opens_in_place)) => Json(serde_json::json!({
+            "activity": activity,
+            "opens_in_place": opens_in_place,
+        }))
+        .into_response(),
         Err(error) => {
             let msg = format!("Failed to read session activity: {error}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
@@ -4168,8 +4284,9 @@ fn search_sessions_by_name_in_root(
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
-        .filter(|entry| include_unavailable || entry.working_directory_available())
         .collect();
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| include_unavailable || dirs.available(entry));
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     Ok(entries
         .iter()
@@ -4182,7 +4299,7 @@ fn search_sessions_by_name_in_root(
                     .contains(&keyword_lower)
                 || entry.id.to_lowercase().starts_with(&keyword_lower)
         })
-        .map(catalog_entry_with_project)
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
         .collect())
 }
 
@@ -4218,11 +4335,12 @@ async fn session_reference_candidates(
                 std::cmp::Reverse(e.updated_at_ms),
             )
         });
+        entries.truncate(100);
+        let dirs = WorkingDirs::of(&entries);
         Ok::<_, std::io::Error>(
             entries
                 .iter()
-                .take(100)
-                .map(catalog_entry_with_project)
+                .map(|entry| catalog_entry_with_project(entry, &dirs))
                 .collect::<Vec<_>>(),
         )
     })
@@ -6178,7 +6296,7 @@ impl ChatRuntimeProjector {
                 // Emitting a terminal HTTP error here would create Error + Done for one turn.
                 vec![ChatEvent::Warning { message }]
             }
-            Agent::Warning(message) => vec![ChatEvent::Warning { message }],
+            Agent::Warning(message) | Agent::Hint(message) => vec![ChatEvent::Warning { message }],
             Agent::ProviderRetry {
                 attempt,
                 max_attempts,
@@ -6923,6 +7041,10 @@ async fn process_chat_request(
             if matches!(chat_event, ChatEvent::PermissionRequest { .. }) {
                 pending_permissions.mark_requested(&perm_session_key);
             }
+            // Withdrawn, or answered by a switch to Auto: nobody is waited for.
+            if matches!(chat_event, ChatEvent::PermissionResolved { .. }) {
+                pending_permissions.mark_resolved(&perm_session_key);
+            }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -7026,7 +7148,9 @@ async fn stop_chat(
     daemon_scope(&state, session_uuid, client_mode, || async move {
         // The legacy payload field is named `session_id`, but WebUI sends its
         // first-turn request id here. The registry intentionally resolves both.
-        if state_clone.active_chats.stop_alias(&req.session_id).await {
+        if state_clone.active_chats.stop_alias(&req.session_id).await
+            || state_clone.compactions.stop(&req.session_id)
+        {
             state_clone.telemetry.track(Event::UseCommand {
                 type_: "stop".into(),
                 success: Some(true),
@@ -9443,6 +9567,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         project: project_store,
         terminals,
         active_chats: ActiveChatRegistry::default(),
+        compactions: Default::default(),
         login_sessions: Arc::new(RwLock::new(HashMap::new())),
         login_start_lock: Arc::new(Mutex::new(())),
         daemon_instance_id: Arc::from(uuid::Uuid::new_v4().to_string()),
@@ -11456,6 +11581,7 @@ mod tests {
             })),
             terminals: workbench::Terminals::default(),
             active_chats: ActiveChatRegistry::default(),
+            compactions: Default::default(),
             login_sessions: Arc::new(RwLock::new(HashMap::new())),
             login_start_lock: Arc::new(Mutex::new(())),
             daemon_instance_id: Arc::from("chat-test-instance"),
@@ -12782,6 +12908,11 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
             "running"
         );
 
+        assert!(
+            !sessions[0].opens_in_place,
+            "a lease this daemon's runtimes do not own is another terminal's"
+        );
+
         drop(lease);
         let sessions = list_sessions_in_root(tmp.path(), project_bucket, None).unwrap();
         assert_eq!(
@@ -12953,12 +13084,14 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(catalog_entry_is_visible(
             root.path(),
             &entry("cut-off", true),
-            None
+            None,
+            &WorkingDirs::default()
         ));
         assert!(!catalog_entry_is_visible(
             root.path(),
             &entry("empty", false),
-            None
+            None,
+            &WorkingDirs::default()
         ));
     }
 
@@ -13818,6 +13951,181 @@ done
             );
         }
         main_task.await.expect("provider task");
+    }
+
+    /// A model that asks for `rm -rf` in its first `rounds` answers, then stops.
+    async fn spawn_removing_model(rounds: usize) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move |Json(body): Json<serde_json::Value>| {
+            let asked = asked.clone();
+            async move {
+                // Naming the session is a request of its own, without tools.
+                let round = if body["tools"].is_array() {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    usize::MAX
+                };
+                let (delta, finish) = if round < rounds {
+                    let command = format!("mkdir -p d{round} && rm -rf d{round}");
+                    (
+                        serde_json::json!({"tool_calls": [{"index": 0, "id": format!("call-{round}"),
+                            "type": "function", "function": {"name": "bash",
+                            "arguments": serde_json::json!({"command": command}).to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content": "done"}), "stop")
+                };
+                let chunk =
+                    serde_json::json!({"choices": [{"delta": delta, "finish_reason": finish}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), task)
+    }
+
+    /// Runs a turn of three removals, switching its mode when it first asks (and,
+    /// with `at_start`, before its runtime exists). Returns what the client saw:
+    /// requests, resolutions, results.
+    async fn turn_switched_midway(
+        started: crate::approval_mode::ApprovalMode,
+        at_start: Option<crate::approval_mode::ApprovalMode>,
+        on_first_request: Option<crate::approval_mode::ApprovalMode>,
+        on_first_result: Option<crate::approval_mode::ApprovalMode>,
+    ) -> Vec<String> {
+        let home = ScopedChatHome::new();
+        let (url, model) = spawn_removing_model(3).await;
+        let mut config = Config::with_default_provider("main");
+        config
+            .providers
+            .insert("main".into(), test_provider("deepseek-v4-flash", url));
+        config.save(&Config::default_path()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let active_chats = ActiveChatRegistry::default();
+        let admission = active_chats.admit(None, Some("turn")).await.unwrap();
+        let operation_id = admission.operation_id.clone();
+        if let Some(mode) = at_start {
+            active_chats.set_running_mode("turn", mode).await.unwrap();
+        }
+        let routes = permission_bridge::PermissionResponders::new();
+        let turn = process_chat_request(
+            ChatRequest {
+                isolated_workspace: None,
+                reasoning_effort: None,
+                message: "clean up".into(),
+                working_dir: Some(project.path().to_path_buf()),
+                provider: Some("main".into()),
+                session_id: None,
+                request_id: Some("turn".into()),
+                images: Vec::new(),
+                approval_mode: Some(started),
+                interactive_user_input: None,
+            },
+            event_tx,
+            admission.cancellation,
+            admission.operation_id,
+            active_chats.clone(),
+            chat_test_telemetry(&home),
+            routes.clone(),
+            permission_bridge::UserInputResponders::new(),
+            true,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let client = async {
+            let mut seen = Vec::new();
+            let (mut on_first_request, mut on_first_result) = (on_first_request, on_first_result);
+            while let Some(event) = events.recv().await {
+                match event {
+                    ChatEvent::PermissionRequest {
+                        session_id,
+                        approval_id,
+                        call_id,
+                        ..
+                    } => {
+                        seen.push(format!("ask {call_id}"));
+                        if let Some(mode) = on_first_request.take() {
+                            assert_eq!(routes.outstanding_count(), 1);
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        } else {
+                            assert!(routes.deliver(
+                                &session_id,
+                                permission_bridge::ChatPermission {
+                                    call_id: Some(call_id),
+                                    approval_id,
+                                    ..atomcode_capabilities::tools::PermissionDecision::AllowOnce
+                                        .into()
+                                }
+                            ));
+                        }
+                    }
+                    ChatEvent::PermissionResolved { call_id, .. } => {
+                        seen.push(format!("resolved {call_id}"));
+                        assert_eq!(routes.outstanding_count(), 0);
+                    }
+                    ChatEvent::ToolCallResult { id, success, .. } => {
+                        seen.push(format!("ran {id} {success}"));
+                        if let Some(mode) = on_first_result.take() {
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        }
+                    }
+                    ChatEvent::Error { message } => panic!("turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            seen
+        };
+        let (result, seen) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            futures::future::join(turn, client),
+        )
+        .await
+        .expect("the turn ends");
+        result.unwrap();
+        active_chats.complete(&operation_id).await;
+        model.abort();
+        seen
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switching_to_auto_answers_the_open_approval_and_asks_no_more() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, None, Some(Auto), None).await,
+            [
+                "ask call-0",
+                "resolved call-0",
+                "ran call-0 true",
+                "ran call-1 true",
+                "ran call-2 true"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mode_chosen_while_the_turn_starts_is_the_one_it_runs_under() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, Some(Auto), None, None).await,
+            ["ran call-0 true", "ran call-1 true", "ran call-2 true"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_auto_midway_asks_again() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        let seen = turn_switched_midway(Auto, None, None, Some(Build)).await;
+        assert_eq!(seen[0], "ran call-0 true");
+        assert!(seen.contains(&"ask call-2".to_string()), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), "ran call-2 true");
     }
 
     #[tokio::test(flavor = "current_thread")]

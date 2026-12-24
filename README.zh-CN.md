@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.1-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
@@ -434,7 +434,8 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | `Ctrl+T` | 切换 `reasoning_effort` |
 | `Ctrl+O` | 显示 / 隐藏工具输出与思考过程（详细模式） |
 | `Ctrl+U` | 清空当前行 |
-| `Ctrl+W` | 删除一个单词 |
+| `Ctrl+W / Ctrl+Backspace / Alt+Backspace` | 删除前一个单词（有些终端把 `Ctrl+Backspace` 发成 `^H`，只会删一个字符，请用 `Ctrl+W`） |
+| `Ctrl+Left / Ctrl+Right` | 前移 / 后移一个单词（也可用 `Alt+Left / Alt+Right`、`Alt+B / Alt+F`） |
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+V / Ctrl+Alt+V` | 把剪贴板里的图片以 `[Image #N]` 附加到输入框（文本用终端自己的粘贴）；Windows Terminal 下用 `Ctrl+Alt+V` 或 `/paste` |
 

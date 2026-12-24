@@ -287,6 +287,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  还没有能回到的回合".into(),
         Msg::RewindPanelStopWaiting => "不看了".into(),
         Msg::RewindPanelCurrent => "（当前）".into(),
+        Msg::RewindPanelDetailsOmitted => "已省略文件明细".into(),
         Msg::RewindPanelNoCodeChanges => "没有代码改动".into(),
         Msg::RewindPanelFiles { files } => format!("{files} 个文件").into(),
         Msg::RewindPanelTurnNoCheckpoint => "本轮未保留代码回退点。".into(),
@@ -555,9 +556,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
   ── 输入 ──
     Enter                           发送消息
     Shift+Enter / Ctrl+J            插入换行
-    Ctrl+W                          删除前一个单词
+    Ctrl+W / Ctrl+Backspace         删除前一个单词；中文删到标点为止（Mac 用 Option+Backspace）
     Ctrl+D                          删除当前字符；空闲且输入为空时连按两次退出
     Ctrl+B / Ctrl+F                 前移 / 后移一个字符
+    Ctrl+Left / Ctrl+Right          前移 / 后移一个单词（也可用 Alt+Left / Alt+Right、Alt+B / Alt+F）
     Ctrl+A / Ctrl+E                 到当前行首 / 行尾
     Ctrl+U / Ctrl+K                 删除到当前行首 / 行尾
     Ctrl+Z                          挂起回到 shell，fg 回来（Windows 不支持）
@@ -971,6 +973,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  没有匹配的设置".into(),
+        Msg::FestiveNewYear => "元旦快乐 · 你好，2027".into(),
+        Msg::FestiveSpring => "新春快乐 · 羊年大吉".into(),
+        Msg::FestiveLantern => "福".into(),
         Msg::SettingsAbove { above } => format!("上面还有 {above} 行").into(),
         Msg::SettingsBelow { below, arrow } => format!("下面还有 {below} 行 {arrow}").into(),
         Msg::SettingsTitle => "设置".into(),
@@ -1099,7 +1104,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · 本会话全文 ──".into(),
         Msg::RawBottom => "── 以上是本会话全文:可用终端自己的拖选、滚动、搜索 · 按任意键回到 atomcode ──".into(),
         Msg::MouseHandedBack => "鼠标已交还终端 · ctrl+g 收回 · /raw 跨屏选 · 滚轮滚动 · ↑↓/ctrl+p/n 历史 · ctrl+t 展开 · ctrl+o 思考".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse=off · 保留原生鼠标 · 在 tmux 启用鼠标并重启后可用应用滚动".into(),
+        Msg::MouseDisabledByTmux => "tmux 鼠标未开 · 运行 tmux set -g mouse on 后重启 AtomCode · 以免滚动翻出旧消息".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ 滚动对话 · Ctrl+P / Ctrl+N 翻历史 · Ctrl+R 搜索\n终端保留鼠标，可直接拖选 · Ctrl+G 收回".into(),
         Msg::MouseUnreportedAtStart => "输入历史：Ctrl+P 上一条 · Ctrl+N 下一条 · Ctrl+R 搜索\n/keys 查看全部快捷键 · 终端保留鼠标，可直接拖选".into(),
         Msg::MouseUnreported => "这个终端不上报鼠标,鼠标留给终端 · 直接拖选 · 滚轮翻页 · Ctrl+P/N 翻输入历史".into(),

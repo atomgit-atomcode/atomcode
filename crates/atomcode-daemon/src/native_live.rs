@@ -524,6 +524,20 @@ fn bound_hub(session: &str) -> Option<Arc<LiveViewHub>> {
     })
 }
 
+/// Whether switching a page to `session` opens that very conversation although
+/// a runtime holds it: the runtime is this process's own. A lease only says
+/// "held", which a page would otherwise read as "open in another terminal".
+///
+/// Without a terminal, a switch navigates the one bound runtime, so only its
+/// own session qualifies. A session in one of the terminal's background slots
+/// does not: opening it would change what the terminal shows.
+pub fn opens_in_place(session: &str) -> bool {
+    match embedded_binding() {
+        Some(terminal) => terminal.session_id == session || bound_hub(session).is_some(),
+        None => binding().is_ok_and(|binding| binding.session_id == session),
+    }
+}
+
 /// The working directory of the session `session`, when it has one.
 ///
 /// A request that names a session is about **that** session, so it is served

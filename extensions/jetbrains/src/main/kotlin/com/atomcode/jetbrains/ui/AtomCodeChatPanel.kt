@@ -33,6 +33,7 @@ import com.atomcode.jetbrains.ui.input.SlashCommand
 import com.atomcode.jetbrains.ui.input.SlashCommands
 import com.atomcode.jetbrains.ui.message.JBCefMessageView
 import com.atomcode.jetbrains.ui.message.MessageAttachmentView
+import com.atomcode.jetbrains.ui.message.MessageViewUnavailable
 import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffManager
 import com.intellij.diff.requests.SimpleDiffRequest
@@ -208,7 +209,10 @@ class AtomCodeChatPanel(
 
     // ── UI components ──
     private val header = HeaderPanel()
-    private val messageView = JBCefMessageView { action -> handleWelcomeAction(action) }
+    private val messageView = JBCefMessageView(
+        onHomeAction = { action -> handleWelcomeAction(action) },
+        onUnavailable = { inputPanel.disableSend(MessageViewUnavailable.sendTooltip()) },
+    )
     /** 持久化失败警告条文本标签，由 [persistenceWarningBar] CENTER 区持有；直接引用避免位置查找。 */
     private val persistenceWarningText = JLabel().apply {
         foreground = JBColor(0x6B5200, 0xF0D890)
@@ -1164,6 +1168,8 @@ class AtomCodeChatPanel(
     private fun handleSend(text: String): Boolean {
         val prompt = text.trim()
         if (prompt.isEmpty()) return false
+        // Enter and the editor actions come here too. The text stays in the box.
+        if (messageView.unavailable) return false
         if (service.approvalModePending) return false
         if (handleLocalInputCommand(prompt)) {
             inputPanel.clearInput()

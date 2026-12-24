@@ -1561,7 +1561,7 @@ pub struct Host {
     /// through `RastersSvc`, and every frame takes a snapshot of it into
     /// `Moment` for the modules to draw. See `docs/adr/0027`.
     pub rasters: Arc<crate::raster::Rasters>,
-    /// The thumbnail of the composer's last attached picture, and the picture
+    /// The thumbnail of the composer picture the caret is at, and the picture
     /// it was made from: made once per picture, not on every frame. Holding the
     /// picture keeps its address from being reused by another one.
     attachment_preview: Mutex<
@@ -7339,7 +7339,7 @@ impl Host {
         self.compose_with_approval(size).0
     }
 
-    /// Show the last picture the composer holds, small, above the field.
+    /// Show the picture the composer's caret is at, small, above the field.
     ///
     /// Only on a terminal that draws images: a panel of blank cells on one that
     /// cannot would hide the conversation for nothing. Only when it fits whole
@@ -7352,7 +7352,7 @@ impl Host {
             return;
         };
         let Some((marker, picture)) =
-            crate::image_preview::last_marker(&moment.input, &moment.attachments)
+            crate::image_preview::marker_at_caret(&moment.input, moment.caret, &moment.attachments)
         else {
             return;
         };
@@ -9276,7 +9276,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_attached_picture_is_previewed_above_the_field() {
+    fn the_picture_at_the_caret_is_previewed_above_the_field() {
         let h = host();
         {
             let mut m = h.moment.write().unwrap();
@@ -9295,7 +9295,7 @@ mod tests {
         assert!(panel.rect.right() < field.right(), "at the right");
         assert!(
             panel.lines[0].plain().contains("[Image #2]"),
-            "the last marker, named: {:?}",
+            "the marker at the caret, named: {:?}",
             panel.lines[0].plain()
         );
         let shown = crate::terminal_image::visible(&frame).expect("drawn");
@@ -9307,11 +9307,36 @@ mod tests {
         let again = crate::terminal_image::visible(&h.compose((120, 40))).unwrap();
         assert_eq!(again, shown);
 
-        // Deleting the last marker shows the one before it.
+        // Typed on past it: the panel goes away.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.input.push(' ');
+            m.caret = m.input.len();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").is_none());
+        assert!(crate::terminal_image::visible(&frame).is_none());
+
+        // The caret moved back to just after the first marker: that picture,
+        // label and drawing both, not the last one pasted.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caret = m.input.find(" next").unwrap();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").unwrap().lines[0]
+            .plain()
+            .contains("[Image #1]"));
+        let moved = crate::terminal_image::visible(&frame).expect("drawn");
+        assert_ne!(moved.png, shown.png, "the drawing follows the caret");
+        // Square picture: twice as many columns as rows.
+        assert_eq!(moved.rect.w, 2 * moved.rect.h);
+
+        // The last marker deleted, the caret at the one left: that one.
         {
             let mut m = h.moment.write().unwrap();
             m.input = "[Image #1] only".into();
-            m.caret = m.input.len();
+            m.caret = "[Image #1]".len();
         }
         let frame = h.compose((120, 40));
         assert!(frame.part("attachment-preview").unwrap().lines[0]
@@ -9335,6 +9360,7 @@ mod tests {
             brand: Arc::new(crate::content::Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
         };
         h.stream
             .write()
@@ -9392,6 +9418,7 @@ mod tests {
             brand: Arc::new(crate::content::Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
         };
         h.stream
             .write()

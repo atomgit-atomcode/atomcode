@@ -1,10 +1,24 @@
+import type { SessionActivity } from '../api';
+
 /** Navigation never transfers ownership of an executing conversation, nor
  *  takes a session another runtime (a TUI in another terminal) holds: that one
- *  can only be watched, or forked. */
-export function sessionSelectionDisposition(bound: string | null, selected: string, executing: boolean, browsing: boolean, heldElsewhere = false): 'return' | 'browse' | 'activate' {
+ *  can only be watched, or forked. Anything else opens ready to type in. */
+export function sessionSelectionDisposition(bound: string | null, selected: string, executing: boolean, held = false): 'return' | 'browse' | 'activate' {
   if (bound === selected) return 'return';
-  return executing || browsing || heldElsewhere ? 'browse' : 'activate';
+  return executing || held ? 'browse' : 'activate';
 }
+
+/** Whether a runtime this page cannot switch to holds the session. The daemon's
+ *  own idle runtime is no obstacle to a `shared` (live) page: the switch joins
+ *  it. A standalone page sends over `/chat`, which that runtime's lease refuses. */
+export function heldElsewhere(activity: SessionActivity | null | undefined, opensInPlace: boolean | undefined, shared: boolean): boolean {
+  if (activity == null) return false;
+  return !(shared && opensInPlace === true && activity === 'open');
+}
+
+/** The bound session must have been idle this long before a watched one takes
+ *  its place: queued messages start their turn just after the previous ends. */
+export const AUTO_CONTINUE_SETTLE_MS = 1_000;
 
 /** Serialize refreshes and discard results after navigation or while history is
  * being read. A skipped/failed refresh never acknowledges the pending update. */

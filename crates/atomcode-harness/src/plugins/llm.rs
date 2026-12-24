@@ -499,6 +499,7 @@ impl Plugin for LlmUtilityReplayPlugin {
                 // A side call has no conversation to compact, so no consumer
                 // reads this slot's window.
                 context_window: row.context_window.unwrap_or(128_000),
+                compaction_window: row.context_window.unwrap_or(128_000),
             }))
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -532,6 +533,9 @@ struct ReplayRow {
     /// far too early.
     #[serde(default)]
     context_window: Option<u32>,
+    /// A compaction budget smaller than that window. `None` has none.
+    #[serde(default)]
+    effective_window: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -563,6 +567,7 @@ struct ReplayProvider {
     vision: bool,
     effort_levels: Vec<String>,
     context_window: u32,
+    compaction_window: u32,
 }
 
 #[async_trait]
@@ -573,6 +578,10 @@ impl LlmProvider for ReplayProvider {
 
     fn context_window(&self) -> u32 {
         self.context_window
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.compaction_window
     }
 
     fn supports_vision(&self) -> bool {
@@ -693,6 +702,7 @@ impl Plugin for ReplayPlugin {
                 vision: row.supports_vision,
                 effort_levels: row.effort_levels,
                 context_window: window,
+                compaction_window: row.effective_window.map_or(window, |w| w.min(window)),
             }))
             .map_err(|e| e.to_string())?;
         Ok(())

@@ -155,6 +155,11 @@ impl PermissionResponders {
             .insert(session_id.to_owned());
     }
 
+    /// Record that the request was settled without an answer from the client.
+    pub fn mark_resolved(&self, session_id: &str) {
+        self.outstanding.write().unwrap().remove(session_id);
+    }
+
     /// How many turns are blocked on an approval answer right now.
     pub fn outstanding_count(&self) -> usize {
         self.outstanding.read().unwrap().len()

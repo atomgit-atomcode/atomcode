@@ -787,12 +787,12 @@ fn shell_tool_description(
     macro_rules! askpass_suffix {
         () => {
             "\n\
-             Interactive password prompts ARE supported here: a command that needs a \
+             The one exception to NON-INTERACTIVE: Interactive password prompts ARE supported here. A command that needs a \
              password (e.g. `ssh user@host`, `sudo …`) turns the user's input box into a \
              masked password field for them to type it — you never see or handle the \
              password. Tell the user to type it into the input box (not to wait for a \
              pop-up). Just run the command \
-             normally. Do NOT assume the shell is non-interactive, do NOT add \
+             normally: do NOT add \
              `-o BatchMode=yes` / `-n` / `</dev/null`, and do NOT avoid or give up on such \
              commands. Such a command BLOCKS until the user answers the prompt, so pass a \
              larger `timeout` (e.g. 300) to leave them time to type."
@@ -5979,6 +5979,9 @@ mod tests {
         let with = shell_tool_description(false, false, true, false);
         assert!(with.contains("Interactive password prompts ARE supported"));
         assert!(with.contains("ssh user@host"));
+        // It is an exception to the base paragraph, never a denial of it.
+        assert!(with.contains("The one exception to NON-INTERACTIVE"));
+        assert!(!with.contains("Do NOT assume the shell is non-interactive"));
         assert!(with.contains("BatchMode"));
         // Interactive commands block on the prompt → steer toward a larger timeout.
         assert!(with.contains("timeout"));

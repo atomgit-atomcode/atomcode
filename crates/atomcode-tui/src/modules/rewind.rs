@@ -322,15 +322,34 @@ fn changes_line(view: &RewindView, at: usize, w: usize) -> Line {
         return Line::empty();
     };
     let (plus, minus) = point.totals();
-    let what = match point.changes.len() {
-        0 if !point.code => t(Msg::RewindPanelTurnNoCheckpoint).into_owned(),
-        0 => t(Msg::RewindPanelNoCodeChanges).into_owned(),
-        1 => format!("{}{}", point.changes[0].path, counts(plus, minus)),
-        files => format!(
+    let what = if let Some(totals) = point.file_totals {
+        let mut label = format!(
             "{}{}",
-            t(Msg::RewindPanelFiles { files }),
+            t(Msg::RewindPanelFiles {
+                files: totals.count
+            }),
             counts(plus, minus)
-        ),
+        );
+        if totals.binary > 0 {
+            label.push_str(&format!(
+                " · {}",
+                t(Msg::TurnBinaryFiles {
+                    count: totals.binary
+                })
+            ));
+        }
+        format!("{label} · {}", t(Msg::RewindPanelDetailsOmitted))
+    } else {
+        match point.changes.len() {
+            0 if !point.code => t(Msg::RewindPanelTurnNoCheckpoint).into_owned(),
+            0 => t(Msg::RewindPanelNoCodeChanges).into_owned(),
+            1 => format!("{}{}", point.changes[0].path, counts(plus, minus)),
+            files => format!(
+                "{}{}",
+                t(Msg::RewindPanelFiles { files }),
+                counts(plus, minus)
+            ),
+        }
     };
     Line::styled(
         width::take_width(&format!("    {what}"), w),
@@ -456,6 +475,7 @@ mod tests {
                 Point {
                     turn: 1,
                     prompt: "写个解析器\n第二行不该出现在列表里".into(),
+                    file_totals: None,
                     changes: vec![Change {
                         path: "rewind.rs".into(),
                         additions: 484,
@@ -466,6 +486,7 @@ mod tests {
                 Point {
                     turn: 2,
                     prompt: "再加一个测试".into(),
+                    file_totals: None,
                     changes: Vec::new(),
                     code: false,
                 },
@@ -551,6 +572,7 @@ mod tests {
                 turn: 1,
                 prompt: "建一个 tmp.txt".into(),
                 // 宿主没在记,所以明细是空的——而这**不**表示这一回合没改过文件。
+                file_totals: None,
                 changes: Vec::new(),
                 code: false,
             }],
@@ -575,6 +597,7 @@ mod tests {
             vec![Point {
                 turn: 1,
                 prompt: "建一个 tmp.txt".into(),
+                file_totals: None,
                 changes: Vec::new(),
                 code: true,
             }],
@@ -587,6 +610,32 @@ mod tests {
                 .iter()
                 .any(|l| l.contains(&t(Msg::RewindPanelNoCodeChanges).to_string())),
             "在记的时候,没改过就是没改过: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn summarized_changes_still_allow_code_rewind() {
+        let view = RewindView::new(
+            vec![Point {
+                turn: 1,
+                prompt: "build".into(),
+                code: true,
+                changes: vec![],
+                file_totals: Some(atomcode_capabilities::session::rewind::RewindTotals {
+                    count: 75000,
+                    additions: 8,
+                    deletions: 3,
+                    binary: 2,
+                }),
+            }],
+            None,
+        );
+        assert!(view.code_why_not(&view.points()[0]).is_none());
+        let line = changes_line(&view, 0, 100).plain();
+        assert!(line.contains("75000") && line.contains("+8 -3"), "{line}");
+        assert!(
+            line.contains(t(Msg::RewindPanelDetailsOmitted).as_ref()),
+            "{line}"
         );
     }
 

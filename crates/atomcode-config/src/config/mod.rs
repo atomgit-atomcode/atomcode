@@ -180,7 +180,9 @@ impl Default for TodoToolConfig {
 #[serde(default)]
 pub struct AtomGitToolConfig {
     pub enabled: bool,
-    /// Offer AtomGit schemas through builtin_search; false restores eager loading.
+    /// Offer the schemas of AtomGit and the other low-frequency built-ins
+    /// (scheduled tasks, `debug`, patch files) through builtin_search; false
+    /// restores eager loading. Kept under its first name for saved configs.
     pub tool_search: bool,
 }
 
@@ -625,10 +627,20 @@ pub struct CompactionConfig {
     /// the window-relative default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stub_recent_budget: Option<std::num::NonZeroU32>,
+    /// What the first request of a resumed session does about its stored
+    /// history: `"off"` says nothing, `"prompt"` (the default) says once that
+    /// the context came back heavy, `"auto"` also folds old tool output first —
+    /// model-free, so no summary bill. A resumed session's first request rides
+    /// the whole stored history at the cold rate; this is the one moment to say
+    /// so, or act on it, before that request goes out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_policy: Option<String>,
 }
 impl CompactionConfig {
     fn is_default(&self) -> bool {
-        self.token_limit.is_none() && self.stub_recent_budget.is_none()
+        self.token_limit.is_none()
+            && self.stub_recent_budget.is_none()
+            && self.resume_policy.is_none()
     }
 }
 
@@ -1045,6 +1057,11 @@ pub struct UiConfig {
     /// off keeps the launch quiet, and `/changelog` still answers.
     #[serde(default = "default_true")]
     pub whats_new: bool,
+    /// The holiday decoration on the welcome block and the panel's Status, Usage
+    /// and Stats pages: fireworks at New Year, lanterns at Spring Festival. Up on
+    /// its own dates only; off keeps the screen plain on those too. Default on.
+    #[serde(default = "default_true")]
+    pub festive: bool,
     /// After a turn a person was away from, or that ran long, one dim line
     /// under it saying where things stand and what is next (`※ recap:`).
     /// Default on; off saves the side call it costs.
@@ -1166,6 +1183,7 @@ impl Default for UiConfig {
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),
             whats_new: true,
+            festive: true,
             recap: true,
             history_replay_max_rows: None,
             truncate_resumed_history: true,
@@ -1446,6 +1464,7 @@ impl Config {
             if model.context_window == 0 {
                 diags.push(format!("model `{id}` has context_window = 0"));
             }
+            diags.extend(model.effective_window_problem(id));
             if model.max_tokens == Some(0) {
                 diags.push(format!("model `{id}` has max_tokens = 0"));
             }
@@ -1739,6 +1758,7 @@ impl Config {
                 .supports_vision
                 .unwrap_or_else(|| crate::util::model_name_suggests_vision(&model.model)),
             context_window: model.context_window,
+            effective_window: model.compaction_budget(),
             max_tokens: model.max_tokens,
             system_prompt: model.system_prompt.clone(),
             user_agent: account.user_agent.clone(),
@@ -2315,6 +2335,9 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
         system_prompt: p.system_prompt.clone(),
         supports_vision: p.supports_vision,
         context_window: p.context_window,
+        // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
+        // `[models.*]` form does. The budget window falls back to the physical one.
+        effective_window: None,
         max_tokens: p.max_tokens,
         capable_model: p.capable_model,
         // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
@@ -5181,6 +5204,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 128_000,
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,
@@ -5215,6 +5239,35 @@ model = "demo"
     }
 
     #[test]
+    fn only_a_smaller_positive_effective_window_is_a_budget() {
+        let resolve = |window: serde_json::Value| {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "provider_accounts": { "acc": { "provider": "openai", "api_key": "sk-x" } },
+                "models": { "acc/m": {
+                    "account": "acc", "model": "m",
+                    "context_window": 1000, "effective_window": window
+                } }
+            }))
+            .unwrap();
+            (
+                cfg.resolve_model(Some("acc/m")).unwrap().effective_window,
+                cfg.validate_provider_accounts_and_models().join("\n"),
+            )
+        };
+        assert_eq!(resolve(serde_json::Value::Null), (None, String::new()));
+        assert_eq!(resolve(400.into()), (Some(400), String::new()));
+        assert_eq!(resolve(1000.into()), (None, String::new()));
+        for bad in [0, 1001] {
+            let (budget, said) = resolve(bad.into());
+            assert_eq!(budget, None);
+            assert!(
+                said.contains(&format!("effective_window = {bad}")) && said.contains("ignored"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
     fn validation_catches_bad_references_and_limits() {
         let mut cfg = Config::default();
         cfg.provider_accounts.insert(
@@ -5241,6 +5294,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 0, // zero window → error
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,

@@ -1,9 +1,11 @@
 //! The picture the composer is about to send, shown above the field.
 //!
 //! A marker — `[Image #3]` — says a picture is attached, not which one. The
-//! last one in the text is drawn small, in a panel hanging off the field's top
-//! right corner, on a terminal that can draw images. Only the last: the panel
-//! is a glance at what was just pasted, not a gallery.
+//! one the caret touches is drawn small, in a panel hanging off the field's top
+//! right corner, on a terminal that can draw images: a picture just pasted is
+//! shown, typing on past it (a space) puts the panel away, and deleting back to
+//! a marker or moving the caret onto one shows that one again. One at a time:
+//! the panel is a glance, not a gallery.
 //!
 //! The thumbnail is made once per picture, not once per frame: decoding a
 //! screenshot takes milliseconds and a frame is composed on every keystroke.
@@ -32,15 +34,22 @@ pub(crate) struct Thumbnail {
     pub height: u32,
 }
 
-/// The number of the last `[Image #N]` in `text` whose picture is known.
-pub(crate) fn last_marker(
+/// The `[Image #N]` the caret touches, whose picture is known: the one ending
+/// at `caret`, else the one starting there; `None` with the caret anywhere
+/// else. The caret never rests inside a marker
+/// (`attach::snap_caret_out_of_marker`).
+pub(crate) fn marker_at_caret(
     text: &str,
+    caret: usize,
     attachments: &crate::attach::Attachments,
 ) -> Option<(usize, Arc<ImageContent>)> {
-    crate::attach::markers_in(text)
-        .into_iter()
-        .rev()
-        .find_map(|n| attachments.image_shared(n).map(|image| (n, image)))
+    let hits = crate::attach::marker_hits(text);
+    let touching = |at: fn(&std::ops::Range<usize>) -> usize| {
+        hits.iter()
+            .find(|(span, _)| at(span) == caret)
+            .and_then(|(_, n)| attachments.image_shared(*n).map(|image| (*n, image)))
+    };
+    touching(|span| span.end).or_else(|| touching(|span| span.start))
 }
 
 /// `image` as a small PNG, or `None` for bytes this build cannot decode.
@@ -136,14 +145,41 @@ mod tests {
     }
 
     #[test]
-    fn the_last_marker_in_the_text_is_the_one_shown() {
+    fn the_picture_shown_is_the_one_the_caret_touches() {
         let mut attachments = crate::attach::Attachments::new();
         let first = attachments.add(png(4, 4));
         let second = attachments.add(png(8, 8));
         let text = format!("{first} compare with {second}");
-        assert_eq!(last_marker(&text, &attachments).unwrap().0, 2);
-        // A marker deleted from the text is no longer the last one.
-        assert_eq!(last_marker(&first, &attachments).unwrap().0, 1);
-        assert!(last_marker("no pictures", &attachments).is_none());
+        let shown = |caret| marker_at_caret(&text, caret, &attachments).map(|(n, _)| n);
+        // Just pasted, at the end: that one.
+        assert_eq!(shown(text.len()), Some(2));
+        // The caret moved back to just after the first marker, or just before
+        // either one.
+        assert_eq!(shown(first.len()), Some(1));
+        assert_eq!(shown(text.len() - second.len()), Some(2));
+        assert_eq!(shown(0), Some(1));
+        // Typed on past a marker: nothing.
+        assert_eq!(shown(first.len() + 1), None);
+        let typed_on = format!("{text} ");
+        assert!(marker_at_caret(&typed_on, typed_on.len(), &attachments).is_none());
+        assert!(marker_at_caret("no pictures", 0, &attachments).is_none());
+    }
+
+    #[test]
+    fn between_two_markers_the_one_before_the_caret_wins() {
+        let mut attachments = crate::attach::Attachments::new();
+        let first = attachments.add(png(4, 4));
+        let second = attachments.add(png(8, 8));
+        let text = format!("{first}{second}");
+        assert_eq!(
+            marker_at_caret(&text, first.len(), &attachments).unwrap().0,
+            1
+        );
+    }
+
+    #[test]
+    fn a_marker_whose_picture_is_gone_is_not_shown() {
+        let attachments = crate::attach::Attachments::new();
+        assert!(marker_at_caret("[Image #9]", 10, &attachments).is_none());
     }
 }

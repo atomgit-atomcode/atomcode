@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.1-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
@@ -469,7 +469,8 @@ Then just type what you want:
 | `Ctrl+T` | Cycle `reasoning_effort` |
 | `Ctrl+O` | Show / hide tool output and reasoning (verbose mode) |
 | `Ctrl+U` | Clear line |
-| `Ctrl+W` | Delete word |
+| `Ctrl+W / Ctrl+Backspace / Alt+Backspace` | Delete the previous word (terminals that send `^H` for `Ctrl+Backspace` delete one character; use `Ctrl+W` there) |
+| `Ctrl+Left / Ctrl+Right` | Move one word left / right (also `Alt+Left / Alt+Right`, `Alt+B / Alt+F`) |
 | `Ctrl+K` | Delete to end of line |
 | `Ctrl+V / Ctrl+Alt+V` | Attach the image on the clipboard as `[Image #N]` (text goes through your terminal's own paste). On Windows Terminal use `Ctrl+Alt+V` or `/paste` |
 

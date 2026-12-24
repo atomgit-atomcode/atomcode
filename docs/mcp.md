@@ -232,6 +232,8 @@ tool_search = "on" # 默认；也可选 "auto" 或 "off"
 模型需要先搜索再调用尚未加载的 MCP 工具，可能多一次模型请求；如发现工具搜索不可靠，
 可显式设为 `off` 恢复全量定义。核心工具继续直接提供。
 
+没有配置任何 MCP server 时不提供 `mcp_search`；server 正在连接或连接失败时仍提供。
+
 按需加载时，模型先调用普通工具 `mcp_search`，用 server 名、工具名或描述中的关键词
 查找工具；空 `query` 浏览目录，`offset` 翻页，`limit` 为 1–32（默认 8）。返回值只有工具名、短描述、
 大小与加载状态，**不把完整 schema 写进对话**。下一轮 `tools` 数组才放入已选工具的完整
@@ -258,7 +260,7 @@ schema，模型按原 `mcp__<server>__<tool>` 名称调用，审批、plan mode 
 - **`MCP-Protocol-Version`**：HTTP 传输在握手之后的每个请求（含 `notifications/initialized` 与会话 DELETE）都回显**服务器同意的**修订；握手本身不带、空值不带、用户自钉该头时不覆盖。
 - **客户端能力**：`initialize` 声明**空** `capabilities: {}`——我们不实现 roots / sampling / elicitation。（历史上曾错误地声明 `{"tools": {}}`，`tools` 是服务器能力。）
 - **方法**：`initialize`、`tools/list`、`tools/call`。
-- **Server instructions**：读取 `initialize` 响应中的可选 `instructions`，以 `<mcp-server-instructions>` 不可信边界包裹（不得复用权威 `<system-reminder>`），作为**系统提示词的一个片段**（`SystemPromptSvc`，与 harness 自带 `mcp` 行同一槽位 `mcp`/62）随每轮渲染——不是对话里的一条消息，模型不会把它当成待回复的输入；内容不变时每轮字节相同，前缀缓存不受影响。由 `mcp-host` 行在发布 / 撤下 MCP 工具时刷新：只有该 server 至少一个工具已挂载到当前 runtime 时才出现；`/mcp reload`、撤销（untrust / logout）后随工具一起移除。（不能用请求期 hook 改 system 消息：宿主只保留 hook 追加在末尾的内容，对前面消息的改动会被整体丢弃。）该内容不写入 session 快照，并被明确限制为该 server 的工具使用指引，不能覆盖 system、用户、项目、安全、权限或审批规则。每个 server 最多 4000 字符，单次请求合计最多 16000 字符；当前没有独立开关。**未声明 `instructions` 的已挂载 server 也以最小占位（仅 server 名，标注 "mounted, no instructions"）出现**——占位同样计入单次请求 16000 字符上限，让模型知道该 server 存在（其工具经 `mcp_search` 按需加载）。
+- **Server instructions**：读取 `initialize` 响应中的可选 `instructions`，以 `<mcp-server-instructions>` 不可信边界包裹（不得复用权威 `<system-reminder>`），边界之前附上如何读它的规则（没有指引时两者都不发），作为**系统提示词的一个片段**（`SystemPromptSvc`，与 harness 自带 `mcp` 行同一槽位 `mcp`/62）随每轮渲染——不是对话里的一条消息，模型不会把它当成待回复的输入；内容不变时每轮字节相同，前缀缓存不受影响。由 `mcp-host` 行在发布 / 撤下 MCP 工具时刷新：只有该 server 至少一个工具已挂载到当前 runtime 时才出现；`/mcp reload`、撤销（untrust / logout）后随工具一起移除。（不能用请求期 hook 改 system 消息：宿主只保留 hook 追加在末尾的内容，对前面消息的改动会被整体丢弃。）该内容不写入 session 快照，并被明确限制为该 server 的工具使用指引，不能覆盖 system、用户、项目、安全、权限或审批规则。每个 server 最多 4000 字符，单次请求合计最多 16000 字符；当前没有独立开关。**未声明 `instructions` 的已挂载 server 也以最小占位（仅 server 名，标注 "mounted, no instructions"）出现**——占位同样计入单次请求 16000 字符上限，让模型知道该 server 存在（其工具经 `mcp_search` 按需加载）。
 - **MCP 指引预算顺序**：先为各已挂载 server 的名称和最小内容预留空间，再用剩余预算填充使用指引，避免长指引挤掉后续 server 的存在提示。名称本身超限时按稳定顺序保留，并提示省略；标题、占位、指引、截断提示和外层边界都计入总预算。
 - **stdio 帧**：标准 NDJSON（一行一条 JSON-RPC）；额外兼容读取旧式 `Content-Length:` + 正文；对启动期打到 stdout 的非协议日志行有容忍（上限 100 行）。
 - **stdio 断线重连**：进程退出 / EPIPE 等可恢复错误触发一次自动重连（generation 计数避免并发重复重启）。**已发出的 `tools/call` 不会自动重放**——副作用不明时宁可报错，不重复执行。

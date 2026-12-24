@@ -728,15 +728,15 @@ export function Sidebar({
       hidden: () => document.hidden,
       load: listProjectSessions,
       apply: (hash, list) => {
-        const activity = new Map(list.map((session) => [session.id, session.activity]));
+        const activity = new Map(list.map((session) => [session.id, session]));
         setSessions((current) => {
           let changed = false;
           const next = current.map((session) => {
             if (session.project_hash !== hash || !activity.has(session.id)) return session;
             const now = activity.get(session.id);
-            if (now === session.activity) return session;
+            if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place) return session;
             changed = true;
-            return { ...session, activity: now };
+            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place };
           });
           return changed ? next : current;
         });

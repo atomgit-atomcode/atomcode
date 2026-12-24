@@ -25,7 +25,7 @@ export function PermissionRequest({ request }: PermissionRequestProps) {
     });
   }, [request.id, request.approvalId, request.sessionId, request.toolName, dispatch]);
 
-  if (request.status === 'allowed' || request.status === 'denied') return null;
+  if (request.status !== 'pending' && request.status !== 'submitting') return null;
 
   const secondary = formatToolArgs(request.toolName, request.args);
   const isBash = request.toolName.toLowerCase().includes('bash');

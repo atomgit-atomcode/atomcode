@@ -61,6 +61,7 @@ impl View for Settings {
             panel,
             vp.moment.usage.as_ref(),
             vp.moment.status.as_ref(),
+            festive(vp.moment, w),
             w,
             vp.rect.h as usize,
         );
@@ -124,7 +125,7 @@ impl View for Settings {
                     value,
                     caret,
                 } => edit_line(&label, &value, caret, w, vp.moment.caps),
-                Row::Footer(line) => {
+                Row::Footer(line) | Row::Festive(line) => {
                     let mut line = line;
                     line.spans.insert(0, Span::raw("  "));
                     line.truncate(w)
@@ -168,6 +169,7 @@ impl View for Settings {
             panel,
             moment.usage.as_ref(),
             moment.status.as_ref(),
+            festive(moment, width as usize),
         );
         Height::Hug(rows.len().min(u16::MAX as usize) as u16)
     }
@@ -185,6 +187,8 @@ enum Row {
     Keybinding(String),
     /// A line of the status-row field or colour picker, already styled.
     Footer(Line),
+    /// A row of the holiday decoration, already drawn.
+    Festive(Line),
     KeybindingEdit {
         value: String,
         caret: usize,
@@ -268,6 +272,18 @@ enum Row {
 #[cfg(test)]
 use chrome::BORDER_COL;
 
+/// The holiday decoration at the head of a page that has one
+/// ([`Tab::festive`]), on a day for one.
+fn festive(moment: &Moment, w: usize) -> Vec<Line> {
+    let Some(season) = moment.season() else {
+        return Vec::new();
+    };
+    let elapsed = moment
+        .festive_since
+        .map(|since| moment.now.0.saturating_sub(since.0));
+    crate::festive::rows(season, w.saturating_sub(4), (&moment.caps).into(), elapsed)
+}
+
 /// The rows this panel makes at this width, cut down to `h`.
 ///
 /// Rendering and pointer geometry both use this window.
@@ -276,13 +292,18 @@ fn layout(
     panel: &Panel,
     usage: Option<&crate::settings::UsagePage>,
     status: Option<&crate::settings::StatusPage>,
+    festive: Vec<Line>,
     w: usize,
     h: usize,
 ) -> Vec<Row> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let rows = rows_for(settings, panel, usage, status);
+    let mut rows = rows_for(settings, panel, usage, status, festive);
+    // Ornament goes first: figures are never scrolled away to make room for it.
+    if rows.len() > h {
+        rows.retain(|row| !matches!(row, Row::Festive(_)));
+    }
     if panel.tab != Tab::Config {
         return window(rows, panel.scroll, h);
     }
@@ -344,6 +365,7 @@ fn rows_for(
     panel: &Panel,
     usage: Option<&crate::settings::UsagePage>,
     status: Option<&crate::settings::StatusPage>,
+    festive: Vec<Line>,
 ) -> Vec<Row> {
     let shown = settings.matching(&panel.query);
     // The name and the pages on one row, then the rule that closes the header —
@@ -365,6 +387,10 @@ fn rows_for(
         }
         rows.push(Row::Rule);
         return rows;
+    }
+
+    if panel.tab.festive() {
+        rows.extend(festive.into_iter().map(Row::Festive));
     }
 
     // The other pages are not the settings list, so the search box goes with
@@ -2197,6 +2223,7 @@ pub fn geometry(moment: &Moment, vp: &Viewport<'_>) -> Geometry {
             panel,
             moment.usage.as_ref(),
             moment.status.as_ref(),
+            festive(moment, vp.rect.w as usize),
             vp.rect.w as usize,
             vp.rect.h as usize,
         )
@@ -2244,7 +2271,7 @@ mod tests {
         for h in [6, 10, 24, 50] {
             for cursor in [0, 1, 20, 59, 30, 0] {
                 panel.cursor = cursor;
-                let rows = layout(&settings, &panel, None, None, 80, h);
+                let rows = layout(&settings, &panel, None, None, Vec::new(), 80, h);
                 assert!(rows.len() <= h);
                 assert!(
                     rows.iter()
@@ -2279,14 +2306,14 @@ mod tests {
             Key::PageUp,
         ] {
             crate::settings::key(&settings, &mut panel, crate::surface::KeyPress::plain(key));
-            let rows = layout(&settings, &panel, None, None, 80, 10);
+            let rows = layout(&settings, &panel, None, None, Vec::new(), 80, 10);
             assert!(rows
                 .iter()
                 .any(|r| matches!(r, Row::Setting { index } if *index == panel.cursor)));
         }
         panel.cursor = 0;
         panel.query = "Setting 59".into();
-        let rows = layout(&settings, &panel, None, None, 80, 10);
+        let rows = layout(&settings, &panel, None, None, Vec::new(), 80, 10);
         assert!(rows.iter().any(|r| matches!(r, Row::Setting { index: 0 })));
     }
     #[test]
@@ -2350,6 +2377,7 @@ mod tests {
             m.settings_panel.as_ref().unwrap(),
             None,
             None,
+            Vec::new(),
             80,
             16
         )
@@ -2483,6 +2511,86 @@ mod tests {
             calls_used: used.map(|_| 420),
             call_limit: Some(1000),
         }
+    }
+
+    /// Every page that is read has the decoration, and it plays once for all of
+    /// them: moving between them does not start it again. A click on Stats'
+    /// inner pages still lands on them, under it.
+    #[test]
+    fn the_pages_that_are_read_share_one_decoration_and_the_settings_have_none() {
+        use crate::moment::Timestamp;
+        use crate::settings::Tab;
+        let _locale = crate::i18n::test_lock();
+        let greeting = crate::festive::greeting(crate::festive::Season::NewYear);
+        let mut m = stats_page(crate::settings::UsagePage::default());
+        m.festive_preview = Some(crate::festive::Season::NewYear);
+        m.now = Timestamp::millis(1_000);
+        for (at, tab) in [Tab::Status, Tab::Usage, Tab::Stats]
+            .into_iter()
+            .enumerate()
+        {
+            m.settings_panel.as_mut().unwrap().show(tab);
+            m.now = Timestamp::millis(1_000 + at as u64 * 500);
+            m.settle_festive();
+            assert_eq!(m.festive_since, Some(Timestamp::millis(1_000)), "{tab:?}");
+            let rows = drawn(&m, 80, 60);
+            assert!(rows.iter().any(|row| row.contains(&greeting)), "{tab:?}");
+        }
+        let vp = Viewport::new(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 80,
+                h: 60,
+            },
+            &m,
+        );
+        let pages = geometry(&m, &vp).pages.expect("Stats has inner pages");
+        assert!(drawn(&m, 80, 60)[pages].contains(&crate::settings::StatsPage::Models.label()));
+
+        m.settings_panel.as_mut().unwrap().show(Tab::Config);
+        m.settle_festive();
+        assert!(m.festive_since.is_none());
+        assert!(!drawn(&m, 80, 60).iter().any(|row| row.contains(&greeting)));
+    }
+
+    /// The holiday decoration heads the page on its dates, and gives way first:
+    /// to the setting, and to a screen the page itself fills.
+    #[test]
+    fn the_usage_page_is_decorated_only_on_a_holiday_with_room_to_spare() {
+        let _locale = crate::i18n::test_lock();
+        let greeting = crate::festive::greeting(crate::festive::Season::Spring);
+        let shows = |m: &Moment, h: u16| drawn(m, 80, h).iter().any(|row| row.contains(&greeting));
+        let mut m = usage_page(crate::settings::UsagePage::default());
+        // 2027-02-10, and 2027-03-10.
+        let (holiday, ordinary) = (1_802_260_800_000, 1_804_680_000_000);
+
+        m.unix_ms = Some(ordinary);
+        let plain = drawn(&m, 80, 40);
+        assert!(!shows(&m, 40));
+
+        m.unix_ms = Some(holiday);
+        assert!(shows(&m, 40));
+        // Cut to what the page needs without it: the page is all there.
+        let rows = plain.len() as u16;
+        assert_eq!(drawn(&m, 80, rows), plain);
+
+        m.settle_festive();
+        assert!(m.festive_since.is_some());
+        m.settings = SettingsView::new(vec![row(
+            crate::settings::FESTIVE,
+            "节日装饰",
+            "false",
+            SettingKind::Boolean,
+        )]);
+        assert!(!shows(&m, 40));
+        m.settle_festive();
+        assert!(m.festive_since.is_none(), "nothing left to animate");
+
+        // Asked for by name: neither the date nor the setting hides it.
+        m.unix_ms = Some(ordinary);
+        m.festive_preview = Some(crate::festive::Season::Spring);
+        assert!(shows(&m, 40));
     }
 
     /// The Usage page draws what the account service counted, and says when it

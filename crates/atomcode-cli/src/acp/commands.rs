@@ -749,6 +749,7 @@ mod tests {
         let point = |turn: u64, prompt: &str| atomcode_host_api::RewindPoint {
             turn,
             prompt: prompt.to_string(),
+            file_totals: None,
             changes: Vec::new(),
             code: false,
         };

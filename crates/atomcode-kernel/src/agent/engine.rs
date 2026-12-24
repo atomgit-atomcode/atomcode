@@ -3311,11 +3311,18 @@ impl RunningAgent {
                         // Transport recovery is a new continuation from saved
                         // progress, sharing the idle-timeout budget. A call delta
                         // counts as tool output even before a complete call exists.
-                        let continue_progress = matches!(
-                            e.code.as_deref(),
-                            Some(crate::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
-                                | Some(crate::stream::STREAM_IDLE_TIMEOUT_CODE)
-                        ) && e.http_status.is_none()
+                        let connection_lost = e.http_status.is_none()
+                            && matches!(
+                                e.code.as_deref(),
+                                Some(crate::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+                                    | Some(crate::stream::STREAM_IDLE_TIMEOUT_CODE)
+                            );
+                        // A gateway relaying its upstream's 5xx inside the open
+                        // stream interrupts a started reply just the same.
+                        let server_failed = saw_stream_content
+                            && crate::stream::is_server_failure_status(e.http_status)
+                            && !e.is_context_overflow();
+                        let continue_progress = (connection_lost || server_failed)
                             && (!assistant_text.trim().is_empty() || last_batch_confirmed)
                             && !saw_tool_stream
                             && partial_stream_recoveries < MAX_PARTIAL_STREAM_RECOVERIES;

@@ -65,3 +65,47 @@ have no universally safe budget. Prefer a concrete model or an enforced restrict
 route when reliable larger capacity is required. A response's model is evidence
 for that request, not a promise for the next. AtomCode does not auto-expand the
 budget from it; zero is not an automatic-discovery sentinel.
+
+## `effective_window`（压缩预算窗口）
+
+`context_window` 是容量预算：请求能装多少、溢出恢复按什么算。`effective_window`
+是成本预算：压缩压力按什么算。两者正交——一个模型可以物理上装得下 1M，但按
+256k 的预算收压缩：触发阈值（默认 0.7）、drain 闸门（0.78）、最近保留预算
+（25%）全部改按 `effective_window` 计算，而溢出恢复与用量报告仍按物理
+`context_window`。付费账号上的大窗口模型因此不必等到接近物理上限才开始收。
+
+预算属于模型：每次请求都按当前模型自己的预算算，切换模型（`/model`、模式绑定
+的模型）和使用其他模型的子 agent 都不会沿用上一个模型的预算。手动 `/compact`
+的保留量也按它算。
+
+未设置时压缩压力按 `context_window` 计算，与之前完全一致。值必须大于 0 且小于
+`context_window` 才生效；填 0 或大于 `context_window` 时会被忽略，并在启动时提示。
+
+```toml
+[models."paid/big"]
+account = "paid"
+model = "big-model"
+context_window = 1000000
+effective_window = 256000   # compaction pressure is measured against 256k
+```
+
+## English
+
+`context_window` is the capacity budget: how much a request can hold, and what
+overflow recovery is measured against. `effective_window` is the cost budget:
+what compaction pressure is measured against. The two are orthogonal — a model
+can physically hold 1M while being compacted as if its window were 256k: the
+trigger threshold (0.7 by default), the drain gate (0.78) and the recent-keep
+budget (25%) all scale from `effective_window`, while overflow recovery and
+usage reporting stay on the physical `context_window`. A big-window model on a
+paid account no longer has to climb near its physical limit before compaction
+starts.
+
+The budget belongs to the model: every request is measured against the current
+model's own budget, so a model switch (`/model`, or a model bound to a mode) and
+a subagent on another model never inherit the previous one's. A manual `/compact`
+sizes what it keeps by it too.
+
+Unset measures compaction pressure against `context_window` exactly as before.
+A value takes effect only when it is above 0 and below `context_window`; 0 or a
+value above `context_window` is ignored, with a warning at startup.

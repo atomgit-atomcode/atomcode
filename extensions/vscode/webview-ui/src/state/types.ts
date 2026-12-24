@@ -120,7 +120,8 @@ export interface PermissionRequestData {
   reason: string;
   args: string;
   isDestructive: boolean;
-  status: 'pending' | 'submitting' | 'expired' | 'allowed' | 'denied';
+  /** 'resolved': the daemon says it is settled, so there is nothing left to show. */
+  status: 'pending' | 'submitting' | 'expired' | 'allowed' | 'denied' | 'resolved';
   decision?: PermissionDecision;
   error?: string;
 }
@@ -164,6 +165,8 @@ export type MessageBlock =
 
 /** A single chat message (user or assistant) */
 export interface ChatMessage {
+  /** History explicitly identified this tool round as automatic verification. */
+  verificationRound?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
@@ -296,6 +299,7 @@ export type ChatAction =
   | { type: 'IMAGE_PREVIEW_PREV' }
   | { type: 'PERMISSION_REQUEST'; id: string; approvalId?: string; sessionId: string; toolName: string; reason: string; args: string; isDestructive: boolean }
   | { type: 'PERMISSION_RESPOND'; id: string; approvalId?: string; decision: PermissionDecision }
+  | { type: 'PERMISSION_RESOLVED'; id: string; approvalId: string }
   | { type: 'PERMISSION_RESPONSE_RESULT'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
   | { type: 'USER_INPUT_REQUEST'; request: UserInputQuestionData }
   | { type: 'USER_INPUT_RESOLVED'; requestId: number; status: 'answered' | 'declined' | 'submitting' }
@@ -358,6 +362,7 @@ export type ExtensionMessage =
   | { type: 'insertText'; text: string }
   | { type: 'skills'; skills: SkillInfo[] }
   | { type: 'permissionRequest'; sessionId: string; id: string; approvalId?: string; toolName: string; reason: string; args: string; isDestructive: boolean }
+  | { type: 'permissionResolved'; id: string; approvalId: string }
   | { type: 'permissionResponseResult'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
   | { type: 'userInputRequest'; sessionId: string; requestId: number; payload: { header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[]; questions?: Array<{ header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[] }>; custom?: boolean } }
   | { type: 'userInputResolved'; requestId: number }

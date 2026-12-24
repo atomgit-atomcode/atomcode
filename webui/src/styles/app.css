@@ -1140,6 +1140,33 @@ body {
   .todo-progress-item.in_progress .todo-progress-ring { animation: none; }
 }
 
+.conversation-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.conversation-activity::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--app-brand);
+}
+.conversation-activity [role="status"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: auto;
+}
+.conversation-activity-hint {
+  padding: 0 6px 3px 21px;
+  font-size: 0.8125rem;
+}
+
 /* Centered responsive input column (input box + cwd breadcrumb below it; see --app-content-max-width). */
 .input-wrap {
   width: 100%;
@@ -4052,6 +4079,26 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   gap: 22px;
   /* 略高于真正的垂直居中，观感更接近 claude.ai。 */
   margin-bottom: min(8vh, 96px);
+}
+
+/* Holiday decoration: small, above the brand, and first to go in a short window. */
+.landing-festive {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  font-size: 0.875rem;
+  color: var(--app-secondary-foreground);
+  pointer-events: none;
+}
+.landing-festive-art {
+  width: 420px;
+  max-width: 100%;
+  aspect-ratio: 5 / 1;
+}
+@media (max-height: 620px) {
+  .landing-festive { display: none; }
 }
 
 /* Brand: diamond logo + serif wordmark. */

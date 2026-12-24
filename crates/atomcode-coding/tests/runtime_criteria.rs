@@ -141,7 +141,11 @@ fn assert_compaction_replays_sent_prefix(recorder: &Recorder, at: usize) {
 const CUT_OFF: &str = "Section 1: overview. The player picks a face and a skin tone; \
     Section 2: levels. Thirty seconds each, three misses and it is over. Section 3: art.";
 
-struct RecordingProvider(Arc<Recorder>);
+struct RecordingProvider {
+    recorder: Arc<Recorder>,
+    /// The budget of the model it was built for.
+    budget: Option<u32>,
+}
 
 #[async_trait::async_trait]
 impl LlmProvider for RecordingProvider {
@@ -150,7 +154,11 @@ impl LlmProvider for RecordingProvider {
     }
 
     fn context_window(&self) -> u32 {
-        self.0.window.load(Ordering::SeqCst)
+        self.recorder.window.load(Ordering::SeqCst)
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.budget.unwrap_or_else(|| self.context_window())
     }
 
     async fn chat_stream(
@@ -159,13 +167,17 @@ impl LlmProvider for RecordingProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        self.0.requests.lock().unwrap().push(messages.to_vec());
+        self.recorder
+            .requests
+            .lock()
+            .unwrap()
+            .push(messages.to_vec());
         let mut names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
         names.sort();
-        self.0.tools.lock().unwrap().push(names);
-        self.0.defs.lock().unwrap().push(tools.to_vec());
-        self.0.options.lock().unwrap().push(options.clone());
-        let n = self.0.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.recorder.tools.lock().unwrap().push(names);
+        self.recorder.defs.lock().unwrap().push(tools.to_vec());
+        self.recorder.options.lock().unwrap().push(options.clone());
+        let n = self.recorder.count.fetch_add(1, Ordering::SeqCst) + 1;
         // A prompt that names a file to read asks for it once; the result comes
         // back as the next request's last message, and is echoed.
         // A request tail (a plan-mode reminder, a skill nudge) rides after the
@@ -375,7 +387,7 @@ impl LlmProvider for RecordingProvider {
             Some(m)
                 if m.role == Role::User
                     && m.text == "blip"
-                    && !self.0.blipped.swap(true, Ordering::SeqCst) =>
+                    && !self.recorder.blipped.swap(true, Ordering::SeqCst) =>
             {
                 return Err(ProviderError {
                     retryable: false,
@@ -537,14 +549,14 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
-        let delay = self.0.answer_delay_ms.load(Ordering::SeqCst);
+        let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         Ok(Box::pin(futures::stream::iter(vec![
             first,
             StreamEvent::Usage(TokenUsage {
-                prompt: match self.0.prompt_tokens.load(Ordering::SeqCst) {
+                prompt: match self.recorder.prompt_tokens.load(Ordering::SeqCst) {
                     0 => 10,
                     reported => reported,
                 },
@@ -561,7 +573,7 @@ struct RecordingFactory(Arc<Recorder>);
 impl CodingProviderFactory for RecordingFactory {
     fn build(
         &self,
-        _config: &CodingAgentConfig,
+        config: &CodingAgentConfig,
         _session_id: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
         // Credentials that stopped working, which is the product's own error
@@ -571,7 +583,10 @@ impl CodingProviderFactory for RecordingFactory {
                 "credentials expired".into(),
             ));
         }
-        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider(self.0.clone()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider {
+            recorder: self.0.clone(),
+            budget: config.effective_window,
+        });
         self.0.built.lock().unwrap().push(Arc::downgrade(&provider));
         Ok(provider)
     }
@@ -3035,6 +3050,105 @@ async fn a_smaller_model_gets_a_compacted_first_request() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A model's compaction budget is its own: it applies from the first request
+/// after switching to the model, and is gone after switching away.
+async fn a_compaction_budget_comes_and_goes_with_its_model() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.agent.context_window = 1_000_000;
+    config.agent.effective_window = Some(256_000);
+    recorder.window.store(1_000_000, Ordering::SeqCst);
+    let budgeted = config.agent.clone();
+    let mut plain = budgeted.clone();
+    plain.model = "recorder-plain".into();
+    plain.effective_window = None;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+
+    turn(&mut runtime, "search needle").await;
+    recorder.prompt_tokens.store(300_000, Ordering::SeqCst);
+    turn(&mut runtime, "noted").await;
+    runtime.handle.reassemble_provider(plain).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "carry on").await;
+    assert!(
+        !outcomes.iter().any(|outcome| outcome.committed),
+        "300k of an unbudgeted 1M window was compacted: the budget stayed behind"
+    );
+    runtime.handle.reassemble_provider(budgeted).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "and on").await;
+    assert!(
+        outcomes.iter().any(|outcome| outcome.committed),
+        "300k is past a 256k budget"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A resumed session whose history is heavy says so once, to whoever drives the
+/// runtime, and leaves nothing in the log an older release could not read.
+async fn a_heavy_resumed_session_is_said_once_and_not_logged() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut first = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    let id = first.session.clone().unwrap().id;
+    turn(&mut first, "search needle").await;
+    first.handle.shutdown().await.unwrap();
+    let _ = first.task.await;
+
+    let mut config = start(
+        env.project.path(),
+        &recorder,
+        SessionMode::Resume(id.clone()),
+    );
+    // Any stored history is heavy against this threshold.
+    config.agent.compact_threshold = 0.001;
+    recorder
+        .window
+        .store(config.agent.context_window, Ordering::SeqCst);
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    let mut hints = Vec::new();
+    for text in ["noted", "again"] {
+        runtime.handle.submit(UserInput::from(text)).await.unwrap();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("turn did not finish")
+                    .expect("runtime event stream closed");
+            match event.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Hint(text)) => {
+                    hints.push(text)
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert!(hints[0].contains("resumed with"), "{hints:?}");
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+    let log = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .load_events(&id)
+    .unwrap();
+    assert!(!log.iter().any(|logged| matches!(
+        logged.event,
+        atomcode_kernel::session::SessionEvent::Notice { .. }
+    )));
+}
+
 /// The notes the model was given about what the person did, containing `needle`.
 fn told<'a>(seen: &'a [Message], needle: &str) -> Vec<&'a Message> {
     seen.iter()
@@ -3451,6 +3565,7 @@ fn last_offered(recorder: &Recorder) -> Vec<String> {
 }
 
 #[tokio::test]
+#[serial_test::serial(engine)]
 async fn an_unused_dsh_host_does_not_appear_in_operations() {
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -5270,6 +5385,102 @@ async fn a_committed_compaction_is_stored_at_once_and_reported_truthfully() {
         before.len(),
         committed.len()
     );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A `/compact` between turns is not dropped by leaving the session: every way
+/// out is refused while it runs. The person's stop ends it, and then they can go.
+///
+/// Negative control: without the guard the first `fresh_session` succeeds; without
+/// the forwarded cancel the compaction outlives the stop and the wait times out.
+async fn a_running_compaction_holds_the_session_until_it_is_stopped() {
+    use atomcode_coding::runtime::CompactionCompletion;
+    use atomcode_coding::RuntimeError;
+    let env = env();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let first = runtime.session.clone().unwrap().id;
+    turn(&mut runtime, "another conversation").await;
+    let fresh = runtime.handle.fresh_session().await.unwrap();
+    let here = fresh.session_id.clone().unwrap();
+    for n in 0..6 {
+        turn(
+            &mut runtime,
+            &format!("prompt {n} {}", "context ".repeat(500)),
+        )
+        .await;
+    }
+    let before = runtime.handle.snapshot().await.unwrap().messages.len();
+
+    // Longer than the test may take: only the stop can end this summary.
+    let asked = recorder.requests.lock().unwrap().len();
+    recorder.answer_delay_ms.store(120_000, Ordering::SeqCst);
+    runtime.handle.compact(None).unwrap();
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        while recorder.requests.lock().unwrap().len() == asked {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the summary was never asked for");
+
+    let handle = &runtime.handle;
+    let generation = handle.status().generation;
+    assert_eq!(
+        handle.fresh_session().await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.resume_session(first.clone()).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.fork_session(&here).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle
+            .change_directory(elsewhere.path().to_path_buf())
+            .await
+            .unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.status().generation,
+        generation,
+        "nothing was rebuilt"
+    );
+
+    handle.cancel().await.unwrap();
+    let completion = loop {
+        let event = tokio::time::timeout(limit, runtime.events.recv())
+            .await
+            .expect("the stop did not reach the compaction")
+            .expect("runtime event stream closed");
+        if let CodingRuntimeEvent::CompactionFinished { completion } = event.event {
+            break completion;
+        }
+    };
+    assert!(
+        matches!(completion, CompactionCompletion::Failed { .. }),
+        "ended by the stop, not by being replaced: {completion:?}"
+    );
+    recorder.answer_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(
+        runtime.handle.snapshot().await.unwrap().messages.len(),
+        before,
+        "a stopped compaction changes nothing"
+    );
+
+    // The stop was the compaction's alone: the next turn runs, and the way out is open.
+    turn(&mut runtime, "still here").await;
+    let resumed = runtime.handle.resume_session(first.clone()).await.unwrap();
+    assert_eq!(resumed.session_id, Some(first));
     runtime.handle.shutdown().await.unwrap();
 }
 
@@ -7718,6 +7929,12 @@ mod criteria {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial_test::serial(engine)]
+    async fn a_compaction_budget_comes_and_goes_with_its_model() {
+        super::a_compaction_budget_comes_and_goes_with_its_model().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(engine)]
     async fn the_retry_budget_follows_a_model_switch() {
         super::the_retry_budget_follows_a_model_switch().await;
     }
@@ -7735,6 +7952,7 @@ mod criteria {
     }
     criteria!(
         the_turn_is_stored_before_it_is_reported_finished,
+        a_heavy_resumed_session_is_said_once_and_not_logged,
         turn_files_are_workspace_relative_deltas_independent_of_later_edits,
         a_resumed_session_continues_the_stored_conversation,
         a_resumed_session_is_its_log_and_nothing_else,
@@ -7821,6 +8039,7 @@ mod criteria {
         an_exhausted_plan_window_pauses_until_its_reset,
         a_brief_rate_limit_is_waited_out,
         a_committed_compaction_is_stored_at_once_and_reported_truthfully,
+        a_running_compaction_holds_the_session_until_it_is_stopped,
         a_tools_question_reaches_the_person_and_the_answer_comes_back,
         a_delegated_subtask_is_reported_narrated_and_billed,
         a_team_run_reaches_the_team_panel,
@@ -8430,25 +8649,28 @@ async fn dap_debugging_is_default_on_and_obeys_disable_and_model_only_tool_closu
         )]
         .into(),
     };
-    assert!(offered_tools(|_| {})
+    // Offered on demand: its name is in the discovery tool's directory, its
+    // schema in the request only once searched for.
+    let debuggable = |tools: Vec<atomcode_kernel::tool::ToolDef>| {
+        assert!(!tools.iter().any(|tool| tool.name == "debug"));
+        tools
+            .iter()
+            .any(|tool| tool.name == "builtin_search" && tool.description.contains("(debug)"))
+    };
+    assert!(debuggable(offered_tools(|_| {}).await));
+    assert!(!debuggable(
+        offered_tools(|s| s.agent.dap.enabled = false).await
+    ));
+    assert!(debuggable(
+        offered_tools(|s| s.agent.dap = configured()).await
+    ));
+    assert!(!debuggable(
+        offered_tools(|s| {
+            s.agent.dap = configured();
+            s.prepare.tools = false;
+        })
         .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| s.agent.dap.enabled = false)
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(offered_tools(|s| s.agent.dap = configured())
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| {
-        s.agent.dap = configured();
-        s.prepare.tools = false;
-    })
-    .await
-    .iter()
-    .any(|tool| tool.name == "debug"));
+    ));
 }
 
 // This test needs real OS process I/O and process reaping; virtual-clock

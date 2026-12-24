@@ -512,6 +512,19 @@ pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<
     )
 }
 
+/// How long to wait before opening the request again: what the server asked for,
+/// or the backoff when it asked for nothing. A zero is nothing — retrying at once
+/// spends every attempt against a server that has not recovered.
+pub(crate) fn open_retry_wait(
+    headers: &reqwest::header::HeaderMap,
+    attempt: u32,
+    policy: &RetryPolicy,
+) -> Duration {
+    parse_retry_after(headers)
+        .filter(|wait| !wait.is_zero())
+        .unwrap_or_else(|| compute_backoff(attempt, policy))
+}
+
 /// Exponential backoff with real ±25% jitter, capped at `max_delay`. `attempt`
 /// is 1-based.
 ///
@@ -678,6 +691,26 @@ mod tests {
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
         assert_eq!(parse_retry_after(&h), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_zero_retry_after_backs_off_instead_of_retrying_at_once() {
+        let policy = RetryPolicy::default();
+        let wait = |value: Option<&'static str>, attempt| {
+            let mut h = HeaderMap::new();
+            if let Some(value) = value {
+                h.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            }
+            open_retry_wait(&h, attempt, &policy)
+        };
+        assert_eq!(wait(Some("7"), 1), Duration::from_secs(7));
+        for value in [Some("0"), Some("Sun, 06 Nov 1994 08:49:37 GMT"), None] {
+            for attempt in 1..=3 {
+                let least = compute_backoff_jittered(attempt, &policy, 0.0);
+                assert!(!least.is_zero());
+                assert!(wait(value, attempt) >= least, "{value:?} at {attempt}");
+            }
+        }
     }
 
     #[test]

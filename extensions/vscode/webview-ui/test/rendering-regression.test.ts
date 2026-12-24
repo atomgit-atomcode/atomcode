@@ -10,6 +10,7 @@ import {
 } from '../src/components/artifactRendering';
 import { renderCodeBlockHtml } from '../src/components/codeBlockRendering';
 import { parseDiff } from '../src/components/DiffView';
+import { groupTurnBlocks } from '../src/components/turnGrouping';
 import { markdownToHtml } from '../src/components/Markdown';
 import { prepareMarkdownForRender, repairStreamingMarkdown } from '../src/components/streamingMarkdown';
 import {
@@ -597,6 +598,55 @@ function testHistorySyntheticUserMessagesAreHidden() {
     ['user', 'real prompt'],
     ['assistant', 'reply'],
   ]);
+}
+
+function testAnswerBoundaries() {
+  let live = chatReducer(initialState, { type: 'START_GENERATION' });
+  live = chatReducer(live, { type: 'APPEND_TEXT', content: '正在读取文件。' });
+  live = chatReducer(live, { type: 'TOOL_START', id: 't', name: 'read', args: '{}' });
+  live = chatReducer(live, { type: 'TOOL_RESULT', id: 't', name: 'read', success: true, output: 'ok', durationMs: 1 });
+  live = chatReducer(live, { type: 'APPEND_TEXT', content: '最终回答。' });
+  live = chatReducer(live, { type: 'GENERATION_DONE' });
+  const grouped = groupTurnBlocks(live.messages);
+  assert.deepEqual(grouped.answerTextParts, ['最终回答。']);
+  assert.deepEqual(grouped.processBlocks.map(({ block }) => block.type), ['text', 'tool']);
+
+  const call = { id: 't', name: 'read', arguments: '{}' };
+  const history = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'assistant', content: '正在读取文件。', tool_calls: [call] },
+    { role: 'assistant', content: '最终回答。' },
+  ] });
+  assert.deepEqual(groupTurnBlocks(history.messages).answerTextParts, grouped.answerTextParts);
+
+  const correction = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'assistant', content: '测试全过。' },
+    { role: 'user', content: '[SYNTAX CHECK: error]', synthetic: true },
+    { role: 'assistant', content: '更正，编译失败。' },
+  ] });
+  assert.deepEqual(groupTurnBlocks(correction.messages).answerTextParts, ['更正，编译失败。']);
+
+  const unconfirmed = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'assistant', content: '总结' },
+    { role: 'assistant', content: '', internal_origin: 'verify_cadence', tool_calls: [call] },
+    { role: 'tool', content: 'exit code 1' },
+    { role: 'assistant', content: '验证失败' },
+  ] });
+  assert.deepEqual(groupTurnBlocks(unconfirmed.messages).answerTextParts, ['验证失败']);
+
+  for (const [origin, success] of [[undefined, true], ['verify_cadence', false],
+    ['verify_cadence', undefined], ['verify_cadence', true]] as const) {
+    const state = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+      { role: 'assistant', content: '阶段进度' },
+      { role: 'assistant', content: '总结' },
+      { role: 'assistant', content: '', internal_origin: origin, tool_calls: [call] },
+      ...(success === undefined ? [] : [{ role: 'tool', content: '',
+        tool_result: { call_id: 't', success, summary: '', line_count: 0 } }]),
+      { role: 'assistant', content: '后续结果' },
+    ] });
+    if (success === false) assert.equal(state.messages[2].toolCalls?.[0].status, 'error');
+    assert.deepEqual(groupTurnBlocks(state.messages).answerTextParts,
+      origin && success ? ['总结', '后续结果'] : ['后续结果']);
+  }
 }
 
 function testHistoryVerifyCadenceAssistantMessagesAreHidden() {
@@ -1260,6 +1310,28 @@ function testMarkdownTableRepairKeepsMarkedOneColumnRows() {
   assert.doesNotMatch(html, /<p>plain<\/p>/);
 }
 
+function testMarkdownTableWrapsWithColumnToggle() {
+  const markdown = [
+    '| 列一 | 列二 |',
+    '|--|--|',
+    '| 一段很长很长需要自动换行的单元格文字 | y |',
+  ].join('\n');
+  const html = markdownToHtml(markdown, false, {
+    copy: 'Copy',
+    expandTable: '展开表格列',
+    collapseTable: '收起表格列',
+  });
+
+  assert.match(html, /<div class="md-table-wrap"><button type="button" class="md-table-toggle" data-action="toggle-table"/);
+  assert.match(html, /<div class="md-table-scroll"><table>/);
+  assert.match(html, /<\/table>\s*<\/div><\/div>/);
+  const two = markdownToHtml(markdown + '\n\n' + markdown);
+  assert.deepEqual(two.match(/data-table-index="\d+"/g), ['data-table-index="0"', 'data-table-index="1"']);
+  assert.equal(two.match(/aria-expanded="false"/g)?.length, 2);
+  assert.match(html, /data-expand-label="展开表格列"/);
+  assert.match(html, /data-collapse-label="收起表格列"/);
+}
+
 function testGenerationDoneReloadsFinishedSessionHistory() {
   const source = readSource(join(process.cwd(), 'src/chat/provider.ts'));
   const onDone = source.match(/onDone:\s*\([^)]*\)\s*=>\s*\{[\s\S]*?\n\s*\},\n\s*onStopped:/)?.[0] ?? '';
@@ -1289,6 +1361,7 @@ testHistoryAttachedSelectionMessageDisplaysOnlyUserQuestion();
 testHistoryMissingImagePlaceholderIsPreserved();
 testHistoryRawVisionPreprocessTextDisplaysOriginalUserInput();
 testHistorySyntheticUserMessagesAreHidden();
+testAnswerBoundaries();
 testHistoryVerifyCadenceAssistantMessagesAreHidden();
 testHistoryVerifyCadenceCamelCaseAssistantMessagesAreHidden();
 testHistoryVerifyCadenceAssistantWithToolCallsIsVisible();
@@ -1334,6 +1407,7 @@ testMarkdownTableDoesNotSwallowFollowingFencedCode();
 testMarkdownTableRepairDoesNotChangeFencedCodeSamples();
 testMarkdownTableRepairDoesNotChangeHtmlBlocks();
 testMarkdownTableRepairKeepsMarkedOneColumnRows();
+testMarkdownTableWrapsWithColumnToggle();
 testGenerationDoneReloadsFinishedSessionHistory();
 testLogoutRequiresSetupOnlyForLoginDependentProvider();
 testToolDurationFormattingUsesMillisecondsBelowOneSecond();
@@ -1418,3 +1492,18 @@ function testReloadReusesIdForMultiSegmentReasoning() {
   assert.deepEqual(reasoning, ['先查文件。再检查结果。']);
 }
 testReloadReusesIdForMultiSegmentReasoning();
+
+function testPermissionResolvedElsewhereIsPutAway() {
+  const requested = chatReducer(startAssistantState(), {
+    type: 'PERMISSION_REQUEST', id: 'call', approvalId: 'token', sessionId: 'session',
+    toolName: 'bash', reason: 'Approve', args: '{}', isDestructive: true,
+  });
+  const status = (state: typeof requested) => state.messages[0].permissionRequest?.status;
+  assert.equal(status(chatReducer(requested, { type: 'PERMISSION_RESOLVED', id: 'call', approvalId: 'older' })), 'pending');
+  const resolved = chatReducer(requested, { type: 'PERMISSION_RESOLVED', id: 'call', approvalId: 'token' });
+  assert.equal(status(resolved), 'resolved');
+  // Neither the tool's result nor a click that lost the race brings back a card or an "expired" note.
+  assert.equal(status(chatReducer(resolved, { type: 'TOOL_RESULT', id: 'call', name: 'bash', output: '', success: true, durationMs: 0 })), 'resolved');
+  assert.equal(status(chatReducer(resolved, { type: 'PERMISSION_RESPONSE_RESULT', id: 'call', approvalId: 'token', success: false, expired: true })), 'resolved');
+}
+testPermissionResolvedElsewhereIsPutAway();

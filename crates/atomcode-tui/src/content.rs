@@ -162,6 +162,9 @@ pub struct WelcomeBlock {
     /// (`OpeningNotices::welcome_note`).
     pub note: Option<String>,
     pub model_setup: Option<crate::model_setup::SetupView>,
+    /// The holiday decoration under the header (`crate::festive`), finished: a
+    /// settled block does not move.
+    pub season: Option<crate::festive::Season>,
 }
 
 /// What the welcome block says, in the language in force.
@@ -409,6 +412,10 @@ impl Content for WelcomeBlock {
             parts.push(command);
             parts.push(about);
         }
+        let greeting = self.season.map(crate::festive::greeting);
+        if let Some(greeting) = greeting.as_deref() {
+            parts.push(greeting);
+        }
         use crate::model_setup::SetupView;
         match &self.model_setup {
             Some(SetupView::Choose { second, expired }) => {
@@ -597,6 +604,17 @@ impl Content for WelcomeBlock {
             ));
         }
         rows.push(Line::empty());
+
+        if let Some(season) = self.season {
+            let art = crate::festive::rows(season, content_w, (&ctx.caps).into(), None);
+            if !art.is_empty() {
+                for mut line in art {
+                    line.spans.insert(0, Span::raw(pad.clone()));
+                    rows.push(line);
+                }
+                rows.push(Line::empty());
+            }
+        }
 
         // ---- Two columns only when the widest tip actually fits ----
         //
@@ -3738,6 +3756,9 @@ impl FileTotals {
                 line
             }
         };
+        if width > 2 {
+            line.spans.insert(0, Span::raw("  "));
+        }
         if line.width() > width {
             line = line.truncate(width);
         }
@@ -4157,7 +4178,12 @@ impl Content for TurnEndBlock {
         // apart by its outcome glyph and the dim of its cost. The mark and the
         // figures ride at the margin the way the rule's caption did, minus the
         // rule — nearer `✻ Crunched for …` than `───── ✓ Done ─────`.
-        let mut out = vec![Line::styled(width::take_width(&caption, w as usize), style)];
+        // The transcript already separates this block from the reply above.
+        let mut out = Vec::new();
+        if let Some(changes) = changes {
+            out.extend([changes, Line::empty()]);
+        }
+        out.push(Line::styled(width::take_width(&caption, w as usize), style));
         // The cause hangs directly under the line that names the outcome, the
         // way a tool's result hangs under its call (`⎿`), in the ordinary ink:
         // the outcome above is the one thing in alarm colour. A paragraph of red
@@ -4173,7 +4199,6 @@ impl Content for TurnEndBlock {
         for line in under {
             out.extend(wrapped(&line, w, muted(), "  "));
         }
-        out.extend(changes);
         out
     }
 }
@@ -4637,6 +4662,36 @@ mod tests {
     }
 
     #[test]
+    fn file_totals_precede_the_outcome_with_one_blank_line() {
+        let mut block = TurnEndBlock {
+            stop: StopReason::Stopped,
+            error: None,
+            stats: TurnStats::default(),
+            done_index: 0,
+            open_items: 0,
+            ended_at: None,
+        };
+        let ctx = RenderCtx::bare(100);
+        let outcome = block.lines(&ctx);
+        assert_eq!(outcome.len(), 1);
+        block.stats.files = Some(FileTotals::Measured {
+            count: 202,
+            added: 7193,
+            removed: 924,
+            binary: 0,
+        });
+        let lines = block.lines(&ctx);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].plain().starts_with("  "));
+        assert!(lines[0].plain().ends_with("+7193 -924"));
+        assert!(lines[1].plain().is_empty());
+        assert_eq!(lines[2].plain(), outcome[0].plain());
+        assert!(block.lines(&RenderCtx::bare(10))[0].width() <= 10);
+        block.stop = StopReason::Cancelled;
+        assert_eq!(block.lines(&ctx).len(), 1);
+    }
+
+    #[test]
     fn split_vl_caption_pulls_the_recognition_out_of_a_user_message() {
         // Built exactly as the runtime does: the person's words, a blank line,
         // then the VL marker (locale-round-tripped so the test is not a hardcode).
@@ -4847,6 +4902,32 @@ mod tests {
             brand: std::sync::Arc::new(Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
+        }
+    }
+
+    #[test]
+    fn a_holiday_adds_a_small_decoration_and_takes_nothing_away() {
+        let _locale = crate::i18n::test_lock();
+        let plain = welcome();
+        let festive = WelcomeBlock {
+            season: Some(crate::festive::Season::NewYear),
+            ..welcome()
+        };
+        assert_ne!(plain.content_hash(), festive.content_hash());
+        for width in [12, 32, 60, 100, 200] {
+            let before = plain.lines(&wctx(width, true));
+            let after = festive.lines(&wctx(width, true));
+            assert!(after.len() <= before.len() + 5);
+            assert!(after.iter().all(|row| row.width() <= usize::from(width)));
+            let kept: Vec<_> = after.iter().map(Line::plain).collect();
+            for row in &before {
+                assert!(
+                    kept.contains(&row.plain()),
+                    "lost at {width}: {}",
+                    row.plain()
+                );
+            }
         }
     }
 

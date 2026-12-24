@@ -1494,6 +1494,9 @@ impl LlmProvider for SlotProvider {
     fn context_window(&self) -> u32 {
         self.current().map(|p| p.context_window()).unwrap_or(0)
     }
+    fn compaction_window(&self) -> u32 {
+        self.current().map(|p| p.compaction_window()).unwrap_or(0)
+    }
     fn supports_vision(&self) -> bool {
         self.current().is_some_and(|p| p.supports_vision())
     }

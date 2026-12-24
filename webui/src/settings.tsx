@@ -32,6 +32,9 @@ interface SettingsCtx {
   setTheme: (t: Theme) => void;
   fontScale: FontScale;
   setFontScale: (s: FontScale) => void;
+  /** Whether the new-chat page is decorated on holidays. */
+  festive: boolean;
+  setFestive: (on: boolean) => void;
   lang: Lang;
   setLang: (l: Lang) => void;
   t: (key: MsgKey, params?: TParams) => string;
@@ -42,6 +45,7 @@ const Ctx = createContext<SettingsCtx | null>(null);
 const THEME_KEY = 'atomcode.theme';
 const LANG_KEY = 'atomcode.lang';
 const FONT_SCALE_KEY = 'atomcode.fontScale';
+const FESTIVE_KEY = 'atomcode.festive';
 
 function readTheme(): Theme {
   try {
@@ -75,10 +79,19 @@ function readFontScale(): FontScale {
   return 'normal';
 }
 
+function readFestive(): boolean {
+  try {
+    return localStorage.getItem(FESTIVE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
 export function SettingsProvider({ children }: { children: ComponentChildren }) {
   const [theme, setThemeState] = useState<Theme>(readTheme);
   const [lang, setLangState] = useState<Lang>(readLang);
   const [fontScale, setFontScaleState] = useState<FontScale>(readFontScale);
+  const [festive, setFestiveState] = useState<boolean>(readFestive);
 
   // Apply theme to <html data-theme>; theme.css keys light/dark off this.
   useEffect(() => {
@@ -115,6 +128,14 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }, [fontScale]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(FESTIVE_KEY, festive ? 'on' : 'off');
+    } catch {
+      /* ignore */
+    }
+  }, [festive]);
+
   function t(key: MsgKey, params?: TParams): string {
     const table = messages[lang] ?? messages.zh;
     let s = table[key] ?? messages.zh[key] ?? key;
@@ -133,6 +154,8 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
         setTheme: setThemeState,
         fontScale,
         setFontScale: setFontScaleState,
+        festive,
+        setFestive: setFestiveState,
         lang,
         setLang: setLangState,
         t,

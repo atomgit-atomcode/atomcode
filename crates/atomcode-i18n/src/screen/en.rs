@@ -310,6 +310,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  nothing to go back to yet".into(),
         Msg::RewindPanelStopWaiting => "stop watching".into(),
         Msg::RewindPanelCurrent => "(current)".into(),
+        Msg::RewindPanelDetailsOmitted => "file details omitted".into(),
         Msg::RewindPanelNoCodeChanges => "no code changes".into(),
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),
@@ -590,9 +591,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
   ── Input ──
     Enter                           send the message
     Shift+Enter / Ctrl+J            insert a new line
-    Ctrl+W                          delete the previous word
+    Ctrl+W / Ctrl+Backspace         delete the previous word (Option+Backspace on Mac)
     Ctrl+D                          delete forward; when idle and empty, press twice to quit
     Ctrl+B / Ctrl+F                 move one character left / right
+    Ctrl+Left / Ctrl+Right          move one word left / right (also Alt+Left / Alt+Right, Alt+B / Alt+F)
     Ctrl+A / Ctrl+E                 start / end of the current line
     Ctrl+U / Ctrl+K                 delete to line start / end
     Ctrl+Z                          suspend to the shell, fg to return (not on Windows)
@@ -1028,6 +1030,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  no setting matches".into(),
+        Msg::FestiveNewYear => "Happy New Year 2027".into(),
+        Msg::FestiveSpring => "Happy Lunar New Year".into(),
+        Msg::FestiveLantern => "  ".into(),
         Msg::SettingsAbove { above } => format!("{above} more above").into(),
         Msg::SettingsBelow { below, arrow } => format!("{below} more below {arrow}").into(),
         Msg::SettingsTitle => "Settings".into(),
@@ -1159,7 +1164,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · the whole conversation ──".into(),
         Msg::RawBottom => "── the whole conversation, above: select, scroll and search it with the terminal · any key returns to atomcode ──".into(),
         Msg::MouseHandedBack => "mouse handed back · ctrl+g take it · /raw select across screens · wheel scroll · ↑↓/ctrl+p/n history · ctrl+t open · ctrl+o thinking".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse=off · application mouse stays off · enable mouse in tmux and restart to use application scrolling".into(),
+        Msg::MouseDisabledByTmux => "tmux mouse is off · run tmux set -g mouse on, then restart AtomCode · otherwise scrolling may recall old input".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ scroll · Ctrl+P / Ctrl+N history · Ctrl+R search\nTerminal keeps mouse for selection · Ctrl+G take mouse".into(),
         Msg::MouseUnreportedAtStart => "Input history: Ctrl+P previous · Ctrl+N next · Ctrl+R search\n/keys for all shortcuts · terminal keeps mouse; drag to select".into(),
         Msg::MouseUnreported => "this terminal reports no mouse, so it keeps it · drag to select · wheel scroll · Ctrl+P/N input history".into(),

@@ -763,6 +763,12 @@ struct Cli {
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
 
+    /// On the row-assembled screen: show this holiday decoration now, whatever
+    /// the date and `[ui] festive` say. For looking at it out of season; the
+    /// welcome block needs a terminal at least 30 rows tall.
+    #[arg(long, value_name = "HOLIDAY", value_parser = ["newyear", "spring"])]
+    pub festive: Option<String>,
+
     /// Print what the terminal says its colours are and what every colour role
     /// of the row-assembled screen resolves to on it, then exit. For a screen
     /// that is hard to read: it says whether the terminal answered at all.
@@ -1486,7 +1492,9 @@ fn real_main(process_start: std::time::Instant) {
     // line saying so is written later, once the log subscriber exists: said
     // here it would go to a dispatcher that is still a no-op, and at `debug`
     // it would not have been written down either.
+    let planning = std::time::Instant::now();
     let plan = atomcode::worker_threads::plan(workload());
+    let planned_in = planning.elapsed();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.workers)
@@ -1495,7 +1503,7 @@ fn real_main(process_start: std::time::Instant) {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start, plan));
+    rt.block_on(async_main(process_start, plan, planned_in));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1610,6 +1618,11 @@ fn merge_startup_notices(
 }
 
 /// Host bootstrap only; local diagnostic/setup commands never call this.
+///
+/// For hosts with no screen, which wait for it: an unattended turn may push at
+/// once and has nobody to retry. The screen does the same behind itself
+/// (`atomcode::tui_git_auth`), since a keyring that does not answer would hold
+/// it back for up to 35 seconds a key with nothing on display.
 async fn load_saved_git_auth() -> Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -1628,6 +1641,7 @@ async fn load_saved_git_auth() -> Result<()> {
 async fn async_main(
     process_start: std::time::Instant,
     worker_plan: atomcode::worker_threads::WorkerPlan,
+    planned_in: std::time::Duration,
 ) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
@@ -1703,6 +1717,7 @@ async fn async_main(
     tracing::info!(
         workers = worker_plan.workers,
         reason = ?worker_plan.reason,
+        elapsed_ms = planned_in.as_millis() as u64,
         "tokio worker count"
     );
     warn_console_encoding();
@@ -1975,10 +1990,12 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         return Ok(0);
     }
 
-    if matches!(
-        &cli.command,
-        None | Some(Commands::Resume { .. } | Commands::Acp)
-    ) {
+    let headless = cli.prompt.is_some() || cli.prompt_file.is_some();
+    if match &cli.command {
+        None | Some(Commands::Resume { .. }) => headless,
+        Some(Commands::Acp) => true,
+        _ => false,
+    } {
         load_saved_git_auth().await?;
     }
     if let Some(Commands::Cloud(cloud_cmd::CloudCli::Prepare { user_dir })) = &cli.command {
@@ -3194,6 +3211,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     mouse: config.ui.mouse && !cli.no_mouse,
                     scrollbar: format!("{:?}", config.ui.scrollbar).to_lowercase(),
                     wrap_diff: config.ui.wrap_diff,
+                    festive: cli.festive.clone(),
                     ..Default::default()
                 };
                 tracing::info!(
@@ -4289,7 +4307,9 @@ pub(crate) async fn run_native_headless_detailed(
                     );
                 }
             }
-            CodingRuntimeEvent::Agent(KernelEvent::Warning(message))
+            CodingRuntimeEvent::Agent(
+                KernelEvent::Warning(message) | KernelEvent::Hint(message),
+            )
             | CodingRuntimeEvent::ControllerWarning(message)
             | CodingRuntimeEvent::PersistenceWarning(message) => {
                 if jsonl {
@@ -6110,6 +6130,15 @@ mod tests {
             super::Cli::try_parse_from(["atomcode", "--no-review", "-p", "fix it"]).unwrap();
         assert!(headless.no_review);
         assert!(!headless.no_tools);
+    }
+
+    #[test]
+    fn a_holiday_is_previewed_by_a_name_it_has() {
+        for name in ["newyear", "spring"] {
+            let cli = Cli::try_parse_from(["atomcode", "--festive", name]).unwrap();
+            assert_eq!(cli.festive.as_deref(), Some(name));
+        }
+        assert!(Cli::try_parse_from(["atomcode", "--festive", "christmas"]).is_err());
     }
 
     #[test]

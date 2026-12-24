@@ -25,6 +25,7 @@ pub(super) fn ssh_add() -> Result<PathBuf> {
 // No public API accepts an executable: only the fixed system OpenSSH binary
 // receives the secret. No output, prompt text or secret is forwarded to callers.
 pub(super) fn load(key: &Path, lifetime: Option<u32>, passphrase: &str) -> Result<()> {
+    super::agent::verify(None)?;
     load_at(&ssh_add()?, key, lifetime, passphrase, None)
 }
 
@@ -104,6 +105,8 @@ impl Handshake {
     }
 }
 
+/// The load itself. Whom the key goes to is the caller's to have checked
+/// ([`super::agent::verify`]).
 fn load_at(
     program: &Path,
     key: &Path,
@@ -111,7 +114,6 @@ fn load_at(
     passphrase: &str,
     socket: Option<&Path>,
 ) -> Result<()> {
-    super::agent::verify(socket)?;
     let pty = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -314,7 +316,12 @@ mod tests {
         // attempt well under the deadline so a regression to that hang fails the
         // test instead of passing slowly.
         let wrong_start = Instant::now();
-        assert!(load_at(&program, &key, Some(60), "wrong-secret", Some(&socket)).is_err());
+        let error = load_at(&program, &key, Some(60), "wrong-secret", Some(&socket))
+            .expect_err("ssh-add must reject the wrong passphrase");
+        assert!(
+            error.to_string().contains("SSH passphrase was rejected"),
+            "unexpected ssh-add failure: {error}"
+        );
         assert!(
             wrong_start.elapsed() < Duration::from_secs(5),
             "a wrong passphrase must be rejected promptly, not hang to the deadline (took {:?})",
@@ -392,7 +399,7 @@ mod handshake_tests {
         // above never satisfy the `ends_with(": ")` premise and would pass even
         // with no anchor at all.
         assert_eq!(
-            h.observe(b"\nprompt for /keys/Bad passphrase notes: "),
+            h.observe(b"\nprompt for /keys/Bad passphrase, try again for key: "),
             None
         );
         // Conversely, a line that STARTS with the marker and ends with `: ` IS a

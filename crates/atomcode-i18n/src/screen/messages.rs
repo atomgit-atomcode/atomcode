@@ -430,6 +430,7 @@ pub enum Msg<'a> {
     /// The last row of the list: where the session is now, and the way out for
     /// someone who opened the panel and changed their mind.
     RewindPanelCurrent,
+    RewindPanelDetailsOmitted,
     RewindPanelNoCodeChanges,
     RewindPanelFiles {
         files: usize,
@@ -1497,6 +1498,12 @@ pub enum Msg<'a> {
 
     // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
     SettingsNoMatch,
+    /// The holiday decoration's greetings (`festive.rs`), for 2027.
+    FestiveNewYear,
+    FestiveSpring,
+    /// What a lantern has on it, two cells wide in every language. Blank where
+    /// the language does not imply a Chinese font on the machine.
+    FestiveLantern,
     SettingsAbove {
         above: usize,
     },
@@ -1771,6 +1778,8 @@ pub enum Msg<'a> {
     MouseHandedBackArrowScrollAtStart,
     /// The terminal reports no mouse (HarmonyOS): what works instead, at start.
     MouseUnreportedAtStart,
+    /// tmux has its mouse off, at start and on ctrl-g. The command comes before
+    /// the reason: the tip row is one line and cuts at its end.
     MouseDisabledByTmux,
     /// ctrl-g on a terminal that reports no mouse.
     MouseUnreported,

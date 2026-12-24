@@ -375,20 +375,28 @@ impl CatalogEntry {
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
+    ///
+    /// Asks the file system every time. A listing of many sessions asks
+    /// [`super::WorkingDirs`] instead.
     pub fn working_directory_available(&self) -> bool {
-        match fs::metadata(&self.working_dir) {
-            Ok(meta) => meta.is_dir(),
-            Err(error) => !matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ),
-        }
+        directory_available(&self.working_dir)
     }
 
     /// Work done in the background for another conversation: found by id,
     /// but not offered in a picker or to `--continue`.
     pub fn delegated(&self) -> bool {
         self.origin == SessionOrigin::Delegated
+    }
+}
+
+/// See [`CatalogEntry::working_directory_available`].
+pub(super) fn directory_available(dir: &Path) -> bool {
+    match fs::metadata(dir) {
+        Ok(meta) => meta.is_dir(),
+        Err(error) => !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
     }
 }
 
@@ -912,7 +920,7 @@ pub enum NativeImportCommitOutcome {
 
 /// Minimal, core-free view of a historical `<id>.json`. Unknown fields, including
 /// the full conversation, are streamed past by serde instead of entering catalog memory.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct LegacyCatalogMeta {
     id: String,
     name: String,
@@ -5241,6 +5249,10 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
     scan
 }
 
+#[path = "catalog_files.rs"]
+mod catalog_files;
+pub use catalog_files::ConversationPrint;
+
 /// Max worker threads for a parallel catalog scan — bounded like omp's session
 /// lister so a huge history can't spawn hundreds of threads. Falls back to 1 when
 /// the platform won't report parallelism.
@@ -5256,6 +5268,8 @@ fn catalog_scan_threads() -> usize {
 /// deterministic sort, making the parallel result identical to a serial scan.
 #[derive(Default)]
 struct BucketPartial {
+    /// The files this bucket's sessions are read from, not read yet.
+    sources: Vec<catalog_files::Source>,
     sessions: BTreeMap<(String, String), CatalogAggregate>,
     native_meta_ids: BTreeSet<(String, String)>,
     native_sidecars: BTreeMap<(String, String), PathBuf>,
@@ -5265,9 +5279,9 @@ struct BucketPartial {
     uncertain: bool,
 }
 
-/// Read + parse one project bucket's session files into `out`. This is the expensive
-/// part (file read + JSON parse per session), which the driver fans out across worker
-/// threads one bucket at a time. Pure read — no shared mutable state.
+/// List one project bucket's session files into `out`. What is in them is read
+/// afterwards, by [`catalog_files::read`], for all buckets together: a history
+/// that sits in one bucket is read as wide as one spread over many.
 fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
     let files = match fs::read_dir(bucket_path) {
         Ok(entries) => entries,
@@ -5280,7 +5294,8 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
             return;
         }
     };
-    let manager = SessionManager::with_root(bucket_path);
+    let mut prints = HashMap::new();
+    let mut found: Vec<(String, bool, PathBuf)> = Vec::new();
     for file_result in files {
         let file_entry = match file_result {
             Ok(entry) => entry,
@@ -5414,49 +5429,35 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
             continue;
         }
 
-        let key = (bucket.to_string(), id.to_string());
-        if legacy {
-            match read_legacy_catalog_meta(&path, id) {
-                Ok(meta) => out.sessions.entry(key).or_default().legacy = Some(meta),
-                Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
-                    Some(bucket.to_string()),
-                    path,
-                    error,
-                )),
-            }
-        } else {
-            out.native_meta_ids.insert(key.clone());
-            match manager.read_meta(id) {
-                Ok(meta) => {
-                    // Only a session whose index never saw a turn commit is
-                    // read further. A log that cannot be read now (a writer
-                    // holds it) is not listed this time and marks the scan
-                    // uncertain, so the next one reads it again; a damaged or
-                    // newer log is a settled "no".
-                    let unindexed = meta.message_count == 0
-                        && meta.turn_count == 0
-                        && meta.parent.is_none()
-                        && !meta.needs_newer_version()
-                        && manager.is_event_session(id)
-                        && match manager.logs_a_prompt(id) {
-                            Ok(found) => found,
-                            Err(SessionStoreError::Io { .. }) => {
-                                out.uncertain = true;
-                                false
-                            }
-                            Err(_) => false,
-                        };
-                    let slot = out.sessions.entry(key).or_default();
-                    slot.native = Some(meta);
-                    slot.unindexed_conversation = unindexed;
-                }
-                Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
-                    Some(bucket.to_string()),
-                    path,
-                    error,
-                )),
-            }
+        if let Some(print) = file_entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| catalog_files::Print::of(&metadata))
+        {
+            prints.insert(path.clone(), print);
         }
+        if !legacy {
+            out.native_meta_ids
+                .insert((bucket.to_string(), id.to_string()));
+        }
+        found.push((id.to_string(), legacy, path));
+    }
+    for (id, legacy, listed) in found {
+        // An index, where there is one, is what `read_meta` reads.
+        let index = bucket_path.join(format!("{id}.index"));
+        let file = if !legacy && prints.contains_key(&index) {
+            index
+        } else {
+            listed.clone()
+        };
+        out.sources.push(catalog_files::Source {
+            print: prints.get(&file).copied(),
+            bucket: bucket.to_string(),
+            id,
+            legacy,
+            file,
+            listed,
+        });
     }
 }
 
@@ -5545,11 +5546,11 @@ fn scan_catalog_root_checked(sessions_root: &Path) -> (CatalogScan, bool) {
         valid_buckets.push((bucket, bucket_path));
     }
 
-    // Phase 2 (parallel): read + parse each bucket independently. Work is pulled by
+    // Phase 2 (parallel): list each bucket independently. Work is pulled by
     // index so uneven bucket sizes still balance across workers. Pure reads with no
     // shared mutable state → the type system rules out data races; 0–1 buckets (every
     // existing single-project test) skip threads entirely.
-    let partials: Vec<BucketPartial> = if valid_buckets.len() <= 1 {
+    let mut partials: Vec<BucketPartial> = if valid_buckets.len() <= 1 {
         valid_buckets
             .iter()
             .map(|(bucket, bucket_path)| {
@@ -5594,6 +5595,8 @@ fn scan_catalog_root_checked(sessions_root: &Path) -> (CatalogScan, bool) {
         })
     };
 
+    let read = catalog_files::read(sessions_root, &mut partials);
+    partials.push(read);
     finalize_catalog_scan(partials, scan)
 }
 
@@ -5615,7 +5618,10 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
     }
     let mut partial = BucketPartial::default();
     scan_bucket_into(bucket, &bucket_path, &mut partial);
-    finalize_catalog_scan(vec![partial], scan).0
+    let mut partials = vec![partial];
+    let read = catalog_files::read(&bucket_path, &mut partials);
+    partials.push(read);
+    finalize_catalog_scan(partials, scan).0
 }
 
 /// Phase 3 of a catalog scan: fold per-bucket partials into sorted entries and

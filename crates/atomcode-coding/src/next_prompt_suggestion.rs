@@ -105,7 +105,8 @@ pub(crate) async fn generate_next_prompt_suggestion(
 fn suggestion_prompt(messages: &[Message]) -> Option<String> {
     // Stable history ends with one assistant JSON record, preceded by at
     // least one user record. Keep its escaping and the shared context budget.
-    let transcript = recent_stable_transcript(messages)?;
+    let groups = stable_groups(messages)?;
+    let transcript = contiguous_transcript(&groups).or_else(|| long_turn_transcript(&groups))?;
     let (history, reply) = transcript.rsplit_once('\n')?;
     Some(format!(
         "{INSTRUCTIONS}\n\nEarlier conversation (JSON Lines):\n{history}\n\nFinal assistant reply (JSON):\n{reply}"
@@ -289,6 +290,10 @@ fn report_nothing(why: NoSuggestion, output_chars: usize, thinking_chars: usize)
 }
 
 pub(crate) fn recent_stable_transcript(messages: &[Message]) -> Option<String> {
+    contiguous_transcript(&stable_groups(messages)?)
+}
+
+fn stable_groups(messages: &[Message]) -> Option<Vec<HistoryGroup>> {
     let visible: Vec<&Message> = messages
         .iter()
         .filter(|message| {
@@ -300,34 +305,53 @@ pub(crate) fn recent_stable_transcript(messages: &[Message]) -> Option<String> {
         return None;
     }
 
-    let groups = structured_history_groups(&visible)?;
-    let mut selected = Vec::new();
-    let mut selected_has_user = false;
-    let mut remaining = MAX_CONTEXT_CHARS;
-    for group in groups.into_iter().rev() {
-        let separator_chars = usize::from(!selected.is_empty());
-        if remaining <= separator_chars {
-            if selected_has_user {
-                break;
-            }
-            return None;
+    structured_history_groups(&visible)
+}
+
+// Recaps require contiguous evidence. Suggestions use the same history when
+// possible, but can still answer a final question after a long tool run.
+fn contiguous_transcript(groups: &[HistoryGroup]) -> Option<String> {
+    let start = suffix_start(groups, MAX_CONTEXT_CHARS);
+    groups[start..].iter().any(|group| group.has_user).then(|| {
+        groups[start..]
+            .iter()
+            .map(|group| group.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn suffix_start(groups: &[HistoryGroup], mut budget: usize) -> usize {
+    let mut start = groups.len();
+    for group in groups.iter().rev() {
+        let cost = group.text.chars().count() + usize::from(start < groups.len());
+        if cost > budget {
+            break;
         }
-        let group_chars = group.text.chars().count();
-        if group_chars > remaining - separator_chars {
-            if selected_has_user {
-                break;
-            }
-            return None;
-        }
-        selected_has_user |= group.has_user;
-        remaining = remaining.saturating_sub(separator_chars + group_chars);
-        selected.push(group.text);
+        budget -= cost;
+        start -= 1;
     }
-    if selected.is_empty() || !selected_has_user {
+    start
+}
+
+fn long_turn_transcript(groups: &[HistoryGroup]) -> Option<String> {
+    let user = groups.iter().rposition(|group| group.has_user)?;
+    let request = &groups[user].text;
+    // Mark the gap explicitly. Never split a parallel tool batch or infer
+    // consent to a new action from omitted events.
+    const GAP: &str = r#"{"type":"omitted"}"#;
+    let budget = MAX_CONTEXT_CHARS.checked_sub(request.chars().count() + GAP.len() + 2)?;
+    let after = &groups[user + 1..];
+    let start = suffix_start(after, budget);
+    if start == after.len() {
         return None;
     }
-    selected.reverse();
-    Some(selected.join("\n"))
+    let mut transcript = format!("{request}\n{GAP}");
+    for group in &after[start..] {
+        transcript.push('\n');
+        transcript.push_str(&group.text);
+    }
+    Some(transcript)
 }
 
 struct HistoryGroup {
@@ -1076,6 +1100,42 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_keeps_the_request_and_question_across_166_tool_calls() {
+        let mut messages = vec![Message::user("更新版本和日志，不要推送")];
+        for round in 0..83 {
+            let ids = [format!("a-{round}"), format!("b-{round}")];
+            messages.push(Message::assistant(
+                "",
+                ids.iter().map(|id| call(id, "grep", "{}")).collect(),
+            ));
+            for id in ids {
+                messages.push(Message::tool_result(id, "x".repeat(1024), false));
+            }
+        }
+        messages.push(Message::assistant("需要分两个提交吗？", vec![]));
+        assert!(recent_stable_transcript(&messages).is_none());
+        let prompt = suggestion_prompt(&messages).unwrap();
+        let (_, body) = prompt
+            .split_once("Earlier conversation (JSON Lines):\n")
+            .unwrap();
+        let (history, reply) = body
+            .split_once("\n\nFinal assistant reply (JSON):\n")
+            .unwrap();
+        assert!(history.chars().count() + 1 + reply.chars().count() <= MAX_CONTEXT_CHARS);
+        let history = records(history);
+        assert_eq!(history[0]["text"], "更新版本和日志，不要推送");
+        assert_eq!(history[1]["type"], "omitted");
+        let batches = &history[2..];
+        assert_eq!(batches.len() % 4, 0);
+        for batch in batches.chunks(4) {
+            assert_eq!(batch[0]["id"], batch[2]["id"]);
+            assert_eq!(batch[1]["id"], batch[3]["id"]);
+        }
+        assert_eq!(batches.last().unwrap()["id"], "b-82");
+        assert_eq!(records(reply)[0]["text"], "需要分两个提交吗？");
+    }
+
+    #[test]
     fn transcript_stays_silent_when_the_current_turn_cannot_fit() {
         let calls = (0..20)
             .map(|index| call(&format!("call-{index}"), "grep", &"a".repeat(512)))
@@ -1089,5 +1149,9 @@ mod tests {
         messages.push(Message::assistant("搜索完成", vec![]));
 
         assert!(recent_stable_transcript(&messages).is_none());
+        let prompt = suggestion_prompt(&messages).unwrap();
+        assert!(prompt.contains("搜索所有内容"));
+        assert!(prompt.contains("搜索完成"));
+        assert!(!prompt.contains("call-"));
     }
 }

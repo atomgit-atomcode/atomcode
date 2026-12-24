@@ -7,6 +7,14 @@ use tokio::io::AsyncReadExt;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+const REMINDER_HEADER: &str = "=== WORKTREE AT START OF USER INPUT (turn ";
+
+/// Whether `text` is a [`WorktreeStatus::reminder`]: an observation made for one
+/// input, which means nothing once that input is taken back.
+pub fn is_start_reminder(text: &str) -> bool {
+    text.starts_with(REMINDER_HEADER)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeStatus {
     Clean,
@@ -23,7 +31,7 @@ impl WorktreeStatus {
             Self::Unknown => "unknown — the read-only Git probe failed, timed out, or exceeded its output limit. Do not assume the workspace is clean. If Git inspection is unavailable, continue conservatively without cleaning or discarding existing work. Inspect the files you need, preserve unfamiliar changes, and recheck Git when available.",
             Self::Clean | Self::NotWorktree => return None,
         };
-        Some(format!("=== WORKTREE AT START OF USER INPUT (turn {turn}) ===\nStatus: {status}\nThis observation applies to this input, not to later workspace state. Recheck before Git operations; this reminder grants no permissions."))
+        Some(format!("{REMINDER_HEADER}{turn}) ===\nStatus: {status}\nThis observation applies to this input, not to later workspace state. Recheck before Git operations; this reminder grants no permissions."))
     }
 }
 
@@ -94,6 +102,14 @@ async fn git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
     git_with_config(cwd, args, &[]).await
 }
 
+/// Git's two ways of saying it looked and found none: up to the root, or up to
+/// where another file system is mounted (a `/tmp` of its own, a container's
+/// volume). A repository that is there and broken is worded otherwise.
+fn outside_any_repository(stderr: &[u8]) -> bool {
+    stderr.starts_with(b"fatal: not a git repository (or any of the parent directories)")
+        || stderr.starts_with(b"fatal: not a git repository (or any parent up to mount point ")
+}
+
 fn classify_status(output: Output) -> WorktreeStatus {
     if !output.success {
         WorktreeStatus::Unknown
@@ -117,16 +133,11 @@ pub async fn inspect(cwd: &Path) -> WorktreeStatus {
     bounded(async {
         let inside = git(cwd, &["rev-parse", "--is-inside-work-tree"]).await?;
         if !inside.success {
-            return Ok(
-                if inside
-                    .stderr
-                    .starts_with(b"fatal: not a git repository (or any of the parent directories)")
-                {
-                    WorktreeStatus::NotWorktree
-                } else {
-                    WorktreeStatus::Unknown
-                },
-            );
+            return Ok(if outside_any_repository(&inside.stderr) {
+                WorktreeStatus::NotWorktree
+            } else {
+                WorktreeStatus::Unknown
+            });
         }
         if inside.stdout.trim_ascii() == b"false" {
             return Ok(WorktreeStatus::NotWorktree);
@@ -174,6 +185,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_directory_on_a_mount_of_its_own_is_outside_any_repository_too() {
+        for said in [
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+            "fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+        ] {
+            assert!(outside_any_repository(said.as_bytes()), "{said}");
+        }
+        for said in [
+            "fatal: not a git repository: /gone/.git/worktrees/x\n",
+            "fatal: detected dubious ownership in repository at '/x'\n",
+            "",
+        ] {
+            assert!(!outside_any_repository(said.as_bytes()), "{said}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn output_and_reminders_are_bounded_without_file_names_or_raw_errors() {
         assert!(read_capped(&vec![b'x'; OUTPUT_LIMIT + 1][..])
@@ -183,6 +211,7 @@ mod tests {
         assert!(WorktreeStatus::Clean.reminder(1).is_none());
         assert!(WorktreeStatus::NotWorktree.reminder(1).is_none());
         let dirty = WorktreeStatus::Dirty.reminder(5).unwrap();
+        assert!(is_start_reminder(&dirty));
         assert!(
             dirty.contains("turn 5")
                 && dirty.contains("ownership is unknown")

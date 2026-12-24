@@ -13,7 +13,20 @@ pub struct CompactionCheckpointError {
     message: String,
 }
 
+/// What a compaction reports when someone stopped it.
+const STOPPED: &str = "stopped before it finished";
+
 impl CompactionCheckpointError {
+    /// Stopped on request; the history is as it was.
+    pub fn stopped() -> Self {
+        Self::new(STOPPED)
+    }
+
+    /// Whether this is a stop someone asked for rather than a failure.
+    pub fn is_stopped(&self) -> bool {
+        self.message == STOPPED
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

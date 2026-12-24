@@ -484,6 +484,16 @@ pub struct HeldGoalEnd {
     pub usage: Option<atomcode_host_api::TokenTotals>,
 }
 
+/// See [`Moment::caret_goal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaretGoal {
+    pub col: usize,
+    /// Where the caret was left, and the width it was laid out at: a caret
+    /// moved since, or a resized field, makes the column mean nothing.
+    pub caret: usize,
+    pub width: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
     /// Running shell jobs reported by the same host that answers `/work`.
@@ -499,6 +509,9 @@ pub struct Moment {
     pub input: String,
     /// Byte offset of the caret within `input`.
     pub caret: usize,
+    /// The column a run of up/down is keeping, so passing a short row does not
+    /// lose it. Good only while the caret is where that move left it.
+    pub caret_goal: Option<CaretGoal>,
     pub focus: Option<String>,
     /// What this session is called, from the newest `Titled` fact.
     ///
@@ -586,10 +599,17 @@ pub struct Moment {
     pub tick: u64,
     /// Click-triggered mascot playback; UI-only, never persisted as a fact.
     pub mascot_started: Option<Timestamp>,
+    /// When the panel came up with the holiday decoration on it, for the
+    /// decoration's one-time animation ([`Moment::settle_festive`]).
+    pub festive_since: Option<Timestamp>,
+    /// The decoration asked for by name for this launch (`--festive`), to look
+    /// at it out of season. It is up whatever the date and the setting say.
+    pub festive_preview: Option<crate::festive::Season>,
     /// Injected wall time, for anything that needs a real interval (a
     /// countdown). Still injected: tests set it, `render` never reads a clock.
     pub now: Timestamp,
-    /// Unix milliseconds anchored by the host clock; absent in synthetic hosts.
+    /// Unix milliseconds, read by the host with each `now`; absent in synthetic
+    /// hosts.
     pub unix_ms: Option<u64>,
     /// Local fallback for records without a committed wall-clock timestamp.
     pub turn_started: Option<Timestamp>,
@@ -1257,6 +1277,34 @@ impl Moment {
             .is_none_or(|row| row.value == "true")
     }
 
+    /// The holiday decoration in force now (`crate::festive`): its dates, unless
+    /// `ui.festive` is off. A host with no wall clock has none. One asked for by
+    /// name ([`Moment::festive_preview`]) wins over both.
+    pub fn season(&self) -> Option<crate::festive::Season> {
+        if self.festive_preview.is_some() {
+            return self.festive_preview;
+        }
+        let on = self
+            .settings
+            .rows()
+            .iter()
+            .find(|row| row.id == crate::settings::FESTIVE)
+            .is_none_or(|row| row.value == "true");
+        crate::festive::season_at(self.unix_ms.filter(|_| on)?)
+    }
+
+    /// Start the panel's decoration when a page that has one comes up, and forget
+    /// it when the panel leaves those pages. Read off what is on screen, once a
+    /// frame, so every way onto a page is covered without being named.
+    pub fn settle_festive(&mut self) {
+        let up = self
+            .settings_panel
+            .as_ref()
+            .is_some_and(|panel| panel.tab.festive())
+            && self.season().is_some();
+        self.festive_since = up.then(|| self.festive_since.unwrap_or(self.now));
+    }
+
     /// Whether plain Tab cycles the execution mode, rather than reserving itself
     /// for the completion menu (`ui.mode_switch_key = "tab"`).
     ///
@@ -1357,6 +1405,18 @@ impl Moment {
                 .autonomy
                 .as_ref()
                 .is_some_and(|running| running.kind == "goal" && running.recovering)
+    }
+
+    /// The goal is being judged right now: between turns, with a request out.
+    /// Waiting to try again, or for quota, is not — nothing runs then, and the
+    /// tip row counts it down.
+    pub fn goal_evaluating(&self) -> bool {
+        self.goal_recovering()
+            && self.autonomy.as_ref().is_some_and(|running| {
+                running.goal_stage == Some(atomcode_host_api::GoalStage::Evaluating)
+                    && !running.waiting_for_quota
+                    && running.retry_in_secs.unwrap_or(0) == 0
+            })
     }
 
     pub fn turn_in_flight(&self) -> bool {

@@ -108,6 +108,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::ChatAuthExpired =>
             "Authentication expired — please run /login to sign in again".into(),
+        Msg::ChatFreshAuthRejected { detail } =>
+            format!("The server refused a login credential that was just refreshed (HTTP 401), so the problem may be on its side. Try again shortly; if it keeps happening, run /login. The server said: {detail}").into(),
         Msg::NetworkConnectHint => "Connection failed. Check your network, firewall and proxy settings (/proxy or HTTPS_PROXY), then retry /login.".into(),
         Msg::LoginProxyRefused => "Proxy connection refused. Check that the proxy is running on the configured port. If direct access is allowed, use /proxy no_proxy and retry /login.".into(),
         Msg::NetworkConnectHintNoResolver =>
@@ -2167,6 +2169,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 
         Msg::GitAuthRemembered => "Passphrase saved in the OS keyring. The key is loaded in the current agent with the requested lifetime; future hosts will attempt automatic loading.".into(),
         Msg::GitAuthLoaded { count } => format!("Loaded {count} registered SSH keys into the existing agent.").into(),
+        Msg::GitAuthAutoLoadFailed => "Registered SSH keys could not be loaded automatically. Check that the OS keyring is unlocked, then run /git-auth unlock to retry.".into(),
+        Msg::GitAuthAgentUnidentified => "Could not confirm that the running SSH agent is the system's OpenSSH agent, so the passphrase was not saved and the key was not loaded. On Linux, remembering a passphrase is not supported yet: run ssh-add <key path> in a terminal, then start AtomCode from that terminal.".into(),
         Msg::GitAuthForgotten => "Saved passphrase removed and automatic loading disabled. Already-loaded keys remain usable until removed from each agent or their lifetime expires; remove this identity externally for immediate revocation.".into(),
         Msg::GitAuthPassphrasePrompt => "SSH key passphrase (hidden): ".into(),
         Msg::GitAuthRememberTerminalOnly => "Run remember yourself in an external terminal; passphrases are never accepted through arguments or piped stdin".into(),

@@ -198,6 +198,37 @@ pub(crate) struct RewindLedger {
 }
 
 impl RewindLedger {
+    /// Only called after an oversized write was refused. Reserve all points
+    /// with their totals, then spend the remaining bytes on whole file lists,
+    /// newest first. An oversized new turn need not displace older details.
+    pub(super) fn fit_file_details(&mut self, limit: usize) -> serde_json::Result<()> {
+        let mut details = Vec::new();
+        for (i, point) in self.points.iter_mut().enumerate() {
+            if point.files.is_empty() {
+                continue;
+            }
+            let totals = RewindTotals::from_files(&point.files);
+            details.push((i, std::mem::take(&mut point.files)));
+            point.file_totals = Some(totals);
+        }
+        let mut bytes = serde_json::to_vec(self)?.len();
+        for (i, files) in details.into_iter().rev() {
+            let point = &mut self.points[i];
+            let compact_size = serde_json::to_vec(point)?.len();
+            let totals = point.file_totals.take();
+            point.files = files;
+            let full_size = serde_json::to_vec(point)?.len();
+            let expanded = bytes - compact_size + full_size;
+            if expanded <= limit || full_size <= compact_size {
+                bytes = expanded;
+            } else {
+                point.files = Vec::new();
+                point.file_totals = totals;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         // Accept any version up to ours so an upgraded binary still reads older
         // ledgers; only an unknown-newer (or zero) version is rejected.
@@ -212,6 +243,11 @@ impl RewindLedger {
         }
         let mut previous_turn = 0;
         for point in &self.points {
+            if let Some(totals) = &point.file_totals {
+                if totals.count == 0 || totals.binary > totals.count || !point.files.is_empty() {
+                    return Err("invalid rewind file totals".into());
+                }
+            }
             match (&point.before_tree, &point.after_tree) {
                 (Some(before), Some(after)) => {
                     validate_object_id(before).map_err(|error| error.to_string())?;
@@ -237,6 +273,32 @@ pub struct FileChangeSummary {
     pub binary: bool,
 }
 
+/// Present in place of per-file details only when the ledger needs room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindTotals {
+    pub count: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: usize,
+}
+
+impl RewindTotals {
+    fn from_files(files: &[FileChangeSummary]) -> Self {
+        let mut totals = Self {
+            count: files.len(),
+            additions: 0,
+            deletions: 0,
+            binary: 0,
+        };
+        for file in files {
+            totals.additions = totals.additions.saturating_add(file.additions);
+            totals.deletions = totals.deletions.saturating_add(file.deletions);
+            totals.binary += usize::from(file.binary);
+        }
+        totals
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindPoint {
     pub turn_id: u64,
@@ -250,6 +312,9 @@ pub struct RewindPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_tree: Option<String>,
     pub files: Vec<FileChangeSummary>,
+    /// Optional v2 extension. A missing field keeps the legacy meaning of files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_totals: Option<RewindTotals>,
 }
 
 #[derive(Debug)]
@@ -2236,6 +2301,7 @@ mod tests {
             prompt_preview: String::new(),
             before_tree: Some(tree.clone()),
             after_tree: Some(tree.clone()),
+            file_totals: None,
             files: vec![],
         };
         checkpoint.retain_points(&[point]).unwrap();
@@ -2324,6 +2390,7 @@ mod tests {
                 prompt_preview: "prompt".into(),
                 before_tree: None,
                 after_tree: None,
+                file_totals: None,
                 files: Vec::new(),
             }],
         };
@@ -2671,6 +2738,7 @@ mod tests {
             prompt_preview: "old".into(),
             before_tree: Some(old_before.clone()),
             after_tree: Some(old_after.clone()),
+            file_totals: None,
             files: Vec::new(),
         };
         checkpoint
@@ -2692,6 +2760,7 @@ mod tests {
             prompt_preview: "new".into(),
             before_tree: Some(old_after.clone()),
             after_tree: Some(new_after.clone()),
+            file_totals: None,
             files: Vec::new(),
         };
         let points = vec![old, new];
@@ -2737,6 +2806,7 @@ mod tests {
                 prompt_preview: String::new(),
                 before_tree: Some(format!("{:040x}", turn * 2)),
                 after_tree: Some(format!("{:040x}", turn * 2 + 1)),
+                file_totals: None,
                 files: Vec::new(),
             })
             .collect::<Vec<_>>();
@@ -2758,6 +2828,7 @@ mod tests {
             prompt_preview: "old".into(),
             before_tree: Some(tree.clone()),
             after_tree: Some(tree.clone()),
+            file_totals: None,
             files: Vec::new(),
         };
         checkpoint
@@ -2793,6 +2864,7 @@ mod tests {
             prompt_preview: "change".into(),
             before_tree: Some(before.clone()),
             after_tree: Some(after.clone()),
+            file_totals: None,
             files: checkpoint.diff(&before, &after).unwrap(),
         };
         checkpoint.retain_points(&[point]).unwrap();
@@ -3005,6 +3077,7 @@ mod bounded_capture_tests {
             prompt_preview: "turn 1".into(),
             before_tree: Some(before.clone()),
             after_tree: Some(after.clone()),
+            file_totals: None,
             files: vec![],
         };
         let point2 = RewindPoint {
@@ -3013,6 +3086,7 @@ mod bounded_capture_tests {
             prompt_preview: "turn 2".into(),
             before_tree: Some(after.clone()),
             after_tree: Some(before.clone()),
+            file_totals: None,
             files: vec![],
         };
         // Pin both points with refs so the objects are referenced.
@@ -3104,6 +3178,7 @@ mod bounded_capture_tests {
             prompt_preview: "initial".into(),
             before_tree: Some(tree.clone()),
             after_tree: Some(tree.clone()),
+            file_totals: None,
             files: vec![],
         };
         cp.retain_points(&[point]).unwrap();

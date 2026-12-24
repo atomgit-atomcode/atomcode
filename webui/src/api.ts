@@ -83,7 +83,7 @@ export async function failure(r: Response): Promise<ApiCallError> {
 }
 
 export type SSEEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
@@ -417,9 +417,16 @@ export interface SessionMeta {
   /** What a runtime holding the session (another terminal, this daemon) is
    *  doing with it. Only the per-project listing reports it; absent = nobody. */
   activity?: SessionActivity;
+  /** Held by the daemon's own runtime: a live page can switch to it as it is. */
+  opens_in_place?: boolean;
 }
 
 export type SessionActivity = 'open' | 'running' | 'waiting';
+
+export interface SessionHolder {
+  activity: SessionActivity | null;
+  opensInPlace: boolean;
+}
 
 export interface TeamMember {
   id: string;
@@ -582,13 +589,16 @@ export async function resolveSession(id: string): Promise<SessionMetaWithProject
 }
 
 /** What a runtime holding one session is doing — `null` when nobody holds it. */
-export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionActivity | null> {
+export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionHolder> {
   const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/activity`, {
     headers: authHeaders(),
   });
-  const body = await readJson(resp) as { activity?: unknown };
+  const body = await readJson(resp) as { activity?: unknown; opens_in_place?: unknown };
   const activity = body?.activity;
-  return activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null;
+  return {
+    activity: activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null,
+    opensInPlace: body?.opens_in_place === true,
+  };
 }
 
 export interface CreateSessionResponse {
@@ -1325,7 +1335,7 @@ export interface LiveLoopProgress {
 }
 
 export type LiveWireEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
   | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null })
   | ({ type: 'goal_changed' } & LiveGoalProgress)
@@ -1617,7 +1627,7 @@ export type CommandResult =
   | { kind: 'forget'; removed: string[] }
   | { kind: 'memory'; global: string[]; project: string[]; local?: string[]; text?: string }
   | { kind: 'context'; used_tokens: number; total_messages: number; ctx_window: number; utilization: number; ctx_name: string }
-  | { kind: 'compact'; diagnostic?: string; applied: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
+  | { kind: 'compact'; diagnostic?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
   | { kind: 'whoami'; logged_in: boolean; username?: string; name?: string; email?: string }
   | { kind: 'status'; logged_in: boolean; username?: string; provider: string; model: string; working_dir: string; config_path: string; text: string }
   | { kind: 'config'; path: string; provider: string }

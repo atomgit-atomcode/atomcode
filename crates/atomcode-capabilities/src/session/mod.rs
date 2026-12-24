@@ -40,6 +40,7 @@ pub mod snapshot;
 pub mod status_reminder;
 pub mod transcript;
 mod usage_provider;
+mod working_dirs;
 pub mod worklog;
 pub use context::SessionContextHook;
 pub use events::SessionActivity;
@@ -64,6 +65,7 @@ pub use snapshot::{CodeRewindUnavailable, RewindTransactionReceipt, SnapshotHook
 pub use status_reminder::StatusReminderHook;
 pub use transcript::{ToolRecord, TurnRecord, TurnTimestamp, UsageRecord};
 pub use usage_provider::UsageRecordingProvider;
+pub use working_dirs::WorkingDirs;
 pub use worklog::{
     build_worklog_prompt, build_worklog_prompt_for, collect_day_turns, local_day_window_ms,
     resolve_worklog_date, WorklogTurn,
@@ -76,4 +78,43 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// `f` of each item, in the items' order, several at a time.
+///
+/// For reads of many small files, where the wait is the disk's or a virus
+/// scanner's and not the processor's: so never fewer than eight at a time, even
+/// on a small machine. The caller works too, and alone if no thread can start.
+pub fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((at, item)) = {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            items.get(at).map(|item| (at, item))
+        } {
+            done.push((at, f(item)));
+        }
+        done
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // A handful is done before the threads would have started.
+    let helpers = (items.len() / 4).min(cores.clamp(8, 16) - 1);
+    let mut done = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..helpers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut done = work();
+        for thread in threads {
+            done.extend(
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
 }

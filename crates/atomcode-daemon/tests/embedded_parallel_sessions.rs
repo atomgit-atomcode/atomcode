@@ -223,6 +223,32 @@ api_key = "test"
     assert_eq!(second_snapshot["type"], "snapshot");
     assert_eq!(second_snapshot["session_id"], second.as_str());
 
+    // Both conversations this process serves can be switched to as they are; a
+    // session neither of its runtimes is in cannot, whatever lease it is under.
+    assert!(atomcode_daemon::native_live::opens_in_place(
+        "embedded-session"
+    ));
+    assert!(atomcode_daemon::native_live::opens_in_place(&second));
+    assert!(!atomcode_daemon::native_live::opens_in_place(
+        "background-slot"
+    ));
+    let bucket = atomcode_capabilities::session::SessionManager::project_hash(
+        &project,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let holder: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/projects/{bucket}/sessions/{second}/activity"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(holder["activity"], "open", "{holder}");
+    assert_eq!(holder["opens_in_place"], true, "{holder}");
+
     // An unscoped request still means the TUI's view, even though serving the
     // second session moved the registry's current session there.
     let embedded_view = client

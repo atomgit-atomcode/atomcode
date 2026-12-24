@@ -186,16 +186,17 @@ impl View for Status {
                     Part::kept(name, theme::fg(Role::Accent))
                 });
 
-        // The cat while a turn runs, in the warning gold so "it is still going"
-        // reads at a glance. The phase comes from the injected tick, never a
-        // clock (docs/adr/0008). The live line already says a turn is stopping.
-        let activity = match vp.moment.activity {
-            Activity::Working => Some(Part::kept(
-                working_indicator(vp.moment),
-                theme::fg(Role::Warning),
-            )),
-            Activity::Stopping | Activity::Idle => None,
+        // The cat while a turn runs, or a goal is judged after one, in the
+        // warning gold so "it is still going" reads at a glance. The phase comes
+        // from the injected tick, never a clock (docs/adr/0008). The live line
+        // already says a turn is stopping.
+        let working = match vp.moment.activity {
+            Activity::Working => true,
+            Activity::Idle => vp.moment.goal_evaluating(),
+            Activity::Stopping => false,
         };
+        let activity =
+            working.then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
         // A repeating `/loop` still reports here. `/goal` deliberately does not:
         // its compact `Goal active` badge lives on the tip row above the
         // composer, where autonomous goal state is visible without squeezing
@@ -1616,6 +1617,49 @@ mod tests {
             line.is_ascii(),
             "an ASCII terminal got a glyph it cannot draw: {line:?}"
         );
+    }
+
+    /// A goal is judged between turns, when the agent itself is idle (#923): the
+    /// cat keeps going until the verdict, and rests while there is only a wait.
+    #[test]
+    fn the_cat_stays_while_a_goal_is_being_evaluated() {
+        use atomcode_host_api::GoalStage;
+        let goal = atomcode_host_api::Running {
+            usage: None,
+            recovering: true,
+            waiting_for_quota: false,
+            retry_in_secs: Some(0),
+            goal_stage: Some(GoalStage::Evaluating),
+            goal_detail: None,
+            kind: "goal".into(),
+            what: "测试全绿".into(),
+            round: 1,
+            of: None,
+            elapsed_secs: 90,
+            paused: None,
+        };
+        let cat = |activity: Activity, goal: &atomcode_host_api::Running, tick: u64| {
+            let mut m = Moment::default().at_tick(tick);
+            m.caps.unicode = true;
+            m.activity = activity;
+            m.autonomy = Some(goal.clone());
+            let line = draw::<Status>(&State::default(), 80, &m);
+            WORKING_FRAMES.iter().position(|cat| line.contains(cat))
+        };
+        assert_eq!(cat(Activity::Idle, &goal, 0), Some(0));
+        assert_eq!(cat(Activity::Idle, &goal, 2), Some(2), "it does not move");
+        assert_eq!(cat(Activity::Stopping, &goal, 0), None);
+
+        let mut waiting = goal.clone();
+        waiting.retry_in_secs = Some(30);
+        assert_eq!(cat(Activity::Idle, &waiting, 0), None);
+        let mut quota = goal.clone();
+        quota.waiting_for_quota = true;
+        assert_eq!(cat(Activity::Idle, &quota, 0), None);
+        let mut ended = goal;
+        ended.recovering = false;
+        ended.goal_stage = Some(GoalStage::Paused);
+        assert_eq!(cat(Activity::Idle, &ended, 0), None);
     }
 
     /// Goal state moved to the composer's upper-right badge; it must not keep

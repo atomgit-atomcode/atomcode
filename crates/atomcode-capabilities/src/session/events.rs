@@ -1725,17 +1725,19 @@ impl SessionManager {
 
     /// What making this session's conversation `target` would append, stamped
     /// `at` — planned, not appended, so what is kept beside the log can be
-    /// brought along before the one write that commits it.
+    /// brought along before the one write that commits it. `taken_back` is as in
+    /// [`events_to_undo`].
     pub fn plan_conversation_change(
         &self,
         id: &str,
         target: &[Message],
+        taken_back: &[SeqNo],
         at: u64,
     ) -> SessionResult<ConversationChange> {
         let mark = self.events_mark(id)?;
         let mut after = self.load_events(id)?;
         let next = after.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_become(&after, target)
+        let change: Vec<LoggedEvent> = events_to_undo(&after, target, taken_back)
             .into_iter()
             .enumerate()
             .map(|(offset, event)| LoggedEvent {
@@ -1760,7 +1762,7 @@ impl SessionManager {
         target: &[Message],
         at: u64,
     ) -> SessionResult<u64> {
-        let plan = self.plan_conversation_change(lease.id(), target, at)?;
+        let plan = self.plan_conversation_change(lease.id(), target, &[], at)?;
         self.append_events(lease, &plan.change)?;
         Ok(plan.mark)
     }
@@ -2069,6 +2071,17 @@ impl ConversationChange {
     pub fn visible_turns(&self) -> std::collections::BTreeSet<u64> {
         atomcode_kernel::session::visible_turns(&self.after)
     }
+
+    /// The conversation once the change is appended. Not always the one asked
+    /// for: what stands for the session, a memory or a summary, outlives it.
+    pub fn snapshot(&self) -> SessionSnapshot {
+        snapshot_of(&self.after)
+    }
+
+    /// What the session's index counts once the change is appended.
+    pub fn message_count(&self) -> u32 {
+        u32::try_from(self.snapshot().messages.len()).unwrap_or(u32::MAX)
+    }
 }
 
 /// Snapshot-format sidecars and their names beside an event log.
@@ -2184,29 +2197,46 @@ pub fn without_system_prompt(messages: &[Message]) -> Vec<Message> {
 /// Whether two conversations are the same one, stats aside: what a log
 /// projects against what a snapshot holds.
 pub fn same_conversation(a: &[Message], b: &[Message]) -> bool {
-    let strip = |messages: &[Message]| -> Vec<Message> {
-        without_system_prompt(messages)
-            .into_iter()
-            .map(|mut m| {
-                m.meta = None;
-                m
-            })
-            .collect()
-    };
-    strip(a) == strip(b)
+    as_compared(a) == as_compared(b)
+}
+
+/// What of a conversation is compared: see [`same_conversation`].
+fn as_compared(messages: &[Message]) -> Vec<Message> {
+    without_system_prompt(messages)
+        .into_iter()
+        .map(|mut m| {
+            m.meta = None;
+            m
+        })
+        .collect()
 }
 
 /// The facts that, appended to `events`, make its projection `target`.
 ///
 /// Nothing when it already is. When `target` is what the log held before one
-/// of its turns, a [`SessionEvent::Rewound`] to that turn — an undo, a rewind
+/// of its turns, or before the first thing an undo takes back ahead of one, a
+/// [`SessionEvent::Rewound`] to there — an undo, a rewind
 /// of the conversation, a restore to an earlier point. When it is a summary
 /// followed by the log from one of its turns on, a [`SessionEvent::Compacted`]
-/// through the turn before. Otherwise the whole conversation is taken back and
-/// `target` is committed after it, so a restore to a conversation this log
-/// never held is still a fact, not a rewrite. Either way a memory or a
+/// through the turn before. Otherwise the log is taken back to where it last
+/// agrees with `target` and only the rest of `target` is committed after it, so
+/// what already stands stays where it is, and a restore to a conversation this
+/// log never held is still a fact, not a rewrite; what of the rest the log did
+/// hold keeps saying who put it there (`keep_origins`). Either way a memory or a
 /// compaction summary already injected stays, as it does for every undo.
 pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<SessionEvent> {
+    events_to_undo(events, target, &[])
+}
+
+/// [`events_to_become`] for an undo, which knows more than `target` shows:
+/// `taken_back` are the injections it left out ahead of the prompt it goes back
+/// to. Another that reads the same may have stayed, and the messages alone
+/// cannot say which of the two it was.
+pub fn events_to_undo(
+    events: &[LoggedEvent],
+    target: &[Message],
+    taken_back: &[SeqNo],
+) -> Vec<SessionEvent> {
     if same_conversation(&derive_messages_with_meta(events), target) {
         return Vec::new();
     }
@@ -2223,17 +2253,40 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
             matches!(logged.event, SessionEvent::TurnStart { .. }).then_some(logged.seq)
         })
         .collect();
+    // Where the log can be taken back to: a turn's start, or something injected
+    // right ahead of one. From inside a turn, its start would be left.
+    let mut places: Vec<SeqNo> = Vec::new();
+    let mut ahead = false;
+    for logged in events.iter().rev() {
+        ahead = match logged.event {
+            SessionEvent::TurnStart { .. } => true,
+            SessionEvent::Injected { .. } => ahead,
+            _ => false,
+        };
+        if ahead {
+            places.push(logged.seq);
+        }
+    }
+    let wanted = as_compared(target);
+    let mut agrees: Option<(SeqNo, usize)> = None;
     let mut probe = events.to_vec();
-    for to in starts.iter().rev() {
+    for to in places {
+        if taken_back.iter().any(|seq| *seq < to) {
+            continue;
+        }
         probe.push(LoggedEvent {
             seq: next,
             at: 0,
-            event: rewound(*to),
+            event: rewound(to),
         });
-        if same_conversation(&derive_messages_with_meta(&probe), target) {
-            return vec![rewound(*to)];
-        }
+        let left = as_compared(&derive_messages_with_meta(&probe));
         probe.pop();
+        if left == wanted {
+            return vec![rewound(to)];
+        }
+        if agrees.is_none() && wanted.starts_with(&left) {
+            agrees = Some((to, left.len()));
+        }
     }
     if let Some(summary) = target
         .first()
@@ -2261,13 +2314,67 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
             probe.pop();
         }
     }
-    let from = starts
-        .first()
-        .copied()
-        .or_else(|| events.first().map(|e| e.seq))
-        .unwrap_or(next);
+    // Agreeing nowhere, from the first thing said, which in a log converted from
+    // a snapshot is ahead of the first turn's start.
+    let (from, said) = agrees.unwrap_or_else(|| {
+        let first = events
+            .iter()
+            .find(|logged| match &logged.event {
+                SessionEvent::TurnStart { .. } => true,
+                SessionEvent::Injected { origin, .. } => !matches!(
+                    origin,
+                    InjectionOrigin::Memory | InjectionOrigin::CompactionSummary
+                ),
+                _ => false,
+            })
+            .or(events.first());
+        (first.map_or(next, |logged| logged.seq), 0)
+    });
+    let target = without_system_prompt(target);
+    let (standing, rest) = target.split_at(said);
+    let prompts = standing
+        .iter()
+        .filter(|m| m.role == Role::User && !m.synthetic)
+        .count();
+    let mut reseeded = events_from_snapshot(&SessionSnapshot::new(rest.to_vec()), 1);
+    keep_origins(&mut reseeded, events, taken_back, from, prompts);
     let mut change = vec![rewound(from)];
-    let reseeded = events_from_snapshot(&SessionSnapshot::new(target.to_vec()), 1);
+    probe.push(LoggedEvent {
+        seq: next,
+        at: 0,
+        event: change[0].clone(),
+    });
+    if agrees.is_none() {
+        // A summary outlives the rewind. The one `target` has is not said again;
+        // another is one that a later compaction, taken back with the rest, had
+        // replaced, and it is replaced again.
+        let outlives: Vec<String> = derive_messages_with_meta(&probe)
+            .into_iter()
+            .filter(|m| m.role == Role::System && !m.text.starts_with(MEMORY_INJECTION_HEADER))
+            .map(|m| m.text)
+            .collect();
+        let summary = reseeded.iter().position(|logged| {
+            matches!(
+                &logged.event,
+                SessionEvent::Injected {
+                    origin: InjectionOrigin::CompactionSummary,
+                    ..
+                }
+            )
+        });
+        if let Some(at) = summary.filter(|_| !outlives.is_empty()) {
+            if let SessionEvent::Injected { text, .. } = reseeded.remove(at).event {
+                if outlives != [text.as_str()] {
+                    change.push(SessionEvent::Compacted {
+                        turn,
+                        through: next,
+                        summary: text,
+                        from: 0,
+                    });
+                }
+            }
+        }
+    }
     let offset = reseeded
         .iter()
         .map(|e| e.event.turn())
@@ -2275,12 +2382,106 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
         .min()
         .map(|first| turn.saturating_add(1).saturating_sub(first))
         .unwrap_or(0);
+    // What is injected ahead of the first prompt committed here belongs with the
+    // last turn that stands, not with one taken back.
+    let last = atomcode_kernel::session::visible_turns(&probe)
+        .last()
+        .copied()
+        .unwrap_or(0);
     change.extend(reseeded.into_iter().map(|logged| {
         let mut event = logged.event;
-        shift_turn(&mut event, offset);
+        let by = if event.turn() == 0 { last } else { offset };
+        shift_turn(&mut event, by);
         event
     }));
     change
+}
+
+/// Give the injections of `reseeded`, rebuilt from messages that cannot say who
+/// put them there, the origin they have in `events`.
+///
+/// One is the same when it reads the same between the same two prompts, those
+/// `taken_back` aside. Where that still leaves a different number of them, by
+/// different hands, which is which is not known and is not guessed. `reseeded`
+/// takes the place of the log from `from` on, after `prompts` prompts.
+fn keep_origins(
+    reseeded: &mut [LoggedEvent],
+    events: &[LoggedEvent],
+    taken_back: &[SeqNo],
+    from: SeqNo,
+    prompts: usize,
+) {
+    let by_seq: std::collections::HashMap<SeqNo, &SessionEvent> = events
+        .iter()
+        .map(|logged| (logged.seq, &logged.event))
+        .collect();
+    let mut place = 0usize;
+    let mut held: std::collections::HashMap<(usize, String), Vec<&SessionEvent>> =
+        std::collections::HashMap::new();
+    for traced in atomcode_kernel::session::derive_traced(events) {
+        let message = &traced.message;
+        if message.role != Role::User {
+            continue;
+        }
+        if !message.synthetic {
+            place += 1;
+            continue;
+        }
+        let seq = traced.source.seq();
+        if seq < from || taken_back.contains(&seq) {
+            continue;
+        }
+        if let Some(event @ SessionEvent::Injected { .. }) = by_seq.get(&seq) {
+            held.entry((place, message.display_text().to_string()))
+                .or_default()
+                .push(event);
+        }
+    }
+    let mut place = prompts;
+    let mut rebuilt: std::collections::HashMap<(usize, String), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, logged) in reseeded.iter().enumerate() {
+        match &logged.event {
+            SessionEvent::UserMessage { .. } => place += 1,
+            SessionEvent::Injected {
+                text,
+                origin: InjectionOrigin::Continuation,
+                ..
+            } => rebuilt
+                .entry((place, text.clone()))
+                .or_default()
+                .push(index),
+            _ => {}
+        }
+    }
+    for (place, slots) in rebuilt {
+        let Some(held) = held.remove(&place) else {
+            continue;
+        };
+        let by = |event: &SessionEvent| match event {
+            SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+            _ => None,
+        };
+        if held.len() != slots.len() && held.iter().any(|event| by(event) != by(held[0])) {
+            continue;
+        }
+        for (slot, original) in slots.into_iter().zip(held) {
+            // Its own words with it: what a teammate said is framed when it is
+            // projected, and would be framed twice.
+            if let (
+                SessionEvent::Injected { text, origin, .. },
+                SessionEvent::Injected {
+                    text: said,
+                    origin: by,
+                    ..
+                },
+            ) = (&mut reseeded[slot].event, original)
+            {
+                text.clone_from(said);
+                origin.clone_from(by);
+            }
+        }
+    }
 }
 
 /// The prompt a turn accepted but never answered: the fact a process that died
@@ -5246,6 +5447,87 @@ mod tests {
         assert!(events_to_become(&after, &elsewhere).is_empty());
     }
 
+    /// A conversation committed again says who put each thing there, as it did
+    /// the first time, and the model reads the same words, once framed. Of some
+    /// that read alike, an undo says which it took back; without that, nobody
+    /// is named.
+    #[test]
+    fn a_reseed_keeps_who_said_what() {
+        let peer = InjectionOrigin::Peer {
+            from: "scout".into(),
+            source_turn: None,
+            outside: false,
+        };
+        let skill = InjectionOrigin::Skill { name: "x".into() };
+        let extension = InjectionOrigin::Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        let said = |text: &str, origin: &InjectionOrigin| SessionEvent::Injected {
+            turn: 1,
+            text: text.into(),
+            origin: origin.clone(),
+        };
+        let prompt = |turn, text: &str| SessionEvent::UserMessage {
+            turn,
+            text: text.into(),
+            images: vec![],
+        };
+        let log: Vec<LoggedEvent> = (1..)
+            .zip([
+                SessionEvent::TurnStart { turn: 1 },
+                said("body", &skill),
+                prompt(1, "first"),
+                said("report", &peer),
+                SessionEvent::TurnStart { turn: 2 },
+                said("same", &InjectionOrigin::Reminder),
+                said("same", &extension),
+                said("same", &skill),
+                prompt(2, "second"),
+            ])
+            .map(|(seq, event)| logged(seq, 0, event))
+            .collect();
+        let mut target = derive_messages_with_meta(&log);
+        // Before the second prompt, with one of the three that read alike left.
+        target.truncate(4);
+
+        let origins = |target: &[Message], taken_back: &[SeqNo]| -> Vec<InjectionOrigin> {
+            let change = events_to_undo(&log, target, taken_back);
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            let mut after = log.clone();
+            after.extend(
+                (100..)
+                    .zip(change)
+                    .map(|(seq, event)| logged(seq, 0, event)),
+            );
+            assert!(same_conversation(
+                &derive_messages_with_meta(&after),
+                target
+            ));
+            after[log.len()..]
+                .iter()
+                .filter_map(|logged| match &logged.event {
+                    SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (taken_back, last) in [
+            (&[7, 8][..], InjectionOrigin::Reminder),
+            (&[6, 8][..], extension.clone()),
+            (&[6, 7][..], skill.clone()),
+            (&[][..], InjectionOrigin::Continuation),
+        ] {
+            // What stands is not said again; with another first prompt, all is.
+            assert_eq!(origins(&target, taken_back), [last.clone()]);
+            let mut other = target.clone();
+            other[1].text = "another first".into();
+            let all = [skill.clone(), peer.clone(), last];
+            assert_eq!(origins(&other, taken_back), all);
+        }
+    }
+
     /// The writer that appended a change can take it back while nobody has read
     /// it, and only under the lease.
     #[test]
@@ -5412,13 +5694,13 @@ mod tests {
             event,
             SessionEvent::Compacted { summary, .. } if summary.contains("prefers tabs")
         )));
-        assert!(change.iter().any(|event| matches!(
-            event,
-            SessionEvent::Injected {
-                origin: InjectionOrigin::Memory,
-                ..
-            }
-        )));
+        // It stands in the log already: there once, where it was.
+        let mut after = events.clone();
+        after.extend((8..).zip(change).map(|(seq, event)| logged(seq, 0, event)));
+        assert!(same_conversation(
+            &derive_messages_with_meta(&after),
+            &target
+        ));
     }
 
     #[test]
