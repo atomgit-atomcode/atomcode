@@ -4081,16 +4081,22 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   margin-bottom: min(8vh, 96px);
 }
 
-/* Holiday decoration: small, above the brand, and first to go in a short window. */
+/* Holiday greeting above the brand, with a compact version during chat. */
 .landing-festive {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   max-width: 100%;
-  font-size: 0.875rem;
-  color: var(--app-secondary-foreground);
   pointer-events: none;
+  font-size: clamp(1.125rem, 1rem + 0.55vw, 1.5rem);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.035em;
+  text-align: center;
+  text-wrap: balance;
+  color: var(--app-primary-foreground);
+  color: color-mix(in srgb, var(--app-brand) 68%, var(--app-primary-foreground));
 }
 .landing-festive-art {
   width: 420px;
@@ -4098,8 +4104,8 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   aspect-ratio: 5 / 1;
 }
 /* A tall landing must remain scrollable from its first pixel. */
-.landing-inner:has(.landing-festive[data-preview]) {
-  align-self: safe center;
+@media (height > 620px) {
+  .landing-inner:has(.landing-festive) { align-self: safe center; }
 }
 /* Keep the greeting outside the scroller so a synced conversation opens
    at its latest message without scrolling the decoration out of view. */
@@ -4109,16 +4115,32 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   justify-content: center;
   gap: 10px;
   padding: 4px 12px;
-  font-size: 0.8125rem;
+  font-size: clamp(0.9375rem, 0.875rem + 0.25vw, 1.0625rem);
+  letter-spacing: 0.02em;
   white-space: nowrap;
+}
+.festive-compact .landing-festive-art[data-side] {
+  width: min(72px, 18vw);
+  aspect-ratio: 2;
 }
 .festive-compact .landing-festive-art {
   width: min(160px, 35vw);
   min-width: 0;
 }
+@media (max-width: 480px) {
+  /* Clear the floating menu and workspace controls on narrow screens. */
+  .landing-inner .landing-festive { padding-top: 24px; }
+}
+@media (max-width: 480px) and (height > 620px) {
+  .landing-inner:has(.landing-festive) {
+    margin-bottom: 0;
+    gap: 12px;
+  }
+}
 @media (max-height: 620px) {
   .landing-festive:not([data-preview]) { display: none; }
   .landing-inner:has(.landing-festive[data-preview]) {
+    align-self: safe center;
     margin-bottom: 0;
     gap: 12px;
   }
