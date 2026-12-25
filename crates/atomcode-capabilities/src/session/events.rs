@@ -1807,13 +1807,29 @@ impl SessionManager {
         lease: &SessionLease,
         notes: &mut Vec<String>,
     ) -> SessionResult<(super::manager::LoadedSession, Option<Message>)> {
+        let (loaded, pending, _) = self.open_for_resume_with_log(lease, notes)?;
+        Ok((loaded, pending))
+    }
+
+    /// [`Self::open_for_resume_noting`], and the facts it read, for the caller
+    /// that is about to replay them. `None` for a session converted just now.
+    pub fn open_for_resume_with_log(
+        &self,
+        lease: &SessionLease,
+        notes: &mut Vec<String>,
+    ) -> SessionResult<(
+        super::manager::LoadedSession,
+        Option<Message>,
+        Option<OpenedLog>,
+    )> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
         self.refuse_newer(id)?;
         if self.is_event_session(id) {
             self.move_snapshot_files_aside(id)?;
             self.record_chosen_name(lease);
-            return self.load_native_session_for_resume_noting(lease, notes);
+            let (loaded, pending, log) = self.resume_event_session(lease, notes)?;
+            return Ok((loaded, pending, Some(log)));
         }
         let (loaded, pending) = self.load_native_session_for_resume_noting(lease, notes)?;
         self.convert(lease, loaded, pending.as_ref())?;
@@ -1821,9 +1837,23 @@ impl SessionManager {
             // The accepted turn is now a fact of the log; the log's own resume
             // hands it back, with the marker and pending view every replay of a
             // log fact has.
-            return self.load_native_session_for_resume_noting(lease, notes);
+            let (loaded, pending) = self.load_native_session_for_resume_noting(lease, notes)?;
+            return Ok((loaded, pending, None));
         }
-        Ok((self.load_native_session(id)?, None))
+        Ok((self.load_native_session(id)?, None, None))
+    }
+
+    /// The facts opening read, if the log is still the one they were read from.
+    /// It only grows under the lease its opener holds, so its length says so.
+    pub fn still_current(&self, id: &str, opened: OpenedLog) -> Option<Vec<LoggedEvent>> {
+        (self.event_log_len(id).ok()? == opened.bytes).then_some(opened.events)
+    }
+
+    pub(super) fn event_log_len(&self, id: &str) -> SessionResult<u64> {
+        let path = self.events_path(id)?;
+        Ok(fs::metadata(&path)
+            .map_err(|error| io_at(&path, error))?
+            .len())
     }
 
     fn convert(
@@ -3216,6 +3246,21 @@ impl SessionManager {
             })
             .collect();
         Ok(HistoryText { model, turns })
+    }
+}
+
+/// The facts one read of a session's log found, handed from opening the session
+/// to the agent that replays them, so that a long log is not read again for it.
+/// The file stays the authority: see [`SessionManager::still_current`].
+pub struct OpenedLog {
+    events: Vec<LoggedEvent>,
+    /// How long the file was when it was read.
+    bytes: u64,
+}
+
+impl OpenedLog {
+    pub(super) fn new(events: Vec<LoggedEvent>, bytes: u64) -> Self {
+        Self { events, bytes }
     }
 }
 
@@ -6101,6 +6146,15 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| matches!(event.event, SessionEvent::Rewound { .. })));
+        // The retraction is the view's alone: the facts handed on are the log's.
+        let (_, pending, log) = manager
+            .open_for_resume_with_log(&lease, &mut Vec::new())
+            .unwrap();
+        assert!(pending.is_some());
+        assert_eq!(
+            manager.still_current(id, log.unwrap()).unwrap(),
+            manager.load_events(id).unwrap()
+        );
 
         manager
             .prepare_resume_replay(&lease, &Message::user("hello"))

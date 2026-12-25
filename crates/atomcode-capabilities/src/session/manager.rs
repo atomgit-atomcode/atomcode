@@ -2271,7 +2271,8 @@ impl SessionManager {
     ) -> SessionResult<(LoadedSession, Option<Message>)> {
         self.validate_active_lease(lease)?;
         if self.is_event_session(lease.id()) {
-            return self.resume_event_session(lease, notes);
+            let (loaded, pending, _) = self.resume_event_session(lease, notes)?;
+            return Ok((loaded, pending));
         }
         let mut loaded = self.load_native_session(lease.id())?;
         let inflight = match self.load_inflight_snapshot(lease.id()) {
@@ -2326,19 +2327,25 @@ impl SessionManager {
     /// between the marker and the rewind leaves the prompt visible; a death
     /// between the rewind and the replay hands the same prompt back on the next
     /// resume.
-    fn resume_event_session(
+    pub(super) fn resume_event_session(
         &self,
         lease: &SessionLease,
         notes: &mut Vec<String>,
-    ) -> SessionResult<(LoadedSession, Option<Message>)> {
+    ) -> SessionResult<(LoadedSession, Option<Message>, super::events::OpenedLog)> {
         let id = lease.id();
-        let (mut loaded, events) = self.load_event_session_with_events(id)?;
+        // Measured before the read: a log that grows during it is then longer than
+        // recorded, and whoever is offered these facts reads it again.
+        let bytes = self.event_log_len(id)?;
+        let (mut loaded, mut events) = self.load_event_session_with_events(id)?;
         let inherited = self.read_event_header(id)?.inherited;
         let own_events = &events[inherited.min(events.len())..];
 
         match self.read_resume_replay(id) {
             Ok(Some(replay)) => match pending_replay_prompt(own_events, &replay) {
-                PendingReplay::StillWaiting(prompt) => return Ok((loaded, Some(*prompt))),
+                PendingReplay::StillWaiting(prompt) => {
+                    let log = super::events::OpenedLog::new(events, bytes);
+                    return Ok((loaded, Some(*prompt), log));
+                }
                 PendingReplay::Started | PendingReplay::Stale => {
                     let _ = self.clear_resume_replay(id);
                 }
@@ -2387,7 +2394,7 @@ impl SessionManager {
                      unfinished"
                 ));
             }
-            return Ok((loaded, None));
+            return Ok((loaded, None, super::events::OpenedLog::new(events, bytes)));
         };
         // Loading does not retract: the prompt stays visible until the runtime is
         // actually about to send it (`prepare_resume_replay`). Record the exact
@@ -2413,8 +2420,7 @@ impl SessionManager {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let mut pending_view = events;
-        pending_view.push(LoggedEvent {
+        events.push(LoggedEvent {
             seq: next,
             at: 0,
             event: SessionEvent::Rewound {
@@ -2423,8 +2429,11 @@ impl SessionManager {
                 scope: RewindScope::Conversation,
             },
         });
-        loaded.snapshot = super::events::snapshot_of(&pending_view);
-        Ok((loaded, Some(prompt)))
+        loaded.snapshot = super::events::snapshot_of(&events);
+        // The rewind above is only this view's; the log does not hold it.
+        events.pop();
+        let log = super::events::OpenedLog::new(events, bytes);
+        Ok((loaded, Some(prompt), log))
     }
 
     /// The runtime is about to replay the prompt `resume_event_session` handed back:

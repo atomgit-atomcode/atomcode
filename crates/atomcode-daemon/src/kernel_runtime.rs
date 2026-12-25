@@ -145,7 +145,7 @@ async fn start_native_runtime_with_session_bootstrap(
             .map_err(|error| {
                 atomcode_coding::RuntimeStartError::Prepare(std::io::Error::from(error))
             })?;
-            crate::legacy_convert::converge_session(&manager, &lease).map_err(|error| {
+            crate::legacy_convert::ensure_native(&manager, &lease).map_err(|error| {
                 atomcode_coding::RuntimeStartError::Prepare(std::io::Error::other(error))
             })?;
             (SessionMode::Resume(id), Some(lease))

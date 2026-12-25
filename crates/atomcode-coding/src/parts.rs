@@ -458,14 +458,17 @@ pub struct SessionBinding {
     /// Active-runtime ownership. Clones share the same OS lock and release it
     /// only when the last runtime generation drops.
     pub(crate) lease: SessionLease,
-    /// Canonical snapshot on resume/external binding; `None` on fresh.
-    pub resume: Option<SessionSnapshot>,
+    /// Whether the session existed before this binding. Its conversation is not
+    /// kept here: the agent has it, replayed from the log.
+    pub resumed: bool,
     /// Accepted user input recovered from an interrupted turn. It is replayed
     /// through the normal runtime submit path after an agent becomes available.
     pub(crate) pending_resume_prompt: Option<Message>,
     /// A fresh session prepared in memory but not yet catalog-visible. CodingRuntime
     /// publishes it only after the complete candidate graph has assembled.
     staged_fresh: Option<(SessionMeta, SessionHeader)>,
+    /// What opening the session read, for the first agent built on it.
+    pub(crate) opened_log: crate::session_store::OpenedLogSlot,
 }
 
 #[cfg(test)]
@@ -482,9 +485,10 @@ impl SessionBinding {
             id: id.to_string(),
             manager,
             lease,
-            resume: None,
+            resumed: false,
             pending_resume_prompt,
             staged_fresh: None,
+            opened_log: Default::default(),
         }
     }
 }
@@ -1245,9 +1249,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 id,
                 manager,
                 lease,
-                resume: None,
+                resumed: false,
                 pending_resume_prompt: None,
                 staged_fresh: stage_fresh.then_some((meta, header)),
+                opened_log: Default::default(),
             })
         }
         SessionMode::Resume(id) => {
@@ -1270,8 +1275,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                     .recover_interrupted_turn(&lease)
                     .map_err(io::Error::from)?;
             }
-            let (loaded, pending_resume_prompt) = manager
-                .open_for_resume_noting(&lease, &mut startup_warnings)
+            let (loaded, pending_resume_prompt, opened_log) = manager
+                .open_for_resume_with_log(&lease, &mut startup_warnings)
                 .map_err(io::Error::from)?;
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the
@@ -1290,9 +1295,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 id: id.clone(),
                 manager,
                 lease,
-                resume: Some(loaded.snapshot),
+                resumed: true,
                 pending_resume_prompt,
                 staged_fresh: None,
+                opened_log: Arc::new(std::sync::Mutex::new(opened_log)),
             })
         }
         SessionMode::ExternalSnapshot { id, snapshot } => {
@@ -1318,9 +1324,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 id: id.clone(),
                 manager,
                 lease,
-                resume: Some(loaded.snapshot),
+                resumed: true,
                 pending_resume_prompt: None,
                 staged_fresh: None,
+                opened_log: Default::default(),
             })
         }
     };
@@ -3665,13 +3672,10 @@ mod tests {
             snapshot: canonical.clone(),
         };
         let parts = prepare(&cfg, opts).await.unwrap();
+        assert!(parts.session.unwrap().resumed);
         assert_eq!(
-            parts
-                .session
-                .unwrap()
-                .resume
-                .map(|resumed| resumed.messages),
-            Some(canonical.messages)
+            manager.load_snapshot(id).unwrap().messages,
+            canonical.messages
         );
     }
 

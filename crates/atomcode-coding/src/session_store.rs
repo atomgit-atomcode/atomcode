@@ -42,6 +42,10 @@ use atomcode_harness::session::{Committed, LoggedEvent, SessionEvent, SessionHea
 use atomcode_plexus::{Context, Plugin};
 use serde_json::Value;
 
+/// The facts opening a session read, taken by the first agent that replays them.
+pub(crate) type OpenedLogSlot =
+    Arc<Mutex<Option<atomcode_capabilities::session::events::OpenedLog>>>;
+
 /// The session the runtime opened, and what writing it needs.
 #[derive(Clone)]
 pub struct StoredSession {
@@ -49,6 +53,7 @@ pub struct StoredSession {
     pub lease: SessionLease,
     /// Where a failed write is reported, so the runtime stops.
     pub status: Option<SnapshotPersistenceStatus>,
+    pub(crate) opened_log: OpenedLogSlot,
 }
 
 pub(crate) struct Store {
@@ -361,6 +366,19 @@ impl SessionPersistence for Store {
         if !self.session.store.is_event_session(session_id) {
             return Ok(Vec::new());
         }
+        if self.holds(session_id) {
+            let opened = self
+                .session
+                .opened_log
+                .lock()
+                .expect("opened log poisoned")
+                .take();
+            if let Some(events) =
+                opened.and_then(|opened| self.session.store.still_current(session_id, opened))
+            {
+                return Ok(events);
+            }
+        }
         self.session
             .store
             .load_events(session_id)
@@ -561,6 +579,7 @@ mod lease_owner_tests {
                 lease: manager.acquire_lease("lead").unwrap(),
                 store: manager.clone(),
                 status: None,
+                opened_log: Default::default(),
             },
             broken: AtomicBool::new(false),
             delegated: Mutex::new(HashMap::from([(
@@ -634,6 +653,54 @@ mod lease_owner_tests {
         });
         assert!(!store.confirmed(member, "two"));
         assert!(store.confirmed("lead", "one"));
+    }
+
+    #[tokio::test]
+    async fn opening_the_session_and_replaying_it_read_its_log_once() {
+        let (_dir, manager, store) = leased_sessions();
+        let lease = &store.session.lease;
+        let mut meta = SessionMeta::new("lead", "", 0);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(lease, &SessionHeader::new("lead"), &meta)
+            .unwrap();
+        let said = |seq| LoggedEvent {
+            seq,
+            at: 1,
+            event: SessionEvent::Notice {
+                turn: 0,
+                notice: atomcode_kernel::session::NoticeKind::SessionInterrupted,
+                detail: "kept".into(),
+                retry: None,
+            },
+        };
+        store.append_now(&[said(1)]).unwrap();
+        let open = || {
+            let (.., log) = manager
+                .open_for_resume_with_log(lease, &mut Vec::new())
+                .unwrap();
+            *store.session.opened_log.lock().unwrap() = log;
+        };
+
+        open();
+        // Same length, different words: only a second read could tell.
+        let path = manager.events_path("lead").unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, on_disk.replace("kept", "read")).unwrap();
+        assert_eq!(store.load("lead").await.unwrap(), [said(1)]);
+        std::fs::write(&path, &on_disk).unwrap();
+
+        // Taken once, so a later agent reads what the log says by then.
+        store.append_now(&[said(2)]).unwrap();
+        assert_eq!(store.load("lead").await.unwrap(), [said(1), said(2)]);
+
+        // A log that grew after it was opened is read again.
+        open();
+        store.append_now(&[said(3)]).unwrap();
+        assert_eq!(
+            store.load("lead").await.unwrap(),
+            [said(1), said(2), said(3)]
+        );
     }
 
     #[test]

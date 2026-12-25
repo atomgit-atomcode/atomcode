@@ -2559,6 +2559,8 @@ impl HostControl for RuntimeControl {
                         &id,
                         &events[..range.start],
                     );
+                    drop(events);
+                    atomcode_capabilities::process_utils::return_freed_memory();
                     Ok::<_, String>((page, seed))
                 })
                 .await

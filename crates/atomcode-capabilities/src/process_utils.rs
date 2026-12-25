@@ -649,6 +649,39 @@ pub(crate) fn apply_utf8_locale_env_sync(cmd: &mut std::process::Command) {
     }
 }
 
+/// Hand memory that has been freed back to the system. glibc keeps what a long
+/// session's load or request freed for later allocations, which for an idle
+/// process can be more than it uses. Other allocators do this themselves, or
+/// offer no way to ask; there this does nothing.
+///
+/// A process that holds little is left alone. For the others this takes
+/// milliseconds, so it does not belong on a thread that must answer.
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const WORTH_IT_BYTES: u64 = 32 * 1024 * 1024;
+        if private_resident_bytes().is_some_and(|bytes| bytes >= WORTH_IT_BYTES) {
+            // SAFETY: `malloc_trim` takes no pointers and may be called from any
+            // thread.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+}
+
+/// Memory this process holds that is not backed by a file.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn private_resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut pages = statm.split_whitespace().skip(1);
+    let resident: u64 = pages.next()?.parse().ok()?;
+    let shared: u64 = pages.next()?.parse().ok()?;
+    // SAFETY: reads a constant of the system.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(resident.saturating_sub(shared) * page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

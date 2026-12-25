@@ -171,7 +171,7 @@ fn load_native_command_session(
         return Ok(None);
     }
     let lease = manager.acquire_lease(id)?;
-    crate::legacy_convert::converge_session(&manager, &lease)?;
+    crate::legacy_convert::ensure_native(&manager, &lease)?;
     // A session's content is its log (`docs/adr/0024`): one stored as a
     // snapshot becomes one here, once, and every change below is a fact.
     manager.open_as_events(&lease)?;

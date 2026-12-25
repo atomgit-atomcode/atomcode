@@ -4386,7 +4386,7 @@ impl CodingRuntime {
         let session_id = parts.session.as_ref().map(|binding| binding.id.as_str());
         let session = parts.session.as_ref().map(|binding| RuntimeSessionInfo {
             id: binding.id.clone(),
-            resumed: binding.resume.is_some(),
+            resumed: binding.resumed,
         });
         // Mounted only on the harness engine, and kept for exactly one reason:
         // dropping the `App` unloads every row, and the next command would
@@ -4450,12 +4450,20 @@ impl CodingRuntime {
             parts.take_up_resumed_session();
         }
 
+        // A resumed agent has just replayed the log, so what it holds is what the
+        // log says; reading a long one again would only find the same.
+        let replayed = matches!(prepare.session, crate::SessionMode::Resume(_))
+            .then(|| root_agent_in(harness_app.as_ref()?))
+            .flatten()
+            .map(|agent| {
+                agent
+                    .session()
+                    .read_events(atomcode_capabilities::session::events::snapshot_of)
+            });
         *handle.live_view.lock().expect("live view poisoned") =
             parts.session.as_ref().and_then(|binding| {
-                binding
-                    .manager
-                    .load_snapshot(&binding.id)
-                    .ok()
+                replayed
+                    .or_else(|| binding.manager.load_snapshot(&binding.id).ok())
                     .map(|snapshot| {
                         let mut view = RuntimeLiveView::from_snapshot(
                             handle.status().generation,
@@ -4471,6 +4479,18 @@ impl CodingRuntime {
                         view
                     })
             });
+
+        if let Some(binding) = &parts.session {
+            // Still there only when no agent was mounted to take it.
+            drop(
+                binding
+                    .opened_log
+                    .lock()
+                    .expect("opened log poisoned")
+                    .take(),
+            );
+        }
+        return_freed_memory_in_background();
 
         let (raw_event_tx, _raw_events) = mpsc::unbounded_channel();
         let (tagged_event_tx, mut tagged_events) = mpsc::unbounded_channel();
@@ -4540,6 +4560,15 @@ impl CodingRuntime {
                                     } else { view.carry_generation(tagged.generation); }
                                 }
                                 continue;
+                            }
+                            // A request or a session load is over, and its
+                            // copies of the conversation with it.
+                            if matches!(
+                                &tagged.event,
+                                CodingRuntimeEvent::TurnFinished(_)
+                                    | CodingRuntimeEvent::SessionChanged(_)
+                            ) {
+                                return_freed_memory_in_background();
                             }
                             let envelope = SequencedRuntimeEvent {
                                 generation: tagged.generation,
@@ -13537,6 +13566,7 @@ fn harness_host_state(
                         store: binding.manager.clone(),
                         lease: binding.lease.clone(),
                         status: parts.snapshot_persistence_status(),
+                        opened_log: Arc::clone(&binding.opened_log),
                     }),
                     resume,
                 },
@@ -14631,10 +14661,11 @@ fn live_can_say(
 /// the same session is committed into rather than rebuilt around
 /// (`docs/adr/0022` §2).
 fn live_root_agent(runtime: &RuntimeResources) -> Option<Arc<atomcode_harness::agent::Agent>> {
-    runtime
-        .harness_app
-        .as_ref()?
-        .context()
+    root_agent_in(runtime.harness_app.as_ref()?)
+}
+
+fn root_agent_in(app: &atomcode_plexus::App) -> Option<Arc<atomcode_harness::agent::Agent>> {
+    app.context()
         .service::<atomcode_harness::seams::AgentsSvc>()?
         .list()
         .into_iter()
@@ -14949,6 +14980,10 @@ fn persist_runtime_snapshot(
         runtime.parts.set_runtime_resume(snapshot.clone());
         Ok(())
     }
+}
+
+fn return_freed_memory_in_background() {
+    tokio::task::spawn_blocking(atomcode_capabilities::process_utils::return_freed_memory);
 }
 
 /// Display identity from the model mounted in this runtime, never the config file.

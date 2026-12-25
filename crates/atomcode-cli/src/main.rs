@@ -3833,7 +3833,7 @@ pub(crate) async fn spawn_native_cli_runtime(
                 );
                 match manager.acquire_lease(&id) {
                     Ok(lease) => {
-                        atomcode_daemon::legacy_convert::converge_session(&manager, &lease)?;
+                        atomcode_daemon::legacy_convert::ensure_native(&manager, &lease)?;
                         (
                             atomcode_coding::SessionMode::Resume(id.clone()),
                             Some(lease),

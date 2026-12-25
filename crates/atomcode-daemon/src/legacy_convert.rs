@@ -811,6 +811,27 @@ pub fn converge_session(
     converge_session_with_retries(manager, lease, MAX_IMPORT_CAS_RETRIES)
 }
 
+/// [`converge_session`] for a caller that only needs the session to be native
+/// before opening it. One that already is, with nothing left of the import to
+/// check, is recognised from its index: opening it reads the log and refuses a
+/// bad one, so reading it here as well only doubled the wait.
+pub fn ensure_native(manager: &SessionManager, lease: &SessionLease) -> anyhow::Result<()> {
+    manager.validate_active_lease(lease)?;
+    let id = lease.id();
+    let settled = optional_store(manager.read_meta(id))?.is_some_and(|meta| {
+        meta.owner == StorageOwner::Native
+            && !meta.needs_newer_version()
+            && !meta
+                .import_info
+                .as_ref()
+                .is_some_and(|info| info.kind == ImportKind::MetadataOnly)
+    });
+    if settled && manager.is_event_session(id) && !manager.legacy_path(id)?.exists() {
+        return Ok(());
+    }
+    converge_session(manager, lease).map(drop)
+}
+
 fn converge_session_with_retries(
     manager: &SessionManager,
     lease: &SessionLease,
@@ -2659,6 +2680,32 @@ mod tests {
 
         let error = convert_legacy_session(&session).unwrap_err();
         assert!(error.to_string().contains("tool pairing"), "{error:#}");
+    }
+
+    #[test]
+    fn a_native_log_session_is_opened_without_reading_its_log_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(dir.path());
+        let lease = manager.acquire_lease("long").unwrap();
+        let mut meta = SessionMeta::new("long", "/project", 1);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new("long"),
+                &meta,
+            )
+            .unwrap();
+        ensure_native(&manager, &lease).unwrap();
+
+        let path = manager.events_path("long").unwrap();
+        let mut log = std::fs::read(&path).unwrap();
+        log.extend_from_slice(b"not a fact\n");
+        std::fs::write(&path, log).unwrap();
+        ensure_native(&manager, &lease).unwrap();
+        // Skipping the read here loses no refusal: opening still makes it.
+        assert!(manager.open_for_resume(&lease).is_err());
+        assert!(ensure_native(&manager, &manager.acquire_lease("missing").unwrap()).is_err());
     }
 
     #[test]
