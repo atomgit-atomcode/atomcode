@@ -725,10 +725,11 @@ export class DaemonClient {
         break;
       case 'rate_limited':
         callbacks.onRateLimited({
-          message: event.message,
-          retryAfterSeconds: event.retry_after_seconds,
-          attempt: event.attempt,
-          maxAttempts: event.max_attempts,
+          resetAtDisplay: event.reset_at_display,
+          resetLabel: event.reset_label,
+          secsUntilReset: event.secs_until_reset ?? undefined,
+          autoResuming: event.auto_resuming,
+          serverMessage: event.server_message ?? undefined,
         });
         break;
       case 'done':

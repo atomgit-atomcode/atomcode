@@ -61,10 +61,22 @@ export type ChatEvent =
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'warning'; message: string }
   | { type: 'persistence_warning'; message: string }
-  | { type: 'rate_limited'; message: string; retry_after_seconds?: number; attempt?: number; max_attempts?: number }
+  | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset?: number | null; auto_resuming: boolean; server_message?: string | null }
   | { type: 'done'; tokens: number; tool_calls: number; session_id?: string; stop_reason?: ChatStopReason; message?: string }
   | { type: 'stopped' }
   | { type: 'error'; message: string };
+
+/** `rate_limited` as the webview receives it. Mirrored in webview-ui/src/state/types.ts. */
+export interface RateLimitNotice {
+  /** Wall-clock reset time; empty when the provider gave none. */
+  resetAtDisplay: string;
+  /** Server-written description of the quota window; empty when the 429 is not a plan quota. */
+  resetLabel: string;
+  secsUntilReset?: number;
+  /** true: the kernel waits and retries by itself. false: the turn has stopped. */
+  autoResuming: boolean;
+  serverMessage?: string;
+}
 
 export type PermissionDecision = 'allow' | 'deny' | 'always_allow' | 'allow_persist';
 
@@ -364,7 +376,7 @@ export interface ChatStreamCallbacks {
   onArtifactEnd: (id: string) => void;
   onWarning: (message: string) => void;
   onPersistenceWarning?: (message: string) => void;
-  onRateLimited: (event: { message: string; retryAfterSeconds?: number; attempt?: number; maxAttempts?: number }) => void;
+  onRateLimited: (event: RateLimitNotice) => void;
   onDone: (tokens: number, toolCalls: number, sessionId?: string, stopReason?: ChatStopReason, message?: string) => void;
   onStopped: () => void;
   onError: (message: string) => void;

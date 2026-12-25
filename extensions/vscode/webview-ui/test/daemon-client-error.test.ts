@@ -147,17 +147,20 @@ function testRateLimitedSseIsForwardedToCallback() {
   (client as unknown as { handleSSEData: (data: string, callbacks: unknown) => void })
     .handleSSEData(JSON.stringify({
       type: 'rate_limited',
-      message: 'Rate limit reached',
-      retry_after_seconds: 2,
-      attempt: 3,
-      max_attempts: 5,
+      // Field for field what the daemon's `ChatEvent::RateLimited` serializes to.
+      reset_at_display: '18:09',
+      reset_label: '5h',
+      secs_until_reset: 7200,
+      auto_resuming: false,
+      server_message: null,
     }), callbacks);
 
   assert.deepEqual(received, {
-    message: 'Rate limit reached',
-    retryAfterSeconds: 2,
-    attempt: 3,
-    maxAttempts: 5,
+    resetAtDisplay: '18:09',
+    resetLabel: '5h',
+    secsUntilReset: 7200,
+    autoResuming: false,
+    serverMessage: undefined,
   });
 }
 

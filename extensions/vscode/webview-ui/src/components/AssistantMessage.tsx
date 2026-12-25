@@ -9,6 +9,7 @@ import { blocksFromLegacyMessage } from '../state/blocks';
 import { filteredBlocks, groupTurnBlocks } from './turnGrouping';
 import { classifyArtifactRenderKind, normalizeMarkdownArtifactContent, shouldRenderArtifactChrome } from './artifactRendering';
 import { useT } from '../i18n';
+import { rateLimitText } from '../utils/rateLimit';
 
 interface AssistantMessageProps {
   message: ChatMessage;
@@ -36,19 +37,11 @@ function ArtifactBlock({ artifact }: { artifact: ArtifactData }) {
 
 function StatusBlock({ status }: { status: StatusData }) {
   const t = useT();
-  const message = status.kind === 'rate_limited'
-    ? status.retryAfterSeconds !== undefined
-      ? t('stream.rateLimitedRetrying', { seconds: status.retryAfterSeconds })
-      : t('stream.rateLimitedPaused')
-    : status.message;
-  const attempt = status.kind === 'rate_limited' && status.attempt && status.maxAttempts
-    ? `${status.attempt}/${status.maxAttempts}`
-    : undefined;
+  const message = status.rateLimit ? rateLimitText(status.rateLimit, t) : status.message;
 
   return (
     <div className={`assistant-status assistant-status-${status.kind}`}>
       <span className="assistant-status-message">{message}</span>
-      {attempt && <span className="assistant-status-meta">{attempt}</span>}
     </div>
   );
 }

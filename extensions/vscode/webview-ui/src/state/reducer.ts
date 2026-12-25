@@ -864,10 +864,8 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       if (assistant) {
         msgs[assistantIndex] = upsertStatusBlock(assistant, {
           kind: 'rate_limited',
-          message: action.message,
-          retryAfterSeconds: action.retryAfterSeconds,
-          attempt: action.attempt,
-          maxAttempts: action.maxAttempts,
+          message: '',
+          rateLimit: action.notice,
         });
       }
       return { ...state, messages: msgs };
