@@ -20,6 +20,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use atomcode_kernel::message::{Message, Role, SessionSnapshot};
@@ -3273,10 +3274,14 @@ pub struct HistoryText {
 }
 
 impl SessionManager {
-    /// Validate all committed facts, without keeping tool payloads, images, or
-    /// reasoning from the full log. Use the same turn and rewind rules as the
-    /// transcript projection.
-    pub fn read_history_text(&self, id: &str) -> SessionResult<HistoryText> {
+    /// Visit each committed fact in order, holding one line at a time: a log
+    /// may be hundreds of megabytes, most of it payload its reader drops.
+    /// Pictures kept beside the log are not read. `Break` stops early.
+    fn for_each_fact(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(LoggedEvent) -> ControlFlow<()>,
+    ) -> SessionResult<()> {
         let path = self.events_path(id)?;
         let size = regular_file_len(&path)?;
         let too_large = |actual| SessionStoreError::TooLarge {
@@ -3292,8 +3297,6 @@ impl SessionManager {
         let mut line = Vec::new();
         let mut total = 0;
         let mut header = None;
-        let mut model = None;
-        let mut events = Vec::new();
         for index in 0.. {
             line.clear();
             total += reader
@@ -3332,8 +3335,82 @@ impl SessionManager {
                     message: format!("{}:{}: not a record", path.display(), index + 1),
                 });
             };
-            let mut event = event_of(value, &path, index, header.as_ref())?;
-            match &mut event {
+            let fact = LoggedEvent {
+                seq,
+                at: record.at,
+                event: event_of(value, &path, index, header.as_ref())?,
+            };
+            if visit(fact).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// When a session's first fact was written.
+    pub(super) fn first_fact_at(&self, id: &str) -> SessionResult<Option<u64>> {
+        let mut at = None;
+        self.for_each_fact(id, |fact| {
+            at = Some(fact.at);
+            ControlFlow::Break(())
+        })?;
+        Ok(at)
+    }
+
+    /// [`turn_records`] of a session's log, one at a time as each turn ends, so
+    /// that only the turn being read is held. Which turns were taken back is
+    /// known only at the end: the records come unmarked, and those turns are
+    /// what is returned.
+    pub(super) fn for_each_turn_record(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(TurnRecord),
+    ) -> SessionResult<std::collections::BTreeSet<u64>> {
+        // What says a turn was taken back, and the facts of the turn being read.
+        let mut marks: Vec<LoggedEvent> = Vec::new();
+        let mut turn: Vec<LoggedEvent> = Vec::new();
+        self.for_each_fact(id, |mut fact| {
+            match &mut fact.event {
+                SessionEvent::TurnStart { .. } => {
+                    marks.push(fact.clone());
+                    turn.clear();
+                    turn.push(fact);
+                    return ControlFlow::Continue(());
+                }
+                SessionEvent::Rewound { .. } | SessionEvent::Interrupted { .. } => {
+                    marks.push(fact);
+                    return ControlFlow::Continue(());
+                }
+                SessionEvent::UserMessage { images, .. }
+                | SessionEvent::ToolResultLogged { images, .. } => *images = Vec::new(),
+                SessionEvent::AssistantMessage {
+                    reasoning_blocks, ..
+                } => *reasoning_blocks = Vec::new(),
+                SessionEvent::PartialReply { .. } | SessionEvent::TurnEnd { .. } => {}
+                _ => return ControlFlow::Continue(()),
+            }
+            if turn.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let ended = matches!(fact.event, SessionEvent::TurnEnd { .. });
+            turn.push(fact);
+            if ended {
+                turn_records(id, &turn).into_iter().for_each(&mut visit);
+                turn.clear();
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(atomcode_kernel::session::undone_turns(&marks))
+    }
+
+    /// Validate all committed facts, without keeping tool payloads, images, or
+    /// reasoning from the full log. Use the same turn and rewind rules as the
+    /// transcript projection.
+    pub fn read_history_text(&self, id: &str) -> SessionResult<HistoryText> {
+        let mut model = None;
+        let mut events = Vec::new();
+        self.for_each_fact(id, |mut fact| {
+            match &mut fact.event {
                 SessionEvent::TurnStart { .. }
                 | SessionEvent::TurnEnd { .. }
                 | SessionEvent::Rewound { .. }
@@ -3358,16 +3435,13 @@ impl SessionManager {
                 SessionEvent::PartialReply { reasoning, .. } => *reasoning = String::new(),
                 SessionEvent::RequestHeader { model: name, .. } => {
                     model = Some(std::mem::take(name));
-                    continue;
+                    return ControlFlow::Continue(());
                 }
-                _ => continue,
+                _ => return ControlFlow::Continue(()),
             }
-            events.push(LoggedEvent {
-                seq,
-                at: record.at,
-                event,
-            });
-        }
+            events.push(fact);
+            ControlFlow::Continue(())
+        })?;
         let turns = turn_records(id, &events)
             .into_iter()
             .filter(|record| !record.undone)

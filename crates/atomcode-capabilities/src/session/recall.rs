@@ -17,7 +17,7 @@ use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use chrono::{Local, TimeZone};
 use serde::Deserialize;
 
-use super::manager::{for_each_jsonl_line, regular_file_len, MAX_JSONL_BYTES, MAX_JSONL_LINES};
+use super::manager::{for_each_jsonl_line, regular_file_len};
 use super::{SessionManager, SessionResult, SessionStoreError, StorageOwner, TurnRecord};
 use crate::search::{best_first, tokenize, Score};
 
@@ -32,6 +32,9 @@ pub struct RecallQuery {
 /// unchanged.
 pub trait RecallIndex: Send + Sync {
     /// Rank `records` against `q`; return the best matches first, at most `q.limit`.
+    ///
+    /// A long history is ranked in parts and the winners of each ranked again, so
+    /// how two records compare must not depend on which others are there.
     fn search<'a>(&self, records: &'a [TurnRecord], q: &RecallQuery) -> Vec<&'a TurnRecord>;
 }
 
@@ -114,10 +117,26 @@ pub struct RecallRequest<'a> {
     pub limit: usize,
 }
 
+impl<'a> RecallRequest<'a> {
+    fn session_prefix(&self) -> Option<&'a str> {
+        self.session
+            .map(str::trim)
+            .filter(|session| !session.is_empty())
+    }
+}
+
 const DEFAULT_LIMIT: usize = 8;
 const MAX_SEARCH_RESULTS: usize = 32;
 const EXACT_LOG_LIMIT: usize = 32 * 1024 * 1024;
 const PAGE_BYTES: usize = 8 * 1024;
+/// How much of a project's history one search reads, some seconds of work. Past
+/// it the rest is left out and said to be: refusing the whole search instead made
+/// recall stop working for good once a project had this much behind it.
+const SEARCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How much text is held before it is cut to what could still be a result.
+const HELD_BYTES: usize = 32 * 1024 * 1024;
+/// Allowance between a file's time and the times of the facts in it.
+const CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 static CURRENT_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Project-wide searches load every session, so they run one at a time. A lane
 /// of their own: a long one must not hold up a bounded current-session read.
@@ -135,6 +154,8 @@ pub struct RecallTool {
     /// the session hooks write.
     sessions_dir: std::path::PathBuf,
     current_session: Option<String>,
+    search_bytes: u64,
+    held_bytes: usize,
 }
 
 impl RecallTool {
@@ -144,6 +165,8 @@ impl RecallTool {
             index: Arc::new(KeywordIndex),
             sessions_dir: sessions_dir.into(),
             current_session: None,
+            search_bytes: SEARCH_BYTES,
+            held_bytes: HELD_BYTES,
         }
     }
 
@@ -159,7 +182,7 @@ impl RecallTool {
         self
     }
 
-    /// The testable core: load every session log (and old transcript) under `sessions_dir`, time-filter, rank,
+    /// The testable core: read every session log (and old transcript) under `sessions_dir`, time-filter, rank,
     /// and format the result the model reads. Separated from `execute` so it is unit-
     /// testable against a temp dir.
     pub fn search_dir(
@@ -195,15 +218,38 @@ impl RecallTool {
         sessions_dir: &Path,
         request: &RecallRequest<'_>,
     ) -> SessionResult<String> {
-        let LoadedRecords {
-            records,
-            newer_sessions,
-        } = load_records(sessions_dir)?;
-        let mut result = self.search_records(records, request);
-        if newer_sessions > 0 {
+        self.search_until(sessions_dir, request, &|| false)
+    }
+
+    /// [`Self::search`], given up between two sessions once `cancelled`.
+    fn search_until(
+        &self,
+        sessions_dir: &Path,
+        request: &RecallRequest<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> SessionResult<String> {
+        let mut found = Found::new(self, request);
+        let left_out = search_files(
+            sessions_dir,
+            request,
+            self.search_bytes,
+            &mut found,
+            cancelled,
+        )?;
+        let mut result = found.finish();
+        if left_out.newer > 0 {
             result.push_str(&format!(
-                "\n({newer_sessions} session(s) written by a newer version could not be read \
-                 and were not searched.)"
+                "\n({} session(s) written by a newer version could not be read \
+                 and were not searched.)",
+                left_out.newer
+            ));
+        }
+        if left_out.too_much > 0 {
+            result.push_str(&format!(
+                "\n(This project's history is too large for one search: {} session(s) were not \
+                 searched, so this is not all there is. Narrow it with `after`/`before` or \
+                 `session`.)",
+                left_out.too_much
             ));
         }
         if self.current_session.is_none() {
@@ -218,58 +264,12 @@ impl RecallTool {
     }
 
     fn search_records(&self, records: Vec<TurnRecord>, request: &RecallRequest<'_>) -> String {
-        let after_ms = request.after.and_then(parse_date_bound);
-        let before_ms = request.before.and_then(parse_date_bound);
-        let session = request
-            .session
-            .map(str::trim)
-            .filter(|session| !session.is_empty());
-
-        let records: Vec<TurnRecord> = records
-            .into_iter()
-            .filter(|r| after_ms.is_none_or(|a| r.ts >= a))
-            .filter(|r| before_ms.is_none_or(|b| r.ts < b))
-            .filter(|r| session.is_none_or(|s| r.session_id.starts_with(s)))
-            .collect();
-
-        let terms = tokenize(request.query);
-        let mut out = if terms.is_empty() {
-            let mut by_time: Vec<&TurnRecord> = records.iter().collect();
-            if request.oldest_first {
-                by_time.sort_by_key(|r| r.ts);
-            } else {
-                by_time.sort_by_key(|r| std::cmp::Reverse(r.ts));
-            }
-            by_time.truncate(request.limit);
-            let order = if request.oldest_first {
-                "oldest first"
-            } else {
-                "newest first"
-            };
-            format_hits(
-                &by_time,
-                &format!("Recalled {{n}} turn(s) by time, {order} (no keywords given)"),
-                session,
-                self.current_session.as_deref(),
-            )
-        } else {
-            let q = RecallQuery {
-                terms,
-                limit: request.limit,
-            };
-            let hits = self.index.search(&records, &q);
-            format_hits(
-                &hits,
-                "Recalled {n} matching turn(s)",
-                session,
-                self.current_session.as_deref(),
-            )
-        };
-        if self.current_session.is_some() {
-            out.push_str("\nOnly completed turns are listed. ");
-            out.push_str(HISTORICAL_DATA);
+        let mut found = Found::new(self, request);
+        for record in records {
+            found.offer(record);
         }
-        out
+        found.end_session(&Default::default());
+        found.finish()
     }
 
     fn current_records(&self) -> Result<Vec<TurnRecord>, String> {
@@ -337,7 +337,7 @@ impl RecallTool {
         .to_string())
     }
 
-    fn run(&self, args: RecallArgs) -> Result<String, String> {
+    fn run(&self, args: RecallArgs, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
         if (args.current_session || args.read_turn.is_some()) && args.session.is_some() {
             return Err(
                 "Current-session recall uses the active session; omit the session filter.".into(),
@@ -363,7 +363,7 @@ impl RecallTool {
         if args.current_session {
             return Ok(self.search_records(self.current_records()?, &request));
         }
-        self.search(&self.sessions_dir, &request)
+        self.search_until(&self.sessions_dir, &request, cancelled)
             .map_err(|error| error.to_string())
     }
 }
@@ -439,6 +439,7 @@ impl Tool for RecallTool {
             &PROJECT_SEARCH
         };
         let tool = self.clone();
+        let cancel = ctx.cancel.clone();
         // Reading logs is synchronous file work: never on the async executor,
         // where it would stall every other session until it finished.
         let result = tokio::select! {
@@ -448,7 +449,7 @@ impl Tool for RecallTool {
                 let permit = lane.acquire().await.map_err(|error| error.to_string())?;
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    tool.run(a)
+                    tool.run(a, &|| cancel.is_cancelled())
                 }).await.map_err(|error| error.to_string())?
             } => result,
         };
@@ -475,12 +476,305 @@ fn unreadable(error: &SessionStoreError) -> bool {
     )
 }
 
-/// What a project search could read, and how many sessions it had to leave out.
+/// What a search has found so far. Holds the turns that could still be in the
+/// result and little else, however long the history it is offered.
+struct Found<'a> {
+    tool: &'a RecallTool,
+    query: RecallQuery,
+    after: Option<i64>,
+    before: Option<i64>,
+    session: Option<&'a str>,
+    oldest_first: bool,
+    /// Turns of the sessions read to their end.
+    held: Held,
+    /// Turns of the session being read, apart until it is: half a session is not
+    /// offered as the whole of it.
+    reading: Held,
+}
+
 #[derive(Default)]
-struct LoadedRecords {
+struct Held {
     records: Vec<TurnRecord>,
-    /// Sessions only a newer build can read. Counted so the result can say so.
-    newer_sessions: usize,
+    /// Text taken in since the last cut. What a cut leaves is not counted: were
+    /// it large, every turn after would be cause for another.
+    added: usize,
+}
+
+impl Held {
+    fn push(&mut self, record: TurnRecord) {
+        self.added += text_bytes(&record);
+        self.records.push(record);
+    }
+}
+
+fn text_bytes(record: &TurnRecord) -> usize {
+    let tools: usize = record
+        .tools
+        .iter()
+        .map(|t| t.name.len() + t.args.len() + t.result.len())
+        .sum();
+    record.user.len() + record.assistant.len() + record.reasoning.len() + tools
+}
+
+impl<'a> Found<'a> {
+    fn new(tool: &'a RecallTool, request: &RecallRequest<'a>) -> Self {
+        Self {
+            tool,
+            query: RecallQuery {
+                terms: tokenize(request.query),
+                limit: request.limit,
+            },
+            after: request.after.and_then(parse_date_bound),
+            before: request.before.and_then(parse_date_bound),
+            session: request.session_prefix(),
+            oldest_first: request.oldest_first,
+            held: Held::default(),
+            reading: Held::default(),
+        }
+    }
+
+    fn offer(&mut self, record: TurnRecord) {
+        if self.after.is_some_and(|after| record.ts < after)
+            || self.before.is_some_and(|before| record.ts >= before)
+            || self
+                .session
+                .is_some_and(|session| !record.session_id.starts_with(session))
+        {
+            return;
+        }
+        self.reading.push(record);
+        if self.reading.added > self.tool.held_bytes {
+            let reading = std::mem::take(&mut self.reading);
+            self.reading = self.best(reading);
+        }
+    }
+
+    /// The session being read was read to its end; `undone` are the turns it
+    /// turned out to have taken back.
+    fn end_session(&mut self, undone: &std::collections::BTreeSet<u64>) {
+        for mut record in std::mem::take(&mut self.reading).records {
+            record.undone |= undone.contains(&record.turn_id);
+            self.held.push(record);
+        }
+        if self.held.added > self.tool.held_bytes {
+            let held = std::mem::take(&mut self.held);
+            self.held = self.best(held);
+        }
+    }
+
+    fn drop_session(&mut self) {
+        self.reading = Held::default();
+    }
+
+    /// Those of `held` that could be in the result, best first.
+    fn best(&self, held: Held) -> Held {
+        let mut records = held.records;
+        if self.query.terms.is_empty() {
+            if self.oldest_first {
+                records.sort_by_key(|r| r.ts);
+            } else {
+                records.sort_by_key(|r| std::cmp::Reverse(r.ts));
+            }
+            records.truncate(self.query.limit);
+        } else {
+            let order: Vec<usize> = self
+                .tool
+                .index
+                .search(&records, &self.query)
+                .into_iter()
+                .filter_map(|hit| records.iter().position(|r| std::ptr::eq(r, hit)))
+                .collect();
+            let mut records_left: Vec<Option<TurnRecord>> = records.into_iter().map(Some).collect();
+            records = order
+                .into_iter()
+                .filter_map(|at| records_left[at].take())
+                .collect();
+        }
+        Held { records, added: 0 }
+    }
+
+    fn finish(mut self) -> String {
+        let held = std::mem::take(&mut self.held);
+        let hits = self.best(held).records;
+        let heading = match (self.query.terms.is_empty(), self.oldest_first) {
+            (false, _) => "Recalled {n} matching turn(s)",
+            (true, true) => "Recalled {n} turn(s) by time, oldest first (no keywords given)",
+            (true, false) => "Recalled {n} turn(s) by time, newest first (no keywords given)",
+        };
+        let current = self.tool.current_session.as_deref();
+        let mut out = format_hits(&hits, heading, self.session, current);
+        if current.is_some() {
+            out.push_str("\nOnly completed turns are listed. ");
+            out.push_str(HISTORICAL_DATA);
+        }
+        out
+    }
+}
+
+/// How many sessions a search had to leave out, so the result can say so.
+#[derive(Default)]
+struct LeftOut {
+    /// Only a newer build can read them.
+    newer: usize,
+    /// There was more history than one search reads.
+    too_much: usize,
+}
+
+struct SessionFile {
+    path: std::path::PathBuf,
+    id: String,
+    is_log: bool,
+    bytes: u64,
+    modified_ms: i64,
+}
+
+/// The history kept in `dir`, logs and old transcripts. Missing dir is an empty
+/// history.
+fn session_files(dir: &Path) -> SessionResult<Vec<SessionFile>> {
+    let io = |source| SessionStoreError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io(source)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io)?;
+        let path = entry.path();
+        // A session's log is its record (`docs/adr/0024` §14); a transcript
+        // is what a session a released build kept, until it is converted.
+        let is_log = match path.extension().and_then(|e| e.to_str()) {
+            Some("events") => true,
+            // Another writer's journal left in the bucket is not a transcript, and
+            // not a corrupt one either: one of them used to fail every search.
+            Some("jsonl") if !SessionManager::is_journal_file(&path) => false,
+            _ => continue,
+        };
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let bytes = match regular_file_len(&path) {
+            Ok(bytes) => bytes as u64,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        // Asked of the file: what a Windows directory lists is out of date for
+        // one still open, such as a session running now.
+        let modified_ms = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|since| i64::try_from(since.as_millis()).ok())
+            .unwrap_or(i64::MAX);
+        files.push(SessionFile {
+            id: id.to_owned(),
+            path,
+            is_log,
+            bytes,
+            modified_ms,
+        });
+    }
+    Ok(files)
+}
+
+/// Deleted since the directory was listed.
+fn gone(error: &SessionStoreError) -> bool {
+    matches!(
+        error,
+        SessionStoreError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Offer `found` every turn kept under `dir` that `request` could ask for,
+/// reading at most `budget` bytes: from the end of the history asked about, so
+/// what is left out is the least likely to be wanted. A present but corrupt or
+/// unsafe file is an error, because silently omitting history would make recall
+/// report a false success. A session a newer build wrote is left out whole and
+/// counted: one of them is no reason to fail every search in the project.
+fn search_files(
+    dir: &Path,
+    request: &RecallRequest<'_>,
+    budget: u64,
+    found: &mut Found<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> SessionResult<LeftOut> {
+    let store = SessionManager::with_root(dir);
+    let session = request.session_prefix();
+    let mut files = session_files(dir)?;
+    files.retain(|file| {
+        // Nothing can have happened in a session after its file last changed.
+        !found
+            .after
+            .is_some_and(|after| file.modified_ms.saturating_add(CLOCK_SKEW_MS) < after)
+            && !(file.is_log && session.is_some_and(|session| !file.id.starts_with(session)))
+    });
+    if request.oldest_first {
+        files.sort_by_cached_key(|file| match store.read_meta(&file.id) {
+            Ok(meta) => meta.created_at,
+            Err(_) => file.modified_ms,
+        });
+    } else {
+        files.sort_by_key(|file| std::cmp::Reverse(file.modified_ms));
+    }
+    let before = found
+        .before
+        .map(|before| u64::try_from(before.saturating_add(CLOCK_SKEW_MS)).unwrap_or(0));
+
+    let mut left_out = LeftOut::default();
+    let mut left = budget;
+    for file in files {
+        if cancelled() {
+            break;
+        }
+        // A delegated agent's session is kept under its parent, and what
+        // it found reached the parent already. (A fork's header names a
+        // parent too, and is a session of its own: the index decides.)
+        if file.is_log
+            && store
+                .read_meta(&file.id)
+                .is_ok_and(|meta| meta.parent.is_some())
+        {
+            continue;
+        }
+        // Nor is one that begins after the time asked about.
+        if file.is_log
+            && before.is_some_and(
+                |before| matches!(store.first_fact_at(&file.id), Ok(Some(at)) if at >= before),
+            )
+        {
+            continue;
+        }
+        if file.bytes > left {
+            left_out.too_much += 1;
+            continue;
+        }
+        left -= file.bytes;
+        let undone = if file.is_log {
+            store.for_each_turn_record(&file.id, |record| found.offer(record))
+        } else {
+            for_each_jsonl_line(&file.path, |line| {
+                found.offer(transcript_record(&file.path, line)?);
+                Ok(())
+            })
+            .map(|_| Default::default())
+        };
+        match undone {
+            Ok(undone) => found.end_session(&undone),
+            Err(error) => {
+                found.drop_session();
+                match error {
+                    SessionStoreError::FutureSchema { .. } => left_out.newer += 1,
+                    SessionStoreError::TooLarge { .. } => left_out.too_much += 1,
+                    error if unreadable(&error) || gone(&error) => {}
+                    error => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(left_out)
 }
 
 /// One transcript line. The version is looked at even when the record does not
@@ -510,158 +804,6 @@ fn transcript_record(path: &Path, line: &[u8]) -> SessionResult<TurnRecord> {
     })
 }
 
-/// Load every transcript incrementally. Missing dir remains an empty history; a present
-/// but corrupt/unsafe file is explicit because silently omitting history would make
-/// recall report a false success. A session a newer build wrote is left out whole and
-/// counted: one of them is no reason to fail every search in the project.
-fn load_records(dir: &Path) -> SessionResult<LoadedRecords> {
-    let mut out = Vec::new();
-    let mut newer_sessions = 0usize;
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LoadedRecords::default())
-        }
-        Err(source) => {
-            return Err(SessionStoreError::Io {
-                path: dir.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let mut total_bytes = 0usize;
-    let mut total_lines = 0usize;
-    for entry in rd {
-        let entry = entry.map_err(|source| SessionStoreError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        // A session's log is its record (`docs/adr/0024` §14); a transcript
-        // is what a session a released build kept, until it is converted.
-        if path.extension().and_then(|e| e.to_str()) == Some("events") {
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let file_bytes = regular_file_len(&path)?;
-            total_bytes = total_bytes.saturating_add(file_bytes);
-            if total_bytes > MAX_JSONL_BYTES {
-                return Err(SessionStoreError::TooLarge {
-                    kind: "recall transcripts",
-                    limit: MAX_JSONL_BYTES,
-                    actual: total_bytes,
-                });
-            }
-            let store = SessionManager::with_root(dir);
-            // A delegated agent's session is kept under its parent, and what
-            // it found reached the parent already. (A fork's header names a
-            // parent too, and is a session of its own: the index decides.)
-            if store.read_meta(id).is_ok_and(|meta| meta.parent.is_some()) {
-                continue;
-            }
-            let events = match store.load_events(id) {
-                Ok(events) => events,
-                Err(SessionStoreError::FutureSchema { .. }) => {
-                    newer_sessions += 1;
-                    continue;
-                }
-                Err(error) if unreadable(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            let records = super::events::turn_records(id, &events);
-            if out.len() + records.len() > MAX_JSONL_LINES {
-                return Err(SessionStoreError::TooLarge {
-                    kind: "recall transcript lines",
-                    limit: MAX_JSONL_LINES,
-                    actual: out.len() + records.len(),
-                });
-            }
-            out.extend(records);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        // Another writer's journal left in the bucket is not a transcript, and
-        // not a corrupt one either: one of them used to fail every search.
-        if SessionManager::is_journal_file(&path) {
-            continue;
-        }
-        let file_bytes = regular_file_len(&path)?;
-        let projected_bytes =
-            total_bytes
-                .checked_add(file_bytes)
-                .ok_or(SessionStoreError::TooLarge {
-                    kind: "recall transcripts",
-                    limit: MAX_JSONL_BYTES,
-                    actual: usize::MAX,
-                })?;
-        if projected_bytes > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "recall transcripts",
-                limit: MAX_JSONL_BYTES,
-                actual: projected_bytes,
-            });
-        }
-        let session_start = out.len();
-        let read = for_each_jsonl_line(&path, |line| {
-            if out.len() >= MAX_JSONL_LINES {
-                return Err(SessionStoreError::TooLarge {
-                    kind: "recall transcript lines",
-                    limit: MAX_JSONL_LINES,
-                    actual: out.len() + 1,
-                });
-            }
-            out.push(transcript_record(&path, line)?);
-            Ok(())
-        });
-        let (bytes, lines) = match read {
-            Ok(read) => read,
-            Err(SessionStoreError::FutureSchema { .. }) => {
-                // Its older records may already be in: half a session is not
-                // offered as the whole of it.
-                out.truncate(session_start);
-                newer_sessions += 1;
-                continue;
-            }
-            Err(error) if unreadable(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        total_bytes = total_bytes
-            .checked_add(bytes)
-            .ok_or(SessionStoreError::TooLarge {
-                kind: "recall transcripts",
-                limit: MAX_JSONL_BYTES,
-                actual: usize::MAX,
-            })?;
-        total_lines = total_lines
-            .checked_add(lines)
-            .ok_or(SessionStoreError::TooLarge {
-                kind: "recall transcript lines",
-                limit: MAX_JSONL_LINES,
-                actual: usize::MAX,
-            })?;
-        if total_bytes > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "recall transcripts",
-                limit: MAX_JSONL_BYTES,
-                actual: total_bytes,
-            });
-        }
-        if total_lines > MAX_JSONL_LINES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "recall transcript lines",
-                limit: MAX_JSONL_LINES,
-                actual: total_lines,
-            });
-        }
-    }
-    Ok(LoadedRecords {
-        records: out,
-        newer_sessions,
-    })
-}
-
 /// Parse a bound as RFC-3339 datetime first, else `YYYY-MM-DD` at LOCAL midnight; return
 /// UTC epoch milliseconds.
 fn parse_date_bound(s: &str) -> Option<i64> {
@@ -686,7 +828,7 @@ fn parse_date_bound(s: &str) -> Option<i64> {
 
 /// `heading` carries `{n}` for the count.
 fn format_hits(
-    hits: &[&TurnRecord],
+    hits: &[TurnRecord],
     heading: &str,
     session: Option<&str>,
     current: Option<&str>,
@@ -1292,5 +1434,313 @@ mod tests {
             .search_dir(dir.path(), "真正", None, None, 8)
             .unwrap();
         assert!(out.contains("真正的回合"), "{out}");
+    }
+
+    use atomcode_kernel::event::StopReason;
+    use atomcode_kernel::session::{LoggedEvent, RewindScope, SessionEvent, SessionHeader};
+    use atomcode_kernel::tool::ToolCall;
+
+    /// A turn saying `words`, with one call whose result is `output`.
+    fn turn(turn: u64, words: &str, output: &str) -> Vec<SessionEvent> {
+        let call = |round: u32, id: &str| SessionEvent::AssistantMessage {
+            turn,
+            round,
+            text: format!("on {words}"),
+            reasoning: "thinking".into(),
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+            reasoning_blocks: vec![],
+            meta: None,
+        };
+        vec![
+            SessionEvent::TurnStart { turn },
+            SessionEvent::UserMessage {
+                turn,
+                text: words.into(),
+                images: vec![],
+            },
+            call(1, "same-id"),
+            SessionEvent::ToolResultLogged {
+                turn,
+                round: 1,
+                call_id: "same-id".into(),
+                content: output.into(),
+                is_error: false,
+                images: vec![],
+            },
+            call(2, "never-answered"),
+            SessionEvent::PartialReply {
+                turn,
+                round: 3,
+                text: "cut".into(),
+                reasoning: String::new(),
+            },
+            SessionEvent::TurnEnd {
+                turn,
+                stop: StopReason::Stopped,
+                error: None,
+            },
+        ]
+    }
+
+    /// Fact `n` is written at `start + n`.
+    fn session(dir: &Path, id: &str, start: u64, parent: Option<&str>, events: Vec<SessionEvent>) {
+        let store = SessionManager::with_root(dir);
+        let mut meta = crate::session::SessionMeta::new(id, "/work", start as i64);
+        meta.owner = StorageOwner::Native;
+        meta.parent = parent.map(Into::into);
+        let lease = store.acquire_lease(id).unwrap();
+        store
+            .create_event_session(&lease, &SessionHeader::new(id), &meta)
+            .unwrap();
+        let events: Vec<LoggedEvent> = (1..)
+            .zip(events)
+            .map(|(seq, event)| LoggedEvent {
+                seq,
+                at: start + seq,
+                event,
+            })
+            .collect();
+        store.append_events(&lease, &events).unwrap();
+    }
+
+    fn touched(dir: &Path, id: &str, ms: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(format!("{id}.events")))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap();
+    }
+
+    fn size(dir: &Path, id: &str) -> u64 {
+        std::fs::metadata(dir.join(format!("{id}.events")))
+            .unwrap()
+            .len()
+    }
+
+    /// Read turn by turn, a log gives what folding it whole does.
+    #[test]
+    fn turns_read_one_at_a_time_are_the_turns_folded_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut events = turn(1, "one", "first result");
+        events.extend(turn(2, "two", "second result"));
+        events.push(SessionEvent::Rewound {
+            turn: 2,
+            to: 8,
+            scope: RewindScope::Conversation,
+        });
+        // Cut off, and begun again under the same number.
+        events.extend(turn(3, "three, cut off", "lost").into_iter().take(4));
+        events.extend(turn(3, "three", "third result"));
+        events.push(SessionEvent::Interrupted {
+            turn: 3,
+            undone: true,
+        });
+        events.extend(turn(4, "four", "").into_iter().take(3));
+        session(dir.path(), "s", 1_000, None, events);
+        // What a failed append leaves behind is not a fact.
+        std::io::Write::write_all(
+            &mut std::fs::File::options()
+                .append(true)
+                .open(dir.path().join("s.events"))
+                .unwrap(),
+            b"{\"seq\":99,\"at\":1,",
+        )
+        .unwrap();
+
+        let store = SessionManager::with_root(dir.path());
+        let whole = crate::session::events::turn_records("s", &store.load_events("s").unwrap());
+        let mut one_by_one = Vec::new();
+        let undone = store
+            .for_each_turn_record("s", |record| one_by_one.push(record))
+            .unwrap();
+        for record in &mut one_by_one {
+            record.undone = undone.contains(&record.turn_id);
+        }
+        assert_eq!(one_by_one, whole);
+        let seen: Vec<_> = whole.iter().map(|r| (r.turn_id, r.undone)).collect();
+        assert_eq!(seen, [(1, false), (2, true), (3, true)]);
+        assert_eq!(whole[2].tools[0].result, "third result");
+    }
+
+    /// More history than one search reads: the newest is searched and the rest
+    /// said to be missing. It used to fail every search from then on.
+    #[test]
+    fn a_history_too_large_for_one_search_still_gives_its_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, id) in ["old", "mid", "new"].into_iter().enumerate() {
+            let start = 1_000_000 * (n as u64 + 1);
+            session(
+                dir.path(),
+                id,
+                start,
+                None,
+                turn(1, &format!("kiwi {id}"), ""),
+            );
+            touched(dir.path(), id, start);
+        }
+        // Another agent's session is not read, so it takes no room either.
+        session(
+            dir.path(),
+            "helper",
+            9_000_000,
+            Some("new"),
+            turn(1, "kiwi helper", &"x".repeat(100_000)),
+        );
+        let mut tool = RecallTool::new(dir.path());
+        tool.search_bytes = size(dir.path(), "new") + size(dir.path(), "mid");
+        let search = |request: RecallRequest<'_>| tool.search(dir.path(), &request).unwrap();
+        let kiwi = || RecallRequest {
+            query: "kiwi",
+            limit: 8,
+            ..Default::default()
+        };
+
+        let newest = search(kiwi());
+        assert!(newest.contains("kiwi new") && newest.contains("kiwi mid"));
+        assert!(!newest.contains("kiwi old") && !newest.contains("kiwi helper"));
+        assert!(
+            newest.contains("1 session(s) were not searched"),
+            "{newest}"
+        );
+
+        // Narrowed, or asked from the other end, the old one is reached.
+        let oldest = search(RecallRequest {
+            query: "",
+            oldest_first: true,
+            ..kiwi()
+        });
+        assert!(oldest.contains("kiwi old") && !oldest.contains("kiwi new"));
+        let one = search(RecallRequest {
+            session: Some("old"),
+            ..kiwi()
+        });
+        assert!(
+            one.contains("kiwi old") && !one.contains("not searched"),
+            "{one}"
+        );
+        // Ten minutes are allowed for clocks, so the bounds are further apart.
+        let mut tool = tool.clone();
+        session(
+            dir.path(),
+            "late",
+            90_000_000,
+            None,
+            turn(1, "kiwi late", ""),
+        );
+        // Room for one of the two that are left.
+        tool.search_bytes = size(dir.path(), "late");
+        for id in ["mid", "new"] {
+            std::fs::remove_file(dir.path().join(format!("{id}.events"))).unwrap();
+        }
+        let early = tool
+            .search(
+                dir.path(),
+                &RecallRequest {
+                    before: Some("1970-01-01T01:00:00Z"),
+                    ..kiwi()
+                },
+            )
+            .unwrap();
+        assert!(early.contains("kiwi old"), "{early}");
+        assert!(!early.contains("not searched"), "{early}");
+        touched(dir.path(), "old", 1_000_000);
+        let late = tool
+            .search(
+                dir.path(),
+                &RecallRequest {
+                    after: Some("1970-01-01T12:00:00Z"),
+                    ..kiwi()
+                },
+            )
+            .unwrap();
+        assert!(late.contains("kiwi late") && !late.contains("not searched"));
+    }
+
+    /// Cut down as it is read, a history gives the same result as held whole.
+    #[test]
+    fn a_result_does_not_depend_on_how_much_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..6u64 {
+            let mut events = Vec::new();
+            for t in 1..=5 {
+                let hits = "kiwi ".repeat(((n * 7 + t * 3) % 11) as usize);
+                events.extend(turn(t, &format!("ask {n}-{t}"), &hits));
+            }
+            events.push(SessionEvent::Rewound {
+                turn: 5,
+                to: 29,
+                scope: RewindScope::Conversation,
+            });
+            session(dir.path(), &format!("s{n}"), 1_000 * (n + 1), None, events);
+        }
+        // Read far enough to be cut down, then found to be from a newer build:
+        // nothing of it is offered, and it displaces nothing.
+        let mut events = turn(1, "kiwi kiwi kiwi newer", &"kiwi ".repeat(50));
+        events.extend(turn(2, "kiwi kiwi kiwi newer", &"kiwi ".repeat(50)));
+        session(dir.path(), "newer", 50_000, None, events);
+        let path = dir.path().join("newer.events");
+        let mut log = std::fs::read_to_string(&path).unwrap();
+        log.push_str("{\"seq\":99,\"at\":1,\"event\":{\"kind\":\"not_yet_invented\"}}\n");
+        std::fs::write(&path, log).unwrap();
+
+        let whole = RecallTool::new(dir.path());
+        let mut in_parts = whole.clone();
+        in_parts.held_bytes = 0;
+        for (query, oldest_first) in [("kiwi", false), ("", false), ("", true), ("5 ask", false)] {
+            let request = RecallRequest {
+                query,
+                oldest_first,
+                limit: 4,
+                ..Default::default()
+            };
+            let expected = whole.search(dir.path(), &request).unwrap();
+            assert!(expected.contains("Recalled 4 "), "{expected}");
+            assert!(!expected.contains("newer\n"), "{expected}");
+            assert!(expected.contains("1 session(s) written by a newer version"));
+            assert_eq!(in_parts.search(dir.path(), &request).unwrap(), expected);
+        }
+        // The last turn of each was taken back, which its log says after it.
+        let newest = in_parts.search_dir(dir.path(), "", None, None, 2).unwrap();
+        assert!(newest.contains("(undone)] ask 5-5"), "{newest}");
+        assert!(!newest.contains("(undone)] ask 5-4"), "{newest}");
+    }
+
+    /// Results larger than what is held between cuts do not make every turn
+    /// after them rank the lot again.
+    #[test]
+    fn large_results_are_not_ranked_again_for_every_turn() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl RecallIndex for Counting {
+            fn search<'a>(
+                &self,
+                records: &'a [TurnRecord],
+                q: &RecallQuery,
+            ) -> Vec<&'a TurnRecord> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                KeywordIndex.search(records, q)
+            }
+        }
+        let index = Arc::new(Counting(Default::default()));
+        let mut tool = RecallTool::new("unused").with_index(index.clone());
+        tool.held_bytes = 400;
+        let records = (0..100)
+            .map(|n| rec("s", n, "kiwi", &"x".repeat(96)))
+            .collect();
+        let found = tool.search_records(
+            records,
+            &RecallRequest {
+                query: "kiwi",
+                limit: 8,
+                ..Default::default()
+            },
+        );
+        assert!(found.contains("Recalled 8 "), "{found}");
+        let ranked = index.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(ranked <= 25, "ranked {ranked} times");
     }
 }
