@@ -1485,6 +1485,17 @@ impl LiveViewHub {
             .map_err(|error| HubError::RuntimeRejected(error.to_string()))
     }
 
+    /// The configuration the runtime `expected` names is running on.
+    pub async fn configuration(
+        &self,
+        expected: &LiveBinding,
+    ) -> Result<atomcode_coding::CodingAgentConfig, HubError> {
+        self.bound_handle_for(expected)?
+            .configuration()
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))
+    }
+
     pub async fn mcp_session(
         &self,
         session: String,

@@ -1153,7 +1153,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Turns are serialized (hub `turn_active`), so the next `user` echo after a send
   // is this tab's own; a peer's message (different text, or after the ref clears)
   // still appends normally.
-  const pendingSelfEchoRef = useRef<Array<{ id: string; text: string }>>([]);
+  // `dropped`: a snapshot replaced the conversation before the echo came, and
+  // with it the bubble shown on send, so the echo has to put the message back.
+  const pendingSelfEchoRef = useRef<Array<{ id: string; text: string; dropped?: boolean }>>([]);
   // Artifact (code block) streaming: the daemon's ArtifactDetector strips fenced
   // code blocks from TextDelta and emits them as artifact_start / content / end.
   // These refs accumulate the language tag and code body for each artifact so
@@ -1475,11 +1477,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             setSync(false);
             setBusy(false);
             setQueued([]);
-            setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
-            reportFailure(t('sync.switchFailed', { error: String(error) }));
-            loadedForRef.current = null;
-            setLoading(false);
-            return false;
+            const why = t('sync.switchFailed', { error: error instanceof Error ? error.message : String(error) });
+            setSessionSwitchNotice(why);
+            reportFailure(why);
+            // The page stays on this session, on its own: its history still
+            // loads and the check for a running turn still ends, or the
+            // composer would wait for it forever.
+            return true;
           });
         switchReadyRef.current = { id: sessionId, generation: switchGeneration, ready };
       }
@@ -2342,6 +2346,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const lifecycle = reduceLiveLifecycle(liveLifecycleRef.current, { type: 'snapshot' });
       liveLifecycleRef.current = lifecycle.state;
       const restored = restoreLiveSnapshot(loaded);
+      for (const pending of pendingSelfEchoRef.current) pending.dropped = true;
       setMessages(restored.messages.length > 0 ? restored.messages : []);
       // A reconnect can replace the transcript even for the same session.
       // Its snapshot cannot confirm that the last turn is still interrupted.
@@ -2534,8 +2539,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           : e.turn_id == null && pendingSelfEchoRef.current[0]?.text === e.text ? 0 : -1;
         if (ownEchoIndex >= 0) {
           const [echo] = pendingSelfEchoRef.current.splice(ownEchoIndex, 1);
-          if (e.turn_id) bindNavigationTurn('pendingSteerId', echo.id, e.turn_id);
-          break;
+          if (!echo.dropped) {
+            if (e.turn_id) bindNavigationTurn('pendingSteerId', echo.id, e.turn_id);
+            break;
+          }
         }
         // Append the peer's user message + empty assistant placeholder
         const now = Date.now();

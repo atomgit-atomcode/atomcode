@@ -13,6 +13,7 @@ const messages = [{role:'user',content:'Persisted question'}, {role:'assistant',
 let mode = 'reject';
 let current = original.id;
 let switches = 0;
+let early = () => {};
 const clients=new Set();
 const server = createServer(async (req,res) => {
   const url = new URL(req.url,'http://localhost');
@@ -21,6 +22,7 @@ const server = createServer(async (req,res) => {
   if(path === '/live/switch_session') {
     let body='';for await(const chunk of req) body+=chunk;
     const {session_id:id} = JSON.parse(body);switches++;
+    if(mode === 'cold') return json({ok:false,active_turn:false,error:'session switch rejected: Unbound'});
     if(id === target.id) {
       if(mode === 'busy') return json({ok:false,active_turn:true,error:'session switch rejected: ActiveTurn'});
       if(mode === 'busy-late') {
@@ -36,9 +38,19 @@ const server = createServer(async (req,res) => {
     current=id;return json({ok:true,session_id:id});
   }
   if(path === '/live') {
+    if(mode === 'cold' || mode === 'early') current=url.searchParams.get('session_id') ?? current;
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
+    if(mode === 'early') {res.flushHeaders();await new Promise(resolve=>{early=resolve;setTimeout(resolve,8000);});}
     res.write(`data: ${JSON.stringify({type:'snapshot',session_id:current,session_name:metadata(current).name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages})}\n\n`);
     res.write('data: {"type":"state","running":false}\n\n');clients.add(res);req.on('close',()=>clients.delete(res));return;
+  }
+  if(path === '/live/message') {
+    let body='';for await(const chunk of req) body+=chunk;
+    const {message,client_input_id}=JSON.parse(body);
+    // The stream's first snapshot, taken before this message, arrives after it.
+    early();await new Promise(resolve=>setTimeout(resolve,300));
+    for(const client of clients) client.write(`data: ${JSON.stringify({type:'user',session_id:current,text:message,images:[],client_input_id,turn_id:1})}\n\ndata: ${JSON.stringify({type:'text',session_id:current,content:'Early reply'})}\n\n`);
+    return json({accepted:true,disposition:'started',generation:1,turn_id:1,provider:'fixture',provider_change_applied:true});
   }
   if(path === '/project') return json({working_dir:'/fixture',project_hash:'fixture'});
   if(path === '/config') return json({providers:[],notifications:{enabled:false}});
@@ -113,6 +125,37 @@ try {
     await page.screenshot({path:`/tmp/atomcode-session-switch-${scenario}-${width}.png`});
     await notice.getByRole('button').click();
     await notice.waitFor({state:'detached'});
+    await page.close();
+  }
+  // Opened straight on a session. With nothing running yet the stream itself
+  // starts it and sync stays on; refused for another reason, the page works on
+  // its own. Either way the history shows and a message can be written and sent.
+  for(const scenario of ['cold','http']) {
+    mode=scenario;current=original.id;
+    const page=await browser.newPage({viewport:{width:1200,height:900}});
+    await page.addInitScript(() => localStorage.setItem('atomcode.lang','en'));
+    await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=switch-occupied`);
+    await page.getByText('Persisted answer',{exact:true}).waitFor({timeout:10000});
+    await page.locator('.message-input').fill('Still here');
+    await page.waitForFunction(() => {const send=document.querySelector('.btn-send');return send && !send.disabled && !document.querySelector('.connection-status');},null,{timeout:10000});
+    assert.equal(await page.locator('.session-switch-notice').count(),scenario === 'cold' ? 0 : 1);
+    if(scenario === 'http') assert.equal(await page.locator('.session-switch-notice').innerText().then(text=>/Error:/.test(text)),false);
+    assert.equal(new URL(page.url()).searchParams.get('sync'),scenario === 'cold' ? '1' : null);
+    assert.equal(current,scenario === 'cold' ? target.id : original.id);
+    await page.close();
+  }
+  // Sent before the stream delivered its first snapshot: the message and its
+  // reply still show, once.
+  {
+    mode='early';current=original.id;
+    const page=await browser.newPage({viewport:{width:1200,height:900}});
+    await page.addInitScript(() => localStorage.setItem('atomcode.lang','en'));
+    await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=switch-original`);
+    await page.locator('.message-input').fill('Sent early');
+    await page.waitForFunction(() => {const send=document.querySelector('.btn-send');return send && !send.disabled;},null,{timeout:6000});
+    await page.locator('.message-input').press('Enter');
+    await page.getByText('Early reply',{exact:true}).waitFor({timeout:6000});
+    assert.equal(await page.locator('.messages-container').getByText('Sent early',{exact:true}).count(),1);
     await page.close();
   }
   console.log('Session rejection rollback, fork history and structured HTTP errors remain visible');

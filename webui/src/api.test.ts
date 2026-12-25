@@ -849,6 +849,13 @@ test('a queued message is acted on in the session it is queued in', async () => 
   }
 });
 
+test('a live switch with nothing running yet leaves it to the stream to start the session', async () => {
+  const api = await import('./api.ts');
+  await serving(200, '{"ok":false,"active_turn":false,"error":"session switch rejected: Unbound"}', 'application/json', async () => {
+    assert.deepEqual(await api.postLiveSwitchSession('s1'), { ok: true, activeTurn: false });
+  });
+});
+
 test('a live switch says whose stream announces it, if any does', async () => {
   const api = await import('./api.ts');
   for (const [moved, expected] of [['"left-1"', 'left-1'], ['null', undefined]] as const) {

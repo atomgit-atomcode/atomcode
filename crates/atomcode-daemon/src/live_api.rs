@@ -2702,7 +2702,13 @@ pub(crate) async fn live_message(
             &join.binding.provider_fingerprint,
             &requested_provider,
             &requested_fingerprint,
-        ) {
+        ) && !crate::native_live::runs_on(
+            &join.binding,
+            &requested_provider,
+            &requested_fingerprint,
+        )
+        .await
+        {
             let runtime_config = chat_runtime_config(
                 &config,
                 &requested_provider,

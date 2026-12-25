@@ -978,6 +978,33 @@ pub async fn reload_provider(
         .await
 }
 
+/// Whether the runtime `expected` names already runs on `provider` as `config`
+/// describes it. A mode bound to a model moves the runtime there by itself,
+/// with the effort bound to that mode; reloading the same configuration over
+/// it would throw that effort away.
+pub async fn runs_on(expected: &LiveBinding, provider: &str, fingerprint: &str) -> bool {
+    let Ok(hub) = hub_of(expected) else {
+        return false;
+    };
+    match hub.configuration(expected).await {
+        Ok(running) => holds_provider(&running, provider, fingerprint),
+        Err(_) => false,
+    }
+}
+
+fn holds_provider(
+    running: &atomcode_coding::CodingAgentConfig,
+    provider: &str,
+    fingerprint: &str,
+) -> bool {
+    running.provider_name == provider
+        && running
+            .subagent_config
+            .as_deref()
+            .and_then(|config| provider_fingerprint(config, provider).ok())
+            .is_some_and(|held| held == fingerprint)
+}
+
 pub fn provider_fingerprint(
     config: &atomcode_config::config::Config,
     provider_name: &str,
@@ -1768,6 +1795,65 @@ mod tests {
     use super::bind_after_mcp_ready;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// A mode bound to a model moves the runtime there with the bound effort,
+    /// and the next message names that model. It is already on it: reloading
+    /// put the model's own effort back and lost the one bound to the mode.
+    #[test]
+    fn a_runtime_moved_by_its_mode_is_not_reloaded_over_the_same_configuration() {
+        let mut config: atomcode_config::config::Config = toml::from_str(
+            r#"
+            default_provider = "fast"
+            [providers.fast]
+            type = "openai"
+            api_key = "k"
+            model = "fast-wire"
+            [providers.deep]
+            type = "openai"
+            api_key = "k"
+            model = "deep-wire"
+            reasoning_effort_levels = ["low", "high"]
+            "#,
+        )
+        .unwrap();
+        let telemetry = atomcode_telemetry::Telemetry::init(
+            atomcode_telemetry::config::ResolvedConfig {
+                state: atomcode_telemetry::config::TelemetryState::Disabled("test"),
+                endpoint: String::new(),
+                atomcode_dir: std::env::temp_dir(),
+            },
+            "test".into(),
+        );
+        let running = crate::kernel_runtime::coding_config_from_runtime(
+            &crate::live_api::chat_runtime_config(
+                &config,
+                "deep",
+                std::path::Path::new("/work"),
+                telemetry,
+            ),
+        );
+        let now = |config: &atomcode_config::config::Config, provider: &str| {
+            super::provider_fingerprint(config, provider).unwrap()
+        };
+
+        assert!(super::holds_provider(
+            &running,
+            "deep",
+            &now(&config, "deep")
+        ));
+        // Another model, or a configuration edited since, still reloads.
+        assert!(!super::holds_provider(
+            &running,
+            "fast",
+            &now(&config, "fast")
+        ));
+        config.providers.get_mut("deep").unwrap().api_key = Some("rotated".into());
+        assert!(!super::holds_provider(
+            &running,
+            "deep",
+            &now(&config, "deep")
+        ));
+    }
 
     /// Refused because another runtime is busy: the refusal says **which one
     /// and doing what**. "cannot replace an active live runtime" alone left an

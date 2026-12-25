@@ -1662,6 +1662,10 @@ export async function postLiveSwitchSession(
     forked_from?: string | null;
     moved_from?: string | null;
   };
+  // Nothing is running yet (a daemon just started): there is no runtime to
+  // move, and subscribing to the session starts one. To the page that is a
+  // session opened on a runtime of its own.
+  if (body.ok !== true && /^session switch rejected: Unbound$/.test(body.error ?? '')) return { ok: true, activeTurn: false };
   return {
     ok: body.ok === true,
     // Older embedded daemons flattened Busy into a nested debug string.
