@@ -782,9 +782,7 @@ async fn extra_skill_roots_and_loaded_instruction_status_survive_a_live_reload()
         "{warnings:?}"
     );
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("AGENTS.md") && w.contains("shadowed")),
+        !warnings.iter().any(|w| w.contains("AGENTS.md")),
         "{warnings:?}"
     );
     assert!(!warnings.join("\n").contains("private text"));

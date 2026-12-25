@@ -13898,11 +13898,8 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         );
     }
 
-    // 回归 #1842：/chat 每条输入都重建一个临时 CodingRuntime，每个 runtime 都
-    // 重新推导同样的启动提示（如 claude.md 被 AGENTS.md 遮蔽），并作为首批
-    // ControllerWarning 重发 —— WebUI 里每发一句话就重复展示一次「claude.md …
-    // not loaded」。修复后：同一会话内已展示过的启动提示只在首个回合出现，
-    // 指令文件状态真的变化产生的新提示仍然展示。
+    // #1842: /chat rebuilds the runtime per turn. Only genuine diagnostics
+    // should surface, once per session until the diagnostic changes.
     #[tokio::test(flavor = "current_thread")]
     async fn chat_shows_each_startup_advisory_once_per_session_until_it_changes() {
         async fn run_turn(
@@ -13978,7 +13975,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         let dir = home._dir.path().join("project");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "agents rules").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "claude rules").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md").unwrap();
         let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
         // Seed a native session so every turn continues the SAME session id.
@@ -14008,6 +14005,17 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         }
 
         let advisories = live_api::StartupAdvisories::default();
+        let normal = warnings(
+            run_turn(&home, &dir, id, "chat-advisory-normal", "normal").await,
+            &advisories,
+        )
+        .await;
+        assert!(
+            !normal.iter().any(|w| w.starts_with("[instructions]")),
+            "{normal:?}"
+        );
+
+        std::fs::write(dir.join("AGENTS.md"), "").unwrap();
         // An unpolled response can be dropped before its queued warning reaches SSE.
         drop(run_turn(&home, &dir, id, "chat-advisory-abandoned", "abandoned").await);
 
@@ -14018,9 +14026,12 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert_eq!(
-            first.iter().filter(|w| w.contains("CLAUDE.md")).count(),
+            first
+                .iter()
+                .filter(|w| w.contains("AGENTS.md") && w.contains("empty"))
+                .count(),
             1,
-            "first turn must show the claude.md advisory once: {first:?}"
+            "first response must show the empty file once: {first:?}"
         );
 
         // 第 2 条输入：同一会话，同样的提示不再重复。
@@ -14030,12 +14041,12 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert!(
-            !second.iter().any(|w| w.contains("CLAUDE.md")),
-            "second turn must not repeat the claude.md advisory: {second:?}"
+            !second.iter().any(|w| w.starts_with("[instructions]")),
+            "second turn must not repeat the advisory: {second:?}"
         );
 
-        // 指令文件状态真的变化：AGENTS.md 变空产生新提示，必须再次展示。
-        std::fs::write(dir.join("AGENTS.md"), "").unwrap();
+        // An unreadable file must still produce a new diagnostic.
+        std::fs::write(dir.join("AGENTS.md"), [0xff]).unwrap();
         let third = warnings(
             run_turn(&home, &dir, id, "chat-advisory-turn-3", "three").await,
             &advisories,
@@ -14044,7 +14055,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(
             third
                 .iter()
-                .any(|w| w.contains("AGENTS.md") && w.contains("empty")),
+                .any(|w| w.contains("AGENTS.md") && w.contains("UTF-8")),
             "a changed instruction state must surface its new advisory: {third:?}"
         );
     }

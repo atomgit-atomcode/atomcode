@@ -601,7 +601,7 @@ async fn await_chat_user_input_response(
 ///
 /// Every `/chat` request builds its own temporary `CodingRuntime`, and each
 /// runtime re-derives the same startup advisories (instruction-file states such
-/// as a `claude.md` shadowed by `AGENTS.md`, skill notices, resume notes) and
+/// as an empty `AGENTS.md`, skill notices, resume notes) and
 /// re-emits them as leading `ControllerWarning` events. Left alone the WebUI
 /// repeats them on every input. The SSE stream records the texts as it
 /// consumes them, so dropping an unpolled response leaves its warnings eligible.

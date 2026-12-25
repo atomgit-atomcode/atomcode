@@ -3573,6 +3573,16 @@ fn table_row_wrapped(line: &str, w: u16, style: Style, lead: &str) -> Option<Vec
     Some(out)
 }
 
+impl CommandSaid {
+    fn refusal_style(&self) -> Style {
+        if atomcode_capabilities::instructions::is_empty_instruction_notice(&self.text) {
+            crate::theme::fg(Role::Warning)
+        } else {
+            bad()
+        }
+    }
+}
+
 impl Content for CommandSaid {
     fn kind(&self) -> &'static str {
         "command"
@@ -3587,10 +3597,9 @@ impl Content for CommandSaid {
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
         let w = ctx.width;
         // 不 refused 的那种是"我说了一件事"(`/review 已经在后台启动…`),在对话里该读
-        // 得像一句话而不是一条会淡掉的提示:正常前景色,前头带一个圆点。refused 仍旧
-        // 是红字 —— "这是你的答复"和"这件事没做成"必须一眼分得开,那一条没动。
+        // 得像一句话而不是一条会淡掉的提示:正常前景色,前头带一个圆点。空指令文件只需提醒，读取失败仍用红字。
         let style = match self.refused {
-            true => bad(),
+            true => self.refusal_style(),
             false => Style::new(),
         };
         let lead = match self.refused {
@@ -3615,7 +3624,11 @@ impl Content for CommandSaid {
         let w = ctx.width;
         Line::styled(
             width::take_width(first_line(&self.text), w as usize),
-            if self.refused { bad() } else { muted() },
+            if self.refused {
+                self.refusal_style()
+            } else {
+                muted()
+            },
         )
     }
 }
@@ -4932,6 +4945,33 @@ mod tests {
             open.iter().any(|l| l.plain().contains("line two")),
             "the recognition is there when opened"
         );
+    }
+
+    #[test]
+    fn empty_instructions_are_yellow_but_unreadable_instructions_stay_red() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = wctx(160, false);
+        for (bytes, role) in [
+            (b" ".as_slice(), Role::Warning),
+            (b"\xff".as_slice(), Role::Error),
+        ] {
+            std::fs::write(dir.path().join("AGENTS.md"), bytes).unwrap();
+            let loaded = atomcode_capabilities::instructions::load_instructions(
+                &dir.path().join("home"),
+                dir.path(),
+            );
+            let block = CommandSaid {
+                text: loaded.warnings().pop().unwrap(),
+                refused: true,
+            };
+            let color = Some(Color::role(role));
+            assert_eq!(block.summary(&ctx).spans[0].style.fg, color);
+            assert!(block
+                .lines(&ctx)
+                .iter()
+                .flat_map(|row| &row.spans)
+                .any(|span| span.text.contains("selected instruction") && span.style.fg == color));
+        }
     }
 
     /// An address a command says is a link on every row it wraps onto.
