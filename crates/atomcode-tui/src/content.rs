@@ -4991,7 +4991,7 @@ mod tests {
             .iter()
             .position(|row| row.contains("Ctrl+R"))
             .unwrap_or_else(|| panic!("{rows:#?}"));
-        let column = width::str_width(&rows[first][..rows[first].find("搜索").unwrap()]);
+        let column = width::str_width(rows[first].split_once("搜索").unwrap().0);
         let continued: Vec<&String> = rows[first + 1..]
             .iter()
             .take_while(|row| !row.contains("Up / Down"))

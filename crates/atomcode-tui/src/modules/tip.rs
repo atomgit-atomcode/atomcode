@@ -369,6 +369,20 @@ impl View for Tip {
     fn height(_state: &State, _moment: &crate::moment::Moment, _width: u16) -> Height {
         Height::Hug(1)
     }
+
+    /// A goal's running time and the countdown to a retry are drawn in seconds;
+    /// a few looks a second keep them from skipping one.
+    fn tick(_: &State, moment: &crate::moment::Moment) -> Option<std::time::Duration> {
+        moment
+            .autonomy
+            .as_ref()
+            .is_some_and(|running| {
+                running.recovering
+                    || running.waiting_for_quota
+                    || (running.kind == "goal" && running.paused.is_none())
+            })
+            .then_some(std::time::Duration::from_millis(250))
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +406,43 @@ mod tests {
             .iter()
             .map(|l| l.plain())
             .collect()
+    }
+
+    #[test]
+    fn only_a_clock_that_runs_asks_for_frames() {
+        let tick = |running: Option<atomcode_host_api::Running>| {
+            let moment = Moment {
+                autonomy: running,
+                ..Moment::default()
+            };
+            <Tip as View>::tick(&State, &moment).is_some()
+        };
+        let goal = |edit: fn(&mut atomcode_host_api::Running)| {
+            let mut running = atomcode_host_api::Running {
+                usage: None,
+                recovering: false,
+                waiting_for_quota: false,
+                retry_in_secs: None,
+                goal_stage: None,
+                goal_detail: None,
+                kind: "goal".into(),
+                what: "objective".into(),
+                round: 1,
+                of: None,
+                elapsed_secs: 1,
+                paused: None,
+            };
+            edit(&mut running);
+            Some(running)
+        };
+        assert!(!tick(None));
+        assert!(tick(goal(|_| {})));
+        assert!(tick(goal(|g| g.recovering = true)));
+        assert!(!tick(goal(|g| g.paused = Some(Default::default()))));
+        assert!(tick(goal(|g| {
+            g.kind = "loop".into();
+            g.waiting_for_quota = true;
+        })));
     }
 
     #[test]

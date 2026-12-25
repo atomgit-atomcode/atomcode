@@ -178,6 +178,39 @@ jobs:
       - name: Cargo.lock has no private dependencies
         run: bash gates/cargo-lock.sh
 
+  source-gates:
+    name: layering + product dir + TUI source gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # BLOCKING. These read source text and manifests only — no toolchain, about
+      # a second each. The TUI gates that need cargo stay in `gates/tui.sh`.
+      # Each `.spec.sh` is that gate's negative control: it proves the gate can
+      # still fail, so a gate that silently stopped matching turns red here.
+      - name: Crate layering
+        run: bash gates/layers.sh
+
+      - name: Product directory name
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/product-dir.spec.sh
+          bash gates/product-dir.sh
+
+      - name: TUI layering
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/tui-layers.spec.sh
+          bash gates/tui-layers.sh
+
+      - name: TUI i18n
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/tui-i18n.spec.sh
+          bash gates/tui-i18n.sh
+
   lint:
     name: fmt (blocking) + clippy (report only)
     runs-on: ubuntu-latest

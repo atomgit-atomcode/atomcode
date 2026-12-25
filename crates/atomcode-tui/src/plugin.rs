@@ -1196,7 +1196,7 @@ fn same_mention_after_edit(previous: &str, current: &str) -> bool {
         .find_map(|((index, left), right)| (left != right).then_some(index))
         .unwrap_or(shorter.len());
     let edit_len = longer.len() - shorter.len();
-    longer.get(edit_start + edit_len..) == Some(&shorter[edit_start..])
+    longer.get(edit_start + edit_len..) == shorter.get(edit_start..)
 }
 
 /// What follows a leading skill marker while a skill is being named.
@@ -1407,6 +1407,10 @@ async fn answer_prompts(
         }
     }
 }
+
+/// How often a screen on which nothing moves is still looked at: the mouse mode
+/// said again, the branch and the date read, the allowance asked for when due.
+pub const IDLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The least time between two questions about the allowance.
 ///
@@ -2905,11 +2909,15 @@ impl UserInterface for Tui {
                 .is_some();
             edge_due = held.then(|| edge_due.unwrap_or(now + EDGE_SCROLL_EVERY));
             let edge = edge_due.map(|due| due.saturating_duration_since(now));
-            let tick = self.host.modules.tick();
-            let mut timer = match (tick, edge) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let mut timer = self.next_look();
+            if !opening_notices.is_empty() || !opening_events.is_empty() {
+                // Held back for up to `OPENING_NOTICE_WAIT`, which only a wake
+                // finds has passed.
+                timer = timer.min(crate::module::SPINNER_FRAME);
+            }
+            if let Some(left) = edge {
+                timer = timer.min(left);
+            }
             if let Some(until) = self
                 .host
                 .moment
@@ -2918,18 +2926,18 @@ impl UserInterface for Tui {
                 .scrollbar_until
             {
                 let left = until.saturating_duration_since(now);
-                timer = Some(timer.map_or(left, |t| t.min(left)));
+                timer = timer.min(left);
             }
             let clipboard_due = {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 let panel = m
                     .festive_since
                     .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)));
                 for left in [m.next_welcome_frame(), panel].into_iter().flatten() {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 // Terminal.app and iTerm2 can keep focus throughout a screenshot
                 // and send nothing on Cmd+V. Check metadata on the existing
@@ -2945,23 +2953,23 @@ impl UserInterface for Tui {
                 self.look_at_clipboard(false);
             }
             if self.host.mcp_needs_poll() {
-                let every = std::time::Duration::from_secs(1);
-                timer = Some(timer.map_or(every, |t| t.min(every)));
+                timer = timer.min(std::time::Duration::from_secs(1));
             }
             let woke = match replay.pop_front() {
                 Some(again) => again,
                 // Due already: the queue kept the loop busy past the beat.
                 None if edge.is_some_and(|left| left.is_zero()) => Wake::EdgeScroll,
-                None => match timer {
-                    Some(every) => match tokio::time::timeout(every, wake.recv()).await {
-                        Ok(Some(w)) => w,
-                        Ok(None) => Wake::Closed,
-                        Err(_) if edge == Some(every) => Wake::EdgeScroll,
-                        Err(_) => Wake::Tick,
-                    },
-                    None => wake.recv().await.unwrap_or(Wake::Closed),
+                None => match tokio::time::timeout(timer, wake.recv()).await {
+                    Ok(Some(w)) => w,
+                    Ok(None) => Wake::Closed,
+                    Err(_) if edge == Some(timer) => Wake::EdgeScroll,
+                    Err(_) => Wake::Tick,
                 },
             };
+            // What woke the loop happened now, and the last frame may be a whole
+            // `IDLE_LOOK` old: a notice said at that frame's reading would leave
+            // that much too soon.
+            clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
             let (woke, input_approval, input_receipt) = match woke {
                 Wake::InputOverApproval(input, receipt) => {
                     let approval =
@@ -3524,9 +3532,6 @@ impl UserInterface for Tui {
                 // history — in the alternate screen that history is the shell's,
                 // so a wheel the terminal keeps would scroll the wrong thing.
                 Wake::Input(Input::Mouse(click, x, y)) => {
-                    if matches!(click, Click::Press | Click::Release) {
-                        clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
-                    }
                     // A shift-press is a press in everything but what it does
                     // to a held selection, which is decided where a press
                     // becomes a selection gesture (below).
@@ -6746,18 +6751,18 @@ impl Tui {
             let head = std::mem::take(&mut m.handed_back_head);
             // Whole lines only: a draft that merely begins with the same words
             // is the person's own, not what was handed back.
-            let still_there = !head.is_empty()
-                && m.input
-                    .strip_prefix(head.as_str())
-                    .is_some_and(|after| after.is_empty() || after.starts_with('\n'));
-            let (head, rest) = if still_there {
-                let rest = m.input[head.len()..]
-                    .strip_prefix('\n')
-                    .unwrap_or_default()
-                    .to_string();
-                (format!("{head}\n{restored}"), rest)
-            } else {
-                (restored, m.input.clone())
+            let still_there = m
+                .input
+                .strip_prefix(head.as_str())
+                .filter(|_| !head.is_empty())
+                .and_then(|after| match after {
+                    "" => Some(""),
+                    _ => after.strip_prefix('\n'),
+                })
+                .map(str::to_string);
+            let (head, rest) = match still_there {
+                Some(rest) => (format!("{head}\n{restored}"), rest),
+                None => (restored, m.input.clone()),
             };
             m.input = if rest.is_empty() {
                 head.clone()
@@ -7510,6 +7515,25 @@ impl Tui {
                 repaint.now();
             }
         });
+    }
+
+    /// How long the loop may sleep before it draws again by itself: a frame while
+    /// something moves, until a notice runs out, or [`IDLE_LOOK`].
+    fn next_look(&self) -> std::time::Duration {
+        let m = self.host.moment.read().expect("moment poisoned");
+        let notice = m
+            .notice
+            .as_ref()
+            .filter(|notice| notice.is_live(m.now))
+            .map(|notice| std::time::Duration::from_millis(notice.until.0.saturating_sub(m.now.0)));
+        [
+            self.host.modules.tick(&m),
+            self.host.overlays.current().and_then(|up| up.tick()),
+            notice,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(IDLE_LOOK, std::time::Duration::min)
     }
 
     /// The idle beat: the account may have refreshed mid-window while nobody
@@ -10070,8 +10094,10 @@ impl Tui {
                 // Continuation works even when the terminal cannot distinguish
                 // modified Enter keys. Only the slash immediately before the
                 // caret is consumed; text after the caret stays in place.
-                let at = m.caret.min(m.input.len());
-                if m.input[..at].ends_with('\\') {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let continued = m.input[..at].ends_with('\\');
+                if continued {
                     m.input.replace_range(at - 1..at, "\n");
                     m.caret = at;
                     m.history_at = None;
@@ -10245,7 +10271,7 @@ impl Tui {
                 return false;
             }
             Action::Insert(c) => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 if c == '!' && m.input.is_empty() {
                     m.input.push_str("! ");
                     m.caret = m.input.len();
@@ -10287,7 +10313,7 @@ impl Tui {
                     // The character the caret is ON, which is the one after it in
                     // byte order. Walk to the next boundary rather than assuming
                     // one byte: a `中` is three.
-                    let at = m.caret.min(m.input.len());
+                    let at = crate::text::snap(&m.input, m.caret);
                     if at < m.input.len() {
                         let mut end = at + 1;
                         while end < m.input.len() && !m.input.is_char_boundary(end) {
@@ -10299,7 +10325,8 @@ impl Tui {
                 }
             }
             Action::DeleteToEnd => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let end = m.input[at..].find('\n').map_or(m.input.len(), |n| {
                     if n == 0 {
                         at + 1
@@ -10311,7 +10338,8 @@ impl Tui {
                 m.caret = at;
             }
             Action::DeleteToStart => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let start = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
                 m.input.replace_range(start..at, "");
                 m.caret = start;
@@ -10364,7 +10392,7 @@ impl Tui {
                 return false;
             }
             Action::DeleteWord => {
-                let caret = m.caret;
+                let caret = crate::text::snap(&m.input, m.caret);
                 let from = crate::text::step_word(&m.input, caret, false);
                 // With the caret inside an `[Image #N]`, the whole marker goes:
                 // stopping at the caret would leave its `7]` tail as text.
@@ -10435,11 +10463,17 @@ impl Tui {
                     m.caret = at;
                 }
             }
-            Action::CaretHome => m.caret = m.input[..m.caret].rfind('\n').map_or(0, |n| n + 1),
+            Action::CaretHome => {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let line = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
+                m.caret = line;
+            }
             Action::CaretEnd => {
-                m.caret += m.input[m.caret..]
-                    .find('\n')
-                    .unwrap_or(m.input.len() - m.caret)
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let end = m.input[at..].find('\n').map_or(m.input.len(), |n| at + n);
+                m.caret = end;
             }
 
             // Inside the text they move the caret; at its edge they hand over
@@ -11423,7 +11457,7 @@ impl Tui {
                 return false;
             }
             Action::Newline => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 m.input.insert(at, '\n');
                 m.caret = at + 1;
                 m.history_at = None;
@@ -11774,7 +11808,7 @@ impl Tui {
             *record = record.take().and_then(|(declined_at, mut previous)| {
                 let (at, end) =
                     atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)?;
-                let current = &m.input[at..end];
+                let current = m.input.get(at..end)?;
                 if at != declined_at || !same_mention_after_edit(&previous, current) {
                     return None;
                 }
@@ -12171,7 +12205,7 @@ impl Tui {
             .lock()
             .expect("mention declined poisoned") =
             atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)
-                .map(|(at, end)| (at, m.input[at..end].to_string()));
+                .and_then(|(at, end)| Some((at, m.input.get(at..end)?.to_string())));
     }
 
     /// Put a path picked from the `@` menu on the line, in place of the `@…`
@@ -18151,8 +18185,8 @@ mod link_click_tests {
                 .position(|line| line.plain().contains(t(message).as_ref()))
                 .unwrap();
             let text = live.lines[row].plain();
-            let shortcut = text.find("Ctrl+O").unwrap();
-            let x = live.rect.x + crate::width::str_width(&text[..shortcut]) as u16;
+            let (before, _) = text.split_once("Ctrl+O").unwrap();
+            let x = live.rect.x + crate::width::str_width(before) as u16;
             let y = live.rect.y + row as u16;
             assert!(!host.reasoning_toggle_at(live.rect.right() - 1, y));
             assert!(host.reasoning_toggle_at(x, y));
@@ -19349,9 +19383,9 @@ mod paste_habit_tests {
             .unwrap()
             .0;
         assert!(start > 0);
-        let end = start + text[start..].chars().next().unwrap().len_utf8();
+        let end = crate::text::step_caret(&text, start, true);
         tui.act(Action::CaretHome, &tui.client);
-        for _ in text[..end].chars() {
+        for _ in text.get(..end).unwrap().chars() {
             tui.act(Action::CaretRight, &tui.client);
         }
         assert_eq!(host.moment.read().unwrap().caret, end);

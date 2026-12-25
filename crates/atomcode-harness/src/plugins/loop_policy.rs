@@ -1164,21 +1164,7 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         }
         if result.decision.is_none() {
             if let Some(reason) = result.diagnostic {
-                let bytes = session
-                    .derive_messages()
-                    .iter()
-                    .map(Message::compaction_size)
-                    .sum();
-                super::recovery::notice(
-                    &self.ctx,
-                    crate::session::NoticeKind::CompactionDegraded,
-                    atomcode_config::i18n::format_compaction_diagnostic(
-                        reason.code(),
-                        bytes,
-                        bytes,
-                        false,
-                    ),
-                );
+                degraded_notice(&self.ctx, &session, reason);
             }
         }
         if let Some(decision) = result.decision {
@@ -1298,6 +1284,24 @@ impl CompactBeforeRequest {
         // history came back heavy, so the prompt's word stands instead of silence.
         super::recovery::hint(&self.ctx, session.id(), detail);
     }
+}
+
+/// Say that a summary could not be written and the history stands as it was.
+pub(crate) fn degraded_notice(
+    ctx: &Context,
+    session: &crate::session::SessionLog,
+    reason: atomcode_kernel::message::CompactionDiagnostic,
+) {
+    let bytes = session
+        .derive_messages()
+        .iter()
+        .map(Message::compaction_size)
+        .sum();
+    super::recovery::notice(
+        ctx,
+        crate::session::NoticeKind::CompactionDegraded,
+        atomcode_config::i18n::format_compaction_diagnostic(reason.code(), bytes, bytes, false),
+    );
 }
 
 /// The request carries what the log now says, and nothing else: the system

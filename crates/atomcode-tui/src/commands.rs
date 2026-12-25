@@ -1767,9 +1767,14 @@ impl CommandSet for SessionCommands {
                     return Outcome::Refused("/patch <file.patch>".into());
                 }
                 let typed = args.trim();
-                let typed = if typed.starts_with('"') || typed.starts_with('\'') {
-                    let quote = typed.chars().next().unwrap_or('"');
-                    match typed[1..].strip_suffix(quote) {
+                let quote = ['"', '\'']
+                    .into_iter()
+                    .find(|quote| typed.starts_with(*quote));
+                let typed = if let Some(quote) = quote {
+                    match typed
+                        .strip_prefix(quote)
+                        .and_then(|rest| rest.strip_suffix(quote))
+                    {
                         Some(path) => path,
                         None => return Outcome::Refused("/patch <file.patch>".into()),
                     }
@@ -3205,7 +3210,10 @@ impl CommandSet for SessionCommands {
                     "enable" => BrowserAction::Enable,
                     "disable" => BrowserAction::Disable,
                     raw if raw.starts_with("enable --origin-policy-file ") => {
-                        let path = raw["enable --origin-policy-file ".len()..].trim();
+                        let path = raw
+                            .strip_prefix("enable --origin-policy-file ")
+                            .unwrap_or_default()
+                            .trim();
                         if path.is_empty() || path.chars().any(char::is_control) {
                             return Outcome::Refused(t(Msg::BrowserHelp).into_owned());
                         }
@@ -4854,12 +4862,12 @@ mod tests {
                 "the name column ends inside a char: {row:?}"
             );
             assert!(
-                row[..width + 7].is_ascii(),
+                row.get(..width + 7).is_some_and(str::is_ascii),
                 "the name column is ASCII-aligned: {row:?}"
             );
             assert_eq!(
-                &row[width + 5..width + 7],
-                "  ",
+                row.get(width + 5..width + 7),
+                Some("  "),
                 "the description starts two spaces right of the widest name: {row:?}"
             );
         }

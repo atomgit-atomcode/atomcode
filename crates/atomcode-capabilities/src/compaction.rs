@@ -169,6 +169,14 @@ const AGGRESSIVE_STUB_MIN: usize = 160;
 /// truncation idempotent (a re-run skips an already-truncated message).
 const TRUNCATE_MARKER: &str = "\n[truncated: showing ";
 
+/// Room for the marker sentence inside a truncated tool result's share.
+const TRUNCATE_NOTE_RESERVE: usize = 160;
+/// The smallest share worth truncating an unanswered tool result to.
+const MIN_TRUNCATED_RESULT_BYTES: usize = 1_000;
+/// What a written summary is assumed to cost when judging whether the kept
+/// messages fit beside it.
+const SUMMARY_ALLOWANCE_TOKENS: u64 = 2_000;
+
 /// Utilization high-water mark at which the AUTO task-boundary trigger escalates
 /// from the cache-friendly stub-only policy to a real drain+summarize (the same
 /// plan as a manual `/compact`). Below it, Auto only folds old tool results — cheap
@@ -256,7 +264,8 @@ const SUMMARY_SYSTEM_PROMPT: &str =
 /// Wraps [`StubCompaction`] with a hard-OVERFLOW escalation ladder. `Auto`/`Manual`
 /// delegate to the inner gentle policy verbatim (normal path unchanged). `Overflow`
 /// escalates by `attempt`: 0 = aggressive stub, 1 = hard-truncate oversized messages,
-/// 2 = drain old turns into one LLM summary (plain drain when `summary_provider` is None).
+/// 2 = drain old turns into one LLM summary (plain drain when `summary_provider` is None),
+/// 3 = the same, also folding the tool results the model has not answered yet.
 ///
 /// The overflow ladder runs on preflight pressure or a provider rejection.
 /// Only unusable summary content permits a lossy, model-free fold.
@@ -288,7 +297,9 @@ impl OverflowCompaction {
     }
 
     /// Exclusive budget for the projected history, after the caller reserves
-    /// its system prefix, completion and estimation margin.
+    /// its system prefix, completion and estimation margin. On an `Auto` ask it
+    /// also says the request about to go out does not fit it, so a summary is
+    /// due whatever the utilization.
     pub fn with_overflow_budget(mut self, limit: Option<u32>, replay_reasoning: bool) -> Self {
         self.history_limit = limit;
         self.replay_reasoning = replay_reasoning;
@@ -308,8 +319,26 @@ impl OverflowCompaction {
             .map_or(ratio, |limit| ratio.min(u64::from(limit)))
     }
 
+    /// Whether a request already past the input line is worth a summary: the
+    /// span it folds must be at least a quarter of the request. A large output
+    /// reserve or fixed overhead can leave less than that to fold, and a summary
+    /// would then be due again within a step or two; folding old tool output is
+    /// the better answer there.
+    fn line_drain_worth(&self, view: &CompactionView<'_>) -> bool {
+        let floor = view.sacred_floor;
+        let drain_to =
+            recent_keep_boundary_splitting(view.messages, self.recent_budget(view), floor);
+        let shed: u64 = view.messages[floor..drain_to.max(floor)]
+            .iter()
+            .map(|m| u64::from(m.estimate_wire_tokens(self.replay_reasoning)))
+            .sum();
+        shed.saturating_mul(4) >= u64::from(view.used_tokens)
+    }
+
     fn auto_due(&self, view: &CompactionView<'_>) -> bool {
-        (view.utilization >= AUTO_DRAIN_UTILIZATION
+        let past_line = self.history_limit.is_some() && self.line_drain_worth(view);
+        (past_line
+            || view.utilization >= AUTO_DRAIN_UTILIZATION
             || self
                 .auto_token_limit
                 .is_some_and(|limit| view.used_tokens >= limit))
@@ -357,6 +386,50 @@ impl OverflowCompaction {
                 continue; // already stubbed: a second pass stays a no-op
             }
             out.push((i, build_compact_stub(tool, &m.text, !m.is_error)));
+        }
+        out
+    }
+
+    /// Cut the tool results the model has not answered yet so that together they
+    /// stay within `budget_tokens`: the largest are cut, to an equal share. Keeps
+    /// the head and the tail of each. A result already inside its share, or
+    /// already a stub, is left alone, so a second pass is a no-op.
+    fn truncate_unseen_rewrites(
+        msgs: &[Message],
+        from: usize,
+        budget_tokens: usize,
+    ) -> Vec<(usize, String)> {
+        let mut sizes: Vec<(usize, usize)> = msgs
+            .iter()
+            .enumerate()
+            .skip(from.max(unseen_from(msgs)))
+            .filter(|(_, m)| m.role == Role::Tool && !text_is_compact_stub(&m.text))
+            .map(|(i, m)| (i, m.text.len()))
+            .collect();
+        sizes.sort_by_key(|&(_, len)| len);
+        let mut room = budget_tokens.saturating_mul(4);
+        let mut out = Vec::new();
+        for (position, &(i, len)) in sizes.iter().enumerate() {
+            let share = room / (sizes.len() - position);
+            room -= len.min(share);
+            // Below this a cut says less than the stub a later rung writes.
+            if len <= share || share < MIN_TRUNCATED_RESULT_BYTES {
+                continue;
+            }
+            let text = &msgs[i].text;
+            let keep = share - TRUNCATE_NOTE_RESERVE;
+            let head = text.floor_char_boundary(keep * 2 / 3);
+            let tail = text.ceil_char_boundary(len - keep / 3);
+            out.push((
+                i,
+                format!(
+                    "{}{TRUNCATE_MARKER}the first {head} and last {} of {len} bytes; ask for \
+                     the omitted part in smaller pieces]\n{}",
+                    &text[..head],
+                    len - tail,
+                    &text[tail..]
+                ),
+            ));
         }
         out
     }
@@ -435,6 +508,7 @@ impl OverflowCompaction {
         let last = latest.or_else(|| msgs.iter().rposition(|m| m.role != Role::Tool))?;
         let first = initial_boundary.min(last);
         let prefix = estimate(&msgs[..floor]);
+        let unseen = unseen_from(msgs);
         if first <= floor || prefix >= limit {
             return None;
         }
@@ -451,7 +525,7 @@ impl OverflowCompaction {
             .map(|budget| deterministic_span_summary(&msgs[floor..boundary], budget));
             for tier in 0..4 {
                 let rewrites = match tier {
-                    0 => Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), boundary),
+                    0 => Self::aggressive_stub_rewrites(msgs, boundary, unseen, boundary),
                     1 => Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), usize::MAX),
                     2 => deep_truncate_tool_rewrites(msgs, boundary, 240),
                     _ => deep_truncate_tool_rewrites(msgs, boundary, 32),
@@ -497,6 +571,43 @@ impl OverflowCompaction {
         None
     }
 
+    /// What unanswered tool results may keep between them once they are the
+    /// thing that does not fit: the recent budget, and never more than half of
+    /// the history's own room.
+    fn unseen_budget(&self, ctx_window: u32) -> usize {
+        let recent = match ctx_window {
+            0 => MIN_RECENT_KEEP_TOKENS,
+            window => recent_keep_budget(window),
+        };
+        self.history_limit
+            .map_or(recent, |limit| recent.min(limit as usize / 2))
+    }
+
+    /// Whether the head, a summary and the kept span with `rewrites` applied are
+    /// estimated to fit the history budget. True when there is no budget to ask.
+    fn fits_beside_summary(
+        &self,
+        msgs: &[Message],
+        floor: usize,
+        drain_to: usize,
+        rewrites: &[(usize, String)],
+    ) -> bool {
+        let Some(limit) = self.history_limit else {
+            return true;
+        };
+        let size = |m: &Message| u64::from(m.estimate_wire_tokens(self.replay_reasoning));
+        let mut kept: u64 = msgs[..floor]
+            .iter()
+            .chain(&msgs[drain_to..])
+            .map(size)
+            .sum();
+        for (index, text) in rewrites {
+            kept = kept.saturating_sub(size(&msgs[*index]))
+                + size(&Message::tool_result("", text, false));
+        }
+        kept + SUMMARY_ALLOWANCE_TOKENS < u64::from(limit)
+    }
+
     async fn overflow_plan(&self, view: &CompactionView<'_>, attempt: u8) -> CompactionPlan {
         let msgs = view.messages;
         let floor = view.sacred_floor;
@@ -504,9 +615,13 @@ impl OverflowCompaction {
             0 => {
                 // Exempt RECENT reads (within the recent-keep span) from the aggressive
                 // stub so the model keeps the files it just read; older reads still stub.
+                // Results the model has not answered yet are what it asked for next:
+                // folding them makes it ask again. They are left whole here and only
+                // cut on the next rung, when they do not fit by themselves.
+                let unseen = unseen_from(msgs);
                 let read_exempt_from = recent_keep_boundary(msgs, self.recent_budget(view), floor);
                 let mut rewrites =
-                    Self::aggressive_stub_rewrites(msgs, floor, msgs.len(), read_exempt_from);
+                    Self::aggressive_stub_rewrites(msgs, floor, unseen, read_exempt_from);
                 if rewrites.is_empty() {
                     // The exemption left nothing to shed: the recent reads ARE the only
                     // thing over the line (a one-turn session whose whole content is what
@@ -514,7 +629,7 @@ impl OverflowCompaction {
                     // of). Stub them rather than strand the turn — a stubbed read is
                     // something the model can re-read, a failed request is not. When
                     // anything else can shed, the exemption above still holds.
-                    rewrites = Self::aggressive_stub_rewrites(msgs, floor, msgs.len(), usize::MAX);
+                    rewrites = Self::aggressive_stub_rewrites(msgs, floor, unseen, usize::MAX);
                 }
                 if rewrites.is_empty() {
                     return CompactionPlan::noop();
@@ -531,8 +646,18 @@ impl OverflowCompaction {
             1 => {
                 // ~2 chars/token lower bound; min floor so tiny windows don't over-truncate.
                 let budget = (view.ctx_window as usize).saturating_mul(2).max(8_000);
-                let rewrites =
-                    Self::truncate_rewrites(msgs, floor, budget, self.summary_provider.is_some());
+                let mut rewrites = Self::truncate_unseen_rewrites(
+                    msgs,
+                    floor,
+                    self.unseen_budget(view.ctx_window),
+                );
+                let cut: std::collections::HashSet<usize> =
+                    rewrites.iter().map(|(i, _)| *i).collect();
+                rewrites.extend(
+                    Self::truncate_rewrites(msgs, floor, budget, self.summary_provider.is_some())
+                        .into_iter()
+                        .filter(|(i, _)| !cut.contains(i)),
+                );
                 if rewrites.is_empty() {
                     return CompactionPlan::noop();
                 }
@@ -555,28 +680,41 @@ impl OverflowCompaction {
                 // overflow → the doomed request fires anyway.
                 let drain_to =
                     recent_keep_boundary_splitting(msgs, self.recent_budget(view), floor);
+                // Nothing to summarize: folding every result, unanswered ones
+                // included, is all that is left before the turn fails.
+                let last_resort = || CompactionPlan {
+                    rewrites: Self::aggressive_stub_rewrites(msgs, floor, msgs.len(), usize::MAX),
+                    ..CompactionPlan::noop()
+                };
                 if drain_to <= floor {
-                    return CompactionPlan::noop(); // nothing older than the kept window
+                    return last_resort();
                 }
                 // Kept span `[drain_to, len)` IS the recent-keep window, so every read in
                 // it is recent → exempt (pass `drain_to` as the boundary). Non-read tools
                 // in the kept span still stub to reclaim more.
-                let rewrites = Self::aggressive_stub_rewrites(msgs, drain_to, msgs.len(), drain_to);
                 if !span_has_non_anchor(&msgs[floor..drain_to]) {
-                    // Only a prior anchor is drainable — don't re-drain/summarize it; still
-                    // apply the aggressive stub rewrites to the kept span.
-                    if rewrites.is_empty() {
-                        return CompactionPlan::noop();
-                    }
-                    return CompactionPlan {
-                        diagnostic: None,
-                        drain_from: 0,
-                        drain_to: 0,
-                        summary: None,
-                        rewrites,
-                        resume_note: None,
-                    };
+                    // Only a prior anchor is drainable — don't re-drain/summarize it.
+                    return last_resort();
                 }
+                let everything =
+                    || Self::aggressive_stub_rewrites(msgs, drain_to, msgs.len(), usize::MAX);
+                let rewrites = match attempt {
+                    2 => {
+                        let kept = Self::aggressive_stub_rewrites(
+                            msgs,
+                            drain_to,
+                            unseen_from(msgs),
+                            drain_to,
+                        );
+                        if self.fits_beside_summary(msgs, floor, drain_to, &kept) {
+                            kept
+                        } else {
+                            everything()
+                        }
+                    }
+                    // The provider refused twice what was estimated to fit.
+                    _ => everything(),
+                };
                 // Only fold unusable summary content if the fallback fits.
                 // Otherwise keep the dialogue and any tool-only savings.
                 let summary = match self
@@ -611,13 +749,16 @@ impl OverflowCompaction {
                             http_status = error.http_status(),
                             "overflow summary unavailable; retaining conversation history"
                         );
+                        // The dialogue stays, so the kept span gives up what it can.
+                        let unsummarized = everything();
                         return CompactionPlan {
                             diagnostic: Some(error.diagnostic()),
                             drain_from: 0,
                             drain_to: 0,
                             summary: None,
-                            resume_note: (!rewrites.is_empty()).then(|| error.note().to_owned()),
-                            rewrites,
+                            resume_note: (!unsummarized.is_empty())
+                                .then(|| error.note().to_owned()),
+                            rewrites: unsummarized,
                         };
                     }
                 };
@@ -2237,8 +2378,12 @@ fn auto_drain_would_help(view: &CompactionView<'_>, recent_budget: usize, mark: 
 /// `msgs[..boundary]` is drained+summarized; `msgs[boundary..]` is kept verbatim.
 /// Clamped to `>= floor`, so a big
 /// context window retains proportionally more recent history (see
-/// `recent_keep_budget`); a single turn larger than the budget degrades to
-/// keeping just that active turn.
+/// `recent_keep_budget`); an active turn larger than the budget degrades to
+/// keeping just that turn.
+///
+/// The one turn split is the older one that no longer fits whole: its most recent
+/// messages fill what is left of the budget. Dropping it entirely left a short
+/// "continue" after a long turn with nothing of the work it continues.
 fn recent_keep_boundary(msgs: &[Message], keep_budget_tokens: usize, floor: usize) -> usize {
     let starts: Vec<usize> = msgs
         .iter()
@@ -2269,7 +2414,57 @@ fn recent_keep_boundary(msgs: &[Message], keep_budget_tokens: usize, floor: usiz
         kept += turn_tokens;
         boundary = s;
     }
-    boundary.max(floor)
+    let boundary = boundary.max(floor);
+    let previous = starts
+        .iter()
+        .rev()
+        .find(|&&s| s < boundary)
+        .map_or(floor, |&s| s.max(floor));
+    recent_tail_of_turn(
+        msgs,
+        previous..boundary,
+        keep_budget_tokens.saturating_sub(kept),
+    )
+}
+
+/// Where the most recent part of an older turn starts that fits `budget_tokens`;
+/// its end when no part does. Never starts on a tool result, whose call would be
+/// gone. A turn that fits whole and was never summarized is left out: that is the
+/// first turn's answer, all a hand-asked compaction of a short session can fold.
+fn recent_tail_of_turn(
+    msgs: &[Message],
+    turn: std::ops::Range<usize>,
+    budget_tokens: usize,
+) -> usize {
+    let end = turn.end;
+    let oldest = msgs[turn.clone()]
+        .iter()
+        .rposition(is_anchor_message)
+        .map(|i| turn.start + i + 1);
+    let mut start = end;
+    let mut kept = 0usize;
+    for i in (oldest.unwrap_or(turn.start)..end).rev() {
+        kept += msgs[i].estimate_tokens() as usize;
+        if kept > budget_tokens {
+            break;
+        }
+        start = i;
+    }
+    if start == turn.start && oldest.is_none() {
+        return end;
+    }
+    while start < end && msgs[start].role == Role::Tool {
+        start += 1;
+    }
+    start
+}
+
+/// The first message after the model's last one. Tool results from here on have
+/// not been answered yet.
+fn unseen_from(msgs: &[Message]) -> usize {
+    msgs.iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(msgs.len(), |i| i + 1)
 }
 
 /// Like [`recent_keep_boundary`], but when the ACTIVE turn ALONE still exceeds
@@ -2841,6 +3036,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overflow_keeps_results_the_model_has_not_answered() {
+        // Folding what was just fetched makes the model fetch it again: whatever
+        // the tool, only results from before its last message fold on tier 0.
+        for tool in ["bash", "read_file"] {
+            let mut conv = Conversation::new();
+            conv.messages = vec![
+                Message::system("persona"),
+                Message::user("u1"),
+                asst_call("t1", tool),
+                Message::tool_result("t1", big("seen"), false),
+                asst_call("t2", tool).also(asst_call("t3", tool)),
+                Message::tool_result("t2", big("new one"), false),
+                Message::tool_result("t3", big("new two"), false),
+            ];
+            let floor = conv.sacred_floor();
+            let before = conv.messages.clone();
+            let plan = OverflowCompaction::new(StubCompaction::default(), None)
+                .plan(&overflow_view(&conv.messages, floor, 0, 8000))
+                .await;
+            assert!(conv.apply_plan(plan, floor).committed);
+            assert!(text_is_compact_stub(&conv.messages[3].text), "{tool}");
+            assert_eq!(conv.messages[5..], before[5..], "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_cuts_an_unanswered_result_only_when_it_cannot_fit() {
+        // One result larger than the room for it: head and tail survive the
+        // truncating rung, the small result beside it is untouched.
+        let mut conv = Conversation::new();
+        conv.messages = vec![
+            Message::system("persona"),
+            Message::user("u1"),
+            asst_call("t1", "bash").also(asst_call("t2", "bash")),
+            Message::tool_result(
+                "t1",
+                format!("HEAD{}尾巴TAIL", "中文".repeat(20_000)),
+                false,
+            ),
+            Message::tool_result("t2", "small".repeat(100), false),
+        ];
+        let floor = conv.sacred_floor();
+        let strategy = OverflowCompaction::new(StubCompaction::default(), None)
+            .with_overflow_budget(Some(20_000), true);
+        let first = strategy
+            .plan(&overflow_view(&conv.messages, floor, 0, 64_000))
+            .await;
+        assert!(first.rewrites.is_empty(), "nothing seen to fold");
+        let small = conv.messages[4].clone();
+        let plan = strategy
+            .plan(&overflow_view(&conv.messages, floor, 1, 64_000))
+            .await;
+        assert!(conv.apply_plan(plan, floor).committed);
+        let cut = &conv.messages[3];
+        assert!(cut.text.starts_with("HEAD") && cut.text.ends_with("尾巴TAIL"));
+        assert!(cut.text.contains(TRUNCATE_MARKER));
+        assert!(cut.estimate_tokens() <= 10_000, "{}", cut.estimate_tokens());
+        assert!(cut.estimate_tokens() > 5_000, "keeps what fits");
+        assert_eq!(conv.messages[4], small);
+        let again = strategy
+            .plan(&overflow_view(&conv.messages, floor, 1, 64_000))
+            .await;
+        assert!(again.rewrites.is_empty(), "a second pass is a no-op");
+        // A provider that refused every rung: the last one folds it rather than
+        // failing the turn.
+        let last = strategy
+            .plan(&overflow_view(&conv.messages, floor, 3, 64_000))
+            .await;
+        assert!(conv.apply_plan(last, floor).committed);
+        assert!(text_is_compact_stub(&conv.messages[3].text));
+    }
+
+    #[test]
+    fn a_short_turn_after_a_long_one_keeps_the_end_of_the_long_one() {
+        let mut msgs = vec![Message::system("persona"), Message::user("long task")];
+        for i in 0..20 {
+            let id = format!("t{i}");
+            msgs.push(asst_call(&id, "bash"));
+            msgs.push(Message::tool_result(&id, "x".repeat(4_000), false));
+        }
+        msgs.push(Message::user("continue"));
+        let size =
+            |m: &[Message]| -> usize { m.iter().map(|m| m.estimate_tokens() as usize).sum() };
+        let budget = 5_000;
+        let boundary = recent_keep_boundary_splitting(&msgs, budget, 2);
+        let kept = size(&msgs[boundary..]);
+        assert!(kept <= budget && kept > budget / 2, "kept {kept}");
+        assert_eq!(
+            msgs[boundary].role,
+            Role::Assistant,
+            "call kept with its result"
+        );
+
+        // Summarized once, the part kept then is still the recent part: asking
+        // again must not fold it.
+        let mut after = msgs[..2].to_vec();
+        after.push(Message::synthetic_user(format!(
+            "{ANCHOR_SENTINEL}\nsummary"
+        )));
+        after.extend_from_slice(&msgs[boundary..]);
+        assert_eq!(recent_keep_boundary_splitting(&after, budget, 2), 3);
+        // Nothing fits beside a budget the active turn already uses up.
+        assert_eq!(recent_keep_boundary(&msgs, 0, 2), msgs.len() - 1);
+    }
+
+    #[test]
+    fn a_request_past_the_input_line_is_summarized_when_that_sheds_enough() {
+        let mut msgs = vec![Message::system("persona"), Message::user("task")];
+        for i in 0..20 {
+            let id = format!("t{i}");
+            msgs.push(asst_call(&id, "bash"));
+            msgs.push(Message::tool_result(&id, "x".repeat(16_000), false));
+        }
+        let ask = |used: u32| CompactionView {
+            used_tokens: used,
+            utilization: used as f32 / 128_000.0,
+            ctx_window: 128_000,
+            trigger: CompactTrigger::Auto {
+                utilization: used as f32 / 128_000.0,
+            },
+            ..view(&msgs, 2)
+        };
+        let plain = OverflowCompaction::new(StubCompaction::default(), None);
+        let past_line = plain.clone().with_overflow_budget(Some(76_000), true);
+        // 90K of 128K is short of 0.78, and past a 32K output reserve's line.
+        assert!(!plain.will_summarize(&ask(90_000)));
+        assert!(past_line.will_summarize(&ask(90_000)));
+        // A few results over the recent budget are not worth a summary there.
+        let few = &msgs[..20];
+        let mut small = ask(90_000);
+        small.messages = few;
+        assert!(!past_line.will_summarize(&small));
+    }
+
+    #[tokio::test]
     async fn overflow_tier0_exempts_recent_read_but_stubs_other_tools() {
         // Regression for the report: under overflow, a RECENT read_file must stay full
         // (the model must not go blind on a file it just read); other recent tools still
@@ -2851,6 +3181,7 @@ mod tests {
             asst_call("b1", "bash").also(asst_call("r1", "read_file")),
             Message::tool_result("b1", &big("bash out"), false),
             Message::tool_result("r1", &big("file body"), false),
+            Message::assistant("both read", vec![]),
         ];
         let mut conv = Conversation::new();
         conv.messages = msgs;

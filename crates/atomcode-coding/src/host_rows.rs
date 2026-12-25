@@ -2415,7 +2415,8 @@ impl Listener<TurnFinishing> for WorkspaceCaptureBarrier {
 /// The product's compaction is the kernel's strategy, decided against the log:
 /// under pressure, old tool output is folded in place and the conversation's
 /// words kept (`read_file` exempt, the active turn whole); past 0.78 of the
-/// window, older turns are summarized by the conversation's own model — the
+/// window, or once a request would not fit beside its reply and a summary sheds
+/// enough of it, older turns are summarized by the conversation's own model — the
 /// last summary updated rather than rewritten, the first request and about a
 /// quarter of the window of recent turns kept; on an overflow, stub → truncate
 /// → summarize, splitting a turn too long to keep whole. A `/compact` the
@@ -2494,7 +2495,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
                 )
             })
             .unwrap_or_default();
-        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, or on request, have the conversation's model summarize older turns; on an overflow, stub, truncate, then summarize")
+        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the conversation's model summarize older turns; on an overflow, stub, truncate, then summarize")
     }
 
     fn calls_model(
@@ -2503,6 +2504,10 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> bool {
         let (strategy, provider) = self.strategy();
+        let strategy = strategy.with_overflow_budget(
+            ask.history_limit,
+            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+        );
         provider.is_some()
             && atomcode_harness::plugins::compaction::strategy_would_summarize(&strategy, log, ask)
     }

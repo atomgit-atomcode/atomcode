@@ -120,6 +120,9 @@ impl LlmProvider for ModelDefaultsProvider {
     fn context_window(&self) -> u32 {
         self.inner.context_window()
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.inner.default_max_output_tokens()
+    }
     fn compaction_window(&self) -> u32 {
         self.compaction_window
     }
@@ -977,6 +980,12 @@ mod tests {
                     let provider = DefaultCodingProviderFactory::new("test")
                         .build(&cfg, None)
                         .unwrap();
+                    // What a request without a cap reserves is what is sent for it.
+                    assert_eq!(
+                        provider.default_max_output_tokens(),
+                        Some(budget.unwrap_or(32768)),
+                        "{protocol}, {budget:?}"
+                    );
                     let result = provider
                         .chat_stream(
                             &[atomcode_kernel::message::Message::user("hi")],

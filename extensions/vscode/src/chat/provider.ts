@@ -1660,10 +1660,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         record(srt, { type: 'rateLimited', data: event });
         this._postStreamEventIfReady(streamSessionId, {
           type: 'rateLimited',
-          message: event.message,
-          retryAfterSeconds: event.retryAfterSeconds,
-          attempt: event.attempt,
-          maxAttempts: event.maxAttempts,
+          notice: event,
         });
       },
       onDone: (tokens, toolCalls, sessionId, stopReason, message) => {
@@ -2834,10 +2831,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'rateLimited':
           post({
             type: 'rateLimited',
-            message: evt.data.message,
-            retryAfterSeconds: evt.data.retryAfterSeconds,
-            attempt: evt.data.attempt,
-            maxAttempts: evt.data.maxAttempts,
+            notice: evt.data,
           });
           break;
         case 'tokens':

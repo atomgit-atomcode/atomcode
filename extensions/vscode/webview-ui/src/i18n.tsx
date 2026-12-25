@@ -134,7 +134,11 @@ const zh = {
   'todo.collapse': '收起任务清单',
 
   'stream.rateLimitedRetrying': '触发限流，{seconds} 秒后重试…',
-  'stream.rateLimitedPaused': '触发限流，等待恢复…',
+  'stream.rateLimitedWaiting': '触发限流，稍后自动重试…',
+  'stream.rateLimitedPaused': '触发限流，已暂停',
+  'stream.rateLimitedQuota': '5 小时窗口已用尽',
+  'stream.rateLimitedResetAt': '约 {time} 恢复',
+  'stream.rateLimitedResetIn': '约 {duration} 后恢复',
   'stream.idleNotice': '仍在等待模型响应…',
   'stream.incomplete': '本轮未完成（{reason}）。已保留当前结果，可在新一轮中继续。',
 
@@ -336,7 +340,11 @@ const en: Record<MsgKey, string> = {
   'todo.collapse': 'Collapse task list',
 
   'stream.rateLimitedRetrying': 'Rate limited. Retrying in {seconds}s...',
-  'stream.rateLimitedPaused': 'Rate limited. Waiting to resume...',
+  'stream.rateLimitedWaiting': 'Rate limited. Retrying shortly...',
+  'stream.rateLimitedPaused': 'Rate limited. Turn paused',
+  'stream.rateLimitedQuota': '5-hour window exhausted',
+  'stream.rateLimitedResetAt': 'resets around {time}',
+  'stream.rateLimitedResetIn': 'resets in {duration}',
   'stream.idleNotice': 'Still waiting for the model...',
   'stream.incomplete': 'Turn incomplete ({reason}). Partial results were preserved; continue in a new turn.',
 

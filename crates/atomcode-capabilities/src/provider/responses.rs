@@ -888,6 +888,10 @@ impl LlmProvider for ResponsesProvider {
         self.cfg.context_window
     }
 
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.cfg.max_tokens
+    }
+
     fn effort_levels(&self) -> Vec<String> {
         self.cfg.effort_levels.clone()
     }

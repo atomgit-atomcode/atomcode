@@ -180,6 +180,10 @@ impl LlmProvider for OllamaProvider {
         self.cfg.context_window
     }
 
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.cfg.max_tokens
+    }
+
     /// The same flag `format_messages_with_vision` gates the `images` array on.
     fn supports_vision(&self) -> bool {
         self.cfg.supports_vision

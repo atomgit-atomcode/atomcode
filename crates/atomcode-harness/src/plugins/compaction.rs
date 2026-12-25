@@ -234,7 +234,28 @@ pub fn stub_on_overflow(log: &SessionLog, ask: &CompactionAsk) -> Option<Compact
         .flat_map(|t| t.message.tool_calls.iter())
         .map(|call| (call.id.as_str(), call.name.as_str()))
         .collect();
-    let rewrites: Vec<RewrittenText> = traced
+    // What came after the model's last message it has not read yet. Folding that
+    // makes it ask again, so it goes only when nothing else is left to fold.
+    let unseen = traced
+        .iter()
+        .rposition(|t| t.message.role == Role::Assistant)
+        .map_or(traced.len(), |i| i + 1);
+    let (seen, unseen) = traced.split_at(unseen);
+    let rewrites: Vec<RewrittenText> = [seen, unseen]
+        .into_iter()
+        .map(|part| stubs(part, &names))
+        .find(|rewrites| !rewrites.is_empty())?;
+    Some(CompactionDecision {
+        rewrites,
+        ..CompactionDecision::default()
+    })
+}
+
+fn stubs(
+    traced: &[crate::session::TracedMessage],
+    names: &std::collections::HashMap<&str, &str>,
+) -> Vec<RewrittenText> {
+    traced
         .iter()
         .filter(|t| t.message.role == Role::Tool && t.message.text.len() > WORTH_STUBBING)
         .filter_map(|t| {
@@ -254,11 +275,7 @@ pub fn stub_on_overflow(log: &SessionLog, ask: &CompactionAsk) -> Option<Compact
             // the compactor proceed to folding the settled history.
             (text.len() < t.message.text.len()).then_some(RewrittenText { seq, text })
         })
-        .collect();
-    (!rewrites.is_empty()).then(|| CompactionDecision {
-        rewrites,
-        ..CompactionDecision::default()
-    })
+        .collect()
 }
 
 // ---- a kernel strategy, deciding against the log ------------------------

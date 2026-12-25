@@ -34,10 +34,14 @@ fn fresh_credential_rejected(error: &str) -> Option<String> {
             let text = t(headline).into_owned();
             // Drop the trailing "The server said:" label along with its value.
             let end = text.trim_end().trim_end_matches([':', '：']);
-            let end = end.rfind(['。', '.']).map_or(end.len(), |at| {
-                at + end[at..].chars().next().map_or(0, char::len_utf8)
+            #[allow(
+                clippy::string_slice,
+                reason = "`rfind` gives a boundary, and the cut is that character's end"
+            )]
+            let sentence = end.rfind(['。', '.']).map_or(end, |at| {
+                &end[..at + end[at..].chars().next().map_or(0, char::len_utf8)]
             });
-            text[..end].to_string()
+            sentence.to_string()
         })
 }
 

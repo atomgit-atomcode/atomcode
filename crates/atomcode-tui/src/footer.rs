@@ -209,6 +209,7 @@ pub(crate) fn parse_color(value: &str) -> Result<Option<Color>, String> {
     }
     if let Some(hex) = value.strip_prefix('#') {
         if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            #[allow(clippy::string_slice, reason = "`hex` is six ASCII digits")]
             let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex digits");
             return Ok(Some(Color::chosen(byte(0), byte(2), byte(4))));
         }

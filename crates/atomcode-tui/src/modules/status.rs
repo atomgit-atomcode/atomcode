@@ -190,13 +190,8 @@ impl View for Status {
         // warning gold so "it is still going" reads at a glance. The phase comes
         // from the injected tick, never a clock (docs/adr/0008). The live line
         // already says a turn is stopping.
-        let working = match vp.moment.activity {
-            Activity::Working => true,
-            Activity::Idle => vp.moment.goal_evaluating(),
-            Activity::Stopping => false,
-        };
-        let activity =
-            working.then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
+        let activity = cat_running(vp.moment)
+            .then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
         // A repeating `/loop` still reports here. `/goal` deliberately does not:
         // its compact `Goal active` badge lives on the tip row above the
         // composer, where autonomous goal state is visible without squeezing
@@ -532,11 +527,9 @@ impl View for Status {
         Height::Fixed(1)
     }
 
-    /// The spinner needs frames; nothing else here does. Asking always is fine
-    /// because an idle screen renders identically each time — the host repaints
-    /// what changed, and nothing changed.
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(110))
+    /// The cat needs frames while it runs; nothing else here does.
+    fn tick(_: &State, moment: &Moment) -> Option<std::time::Duration> {
+        cat_running(moment).then_some(crate::module::SPINNER_FRAME)
     }
 }
 
@@ -958,6 +951,16 @@ fn working_frame(unicode: bool, tick: u64) -> &'static str {
     frames[(tick as usize) % frames.len()]
 }
 
+/// Whether the cat is on the row. `render` and `tick` both ask this, so a cat
+/// that is drawn is a cat that moves.
+fn cat_running(m: &Moment) -> bool {
+    match m.activity {
+        Activity::Working => true,
+        Activity::Idle => m.goal_evaluating(),
+        Activity::Stopping => false,
+    }
+}
+
 /// What the status line says while a turn is in flight.
 ///
 /// The cat, not the words: it replaced `{spinner} 运行中` wholesale on this row,
@@ -1043,8 +1046,9 @@ impl View for Mascot {
         Height::Fixed(1)
     }
 
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(180))
+    fn tick(mood: &Mood, moment: &Moment) -> Option<std::time::Duration> {
+        (mood_frames(*mood, moment.caps.unicode).len() > 1)
+            .then_some(std::time::Duration::from_millis(180))
     }
 }
 
@@ -1053,6 +1057,22 @@ mod tests {
     use super::*;
     use crate::frame::Rect;
     use crate::moment::Moment;
+
+    #[test]
+    fn the_row_asks_for_frames_only_while_its_cat_runs() {
+        for (activity, moves) in [
+            (Activity::Idle, false),
+            (Activity::Working, true),
+            (Activity::Stopping, false),
+        ] {
+            let moment = Moment {
+                activity,
+                ..Moment::default()
+            };
+            let tick = <Status as crate::module::View>::tick(&Default::default(), &moment);
+            assert_eq!(tick.is_some(), moves, "{activity:?}");
+        }
+    }
 
     #[test]
     fn summary_count_does_not_occupy_the_status_token_segment() {

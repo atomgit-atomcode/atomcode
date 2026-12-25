@@ -31,6 +31,10 @@ pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
         *flag = true;
     }
     let name = last.to_ascii_lowercase();
+    let function = name
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .filter(|n| (1..=24).contains(n));
     let key = match name.as_str() {
         "enter" | "return" => Key::Enter,
         "tab" => Key::Tab,
@@ -46,11 +50,7 @@ pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
         "space" => Key::Char(' '),
-        _ if name.starts_with('f')
-            && name[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) =>
-        {
-            Key::F(name[1..].parse().unwrap())
-        }
+        _ if function.is_some() => Key::F(function.unwrap_or_default()),
         _ if name.len() == 1 && name.is_ascii() && name.as_bytes()[0].is_ascii_graphic() => {
             let c = name.chars().next().unwrap();
             Key::Char(if mods.shift {

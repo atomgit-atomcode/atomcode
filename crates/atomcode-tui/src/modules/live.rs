@@ -328,10 +328,9 @@ impl View for Live {
 
     /// The spinner needs frames, and so does the clock: a timer that only moves
     /// when a fact arrives freezes in exactly the case this line exists for — a
-    /// model that has gone quiet. The same cadence as the status line, whose
-    /// period the host is already taking the minimum of.
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(110))
+    /// model that has gone quiet. Only while the line is up.
+    fn tick(state: &State, moment: &Moment) -> Option<std::time::Duration> {
+        showing(state, moment).map(|_| crate::module::SPINNER_FRAME)
     }
 }
 

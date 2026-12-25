@@ -200,6 +200,10 @@ impl LlmProvider for AnthropicProvider {
         self.cfg.context_window
     }
 
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        Some(self.cfg.max_tokens)
+    }
+
     /// The same flag `format_user_message` degrades on.
     fn supports_vision(&self) -> bool {
         self.cfg.supports_vision

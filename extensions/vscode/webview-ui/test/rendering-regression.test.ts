@@ -18,7 +18,9 @@ import {
   openFileMessageFromVscodeUri,
   parseVscodeFileUri,
 } from '../src/components/vscodeFileLinks';
+import { createTranslator } from '../src/i18n';
 import { formatToolDuration } from '../src/utils/format';
+import { rateLimitText } from '../src/utils/rateLimit';
 import { shouldShowIdleNotice } from '../src/utils/streamStatus';
 
 /** Windows checkouts are CRLF; the source-text assertions below are written against LF. */
@@ -104,25 +106,33 @@ function testRateLimitedStatusBlockIsUpdatedInPlace() {
   let state = startAssistantState();
   state = chatReducer(state, {
     type: 'STREAM_RATE_LIMITED',
-    message: 'rate limited',
-    retryAfterSeconds: 3,
-    attempt: 1,
-    maxAttempts: 5,
+    notice: { resetAtDisplay: '', resetLabel: '', secsUntilReset: 3, autoResuming: true },
   });
   state = chatReducer(state, {
     type: 'STREAM_RATE_LIMITED',
-    message: 'rate limited again',
-    retryAfterSeconds: 1,
-    attempt: 2,
-    maxAttempts: 5,
+    notice: { resetAtDisplay: '', resetLabel: '', secsUntilReset: 1, autoResuming: true },
   });
 
   const message = state.messages[0];
   assert.deepEqual(message.blocks?.map((block) => block.type), ['status']);
   assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.kind : undefined, 'rate_limited');
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.message : undefined, 'rate limited again');
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.retryAfterSeconds : undefined, 1);
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.attempt : undefined, 2);
+  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.rateLimit?.secsUntilReset : undefined, 1);
+}
+
+function testRateLimitTextSaysWhetherTheTurnResumesByItself() {
+  const zh = createTranslator('zh-CN');
+  const none = { resetAtDisplay: '', resetLabel: '' };
+  assert.equal(rateLimitText({ ...none, secsUntilReset: 12, autoResuming: true }, zh), '触发限流，12 秒后重试…');
+  assert.equal(rateLimitText({ ...none, autoResuming: true }, zh), '触发限流，稍后自动重试…');
+  assert.equal(
+    rateLimitText({ resetAtDisplay: '18:09', resetLabel: '当前窗口结束即重置额度（每 5 小时一个窗口）', secsUntilReset: 7200, autoResuming: false }, zh),
+    '5 小时窗口已用尽 · 约 18:09 恢复',
+  );
+  // An external model's 429 is not a plan quota: show its own reason, claim no window.
+  assert.equal(
+    rateLimitText({ ...none, secsUntilReset: 90, autoResuming: false, serverMessage: ' 余额不足 ' }, zh),
+    '触发限流，已暂停 · 余额不足 · 约 1m 后恢复',
+  );
 }
 
 function testDoneMarksRunningToolsIncompleteWithoutResult() {
@@ -1414,6 +1424,7 @@ testLogoutRequiresSetupOnlyForLoginDependentProvider();
 testToolDurationFormattingUsesMillisecondsBelowOneSecond();
 testWarningAddsStatusBlockToStreamingAssistantMessage();
 testRateLimitedStatusBlockIsUpdatedInPlace();
+testRateLimitTextSaysWhetherTheTurnResumesByItself();
 testDoneMarksRunningToolsIncompleteWithoutResult();
 testRateLimitedTerminalShowsPreservedResumableMessage();
 testResumeStreamingReplayIsIdempotent();

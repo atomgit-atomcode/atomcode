@@ -146,12 +146,20 @@ export interface UserInputQuestionData {
   error?: string;
 }
 
+/** Mirrors `RateLimitNotice` in src/daemon/types.ts. */
+export interface RateLimitNotice {
+  resetAtDisplay: string;
+  resetLabel: string;
+  secsUntilReset?: number;
+  autoResuming: boolean;
+  serverMessage?: string;
+}
+
 export interface StatusData {
   kind: 'warning' | 'rate_limited' | 'idle';
   message: string;
-  retryAfterSeconds?: number;
-  attempt?: number;
-  maxAttempts?: number;
+  /** Set for `rate_limited`, whose text is built from it at render time. */
+  rateLimit?: RateLimitNotice;
 }
 
 interface BlockMeta {
@@ -270,7 +278,7 @@ export type ChatAction =
   | { type: 'TOOL_RESULT'; id: string; name: string; output: string; success: boolean; durationMs: number }
   | { type: 'STREAM_WARNING'; message: string }
   | { type: 'SET_PERSISTENCE_WARNING'; message?: string }
-  | { type: 'STREAM_RATE_LIMITED'; message: string; retryAfterSeconds?: number; attempt?: number; maxAttempts?: number }
+  | { type: 'STREAM_RATE_LIMITED'; notice: RateLimitNotice }
   | { type: 'STREAM_IDLE_NOTICE'; message: string }
   | { type: 'ARTIFACT_START'; id: string; artifactType: string; language?: string; title?: string }
   | { type: 'ARTIFACT_CONTENT'; id: string; content: string }
@@ -336,7 +344,7 @@ export type ExtensionMessage =
   | { type: 'toolResult'; id?: string; name: string; output: string; success: boolean; durationMs: number }
   | { type: 'warning'; message: string }
   | { type: 'persistenceWarning'; message: string }
-  | { type: 'rateLimited'; message: string; retryAfterSeconds?: number; attempt?: number; maxAttempts?: number }
+  | { type: 'rateLimited'; notice: RateLimitNotice }
   | { type: 'artifactStart'; id: string; artifactType: string; language?: string; title?: string }
   | { type: 'artifactContent'; id: string; content: string }
   | { type: 'artifactEnd'; id: string }

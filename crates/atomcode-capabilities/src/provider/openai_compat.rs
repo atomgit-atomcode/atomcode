@@ -854,6 +854,10 @@ impl LlmProvider for OpenAiCompatProvider {
         self.cfg.context_window
     }
 
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.cfg.max_tokens
+    }
+
     /// The same flag `format_messages` degrades on, so what a front end is told
     /// before attaching a picture is what the encoder will actually do with it.
     fn supports_vision(&self) -> bool {

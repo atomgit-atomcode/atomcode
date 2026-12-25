@@ -316,12 +316,26 @@ pub fn caret_row(input: &str, caret: usize, width: u16) -> (usize, usize, usize)
 /// again returns to where it started — as long as nothing was typed in between,
 /// which is exactly the guarantee a person expects from an arrow key.
 pub fn offset_at(input: &str, row: usize, col: usize, width: u16) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+
     let body = draft_width(width, crate::shell::in_shell_mode(input));
     let (rows, _, starts) = lay(input, 0, body);
     let row = row.min(rows.len().saturating_sub(1));
     let start = starts.get(row).copied().unwrap_or(0).min(input.len());
-    let prefix = width::take_width(&rows[row], col);
-    (start + prefix.len()).min(input.len())
+    let mut drawn = width::take_width(&rows[row], col).len();
+    // Walked through the buffer rather than added to `start`: what `lay` could
+    // not draw is in the one and not in the other.
+    let mut at = start;
+    for g in input.get(start..).unwrap_or_default().graphemes(true) {
+        if drawn == 0 {
+            break;
+        }
+        if width::str_width(g) <= body {
+            drawn = drawn.saturating_sub(g.len());
+        }
+        at += g.len();
+    }
+    at
 }
 
 /// The byte offset a click at a screen cell lands on.
@@ -488,10 +502,12 @@ pub fn selection_range(
         if !after || col >= width::str_width(line) {
             return at;
         }
-        line[at - starts[row]..]
-            .graphemes(true)
-            .next()
-            .map_or(at, |g| at + g.len())
+        #[allow(
+            clippy::string_slice,
+            reason = "`at - starts[row]` is the length of a `take_width` prefix of `line`"
+        )]
+        let rest = &line[at - starts[row]..];
+        rest.graphemes(true).next().map_or(at, |g| at + g.len())
     };
     let mut range = offset(start, false)..offset(end, true);
     if range.is_empty() {
@@ -1713,6 +1729,24 @@ mod tests {
         };
         let range = selection_range(&marker, rect, inside_marker).expect("marker selection");
         assert_eq!(&marker.input[range], "[Image #1]");
+    }
+
+    /// A character wider than the whole field is not drawn but stays in the
+    /// buffer. Counting only what was drawn put the caret inside it, and the next
+    /// key to cut the draft there took the screen down.
+    #[test]
+    fn a_character_too_wide_to_draw_still_counts_in_the_offset() {
+        // Two cells of prompt leave one for the text.
+        for text in ["中a文b", "a中\n文b", "中文"] {
+            for row in 0..4 {
+                for col in 0..3 {
+                    let at = offset_at(text, row, col, 3);
+                    assert!(text.is_char_boundary(at), "{text:?} {row}:{col} gave {at}");
+                }
+            }
+        }
+        assert_eq!(offset_at("中a文b", 0, 1, 3), "中a".len());
+        assert_eq!(offset_at("中a文b", 1, 1, 3), "中a文b".len());
     }
 
     #[test]

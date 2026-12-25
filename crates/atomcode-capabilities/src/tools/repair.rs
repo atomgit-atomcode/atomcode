@@ -782,7 +782,8 @@ pub fn extract_edit_file_args(raw: &str) -> Option<serde_json::Value> {
     let file_path = fp_val.to_string();
 
     // Extract old_string: everything between "old_string": " and ", "new_string"
-    let old_colon = raw[old_marker..].find(':')?;
+    // Looked for before the next field only: a colon past it is that field's own.
+    let old_colon = raw[old_marker..new_marker].find(':')?;
     let old_start = old_marker + old_colon + 1;
     let old_raw = &raw[old_start..new_marker];
     let old_string = unescape_field_value(old_raw);
@@ -1231,6 +1232,15 @@ mod tests {
     fn extract_edit_file_returns_none_on_missing_markers() {
         let input = r#"{"file_path": "/src/lib.rs"}"#;
         assert!(extract_edit_file_args(input).is_none());
+    }
+
+    /// The colon found after `"old_string"` was the next field's, and the value
+    /// between them ran backwards — a panic, on arguments a model garbled.
+    #[test]
+    fn extract_edit_file_field_without_its_colon_is_refused() {
+        let input = r#"{"file_path": "/src/lib.rs", "old_string" "new_string": "say "hi""}"#;
+        assert!(extract_edit_file_args(input).is_none());
+        repair_tool_args("edit_file", input);
     }
 
     #[test]

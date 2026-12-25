@@ -279,15 +279,109 @@ const OVERFLOW_RECOVERY_STEPS: &str =
 /// never says it overflowed — and after, on the provider's own verdict, the
 /// only signal that is never wrong.
 ///
+/// A request that does not fit is first offered the summary the threshold would
+/// have asked for: with a large output reserve, or one large tool result, the
+/// input line is reached before the threshold is, and folding tool output is
+/// what the model loses most by.
+///
 /// Each pass asks the compaction strategy at the next rung of its ladder. A rung
 /// with nothing to do costs an attempt and no request: resending unchanged
 /// history is guaranteed to fail the same way.
 struct OverflowLadder {
     ctx: Context,
     max_attempts: u32,
+    /// The turn in which each session's summary last failed ahead of the ladder.
+    /// A failing summarizer is not billed again on every request of that turn.
+    summary_failed: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl OverflowLadder {
+    /// What the session's messages may take of `window`, exclusive: reprojection
+    /// restores the non-synthetic system prefix outside the session, and a fold
+    /// invalidates the measured prompt anchor.
+    fn history_limit(&self, req: &ModelRequest, window: u32) -> Option<u32> {
+        (window > 0).then(|| {
+            let prefix = req
+                .messages
+                .iter()
+                .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
+                .fold(0u32, |sum, m| sum.saturating_add(m.estimate_tokens()));
+            atomcode_kernel::agent::effective_input_limit(window, self.output_reserve(req))
+                .saturating_sub(prefix)
+        })
+    }
+
+    /// The completion `req` asks for: its own cap, or the one its adapter sends
+    /// in place of none.
+    fn output_reserve(&self, req: &ModelRequest) -> Option<u32> {
+        req.options.max_tokens.or_else(|| {
+            crate::agent::scoped(&self.ctx)
+                .service::<LlmSvc>()
+                .and_then(|p| p.default_max_output_tokens())
+        })
+    }
+
+    /// Have the older conversation summarized before any tool output is given up
+    /// for a request that would not fit. Does nothing when no summary would be
+    /// written, or would shed too little. True when the history changed.
+    async fn summarize_first(&self, req: &mut ModelRequest, window: u32) -> bool {
+        let scoped = crate::agent::scoped(&self.ctx);
+        let (Some(session), Some(compaction), Some(provider)) = (
+            scoped.service::<SessionSvc>(),
+            self.ctx.service::<CompactionSvc>(),
+            scoped.service::<LlmSvc>(),
+        ) else {
+            return false;
+        };
+        let turn = session.current_turn();
+        let failed = |mark: bool| {
+            let mut failed = self
+                .summary_failed
+                .lock()
+                .expect("summary attempts poisoned");
+            if mark {
+                failed.insert(session.id().to_string(), turn);
+            }
+            failed.get(session.id()) == Some(&turn)
+        };
+        if failed(false) {
+            return false;
+        }
+        let used_tokens = u32::try_from(self.projected(&req.messages)).unwrap_or(u32::MAX);
+        let ask = CompactionAsk {
+            history_limit: self.history_limit(req, window),
+            trigger: CompactTrigger::Auto {
+                utilization: used_tokens as f32 / window as f32,
+            },
+            window: provider.compaction_window(),
+            used_tokens,
+        };
+        if !compaction.calls_model(&session, &ask) {
+            return false;
+        }
+        notice(
+            &self.ctx,
+            NoticeKind::Compacting,
+            "summarizing the earlier conversation".into(),
+        );
+        let result = compaction.compact_attempt(&session, &ask).await;
+        if result.diagnostic.is_some() {
+            failed(true);
+        }
+        match (result.decision, result.diagnostic) {
+            (Some(decision), _) => {
+                crate::session::apply_compaction(&self.ctx, &session, decision);
+                super::loop_policy::reproject(req, &session);
+                true
+            }
+            (None, Some(reason)) => {
+                super::loop_policy::degraded_notice(&self.ctx, &session, reason);
+                false
+            }
+            (None, None) => false,
+        }
+    }
+
     /// Climb until a rung commits something, or say why nothing can.
     async fn shrink(
         &self,
@@ -295,6 +389,7 @@ impl OverflowLadder {
         attempt: &mut u32,
         diagnostic: &mut Option<atomcode_kernel::message::CompactionDiagnostic>,
         what: &str,
+        refused: bool,
     ) -> Result<(), String> {
         let (Some(session), Some(compaction)) = (
             crate::agent::scoped(&self.ctx).service::<SessionSvc>(),
@@ -309,23 +404,20 @@ impl OverflowLadder {
             .service::<crate::seams::LlmSvc>()
             .map(|p| p.context_window())
             .unwrap_or(0);
-        // Reprojection restores the non-synthetic system prefix outside the
-        // session. A fold invalidates the prior measured prompt anchor.
-        let history_limit = (window > 0).then(|| {
-            let prefix = req
-                .messages
-                .iter()
-                .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
-                .fold(0u32, |sum, m| sum.saturating_add(m.estimate_tokens()));
-            atomcode_kernel::agent::effective_input_limit(window, req.options.max_tokens)
-                .saturating_sub(prefix)
-        });
+        let history_limit = self.history_limit(req, window);
         let used_tokens = session.last_prompt_tokens();
         while *attempt < self.max_attempts {
+            // A provider that refused every earlier rung has shown the size
+            // estimates wrong; its last rung keeps nothing back on their word.
+            let rung = if refused && *attempt >= 2 {
+                *attempt + 1
+            } else {
+                *attempt
+            };
             let ask = CompactionAsk {
                 history_limit,
                 trigger: CompactTrigger::Overflow {
-                    attempt: u8::try_from(*attempt).unwrap_or(u8::MAX),
+                    attempt: u8::try_from(rung).unwrap_or(u8::MAX),
                 },
                 window,
                 used_tokens,
@@ -414,10 +506,9 @@ impl OverflowLadder {
             .map(|p| p.model_name())
             .unwrap_or("unknown");
         let window = provider.as_ref().map(|p| p.context_window()).unwrap_or(0);
-        let limit = atomcode_kernel::agent::effective_input_limit(window, req.options.max_tokens);
-        let output = req
-            .options
-            .max_tokens
+        let limit = atomcode_kernel::agent::effective_input_limit(window, self.output_reserve(req));
+        let output = self
+            .output_reserve(req)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "default".into());
         format!("model={model}, context_window={window} tokens, usable_input={limit} tokens, max_output={output} tokens, estimated_messages={} tokens", self.projected(&req.messages))
@@ -457,7 +548,7 @@ impl OverflowLadder {
     /// [`effective_input_limit`]: atomcode_kernel::agent::effective_input_limit
     /// [`measured_input_limit`]: atomcode_kernel::agent::measured_input_limit
     fn would_not_fit(&self, req: &ModelRequest, window: u32) -> bool {
-        let max_tokens = req.options.max_tokens;
+        let max_tokens = self.output_reserve(req);
         let (size, limit) = match self.sized(&req.messages) {
             Sized::Measured(projection) => (
                 projection.size,
@@ -543,6 +634,9 @@ impl Waterfall<AgentRequest> for OverflowLadder {
             let mut attempt = 0;
             let before = self.projected(&req.messages);
             let mut changed = false;
+            if self.would_not_fit(req, window) {
+                changed = self.summarize_first(req, window).await;
+            }
             while self.would_not_fit(req, window) {
                 if let Err(why) = self
                     .shrink(
@@ -550,6 +644,7 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                         &mut attempt,
                         &mut diagnostic,
                         "the request would not fit",
+                        false,
                     )
                     .await
                 {
@@ -604,7 +699,7 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                         }
                     }
                     if let Err(why) = self
-                        .shrink(req, &mut attempt, &mut diagnostic, "context overflow")
+                        .shrink(req, &mut attempt, &mut diagnostic, "context overflow", true)
                         .await
                     {
                         return Err(RequestError {
@@ -657,6 +752,7 @@ impl Plugin for OverflowPlugin {
             Arc::new(OverflowLadder {
                 ctx: ctx.clone(),
                 max_attempts: row.max_attempts,
+                summary_failed: Default::default(),
             }),
             false,
         );
@@ -1129,7 +1225,11 @@ mod tests {
             crate::plugins::compaction::attempt_with_strategy(&strategy, log, ask).await
         }
         fn calls_model(&self, log: &crate::session::SessionLog, ask: &CompactionAsk) -> bool {
-            crate::plugins::compaction::strategy_would_summarize(&self.0, log, ask)
+            crate::plugins::compaction::strategy_would_summarize(
+                &self.0.clone().with_overflow_budget(ask.history_limit, true),
+                log,
+                ask,
+            )
         }
     }
 
@@ -1225,6 +1325,7 @@ mod tests {
         let ladder = OverflowLadder {
             ctx: ctx.clone(),
             max_attempts: 3,
+            summary_failed: Default::default(),
         };
         let mut req = request(&log);
         let before = ladder.projected(&req.messages);
@@ -1238,6 +1339,7 @@ mod tests {
                     &mut attempt,
                     &mut diagnostic,
                     "the request would not fit",
+                    false,
                 )
                 .await
                 .expect("an incomplete summary must fall back, not fail the ladder");
@@ -1287,6 +1389,7 @@ mod tests {
         let ladder = OverflowLadder {
             ctx,
             max_attempts: 3,
+            summary_failed: Default::default(),
         };
         let mut req = request(&log);
         // 64k - 16k margin - 32k output - ~15,950 system leaves < 50
@@ -1299,7 +1402,7 @@ mod tests {
             let mut diagnostic = None;
             assert!(ladder.would_not_fit(&req, 64_000));
             let result = ladder
-                .shrink(&mut req, &mut attempt, &mut diagnostic, "preflight")
+                .shrink(&mut req, &mut attempt, &mut diagnostic, "preflight", false)
                 .await;
             assert_eq!(result.is_ok(), fits, "{result:?}");
             assert_eq!(diagnostic, Some(CompactionDiagnostic::SummaryIncomplete));
@@ -1316,6 +1419,176 @@ mod tests {
         assert!(witness.load(Ordering::SeqCst) >= 2);
     }
 
+    /// A model that declares the output cap it sends, and writes summaries.
+    struct Summarizer {
+        output: Option<u32>,
+        fails: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl atomcode_kernel::provider::LlmProvider for Summarizer {
+        fn model_name(&self) -> &str {
+            "summarizer"
+        }
+        fn context_window(&self) -> u32 {
+            128_000
+        }
+        fn default_max_output_tokens(&self) -> Option<u32> {
+            self.output
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let text = if self.fails { "" } else { "## Goal\n- go on" };
+            Ok(Box::pin(futures::stream::iter(vec![
+                StreamEvent::TextDelta(text.into()),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+
+    /// One turn of `rounds` tool rounds of about 5K tokens each, the last
+    /// result not yet answered.
+    fn long_turn(
+        model: Summarizer,
+        rounds: u32,
+    ) -> (
+        atomcode_plexus::App,
+        OverflowLadder,
+        Arc<crate::session::SessionLog>,
+    ) {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let log = Arc::new(crate::session::SessionLog::new("line-test"));
+        let model: Arc<dyn atomcode_kernel::provider::LlmProvider> = Arc::new(model);
+        let _ = ctx.provide::<SessionSvc>(log.clone()).unwrap();
+        let _ = ctx.provide::<LlmSvc>(model.clone()).unwrap();
+        let _ = ctx
+            .provide::<CompactionSvc>(Arc::new(StrategyCompaction(OverflowCompaction::new(
+                StubCompaction::default(),
+                Some(model),
+            ))))
+            .unwrap();
+        let turn = log.next_turn();
+        log.append(SessionEvent::TurnStart { turn });
+        log.append(SessionEvent::UserMessage {
+            turn,
+            text: "long task".into(),
+            images: vec![],
+        });
+        for round in 1..=rounds {
+            let call_id = format!("call-{round}");
+            log.append(SessionEvent::AssistantMessage {
+                turn,
+                round,
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: call_id.clone(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+                reasoning_blocks: vec![],
+                meta: None,
+            });
+            log.append(SessionEvent::ToolResultLogged {
+                turn,
+                round,
+                call_id,
+                content: format!("output {round}\n{}", "z".repeat(20_000)),
+                is_error: false,
+                images: vec![],
+            });
+        }
+        let ladder = OverflowLadder {
+            ctx,
+            max_attempts: 3,
+            summary_failed: Default::default(),
+        };
+        (app, ladder, log)
+    }
+
+    #[test]
+    fn the_output_an_adapter_sends_by_default_is_reserved() {
+        // ~85K of 128K: fits beside the generic 16K default, not beside 32K.
+        for (output, fits) in [(None, true), (Some(32_000), false)] {
+            let model = Summarizer {
+                output,
+                fails: false,
+                calls: Default::default(),
+            };
+            let (_app, ladder, log) = long_turn(model, 17);
+            let mut req = request(&log);
+            assert_eq!(!ladder.would_not_fit(&req, 128_000), fits, "{output:?}");
+            // The request's own cap still wins.
+            req.options.max_tokens = Some(4_000);
+            assert!(!ladder.would_not_fit(&req, 128_000));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_request_past_the_line_is_summarized_before_tool_output_is_folded() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = Summarizer {
+            output: Some(32_000),
+            fails: false,
+            calls: calls.clone(),
+        };
+        let (_app, ladder, log) = long_turn(model, 18);
+        let mut req = request(&log);
+        let newest = req.messages.last().cloned().unwrap();
+        assert!(ladder.would_not_fit(&req, 128_000));
+        assert!(ladder.summarize_first(&mut req, 128_000).await);
+        assert!(!ladder.would_not_fit(&req, 128_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(req.messages.last(), Some(&newest));
+        let events = log.events();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, SessionEvent::Compacted { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.event, SessionEvent::MessagesRewritten { .. })));
+        // What it kept is the recent part: there is nothing left to summarize.
+        assert!(!ladder.summarize_first(&mut req, 128_000).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_summary_that_fails_ahead_of_the_ladder_is_not_billed_again_that_turn() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = Summarizer {
+            output: Some(32_000),
+            fails: true,
+            calls: calls.clone(),
+        };
+        let (_app, ladder, log) = long_turn(model, 18);
+        let mut req = request(&log);
+        let before = req.messages.clone();
+        assert!(!ladder.summarize_first(&mut req, 128_000).await);
+        let billed = calls.load(Ordering::SeqCst);
+        assert!(billed > 0);
+        assert_eq!(req.messages, before, "history is kept");
+        assert!(!ladder.summarize_first(&mut req, 128_000).await);
+        assert_eq!(calls.load(Ordering::SeqCst), billed);
+        // The ladder still makes room, and leaves the newest result alone.
+        let (mut attempt, mut diagnostic) = (0, None);
+        ladder
+            .shrink(&mut req, &mut attempt, &mut diagnostic, "preflight", false)
+            .await
+            .unwrap();
+        assert!(!ladder.would_not_fit(&req, 128_000));
+        assert_eq!(req.messages.last(), before.last());
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn overflow_ladder_exhaustion_names_an_actionable_next_step() {
         let witness = Arc::new(AtomicUsize::new(0));
@@ -1330,6 +1603,7 @@ mod tests {
         let ladder = OverflowLadder {
             ctx: ctx.clone(),
             max_attempts: 3,
+            summary_failed: Default::default(),
         };
         let mut req = request(&log);
         assert!(ladder.would_not_fit(&req, 8_000));
@@ -1341,6 +1615,7 @@ mod tests {
                 &mut attempt,
                 &mut diagnostic,
                 "the request would not fit",
+                false,
             )
             .await
             .expect_err("a protected over-window prompt cannot be compacted");
