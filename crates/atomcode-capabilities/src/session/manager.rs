@@ -7247,6 +7247,60 @@ mod tests {
         );
     }
 
+    /// The whole way a person meets it: the session is listed, opens with its
+    /// conversation, and is still there after the index is written again.
+    #[test]
+    fn sessions_written_by_old_recovery_tools_are_listed_and_resumed() {
+        for (kind, digest) in [
+            ("snapshot_only", None),
+            ("snapshot_only", Some("ab".repeat(32))),
+            ("full", None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mgr = SessionManager::with_root(root.path().join("0123456789abcdef"));
+            let lease = mgr.acquire_lease("s1").unwrap();
+            let mut meta = SessionMeta::new("s1", "/p", 1);
+            meta.owner = StorageOwner::Native;
+            meta.message_count = 1;
+            meta.import_info = Some(ImportInfo {
+                legacy_schema: "core-session-json".into(),
+                source_sha256: "ab".repeat(32),
+                importer_version: 1,
+                kind: ImportKind::Full,
+            });
+            let snapshot = snap(&["kept"]);
+            mgr.commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+
+            let path = mgr.meta_path("s1").unwrap();
+            let mut raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let import = raw["import_info"].as_object_mut().unwrap();
+            import.insert("kind".into(), kind.into());
+            match digest {
+                Some(digest) => import.insert("source_sha256".into(), digest.into()),
+                None => import.remove("source_sha256"),
+            };
+            std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+            let listed = || {
+                let scan = scan_catalog_root(root.path());
+                assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+                scan.entries.len()
+            };
+            assert_eq!(listed(), 1, "{kind}");
+            let (resumed, _) = mgr.load_native_session_for_resume(&lease).unwrap();
+            assert_eq!(resumed.snapshot, snapshot, "{kind}");
+            mgr.write_meta(&mgr.read_meta("s1").unwrap()).unwrap();
+            assert_eq!(listed(), 1, "{kind} after a rewrite");
+        }
+    }
+
     fn native_artifact_bytes(mgr: &SessionManager, id: &str) -> [Vec<u8>; 3] {
         [
             std::fs::read(mgr.snapshot_path(id).unwrap()).unwrap(),

@@ -923,7 +923,10 @@ fn converge_session_with_retries(
             }
         }
         let mut diagnostic = match (legacy_bytes.as_deref(), meta.import_info.as_ref()) {
-            (Some(bytes), Some(info)) if sha256_hex(bytes) != info.source_sha256 => {
+            // No recorded digest means the source is unknown, not that it changed.
+            (Some(bytes), Some(info))
+                if !info.source_sha256.is_empty() && sha256_hex(bytes) != info.source_sha256 =>
+            {
                 Some(ImportDiagnostic::LegacyChangedAfterCutover)
             }
             _ => None,
@@ -3775,6 +3778,31 @@ mod tests {
             current.diagnostic,
             Some(ImportDiagnostic::LegacyChangedAfterCutover)
         );
+        assert_eq!(current.snapshot, committed.snapshot);
+    }
+
+    #[test]
+    fn an_unrecorded_source_digest_is_not_reported_as_a_changed_source() {
+        use atomcode_capabilities::session::SessionManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(dir.path());
+        let session = full_legacy_session();
+        let id = session.id.as_str();
+        std::fs::write(
+            manager.legacy_path(id).unwrap(),
+            include_bytes!("../tests/fixtures/session/legacy_full.json"),
+        )
+        .unwrap();
+        let lease = manager.acquire_lease(id).unwrap();
+        let committed = converge_session(&manager, &lease).unwrap();
+        let mut meta = manager.read_meta(id).unwrap();
+        meta.import_info.as_mut().unwrap().source_sha256.clear();
+        manager.write_meta(&meta).unwrap();
+
+        let current = converge_session(&manager, &lease).unwrap();
+        assert_eq!(current.status, ImportStatus::AlreadyNative);
+        assert_eq!(current.diagnostic, None);
         assert_eq!(current.snapshot, committed.snapshot);
     }
 
