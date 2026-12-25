@@ -2670,8 +2670,10 @@ impl Plugin for CapabilityCommandsPlugin {
             "background-completion-policy",
             52,
             &format!(
-                "When the user asks for progress or output so far on a background shell job \
-                 with a known job ID, call bash_poll once with wait_ms=0 and report it immediately. \
+                "When the user asks for the progress or output of a background shell job \
+                 with a known job ID, call bash_poll once with wait_ms=0 and report immediately. \
+                 It returns only output since the last poll: combine it with what earlier polls \
+                 returned, and do not report an empty result as a job without output. \
                  Only wait for completion when the task requires it. {policy}"
             ),
         );

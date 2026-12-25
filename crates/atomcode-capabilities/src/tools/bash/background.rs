@@ -1231,7 +1231,7 @@ impl Tool for PreviewedPoll {
 fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
         "Read a background job's status and output since the last poll. Read-only. \
-         For current progress or output so far, call once with wait_ms=0 to return immediately. \
+         For current progress, call once with wait_ms=0 to return immediately. \
          Omitting wait_ms can block. To wait for new output, use wait_until=output \
          with a positive wait_ms. For completion, if notifications are enabled and the host \
          resumes you, end your response and collect once with wait_ms=0 after notification. \
