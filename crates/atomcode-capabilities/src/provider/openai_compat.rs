@@ -1386,6 +1386,20 @@ pub(crate) async fn open_stream(
     .await
 }
 
+/// Signing may refresh the login first: file locks and a blocking request of
+/// several seconds, which must not hold up an async thread.
+async fn sign_off_thread(
+    signer: &std::sync::Arc<dyn RequestSigner>,
+    body: &[u8],
+) -> Result<super::SignedAuth, RequestSigningError> {
+    let (signer, body) = (signer.clone(), body.to_vec());
+    tokio::task::spawn_blocking(move || signer.sign(&body))
+        .await
+        .map_err(|error| {
+            RequestSigningError::SigningFailed(format!("request signing task failed: {error}"))
+        })?
+}
+
 async fn open_stream_attempts(
     client: &SwappableClient,
     url: &str,
@@ -1428,12 +1442,35 @@ async fn open_stream_attempts(
             .body(body_bytes.to_vec());
         let signed_auth = match signer {
             Some(signer) => {
-                let auth = signer.sign(body_bytes).map_err(|error| ProviderError {
-                    retryable: false,
-                    message: error.to_string(),
-                    code: Some(error.code().to_string()),
-                    ..Default::default()
-                })?;
+                let auth = match sign_off_thread(signer, body_bytes).await {
+                    Ok(auth) => auth,
+                    Err(RequestSigningError::RecoveryTransient(message)) => {
+                        tracing::warn!(
+                            phase = "request_signing",
+                            attempt,
+                            "credentials could not be refreshed for now"
+                        );
+                        if attempt < policy.max_attempts {
+                            tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(ProviderError {
+                            retryable: true,
+                            message,
+                            code: Some("authentication_refresh_transient".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    Err(error) => {
+                        return Err(ProviderError {
+                            retryable: false,
+                            message: error.to_string(),
+                            code: Some(error.code().to_string()),
+                            ..Default::default()
+                        })
+                    }
+                };
                 req = req.bearer_auth(auth.bearer.as_deref().unwrap_or(api_key));
                 for (name, value) in &auth.headers {
                     req = req.header(name.as_str(), value.as_str());
@@ -3778,6 +3815,83 @@ mod tests {
         assert!(!local.retryable);
         assert_eq!(local.code.as_deref(), Some("request_signing_failed"));
         assert!(local.message.contains("auth store unavailable"));
+    }
+
+    /// Fails to sign `failures` times, then signs.
+    struct FlakySigner {
+        failures: usize,
+        calls: AtomicUsize,
+        error: RequestSigningError,
+    }
+
+    #[async_trait]
+    impl RequestSigner for FlakySigner {
+        fn sign(&self, _body: &[u8]) -> Result<SignedAuth, RequestSigningError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+                return Err(self.error.clone());
+            }
+            Ok(SignedAuth {
+                bearer: Some("signed".to_string()),
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn open_with_flaky_signer(
+        failures: usize,
+        error: RequestSigningError,
+    ) -> (Option<ProviderError>, usize, usize) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let signer = std::sync::Arc::new(FlakySigner {
+            failures,
+            calls: AtomicUsize::new(0),
+            error,
+        });
+        let mut cfg =
+            OpenAiCompatConfig::new("unused", format!("{}/v1", server.uri()), "test-model");
+        cfg.request_signer = Some(signer.clone());
+        cfg.retry = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let opened = OpenAiCompatProvider::new(cfg)
+            .unwrap()
+            .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+            .await;
+        let sent = server.received_requests().await.unwrap().len();
+        (opened.err(), signer.calls.load(Ordering::SeqCst), sent)
+    }
+
+    #[tokio::test]
+    async fn an_outage_while_refreshing_the_login_is_retried_and_a_refusal_is_not() {
+        let outage = || RequestSigningError::RecoveryTransient("broker unavailable".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(2, outage()).await;
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!((signed, sent), (3, 1));
+
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, outage()).await;
+        let error = error.expect("the outage outlasted the attempts");
+        assert!(error.retryable);
+        assert_eq!(
+            error.code.as_deref(),
+            Some("authentication_refresh_transient")
+        );
+        assert_eq!((signed, sent), (3, 0));
+
+        let refused = RequestSigningError::CredentialsUnavailable("log in first".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, refused).await;
+        let error = error.expect("a refusal is final");
+        assert!(!error.retryable);
+        assert_eq!(error.code.as_deref(), Some("authentication_unavailable"));
+        assert_eq!((signed, sent), (1, 0));
     }
 
     async fn open_failure_request_count(

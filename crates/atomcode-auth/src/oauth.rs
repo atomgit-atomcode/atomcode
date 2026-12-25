@@ -1110,7 +1110,24 @@ fn token_needs_refresh(created_at: i64, expires_in: i64, now: i64) -> bool {
             .is_none_or(|expires_at| now.saturating_add(300) >= expires_at)
 }
 
+/// Whether the token itself is past its lifetime, without the refresh margin.
+fn token_has_expired(created_at: i64, expires_in: i64, now: i64) -> bool {
+    expires_in <= 0
+        || created_at
+            .checked_add(expires_in)
+            .is_none_or(|expires_at| now >= expires_at)
+}
+
 fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
+    get_valid_auth_info_with(user_dir, |token| {
+        refresh_auth_if_current(user_dir, token, None)
+    })
+}
+
+fn get_valid_auth_info_with(
+    user_dir: &Path,
+    refresh: impl Fn(&str) -> Result<AuthInfo>,
+) -> Result<AuthInfo> {
     let auth = get_stored_auth(user_dir).context("Not logged in — please use /login first")?;
 
     // Check if token is expired (with 5-minute safety margin)
@@ -1128,14 +1145,32 @@ fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
         if token_needs_refresh(auth.created_at, expires_in, now) {
             // Token expired or about to expire — serialize refresh-token
             // consumption and re-check auth.toml after taking the lock.
-            return refresh_auth_if_current(user_dir, &auth.access_token, None)
-                .context("Token expired and refresh failed");
+            let error = match refresh(&auth.access_token) {
+                Ok(refreshed) => return Ok(refreshed),
+                Err(error) => error,
+            };
+            // The margin exists to refresh early, not to retire the token early:
+            // a broker that cannot be reached must not take down a login that
+            // still works. A refused refresh is an answer, and stays an error.
+            // Read again, so a logout during the attempt is not undone here.
+            if !token_has_expired(auth.created_at, expires_in, now)
+                && classify_auth_recovery_error(&error) == AuthRecoveryFailureKind::Transient
+                && get_stored_auth(user_dir)
+                    .is_some_and(|stored| stored.access_token == auth.access_token)
+            {
+                tracing::warn!(
+                    error = %error,
+                    "token refresh failed for now; using the current token until it expires"
+                );
+                return Ok(auth);
+            }
+            return Err(error.context("Token expired and refresh failed"));
         }
     } else if auth.created_at == 0 {
         // Legacy auth.toml without created_at — no way to know if expired,
         // try refresh if refresh_token is available, otherwise use as-is.
         if auth.refresh_token.is_some() {
-            if let Ok(new_auth) = refresh_auth_if_current(user_dir, &auth.access_token, None) {
+            if let Ok(new_auth) = refresh(&auth.access_token) {
                 return Ok(new_auth);
             }
         }
@@ -1423,6 +1458,69 @@ mod tests {
         assert!(token_needs_refresh(1000, 600, 1300));
         assert!(!token_needs_refresh(1000, 600, 1299));
         assert!(token_needs_refresh(i64::MAX - 1, 1, i64::MAX));
+    }
+
+    fn login_expiring_in(seconds: i64) -> AuthInfo {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        AuthInfo {
+            access_token: "current".into(),
+            refresh_token: Some("refresh".into()),
+            token_type: "bearer".into(),
+            expires_in: Some(3600),
+            created_at: now - 3600 + seconds,
+            user: UserInfo {
+                id: "user-1".into(),
+                username: "tester".into(),
+                name: None,
+                email: None,
+                avatar_url: None,
+            },
+        }
+    }
+
+    fn broker_status(status: u16) -> anyhow::Error {
+        anyhow::Error::new(RefreshHttpStatus {
+            status,
+            body: String::new(),
+        })
+    }
+
+    #[test]
+    fn a_failed_early_refresh_does_not_retire_a_token_that_still_works() {
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        save_auth(tree, &login_expiring_in(120)).unwrap();
+
+        let auth = get_valid_auth_info_with(tree, |_| Err(broker_status(503))).unwrap();
+        assert_eq!(auth.access_token, "current");
+
+        // A refusal is an answer, not an outage.
+        let refused = get_valid_auth_info_with(tree, |_| Err(broker_status(400))).unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&refused),
+            AuthRecoveryFailureKind::ReauthenticationRequired
+        );
+
+        // Signed out while the refresh was under way.
+        get_valid_auth_info_with(tree, |_| {
+            logout(tree).unwrap();
+            Err(broker_status(503))
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn an_expired_token_is_not_used_and_the_outage_stays_recognizable() {
+        let tree = tempfile::tempdir().unwrap();
+        save_auth(tree.path(), &login_expiring_in(-1)).unwrap();
+        let error = get_valid_auth_info_with(tree.path(), |_| Err(broker_status(503))).unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&error),
+            AuthRecoveryFailureKind::Transient
+        );
     }
 
     /// A session with no client (degraded/test) must not spin: the poller

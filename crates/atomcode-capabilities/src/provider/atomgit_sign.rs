@@ -17,8 +17,19 @@ struct AtomGitRequestSigner {
 #[async_trait::async_trait]
 impl RequestSigner for AtomGitRequestSigner {
     fn sign(&self, body: &[u8]) -> Result<SignedAuth, RequestSigningError> {
-        let auth = get_valid_auth_session(&self.user_dir)
-            .map_err(|error| RequestSigningError::CredentialsUnavailable(error.to_string()))?;
+        let auth = get_valid_auth_session(&self.user_dir).map_err(|error| {
+            match classify_auth_recovery_error(&error) {
+                // An unreachable broker is worth another attempt; anything else
+                // about the stored login needs the person.
+                AuthRecoveryFailureKind::Transient => {
+                    RequestSigningError::RecoveryTransient(format!("{error:#}"))
+                }
+                AuthRecoveryFailureKind::ReauthenticationRequired
+                | AuthRecoveryFailureKind::Local => {
+                    RequestSigningError::CredentialsUnavailable(error.to_string())
+                }
+            }
+        })?;
         let mut nonce = [0u8; 16];
         getrandom::getrandom(&mut nonce).map_err(|error| {
             RequestSigningError::SigningFailed(format!("secure nonce generation failed: {error}"))
