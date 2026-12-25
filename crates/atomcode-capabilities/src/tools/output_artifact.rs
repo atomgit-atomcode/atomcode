@@ -108,25 +108,27 @@ impl ArtifactStore {
     /// Immutable input records use full SHA-256 and a separate namespace. They
     /// cannot be fetched as ordinary model-visible output artifacts.
     pub fn put_input(&self, bytes: &[u8]) -> std::io::Result<String> {
-        use std::io::Write;
         self.prepare_dir()?;
         let id = format!("{:x}", Sha256::digest(bytes));
         let dir = self.dir.join("inputs");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&id);
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        match temp.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::read(&path)? != bytes {
+        match crate::create_once::write_new(&path, bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                #[cfg(target_os = "macos")]
+                let _guard = crate::create_once::read_guard(&dir)?;
+                let meta = std::fs::symlink_metadata(&path)?;
+                if !meta.is_file()
+                    || meta.len() != bytes.len() as u64
+                    || std::fs::read(&path)? != bytes
+                {
                     return Err(std::io::Error::other(
                         "input artifact hash collision or corruption",
                     ));
                 }
             }
-            Err(e) => return Err(e.error),
+            Err(e) => return Err(e),
         }
         Ok(id)
     }
@@ -139,8 +141,17 @@ impl ArtifactStore {
         {
             return Err(std::io::Error::other("invalid input artifact id"));
         }
-        let path = self.dir.join("inputs").join(id);
-        if std::fs::metadata(&path)?.len() > 64 * 1024 * 1024 {
+        let dir = self.dir.join("inputs");
+        #[cfg(target_os = "macos")]
+        let _guard = crate::create_once::read_guard(&dir)?;
+        let path = dir.join(id);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(
+                "input artifact must be a regular file",
+            ));
+        }
+        if meta.len() > 64 * 1024 * 1024 {
             return Err(std::io::Error::other("input artifact too large"));
         }
         let bytes = std::fs::read(path)?;
@@ -876,7 +887,29 @@ mod tests {
                 });
             }
         });
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 17);
+        let mut expected: std::collections::BTreeSet<_> = (0..16)
+            .map(|i| super::artifact_id(format!("output {i}").as_bytes()))
+            .collect();
+        expected.insert(".gitignore".to_owned());
+        let mut actual = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            // macOS may store extended attributes alongside each file on exFAT.
+            // Only allow AppleDouble records paired with an expected final file.
+            #[cfg(target_os = "macos")]
+            if name
+                .strip_prefix("._")
+                .is_some_and(|base| expected.contains(base))
+                && std::fs::read(entry.path())
+                    .unwrap()
+                    .starts_with(&[0, 5, 0x16, 7])
+            {
+                continue;
+            }
+            actual.insert(name);
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1513,6 +1546,29 @@ mod fetch_output_tests {
 #[cfg(test)]
 mod input_integrity_tests {
     use super::*;
+    #[test]
+    fn concurrent_immutable_input_writers_deduplicate_and_reject_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path());
+        let bytes = vec![42; 64 * 1024];
+        let id = format!("{:x}", Sha256::digest(&bytes));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(store.put_input(&bytes).unwrap(), id);
+                    assert_eq!(store.get_input(&id).unwrap(), bytes);
+                });
+            }
+        });
+        let path = dir.path().join("inputs").join(&id);
+        let damaged = vec![43; bytes.len()];
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(store.put_input(&bytes).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+    }
+
     #[test]
     fn inputs_are_session_isolated_and_verified_on_read() {
         let dir = tempfile::tempdir().unwrap();

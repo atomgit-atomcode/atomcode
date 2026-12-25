@@ -144,6 +144,9 @@ pub mod example_mcp;
 #[cfg(any(feature = "plugin", feature = "mcp"))]
 pub mod fs;
 
+#[cfg(any(feature = "setup", feature = "tools", feature = "memory"))]
+mod create_once;
+
 /// The shared "drop a wildcard `.gitignore` into a machine-local dir" helper.
 /// Its callers sit behind `setup`, `tools` and `memory` respectively, so it is
 /// compiled whenever any of those is on. Uses `tempfile`, which all three of

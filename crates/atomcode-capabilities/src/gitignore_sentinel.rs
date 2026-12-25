@@ -8,8 +8,7 @@
 //! non-atomic `fs::write`, the artifact copy was an atomic `NamedTempFile` +
 //! `persist_noclobber` that also refuses to clobber a competing writer — two
 //! independent implementations had drifted. This module is the artifact behavior
-//! promoted to a shared home (atomic write wins: it cannot interleave a partial
-//! sentinel with a concurrent writer). The setup wizard's machine-local state
+//! promoted to a shared home. The setup wizard's machine-local state
 //! is a NEW caller, not a former private copy. The session-marker copy is
 //! deliberately not converged here yet: the `session` feature is orthogonal to
 //! the `any(setup, tools, memory)` gate below, so folding it in is a
@@ -26,7 +25,7 @@
 //! are already tracked bypass ignore rules. It only reduces *accidental*
 //! additions.
 
-use std::io::Write;
+use std::io;
 use std::path::Path;
 
 /// Publish a wildcard-only `.gitignore` (contents `*\n`) into `dir` if it does
@@ -37,34 +36,25 @@ use std::path::Path;
 /// Callers that require wildcard coverage must also verify the existing rules.
 pub fn ensure_gitignore_sentinel(dir: &Path) -> std::io::Result<()> {
     let sentinel = dir.join(".gitignore");
-    match std::fs::symlink_metadata(&sentinel) {
-        Ok(meta) if meta.file_type().is_file() => return Ok(()),
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+    let check = || {
+        #[cfg(target_os = "macos")]
+        let _guard = crate::create_once::read_guard(dir)?;
+        if std::fs::symlink_metadata(&sentinel)?.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "machine-local .gitignore must be a regular file",
             ))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    };
+    match check() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
-    // Publish only complete contents, without overwriting a competing writer.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(b"*\n")?;
-    temp.as_file().sync_all()?;
-    match temp.persist_noclobber(&sentinel) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(&sentinel)?.file_type().is_file() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "machine-local .gitignore must be a regular file",
-                ))
-            }
-        }
-        Err(e) => Err(e.error),
+    match crate::create_once::write_new(&sentinel, b"*\n") {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check(),
+        result => result,
     }
 }
 
