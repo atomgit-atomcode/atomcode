@@ -2,7 +2,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { getGitBranch, postCommand, type GitBranchState } from '../api';
 import { useT } from '../settings';
-import { compactTokens, infoPlacement, type InfoPlacement } from '../lib/sessionInfo';
+import { compactTokens, type InfoPlacement } from '../lib/sessionInfo';
 import type { TodoItem } from '../lib/todoState';
 import type { MsgKey } from '../i18n';
 import { ChevronDown, CloseIcon, FolderIcon } from './icons';
@@ -31,7 +31,7 @@ function Section({ title, count, children }: { title: string; count?: string; ch
 
 /** Directory, tasks, team and context use of the bound conversation, beside it
  *  where there is room and over it where there is not. */
-export function SessionInfo({ sessionId, projectHash, cwd, info, running, teamCount, onTeamHost, onPlacement, onClose }: {
+export function SessionInfo({ sessionId, projectHash, cwd, info, running, teamCount, onTeamHost, placement, onClose }: {
   sessionId: string;
   projectHash: string;
   cwd: string;
@@ -40,33 +40,17 @@ export function SessionInfo({ sessionId, projectHash, cwd, info, running, teamCo
   teamCount: number;
   /** Where the team's own component draws its members. */
   onTeamHost: (host: HTMLElement | null) => void;
-  onPlacement: (placement: InfoPlacement | null) => void;
+  placement: InfoPlacement;
   onClose: () => void;
 }) {
   const t = useT();
   const panel = useRef<HTMLElement>(null);
-  const [placement, setPlacement] = useState<InfoPlacement | null>(null);
   const [branch, setBranch] = useState<GitBranchState | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [usageFailed, setUsageFailed] = useState(false);
   const mine = info?.sessionId === sessionId ? info : null;
   const todos = mine?.todos ?? [];
   const provider = mine?.provider ?? undefined;
-
-  useLayoutEffect(() => {
-    const column = panel.current?.parentElement;
-    if (!column) return;
-    const measure = () => {
-      // Zero while the column is hidden: keep the last answer.
-      if (column.offsetWidth) setPlacement(infoPlacement(column.offsetWidth));
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(column);
-    return () => observer.disconnect();
-  }, []);
-  useLayoutEffect(() => { onPlacement(placement); }, [placement]);
-  useLayoutEffect(() => () => onPlacement(null), []);
 
   // Over the conversation it behaves like a menu; beside it, it stays.
   useLayoutEffect(() => {

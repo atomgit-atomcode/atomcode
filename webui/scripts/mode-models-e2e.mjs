@@ -80,7 +80,7 @@ try{
   const releaseStartup=await waitForResponse(startup,'GET');
   const trigger=page.locator('.mode-selector-trigger');
   await trigger.click();
-  await page.locator('.mode-item-bypass').click();
+  await page.locator('.mode-item').filter({hasText:'Auto-approve everything'}).click();
   const confirm=await waitForResponse(change,'POST');
   assert.equal(mode,'bypass');
   if (!pending) await confirm();
@@ -150,6 +150,7 @@ try{
   await page.waitForFunction(()=>[...document.querySelectorAll('.model-selector-trigger')].some(el=>el.textContent.includes('fast-wire')));
   // Same-mode selection does not reapply bindings or issue another request.
   const before=modeRequests;
+  await page.keyboard.press('Escape'); // on a phone the open card covers the row above it
   await selectMode('Plan');assert.equal(modeRequests,before);
   await selectMode('Build');
   await page.waitForFunction(()=>[...document.querySelectorAll('.model-selector-trigger')].some(el=>el.textContent.includes('fast-wire')));

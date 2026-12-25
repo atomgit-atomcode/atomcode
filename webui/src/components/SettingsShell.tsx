@@ -2,7 +2,7 @@ import { createContext, type ComponentChildren, type JSX } from 'preact';
 import { useContext, useEffect, useRef } from 'preact/hooks';
 import { useT, type SettingsSection } from '../settings';
 import type { MsgKey } from '../i18n';
-import { BellIcon, ChipIcon, GearIcon, PackageIcon, PhoneIcon, PuzzleIcon } from './icons';
+import { ArrowLeft, BellIcon, ChipIcon, GearIcon, PackageIcon, PhoneIcon, PuzzleIcon } from './icons';
 
 export interface SettingsNavigation {
   /** Moves the open settings panel to another section. */
@@ -21,9 +21,10 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: (props: { size?: num
   { id: 'plugins', label: 'plugins.title', icon: PuzzleIcon },
 ];
 
-/** The section list beside every settings view, so they read as one panel. */
-export function SettingsNav({ current, onLeave }: {
+/** The section list beside every settings view, so they read as one page. */
+export function SettingsNav({ current, onClose, onLeave }: {
   current: SettingsSection;
+  onClose: () => void;
   /** Asked before moving on; `false` keeps the view open (it will call `proceed` itself). */
   onLeave?: (proceed: () => void) => boolean;
 }) {
@@ -35,6 +36,7 @@ export function SettingsNav({ current, onLeave }: {
   if (!nav) return null;
   const leave = (proceed: () => void) => { if (onLeave?.(proceed) !== false) proceed(); };
   return <nav class="settings-nav" aria-label={t('sidebar.settings')}>
+    <button type="button" class="settings-nav-item settings-nav-back" onClick={() => leave(onClose)}><ArrowLeft /><span>{t('settings.back')}</span></button>
     <div class="settings-nav-title">{t('sidebar.settings')}</div>
     {SECTIONS.map(({ id, label, icon: Icon }) => <button key={id} type="button" class="settings-nav-item" ref={id === current ? active : undefined}
       aria-current={id === current ? 'page' : undefined} onClick={() => { if (id !== current) leave(() => nav.go(id)); }}><Icon /><span>{t(label)}</span></button>)}

@@ -17,9 +17,9 @@ test('mixed CJK code text uses explicit fallbacks before a portable monospace fa
 });
 
 test('conversation text and composer share one adjustable body size', () => {
-  assert.match(appCss, /\.assistant-message-content\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.7;/s);
-  assert.match(appCss, /\.user-message-bubble\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.5;/s);
-  assert.match(appCss, /\.message-input\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.5;/s);
+  assert.match(appCss, /\.assistant-message-content\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.875rem\);[^}]*line-height:\s*1\.65;/s);
+  assert.match(appCss, /\.user-message-bubble\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.875rem\);[^}]*line-height:\s*1\.5;/s);
+  assert.match(appCss, /\.message-input\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.875rem\);[^}]*line-height:\s*1\.5;/s);
 });
 
 test('the wordmark matches the site while approval decisions use sans', () => {

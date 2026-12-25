@@ -5507,6 +5507,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             patchDisabled={!sessionId || busy || patchUploading}
             onAddImages={addImageFiles}
           />
+          <ModeSelector
+            value={modeState.displayMode}
+            disabled={Boolean(modeState.pendingMode)}
+            onChange={(m) => switchMode(m)}
+          />
           <button
             class={'btn-sync' + (synced ? ' active' : '')}
             disabled={compacting}
@@ -5576,11 +5581,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               </svg>
             </button>
           )}
-          <ModeSelector
-            value={modeState.displayMode}
-            disabled={Boolean(modeState.pendingMode)}
-            onChange={(m) => switchMode(m)}
-          />
           <ModelSelector
             effortBlocked={(!sync && busy) || Boolean(modeState.pendingMode)}
             onError={pushCommandNotice}
@@ -6642,7 +6642,8 @@ function AssistantMessageView({
   const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
     ? groups.hidden.has(part.tool.id) || toolRuns.hidden.has(part.tool.id) || !shouldShowToolRow(part.tool) : part.kind === 'text' && !part.text.trim());
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  // A turn with nothing to show yet has its status above the composer.
+  if (onlyHiddenPolls && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
@@ -6651,27 +6652,12 @@ function AssistantMessageView({
       {isError ? (
         <div class="error-message-content">
           {highlightText(text, search)}
-          {streaming && (
-            <span class="waiting-dots" role="status" aria-label={t('chat.waiting')}>
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-            </span>
-          )}
         </div>
       ) : (
         <>
           {/* Segments in chronological order: text→tool→text→tool,
               matching the TUI. Consecutive tools share one tool-list. */}
           {renderAssistantParts(msg.parts, search, groups, sessionId, toolRuns, quiet)}
-          {/* A running tool says so on its own row; dots under it would say it twice. */}
-          {streaming && !msg.parts.some(part => part.kind === 'tool' && part.tool.status === 'pending') && (
-            <span class="waiting-dots assistant-waiting-dots" role="status" aria-label={t('chat.waiting')}>
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-            </span>
-          )}
         </>
       )}
       {sources.length > 0 && (

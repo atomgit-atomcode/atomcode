@@ -10,7 +10,7 @@ import './CapabilityPages.css';
 
 /** A page in the main column. The conversation stays mounted behind it, so a
  *  running turn keeps streaming while this is open. */
-function CapabilityPage({ title, intro, actions, onClose, children }: {
+export function CapabilityPage({ title, intro, actions, onClose, children }: {
   title: string; intro: string; actions?: ComponentChildren; onClose: () => void; children: ComponentChildren;
 }) {
   const t = useT();

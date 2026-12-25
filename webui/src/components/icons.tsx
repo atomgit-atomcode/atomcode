@@ -7,6 +7,9 @@ function Icon({ size = 16, children }: { size?: number; children: ComponentChild
 }
 
 export const ChevronDown = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="m4 6 4 4 4-4" /></Icon>;
+export const ChevronRight = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="m6 4 4 4-4 4" /></Icon>;
+export const SearchIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><circle cx="7" cy="7" r="4.2" /><path d="m10.2 10.2 3.3 3.3" /></Icon>;
+export const ArrowLeft = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M13 8H3M7.2 3.8 3 8l4.2 4.2" /></Icon>;
 export const ArrowUp = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 13V3M3.8 7.2 8 3l4.2 4.2" /></Icon>;
 export const ArrowDown = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 3v10M3.8 8.8 8 13l4.2-4.2" /></Icon>;
 export const CloseIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m4 4 8 8M12 4l-8 8" /></Icon>;
@@ -30,6 +33,7 @@ export const BellIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}>
 export const ChipIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><rect x="4" y="4" width="8" height="8" rx="1.2" /><path d="M6.5 1.6v2.4M9.5 1.6v2.4M6.5 12v2.4M9.5 12v2.4M1.6 6.5H4M1.6 9.5H4M12 6.5h2.4M12 9.5h2.4" /></Icon>;
 export const PuzzleIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M3 4h3V3a2 2 0 0 1 4 0v1h3v3h.5a1.5 1.5 0 0 1 0 3H13v3H9.5v-.5a1.5 1.5 0 0 0-3 0v.5H3z" /></Icon>;
 export const PackageIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 1.8 14 4.9v6.2l-6 3.1-6-3.1V4.9zM2 4.9 8 8l6-3.1M8 8v6.2" /></Icon>;
+export const ShieldIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 1.8 13 4v3.6c0 3-2 5.3-5 6.6-3-1.3-5-3.6-5-6.6V4z" /></Icon>;
 export const SyncIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M5.3 2.2 2.6 5l2.7 2.8M2.6 5h10.8M10.7 13.8l2.7-2.8-2.7-2.8M13.4 11H2.6" /></Icon>;
 export const TerminalIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" /><path d="m4.5 6 2.3 2-2.3 2M8.5 10.2h3" /></Icon>;
 export const DiffIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><circle cx="4.5" cy="3.6" r="1.7" /><circle cx="4.5" cy="12.4" r="1.7" /><circle cx="11.5" cy="6.5" r="1.7" /><path d="M4.5 5.3v5.4M11.5 8.2c0 2.2-2.2 2.4-4.2 3" /></Icon>;

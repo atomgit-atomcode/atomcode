@@ -61,7 +61,8 @@ const THEME_KEY = 'atomcode.theme';
 const LANG_KEY = 'atomcode.lang';
 const FONT_SCALE_KEY = 'atomcode.fontScale';
 const FESTIVE_KEY = 'atomcode.festive';
-const BODY_SIZE_KEY = 'atomcode.bodySize';
+const OLD_BODY_SIZE_KEY = 'atomcode.bodySize';
+const BODY_SIZE_KEY = 'atomcode.bodySize-chosen';
 const PROCESS_DETAIL_KEY = 'atomcode.processDetail';
 
 function readTheme(): Theme {
@@ -96,14 +97,20 @@ function readFontScale(): FontScale {
   return 'normal';
 }
 
+const DEFAULT_BODY_SIZE: BodySize = 14; // keep in sync with the `--app-body-size` fallback in app.css
+
 function readBodySize(): BodySize {
   try {
     const v = Number(localStorage.getItem(BODY_SIZE_KEY)) as BodySize;
     if (BODY_SIZES.includes(v)) return v;
+    // Earlier builds stored the size even when nobody had picked one, so their
+    // default of 15 is no choice; any other size is.
+    const old = Number(localStorage.getItem(OLD_BODY_SIZE_KEY)) as BodySize;
+    if (old !== 15 && BODY_SIZES.includes(old)) return old;
   } catch {
     /* ignore */
   }
-  return 15; // keep in sync with the `--app-body-size` fallback in theme.css
+  return DEFAULT_BODY_SIZE;
 }
 
 function readProcessDetail(): ProcessDetail {
@@ -179,6 +186,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   useEffect(() => {
     document.documentElement.style.setProperty('--app-body-size', `${bodySize / 16}rem`);
     try {
+      if (bodySize === readBodySize()) return;
       localStorage.setItem(BODY_SIZE_KEY, String(bodySize));
     } catch {
       /* ignore */

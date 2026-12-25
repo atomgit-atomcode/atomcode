@@ -225,6 +225,12 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   }
 
   useEffect(() => { edited.current = false; }, [panel]);
+  /** An edited form is not dropped without asking. */
+  const mayLeave = (proceed: () => void) => {
+    if (!panel || !edited.current) return true;
+    setLeave(() => proceed);
+    return false;
+  };
 
   const toggle = (next: Panel) => setPanel((cur) => (samePanel(cur, next) ? null : next));
 
@@ -241,23 +247,19 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <>
-      <ModalOverlay>
+      <ModalOverlay class="settings-overlay">
         <div class="modal-card settings-shell model-config-modal">
           <div class="modal-header">
             <h3>{t('settings.menuModel')}</h3>
-            <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
+            <button class="ghost-btn modal-close" onClick={() => { if (mayLeave(onClose)) onClose(); }} aria-label={t('settings.close')}>
               <CloseIcon />
             </button>
           </div>
-          <SettingsNav current="model" onLeave={proceed => {
-            if (!panel || !edited.current) return true;
-            setLeave(() => proceed);
-            return false;
-          }} />
+          <SettingsNav current="model" onClose={onClose} onLeave={mayLeave} />
           <div class="modal-body">
             <div class="model-config-page" onInput={() => { edited.current = true; }}>
               {modeSettings && <ModeModelsDialog onClose={() => setModeSettings(false)} />}
-              <p class="model-config-intro">{t('providers.intro')}</p>
+              <p class="model-config-intro">{t('providers.intro')}{accounts.some((a) => a.managed) && ' ' + t('providers.managedHint')}</p>
               {loadError && (
                 <div class="modal-error">
                   {t('settings.loadFailed')}: {loadError}
@@ -415,7 +417,7 @@ function AccountCard({
   const label = account.label ?? account.id;
   const editable = !account.managed;
   return (
-    <div class={'provider-card account-card' + (models.some((m) => m.is_default) ? ' default' : '')}>
+    <section class="account-card" aria-label={label}>
       <div class="provider-card-head">
         <div class="provider-identity">
           <span class="provider-name">{label}</span>
@@ -447,7 +449,6 @@ function AccountCard({
       </div>
       <div class="provider-card-body">
         {account.base_url && <code title={account.base_url}>{account.base_url}</code>}
-        {account.managed && <span>{t('providers.managedHint')}</span>}
         {account.legacy && !account.managed && <span>{t('providers.legacyHint')}</span>}
         <ProbeLine probe={probe} onProbe={account.probeable && editable ? onProbe : undefined} onApplyFix={onApplyFix} />
       </div>
@@ -468,33 +469,33 @@ function AccountCard({
         {models.map((m) => (
           <div key={m.name} class="account-model">
             <div class="account-model-row">
-              <span class="account-model-name">{m.display_name || m.model}</span>
-              {m.display_name && <code>{m.model}</code>}
-              {m.context_window ? <span class="account-model-meta">{formatTokens(m.context_window)}</span> : null}
-              {m.supports_vision && <span class="account-model-meta">{t('providers.vision')}</span>}
-              {(m.reasoning_effort || (m.reasoning_effort_levels?.length ?? 0) > 0) && (
-                <span class="account-model-meta" title={(m.reasoning_effort_levels ?? []).join(' / ')}>
-                  {t('providers.reasoning')} {m.reasoning_effort ?? (m.reasoning_effort_levels ?? []).join('/')}
-                </span>
-              )}
-              {m.is_default && <span class="provider-default-badge">{t('settings.default')}</span>}
-              <div class="provider-card-actions">
-                {!m.is_default && (
-                  <button class="provider-action-btn" type="button" onClick={() => onDefault(m.name)}>
-                    {t('settings.setAsDefault')}
+              <button
+                class="account-model-pick"
+                type="button"
+                aria-pressed={m.is_default}
+                title={t(m.is_default ? 'settings.default' : 'settings.setAsDefault')}
+                onClick={() => { if (!m.is_default) onDefault(m.name); }}
+              >
+                <span class="account-model-dot" aria-hidden="true" />
+                <span class="account-model-name">{m.display_name || m.model}</span>
+                {m.display_name && <code>{m.model}</code>}
+                {m.is_default && <span class="account-model-default">{t('settings.default')}</span>}
+              </button>
+              {editable && !m.managed && (
+                <div class="account-model-actions">
+                  <button class="link-btn" type="button" onClick={() => onToggle({ kind: 'model', id: m.name })}>
+                    {t('settings.edit')}
                   </button>
-                )}
-                {editable && !m.managed && (
-                  <>
-                    <button class="provider-action-btn" type="button" onClick={() => onToggle({ kind: 'model', id: m.name })}>
-                      {t('settings.edit')}
-                    </button>
-                    <button class="provider-action-btn danger" type="button" onClick={() => onDeleteModel(m)}>
-                      {t('settings.delete')}
-                    </button>
-                  </>
-                )}
-              </div>
+                  <button class="link-btn danger" type="button" onClick={() => onDeleteModel(m)}>
+                    {t('settings.delete')}
+                  </button>
+                </div>
+              )}
+              <span class="account-model-facts">
+                {m.supports_vision && <span>{t('providers.vision')}</span>}
+                <ReasoningFact model={m} />
+                {m.context_window ? <span class="account-model-window">{formatTokens(m.context_window)}</span> : null}
+              </span>
             </div>
             {samePanel(panel, { kind: 'model', id: m.name }) && (
               <ModelEditor
@@ -508,8 +509,17 @@ function AccountCard({
           </div>
         ))}
       </div>
-    </div>
+    </section>
   );
+}
+
+/** The level in use, or the range on offer; every level is in the tooltip. */
+function ReasoningFact({ model }: { model: ProviderInfo }) {
+  const { t } = useSettings();
+  const levels = model.reasoning_effort_levels ?? [];
+  const shown = model.reasoning_effort ?? (levels.length > 1 ? `${levels[0]}–${levels[levels.length - 1]}` : levels[0]);
+  if (!shown) return null;
+  return <span title={levels.join(' / ')}>{t('providers.reasoning')} {shown}</span>;
 }
 
 /** The last connectivity check, said once under the account. */

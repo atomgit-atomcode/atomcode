@@ -45,13 +45,56 @@ try {
   await page.waitForFunction(() => document.querySelector('.message-input')?.value === '/review ');
   await composer.fill('');
 
+  // Automations are a page like the others, but never drop an unsaved draft.
+  const automation = page.locator('.sidebar-action').filter({ hasText: '自动化任务' });
+  await automation.click();
+  assert.equal(await automation.getAttribute('aria-current'), 'page');
+  await page.locator('.automation-card-heading').filter({ hasText: '每日依赖检查' }).click();
+  await page.locator('.automation-editor textarea').fill('改了一半的指令');
+  for (const leave of [
+    () => page.locator('.sidebar-action').filter({ hasText: '技能' }).click(),
+    () => page.locator('.session-item.active').getByText('修复登录页').click(),
+    () => page.locator('.capability-close').click(),
+  ]) {
+    await leave();
+    await page.locator('.btn').filter({ hasText: '继续编辑' }).click();
+    assert.equal(await page.locator('.automation-editor textarea').inputValue(), '改了一半的指令');
+  }
+  await page.locator('.sidebar-action').filter({ hasText: '技能' }).click();
+  await page.locator('.btn').filter({ hasText: '放弃更改' }).click();
+  await page.getByLabel('搜索技能').waitFor();
+  assert.equal(await page.locator('.automation-body').count(), 0);
+
+  // Settings cover the app; both ways out ask before dropping an edited form.
+  await page.locator('.sidebar-settings-btn').first().click();
+  await page.locator('.settings-nav').getByRole('button', { name: '模型', exact: true }).click();
+  const shell = await box(page.locator('.settings-shell'));
+  assert.deepEqual([shell.x, shell.width], [0, 1440]);
+  await page.locator('.account-card').filter({ hasText: 'Alibaba' }).getByRole('button', { name: '编辑连接' }).click();
+  await page.locator('.inline-editor input').first().fill('改了一半');
+  const back = page.getByRole('button', { name: '返回应用' });
+  for (const leave of [back, page.locator('.settings-shell .modal-close')]) {
+    await leave.click();
+    await page.locator('.modal-card-sm .btn').first().click();
+    assert.equal(await page.locator('.inline-editor input').first().inputValue(), '改了一半');
+  }
+  await page.locator('.inline-editor').getByRole('button', { name: '取消' }).click();
+  await back.click();
+  await page.locator('.settings-shell').waitFor({ state: 'detached' });
+
   await page.locator('.sidebar-action').filter({ hasText: 'MCP' }).click();
   await page.getByText('401 Unauthorized').waitFor();
   await page.getByText('6 个工具').waitFor();
   await page.locator('.session-item.active').getByText('修复登录页').click();
   await page.locator('.capability-page').waitFor({ state: 'detached' });
 
-  // The panel moves the conversation over instead of covering it.
+  // With room beside the conversation it is there from the start, and stays
+  // closed once closed. It moves the conversation over instead of covering it.
+  await panel.waitFor();
+  await toggle.click();
+  await page.reload();
+  await page.getByText('注册页也顺便检查一下').first().waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   await toggle.click();
   await panel.getByText('已用 29.4k，共 128k').waitFor();
   await panel.getByText('fix/login-overflow').waitFor();
@@ -67,6 +110,11 @@ try {
   await panel.getByText('1/2').waitFor();
   assert.equal(await page.locator('.todo-progress-panel').count(), 0, 'tasks are shown once');
   await page.reload();
+  await panel.waitFor();
+  // Opening the workspace takes the room: it steps aside and comes back.
+  await page.locator('.workbench-toggle').click();
+  await panel.waitFor({ state: 'detached' });
+  await page.locator('.workbench header').getByRole('button').last().click();
   await panel.waitFor();
   await panel.getByRole('button', { name: /scout/ }).click();
   await page.getByRole('complementary', { name: 'scout' }).getByText('其他页面没有写死的宽度。').waitFor();

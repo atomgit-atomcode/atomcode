@@ -5,12 +5,13 @@ import { randomId } from '../lib/randomId';
 import { DshPanelNavigation, DshPluginView, type PanelResource, type PanelPlacement } from './DshToolCard';
 import { lazy, Suspense } from "preact/compat";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ApiCallError, RelayRejectedError, workbenchRequest } from "../api";
+import { ApiCallError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
-import { ArrowUp, CloseIcon, DiffIcon, FileIcon, FolderIcon, MaximizeIcon, PlusIcon, RefreshIcon, RestoreIcon, RightPanelIcon, SplitIcon, TerminalIcon } from "./icons";
+import { CloseIcon, DiffIcon, FileIcon, FolderIcon, MaximizeIcon, PlusIcon, RefreshIcon, RestoreIcon, RightPanelIcon, SplitIcon, TerminalIcon } from "./icons";
 import { copyToClipboard } from "../lib/clipboard";
 import "./Workbench.css";
 import { WorkbenchEditor } from "./WorkbenchEditor";
+import { WorkbenchFiles } from "./WorkbenchFiles";
 import { WorkbenchGit } from "./WorkbenchGit";
 import { FileContent, FileGitDiff } from "./WorkbenchViewer";
 import { WorkbenchCache } from "../lib/workbenchCache";
@@ -18,9 +19,9 @@ import { draftDirty, type WorkbenchDraft } from "../lib/workbenchDraft";
 const TerminalView = lazy(() =>
   import("./WorkbenchTerminal").then((m) => ({ default: m.WorkbenchTerminal })),
 );
-type Entry = { name: string; directory: boolean };
 type Saved = {
-  path: string;
+  /** Folders open in the file tree, relative to the workspace. */
+  folders: string[];
   files: string[];
   selected: string;
   terminals: string[];
@@ -36,7 +37,7 @@ type Saved = {
   dshLeftPane?: string;
 };
 const empty = (): Saved => ({
-  path: "",
+  folders: [],
   files: [],
   selected: "",
   terminals: [],
@@ -188,10 +189,6 @@ export function Workbench({
       }
     }
   }
-  const [entries, setEntries] = useState<Entry[]>([]);
-  const directory = useRef<{ session: string; path: string; loaded: boolean } | null>(null);
-  const [filesState, setFilesState] = useState<"loading" | "ready" | "failed" | "stale">("loading");
-  const [directoryError, setDirectoryError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
@@ -250,44 +247,6 @@ export function Workbench({
     }, 400);
     return () => clearTimeout(timer);
   }, [saved, session]);
-  useEffect(() => {
-    if (!expanded) return;
-    let cancelled = false;
-    if (directory.current?.session !== session || directory.current.path !== saved.path) {
-      directory.current = { session, path: saved.path, loaded: false };
-    }
-    const scope = directory.current;
-    // Polling and focus refreshes must not unmount the current rows: doing so
-    // flashes the tree and resets its scroll/focus even when nothing changed.
-    // A new directory still clears the old rows while its first load is pending.
-    if (!scope.loaded) {
-      setDirectoryError("");
-      setEntries([]);
-      setFilesState("loading");
-    }
-    workbenchRequest<Entry[]>(
-      "files?" + new URLSearchParams({ session_id: session, path: saved.path }),
-    )
-      .then((data) => {
-        if (!cancelled) {
-          scope.loaded = true;
-          setDirectoryError("");
-          setEntries(old => old.length === data.length && old.every((entry, i) =>
-            entry.name === data[i].name && entry.directory === data[i].directory,
-          ) ? old : data);
-          setFilesState("ready");
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setDirectoryError(e instanceof RelayRejectedError ? "" : String(e));
-          setFilesState(scope.loaded ? "stale" : "failed");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [expanded, session, saved.path, version]);
   const update = (patch: Partial<Saved>) =>
     setSaved((old) => ({ ...old, ...patch }));
   // Read-only panels claim under their own key: the same session may also
@@ -757,7 +716,6 @@ export function Workbench({
             : "Read-only · Browsing a past session: view files and current Git diffs only — no editing, saving or terminals. Content is the disk as it is now, not a snapshot from then."}
         </p>
       )}
-      {tab === "files" && !fileSelected && directoryError && <p role="alert" class="workbench-error">{directoryError}</p>}
       {error && (
         <p role="alert" class="workbench-error">
           {error}
@@ -854,47 +812,25 @@ export function Workbench({
         </div>
       ) : tab === "files" ? (
         <>
-          <div class="workbench-path" hidden={fileSelected}>
-            <button
-              disabled={!saved.path}
-              aria-label={zh ? "上一级" : "Parent folder"}
-              onClick={() =>
-                update({ path: saved.path.split("/").slice(0, -1).join("/") })
-              }
-            >
-              <ArrowUp size={14} />
-            </button>
-            <code title={cwd}>{[cwd.split(/[\\/]/).filter(Boolean).pop(), saved.path].filter(Boolean).join("/") || "/"}</code>
-          </div>
-          <div
-            class="workbench-tree"
+          <WorkbenchFiles
+            session={session}
+            cwd={cwd}
             hidden={fileSelected}
-            aria-label={zh ? "文件列表" : "File list"}
-          >
-            {filesState === "loading" && <p role="status">{zh ? "正在加载目录…" : "Loading directory…"}</p>}
-            {(filesState === "failed" || filesState === "stale") && <p role="status">
-              {filesState === "stale"
-                ? (zh ? "刷新失败，显示上次的目录。" : "Refresh failed. Showing the last directory listing.")
-                : (zh ? "目录加载失败。" : "Directory could not be loaded.")}
-              <button onClick={() => setVersion(v => v + 1)}>{zh ? "重试" : "Retry"}</button>
-            </p>}
-            {filesState === "ready" && entries.length === 0 && <p role="status">{zh ? "空目录" : "Empty directory"}</p>}
-            {entries.map((entry) => (
-              <button
-                key={entry.name}
-                onClick={() => {
-                  const path = [saved.path, entry.name]
-                    .filter(Boolean)
-                    .join("/");
-                  if (entry.directory) update({ path });
-                  else openFile(path);
-                }}
-              >
-                {entry.directory ? <FolderIcon size={14} /> : <FileIcon size={14} />}
-                <span>{entry.name}</span>
-              </button>
-            ))}
-          </div>
+            open={saved.folders}
+            active={expanded}
+            version={version}
+            zh={zh}
+            onToggle={(path) => setSaved((old) => ({
+              ...old,
+              folders: old.folders.includes(path) ? old.folders.filter((folder) => folder !== path) : [...old.folders, path],
+            }))}
+            onReveal={(path) => setSaved((old) => ({
+              ...old,
+              folders: [...new Set([...old.folders, ...path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))])],
+            }))}
+            onOpenFile={(path) => openFile(path)}
+            onRetry={() => setVersion((v) => v + 1)}
+          />
           {fileSelected ? (
             <>
               <div class="workbench-file-mode" role="group" aria-label={zh ? "文件视图" : "File view"}>

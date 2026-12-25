@@ -37,7 +37,6 @@ interface SidebarProps {
   activeSessionId: string | null;
   onSelect: (session: SessionMetaWithProject) => void;
   onNew: () => void;
-  onOpenAutomation?: () => void;
   /** Start a new session in a SPECIFIC project's working directory (the per-row
    *  `+` in the workspace tree). Wired to the same "switch cwd + open" path as
    *  the project switcher. */
@@ -68,8 +67,8 @@ interface SidebarProps {
   /** Called after a session is deleted. */
   onSessionDeleted?: (id: string) => void;
   /** Which of the main column's own pages is open, and how to open one. */
-  page?: 'skills' | 'mcp' | null;
-  onOpenPage?: (page: 'skills' | 'mcp') => void;
+  page?: 'automation' | 'skills' | 'mcp' | null;
+  onOpenPage?: (page: 'automation' | 'skills' | 'mcp') => void;
   mcpCount?: number;
   /** Open the working-directory picker (to switch to / start a project in any dir). */
   onOpenCwd?: () => void;
@@ -295,7 +294,6 @@ export function Sidebar({
   activeSessionId,
   onSelect,
   onNew,
-  onOpenAutomation,
   onNewInProject,
   onOpenSettings,
   open,
@@ -1099,10 +1097,11 @@ export function Sidebar({
           >
             <PlusIcon />
           </button>
-          {onOpenAutomation && <button class="rail-btn" onClick={onOpenAutomation} title={lang === 'zh' ? '自动化任务' : 'Automations'} aria-label={lang === 'zh' ? '自动化任务' : 'Automations'}><ScheduleIcon/></button>}
+          <button class="rail-btn" onClick={() => onOpenPage?.('automation')} aria-current={page === 'automation' ? 'page' : undefined} title={lang === 'zh' ? '自动化任务' : 'Automations'} aria-label={lang === 'zh' ? '自动化任务' : 'Automations'}><ScheduleIcon/></button>
           <button
             class="rail-btn"
             onClick={() => onOpenPage?.('skills')}
+            aria-current={page === 'skills' ? 'page' : undefined}
             title={t('sidebar.skills')}
             aria-label={t('sidebar.skills')}
           >
@@ -1111,6 +1110,7 @@ export function Sidebar({
           <button
             class="rail-btn"
             onClick={() => onOpenPage?.('mcp')}
+            aria-current={page === 'mcp' ? 'page' : undefined}
             title={t('sidebar.mcp')}
             aria-label={t('sidebar.mcp')}
           >
@@ -1163,10 +1163,10 @@ export function Sidebar({
           <span class="sidebar-action-icon"><PlusIcon /></span>
           <span class="sidebar-action-label">{t('sidebar.newChat')}</span>
         </button>
-        {onOpenAutomation && <button class="sidebar-action" onClick={onOpenAutomation}>
+        <button class="sidebar-action" onClick={() => onOpenPage?.('automation')} aria-current={page === 'automation' ? 'page' : undefined}>
           <span class="sidebar-action-icon"><ScheduleIcon /></span>
           <span class="sidebar-action-label">{lang === 'zh' ? '自动化任务' : 'Automations'}</span>
-        </button>}
+        </button>
         <button class="sidebar-action" onClick={() => onOpenPage?.('skills')} aria-current={page === 'skills' ? 'page' : undefined}>
           <span class="sidebar-action-icon"><SparklesIcon /></span>
           <span class="sidebar-action-label">{t('sidebar.skills')}</span>

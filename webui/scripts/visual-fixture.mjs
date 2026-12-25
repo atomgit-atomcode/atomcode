@@ -54,6 +54,22 @@ const files = {
   src: [{ name: 'pages', directory: true }, { name: 'main.ts', directory: false }],
   'src/pages': [{ name: 'Login.css', directory: false }, { name: 'Register.css', directory: false }],
 };
+const provider = (name, account, extra = {}) => ({ name, model: name, account, is_default: false, managed: account === 'atomgit', supports_vision: true, ...extra });
+const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
+const config = { path: '/home/me/.atomcode/config.toml', notifications: { enabled: false },
+  provider_accounts: [
+    { id: 'atomgit', label: 'AtomGit', type: 'openai', preset_name: 'OpenAI', managed: true, has_api_key: true, base_url: 'https://llm-api.atomgit.com/v1' },
+    { id: 'aliyun', label: 'Alibaba Cloud Token Plan', type: 'openai', managed: false, has_api_key: true, base_url: 'https://dashscope.example.com/v1' },
+    { id: 'mine', label: 'my-gateway', type: 'openai', managed: false, custom: true, has_api_key: false, base_url: 'http://10.0.0.8:8000/v1' },
+  ],
+  providers: [
+    provider('qwen4-35b-a3b', 'atomgit', { context_window: 1e6, reasoning_effort: 'auto' }),
+    provider('deepseek-v4', 'atomgit', { context_window: 512e3, is_default: true, reasoning_effort_levels: ['low', 'high', 'max'] }),
+    provider('lumen-alpha', 'atomgit', { context_window: 1e6, reasoning_effort_levels: levels }),
+    provider('lumen-lite', 'atomgit', { context_window: 512e3 }),
+    provider('qwen4-max', 'aliyun', { context_window: 256e3, reasoning_effort_levels: levels }),
+    provider('local-coder', 'mine', { display_name: '本地模型', context_window: 128e3, supports_vision: false }),
+  ] };
 const model = { name: 'deepseek-v4', model: 'deepseek-v4', provider: 'deepseek', effort_levels: ['low', 'medium', 'high'] };
 
 /** `history` replaces the sample conversation, e.g. with a long one to measure. */
@@ -82,7 +98,7 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     if (path === '/project') return json({ working_dir: '/work/shop-web', project_hash: 'shop-web' });
     if (path === '/projects') return json(projects);
     if (path === '/sessions') return json(sessions);
-    if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
+    if (path === '/config') return json(config);
     if (path === '/models') return json([model]);
     if (path === '/live/mode') return json({ mode: 'build' });
     if (path === '/live/switch_session') return json({ ok: true, session_id: 's1' });
@@ -92,6 +108,8 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     if (path === '/project/git-branch') return json({ working_dir: '/work/shop-web', branch: 'fix/login-overflow' });
     if (path === '/command') return json({ kind: 'context', used_tokens: 29400, total_messages: 9, ctx_window: 128000, utilization: 0.23, ctx_name: model.model });
     if (path === '/workbench/files') return json(files[new URL(req.url, 'http://localhost').searchParams.get('path') ?? ''] ?? []);
+    if (path === '/schedules') return json([{ revision: 'r1', registration: 'registered', running: false, next_run: null, task: { id: 'a1', title: '每日依赖检查', prompt: '检查过期依赖并给出升级建议', cwd: '/work/shop-web', schedule: { kind: 'daily', time: '09:00' }, permission_mode: 'plan', allow_unattended_auto: false, notify: 'important', enabled: true, created_at: 0 } }]);
+    if (path === '/fs/search') return json({ path: '/work/shop-web', matches: [{ path: 'src/pages/Login.css', is_dir: false }] });
     if (path === '/workbench/preview') { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.end(css); }
     if (path === '/workbench/text') return json({ content: css, revision: '1' });
     if (path === '/workbench/git') return json([{ path: 'src/pages/Login.css', index: ' ', worktree: 'M', additions: 1, deletions: 1 }]);
@@ -141,14 +159,13 @@ if (direct && arg('serve')) {
       await page.locator('.turn-process-toggle').first().click();
       await page.locator('.messages-container').last().evaluate(el => { el.scrollTop = 0; });
       await shot('process');
-      await page.locator('.session-info-toggle').click();
       await page.locator('.session-info').waitFor();
       await shot('session-info');
       await page.locator('.session-info-toggle').click();
-      for (const name of ['技能', 'MCP']) {
+      for (const name of ['自动化任务', '技能', 'MCP']) {
         await page.locator('.sidebar-action').filter({ hasText: name }).click();
         await page.locator('.capability-page').waitFor();
-        await shot(name === 'MCP' ? 'mcp' : 'skills');
+        await shot({ 自动化任务: 'automation', 技能: 'skills', MCP: 'mcp' }[name]);
       }
       await page.locator('.capability-close').click();
       await page.locator('.sidebar-settings-btn').first().click();
@@ -171,6 +188,10 @@ if (direct && arg('serve')) {
       await page.locator('.workbench nav').getByRole('button', { name: '文件', exact: true }).click();
       for (const name of ['src', 'pages']) await page.locator('.workbench-tree').getByRole('button', { name, exact: true }).click();
       await shot('workspace-files');
+      await page.locator('.workbench-search input').fill('login');
+      await page.locator('.workbench-results button').first().waitFor();
+      await shot('workspace-search');
+      await page.locator('.workbench-search input').press('Escape');
       await page.locator('.workbench-tree').getByRole('button', { name: 'Login.css' }).click();
       await page.locator('.code-line').first().waitFor();
       await shot('workspace-file');

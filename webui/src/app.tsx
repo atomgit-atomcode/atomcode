@@ -3,7 +3,7 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 // Two-column layout: sidebar + chat, header with cwd breadcrumb + config.
 // VSCode design system: timeline messages, violet brand, floating input.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, leavesRunning, sessionSelectionDisposition } from './lib/sessionBrowse';
 import { terminalFollow } from './lib/terminalFollow';
 import { Chat } from './components/Chat';
@@ -21,7 +21,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ListIcon, MenuIcon, RightPanelIcon } from './components/icons';
 import { McpPage, SkillsPage } from './components/CapabilityPages';
 import { SessionInfo, type ConversationInfo } from './components/SessionInfo';
-import type { InfoPlacement } from './lib/sessionInfo';
+import { infoPlacement as placeInfo, type InfoPlacement } from './lib/sessionInfo';
 import { useMcp } from './mcp';
 import { ProcessDetailPicker } from './components/ProcessDetailPicker';
 import { SettingsNavContext, type SettingsNavigation } from './components/SettingsShell';
@@ -58,10 +58,9 @@ function shortSessionId(id: string): string {
   return id.slice(0, 8);
 }
 
-const SESSION_INFO_KEY = 'atomcode-session-info';
-/** Remembered only where it fits beside the chat; it never greets a phone. */
-function readSessionInfoOpen(): boolean {
-  try { return window.innerWidth > 1200 && localStorage.getItem(SESSION_INFO_KEY) === '1'; } catch { return false; }
+const SESSION_INFO_HIDDEN_KEY = 'atomcode-session-info-hidden';
+function readSessionInfoHidden(): boolean {
+  try { return localStorage.getItem(SESSION_INFO_HIDDEN_KEY) === '1'; } catch { return false; }
 }
 
 // Persistent sidebar width (localStorage-backed).
@@ -169,21 +168,43 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   const [pending, setPending] = useState<any | null>(null);
   const [showCwd, setShowCwd] = useState(false);
   // Skills and MCP are pages of the main column. The chat stays mounted behind.
-  const [page, setPage] = useState<'skills' | 'mcp' | null>(null);
+  const [page, setPage] = useState<'automation' | 'skills' | 'mcp' | null>(null);
   const closePage = useCallback(() => setPage(null), []);
+  /** A page with an unsaved draft asks before it is left. */
+  const leaveGuard = useRef<((leave: () => void) => void) | null>(null);
+  const leavePage = (leave: () => void) => leaveGuard.current ? leaveGuard.current(leave) : leave();
   const mcp = useMcp(browseSession?.id ?? sessionId, page === 'mcp');
-  const [infoOpen, setInfoOpen] = useState(readSessionInfoOpen);
-  const [infoPlacement, setInfoPlacement] = useState<InfoPlacement | null>(null);
+  // Beside the chat it is there until someone closes it, which is remembered.
+  // Where it would cover the chat it opens only when asked, like a menu.
+  const [infoHidden, setInfoHidden] = useState(readSessionInfoHidden);
+  const [infoOver, setInfoOver] = useState(false);
+  const [infoPlacement, setInfoPlacement] = useState<InfoPlacement>('over');
+  const [chatColumn, setChatColumn] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!chatColumn) return;
+    const measure = () => {
+      // Zero while the column is hidden: keep the last answer.
+      if (chatColumn.offsetWidth) setInfoPlacement(placeInfo(chatColumn.offsetWidth));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(chatColumn);
+    return () => observer.disconnect();
+  }, [chatColumn]);
+  useEffect(() => setInfoOver(false), [infoPlacement]);
+  const infoOpen = infoPlacement === 'over' ? infoOver : !infoHidden;
   const [conversationInfo, setConversationInfo] = useState<ConversationInfo | null>(null);
   const [teamCount, setTeamCount] = useState(0);
   const [teamRosterHost, setTeamRosterHost] = useState<HTMLElement | null>(null);
-  const closeInfo = useCallback(() => setInfoOpen(false), []);
+  const closeInfo = useCallback(() => setInfoOver(false), []);
   function chooseInfo(open: boolean) {
-    setInfoOpen(open);
-    try { localStorage.setItem(SESSION_INFO_KEY, open ? '1' : '0'); } catch { /* optional storage */ }
+    if (infoPlacement === 'over') { setInfoOver(open); return; }
+    setInfoHidden(!open);
+    try { localStorage.setItem(SESSION_INFO_HIDDEN_KEY, open ? '0' : '1'); } catch { /* optional storage */ }
   }
-  const [showAutomation, setShowAutomation] = useState(false);
+  // Leaving the page drops what it was still opening.
   const automationNavigation = useRef(0);
+  useLayoutEffect(() => { automationNavigation.current++; }, [page]);
   const composerSequence = useRef(0);
   const [composerInsert, setComposerInsert] = useState<{text: string; seq: number; sessionId: string} | null>(null);
   const [showSourceControl, setShowSourceControl] = useState(false);
@@ -787,10 +808,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       <Sidebar
         activeSessionId={browseSession?.id ?? sessionId}
         runningSessionId={executionActive ? sessionId : null}
-        onSelect={(session) => { closePage(); handleSelectSession(session); }}
-        onNew={() => { closePage(); handleNewSession(); }}
-        onOpenAutomation={() => { automationNavigation.current++; setSidebarOpen(false); setShowAutomation(true); }}
-        onNewInProject={(dir) => { closePage(); handleNewInProject(dir); }}
+        onSelect={(session) => leavePage(() => { closePage(); handleSelectSession(session); })}
+        onNew={() => leavePage(() => { closePage(); handleNewSession(); })}
+        onNewInProject={(dir) => leavePage(() => { closePage(); handleNewInProject(dir); })}
         open={sidebarOpen}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -803,7 +823,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         onSessionRenamed={handleSessionRenamed}
         onSessionDeleted={handleSessionDeleted}
         page={page}
-        onOpenPage={(next) => { setSidebarOpen(false); setPage(next); }}
+        onOpenPage={(next) => { setSidebarOpen(false); if (next !== page) leavePage(() => setPage(next)); }}
         mcpCount={mcp.status?.servers?.length ?? 0}
         onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
@@ -837,6 +857,25 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       <div class={'main-column' + (page ? ' has-page' : '')}>
         {page === 'skills' && <SkillsPage onClose={closePage}
           onPick={(name) => { closePage(); setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }} />}
+        {page === 'automation' && <Automation cwd={cwd} leaveGuard={leaveGuard} onCreateInChat={async () => {
+          const generation = automationNavigation.current;
+          let sync = false;
+          try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* no URL context */ }
+          const data = await createSession(cwd || undefined, undefined, sync);
+          if (generation !== automationNavigation.current) return;
+          handleSelectSession({ id: data.id, name: data.name, working_dir: data.working_dir, project_hash: data.project_hash, created_at: data.created_at, updated_at: data.created_at, message_count: 0 });
+          setComposerInsert({ seq: ++composerSequence.current, sessionId: data.id, text: lang === 'zh'
+            ? '帮我创建一个自动化任务：\n任务内容：\n执行频率与时间（主机本地时区）：\n默认只读分析，每次在独立会话中运行。'
+            : 'Help me create an automation:\nInstructions:\nRepeat and time (execution host local zone):\nUse read-only analysis by default, with a fresh session for each run.' });
+          setSessionListVersion(version => version + 1);
+          closePage();
+        }} onClose={closePage} onSession={async (id, isCurrent) => {
+          const generation = automationNavigation.current;
+          const session = await resolveSession(id);
+          if (generation !== automationNavigation.current || isCurrent?.() === false) return;
+          if (!session) throw new Error('Execution session is unavailable');
+          handleSelectSession(session); closePage();
+        }} />}
         {page === 'mcp' && <McpPage mcp={mcp} onClose={closePage} />}
         {browseSession
           // Browsing never activates the session: its workspace opens read-only.
@@ -938,10 +977,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         </header>}
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
-          <div class={'session-chat-column' + (infoSession && infoPlacement ? ` info-${infoPlacement}` : '')}>
+          <div ref={setChatColumn} class={'session-chat-column' + (infoSession ? ` info-${infoPlacement}` : '')}>
           {infoSession && <SessionInfo sessionId={infoSession.id} projectHash={infoSession.project_hash} cwd={infoSession.working_dir || cwd}
             info={conversationInfo} running={executionActive} teamCount={teamCount} onTeamHost={setTeamRosterHost}
-            onPlacement={setInfoPlacement} onClose={infoPlacement === 'over' ? closeInfo : () => chooseInfo(false)} />}
+            placement={infoPlacement} onClose={infoPlacement === 'over' ? closeInfo : () => chooseInfo(false)} />}
           {newChatHeld && <Notice class="session-fork-notice">{t('context.newChatHeld')}</Notice>}
           {forkNotice?.id === sessionId && <Notice class="session-fork-notice" onDismiss={() => setForkNotice(null)}>{forkNotice.text}</Notice>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
@@ -1008,25 +1047,6 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       </div>
 
       {/* ===== Modals ===== */}
-      {showAutomation && <Automation cwd={cwd} onCreateInChat={async () => {
-        const generation = automationNavigation.current;
-        let sync = false;
-        try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* no URL context */ }
-        const data = await createSession(cwd || undefined, undefined, sync);
-        if (generation !== automationNavigation.current) return;
-        handleSelectSession({ id: data.id, name: data.name, working_dir: data.working_dir, project_hash: data.project_hash, created_at: data.created_at, updated_at: data.created_at, message_count: 0 });
-        setComposerInsert({ seq: ++composerSequence.current, sessionId: data.id, text: lang === 'zh'
-          ? '帮我创建一个自动化任务：\n任务内容：\n执行频率与时间（主机本地时区）：\n默认只读分析，每次在独立会话中运行。'
-          : 'Help me create an automation:\nInstructions:\nRepeat and time (execution host local zone):\nUse read-only analysis by default, with a fresh session for each run.' });
-        setSessionListVersion(version => version + 1);
-        automationNavigation.current++; setShowAutomation(false);
-      }} onClose={() => { automationNavigation.current++; setShowAutomation(false); }} onSession={async (id, isCurrent) => {
-        const generation = automationNavigation.current;
-        const session = await resolveSession(id);
-        if (generation !== automationNavigation.current || isCurrent?.() === false) return;
-        if (!session) throw new Error('Execution session is unavailable');
-        handleSelectSession(session); setShowAutomation(false);
-      }} />}
       {showCwd && (
         <CwdPicker
           current={cwd}

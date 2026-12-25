@@ -1178,6 +1178,10 @@ export interface FsSearchMatch {
 export interface FsSearchResult {
   path: string;
   matches: FsSearchMatch[];
+  /** There are matches beyond these (searches by name). */
+  more?: boolean;
+  /** Why the search was refused, when it was. */
+  error?: string;
 }
 
 /** Recursive, gitignore-aware `@`-mention search under `dir`. `token` is the raw
@@ -1188,9 +1192,11 @@ export async function searchFiles(
   dir: string,
   token: string,
   signal?: AbortSignal,
+  /** Match file and folder names only, not the folders on the way. */
+  names = false,
 ): Promise<FsSearchResult> {
   const resp = await apiFetch(
-    '/fs/search?path=' + encodeURIComponent(dir) + '&q=' + encodeURIComponent(token),
+    '/fs/search?path=' + encodeURIComponent(dir) + '&q=' + encodeURIComponent(token) + (names ? '&names=true' : ''),
     { headers: authHeaders(), signal },
   );
   return readJson(resp);

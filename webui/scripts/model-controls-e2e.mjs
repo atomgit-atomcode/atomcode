@@ -109,8 +109,8 @@ try {
     assert.ok(box.x >= 0 && box.x + box.width <= viewport.width && box.y >= 0 && box.y + box.height <= viewport.height, 'panel fits viewport');
     const anchor = await trigger.boundingBox();
     assert.ok(box.y + box.height <= anchor.y && anchor.y-box.y-box.height<=14, 'card sits directly above the entry');
-    const centered = Math.max(12,Math.min(anchor.x+anchor.width/2-box.width/2,viewport.width-box.width-12));
-    assert.ok(Math.abs(box.x-centered)<2,'card is centered on its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,centered,style:await page.locator('.model-effort-panel').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
+    const aligned = Math.max(12,Math.min(anchor.x+anchor.width-box.width,viewport.width-box.width-12));
+    assert.ok(Math.abs(box.x-aligned)<2,'card ends with its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,aligned,style:await page.locator('.model-effort-panel').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
     await page.locator('.model-effort-stops button').filter({hasText:'Low'}).click();
     await page.waitForFunction(()=>document.querySelector('.model-effort-summary')?.textContent==='Low');
     assert.equal(effortWrites.at(-1).reasoning_effort,'low','clicking a labeled stop changes effort');

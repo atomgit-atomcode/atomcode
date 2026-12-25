@@ -1,4 +1,4 @@
-import { ChevronDown } from './icons';
+import { CheckIcon, ChevronDown, ShieldIcon } from './icons';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ApprovalMode } from '../api';
 import { useT } from '../settings';
@@ -53,9 +53,11 @@ export function ModeSelector({
         }}
         disabled={disabled}
         type="button"
+        aria-expanded={open}
         title={t('mode.label')}
+        aria-label={`${t('mode.label')}: ${t(current.label)}`}
       >
-        <span class="effort-prefix">{t('mode.label')}</span>
+        <ShieldIcon size={14} />
         <span class="model-selector-label">{t(current.label)}</span>
         <span class="model-selector-chevron"><ChevronDown /></span>
       </button>
@@ -67,10 +69,10 @@ export function ModeSelector({
               key={o.val}
               class={
                 'model-item mode-item' +
-                (o.val === value ? ' active' : '') +
-                (o.val === 'bypass' ? ' mode-item-bypass' : '')
+                (o.val === value ? ' active' : '')
               }
               type="button"
+              aria-pressed={o.val === value}
               disabled={disabled}
               onClick={() => {
                 if (disabled) return;
@@ -78,11 +80,14 @@ export function ModeSelector({
                 setOpen(false);
               }}
             >
-              <span class="model-item-model">{t(o.label)}</span>
-              <span class="mode-item-desc">{t(o.desc)}</span>
+              <span class="menu-item-text">
+                <span class="model-item-model">{t(o.label)}</span>
+                <span class="mode-item-desc">{t(o.desc)}</span>
+              </span>
+              {o.val === value && <span class="menu-item-check"><CheckIcon size={16} /></span>}
             </button>
           ))}
-          <button class="model-item" type="button" onClick={() => { setOpen(false); setConfiguring(true); }}>{t('modeBindings.configure')}</button>
+          <button class="model-item mode-item-configure" type="button" onClick={() => { setOpen(false); setConfiguring(true); }}>{t('modeBindings.configure')}</button>
         </div>
       )}
     </div>

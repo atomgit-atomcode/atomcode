@@ -100,7 +100,9 @@ try {
   await page.waitForTimeout(400);
   assert.equal(requests.length, beforeManual + 1);
   assert.equal(writes, 0); assert.deepEqual(errors, []);
+  // The form was edited, so closing asks first.
   await page.locator('.model-config-modal > .modal-header .modal-close').click();
+  await page.locator('.modal-card-sm .btn-primary, .modal-card-sm .btn-danger').last().click();
   await form.waitFor({state:'detached'});
 
  }

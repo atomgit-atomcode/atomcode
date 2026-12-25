@@ -25,6 +25,8 @@ html {
 :root {
   color-scheme: dark;
   --app-brand:#d97757; --app-brand-button:#c2613f; --app-brand-ivory:#ffffff; --app-brand-slate:#0f1115;
+  /* Long reading: a step softer than titles and controls. */
+  --app-prose-foreground:#e2e4e8;
   --app-primary-foreground:#f9fafb; --app-primary-background:#151517; --app-brand-text:#f9fafb;
   --app-secondary-foreground:#cfd3d6; --app-secondary-background:#1b1b1c;
   /* Four text rungs keep metadata, hints, and timestamps from competing with
@@ -72,7 +74,7 @@ html {
    layering. Shared by explicit-light and system-light selectors. */
 :root[data-theme='light'] {
   color-scheme: light;
-  --app-primary-foreground:#0f1115; --app-primary-background:#ffffff; --app-brand-text:#0f1115;
+  --app-prose-foreground:#23272e; --app-primary-foreground:#0f1115; --app-primary-background:#ffffff; --app-brand-text:#0f1115;
   --app-secondary-foreground:#61666b; --app-secondary-background:#f9fafb;
   --app-tertiary-foreground:#54595f; --app-caption-foreground:#666b72;
   --app-layer-1-background:#f5f6f7; --app-layer-2-background:#ffffff;
@@ -97,7 +99,7 @@ html {
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']):not([data-theme='light']) {
     color-scheme: light;
-    --app-primary-foreground:#0f1115; --app-primary-background:#ffffff; --app-brand-text:#0f1115;
+    --app-prose-foreground:#23272e; --app-primary-foreground:#0f1115; --app-primary-background:#ffffff; --app-brand-text:#0f1115;
     --app-secondary-foreground:#61666b; --app-secondary-background:#f9fafb;
     --app-tertiary-foreground:#54595f; --app-caption-foreground:#666b72;
     --app-layer-1-background:#f5f6f7; --app-layer-2-background:#ffffff;

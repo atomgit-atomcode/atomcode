@@ -276,6 +276,48 @@ pub fn filter_entries(entries: &[Entry], scope_dir: &str, filter: &str) -> Vec<E
         .collect()
 }
 
+/// Files and directories whose OWN name matches `query`, best first, at most
+/// `limit`: for a file browser's search, where a match on some parent folder
+/// (what [`filter_entries`] also accepts) would crowd out the file looked for.
+///
+/// `query` may carry the end of the folder path, at any depth: `pages/log`
+/// finds `src/pages/Login.css`. A name (or its stem) equal to the query comes
+/// first, then names starting with it, then the rest; shallower ones before
+/// deeper ones.
+pub fn find_named(entries: &[Entry], query: &str, limit: usize) -> Vec<Entry> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let wanted = &query[query.rfind('/').map_or(0, |slash| slash + 1)..];
+    let mut found: Vec<(u8, &Entry)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let path = entry.rel_path.trim_end_matches('/').to_lowercase();
+            let name_at = path.rfind('/').map_or(0, |slash| slash + 1);
+            // The last occurrence has to reach the name itself.
+            if path.rfind(&query)? + query.len() < name_at {
+                return None;
+            }
+            let name = &path[name_at..];
+            let stem = name.rfind('.').map_or(name, |dot| &name[..dot]);
+            let rank = if name == wanted || stem == wanted {
+                0
+            } else if name.starts_with(wanted) {
+                1
+            } else {
+                2
+            };
+            Some((rank, entry))
+        })
+        .collect();
+    found.sort_by(|(a_rank, a), (b_rank, b)| {
+        (a_rank, a.depth, &a.rel_path).cmp(&(b_rank, b.depth, &b.rel_path))
+    });
+    found.truncate(limit);
+    found.into_iter().map(|(_, entry)| entry.clone()).collect()
+}
+
 /// The popup order: direct children of the scope first, then directories
 /// before files, then byte-order path.
 fn cmp_entries(a: &Entry, b: &Entry, scope_depth: usize) -> std::cmp::Ordering {
@@ -532,6 +574,20 @@ impl FileIndex {
     /// Complete first search for blocking services; later queries reuse the full
     /// index and the same background refresh window as the interactive picker.
     pub fn filter_blocking(&self, scope_dir: &str, filter: &str) -> Vec<Entry> {
+        self.build_blocking();
+        let entries = self.entries.borrow();
+        filter_entries(entries.as_deref().unwrap_or_default(), scope_dir, filter)
+    }
+
+    /// [`find_named`] over the same index as [`Self::filter_blocking`].
+    pub fn find_named_blocking(&self, query: &str, limit: usize) -> Vec<Entry> {
+        self.build_blocking();
+        let entries = self.entries.borrow();
+        find_named(entries.as_deref().unwrap_or_default(), query, limit)
+    }
+
+    /// Walk the tree now if it never was; otherwise refresh it as needed.
+    fn build_blocking(&self) {
         self.drain_pending();
         if self.built_at.borrow().is_none() {
             let _ = self.pending.borrow_mut().take();
@@ -541,8 +597,6 @@ impl FileIndex {
             *self.building.borrow_mut() = false;
         }
         self.maybe_refresh();
-        let entries = self.entries.borrow();
-        filter_entries(entries.as_deref().unwrap_or_default(), scope_dir, filter)
     }
 
     /// Every **file** under `root` (directories left out), relative and
@@ -2356,5 +2410,46 @@ mod tests {
             "after reset on fresh index should see files: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn a_name_search_is_not_crowded_out_by_folders_of_that_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["provider/inner", "src/pages"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for i in 0..40 {
+            std::fs::write(root.join(format!("provider/a{i:02}.rs")), "").unwrap();
+        }
+        for file in [
+            "src/provider.rs",
+            "src/my_provider.rs",
+            "src/provider_kit.rs",
+            "src/pages/Login.css",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let index = FileIndex::new(root.to_path_buf(), ".ours");
+        let find = |query: &str, limit| {
+            index
+                .find_named_blocking(query, limit)
+                .into_iter()
+                .map(|entry| entry.rel_path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            find("Provider", 9),
+            [
+                "provider/",
+                "src/provider.rs",
+                "src/provider_kit.rs",
+                "src/my_provider.rs"
+            ]
+        );
+        assert_eq!(find("provider", 2).len(), 2);
+        assert_eq!(find("pages/log", 9), ["src/pages/Login.css"]);
+        assert_eq!(find("src/pages/", 9), ["src/pages/Login.css"]);
+        assert!(find("", 9).is_empty());
     }
 }

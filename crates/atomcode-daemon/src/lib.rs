@@ -9315,6 +9315,10 @@ pub struct FsSearchQuery {
     /// The raw token typed after `@` (may embed a scope, e.g. `src/apply`).
     #[serde(default)]
     pub q: String,
+    /// Match file and folder names only, for the workspace's file search. The
+    /// `@` picker leaves this out and also matches the folders on the way.
+    #[serde(default)]
+    pub names: bool,
 }
 
 /// Core of [`fs_search`], split out so it can be unit-tested without spinning
@@ -9323,15 +9327,40 @@ pub struct FsSearchQuery {
 /// JSON (`path` relative to `dir`, forward-slashed, dirs suffixed `/`). This is
 /// what guarantees the webui `@`-mention picker matches the CLI exactly.
 fn search_at_mention(dir: &std::path::Path, token: &str) -> Vec<serde_json::Value> {
+    search_matches(file_search_cache().search(
+        dir,
+        token,
+        atomcode_coding::config::product_dirs_from_env().project_dir_name(),
+    ))
+}
+
+/// How many results a search by name returns.
+const NAME_SEARCH_LIMIT: usize = 100;
+
+/// The same index searched by name only: the matches, and whether there are
+/// more than are returned.
+fn search_by_name(dir: &std::path::Path, query: &str) -> (Vec<serde_json::Value>, bool) {
+    let mut found = file_search_cache().find_named(
+        dir,
+        query,
+        atomcode_coding::config::product_dirs_from_env().project_dir_name(),
+        NAME_SEARCH_LIMIT + 1,
+    );
+    let more = found.len() > NAME_SEARCH_LIMIT;
+    found.truncate(NAME_SEARCH_LIMIT);
+    (search_matches(found), more)
+}
+
+fn file_search_cache() -> &'static mention_search::MentionSearchCache {
     static CACHE: std::sync::OnceLock<mention_search::MentionSearchCache> =
         std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| mention_search::MentionSearchCache::new(8))
-        .search(
-            dir,
-            token,
-            atomcode_coding::config::product_dirs_from_env().project_dir_name(),
-        )
+    CACHE.get_or_init(|| mention_search::MentionSearchCache::new(8))
+}
+
+fn search_matches(
+    entries: Vec<atomcode_capabilities::file_index::Entry>,
+) -> Vec<serde_json::Value> {
+    entries
         .into_iter()
         .map(|e| serde_json::json!({ "path": e.rel_path, "is_dir": e.is_dir }))
         .collect()
@@ -9370,12 +9399,19 @@ async fn fs_search(
     }
     let search_dir = dir.clone();
     let token = q.q.clone();
-    let matches = tokio::task::spawn_blocking(move || search_at_mention(&search_dir, &token))
-        .await
-        .unwrap_or_default();
+    let (matches, more) = tokio::task::spawn_blocking(move || {
+        if q.names {
+            search_by_name(&search_dir, &token)
+        } else {
+            (search_at_mention(&search_dir, &token), false)
+        }
+    })
+    .await
+    .unwrap_or_default();
     Json(serde_json::json!({
         "path": dir.to_string_lossy(),
         "matches": matches,
+        "more": more,
     }))
     .into_response()
 }

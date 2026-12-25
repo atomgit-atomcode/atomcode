@@ -112,7 +112,9 @@ try {
   await conversation.menu.waitFor({ state: 'detached' });
   assert(await conversation.trigger.evaluate(button => document.activeElement === button));
   await conversation.trigger.click();
-  await conversation.page.locator('.message-input').click();
+  // To the right of the menu, which covers the middle of a narrower composer.
+  await conversation.page.locator('.message-input').evaluate(el => el.getBoundingClientRect().width - 20)
+    .then(x => conversation.page.locator('.message-input').click({ position: { x, y: 10 } }));
   await conversation.menu.waitFor({ state: 'detached' });
   await conversation.page.close();
   console.log('Attachment menu: viewport fit, fixed actions, scrolling, focus and skill insertion passed');

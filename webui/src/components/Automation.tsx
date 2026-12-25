@@ -1,7 +1,9 @@
 import { ScheduleIcon } from './icons';
 import { WorkingMark } from './Loading';
-import { ModalOverlay } from './ModalOverlay';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { CapabilityPage } from './CapabilityPages';
+import type { MutableRef } from 'preact/hooks';
+import { createPortal } from 'preact/compat';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useSettings } from '../settings';
 import { randomId } from '../lib/randomId';
 import { watchSchedules, changeSchedule, listSchedules, reconcileSchedule, runSchedule, scheduleHistory, type Rule, type RunEvent, type ScheduleEntry, type ScheduledTask, type ScheduleMutation } from '../lib/scheduleApi';
@@ -13,11 +15,14 @@ import './Automation.css';
 interface Props {
   cwd: string;
   onClose: () => void;
+  /** Whoever leads away from this page asks here first, so an unsaved draft is
+   *  not dropped by a click in the sidebar. */
+  leaveGuard: MutableRef<((leave: () => void) => void) | null>;
   onSession: (id: string, isCurrent?: () => boolean) => Promise<void>;
   onCreateInChat?: () => Promise<void>;
 }
 
-export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
+export function Automation({ cwd, onClose, leaveGuard, onSession, onCreateInChat }: Props) {
   const { lang } = useSettings();
   const text = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const [entries, setEntries] = useState<ScheduleEntry[]>([]);
@@ -39,7 +44,7 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
   const [deleteConfirm, setDeleteConfirm] = useState<ScheduleEntry | null>(null);
   const [deletedId, setDeletedId] = useState<string | null>(null);
   const [discardAction, setDiscardAction] = useState<(() => void) | null>(null);
-  const dialog = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
   const historyController = useRef<AbortController | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const initialDraft = useRef<ScheduledTask | null>(null);
@@ -78,14 +83,12 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
   }
   useEffect(() => {
     const controller = new AbortController();
-    const previous = document.activeElement as HTMLElement | null;
-    dialog.current?.querySelector<HTMLButtonElement>('button')?.focus();
     const update = () => { if (document.visibilityState !== 'hidden') void refresh(controller.signal); };
     update();
     void watchSchedules(update, controller.signal).catch(() => { /* Foreground reads and polling recover a lost subscription. */ });
     const timer = window.setInterval(update, 10000);
     window.addEventListener('online', update); document.addEventListener('visibilitychange', update);
-    return () => { lifetime.current++; controller.abort(); historyController.current?.abort(); clearInterval(timer); window.removeEventListener('online', update); document.removeEventListener('visibilitychange', update); previous?.focus(); };
+    return () => { lifetime.current++; controller.abort(); historyController.current?.abort(); clearInterval(timer); window.removeEventListener('online', update); document.removeEventListener('visibilitychange', update); };
   }, []);
   useEffect(() => {
     if (rebased && !rebased.conflicts.length && latest) { setSelected(latest); setDraft(rebased.draft); }
@@ -109,15 +112,17 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
     view.current++; historyController.current?.abort(); setBusy(false); setSelected(null); setDraft(null); setDeleteConfirm(null);
     setHistory([]); setHistoryCursor(null); setHistoryError(''); setHistoryLoading(false);
     mutationRequest.current = null; runRequest.current = null; initialDraft.current = null;
-    requestAnimationFrame(() => { if (opener.current?.isConnected) opener.current.focus(); else dialog.current?.querySelector<HTMLButtonElement>('button')?.focus(); });
+    requestAnimationFrame(() => { if (opener.current?.isConnected) opener.current.focus(); else document.getElementById('capability-title')?.focus(); });
   }
   function navigate(action: () => void) { if (dirty) setDiscardAction(() => action); else action(); }
+  useLayoutEffect(() => { leaveGuard.current = navigate; });
+  useLayoutEffect(() => () => { leaveGuard.current = null; }, []);
   function open(entry: ScheduleEntry | null) {
     closeEditor(); opener.current = document.activeElement as HTMLElement | null;
     const value = entry ? structuredClone(entry.task) : fresh();
     initialDraft.current = structuredClone(value);
     setSelected(entry); setDraft(value); setTab('rule'); setNotice('');
-    requestAnimationFrame(() => dialog.current?.querySelector<HTMLElement>(entry ? '.automation-editor-heading' : '.automation-editor input')?.focus());
+    requestAnimationFrame(() => { if (!entry) body.current?.querySelector<HTMLElement>('.automation-editor input')?.focus(); });
   }
   function edit(patch: Partial<ScheduledTask>) { if (draft) setDraft({ ...draft, ...patch }); }
   function requestId(mutation: ScheduleMutation): string {
@@ -217,11 +222,11 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
   function editor() {
     if (!draft) return null;
     return <section class="automation-editor" aria-label={text('任务详情', 'Task details')}>
-      <div class="automation-editor-heading" tabIndex={-1}><span>{selected ? text('任务详情', 'Task details') : text('手动配置', 'Manual setup')}</span><button class="ghost-btn" disabled={busy} onClick={() => navigate(closeEditor)} aria-label={text('收起任务详情', 'Close task details')}>×</button></div>
+      {!selected && <div class="automation-editor-heading"><span>{text('手动配置', 'Manual setup')}</span><button class="ghost-btn" disabled={busy} onClick={() => navigate(closeEditor)} aria-label={text('收起任务详情', 'Close task details')}>×</button></div>}
       <div class="automation-tabs" role="tablist" aria-label={text('任务视图', 'Task views')} onKeyDown={event => {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !selected) return;
         event.preventDefault(); const next = event.key === 'Home' ? 'rule' : event.key === 'End' ? 'history' : tab === 'rule' ? 'history' : 'rule'; setTab(next);
-        dialog.current?.querySelector<HTMLButtonElement>(`[data-task-tab="${next}"]`)?.focus();
+        body.current?.querySelector<HTMLButtonElement>(`[data-task-tab="${next}"]`)?.focus();
       }}>
         <button id="automation-rule-tab" role="tab" type="button" data-task-tab="rule" aria-controls="automation-rule" aria-selected={tab === 'rule'} tabIndex={tab === 'rule' ? 0 : -1} onClick={() => setTab('rule')}>{text('规则', 'Rule')}</button>
         <button id="automation-history-tab" role="tab" type="button" data-task-tab="history" aria-controls="automation-history" disabled={!selected} aria-selected={tab === 'history'} tabIndex={tab === 'history' ? 0 : -1} onClick={() => setTab('history')}>{text('运行记录', 'Runs')}</button>
@@ -264,21 +269,12 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
   }
 
   return <>
-    <ModalOverlay class="automation-overlay">
-      <div class="modal-card automation-modal" role="dialog" aria-modal="true" aria-labelledby="automation-title" ref={dialog} onKeyDown={event => {
-        if (deleteConfirm || discardAction || event.defaultPrevented) return;
-        if (event.key === 'Tab') {
-          const nodes = Array.from(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href]') || []).filter(node => node.getClientRects().length);
-          const first = nodes[0], last = nodes[nodes.length - 1];
-          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-        }
-      }}>
-        <div class="modal-header"><ScheduleIcon/><h3 id="automation-title">{text('自动化任务', 'Automations')}</h3><span class="modal-sub">{entries.length}</span><button class="ghost-btn modal-close" onClick={() => navigate(onClose)} aria-label={text('关闭', 'Close')}>×</button></div>
-        <div class="modal-body automation-body">
-          <div class="automation-intro"><div><h4>{text('让重复的工作按计划完成', 'Put recurring work on a schedule')}</h4><p class="field-hint">{text('在对话中描述任务，或手动配置；每次运行都有独立会话。', 'Describe a task in chat or configure it manually. Each run has its own session.')}</p></div><div class="automation-actions">{onCreateInChat && <button class="btn btn-primary" disabled={busy} onClick={() => navigate(() => { closeEditor(); void createInChat(); })}>＋ {text('新建任务', 'New task')}</button>}<button class={'btn' + (onCreateInChat ? '' : ' btn-primary')} disabled={busy} onClick={() => navigate(() => open(null))}>{text('手动配置', 'Manual setup')}</button></div></div>
+    <CapabilityPage title={text('自动化任务', 'Automations')} intro={text('在对话中描述任务，或手动配置；每次运行都有独立会话。', 'Describe a task in chat or configure it manually. Each run has its own session.')}
+      onClose={() => navigate(onClose)}
+      actions={<div class="automation-actions">{onCreateInChat && <button class="btn btn-primary" disabled={busy} onClick={() => navigate(() => { closeEditor(); void createInChat(); })}>{text('新建任务', 'New task')}</button>}<button class={'btn' + (onCreateInChat ? '' : ' btn-primary')} disabled={busy} onClick={() => navigate(() => open(null))}>{text('手动配置', 'Manual setup')}</button></div>}>
+        <div class="automation-body" ref={body}>
           {notice && <div class="automation-feedback" role="status">{notice}</div>}
-          <div class="automation-toolbar"><div class="segmented" role="group" aria-label={text('状态筛选', 'Filter status')}>{[['all', text('全部', 'All')], ['enabled', text('已启用', 'Enabled')], ['disabled', text('已暂停', 'Paused')]].map(([value, label]) => <button key={value} class={'segmented-btn' + (filter === value ? ' active' : '')} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><input class="menu-input automation-search" type="search" aria-label={text('搜索任务', 'Search tasks')} placeholder={text('搜索名称、指令或工作目录', 'Search name, instructions or directory')} value={query} onInput={event => setQuery(event.currentTarget.value)}/><button class="ghost-btn" onClick={() => void refresh()} aria-label={text('刷新任务列表', 'Refresh tasks')}>{loading && settled ? text('刷新中…', 'Refreshing…') : text('刷新', 'Refresh')}</button></div>
+          <div class="automation-toolbar"><div class="segmented" role="group" aria-label={text('状态筛选', 'Filter status')}>{[['all', text('全部', 'All')], ['enabled', text('已启用', 'Enabled')], ['disabled', text('已暂停', 'Paused')]].map(([value, label]) => <button key={value} class={'segmented-btn' + (filter === value ? ' active' : '')} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><input class="menu-input automation-search" type="search" aria-label={text('搜索任务', 'Search tasks')} placeholder={text('搜索名称、指令或工作目录', 'Search name, instructions or directory')} value={query} onInput={event => setQuery(event.currentTarget.value)}/><button class="btn" onClick={() => void refresh()} aria-label={text('刷新任务列表', 'Refresh tasks')}>{loading && settled ? text('刷新中…', 'Refreshing…') : text('刷新', 'Refresh')}</button></div>
           {loadError && <div class="modal-error" role="alert">{loadError} <button class="btn" onClick={() => void refresh()}>{text('重试加载任务', 'Retry loading tasks')}</button></div>}
           {!settled && loading && <div class="modal-loading" role="status"><WorkingMark />{text('正在加载任务…', 'Loading tasks…')}</div>}
           {!selected && draft && <div class="automation-card is-open">{editor()}</div>}
@@ -288,9 +284,11 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
           </article>)}</div>
           {settled && !loadError && visible.length === 0 && !selected && <div class="automation-empty"><ScheduleIcon/><p>{entries.length === 0 ? text('还没有自动化任务', 'No automations yet') : text('没有匹配的任务', 'No matching tasks')}</p><span class="field-hint">{entries.length === 0 ? text('新建任务后，可在这里查看规则和运行记录。', 'Create a task to manage its rule and runs here.') : text('试试其他关键词或状态筛选。', 'Try another search or status filter.')}</span></div>}
         </div>
-      </div>
-    </ModalOverlay>
+    </CapabilityPage>
+    {/* Outside the main column, whose other children the page hides. */}
+    {createPortal(<>
     {deleteConfirm && <ConfirmDialog title={text('删除自动化任务', 'Delete automation')} body={text(`确定删除「${deleteConfirm.task.title}」？未来触发将停止，已启动的运行、记录和会话仍保留。`, `Delete “${deleteConfirm.task.title}”? Future triggers stop; existing runs, records and sessions are retained.`)} confirmLabel={text('删除任务', 'Delete task')} cancelLabel={text('取消', 'Cancel')} onConfirm={remove} onClose={() => { if (!busy) setDeleteConfirm(null); }}/>}
     {discardAction && <ConfirmDialog title={text('放弃未保存的更改？', 'Discard unsaved changes?')} body={text('当前草稿尚未保存，离开后将丢弃这些更改。', 'This draft has not been saved. Leaving will discard your changes.')} danger={false} icon="" confirmLabel={text('放弃更改', 'Discard changes')} cancelLabel={text('继续编辑', 'Keep editing')} onConfirm={() => { const action = discardAction; setDiscardAction(null); action(); }} onClose={() => setDiscardAction(null)}/>}
+    </>, document.body)}
   </>;
 }

@@ -195,6 +195,12 @@ try {
   await panel.locator("header nav").getByRole("button", { name: "Files", exact: true }).click();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await panel.locator(".workbench-tree").getByRole("button", { name: "refresh-added.txt", exact: false }).waitFor();
+  // Searched by the daemon, whose index is not the listing above.
+  await panel.getByLabel("Search files by name").fill("HELLO");
+  await panel.locator(".workbench-results").getByRole("button", { name: "hello.ts" }).click();
+  await until(async () => (await panel.locator(".workbench-preview").textContent()).includes("answer = 42"));
+  await panel.locator("header nav").getByRole("button", { name: "Files", exact: true }).click();
+  await panel.getByLabel("Clear search").click();
   await pick("hello.ts");
   await until(async () => (await panel.locator(".workbench-preview").textContent()).includes("answer = 42"));
   await page.screenshot({ path: resolve(temp, "files.png"), fullPage: true });

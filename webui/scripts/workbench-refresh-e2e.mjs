@@ -92,27 +92,62 @@ try {
   failFiles = false;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.waitForFunction(() => !document.querySelector('.workbench-error'));
-  // Navigating to a different directory still hides the previous directory.
+  // A folder opens in place, below its own row.
   hold = true;
   await tree.getByRole('button', { name: 'folder', exact: false }).click();
   await tree.getByText('Loading directory…').waitFor();
-  assert.equal(await tree.getByRole('button').count(), 0);
+  assert.equal(await tree.getByRole('button').count(), rows.length, 'the other rows stay while a folder loads');
   hold = false; pending.splice(0).forEach(resolve => resolve());
   await tree.getByRole('button', { name: 'child.txt', exact: false }).waitFor();
-  // A slow old directory must not replace a newer navigation's rows.
-  await page.locator('.workbench-path button').click();
+  assert.equal(await tree.locator('button').nth(1).textContent(), 'child.txt');
+  assert.equal(await tree.getByRole('button', { name: 'folder' }).getAttribute('aria-expanded'), 'true');
+  // Closing it hides its rows; reopening shows the known ones while they refresh.
+  await tree.getByRole('button', { name: 'folder' }).click();
+  assert.equal(await tree.getByRole('button', { name: 'child.txt' }).count(), 0);
   await tree.getByRole('button', { name: 'added.txt', exact: false }).waitFor();
   hold = true;
   const slowRequest = page.waitForRequest(r => new URL(r.url()).pathname === '/workbench/files' && new URL(r.url()).searchParams.get('path') === 'folder');
   await tree.getByRole('button', { name: 'folder', exact: false }).click();
   await slowRequest;
-  await tree.getByText('Loading directory…').waitFor();
+  await tree.getByRole('button', { name: 'child.txt' }).waitFor();
   hold = false;
-  await page.locator('.workbench-path button').click();
+  await tree.getByRole('button', { name: 'folder' }).click();
   await tree.getByRole('button', { name: 'added.txt', exact: false }).waitFor();
   pending.splice(0).forEach(resolve => resolve());
   await page.waitForTimeout(80);
   assert.equal(await tree.getByRole('button', { name: 'child.txt', exact: false }).count(), 0);
+  // Searching covers the tree; a folder found there is opened in it.
+  const searches = [];
+  let answer = () => ({ json: { path: '/project', more: true, matches: [{ path: 'folder/deep/child.txt', is_dir: false }, { path: 'folder/child/', is_dir: true }] } });
+  await page.route('**/fs/search?*', route => { searches.push(new URL(route.request().url()).search); return route.fulfill(answer()); });
+  const search = page.getByLabel('Search files by name'), results = page.locator('.workbench-results');
+  const type = async text => { await search.fill(text); await page.clock.runFor(200); };
+  await type('child');
+  await results.getByRole('button').first().waitFor();
+  assert.equal(await tree.isVisible(), false);
+  assert.match(await results.getByRole('button').first().textContent(), /^child\.txt/);
+  assert.deepEqual(searches, ['?path=%2Fproject&q=child&names=true']);
+  await results.getByText('Showing the first 2.').waitFor();
+  await results.getByRole('button', { name: /^child(?!\.)/ }).click();
+  assert.equal(await search.inputValue(), '');
+  assert.equal(await tree.locator('[aria-expanded=true]').count(), 1);
+  answer = () => ({ json: { path: '/project', matches: [] } });
+  await type('nothing');
+  await results.getByText(/No matching files/).waitFor();
+  answer = () => ({ status: 500, json: { error: 'index unavailable' } });
+  await type('broken');
+  await results.getByRole('alert').filter({ hasText: 'index unavailable' }).waitFor();
+  answer = () => ({ json: { path: '/project', matches: [{ path: 'folder/child.txt', is_dir: false }] } });
+  await type('child');
+  await results.getByRole('button').first().waitFor();
+  await page.waitForFunction(() => document.querySelector('.workbench-results')?.getAttribute('aria-busy') === 'false');
+  await search.press('Enter');
+  await page.locator('.workbench-preview pre').filter({ hasText: 'Line 99' }).waitFor();
+  assert.equal(await results.isVisible(), false);
+  await viewTab.click();
+  assert.equal(await results.isVisible(), true, 'the results are still there after looking at a file');
+  await search.press('Escape');
+  assert.equal(await tree.isVisible(), true);
   let gitState = 'absent';
   await page.route('**/workbench/git?*', route => gitState === 'absent'
     ? route.fulfill({ status: 400, json: { error: 'This workspace is not a Git repository', code: 'workspace_not_git_repository' } })

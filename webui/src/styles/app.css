@@ -345,7 +345,7 @@ body {
   max-width: min(82%, 560px);
   width: auto;
   user-select: text;
-  font-size: var(--app-body-size, 0.9375rem);
+  font-size: var(--app-body-size, 0.875rem);
   line-height: 1.5;
   font-weight: 400;
 }
@@ -646,13 +646,13 @@ body {
 
 /* === Assistant Message === */
 .assistant-message-content {
-  font-size: var(--app-body-size, 0.9375rem);
-  line-height: 1.7;
+  font-size: var(--app-body-size, 0.875rem);
+  line-height: 1.65;
   width: 100%;
   min-width: 0;
   white-space: pre-wrap;
   word-break: break-word;
-  color: var(--app-primary-foreground);
+  color: var(--app-prose-foreground);
 }
 
 .error-message-content {
@@ -681,38 +681,6 @@ body {
   padding: 8px 12px;
   margin: 8px 0;
   white-space: pre-wrap;
-}
-
-/* Three-dot working indicator: shown for the whole busy turn (thinking +
-   text output), pulsing left→right like the TUI's ●·· → ·●· → ··● sweep. */
-.waiting-dots {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 3px;
-  margin-left: 4px;
-  vertical-align: text-bottom;
-}
-.assistant-waiting-dots {
-  display: flex;
-  width: fit-content;
-  margin-block-start: 8px;
-}
-.assistant-waiting-dots:first-child {
-  margin-block-start: 0;
-}
-.waiting-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--app-primary-foreground);
-  opacity: 0.25;
-  animation: waiting-dot 1.2s ease-in-out infinite;
-}
-.waiting-dot:nth-child(2) { animation-delay: 0.2s; }
-.waiting-dot:nth-child(3) { animation-delay: 0.4s; }
-@keyframes waiting-dot {
-  0%, 60%, 100% { opacity: 0.25; transform: none; }
-  30% { opacity: 0.9; transform: translateY(-2px); }
 }
 
 /* === Tool Call === */
@@ -1000,11 +968,12 @@ body {
 .markdown-root ol { list-style: decimal; padding-inline-start: 1.5em; margin: 0.25em 0 0.75em; }
 .markdown-root li { margin-bottom: 3px; }
 .markdown-root li::marker { color: var(--app-tertiary-foreground); }
-.markdown-root h1, .markdown-root h2, .markdown-root h3, .markdown-root h4 { margin: 1.25em 0 0.5em; font-weight: 600; line-height: 1.3; }
+.markdown-root h1, .markdown-root h2, .markdown-root h3, .markdown-root h4 { margin: 1.25em 0 0.5em; font-weight: 600; line-height: 1.3; color: var(--app-primary-foreground); }
 .markdown-root h1 { font-size: 1.3em; }
 .markdown-root h2 { font-size: 1.15em; }
 .markdown-root h3 { font-size: 1.05em; }
 .markdown-root h4 { font-size: 1em; }
+.markdown-root strong { color: var(--app-primary-foreground); font-weight: 600; }
 .markdown-root a { color: var(--app-link-color); text-decoration: none; }
 .markdown-root a:hover { text-decoration: underline; }
 .markdown-root blockquote { border-left: 2px solid var(--app-border-strong); padding-left: 14px; margin: 0.75em 0; color: var(--app-secondary-foreground); }
@@ -1315,7 +1284,7 @@ body {
   resize: none;
   color: var(--app-input-foreground);
   font-family: inherit;
-  font-size: var(--app-body-size, 0.9375rem);
+  font-size: var(--app-body-size, 0.875rem);
   line-height: 1.5;
   min-height: 3em;
   max-height: 200px;
@@ -1326,7 +1295,7 @@ body {
   width: 100%;
 }
 /* iOS zooms the page when a focused field is under 16px. */
-@media (max-width: 768px) { .message-input { font-size: max(16px, var(--app-body-size, 0.9375rem)); } }
+@media (max-width: 768px) { .message-input { font-size: max(16px, var(--app-body-size, 0.875rem)); } }
 .message-input::placeholder { color: var(--app-input-placeholder-foreground); }
 .message-input:disabled { opacity: 0.5; }
 
@@ -1427,14 +1396,17 @@ body {
 @media (min-width: 851px) and (max-width: 1100px) {
   .session-body:has(.workbench:not([data-collapsed])) .input-footer-primary { flex: 1 0 auto; }
   .session-body:has(.workbench:not([data-collapsed])) .input-hint { display: none; }
-  .session-body:has(.workbench:not([data-collapsed])) .effort-prefix,
+  .session-body:has(.workbench:not([data-collapsed])) .mode-selector-trigger > svg,
   .session-body:has(.workbench:not([data-collapsed])) .input-footer .model-selector-chevron { display: none; }
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer,
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer-primary { gap: 2px; }
+  .session-body:has(.workbench:not([data-collapsed])) .btn-sync { padding: 0; }
   .session-body:has(.workbench:not([data-collapsed])) .input-footer .mode-selector { flex-shrink: 0; max-width: none; }
   .session-body:has(.workbench:not([data-collapsed])) .input-footer .model-selector-trigger { padding: 3px 6px; }
 }
 .btn-sync:hover { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
-/* On is the usual state, so it reads as a label, not as an alert. */
-.btn-sync.active { color: var(--app-primary-foreground); }
+/* A switch that is on, quietly: filled, without an alert colour. */
+.btn-sync.active { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
 .btn-sync:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: -2px; }
 /* 无识别器时的应用内录音：这一下是「结束」，按钮必须看得出麦克风正开着，
    否则一句话录到哪、要不要再点一下，全靠猜。 */
@@ -2944,10 +2916,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .field-hint { font-size: 0.75rem; color: var(--app-secondary-foreground); }
 .field-hint code { font-family: var(--app-monospace-font-family); }
 
-.dsh-plugin-dialog.modal-card { width: min(680px, 100%); }
-@media (min-width: 769px) and (pointer: fine) {
-  .dsh-plugin-dialog .modal-header { cursor: move; user-select: none; }
-}
 .dsh-plugin-dialog summary { cursor: pointer; }
 .dsh-plugin-dialog .field-row { align-items: center; }
 .dsh-plugin-dialog .field-row .menu-input { min-width: 0; }
@@ -2972,23 +2940,31 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   height: clamp(260px, 56dvh, 560px);
 }
 
-/* --- Settings: one panel, sections on the left --- */
+/* --- Settings: a page over the app, sections on the left --- */
+.modal-overlay.settings-overlay { padding: calc(env(safe-area-inset-top, 0px) + var(--notice-height, 0px)) 0 env(safe-area-inset-bottom, 0px); background: var(--app-primary-background); }
 .modal-card.settings-shell {
+  /* The text column keeps one width however wide the window is. */
+  --settings-inset: max(24px, calc((100% - 760px) / 2));
   position: relative;
   display: grid;
-  grid-template: auto minmax(0, 1fr) auto / 200px minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) auto / 260px minmax(0, 1fr);
   grid-template-areas: "nav header" "nav body" "nav footer";
-  width: min(824px, 100%);
-  height: min(640px, calc(100vh - 48px));
-  height: min(640px, calc(100dvh - 48px));
+  width: 100%;
+  height: 100%;
   max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .settings-seat { display: contents; }
 .settings-seat.is-moved > .modal-overlay,
 .settings-seat.is-moved > .modal-overlay > .modal-card { animation: none; }
-.settings-shell > .modal-header { grid-area: header; }
-.settings-shell > .modal-body { grid-area: body; min-height: 0; overflow-y: auto; }
-.settings-shell > .modal-footer { grid-area: footer; }
+.settings-shell > .modal-header { grid-area: header; padding: 56px var(--settings-inset) 16px; }
+.settings-shell > .modal-header h3 { font-size: 1.5rem; font-weight: 600; }
+.settings-shell > .modal-header .modal-close { position: absolute; top: 12px; right: 16px; margin: 0; }
+.settings-shell > .modal-body { grid-area: body; min-height: 0; overflow-y: auto; padding: 8px var(--settings-inset) 48px; }
+.settings-shell > .modal-footer { grid-area: footer; padding-inline: var(--settings-inset); }
 .settings-nav {
   grid-area: nav;
   display: flex;
@@ -2997,9 +2973,11 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   min-width: 0;
   padding: 16px 10px;
   overflow-y: auto;
+  border-right: 1px solid var(--app-hairline);
   background: var(--app-secondary-background);
 }
-.settings-nav-title { padding: 0 12px 12px; font-size: 1rem; font-weight: 500; }
+.settings-nav-title { padding: 16px 12px 6px; color: var(--app-caption-foreground); font-size: 0.75rem; }
+.settings-nav-back { color: var(--app-primary-foreground); }
 .settings-nav-item {
   display: flex;
   align-items: center;
@@ -3026,12 +3004,15 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .modal-card.settings-shell {
     grid-template: auto auto minmax(0, 1fr) auto / minmax(0, 1fr);
     grid-template-areas: "header" "nav" "body" "footer";
-    width: 100%;
-    height: 92vh;
-    height: 92dvh;
+    --settings-inset: 16px;
   }
+  .settings-shell > .modal-header { padding: 16px 16px 8px; }
+  .settings-shell > .modal-header h3 { font-size: 1.125rem; }
+  .settings-shell > .modal-body { padding-top: 12px; }
   .settings-nav { flex-direction: row; padding: 4px 12px 8px; overflow-x: auto; background: transparent; scrollbar-width: none; }
-  .settings-nav-title { display: none; }
+  .settings-nav { border-right: 0; }
+  /* The close button is right above; the row is for the sections. */
+  .settings-nav-title, .settings-nav-back { display: none; }
 }
 
 .settings-nav-item span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -3251,17 +3232,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   background: var(--app-input-background);
   padding: 10px 12px;
 }
-.provider-card.default { border-color: var(--app-brand); }
 .provider-card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .provider-card-head .provider-name { font-weight: 600; color: var(--app-primary-foreground); font-size: 0.8125rem; }
 .provider-card-head .provider-type { font-family: var(--app-monospace-font-family); font-size: 0.75rem; color: var(--app-secondary-foreground); }
-.provider-default-badge {
-  font-size: 0.75rem;
-  padding: 1px 6px;
-  border-radius: 8px;
-  background: var(--app-brand-button);
-  color: var(--app-brand-ivory);
-}
 .provider-card-body { font-size: 0.75rem; color: var(--app-secondary-foreground); display: flex; flex-direction: column; gap: 2px; }
 .provider-card-body .pk { color: var(--app-secondary-foreground); }
 .provider-card-body .pv { font-family: var(--app-monospace-font-family); color: var(--app-primary-foreground); }
@@ -3416,18 +3389,18 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   gap: 14px;
 }
 .model-provider-add {
-  min-height: 74px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
   border: 1px dashed var(--app-input-border);
-  border-radius: var(--corner-radius-large);
+  border-radius: var(--corner-radius-medium);
   background: transparent;
-  color: var(--app-primary-foreground);
+  color: var(--app-secondary-foreground);
   cursor: pointer;
   font: inherit;
-  font-size: 0.9375rem;
+  font-size: 0.875rem;
 }
 .model-provider-add:hover {
   border-color: var(--app-brand);
@@ -3624,38 +3597,42 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 
 /* === Model providers: accounts with their models === */
-.account-list { gap: 10px; }
-.account-card .provider-card-actions { margin-left: auto; }
-.account-tag {
-  font-size: 0.6875rem;
-  padding: 0 6px;
-  border-radius: 8px;
-  border: 1px solid var(--app-input-border);
-  color: var(--app-secondary-foreground);
+/* One heading and one list per provider; the filled dot is the default model. */
+.account-list { gap: 28px; margin-top: 0; }
+.account-card .provider-card-head { min-height: 28px; margin-bottom: 2px; flex-wrap: wrap; }
+.account-card .provider-card-head .provider-name { font-size: 0.9375rem; }
+.account-card .provider-card-head .provider-type { font-family: inherit; }
+.account-card .provider-card-body code { font-family: var(--app-monospace-font-family); overflow-wrap: anywhere; color: var(--app-caption-foreground); }
+.account-card .provider-card-actions { width: auto; margin-left: auto; gap: 2px; }
+.account-card .provider-card-head .provider-action-btn { border-color: transparent; border-radius: var(--corner-radius-small); }
+.account-tag, .account-card .provider-managed-badge { padding: 0; border: 0; color: var(--app-caption-foreground); font-size: 0.75rem; }
+.account-models { margin-top: 10px; border: 1px solid var(--app-hairline); border-radius: var(--corner-radius-medium); overflow: hidden; }
+.account-models > .field-hint { padding: 10px 14px; }
+.account-model + .account-model { border-top: 1px solid var(--app-hairline); }
+.account-model > .inline-editor { margin: 0 14px 14px; }
+.account-model-row { display: flex; align-items: center; min-height: 42px; padding-right: 14px; font-size: 0.8125rem; }
+.account-model-row:hover { background: var(--app-list-hover-background); }
+.account-model-pick { display: flex; flex: 1; align-items: center; gap: 10px; align-self: stretch; min-width: 0; padding: 8px 12px 8px 14px; border: 0; background: transparent; color: var(--app-primary-foreground); font: inherit; text-align: left; cursor: pointer; }
+.account-model-pick[aria-pressed="true"] { cursor: default; }
+.account-model-pick code { min-width: 0; overflow: hidden; color: var(--app-caption-foreground); font-family: var(--app-monospace-font-family); font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.account-model-dot { flex: none; width: 14px; height: 14px; box-sizing: border-box; border: 1.5px solid var(--app-border-strong); border-radius: 50%; }
+.account-model-pick:hover .account-model-dot { border-color: var(--app-brand); }
+.account-model-pick[aria-pressed="true"] .account-model-dot { border: 4.5px solid var(--app-brand); }
+.account-model-name { overflow-wrap: anywhere; }
+.account-model-default { flex: none; color: var(--app-caption-foreground); font-size: 0.75rem; }
+.account-model-facts { display: flex; flex: none; justify-content: flex-end; gap: 14px; color: var(--app-caption-foreground); font-size: 0.75rem; white-space: nowrap; }
+.account-model-window { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+.account-model-actions { display: flex; flex: none; gap: 12px; margin-right: 16px; font-size: 0.75rem; }
+/* With a pointer, a row offers its actions when it is pointed at. */
+@media (hover: hover) {
+  .account-model-row:not(:hover):not(:focus-within) .account-model-actions { opacity: 0; }
 }
-.account-models {
-  margin-top: 8px;
-  border-top: 1px solid var(--app-input-border);
-  padding-top: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+@media (max-width: 700px) {
+  .account-model-row { flex-wrap: wrap; padding: 4px 14px 10px 0; }
+  .account-model-pick { flex-basis: 100%; }
+  .account-model-facts { padding-left: 38px; }
+  .account-model-actions { order: 1; margin: 0 0 0 auto; }
 }
-.account-model-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 26px;
-  font-size: 0.8125rem;
-}
-.account-model-name { color: var(--app-primary-foreground); }
-.account-model-row code,
-.account-model-meta {
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-}
-.account-model-row code { font-family: var(--app-monospace-font-family); }
-.account-model-row .provider-card-actions { margin-left: auto; }
 .probe-line { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .probe-line.ok { color: var(--app-success-foreground); }
 .probe-line.nok { color: var(--app-error-foreground); }
@@ -3802,20 +3779,12 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 
 /* Reasoning-effort selector — sits left of the model selector, only shown
-   for DeepSeek V4 models. Reuses the model-selector trigger/dropdown styles;
-   `.effort-prefix` is the small muted "Effort" label on the trigger. */
+   for DeepSeek V4 models. */
 .input-footer .effort-selector { flex-shrink: 0; }
-.effort-prefix {
-  color: var(--app-secondary-foreground);
-  font-size: 0.75rem;
-  opacity: 0.7;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
 
 .input-footer .model-selector-trigger {
   height: 32px;
-  border-radius: 16px;
+  border-radius: var(--corner-radius-small);
   border-color: transparent;
   color: var(--app-secondary-foreground);
   background: transparent;
@@ -3901,21 +3870,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   white-space: nowrap;
 }
 
-/* Inline "(Provider)" tag — only rendered when the model name is ambiguous.
-   Takes the leftover width and ellipsis-truncates so the model name (left)
-   always stays fully visible. */
-.model-item-provider {
-  flex-shrink: 1;
-  min-width: 0;
-  color: var(--app-secondary-foreground);
-  font-size: 0.75rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.model-item-provider::before { content: '('; }
-.model-item-provider::after { content: ')'; }
-
 .model-item:hover { background: var(--app-list-hover-background); }
 
 /* ── Approval mode selector (Build / Accept Edits / Auto / Plan) ────────
@@ -3923,32 +3877,31 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
    stacks a bold label over a muted one-line description. Auto is a
    safety-consequential toggle → warning accent on both the option and, while
    active, the trigger pill (mirrors the TUI red BYPASS badge). */
-.mode-item {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
+/* The mode sits at the left of the composer, so its menu opens rightwards. */
+.mode-selector.model-selector-up .model-dropdown { right: auto; left: 0; }
+.mode-selector-trigger { gap: 6px; }
+.input-footer .model-selector-trigger[aria-expanded="true"]:not(.mode-bypass) { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
+.mode-selector-trigger > svg { flex-shrink: 0; }
+/* Both composer menus: a name over a quiet description, the choice ticked. */
+.mode-selector .model-dropdown { box-sizing: border-box; width: 292px; padding: 4px; max-height: min(420px, 60vh); }
+.mode-item, .unified-model-selector .model-item { align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px; }
+.menu-item-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.menu-item-text .model-item-model { overflow: hidden; text-overflow: ellipsis; font-size: 0.875rem; font-weight: 500; }
+.menu-item-check { display: inline-flex; flex-shrink: 0; }
 .mode-item-desc {
   font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
+  color: var(--app-caption-foreground);
   white-space: normal;
-  line-height: 1.3;
+  line-height: 1.4;
 }
-/* Warning accent (amber) — readable on both light and dark app themes. */
-.mode-item-bypass .model-item-model { color: #c2410c; }
-.mode-item-bypass .mode-item-desc { color: #c2410c; opacity: 0.85; }
+.mode-item-configure { padding: 8px 12px; border-radius: 10px; color: var(--app-secondary-foreground); }
+/* Everything is approved without asking: the trigger keeps saying so. */
 .mode-selector-trigger.mode-bypass {
   color: #c2410c;
   border-color: #c2410c;
   background: rgba(128, 128, 128, 0.06); background: color-mix(in srgb, #c2410c 8%, transparent);
 }
-.mode-selector-trigger.mode-bypass .effort-prefix { color: inherit; }
 
-.model-item.active {
-  background: var(--app-list-active-background);
-  color: var(--app-primary-foreground);
-  font-weight: 600;
-}
 
 /* === Mobile adaptation (≤768px) === */
 @media (max-width: 768px) {
@@ -4063,33 +4016,13 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .input-footer-actions {
     width: 100%;
   }
-  .input-footer-actions {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 10px;
-  }
-  /* Mode, reasoning effort and model do not fit on one row of a phone: the
-     model pill was squeezed down to "q…". Give the two selectors their own
-     row and keep only the send button next to them. The rows are placed
-     explicitly — automatic placement would push the mode pill into a third
-     row, because the model group spans every column. */
-  .input-footer-actions > .mode-selector {
-    grid-column: 1;
-    grid-row: 2;
-    max-width: 100%;
-  }
+  .input-footer-actions { gap: 10px; }
+  /* Attach, mode and sync on one row; the model, with whatever width is
+     left, and the send button on the next. */
   .input-footer-actions > .model-controls {
-    width: 100%;
+    flex: 1;
     justify-content: flex-end;
-    grid-column: 1 / -1;
-    grid-row: 1;
     flex-wrap: wrap;
-    gap: 6px;
-  }
-  .input-footer-actions > .input-turn-controls {
-    grid-column: 2 / -1;
-    grid-row: 2;
-    justify-content: flex-end;
   }
   .input-footer-actions .model-controls > .model-selector:not(.effort-selector) {
     flex: 1 1 140px;
@@ -4105,7 +4038,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
     max-width: none;
     justify-content: flex-end;
   }
-  .input-footer-actions .model-selector-trigger,
+  .input-footer .model-selector-trigger,
   .input-turn-controls > .btn-send,
   .input-turn-controls > .btn-stop {
     min-height: 44px;
@@ -4854,8 +4787,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .skeleton-turn .skeleton-line:nth-child(4) { width: 52%; animation-delay: 0.36s; }
 
 @media (prefers-reduced-motion: reduce) {
-  .working-mark::before, .working-mark-orbit, .conversation-activity-label, .waiting-dot, .skeleton-line { animation: none; }
-  .waiting-dot { opacity: 0.6; }
+  .working-mark::before, .working-mark-orbit, .conversation-activity-label, .skeleton-line { animation: none; }
 }
 
 /* A view that failed to render says so in its own place. */
@@ -5838,10 +5770,9 @@ button.connection-status {
 .model-effort-stops button:disabled { opacity: .5; cursor: default; }
 .model-effort-stops .active { color: var(--app-brand); font-weight: 600; }
 .model-effort-hint { margin: 10px 0 0; font-size: .75rem; color: var(--app-secondary-foreground); }
-.model-choice-check { margin-left: auto; flex-shrink: 0; }
-.unified-model-selector .model-choice-list { width: 350px; box-sizing: border-box; border-radius: 14px; padding: 6px; }
+.unified-model-selector .model-choice-list { width: 350px; box-sizing: border-box; border-radius: 14px; padding: 4px; }
 .unified-model-selector .model-card-row { min-height: 44px; }
-.unified-model-selector .model-item { min-height: 44px; border-radius: 12px; }
+.unified-model-selector .model-item { min-height: 44px; }
 @media (max-width: 600px) {
   .unified-model-selector.model-selector-up .model-dropdown {
     position: fixed; left: 12px; right: 12px; bottom: calc(116px + env(safe-area-inset-bottom, 0px));
@@ -5873,6 +5804,7 @@ button.connection-status {
 }
 @media (max-width: 768px) {
   .unified-model-selector .model-selector-trigger { height: 44px; }
+  .unified-model-selector .model-selector-label { flex: 0 1 auto; }
 }
 
 /* The whole user-message toolbar stays quiet until hover or keyboard focus. */
