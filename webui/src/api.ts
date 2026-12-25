@@ -858,6 +858,8 @@ export interface ProjectState {
   // list by this (not the mutable `working_dir` string) so sessions whose
   // stored working_dir was restamped can't leak across projects.
   project_hash?: string;
+  /** Whether this host can run runtime packages; only the Android app can. */
+  runtime_packages?: boolean;
 }
 
 export async function getProject(): Promise<ProjectState> {

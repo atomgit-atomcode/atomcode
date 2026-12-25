@@ -2785,6 +2785,10 @@ struct ProjectStateResponse {
     recent_dirs: Vec<PathBuf>,
     name: String,
     project_hash: String,
+    /// Whether runtime packages can run here at all. Only a host that ships
+    /// their launcher (the Android app) can; elsewhere the page has nothing to
+    /// offer and the webui does not show it.
+    runtime_packages: bool,
 }
 
 /// GET /project - Get current project state
@@ -2805,6 +2809,7 @@ async fn get_project_state(State(state): State<AppState>) -> impl IntoResponse {
             .collect(),
         name: state.name.clone(),
         project_hash: hash_path(&state.working_dir),
+        runtime_packages: packages::launcher_available(),
     })
 }
 
