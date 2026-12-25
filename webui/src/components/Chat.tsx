@@ -814,6 +814,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [currentTurnModel, setCurrentTurnModel] = useState<RuntimeModelIdentity | null>(null);
   const currentTurnModelRef = useRef<RuntimeModelIdentity | null>(null);
   const modelSwitchRequest = useRef(0);
+  const [modelNotice, setModelNotice] = useState('');
+  useEffect(() => {
+    if (!modelNotice) return;
+    const timer = window.setTimeout(() => setModelNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [modelNotice]);
   const prePlanModel = useRef<{model:string;reasoning_effort:string|null}|null>(null);
   const providerPinnedRef = useRef(false);
   const [runtimeModel, setRuntimeModel] = useState<RuntimeModelIdentity | null>(null);
@@ -883,6 +889,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // A late switch reply must not revive a stream after explicit detach.
   const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
+  useLayoutEffect(() => setModelNotice(''), [sessionId, sync]);
   syncRef.current = sync;
   // Whether the session shown is the one the embedded terminal shows. Null:
   // no terminal, or not known before the first snapshot.
@@ -2349,6 +2356,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       return;
     }
     if (e.type === 'provider') {
+      // A live selection supersedes any relay retry waiting on this tab.
+      if (hasRelayPairing()) modelSwitchRequest.current++;
       rememberRuntimeModel({ provider: e.provider, model: e.model });
       providerRef.current = e.provider;
       setProvider(e.provider);
@@ -3040,6 +3049,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (modeState.pendingMode) return;
     const nextState = beginModeSwitch(modeState, m);
     if (nextState === modeState) return;
+    if (hasRelayPairing()) modelSwitchRequest.current++;
     setModeState(nextState);
     const beforeMode = modeState.displayMode;
     const selectedBefore = providerRef.current;
@@ -3079,7 +3089,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   /** Switch the active provider and notify the backend when in sync mode. */
   function switchProvider(name: string) {
     if (modeState.pendingMode) { pushCommandNotice(t('modeBindings.switching')); return; }
-    providerPinnedRef.current = true;
+    setModelNotice('');
+    const remote = sync && hasRelayPairing();
+    // Keep the last confirmed model visible during relay retries. A subsequent
+    // selection must never roll back to an earlier, rejected optimistic value.
+    providerPinnedRef.current = !remote;
     if (!sync) {
       providerRef.current = name;
       setProvider(name);
@@ -3092,25 +3106,54 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const previous = provider;
     const request = ++modelSwitchRequest.current;
     const generation = sessionGenerationRef.current;
-    providerRef.current = name;
-    setProvider(name);
-    void postLiveProvider(name, sessionId).then((res) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (res.ok) return;
-      if (providerRef.current !== name) return;
+    if (!remote) {
+      providerRef.current = name;
+      setProvider(name);
+    }
+    const epoch = syncEpoch.current;
+    const current = () => request === modelSwitchRequest.current && generation === sessionGenerationRef.current
+      && epoch === syncEpoch.current && syncRef.current && (remote || providerRef.current === name);
+    // Only these explicit relay rejections happen before forwarding. Never
+    // replay a POST after an ambiguous network failure or a newer selection.
+    async function select() {
+      for (const delay of [250, 750]) {
+        try {
+          return await postLiveProvider(name, sessionId);
+        } catch (error) {
+          if (!(error instanceof RelayRejectedError)) throw error;
+          await new Promise(resolve => window.setTimeout(resolve, delay));
+          if (!current()) return;
+        }
+      }
+      return postLiveProvider(name, sessionId);
+    }
+    void select().then((res) => {
+      if (!res || !current()) return;
+      if (res.ok) {
+        if (remote) {
+          providerRef.current = name;
+          setProvider(name);
+        }
+        return;
+      }
       // Rejected (e.g. a turn is running): undo the optimistic selection and unpin
       // so the selector resumes following the runtime's authoritative model.
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
       pushCommandNotice(res.activeTurn ? t('cmd.model.syncBusy') : (res.error ?? t('cmd.model.syncBusy')));
     }).catch((error) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (providerRef.current !== name) return;
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!current()) return;
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
-      reportFailure(t('chat.connError', { msg: String(error) }));
+      if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
+      else if (relayUnavailable(error)) setModelNotice(t('cmd.model.unconfirmed'));
+      else reportFailure(t('chat.connError', { msg: String(error) }));
     });
   }
 
@@ -5754,6 +5797,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   function withInteraction(view: ComponentChildren) {
     return <>
+      {modelNotice && <div class="session-browse-notice session-switch-notice" role="status">{modelNotice}</div>}
       {sessionSwitchNotice && <div class="session-browse-notice session-switch-notice" role="status">
         <span>{sessionSwitchNotice}</span>
         {switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
