@@ -7,6 +7,12 @@ export function formatTurnDuration(ms: number): string {
   return `${Math.floor(rounded / 60)}m${rounded % 60}s`;
 }
 
+/** The same time in words, for a sentence: "40 秒", "2 分 5 秒". */
+export function formatTurnTime(ms: number, lang: 'zh' | 'en'): string {
+  if (lang !== 'zh') return formatTurnDuration(ms);
+  return formatTurnDuration(ms).replace('m', ' 分 ').replace('s', ' 秒');
+}
+
 export function formatTurnTokens(tokens: number): string {
   if (tokens < 1000) return String(tokens);
   if (tokens < 1_000_000) return `${Math.round(tokens / 100) / 10}K`;

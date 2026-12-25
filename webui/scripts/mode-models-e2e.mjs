@@ -117,7 +117,7 @@ try{
   await page.locator('.message-input').focus();
   await page.locator('.mode-selector-trigger').click();
   await page.getByRole('button',{name:'Configure mode models…',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Mode models'});
+  const dialog=page.getByRole('dialog',{name:'Models by mode'});
   await dialog.waitFor();
   const plan=dialog.locator('fieldset').first();
   await plan.locator('select').first().selectOption('deep');

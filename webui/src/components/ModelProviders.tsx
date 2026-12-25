@@ -1,6 +1,6 @@
 import { ModalOverlay } from './ModalOverlay';
 import { WorkingMark } from './Loading';
-import { SettingsNav } from './SettingsShell';
+import { SettingRow, SettingsNav } from './SettingsShell';
 import { CloseIcon } from './icons';
 import { ModeModelsDialog } from './ModeModelsDialog';
 import { invalidateSkills } from '../skills';
@@ -257,18 +257,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           <div class="modal-body">
             <div class="model-config-page" onInput={() => { edited.current = true; }}>
               {modeSettings && <ModeModelsDialog onClose={() => setModeSettings(false)} />}
-              <button class="provider-action-btn" type="button" onClick={() => setModeSettings(true)}>{t('modeBindings.title')}</button>
-              <div class="model-config-intro">
-                <div>
-                  <h4>{t('settings.modelsTitle')}</h4>
-                  <p>{t('providers.intro')}</p>
-                </div>
-                {config && (
-                  <code class="model-config-path" title={config.path}>
-                    {config.path}
-                  </code>
-                )}
-              </div>
+              <p class="model-config-intro">{t('providers.intro')}</p>
               {loadError && (
                 <div class="modal-error">
                   {t('settings.loadFailed')}: {loadError}
@@ -282,13 +271,6 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               {!config && !loadError && <div class="modal-loading" role="status"><WorkingMark />{t('settings.loading')}</div>}
               {config && (
                 <>
-                  {config.vision_preprocessor_status !== undefined && (
-                    <VisionPreprocessor config={config} onSaved={(result) => setConfig((current) => current ? {
-                      ...current,
-                      vision_preprocessor_provider: result.vision_preprocessor_provider,
-                      vision_preprocessor_status: result.vision_preprocessor_status,
-                    } : result)} />
-                  )}
                   <div class="provider-list account-list">
                     {accounts.map((account) => (
                       <AccountCard
@@ -342,6 +324,17 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                       <span>{t('providers.addProvider')}</span>
                     </button>
                   )}
+                  <SettingRow title={t('modeBindings.title')} hint={t('modeBindings.hint')}>
+                    <button class="btn" type="button" onClick={() => setModeSettings(true)}>{t('modeBindings.open')}</button>
+                  </SettingRow>
+                  {config.vision_preprocessor_status !== undefined && (
+                    <VisionPreprocessor config={config} onSaved={(result) => setConfig((current) => current ? {
+                      ...current,
+                      vision_preprocessor_provider: result.vision_preprocessor_provider,
+                      vision_preprocessor_status: result.vision_preprocessor_status,
+                    } : result)} />
+                  )}
+                  <p class="model-config-path">{t('settings.configFile')} <code title={config.path}>{config.path}</code></p>
                 </>
               )}
             </div>

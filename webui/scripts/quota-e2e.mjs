@@ -11,10 +11,9 @@ import '/src/styles/theme.css';
 import '/src/styles/app.css';
 import '/src/index.css';
 window.show = (collapsed = false) => render(h(SettingsProvider, null, h(Sidebar, {
-  open: true, collapsed, activeSessionId: null, onOpenRemote() { window.remoteOpened = true; }, onNew() {},
+  open: true, collapsed, activeSessionId: null, onNew() {},
   onOpenSourceControl() { window.gitOpens = (window.gitOpens || 0) + 1; },
-  onOpenPackages() { window.packageOpens = (window.packageOpens || 0) + 1; },
-  onOpenCwd() {}, onSelect() {}, onOpenSettings() {}, onToggleCollapse() { window.show(!collapsed); },
+  onOpenCwd() {}, onSelect() {}, onOpenSettings(section) { window.settingsOpened = [...(window.settingsOpened || []), section]; }, onToggleCollapse() { window.show(!collapsed); },
 })), document.getElementById('root'));
 window.show();
 `;
@@ -65,8 +64,11 @@ try {
     await page.keyboard.press('Escape');
     await panel.waitFor({ state: 'detached' });
     const git = page.getByRole('button', { name: mobile ? 'Source control' : '源代码管理', exact: true });
-    const runtimes = page.getByRole('button', { name: mobile ? 'Runtime environments' : '运行环境', exact: true });
-    assert.equal(await runtimes.count(), 0);
+    // Settings open directly, with no menu in between.
+    const gear = page.locator('.sidebar-settings-btn, .rail-btn-settings');
+    await gear.click();
+    assert.deepEqual(await page.evaluate(() => window.settingsOpened), ['general']);
+    assert.equal(await page.locator('.item-menu').count(), 0);
     assert(await git.evaluate(el => !!el.closest('.session-group-header')));
     await git.click();
     assert.equal(await page.evaluate(() => window.gitOpens), 1);
@@ -74,15 +76,11 @@ try {
     await account.click();
     await page.locator('.settings-plan').getByText('Pro').waitFor();
     await page.keyboard.press('Escape');
-    await page.locator('.settings-menu').waitFor({ state: 'detached' });
+    await page.locator('.account-menu').waitFor({ state: 'detached' });
     await account.press('Enter');
-    await page.locator('.settings-menu').getByText(mobile ? 'Remote access' : '远程访问').click();
-    await page.locator('.settings-menu').waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => window.remoteOpened), true);
+    await page.locator('.account-menu').getByText(mobile ? 'Sign out' : '退出登录').waitFor();
     await account.click();
-    await runtimes.click();
-    await page.locator('.settings-menu').waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => window.packageOpens), 1);
+    await page.locator('.account-menu').waitFor({ state: 'detached' });
     if (!mobile) {
       await ring.hover();
       assert.match(await page.locator('.quota-hint').innerText(), /5 小时限额 · 剩余 66%/);
@@ -118,7 +116,6 @@ try {
     await panel.waitFor({ state: 'detached' });
     if (!mobile) {
       await page.locator('.sidebar-collapse-btn').click();
-      assert.equal(await runtimes.count(), 0);
       await git.click();
       assert.equal(await page.evaluate(() => window.gitOpens), 3);
       await page.locator('.sidebar-rail-bottom .quota-ring').click();
@@ -126,14 +123,11 @@ try {
       await page.mouse.click(500, 200);
       await panel.waitFor({ state: 'detached' });
     }
-    const trigger = page.locator('.sidebar-settings-btn, .rail-btn-settings');
+    const trigger = page.locator('.sidebar-account, .rail-btn-account');
     await trigger.click();
-    await runtimes.click();
-    assert.equal(await page.evaluate(() => window.packageOpens), 2);
-    await trigger.click();
-    await page.locator('.settings-menu').waitFor();
+    await page.locator('.account-menu').waitFor();
     await page.keyboard.press('Escape');
-    await page.locator('.settings-menu').waitFor({ state: 'detached' });
+    await page.locator('.account-menu').waitFor({ state: 'detached' });
     // Keep one old-account response in flight across the auth change.
     await ring.click();
     let release;
@@ -163,9 +157,6 @@ try {
     await page.locator('.sidebar-account-btn').waitFor();
     assert.equal(await ring.count(), 0);
     assert.equal(reads, before);
-    await trigger.click();
-    await runtimes.click();
-    assert.equal(await page.evaluate(() => window.packageOpens), 1);
     // First relay read fails, the next succeeds without a minute's polling delay.
     loggedIn = true;
     reads = 0;

@@ -338,14 +338,14 @@ body {
   white-space: pre-wrap;
   word-break: break-word;
   border: 1px solid transparent;
-  border-radius: 18px;
+  border-radius: 16px;
   background-color: var(--app-bubble-background);
   color: var(--app-primary-foreground);
   padding: 8px 14px;
   max-width: min(82%, 560px);
   width: auto;
   user-select: text;
-  font-size: 1rem;
+  font-size: var(--app-body-size, 0.9375rem);
   line-height: 1.5;
   font-weight: 400;
 }
@@ -646,8 +646,8 @@ body {
 
 /* === Assistant Message === */
 .assistant-message-content {
-  font-size: 1rem;
-  line-height: 1.75;
+  font-size: var(--app-body-size, 0.9375rem);
+  line-height: 1.7;
   width: 100%;
   min-width: 0;
   white-space: pre-wrap;
@@ -844,6 +844,92 @@ body {
 .tool-annotation.pending { color: var(--app-tertiary-foreground); }
 .tool-annotation.waiting { color: var(--app-warning-accent); }
 
+/* --- A run of steps as one line --- */
+.tool-run { width: 100%; min-width: 0; }
+.tool-run-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-align: left;
+  cursor: pointer;
+}
+.tool-run-toggle:hover { background: var(--app-list-hover-background); color: var(--app-primary-foreground); }
+.tool-run-toggle:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: -2px; }
+.tool-run-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-run-summary::first-letter { text-transform: uppercase; }
+.tool-run-toggle .tool-annotation { margin-left: 0; }
+.tool-run-chevron { display: inline-flex; flex-shrink: 0; transition: transform 0.15s; }
+.tool-run-toggle[aria-expanded="false"] .tool-run-chevron { transform: rotate(-90deg); }
+.tool-run-steps { margin: 0 0 6px 7px; padding-left: 15px; border-left: 1px solid var(--app-border-strong); }
+
+/* --- Code colours, shared by replies, files and diffs --- */
+.hl-comment { color: var(--app-code-comment); }
+.hl-string { color: var(--app-code-string); }
+.hl-number { color: var(--app-code-number); }
+.hl-keyword { color: var(--app-code-keyword); }
+
+/* --- How many steps the conversation shows (session header) --- */
+.process-detail { position: relative; flex: none; margin-left: auto; }
+.process-detail ~ .session-info-toggle { margin-left: 0; }
+.process-detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font: inherit;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.process-detail-toggle:hover, .process-detail-toggle[aria-expanded="true"] { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
+.process-detail-toggle:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: -2px; }
+.process-detail-label { color: var(--app-caption-foreground); }
+.process-detail-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 200;
+  width: 290px;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  border-radius: 16px;
+  background: var(--app-menu-background);
+  box-shadow: var(--app-elevation-panel);
+}
+.process-detail-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--app-menu-foreground);
+  font: inherit;
+  font-size: 0.875rem;
+  text-align: left;
+  cursor: pointer;
+}
+.process-detail-menu button:hover, .process-detail-menu button:focus-visible { background: var(--app-list-hover-background); outline: none; }
+.process-detail-menu span { flex: 1; min-width: 0; }
+.process-detail-menu small { display: block; color: var(--app-secondary-foreground); font-size: 0.75rem; }
+.process-detail-menu svg { flex-shrink: 0; }
+
 /* === Code Block (markdown / mono) === */
 .code-block-wrapper {
   margin: 12px 0;
@@ -932,7 +1018,7 @@ body {
   background: var(--app-bubble-background);
   color: var(--app-primary-foreground);
 }
-.markdown-root pre code { padding: 0; background: none; }
+.markdown-root pre code { padding: 0; background: none; font-size: inherit; }
 /* GFM tables */
 .markdown-root table {
   border-collapse: collapse;
@@ -1229,7 +1315,7 @@ body {
   resize: none;
   color: var(--app-input-foreground);
   font-family: inherit;
-  font-size: 1rem;
+  font-size: var(--app-body-size, 0.9375rem);
   line-height: 1.5;
   min-height: 3em;
   max-height: 200px;
@@ -1239,6 +1325,8 @@ body {
   padding: 4px 8px 0;
   width: 100%;
 }
+/* iOS zooms the page when a focused field is under 16px. */
+@media (max-width: 768px) { .message-input { font-size: max(16px, var(--app-body-size, 0.9375rem)); } }
 .message-input::placeholder { color: var(--app-input-placeholder-foreground); }
 .message-input:disabled { opacity: 0.5; }
 
@@ -1314,10 +1402,10 @@ body {
 .btn-stop .stop-square { width: 10px; height: 10px; border-radius: 2.5px; background: currentColor; }
 
 .btn-sync {
-  width: 32px;
   height: 32px;
-  padding: 0;
-  border-radius: 50%;
+  padding: 0 10px;
+  gap: 6px;
+  border-radius: var(--corner-radius-small);
   border: none;
   background: transparent;
   color: var(--app-secondary-foreground);
@@ -1326,14 +1414,27 @@ body {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  font-size: 1.125rem;
-  line-height: 1;
+  font: inherit;
+  font-size: 0.8125rem;
   white-space: nowrap;
 }
+.btn-sync { min-width: 32px; }
+/* With the workspace open the composer is narrow while the window is not. */
+@media (max-width: 1280px) {
+  .session-body:has(.workbench:not([data-collapsed])) .btn-sync-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (min-width: 851px) and (max-width: 1100px) {
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer-primary { flex: 1 0 auto; }
+  .session-body:has(.workbench:not([data-collapsed])) .input-hint { display: none; }
+  .session-body:has(.workbench:not([data-collapsed])) .effort-prefix,
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer .model-selector-chevron { display: none; }
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer .mode-selector { flex-shrink: 0; max-width: none; }
+  .session-body:has(.workbench:not([data-collapsed])) .input-footer .model-selector-trigger { padding: 3px 6px; }
+}
 .btn-sync:hover { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
-/* Active = brand-tinted square (matches the design's #d977572e fill + brand icon). */
-.btn-sync.active { background: rgba(128, 128, 128, 0.11); background: color-mix(in srgb, var(--app-brand) 18%, transparent); color: var(--app-brand); }
-.btn-sync.active:hover { background: rgba(128, 128, 128, 0.14); background: color-mix(in srgb, var(--app-brand) 24%, transparent); color: var(--app-brand); }
+/* On is the usual state, so it reads as a label, not as an alert. */
+.btn-sync.active { color: var(--app-primary-foreground); }
+.btn-sync:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: -2px; }
 /* 无识别器时的应用内录音：这一下是「结束」，按钮必须看得出麦克风正开着，
    否则一句话录到哪、要不要再点一下，全靠猜。 */
 .btn-voice.active { background: rgba(128, 128, 128, 0.11); background: color-mix(in srgb, var(--app-brand) 18%, transparent); color: var(--app-brand); }
@@ -1384,7 +1485,7 @@ body {
   height: 48px;
 }
 
-/* --- Brand row: diamond logo + "AtomCode" + collapse button --- */
+/* --- Brand row: site logo + "AtomCode" + collapse button --- */
 .sidebar-brand-row {
   display: flex;
   align-items: center;
@@ -1402,13 +1503,14 @@ body {
   min-width: 0;
 }
 .sidebar-brand-name {
-  font-family: var(--app-serif-font-family);
+  font-family: var(--app-monospace-font-family);
   font-weight: 600;
-  font-size: 1.125rem;
-  letter-spacing: -0.01em;
+  font-size: 1rem;
   white-space: nowrap;
   color: var(--app-brand-text);
 }
+.brand-mark { display: block; flex: none; }
+.rail-brand { display: grid; place-items: center; height: 36px; }
 
 /* --- Sidebar actions: New chat + Skills (filled rows) --- */
 .sidebar-actions {
@@ -1447,7 +1549,7 @@ body {
 }
 .sidebar-action.sidebar-action-new:hover { background: var(--app-list-hover-background); }
 .sidebar-action-new .sidebar-action-label { flex: 0 1 auto; }
-.sidebar-action.open { background: var(--app-ghost-button-hover-background); }
+.sidebar-action[aria-current] { background: var(--app-list-active-background); }
 .sidebar-action-icon {
   display: flex;
   align-items: center;
@@ -1466,32 +1568,13 @@ body {
   font-size: 0.75rem;
   text-align: center;
 }
-.sidebar-action-caret { display: flex; align-items: center; color: var(--app-caption-foreground); flex-shrink: 0; }
 
-/* --- Brand row button group (search + collapse, tightly packed) --- */
+/* --- Brand row button --- */
 .sidebar-brand-btns {
   display: flex;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-}
-
-.sidebar-search-btn {
-  width: 28px;
-  height: 28px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  border-radius: var(--corner-radius-small);
-  background: transparent;
-  color: var(--app-secondary-foreground);
-  cursor: pointer;
-}
-.sidebar-search-btn:hover {
-  background: var(--app-ghost-button-hover-background);
-  color: var(--app-primary-foreground);
 }
 
 .sidebar-collapse-btn {
@@ -1653,7 +1736,7 @@ body {
 .sidebar-project-retry:hover { text-decoration: underline; }
 .sidebar-project-name {
   /* Shrink (with ellipsis) but don't grow, so the count sits right after the
-     name — `atomcode (1135)` — instead of being pushed to the far right. */
+     name instead of being pushed to the far right. */
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -1661,7 +1744,6 @@ body {
   white-space: nowrap;
 }
 .sidebar-project-count {
-  /* Plain muted `(N)` right after the name, not a pill. */
   flex-shrink: 0;
   color: var(--app-tertiary-foreground);
   font-size: 0.75rem;
@@ -1735,10 +1817,10 @@ body {
   min-width: 160px;
   background: var(--app-menu-background);
   border: none;
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: var(--app-elevation-panel);
   z-index: 100;
-  padding: 6px;
+  padding: 4px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1753,9 +1835,9 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 8px 12px;
   border: none;
-  border-radius: var(--corner-radius-small);
+  border-radius: 12px;
   background: transparent;
   color: var(--app-menu-foreground, var(--app-primary-foreground));
   cursor: pointer;
@@ -1851,10 +1933,10 @@ body {
   min-width: 150px;
   background: var(--app-menu-background);
   border: none;
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: var(--app-elevation-panel);
   z-index: 200;
-  padding: 6px;
+  padding: 4px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1863,9 +1945,9 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 8px 12px;
   border: none;
-  border-radius: var(--corner-radius-small);
+  border-radius: 12px;
   background: transparent;
   color: var(--app-menu-foreground, var(--app-primary-foreground));
   cursor: pointer;
@@ -1877,13 +1959,7 @@ body {
 .item-menu-row svg { flex-shrink: 0; }
 .item-menu-row.danger { color: var(--app-error-foreground); }
 
-/* 设置菜单：主题/语言的内联二级菜单 */
-.submenu-caret { display: inline-flex; margin-left: auto; color: var(--app-caption-foreground); flex-shrink: 0; transform: rotate(-90deg); transition: transform 0.15s; }
-.submenu-caret.open { transform: none; }
-.settings-submenu { display: flex; flex-direction: column; }
-.item-menu-row.sub { padding: 6px 10px 6px 34px; font-size: 0.8125rem; color: var(--app-secondary-foreground); }
-.item-menu-row.sub svg { margin-left: auto; color: var(--app-brand); }
-/* Separator between the settings group and the trailing logout row. */
+/* Separator between who is signed in and the sign-out row. */
 .settings-menu-divider { height: 1px; margin: 4px 6px; background: var(--app-menu-border); }
 
 .session-empty { padding: 20px; text-align: center; color: var(--app-secondary-foreground); font-size: 0.8125rem; }
@@ -2074,7 +2150,6 @@ body {
 .quota-track > div { height: 100%; border-radius: inherit; background: var(--quota-color, var(--app-brand)); }
 .quota-reset { font-size: .75rem; color: var(--app-secondary-foreground); overflow-wrap: anywhere; }
 
-/* The account doubles as the settings trigger. Keep sign-in separate. */
 .sidebar-account,
 .sidebar-account-btn {
   display: flex;
@@ -2121,78 +2196,12 @@ body {
 .login-avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
 
 /* Account menu opens upward from the footer, including on a short screen. */
-.settings-menu {
-  width: min(248px, calc(100vw - 16px));
-  max-height: calc(100vh - 78px);
-  max-height: calc(100dvh - 78px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 6px;
-  border-radius: 16px;
-}
-.settings-menu > * { flex-shrink: 0; }
-.settings-menu .item-menu-row { border-radius: 9px; }
+.account-menu { width: min(248px, calc(100vw - 16px)); }
 .settings-account { display: flex; gap: 9px; align-items: center; padding: 6px 10px; font-size: .875rem; }
 .settings-account > div { min-width: 0; }
 .settings-account .login-avatar { width: 26px; height: 26px; }
 .settings-plan { color: var(--app-secondary-foreground); font-size: .8125rem; }
 
-/* Skills popup (opens downward below the sidebar Skills action). */
-.skills-menu { max-height: 320px; overflow-y: auto; max-width: 320px; min-height: 0; }
-.skills-menu-row {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  width: 100%;
-  min-height: 0;
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border: none;
-  border-radius: var(--corner-radius-small);
-  background: transparent;
-  color: var(--app-menu-foreground, var(--app-primary-foreground));
-  cursor: pointer;
-  text-align: left;
-  font-family: inherit;
-}
-.skills-menu-row:hover { background: var(--app-list-hover-background); }
-.skills-menu-name {
-  font-size: 0.8125rem;
-  font-family: var(--app-monospace-font-family);
-  color: var(--app-primary-foreground);
-}
-.skills-menu-desc {
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* MCP popup (opens downward below the sidebar MCP action). */
-.mcp-menu { max-height: 360px; overflow-y: auto; max-width: 340px; min-height: 0; }
-.mcp-menu-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  min-height: 0;
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-radius: var(--corner-radius-small);
-}
-.mcp-menu-name {
-  font-size: 0.8125rem;
-  font-family: var(--app-monospace-font-family);
-  color: var(--app-primary-foreground);
-}
-.mcp-menu-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-}
 .mcp-status-dot {
   display: inline-block;
   width: 7px;
@@ -2204,20 +2213,7 @@ body {
 .mcp-status-dot.connecting { background: #f59e0b; }
 .mcp-status-dot.disconnected { background: var(--app-secondary-foreground); opacity: 0.4; }
 .mcp-status-dot.error { background: #ef4444; }
-.mcp-menu-status-text { }
-.mcp-menu-tool-count {
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-  opacity: 0.7;
-}
-.mcp-menu-error {
-  font-size: 0.75rem;
-  color: var(--app-error-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* Blocked-untrusted-project notice inside the MCP popover. */
+/* Blocked-untrusted-project notice on the MCP page. */
 .mcp-session-control {
   display: flex;
   flex-direction: column;
@@ -2706,7 +2702,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   background: var(--app-tool-background);
   border-radius: var(--corner-radius-medium);
 }
-/* Pill-shaped actions to match the landing quick-prompt chips. A single clay
+/* Pill-shaped actions to match the landing suggestions. A single clay
    accent (批准) carries the eye; every other action is a quiet ghost button —
    no competing green/filled colors. */
 .permission-footer .btn {
@@ -2979,11 +2975,11 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .modal-card.settings-shell {
   position: relative;
   display: grid;
-  grid-template: auto minmax(0, 1fr) auto / 208px minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) auto / 200px minmax(0, 1fr);
   grid-template-areas: "nav header" "nav body" "nav footer";
-  width: min(920px, 100%);
-  height: min(720px, calc(100vh - 48px));
-  height: min(720px, calc(100dvh - 48px));
+  width: min(824px, 100%);
+  height: min(640px, calc(100vh - 48px));
+  height: min(640px, calc(100dvh - 48px));
   max-height: none;
 }
 .settings-seat { display: contents; }
@@ -3004,6 +3000,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 .settings-nav-title { padding: 0 12px 12px; font-size: 1rem; font-weight: 500; }
 .settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
   height: 36px;
   padding: 0 12px;
@@ -3034,7 +3033,59 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .settings-nav-title { display: none; }
 }
 
-/* --- Segmented control (theme / language pickers in settings) --- */
+.settings-nav-item span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.settings-nav-item svg { flex-shrink: 0; }
+
+/* One setting per row: what it is on the left, its control on the right. */
+.modal-body > .setting-row + .setting-row { margin-top: -14px; }
+.setting-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 64px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--app-hairline);
+  font-size: 0.875rem;
+}
+.setting-row:last-child { border-bottom: 0; }
+.setting-row-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.setting-row-text small { display: block; margin-top: 2px; color: var(--app-secondary-foreground); font-size: 0.75rem; line-height: 1.5; }
+.setting-row > .segmented, .setting-row > .btn { flex-shrink: 0; }
+.setting-number { width: 88px; flex: none; }
+.setting-switch {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--app-border-strong);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.setting-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.setting-switch[aria-checked="true"] { background: var(--app-brand-button); }
+.setting-switch[aria-checked="true"]::after { transform: translateX(16px); }
+.setting-switch:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: 2px; }
+.setting-switch:disabled { opacity: 0.45; cursor: default; }
+@media (max-width: 560px) {
+  .setting-row { flex-wrap: wrap; gap: 8px 16px; }
+  .setting-row > .segmented { flex: 1 1 100%; }
+  .segmented-btn { min-width: 0; padding: 0 6px; }
+}
+
+/* --- Segmented control --- */
 .segmented {
   display: inline-flex;
   gap: 2px;
@@ -3280,33 +3331,8 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   gap: 18px;
   min-height: 0;
 }
-.model-config-intro {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-}
-.model-config-intro h4 {
-  margin: 0;
-  color: var(--app-primary-foreground);
-  font-size: 1.125rem;
-}
-.model-config-intro p {
-  margin: 6px 0 0;
-  color: var(--app-secondary-foreground);
-  font-size: 0.875rem;
-}
-.model-config-path {
-  max-width: 42%;
-  padding: 5px 9px;
-  overflow: hidden;
-  color: var(--app-tertiary-foreground);
-  background: var(--app-input-background);
-  border-radius: var(--corner-radius-small);
-  font-size: 0.75rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.model-config-intro { margin: 0; color: var(--app-secondary-foreground); font-size: 0.875rem; }
+.model-config-path { margin: 0; color: var(--app-caption-foreground); font-size: 0.75rem; overflow-wrap: anywhere; }
 .model-provider-list { gap: 12px; }
 .model-provider-card {
   padding: 18px 20px;
@@ -3408,8 +3434,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 
 @media (max-width: 700px) {
-  .model-config-intro { flex-direction: column; gap: 10px; }
-  .model-config-path { max-width: 100%; width: 100%; box-sizing: border-box; }
   .model-provider-card .provider-card-head { flex-wrap: wrap; }
   .provider-card-actions { width: 100%; margin-left: 0; }
   .model-provider-card .provider-card-body { grid-template-columns: 1fr; }
@@ -4029,7 +4053,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .ghost-btn { min-width: 34px; height: 34px; }
   /* Popovers anchored to a drawer row must not reach past the screen. */
   .item-menu { max-width: calc(100vw - 16px); }
-  .skills-menu { max-width: calc(100vw - 16px); }
   .input-footer {
     flex-direction: column;
     align-items: stretch;
@@ -4113,27 +4136,36 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   }
 }
 
-/* === New-chat landing (claude.ai-style centered hero) === */
+/* === New-chat landing === */
 .chat-landing {
   flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   overflow-y: auto;
   padding: 24px;
   background-color: var(--app-primary-background);
 }
 
+/* Equal rows above and below keep the composer in the middle of the page
+   whatever surrounds it; content taller than the page scrolls from its top. */
 .landing-inner {
   width: 100%;
   max-width: var(--app-composer-max-width);
+  min-height: 100%;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1fr auto 1fr;
+}
+.landing-before {
+  align-self: end;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  /* 略高于真正的垂直居中，观感更接近 claude.ai。 */
-  margin-bottom: min(8vh, 96px);
+  padding-bottom: 28px;
 }
+/* A holiday picture takes the logo's place. */
+.landing-festive ~ .brand-mark { display: none; }
+.landing-after { align-self: start; display: flex; flex-direction: column; gap: 20px; padding-top: 8px; }
 
 /* Holiday greeting above the brand, with a compact version during chat. */
 .landing-festive {
@@ -4156,10 +4188,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   width: 420px;
   max-width: 100%;
   aspect-ratio: 5 / 1;
-}
-/* A tall landing must remain scrollable from its first pixel. */
-@media (height > 620px) {
-  .landing-inner:has(.landing-festive) { align-self: safe center; }
 }
 /* Keep the greeting outside the scroller so a synced conversation opens
    at its latest message without scrolling the decoration out of view. */
@@ -4185,36 +4213,27 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   /* Clear the floating menu and workspace controls on narrow screens. */
   .landing-inner .landing-festive { padding-top: 24px; }
 }
-@media (max-width: 480px) and (height > 620px) {
-  .landing-inner:has(.landing-festive) {
-    margin-bottom: 0;
-    gap: 12px;
-  }
-}
 @media (max-height: 620px) {
   .landing-festive:not([data-preview]) { display: none; }
-  .landing-inner:has(.landing-festive[data-preview]) {
-    align-self: safe center;
-    margin-bottom: 0;
-    gap: 12px;
-  }
+  /* Too short to balance both halves: just stack them. */
+  .landing-inner { grid-template-rows: auto auto auto; align-content: center; }
+  .landing-before { gap: 10px; padding-bottom: 16px; }
   .landing-festive[data-preview]:not(.festive-compact) .landing-festive-art { width: 200px; }
 }
 @media (max-height: 420px) {
   .landing-festive[data-preview] .landing-festive-art { display: none; }
 }
 
-/* One line that asks the question; the wordmark already sits in the sidebar. */
+/* One line that asks the question, under the logo. */
 .landing-headline {
-  margin: 0 0 12px;
-  font-size: clamp(1.375rem, 2vw, 1.75rem);
-  font-weight: 500;
+  margin: 0;
+  font-size: clamp(1.5rem, 2.2vw, 1.875rem);
+  font-weight: 600;
   line-height: 1.3;
   text-align: center;
   color: var(--app-primary-foreground);
 }
 
-/* Input column: where the work happens (cwd) above the box. */
 .landing-input {
   width: 100%;
   display: flex;
@@ -4222,13 +4241,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   gap: 8px;
 }
 
-/* Quick-prompt chips. */
-.landing-chips {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-}
 .landing-workspace {
   display: flex;
   align-items: center;
@@ -4237,24 +4249,33 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   min-width: 0;
   padding: 0 8px;
 }
-.landing-chip {
-  display: inline-flex;
+/* Three ways to start; each fills the composer and sends nothing. */
+.landing-suggestions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.landing-suggestion {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 4px 10px;
   align-items: center;
-  gap: 6px;
-  max-width: 340px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--app-primary-border-color);
+  align-content: start;
+  padding: 14px 16px;
+  border: 1px solid var(--app-border-subtle);
+  border-radius: var(--corner-radius-large);
   background: transparent;
-  color: var(--app-secondary-foreground);
-  font-family: inherit;
-  font-size: 0.8125rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--app-primary-foreground);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  text-align: left;
   cursor: pointer;
 }
-.landing-chip:hover { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
+.landing-suggestion:hover { background: var(--app-list-hover-background); border-color: var(--app-border-strong); }
+.landing-suggestion svg { color: var(--app-secondary-foreground); }
+.landing-suggestion strong { font-weight: 500; }
+.landing-suggestion span { grid-column: 2; color: var(--app-secondary-foreground); font-size: 0.8125rem; }
+@media (max-width: 640px) {
+  .landing-suggestions { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .landing-suggestion { padding: 10px 14px; }
+}
 
 /* 首启引导：还缺哪些基础运行时。
    APK 不带任何运行时，而市场是一张长列表；这条提示落在用户真正停留的页面上，
@@ -4603,19 +4624,19 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--app-border-subtle);
-  border-radius: 14px;
+  border: 1px solid var(--app-hairline);
+  border-radius: var(--corner-radius-medium);
   margin-top: 14px;
   color: var(--app-secondary-foreground);
   font-size: 0.875rem;
 }
-.turn-artifacts-header { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--app-border-subtle); }
-.turn-artifacts-header strong { flex: 1; min-width: 0; color: var(--app-primary-foreground); font-weight: 600; }
+.turn-artifacts-header { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 8px 4px 14px; border-bottom: 1px solid var(--app-hairline); }
+.turn-artifacts-header strong { flex: 1; min-width: 0; color: var(--app-primary-foreground); font-weight: 500; }
 .turn-artifacts-icon { flex: none; }
-.turn-artifacts-changes { flex: none; border: 1px solid var(--app-border-subtle); border-radius: 8px; padding: 6px 10px; background: transparent; color: var(--app-primary-foreground); font: inherit; cursor: pointer; }
+.turn-artifacts-changes { flex: none; border: 0; border-radius: 8px; padding: 6px 10px; background: transparent; color: var(--app-secondary-foreground); font: inherit; font-size: 0.8125rem; cursor: pointer; }
 .turn-artifacts-list { list-style: none; margin: 0; padding: 6px 0; }
 .turn-artifacts-list li { display: flex; align-items: center; margin: 0; padding: 0; }
-.turn-artifact-diff { flex: none; margin-right: 12px; border: 1px solid var(--app-border-subtle); border-radius: 8px; padding: 4px 10px; background: transparent; color: var(--app-primary-foreground); font: inherit; cursor: pointer; }
+.turn-artifact-diff { flex: none; margin-right: 8px; border: 0; border-radius: 8px; padding: 4px 10px; background: transparent; color: var(--app-primary-foreground); font: inherit; cursor: pointer; }
 .turn-artifact-chip {
   display: flex;
   align-items: baseline;
@@ -4635,7 +4656,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .turn-artifact-stats { display: flex; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
 .turn-artifact-added { color: var(--app-diff-addition-foreground, #168344); color: light-dark(#168344, #74c991); }
 .turn-artifact-removed { color: var(--app-diff-deletion-foreground, #c43131); color: light-dark(#c43131, #f14c4c); }
-.turn-artifact-chip:hover, .turn-artifacts-changes:hover, .turn-artifact-diff:hover, .turn-artifact-more:hover { background: var(--app-hover-background); }
+.turn-artifact-chip:hover, .turn-artifacts-changes:hover, .turn-artifact-diff:hover, .turn-artifact-more:hover { background: var(--app-list-hover-background); }
 .turn-artifact-chip:focus-visible, .turn-artifacts-changes:focus-visible, .turn-artifact-diff:focus-visible, .turn-artifact-more:focus-visible { outline: 2px solid var(--app-brand); outline-offset: -2px; }
 .turn-artifact-more { display: flex; align-items: center; gap: 8px; border: 0; padding: 10px 16px 14px; background: transparent; color: var(--app-primary-foreground); font: inherit; cursor: pointer; }
 @media (max-width: 767px) {
@@ -5353,6 +5374,10 @@ button.connection-status {
   .session-browse-card .session-browse-actions button { min-height: 44px; }
 }
 .session-running-mark { flex-shrink: 0; padding: 1px 5px; border-radius: 4px; background: var(--app-secondary-background); color: var(--app-secondary-foreground); font-size: 11px; }
+/* A running session: the one orange thing in the list, where its time would be. */
+.session-running-mark.session-running-dot { width: 7px; height: 7px; margin: 0 4px; padding: 0; border-radius: 50%; background: var(--app-brand); }
+.session-item:hover .session-running-dot, .session-item.menu-open .session-running-dot { visibility: hidden; }
+@media (hover: none) { .session-running-dot { margin-right: 26px; } .session-item:hover .session-running-dot { visibility: visible; } }
 .session-open-mark { background: transparent; color: var(--app-caption-foreground); }
 
 .task-specifications { width: min(760px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; padding: 20px; border-radius: 12px; }

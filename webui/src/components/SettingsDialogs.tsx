@@ -4,16 +4,15 @@ import { listRemoteDevices, revokeRemoteDevice, type RemoteDevice } from '../api
 import { SessionSettingsSection, useDshBrowserCatalog } from './DshCardCatalog';
 import { WorkingMark } from './Loading';
 import { ModalOverlay } from './ModalOverlay';
-// Individual settings dialogs: theme, language, notifications, remote access.
-// Model settings live in ./ModelProviders.
-// Each is opened on its own from the sidebar settings menu.
+// The pages of the settings dialog: general, notifications, remote access, DSH
+// plugins. Model settings live in ./ModelProviders.
 
 import { ComponentChildren } from 'preact';
 import DOMPurify from 'dompurify';
 import { useEffect, useId, useState, useRef } from 'preact/hooks';
 import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, trustDshPackage, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
-import { useSettings, Theme, FontScale, type SettingsSection } from '../settings';
-import { SettingsNav } from './SettingsShell';
+import { useSettings, BODY_SIZES, PROCESS_DETAILS, type Theme, type FontScale, type SettingsSection } from '../settings';
+import { Segmented, SettingRow, SettingsNav, Switch } from './SettingsShell';
 import { CloseIcon } from './icons';
 import { copyToClipboard } from '../lib/clipboard';
 import { showToast } from '../lib/toast';
@@ -101,95 +100,44 @@ function SettingsModal({
   );
 }
 
-export function ThemeDialog({ onClose }: { onClose: () => void }) {
-  const { theme, setTheme, fontScale, setFontScale, festive, setFestive, t } = useSettings();
-  const options: { value: Theme; label: string }[] = [
-    { value: 'light', label: t('settings.theme.light') },
-    { value: 'dark', label: t('settings.theme.dark') },
-    { value: 'system', label: t('settings.theme.system') },
-  ];
-  // Grouped with the theme rather than given a menu entry of its own: both
-  // answer "how should this look", and one dialog keeps the sidebar short.
-  const scales: { value: FontScale; label: string }[] = [
-    { value: 'small', label: t('settings.fontScale.small') },
-    { value: 'normal', label: t('settings.fontScale.normal') },
-    { value: 'large', label: t('settings.fontScale.large') },
-    { value: 'xlarge', label: t('settings.fontScale.xlarge') },
-  ];
+/** Appearance, language and how much a conversation shows, on one page. */
+export function GeneralDialog({ onClose }: { onClose: () => void }) {
+  const { theme, setTheme, lang, setLang, bodySize, setBodySize, fontScale, setFontScale,
+    processDetail, setProcessDetail, festive, setFestive, t } = useSettings();
   return (
-    <SettingsModal section="theme" title={t('settings.menuTheme')} onClose={onClose}>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.theme')}</span>
-        <div class="segmented">
-          {options.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (theme === o.value ? ' active' : '')}
-              onClick={() => setTheme(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.fontScale')}</span>
-        <div class="segmented">
-          {scales.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (fontScale === o.value ? ' active' : '')}
-              onClick={() => setFontScale(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.festive')}</span>
-        <div class="segmented">
-          {[true, false].map((on) => (
-            <button
-              key={String(on)}
-              class={'segmented-btn' + (festive === on ? ' active' : '')}
-              onClick={() => setFestive(on)}
-              type="button"
-            >
-              {t(on ? 'settings.festive.on' : 'settings.festive.off')}
-            </button>
-          ))}
-        </div>
-      </div>
-    </SettingsModal>
-  );
-}
-
-export function LanguageDialog({ onClose }: { onClose: () => void }) {
-  const { lang, setLang, t } = useSettings();
-  const options: { value: Lang; label: string }[] = [
-    { value: 'zh', label: '中文' },
-    { value: 'en', label: 'English' },
-  ];
-  return (
-    <SettingsModal section="language" title={t('settings.menuLang')} onClose={onClose}>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.language')}</span>
-        <div class="segmented">
-          {options.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (lang === o.value ? ' active' : '')}
-              onClick={() => setLang(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
+    <SettingsModal section="general" title={t('settings.menuGeneral')} onClose={onClose}>
+      <SettingRow title={t('settings.theme')} hint={t('settings.themeHint')}>
+        <Segmented<Theme> label={t('settings.theme')} value={theme} onChange={setTheme} options={[
+          { value: 'system', label: t('settings.theme.system') },
+          { value: 'light', label: t('settings.theme.light') },
+          { value: 'dark', label: t('settings.theme.dark') },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.language')} hint={t('settings.languageHint')}>
+        <Segmented<Lang> label={t('settings.language')} value={lang} onChange={setLang} options={[
+          { value: 'zh', label: '中文' },
+          { value: 'en', label: 'English' },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.bodySize')} hint={t('settings.bodySizeHint')}>
+        <Segmented label={t('settings.bodySize')} value={bodySize} onChange={setBodySize}
+          options={BODY_SIZES.map(value => ({ value, label: String(value) }))} />
+      </SettingRow>
+      <SettingRow title={t('settings.fontScale')} hint={t('settings.fontScaleHint')}>
+        <Segmented<FontScale> label={t('settings.fontScale')} value={fontScale} onChange={setFontScale} options={[
+          { value: 'small', label: t('settings.fontScale.small') },
+          { value: 'normal', label: t('settings.fontScale.normal') },
+          { value: 'large', label: t('settings.fontScale.large') },
+          { value: 'xlarge', label: t('settings.fontScale.xlarge') },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.detail')} hint={t('settings.detailHint')}>
+        <Segmented label={t('settings.detail')} value={processDetail} onChange={setProcessDetail}
+          options={PROCESS_DETAILS.map(value => ({ value, label: t(`settings.detail.${value}`) }))} />
+      </SettingRow>
+      <SettingRow title={t('settings.festive')} hint={t('settings.festiveHint')}>
+        <Switch label={t('settings.festive')} checked={festive} onChange={() => setFestive(!festive)} />
+      </SettingRow>
     </SettingsModal>
   );
 }
@@ -235,41 +183,32 @@ export function NotificationsDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <SettingsModal section="notifications" title={t('settings.notifications.title')} onClose={onClose}>
+    <SettingsModal section="notifications" title={t('settings.menuNotifications')} onClose={onClose}>
       <div class="field-group">
         {!supported && (
           <div class="field-hint">{t('settings.notifications.unsupported')}</div>
         )}
-        <div class="field-row">
-          <span class="modal-label">{t('settings.notifications.enabled')}</span>
-          <input
-            type="checkbox"
-            checked={prefs.enabled}
-            disabled={!supported}
-            onChange={toggleEnabled}
-          />
-        </div>
+        <SettingRow title={t('settings.notifications.enabled')} hint={t('settings.notifications.enabledHint')}>
+          <Switch label={t('settings.notifications.enabled')} checked={prefs.enabled} disabled={!supported}
+            onChange={() => void toggleEnabled()} />
+        </SettingRow>
         {prefs.enabled && supported && (
           <>
-            <div class="field-row">
-              <span class="modal-label">{t('settings.notifications.backgroundOnly')}</span>
+            <SettingRow title={t('settings.notifications.backgroundOnly')}>
+              <Switch label={t('settings.notifications.backgroundOnly')} checked={prefs.backgroundOnly}
+                onChange={() => setPrefs({ ...prefs, backgroundOnly: !prefs.backgroundOnly })} />
+            </SettingRow>
+            <SettingRow title={t('settings.notifications.minDuration')}>
               <input
-                type="checkbox"
-                checked={prefs.backgroundOnly}
-                onChange={() => setPrefs({ ...prefs, backgroundOnly: !prefs.backgroundOnly })}
-              />
-            </div>
-            <div class="field-row">
-              <span class="modal-label">{t('settings.notifications.minDuration')}</span>
-              <input
+                class="menu-input setting-number"
                 type="number"
                 min={0}
                 step={1}
+                aria-label={t('settings.notifications.minDuration')}
                 value={prefs.minDurationSecs}
-                disabled={!prefs.enabled}
                 onInput={(e) => setMinDurationSecs((e.target as HTMLInputElement).value)}
               />
-            </div>
+            </SettingRow>
           </>
         )}
         <div class="field-hint">

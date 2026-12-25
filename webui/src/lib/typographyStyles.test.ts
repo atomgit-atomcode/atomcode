@@ -16,14 +16,14 @@ test('mixed CJK code text uses explicit fallbacks before a portable monospace fa
   assert.match(stack, /'Microsoft YaHei',monospace\s*$/);
 });
 
-test('conversation text and composer share the compact 16px type rung', () => {
-  assert.match(appCss, /\.assistant-message-content\s*\{[^}]*font-size:\s*1rem;[^}]*line-height:\s*1\.75;/s);
-  assert.match(appCss, /\.user-message-bubble\s*\{[^}]*font-size:\s*1rem;[^}]*line-height:\s*1\.5;/s);
-  assert.match(appCss, /\.message-input\s*\{[^}]*font-size:\s*1rem;[^}]*line-height:\s*1\.5;/s);
+test('conversation text and composer share one adjustable body size', () => {
+  assert.match(appCss, /\.assistant-message-content\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.7;/s);
+  assert.match(appCss, /\.user-message-bubble\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.5;/s);
+  assert.match(appCss, /\.message-input\s*\{[^}]*font-size:\s*var\(--app-body-size, 0\.9375rem\);[^}]*line-height:\s*1\.5;/s);
 });
 
-test('display serif stays on branding while approval decisions use sans', () => {
-  assert.match(appCss, /\.sidebar-brand-name\s*\{[^}]*font-family:\s*var\(--app-serif-font-family\);/s);
+test('the wordmark matches the site while approval decisions use sans', () => {
+  assert.match(appCss, /\.sidebar-brand-name\s*\{[^}]*font-family:\s*var\(--app-monospace-font-family\);/s);
   const headline = appCss.match(/\.landing-headline\s*\{[^}]*\}/s)?.[0] ?? '';
   assert.ok(headline && !headline.includes('font-family'), 'the landing question uses the interface face');
   assert.match(appCss, /\.permission-title\s*\{[^}]*font-family:\s*var\(--app-sans-font-family\);/s);

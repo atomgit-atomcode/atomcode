@@ -109,8 +109,8 @@ try {
   await page.goto('http://127.0.0.1:'+server.address().port+'/?sync=1&session='+id);
   const cards=page.locator('.turn-artifacts');
   await cards.nth(1).waitFor({timeout:8000});
-  assert.match(await cards.nth(0).innerText(),/Files modified this turn: 21/);
-  assert.match(await cards.nth(1).innerText(),/Files modified this turn: 6/);
+  assert.match(await cards.nth(0).innerText(),/Files changed: 21/);
+  assert.match(await cards.nth(1).innerText(),/Files changed: 6/);
   assert.match(await cards.nth(1).innerText(),/turn-9-0\.txt/);
   await page.close();
   full.splice(0,full.length,...saved);
@@ -148,7 +148,7 @@ try {
   await close();await page.waitForFunction(()=>document.activeElement?.textContent==='Image');
   await read('Script');await close();
   const card=page.locator('.turn-artifacts');
-  await card.getByText('Files modified this turn: 7',{exact:true}).waitFor();
+  await card.getByText('Files changed: 7',{exact:true}).waitFor();
   assert.equal(await card.locator('.turn-artifact-chip').count(),3);
   const alignment=await card.evaluate(el=>{const body=el.closest('.timeline-message')?.querySelector('.assistant-message-content');return {card:el.getBoundingClientRect().width,body:body?.getBoundingClientRect().width};});
   assert.ok(alignment.body&&Math.abs(alignment.card-alignment.body)<3,`card width: ${JSON.stringify(alignment)}`);
@@ -160,7 +160,7 @@ try {
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   await card.getByRole('button',{name:'Show fewer files'}).click();
   await card.screenshot({path:`/tmp/atomcode-artifact-card-${width}.png`});
-  await card.getByRole('button',{name:'Current Git diff',exact:true}).click();
+  await card.getByRole('button',{name:'View changes',exact:true}).click();
   await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'gen_share_card.py'}).waitFor();await close();
   await card.locator('.turn-artifact-chip').first().click();await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();await noModal();
   await close();await page.locator('.workbench-toggle').click();

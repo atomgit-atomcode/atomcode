@@ -1,0 +1,35 @@
+/* Hidden, not unmounted: the conversation keeps its stream, scroll and draft. */
+.main-column.has-page > :not(.capability-page):not(.mobile-menu-btn) { visibility: hidden; }
+/* One place is current at a time; the conversation is still a click away. */
+.on-page .session-item.active:not(:hover) { background: transparent; }
+.capability-page { position: absolute; inset: 0; z-index: 25; overflow-y: auto; background: var(--app-primary-background); }
+.capability-body { max-width: 820px; box-sizing: border-box; margin: 0 auto; padding: 56px 24px 48px; }
+.capability-close { position: absolute; top: 8px; right: 12px; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--corner-radius-small); background: transparent; color: var(--app-secondary-foreground); cursor: pointer; }
+.capability-close:hover { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
+.capability-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.capability-header h2 { margin: 0 0 6px; font-size: 1.75rem; line-height: 1.2; font-weight: 600; outline: none; }
+.capability-header p { margin: 0; color: var(--app-secondary-foreground); font-size: .875rem; }
+.capability-header .btn { flex: none; }
+.capability-search { width: 100%; box-sizing: border-box; margin-bottom: 12px; }
+.capability-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+.capability-row { display: flex; align-items: center; gap: 16px; width: 100%; box-sizing: border-box; padding: 12px 16px; border: 1px solid var(--app-border-subtle); border-radius: var(--corner-radius-medium); background: transparent; color: var(--app-primary-foreground); font: inherit; font-size: .875rem; text-align: left; }
+button.capability-row { cursor: pointer; }
+button.capability-row:hover { background: var(--app-list-hover-background); }
+.capability-main { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.capability-name { font-weight: 500; overflow-wrap: anywhere; }
+.capability-name code { font-family: var(--app-monospace-font-family); font-size: .8125rem; font-weight: 400; }
+.capability-desc { color: var(--app-secondary-foreground); font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
+button .capability-desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.capability-error { color: var(--app-error-foreground); font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
+.capability-use, .capability-state { flex: none; color: var(--app-secondary-foreground); font-size: .8125rem; }
+.capability-state { display: flex; align-items: center; gap: 6px; }
+.capability-count { color: var(--app-caption-foreground); margin-left: 6px; }
+.capability-empty { margin: 24px 0; color: var(--app-secondary-foreground); font-size: .875rem; }
+.capability-page .mcp-session-control { flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 16px; font-size: .875rem; border-radius: var(--corner-radius-medium); background: var(--app-layer-1-background); }
+.capability-page .mcp-blocked-notice { margin-top: 12px; padding: 12px 16px; border-radius: var(--corner-radius-medium); align-items: flex-start; font-size: .875rem; }
+.capability-page .mcp-blocked-error { margin-top: 8px; }
+@media (max-width: 768px) {
+  .capability-body { padding: 60px 16px 32px; }
+  .capability-close { width: 36px; height: 36px; top: 6px; right: 8px; }
+  .capability-row { flex-wrap: wrap; gap: 8px 16px; }
+}

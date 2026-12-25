@@ -1,4 +1,4 @@
-import { ChevronDown } from './icons';
+import { CheckIcon, ChevronDown, DiffIcon, MaximizeIcon, MinusIcon, OpenIcon, PlusIcon, RefreshIcon, RestoreIcon, UndoIcon } from './icons';
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
@@ -28,6 +28,7 @@ import {
 } from "../lib/gitPanel";
 import { useSettings } from "../settings";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { DiffLines } from "./CodeLines";
 import { GitDiff, isDeleted, isNotRepository, readChanges, type Change } from "./WorkbenchViewer";
 
 type Selection =
@@ -286,7 +287,7 @@ export function WorkbenchGit({
           onClick={() => setBranchMenu((open) => !open)}
         >
           <span class="git-branch-icon" aria-hidden="true">
-            ⑂
+            <DiffIcon size={14} />
           </span>
           <span class="git-branch-name">{branchLabel}</span>
           {!readOnly && (
@@ -305,7 +306,7 @@ export function WorkbenchGit({
           aria-label={text("刷新 Git 状态", "Refresh Git status")}
           onClick={() => setRefresh((value) => value + 1)}
         >
-          ↻
+          <RefreshIcon size={14} />
         </button>
       </div>
 
@@ -338,7 +339,7 @@ export function WorkbenchGit({
                 onClick={() => switchTo(branch.name, false)}
               >
                 <span class="git-branch-tick" aria-hidden="true">
-                  {branch.current ? "✓" : ""}
+                  {branch.current ? <CheckIcon size={12} /> : null}
                 </span>
                 <span class="git-branch-trim" title={branch.name}>
                   {branch.name}
@@ -519,7 +520,7 @@ export function WorkbenchGit({
                 aria-pressed={maximized}
                 onClick={onMaximize}
               >
-                {maximized ? "⤡" : "⤢"}
+                {maximized ? <RestoreIcon size={14} /> : <MaximizeIcon size={14} />}
               </button>
               {!isDeleted(selectedRow) && (
                 <button onClick={() => onOpen(selectedRow.path)}>{text("打开文件", "Open file")}</button>
@@ -666,7 +667,7 @@ function ChangeSection({
                           aria-label={zh ? `取消暂存 ${entry.name}` : `Unstage ${entry.name}`}
                           onClick={() => onUnstage(entry)}
                         >
-                          −
+                          <MinusIcon size={13} />
                         </button>
                       ) : (
                         <button
@@ -675,7 +676,7 @@ function ChangeSection({
                           aria-label={zh ? `暂存 ${entry.name}` : `Stage ${entry.name}`}
                           onClick={() => onStage(entry)}
                         >
-                          ＋
+                          <PlusIcon size={13} />
                         </button>
                       )}
                       {!staged && entry.kind !== "conflicted" && (
@@ -685,7 +686,7 @@ function ChangeSection({
                           aria-label={zh ? `丢弃 ${entry.name} 的更改` : `Discard changes in ${entry.name}`}
                           onClick={() => onDiscard(entry)}
                         >
-                          ⟲
+                          <UndoIcon size={13} />
                         </button>
                       )}
                     </>
@@ -697,7 +698,7 @@ function ChangeSection({
                       aria-label={zh ? `打开 ${entry.name}` : `Open ${entry.name}`}
                       onClick={() => onOpen(entry.path)}
                     >
-                      ↗
+                      <OpenIcon size={13} />
                     </button>
                   )}
                 </span>
@@ -777,30 +778,5 @@ function CommitDetail({
         <div class="workbench-empty">{zh ? "该提交没有文本差异" : "This commit has no text diff"}</div>
       )}
     </div>
-  );
-}
-
-function DiffLines({ text, label }: { text: string; label: string }) {
-  return (
-    <pre class="workbench-diff" aria-label={label}>
-      {text
-        ? text.split("\n").map((line, index) => (
-            <span
-              key={index}
-              class={
-                line.startsWith("+")
-                  ? "diff-added"
-                  : line.startsWith("-")
-                    ? "diff-removed"
-                    : line.startsWith("@@")
-                      ? "diff-hunk"
-                      : ""
-              }
-            >
-              {line || " "}
-            </span>
-          ))
-        : " "}
-    </pre>
   );
 }

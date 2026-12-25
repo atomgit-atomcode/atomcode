@@ -43,7 +43,7 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   if (width < 768) await page.locator('.mobile-menu-btn').click();
   await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click();
-  await page.getByRole('button', { name: 'Model configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'Models', exact: true }).click();
   await page.getByRole('button', { name: 'Add model provider' }).click();
   const form = page.locator('.add-provider-card');
   // A draft must survive accidental backdrop clicks and Escape.

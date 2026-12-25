@@ -6,7 +6,8 @@ import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
 import { visibleWorkspaces, applyWorkspacePreference } from '../lib/workspaceActions';
-import { ScheduleIcon } from './icons';
+import { GearIcon, ScheduleIcon } from './icons';
+import { BrandMark } from './BrandMark';
 // Session sidebar (Claude-Code-inspired: brand + collapse at top, CC-style
 // new-conversation row, live-filtered session list, settings at the bottom;
 // collapses to an icon rail).
@@ -14,9 +15,9 @@ import { ScheduleIcon } from './icons';
 import { useSkills, refreshSkills } from '../skills';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { listSessions, listProjectSessions, searchSessions, getMcpStatus, getMcpSession, setMcpSession, postLiveMcpTrust, getSession, getProjects, updateProject, McpStatusInfo, SessionMetaWithProject, ProjectInfo } from '../api';
-import { useT, useSettings, SettingsSection, Theme } from '../settings';
-import { MsgKey, Lang } from '../i18n';
+import { listSessions, listProjectSessions, searchSessions, getSession, getProjects, updateProject, SessionMetaWithProject, ProjectInfo } from '../api';
+import { useT, useSettings, type SettingsSection } from '../settings';
+import { type MsgKey } from '../i18n';
 import { RenameDialog, DeleteDialog } from './SessionDialogs';
 import { useAuth } from './LoginButton';
 import { mergeOptimisticSession } from '../lib/sessionList';
@@ -41,7 +42,7 @@ interface SidebarProps {
    *  `+` in the workspace tree). Wired to the same "switch cwd + open" path as
    *  the project switcher. */
   onNewInProject?: (workingDir: string) => void;
-  /** Open a specific settings dialog (theme / language / model). */
+  /** Open the settings dialog on a page. */
   onOpenSettings: (section: SettingsSection) => void;
   /** Mobile drawer open state */
   open?: boolean;
@@ -66,16 +67,14 @@ interface SidebarProps {
   onSessionRenamed?: (id: string, name: string) => void;
   /** Called after a session is deleted. */
   onSessionDeleted?: (id: string) => void;
-  /** Pick a skill from the sidebar Skills menu → insert `/name ` into the chat input. */
-  onPickSkill?: (name: string) => void;
-  /** Open the remote-access dialog (moved from the old top header). */
-  onOpenRemote?: () => void;
+  /** Which of the main column's own pages is open, and how to open one. */
+  page?: 'skills' | 'mcp' | null;
+  onOpenPage?: (page: 'skills' | 'mcp') => void;
+  mcpCount?: number;
   /** Open the working-directory picker (to switch to / start a project in any dir). */
   onOpenCwd?: () => void;
   /** Open the git source-control panel for the current working directory. */
   onOpenSourceControl?: () => void;
-  /** Open the runtime-packages panel (installable interpreters / toolchains). */
-  onOpenPackages?: () => void;
 }
 
 type Translate = (key: MsgKey, params?: Record<string, string | number>) => string;
@@ -165,16 +164,6 @@ function FolderIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M1.75 4c0-.55.45-1 1-1h3l1.5 1.5h5c.55 0 1 .45 1 1V12c0 .55-.45 1-1 1h-10c-.55 0-1-.45-1-1V4z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-    </svg>
-  );
-}
-
-/** Smartphone glyph for the remote-access button. */
-function SmartphoneIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="4.5" y="1.5" width="7" height="13" rx="1.5" stroke="currentColor" stroke-width="1.2" />
-      <line x1="7" y1="12.3" x2="9" y2="12.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
     </svg>
   );
 }
@@ -270,13 +259,10 @@ function BranchIcon() {
   );
 }
 
-/** Package/box glyph for the runtime-packages action. */
-function PackageIcon() {
+function PinIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 1.8 14 4.9v6.2L8 14.2 2 11.1V4.9z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-      <path d="M2 4.9 8 8l6-3.1" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-      <path d="M8 8v6.2" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M5.5 2h5l-.7 4 2.7 2.5v1.3h-9V8.5L6.2 6zM8 9.8V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   );
 }
@@ -291,75 +277,12 @@ function SearchIcon() {
   );
 }
 
-/** Gear / settings glyph. */
-function GearIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M7.1 1l-.5 2.2a4.8 4.8 0 0 0-1.8 1L2.8 3.2 1.4 5.6l1.7 1.4a4.8 4.8 0 0 0 0 2l-1.7 1.4 1.4 2.4 2-.6a4.8 4.8 0 0 0 1.8 1l.5 2.2h2.8l.5-2.2a4.8 4.8 0 0 0 1.8-1l2 .6 1.4-2.4-1.7-1.4a4.8 4.8 0 0 0 0-2l1.7-1.4-1.4-2.4-2 .6a4.8 4.8 0 0 0-1.8-1L9.9 1z"
-        stroke="currentColor"
-        stroke-width="1.2"
-        stroke-linejoin="round"
-      />
-      <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" />
-    </svg>
-  );
-}
-
-/** Theme glyph (half-filled circle = light/dark contrast). */
-function ThemeGlyph() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2" />
-      <path d="M8 2.5a5.5 5.5 0 0 0 0 11z" fill="currentColor" />
-    </svg>
-  );
-}
-
-/** Language glyph (globe with meridians). */
-function LangGlyph() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2" />
-      <path d="M2.6 8h10.8M8 2.5c2 2 2 9 0 11M8 2.5c-2 2-2 9 0 11" stroke="currentColor" stroke-width="1.2" />
-    </svg>
-  );
-}
-
 /** Account glyph (head + shoulders). */
 function AccountGlyph() {
   return (
     <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <circle cx="8" cy="5.5" r="2.5" stroke="currentColor" stroke-width="1.2" />
       <path d="M3.5 13.5a4.5 4.5 0 0 1 9 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-    </svg>
-  );
-}
-
-/** Model glyph (chip). */
-function ModelGlyph() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="4" y="4" width="8" height="8" rx="1" stroke="currentColor" stroke-width="1.2" />
-      <path d="M6.5 1.5v1.8M9.5 1.5v1.8M6.5 12.7v1.8M9.5 12.7v1.8M1.5 6.5h1.8M1.5 9.5h1.8M12.7 6.5h1.8M12.7 9.5h1.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
-    </svg>
-  );
-}
-
-function PluginGlyph() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M3 4h3V3a2 2 0 0 1 4 0v1h3v3h.5a1.5 1.5 0 0 1 0 3H13v3H9.5v-.5a1.5 1.5 0 0 0-3 0v.5H3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-    </svg>
-  );
-}
-
-/** Bell glyph (completion notifications). */
-function BellGlyph() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 2.5c-2.2 0-3.8 1.7-3.8 3.8v2.2l-1.2 1.7h10l-1.2-1.7V6.3c0-2.1-1.6-3.8-3.8-3.8z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-      <path d="M6.4 11.8a1.7 1.7 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
     </svg>
   );
 }
@@ -385,14 +308,14 @@ export function Sidebar({
   projectHash,
   onSessionRenamed,
   onSessionDeleted,
-  onPickSkill,
-  onOpenRemote,
+  page = null,
+  onOpenPage,
+  mcpCount = 0,
   onOpenCwd,
   onOpenSourceControl,
-  onOpenPackages,
 }: SidebarProps) {
   const t = useT();
-  const { theme, setTheme, lang, setLang } = useSettings();
+  const { lang } = useSettings();
   const auth = useAuth();
   const signedIn = auth.loggedIn && !auth.expired;
   const accountName = auth.user?.name || auth.user?.username || t('sidebar.settings');
@@ -440,68 +363,8 @@ export function Sidebar({
   const viewMenuRef = useRef<HTMLDivElement | null>(null);
   // Relative labels (for example, 59min -> 1h) update without refetching sessions.
   const [timeNow, setTimeNow] = useState(() => Date.now());
-  // Skills menu: list fetched lazily; the count badge shows once loaded.
-  const [skillsMenuOpen, setSkillsMenuOpen] = useState(false);
-  const { items: skills, loading: skillsLoading, failed: skillsFailed, error: skillsError } = useSkills(skillsMenuOpen);
-  const [skillsMenuPos, setSkillsMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
-  const skillsMenuRef = useRef<HTMLDivElement | null>(null);
-  const skillsBtnRef = useRef<HTMLButtonElement | null>(null);
-  // MCP menu: server list fetched lazily; the count badge shows once loaded.
-  const [mcpSession, setMcpSessionState] = useState<{ session: string; paused: boolean } | null>(null);
-  const [mcpSwitchBusy, setMcpSwitchBusy] = useState(false);
-  const [mcpSwitchError, setMcpSwitchError] = useState('');
-  const mcpReadRevision = useRef(0);
-  const mcpSessionRef = useRef(activeSessionId);
-  mcpSessionRef.current = activeSessionId;
-  async function toggleMcpSession() {
-    const current = mcpSession;
-    if (!current || current.session !== activeSessionId || mcpSwitchBusy) return;
-    const revision = ++mcpReadRevision.current;
-    setMcpSwitchBusy(true);
-    setMcpSwitchError('');
-    try {
-      const { paused } = await setMcpSession(current.session, !current.paused);
-      if (mcpSessionRef.current === current.session && revision === mcpReadRevision.current) {
-        setMcpSessionState({ session: current.session, paused });
-        refreshMcpStatus();
-      }
-    } catch (error) {
-      if (mcpSessionRef.current === current.session && revision === mcpReadRevision.current) setMcpSwitchError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setMcpSwitchBusy(false);
-      // Reopening the menu may have read state before this mutation committed.
-      // Fetch again rather than applying its now-stale response to the current view.
-      if (mcpSessionRef.current === current.session && revision !== mcpReadRevision.current) {
-        const refresh = ++mcpReadRevision.current;
-        void getMcpSession(current.session).then(({ paused }) => {
-          if (mcpSessionRef.current === current.session && refresh === mcpReadRevision.current) {
-            setMcpSessionState({ session: current.session, paused });
-          }
-        }).catch(() => {});
-      }
-    }
-  }
-  const [mcpStatus, setMcpStatus] = useState<McpStatusInfo | null>(null);
-  const [mcpLoading, setMcpLoading] = useState(false);
-  // Bounds the connecting-state poll loop (see the poll effect below).
-  const mcpPollAttemptsRef = useRef(0);
-  const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    const revision = ++mcpReadRevision.current;
-    setMcpSessionState(null);
-    setMcpSwitchError('');
-    if (activeSessionId) getMcpSession(activeSessionId).then(({ paused }) => {
-      if (!cancelled && revision === mcpReadRevision.current) setMcpSessionState({ session: activeSessionId, paused });
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeSessionId, mcpMenuOpen]);
-  const [mcpMenuPos, setMcpMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
-  const mcpMenuRef = useRef<HTMLDivElement | null>(null);
-  const mcpBtnRef = useRef<HTMLButtonElement | null>(null);
-  // Trust flow: in-flight POST + error for the "Trust this project" button.
-  const [trusting, setTrusting] = useState(false);
-  const [trustError, setTrustError] = useState<string | null>(null);
+  // The count badge; the list itself is the skills page.
+  const { items: skills } = useSkills(false);
   // Per-session kebab menu: which session, and where to anchor the fixed menu.
   const [menuFor, setMenuFor] = useState<string | null>(null);
   // top XOR bottom: `top` opens the menu downward below the kebab; `bottom`
@@ -540,12 +403,11 @@ export function Sidebar({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [renameTarget, setRenameTarget] = useState<SessionMetaWithProject | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SessionMetaWithProject | null>(null);
-  // Settings menu (3 entries → each opens its own dialog), fixed-anchored above the button.
-  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
-  const [settingsSub, setSettingsSub] = useState<'theme' | 'language' | null>(null);
-  const [settingsMenuPos, setSettingsMenuPos] = useState<{ left: number; bottom: number } | null>(null);
+  // Account menu, fixed-anchored above its button.
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountMenuPos, setAccountMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const itemMenuRef = useRef<HTMLDivElement | null>(null);
-  const settingsMenuRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Guards against out-of-order reloads and lazy bucket responses after a mode
   // switch. Workspace mode loads only expanded project buckets.
@@ -979,24 +841,24 @@ export function Sidebar({
     }
   }
 
-  // Settings menu: fixed-anchored above its button; close on outside/scroll/resize.
+  // Close the account menu on outside click, scroll, resize or Escape.
   useLayoutEffect(() => {
-    if (!settingsMenuOpen) return;
-    const close = () => setSettingsMenuOpen(false);
+    if (!accountMenuOpen) return;
+    const close = () => setAccountMenuOpen(false);
     const onScroll = (e: Event) => {
-      if (!(e.target instanceof Node && settingsMenuRef.current?.contains(e.target))) close();
+      if (!(e.target instanceof Node && accountMenuRef.current?.contains(e.target))) close();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         close();
-        document.querySelector<HTMLElement>('.sidebar-settings-btn, .rail-btn-settings')?.focus();
+        document.querySelector<HTMLElement>('.sidebar-account, .rail-btn-account')?.focus();
       }
     };
     const onOutside = (e: Event) => {
       const el = e.target as HTMLElement;
-      if (settingsMenuRef.current?.contains(el)) return;
-      // Clicks on a settings trigger are handled by its own toggle.
-      if (el.closest?.('.sidebar-settings-btn, .rail-btn-settings')) return;
+      if (accountMenuRef.current?.contains(el)) return;
+      // Clicks on the trigger are handled by its own toggle.
+      if (el.closest?.('.sidebar-account, .rail-btn-account')) return;
       close();
     };
     document.addEventListener('pointerdown', onOutside);
@@ -1004,7 +866,7 @@ export function Sidebar({
     window.addEventListener('resize', close);
     window.addEventListener('scroll', onScroll, true);
     document.addEventListener('keydown', onKey);
-    if (document.activeElement?.matches(':focus-visible')) settingsMenuRef.current?.querySelector('button')?.focus({ preventScroll: true });
+    if (document.activeElement?.matches(':focus-visible')) accountMenuRef.current?.querySelector('button')?.focus({ preventScroll: true });
     return () => {
       document.removeEventListener('pointerdown', onOutside);
       document.removeEventListener('focusin', onOutside);
@@ -1012,174 +874,25 @@ export function Sidebar({
       window.removeEventListener('scroll', onScroll, true);
       document.removeEventListener('keydown', onKey);
     };
-  }, [settingsMenuOpen]);
+  }, [accountMenuOpen]);
 
-  function toggleSettingsMenu(e: MouseEvent) {
+  function toggleAccountMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
-    if (settingsMenuOpen) {
-      setSettingsMenuOpen(false);
+    if (accountMenuOpen) {
+      setAccountMenuOpen(false);
       return;
     }
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     // Anchor the menu's bottom just above the button (it opens upward).
-    setSettingsMenuPos({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 256)), bottom: window.innerHeight - rect.top + 4 });
-    setSettingsSub(null);
-    setSettingsMenuOpen(true);
-  }
-
-  function chooseSettings(section: SettingsSection) {
-    setSettingsMenuOpen(false);
-    onOpenSettings(section);
+    setAccountMenuPos({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 256)), bottom: window.innerHeight - rect.top + 4 });
+    setAccountMenuOpen(true);
   }
 
   useEffect(() => {
     void refreshSkills();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Skills menu is fixed-positioned (so the action row's container can't clip
-  // it); close on outside click / scroll / resize.
-  // Scroll events originating inside the menu itself are ignored so the user
-  // can scroll the list without the menu closing.
-  useEffect(() => {
-    if (!skillsMenuOpen) return;
-    const close = () => setSkillsMenuOpen(false);
-    const onDown = (e: MouseEvent) => {
-      const el = e.target as HTMLElement;
-      if (skillsMenuRef.current?.contains(el)) return;
-      if (skillsBtnRef.current?.contains(el)) return;
-      close();
-    };
-    const onScroll = (e: Event) => {
-      if (skillsMenuRef.current?.contains(e.target as Node)) return;
-      close();
-    };
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', onScroll, true);
-    };
-  }, [skillsMenuOpen]);
-
-  function toggleSkillsMenu(e: MouseEvent) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (skillsMenuOpen) {
-      setSkillsMenuOpen(false);
-      return;
-    }
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setSkillsMenuPos({ top: rect.bottom + 4, left: rect.left, width: rect.width });
-    setSkillsMenuOpen(true);
-  }
-
-  function chooseSkill(name: string) {
-    setSkillsMenuOpen(false);
-    onPickSkill?.(name);
-  }
-
-  // Fetch MCP status (for the count badge + menu list). Unlike a one-shot cache,
-  // this can re-run: remote servers (especially HTTP) connect asynchronously, so
-  // an early snapshot can show them as `connecting` and must be refreshed until
-  // they settle. Only the in-flight fetch is deduped (mcpLoading), not the result.
-  function refreshMcpStatus() {
-    if (mcpLoading) return;
-    setMcpLoading(true);
-    getMcpStatus()
-      .then(setMcpStatus)
-      // On a transient error keep whatever we had; only fall back to empty if we
-      // never got a result, so a blip doesn't wipe a populated panel.
-      .catch(() => setMcpStatus((cur) => cur ?? { servers: [] }))
-      .finally(() => setMcpLoading(false));
-  }
-  useEffect(() => {
-    refreshMcpStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  // Poll while any server is still `connecting` so the panel converges to the
-  // settled state (connected / error) without the user reopening it. Servers
-  // resolve to connected/failed within their timeout, so this stops on its own;
-  // an attempt cap guards against a server that never settles.
-  useEffect(() => {
-    const anyConnecting = (mcpStatus?.servers ?? []).some((s) => s.status === 'connecting');
-    if (!anyConnecting) {
-      mcpPollAttemptsRef.current = 0;
-      return;
-    }
-    if (mcpPollAttemptsRef.current >= 20) return; // ~30s ceiling
-    const id = window.setTimeout(() => {
-      mcpPollAttemptsRef.current += 1;
-      refreshMcpStatus();
-    }, 1500);
-    return () => window.clearTimeout(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mcpStatus]);
-
-  // MCP menu is fixed-positioned; close on outside click / scroll / resize.
-  // Scroll events originating inside the menu itself are ignored so the user
-  // can scroll the list without the menu closing.
-  useEffect(() => {
-    if (!mcpMenuOpen) return;
-    const close = () => setMcpMenuOpen(false);
-    const onDown = (e: MouseEvent) => {
-      const el = e.target as HTMLElement;
-      if (mcpMenuRef.current?.contains(el)) return;
-      if (mcpBtnRef.current?.contains(el)) return;
-      close();
-    };
-    const onScroll = (e: Event) => {
-      if (mcpMenuRef.current?.contains(e.target as Node)) return;
-      close();
-    };
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', onScroll, true);
-    };
-  }, [mcpMenuOpen]);
-
-  async function onTrust() {
-    if (trusting) return;
-    setTrusting(true);
-    setTrustError(null);
-    try {
-      const result = await postLiveMcpTrust();
-      if (result.ok) {
-        // Refresh MCP status so the blocked notice disappears and new servers appear.
-        mcpPollAttemptsRef.current = 0;
-        refreshMcpStatus();
-      } else {
-        setTrustError(result.error ?? 'Trust failed');
-      }
-    } catch (e) {
-      setTrustError(e instanceof Error ? e.message : 'Trust failed');
-    } finally {
-      setTrusting(false);
-    }
-  }
-
-  function toggleMcpMenu(e: MouseEvent) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (mcpMenuOpen) {
-      setMcpMenuOpen(false);
-      return;
-    }
-    // Reopening forces a fresh fetch (and restarts the connecting poll) so a
-    // panel that was empty during the connect window picks up newly-ready servers.
-    mcpPollAttemptsRef.current = 0;
-    refreshMcpStatus();
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setMcpMenuPos({ top: rect.bottom + 4, left: rect.left, width: rect.width });
-    setMcpMenuOpen(true);
-  }
 
   // Focus the input on open; reset query/results on close so a reopen starts
   // fresh instead of flashing the previous search's stale results.
@@ -1223,221 +936,26 @@ export function Sidebar({
     };
   }, [searchQuery, searchOpen, includeUnavailable]);
 
-  // The settings popup (3 entries). Fixed-positioned, but portaled to <body>:
-  // on mobile the sidebar becomes a `transform`ed off-canvas drawer, which
-  // would make it the containing block for `position: fixed` descendants and
-  // clip them with its `overflow: hidden`. Portaling escapes the drawer so the
-  // menu is positioned against the viewport (its getBoundingClientRect coords)
-  // and never clipped. Rendered inside both the rail and expanded layouts.
-  const renderSettingsMenu = () =>
-    settingsMenuOpen && settingsMenuPos
-      ? createPortal(
-      <div
-        class="item-menu settings-menu"
-        ref={settingsMenuRef}
-        style={{ left: `${settingsMenuPos.left}px`, bottom: `${settingsMenuPos.bottom}px` }}
-      >
-        {signedIn ? (
-          <>
-            <div class="settings-account">
-              {avatar}
-              <div>
-                <div class="login-name" title={accountName}>{accountName}</div>
-                {quota.plan && <div class="login-name settings-plan">{quota.plan}</div>}
-              </div>
-            </div>
-            <div class="settings-menu-divider" />
-          </>
-        ) : <div class="group-by-menu-title">{t('sidebar.settings')}</div>}
-        {onOpenRemote && (
-          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenRemote(); }}>
-            <SmartphoneIcon />
-            <span>{t('settings.menuRemote')}</span>
-          </button>
-        )}
-
-        {/* 主题：选项少，直接内联展开二级菜单 */}
-        <button
-          class="item-menu-row"
-          onClick={() => setSettingsSub((s) => (s === 'theme' ? null : 'theme'))}
-        >
-          <ThemeGlyph />
-          <span>{t('settings.menuTheme')}</span>
-          <span class={'submenu-caret' + (settingsSub === 'theme' ? ' open' : '')}><ChevronDownIcon /></span>
-        </button>
-        {settingsSub === 'theme' && (
-          <div class="settings-submenu">
-            {(
-              [
-                ['light', t('settings.theme.light')],
-                ['dark', t('settings.theme.dark')],
-                ['system', t('settings.theme.system')],
-              ] as [Theme, string][]
-            ).map(([v, label]) => (
-              <button key={v} class="item-menu-row sub" onClick={() => setTheme(v)}>
-                <span>{label}</span>
-                {theme === v && <CheckIcon />}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* 语言：同样内联展开 */}
-        <button
-          class="item-menu-row"
-          onClick={() => setSettingsSub((s) => (s === 'language' ? null : 'language'))}
-        >
-          <LangGlyph />
-          <span>{t('settings.menuLang')}</span>
-          <span class={'submenu-caret' + (settingsSub === 'language' ? ' open' : '')}><ChevronDownIcon /></span>
-        </button>
-        {settingsSub === 'language' && (
-          <div class="settings-submenu">
-            {(
-              [
-                ['zh', '中文'],
-                ['en', 'English'],
-              ] as [Lang, string][]
-            ).map(([v, label]) => (
-              <button key={v} class="item-menu-row sub" onClick={() => setLang(v)}>
-                <span>{label}</span>
-                {lang === v && <CheckIcon />}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* 模型配置：内容多，仍用弹窗 */}
-        <button class="item-menu-row" onClick={() => chooseSettings('model')}>
-          <ModelGlyph />
-          <span>{t('settings.menuModel')}</span>
-        </button>
-        {onOpenPackages && (
-          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenPackages(); }}>
-            <PackageIcon />
-            <span>{t('pkg.title')}</span>
-          </button>
-        )}
-        <button class="item-menu-row" onClick={() => chooseSettings('plugins')}>
-          <PluginGlyph />
-          <span>{t('plugins.title')}</span>
-        </button>
-        {/* 完成通知：浏览器提醒设置，用弹窗 */}
-        <button class="item-menu-row" onClick={() => chooseSettings('notifications')}>
-          <BellGlyph />
-          <span>{t('settings.menuNotifications')}</span>
-        </button>
-
-        {/* 退出登录：放在组最下面，仅登录后显示（头像/登录入口在侧栏底部栏）。 */}
-        {auth.loggedIn && (
-          <>
-            <div class="settings-menu-divider" />
-            <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); auth.doLogout(); }}>
-              <AccountGlyph />
-              <span>{auth.labels.signOut}</span>
-            </button>
-          </>
-        )}
-      </div>,
-          document.body,
-        )
-      : null;
-
-  // Skills popover (opens downward below the Skills action). Portaled to <body>
-  // so the mobile drawer's transform/overflow can't clip it. Selecting a skill
-  // inserts `/name ` into the chat input (via onPickSkill, lifted to App).
-  const renderSkillsMenu = () =>
-    skillsMenuOpen && skillsMenuPos
-      ? createPortal(
-          <div
-            class="item-menu skills-menu"
-            ref={skillsMenuRef}
-            style={{
-              top: `${skillsMenuPos.top}px`,
-              left: `${skillsMenuPos.left}px`,
-              minWidth: `${Math.max(skillsMenuPos.width, 200)}px`,
-            }}
-          >
-            {skillsFailed && <button class="skills-menu-row" onClick={(e) => { e.stopPropagation(); void refreshSkills(); }}>{t(skills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{skillsError && <small>{skillsError}</small>}</button>}
-            {skillsLoading && <div class="group-by-menu-title">{t('sidebar.skillsLoading')}</div>}
-            {!skillsLoading && !skillsFailed && (skills?.length ?? 0) === 0 && (
-              <div class="group-by-menu-title">{t('sidebar.skillsEmpty')}</div>
-            )}
-            {!skillsLoading &&
-              (skills ?? []).map((s) => (
-                <button key={s.name} class="skills-menu-row" onClick={() => chooseSkill(s.name)} title={s.description || ''}>
-                  <span class="skills-menu-name">{s.display_name ? `${s.display_name} · /${s.name}` : `/${s.name}`}</span>
-                  {s.description && <span class="skills-menu-desc">{s.description}</span>}
-                </button>
-              ))}
-          </div>,
-          document.body,
-        )
-      : null;
-
-  // MCP popover (opens downward below the MCP action). Portaled to <body>
-  // so the mobile drawer's transform/overflow can't clip it. Shows each
-  // MCP server name, its connection status, and (if connected) tool count.
-  const renderMcpMenu = () =>
-    mcpMenuOpen && mcpMenuPos
-      ? createPortal(
-          <div
-            class="item-menu mcp-menu"
-            ref={mcpMenuRef}
-            style={{
-              top: `${mcpMenuPos.top}px`,
-              left: `${mcpMenuPos.left}px`,
-              minWidth: `${Math.max(mcpMenuPos.width, 220)}px`,
-            }}
-          >
-            {mcpSession?.session === activeSessionId && (
-              <div class="mcp-session-control">
-                <span>{t(mcpSession.paused ? 'mcp.sessionPaused' : 'mcp.sessionEnabled')}</span>
-                <button class="btn" disabled={mcpSwitchBusy} onClick={() => void toggleMcpSession()}>
-                  {mcpSwitchBusy ? '…' : t(mcpSession.paused ? 'mcp.resumeAll' : 'mcp.pauseAll')}
-                </button>
-              </div>
-            )}
-            {mcpSwitchError && <div role="alert" class="mcp-blocked-error">{mcpSwitchError}</div>}
-            {mcpLoading && <div class="group-by-menu-title">{t('sidebar.mcpLoading')}</div>}
-            {!mcpLoading && (mcpStatus?.servers?.length ?? 0) === 0 && !(mcpStatus?.blocked?.length) && (
-              <div class="group-by-menu-title">{t('sidebar.mcpEmpty')}</div>
-            )}
-            {!mcpLoading && (mcpStatus?.blocked?.length ?? 0) > 0 && (
-              <div class="mcp-blocked-notice">
-                <span>{t('mcp.blockedUntrusted').replace('{n}', String(mcpStatus!.blocked!.length))}</span>
-                {trustError && <span class="mcp-blocked-error">{trustError}</span>}
-                <button class="btn btn-primary" disabled={trusting} onClick={onTrust}>
-                  {trusting ? '…' : t('mcp.trustProject')}
-                </button>
-              </div>
-            )}
-            {!mcpLoading &&
-              (mcpStatus?.servers ?? []).map((srv) => {
-                const statusLabel =
-                  srv.status === 'connected' ? t('sidebar.mcpConnected') :
-                  srv.status === 'connecting' ? t('sidebar.mcpConnecting') :
-                  srv.status === 'error' ? t('sidebar.mcpError') :
-                  t('sidebar.mcpDisconnected');
-                const statusClass = 'mcp-status-dot ' + srv.status;
-                return (
-                  <div key={srv.name} class="mcp-menu-row" title={srv.error || ''}>
-                    <span class="mcp-menu-name">{srv.name}</span>
-                    <span class="mcp-menu-meta">
-                      <span class={statusClass} />
-                      <span class="mcp-menu-status-text">{statusLabel}</span>
-                      {srv.tool_count != null && (
-                        <span class="mcp-menu-tool-count">{t('sidebar.mcpTools', { n: srv.tool_count })}</span>
-                      )}
-                    </span>
-                    {srv.error && <span class="mcp-menu-error">{srv.error}</span>}
-                  </div>
-                );
-              })}
-          </div>,
-          document.body,
-        )
-      : null;
+  // The account popup. Portaled to <body>: on mobile the sidebar is a
+  // `transform`ed drawer, which would otherwise position and clip it.
+  const renderAccountMenu = () => accountMenuOpen && accountMenuPos && createPortal(
+    <div class="item-menu account-menu" ref={accountMenuRef}
+      style={{ left: `${accountMenuPos.left}px`, bottom: `${accountMenuPos.bottom}px` }}>
+      <div class="settings-account">
+        {avatar}
+        <div>
+          <div class="login-name" title={accountName}>{accountName}</div>
+          {quota.plan && <div class="login-name settings-plan">{quota.plan}</div>}
+        </div>
+      </div>
+      <div class="settings-menu-divider" />
+      <button class="item-menu-row" onClick={() => { setAccountMenuOpen(false); auth.doLogout(); }}>
+        <AccountGlyph />
+        <span>{auth.labels.signOut}</span>
+      </button>
+    </div>,
+    document.body,
+  );
 
   // 乐观会话并入列表：仅当后端列表尚无对应条目时置顶插入。后端落盘后列表刷新带出
   // 真实会话，此处便不再插入，真实条目（含自动命名标题）自然取而代之。注意乐观条目
@@ -1519,13 +1037,13 @@ export function Sidebar({
       >
         <SessionHoverCard title={label} directory={s.working_dir} onSelect={() => onSelect(s)}>
           <span class="session-item-name">{s.scheduled && <span class="session-automation-mark" title={t('sidebar.automation')} aria-label={t('sidebar.automation')}>◷</span>}{label}</span>
-          {activity === 'running' && <span class="session-running-mark">{t('browse.running')}</span>}
+          {activity === 'running' && <span class="session-running-mark session-running-dot" role="img" title={t('browse.running')} aria-label={t('browse.running')} />}
           {activity === 'waiting' && <span class="session-running-mark">{t('browse.waiting')}</span>}
           {/* This page holds its own session open; only another holder is news. */}
           {activity === 'open' && <span class="session-running-mark session-open-mark" title={t('browse.openElsewhereHint')}>{t('browse.openElsewhere')}</span>}
-          <span class="session-item-meta">
+          {activity !== 'running' && <span class="session-item-meta">
             {formatTime(s.updated_at || s.created_at, t, timeNow)}
-          </span>
+          </span>}
         </SessionHoverCard>
         <button
           class="session-item-kebab"
@@ -1544,16 +1062,18 @@ export function Sidebar({
     : null;
 
   const ring = signedIn && (quota.windows?.length || quota.failed) ? <QuotaRing key={auth.user?.username} quota={quota} /> : null;
-  const accountMenu = (
-    <button type="button"
-      class={collapsed ? 'rail-btn rail-btn-settings' : signedIn ? 'sidebar-account sidebar-settings-btn' : 'sidebar-icon-btn sidebar-settings-btn'}
-      onClick={e => toggleSettingsMenu(e as unknown as MouseEvent)}
-      title={signedIn ? accountName : t('sidebar.settings')}
-      aria-label={signedIn ? accountName + ' · ' + t('sidebar.settings') : t('sidebar.settings')}
-      aria-expanded={settingsMenuOpen}
-    >
-      {signedIn ? avatar : <GearIcon />}
-      {signedIn && !collapsed && <span class="login-name">{accountName}</span>}
+  const accountButton = signedIn && (
+    <button type="button" class={collapsed ? 'rail-btn rail-btn-account' : 'sidebar-account'}
+      onClick={e => toggleAccountMenu(e as unknown as MouseEvent)}
+      title={accountName} aria-label={`${accountName} · ${t('sidebar.account')}`} aria-expanded={accountMenuOpen}>
+      {avatar}
+      {!collapsed && <span class="login-name">{accountName}</span>}
+    </button>
+  );
+  const settingsButton = (
+    <button type="button" class={collapsed ? 'rail-btn rail-btn-settings' : 'sidebar-icon-btn sidebar-settings-btn'}
+      onClick={() => onOpenSettings('general')} title={t('sidebar.settings')} aria-label={t('sidebar.settings')}>
+      <GearIcon />
     </button>
   );
 
@@ -1562,6 +1082,7 @@ export function Sidebar({
     return (
       <aside class="session-list app-sidebar collapsed">
         <nav class="sidebar-rail">
+          <span class="rail-brand"><BrandMark /></span>
           <button
             class="rail-btn"
             onClick={onToggleCollapse}
@@ -1581,7 +1102,7 @@ export function Sidebar({
           {onOpenAutomation && <button class="rail-btn" onClick={onOpenAutomation} title={lang === 'zh' ? '自动化任务' : 'Automations'} aria-label={lang === 'zh' ? '自动化任务' : 'Automations'}><ScheduleIcon/></button>}
           <button
             class="rail-btn"
-            onClick={onToggleCollapse}
+            onClick={() => onOpenPage?.('skills')}
             title={t('sidebar.skills')}
             aria-label={t('sidebar.skills')}
           >
@@ -1589,7 +1110,7 @@ export function Sidebar({
           </button>
           <button
             class="rail-btn"
-            onClick={onToggleCollapse}
+            onClick={() => onOpenPage?.('mcp')}
             title={t('sidebar.mcp')}
             aria-label={t('sidebar.mcp')}
           >
@@ -1608,31 +1129,24 @@ export function Sidebar({
         </nav>
         <div class="sidebar-rail-bottom">
           {ring}
-          {accountMenu}
+          {accountButton}
+          {settingsButton}
         </div>
-        {renderSettingsMenu()}
+        {renderAccountMenu()}
       </aside>
     );
   }
 
   const skillCount = skills?.length ?? 0;
-  const mcpCount = mcpStatus?.servers?.length ?? 0;
 
   return (
-    <aside class={'session-list app-sidebar' + (open ? ' open' : '')}>
+    <aside class={'session-list app-sidebar' + (open ? ' open' : '') + (page ? ' on-page' : '')}>
       <div class="sidebar-brand-row">
         <span class="sidebar-brand">
+          <BrandMark />
           <span class="sidebar-brand-name">AtomCode</span>
         </span>
         <span class="sidebar-brand-btns">
-          <button
-            class="sidebar-search-btn"
-            onClick={() => { setSearchOpen(true); setSearchQuery(''); }}
-            title={t('sidebar.search')}
-            aria-label={t('sidebar.search')}
-          >
-            <SearchIcon />
-          </button>
           <button
             class="sidebar-collapse-btn"
             onClick={onToggleCollapse}
@@ -1653,29 +1167,15 @@ export function Sidebar({
           <span class="sidebar-action-icon"><ScheduleIcon /></span>
           <span class="sidebar-action-label">{lang === 'zh' ? '自动化任务' : 'Automations'}</span>
         </button>}
-        <button
-          ref={skillsBtnRef}
-          class={'sidebar-action' + (skillsMenuOpen ? ' open' : '')}
-          onClick={(e) => toggleSkillsMenu(e as unknown as MouseEvent)}
-          aria-haspopup="menu"
-          aria-expanded={skillsMenuOpen}
-        >
+        <button class="sidebar-action" onClick={() => onOpenPage?.('skills')} aria-current={page === 'skills' ? 'page' : undefined}>
           <span class="sidebar-action-icon"><SparklesIcon /></span>
           <span class="sidebar-action-label">{t('sidebar.skills')}</span>
           {skillCount > 0 && <span class="sidebar-action-badge">{skillCount}</span>}
-          <span class="sidebar-action-caret"><ChevronDownIcon /></span>
         </button>
-        <button
-          ref={mcpBtnRef}
-          class={'sidebar-action' + (mcpMenuOpen ? ' open' : '')}
-          onClick={(e) => toggleMcpMenu(e as unknown as MouseEvent)}
-          aria-haspopup="menu"
-          aria-expanded={mcpMenuOpen}
-        >
+        <button class="sidebar-action" onClick={() => onOpenPage?.('mcp')} aria-current={page === 'mcp' ? 'page' : undefined}>
           <span class="sidebar-action-icon"><McpIcon /></span>
           <span class="sidebar-action-label">{t('sidebar.mcp')}</span>
           {mcpCount > 0 && <span class="sidebar-action-badge">{mcpCount}</span>}
-          <span class="sidebar-action-caret"><ChevronDownIcon /></span>
         </button>
       </div>
 
@@ -1693,6 +1193,14 @@ export function Sidebar({
             <BranchIcon />
           </button>
         )}
+        <button
+          class="group-by-btn sidebar-search-btn"
+          onClick={() => { setViewMenuOpen(false); setSearchOpen(true); setSearchQuery(''); }}
+          title={t('sidebar.search')}
+          aria-label={t('sidebar.search')}
+        >
+          <SearchIcon />
+        </button>
         <div class="group-by-control" ref={viewMenuRef}>
           <button
             class={'group-by-btn' + (viewMenuOpen ? ' on' : '')}
@@ -1774,10 +1282,10 @@ export function Sidebar({
                 >
                   <span class="sidebar-project-icon"><FolderIcon /></span>
                   <span class="sidebar-project-name">{project.name || dirName(project.working_dir)}</span>
-                  <span class="sidebar-project-count">({project.hash === fallbackHash && !loadedProjects.has(project.hash)
-                    ? '…' : project.session_count})</span>
+                  <span class="sidebar-project-count">{project.hash === fallbackHash && !loadedProjects.has(project.hash)
+                    ? '…' : project.session_count}</span>
                 </button>
-                {project.pinned && <span class="sidebar-project-pinned" title={t('workspace.pinned')} aria-label={t('workspace.pinned')}>📌</span>}
+                {project.pinned && <span class="sidebar-project-pinned" title={t('workspace.pinned')} aria-label={t('workspace.pinned')}><PinIcon /></span>}
                 <button
                   class="sidebar-project-new sidebar-project-more"
                   onClick={(event) => openWorkspaceMenu(event, project)}
@@ -1864,12 +1372,11 @@ export function Sidebar({
             <span class="login-name">{auth.busy ? auth.labels.signingIn : loginIdleLabel}</span>
           </button>
         )}
-        {accountMenu}
+        {accountButton}
         {ring}
+        {settingsButton}
       </div>
-      {renderSettingsMenu()}
-      {renderSkillsMenu()}
-      {renderMcpMenu()}
+      {renderAccountMenu()}
 
       {/* Session search dialog (centered modal) */}
       {searchOpen && createPortal(

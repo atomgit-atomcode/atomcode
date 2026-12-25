@@ -46,10 +46,18 @@ const messages = [
   { role: 'user', content: '注册页也顺便检查一下', source_seq: 9, created_at: now - 120000 },
   { role: 'assistant', content: '注册页的卡片用的是 `max-width: 100%`，在 360px 下没有溢出，不需要改动。', created_at: now - 110000 },
 ];
+const css = '/* 登录卡片 */\n.login-card {\n  width: min(420px, 100%);\n  padding: 32px;\n  color: #1f2328;\n}\n';
+const diff = ['diff --git a/src/pages/Login.css b/src/pages/Login.css', '--- a/src/pages/Login.css', '+++ b/src/pages/Login.css', '@@ -1,6 +1,6 @@',
+  ' /* 登录卡片 */', ' .login-card {', '-  min-width: 420px;', '+  width: min(420px, 100%);', '   padding: 32px;', '   color: #1f2328;', ' }', ''].join('\n');
+const files = {
+  '': [{ name: 'docs', directory: true }, { name: 'src', directory: true }, { name: 'package.json', directory: false }, { name: 'README.md', directory: false }],
+  src: [{ name: 'pages', directory: true }, { name: 'main.ts', directory: false }],
+  'src/pages': [{ name: 'Login.css', directory: false }, { name: 'Register.css', directory: false }],
+};
 const model = { name: 'deepseek-v4', model: 'deepseek-v4', provider: 'deepseek', effort_levels: ['low', 'medium', 'high'] };
 
 /** `history` replaces the sample conversation, e.g. with a long one to measure. */
-export async function startFixture({ port = 0, history = messages } = {}) {
+export async function startFixture({ port = 0, history = messages, team = [] } = {}) {
   const clients = new Set();
   const server = createServer(async (req, res) => {
     const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
@@ -62,6 +70,8 @@ export async function startFixture({ port = 0, history = messages } = {}) {
       clients.add(res); req.on('close', () => clients.delete(res)); return;
     }
     if (path.startsWith('/sessions/resolve/')) return json(sessions.find(s => s.id === path.split('/').pop()) ?? sessions[0]);
+    if (/\/team\/[^/]+$/.test(path)) return json({ entries: [{ seq: 1, kind: 'assistant', text: '其他页面没有写死的宽度。' }], truncated: false });
+    if (path.endsWith('/team')) return json(team);
     const inProject = path.match(/^\/projects\/([^/]+)\/sessions(?:\/([^/]+))?(\/.*)?$/);
     if (inProject) {
       const [, hash, id, rest] = inProject;
@@ -77,6 +87,14 @@ export async function startFixture({ port = 0, history = messages } = {}) {
     if (path === '/live/mode') return json({ mode: 'build' });
     if (path === '/live/switch_session') return json({ ok: true, session_id: 's1' });
     if (path === '/skills') return json([{ name: 'review', description: 'Review the current diff' }, { name: 'release-notes', description: 'Draft release notes' }]);
+    if (path === '/mcp/status') return json({ trusted: true, blocked: [], servers: [{ name: 'filesystem', status: 'connected', tool_count: 6 }, { name: 'issue-tracker', status: 'error', error: '连接 https://mcp.example.com/sse 失败：401 Unauthorized' }] });
+    if (path === '/live/mcp/session') return json({ paused: false });
+    if (path === '/project/git-branch') return json({ working_dir: '/work/shop-web', branch: 'fix/login-overflow' });
+    if (path === '/command') return json({ kind: 'context', used_tokens: 29400, total_messages: 9, ctx_window: 128000, utilization: 0.23, ctx_name: model.model });
+    if (path === '/workbench/files') return json(files[new URL(req.url, 'http://localhost').searchParams.get('path') ?? ''] ?? []);
+    if (path === '/workbench/preview') { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.end(css); }
+    if (path === '/workbench/git') return json([{ path: 'src/pages/Login.css', index: ' ', worktree: 'M', additions: 1, deletions: 1 }]);
+    if (path === '/workbench/diff') return json({ diff });
     if (path === '/chat/active' || path.startsWith('/workbench/')) return json([]);
     try {
       const file = resolve(root, path === '/' ? 'index.html' : `.${path}`);
@@ -122,13 +140,23 @@ if (direct && arg('serve')) {
       await page.locator('.turn-process-toggle').first().click();
       await page.locator('.messages-container').last().evaluate(el => { el.scrollTop = 0; });
       await shot('process');
+      await page.locator('.session-info-toggle').click();
+      await page.locator('.session-info').waitFor();
+      await shot('session-info');
+      await page.locator('.session-info-toggle').click();
+      for (const name of ['技能', 'MCP']) {
+        await page.locator('.sidebar-action').filter({ hasText: name }).click();
+        await page.locator('.capability-page').waitFor();
+        await shot(name === 'MCP' ? 'mcp' : 'skills');
+      }
+      await page.locator('.capability-close').click();
       await page.locator('.sidebar-settings-btn').first().click();
-      await shot('settings-menu');
-      await page.locator('.settings-menu').getByRole('button', { name: '模型配置' }).click();
       await page.locator('.settings-nav').waitFor();
       await shot('settings');
-      await page.locator('.settings-nav').getByRole('button', { name: '主题设置' }).click();
-      await shot('settings-theme');
+      await page.locator('.settings-nav').getByRole('button', { name: '模型', exact: true }).click();
+      await shot('settings-model');
+      await page.locator('.settings-nav').getByRole('button', { name: '通知', exact: true }).click();
+      await shot('settings-notifications');
       await page.locator('.modal-close').click();
       await page.goto(`${fixture.url}/?sync=1&session=s1`);
       await page.getByText('注册页也顺便检查一下').first().waitFor();
@@ -137,7 +165,21 @@ if (direct && arg('serve')) {
       fixture.emit({ type: 'text', content: '正在运行完整测试。' });
       fixture.emit({ type: 'tool_start', id: 'live1', name: 'bash', arguments: '{"command":"npm test"}' });
       await shot('running');
+      await page.locator('.workbench-toggle').click();
+      await shot('workspace-new-tab');
+      await page.locator('.workbench nav').getByRole('button', { name: '文件', exact: true }).click();
+      for (const name of ['src', 'pages']) await page.locator('.workbench-tree').getByRole('button', { name, exact: true }).click();
+      await shot('workspace-files');
+      await page.locator('.workbench-tree').getByRole('button', { name: 'Login.css' }).click();
+      await page.locator('.code-line').first().waitFor();
+      await shot('workspace-file');
+      await page.locator('.workbench nav').getByRole('button', { name: '变更', exact: true }).click();
+      await page.locator('.git-row-main').first().click();
+      await page.locator('.diff-added').waitFor();
+      await shot('workspace-changes');
       await page.setViewportSize({ width: 390, height: 844 });
+      await shot('mobile-workspace');
+      await page.getByRole('button', { name: '关闭工作区面板' }).click();
       await shot('mobile');
       await context.close();
     }

@@ -40,6 +40,7 @@
     "test:model-cards": "node scripts/model-cards-e2e.mjs",
     "test:git-branch": "node scripts/git-branch-e2e.mjs",
     "test:quota": "node scripts/quota-e2e.mjs",
+    "test:session-info": "node scripts/session-info-e2e.mjs",
     "test:mcp-session": "node scripts/mcp-session-e2e.mjs",
     "test:live-goal": "node scripts/live-goal-e2e.mjs"
   },
@@ -55,7 +56,6 @@
     "preact": "^10.24.0"
   },
   "devDependencies": {
-    "@fontsource/source-serif-4": "^5.2.9",
     "@preact/preset-vite": "^2.10.5",
     "autoprefixer": "^10.4.20",
     "playwright": "^1.64.1",

@@ -2,8 +2,6 @@ import { prepareRelayPairing, apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
-// Bundled serif for the wordmark, at the one weight nearest to what it uses.
-import '@fontsource/source-serif-4/500.css';
 import './styles/theme.css';
 import './styles/app.css';
 import './index.css';

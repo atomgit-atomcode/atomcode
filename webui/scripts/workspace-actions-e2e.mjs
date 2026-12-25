@@ -131,7 +131,7 @@ try {
     await page.locator('.cwd-picker').waitFor({state:'detached'});await openSidebar();
     await row('Alpha').waitFor();assert.equal(projects[0].hidden,false,'explicit re-add restores group');
     for(const client of clients)client.write('data: {"type":"state","running":true}\n\n');
-    await page.getByText('Running', {exact:false}).first().waitFor();
+    await page.getByRole('img', {name:'Running', exact:true}).first().waitFor({state:'attached'});
     await openMenu('Alpha');await page.getByRole('menuitem',{name:'Clear sessions',exact:true}).click();
     const runningDialog=page.getByRole('dialog',{name:'Clear sessions',exact:true});
     const deletesBefore=writes.filter(w=>w[0]==='delete-session').length;

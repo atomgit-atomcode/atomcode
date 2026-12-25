@@ -192,7 +192,7 @@ try {
   await file.click();
   await panel.locator(".workbench-preview").waitFor();
   assert.equal(await hint.count(), 0);
-  assert.ok((await fileTree.boundingBox()).height < 250);
+  assert.equal(await fileTree.isVisible(), false, 'an open file has the panel to itself');
   await panel.getByRole("button", { name: "Close tracked.txt", exact: true }).click();
   await expectListFirst(".workbench-tree");
 

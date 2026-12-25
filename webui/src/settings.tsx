@@ -22,8 +22,17 @@ const FONT_SCALE_FACTORS: Record<FontScale, number> = {
   xlarge: 1.25,
 };
 
-/** Which settings dialog to open from the sidebar settings menu. */
-export type SettingsSection = 'theme' | 'language' | 'model' | 'remote' | 'notifications' | 'plugins';
+/** Size of the conversation and the message box, in px at the normal scale. */
+export type BodySize = 14 | 15 | 16;
+export const BODY_SIZES: BodySize[] = [14, 15, 16];
+
+/** How much of the agent's work a conversation shows: only what needs you, one
+ *  line per run of steps, or every step. */
+export type ProcessDetail = 'compact' | 'standard' | 'detailed';
+export const PROCESS_DETAILS: ProcessDetail[] = ['compact', 'standard', 'detailed'];
+
+/** The pages of the settings dialog. */
+export type SettingsSection = 'general' | 'model' | 'remote' | 'notifications' | 'plugins';
 
 type TParams = Record<string, string | number>;
 
@@ -32,6 +41,10 @@ interface SettingsCtx {
   setTheme: (t: Theme) => void;
   fontScale: FontScale;
   setFontScale: (s: FontScale) => void;
+  bodySize: BodySize;
+  setBodySize: (size: BodySize) => void;
+  processDetail: ProcessDetail;
+  setProcessDetail: (detail: ProcessDetail) => void;
   /** Whether the new-chat page is decorated on holidays. */
   festive: boolean;
   setFestive: (on: boolean) => void;
@@ -48,6 +61,8 @@ const THEME_KEY = 'atomcode.theme';
 const LANG_KEY = 'atomcode.lang';
 const FONT_SCALE_KEY = 'atomcode.fontScale';
 const FESTIVE_KEY = 'atomcode.festive';
+const BODY_SIZE_KEY = 'atomcode.bodySize';
+const PROCESS_DETAIL_KEY = 'atomcode.processDetail';
 
 function readTheme(): Theme {
   try {
@@ -81,6 +96,26 @@ function readFontScale(): FontScale {
   return 'normal';
 }
 
+function readBodySize(): BodySize {
+  try {
+    const v = Number(localStorage.getItem(BODY_SIZE_KEY)) as BodySize;
+    if (BODY_SIZES.includes(v)) return v;
+  } catch {
+    /* ignore */
+  }
+  return 15; // keep in sync with the `--app-body-size` fallback in theme.css
+}
+
+function readProcessDetail(): ProcessDetail {
+  try {
+    const v = localStorage.getItem(PROCESS_DETAIL_KEY) as ProcessDetail;
+    if (PROCESS_DETAILS.includes(v)) return v;
+  } catch {
+    /* ignore */
+  }
+  return 'standard';
+}
+
 function readFestive(): boolean {
   try {
     return localStorage.getItem(FESTIVE_KEY) !== 'off';
@@ -94,6 +129,8 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   const [lang, setLangState] = useState<Lang>(readLang);
   const [fontScale, setFontScaleState] = useState<FontScale>(readFontScale);
   const [festive, setFestiveState] = useState<boolean>(readFestive);
+  const [bodySize, setBodySizeState] = useState<BodySize>(readBodySize);
+  const [processDetail, setProcessDetailState] = useState<ProcessDetail>(readProcessDetail);
 
   // Apply theme to <html data-theme>; theme.css keys light/dark off this.
   useEffect(() => {
@@ -138,6 +175,24 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }, [festive]);
 
+  // A rem, so the interface scale above still applies to it.
+  useEffect(() => {
+    document.documentElement.style.setProperty('--app-body-size', `${bodySize / 16}rem`);
+    try {
+      localStorage.setItem(BODY_SIZE_KEY, String(bodySize));
+    } catch {
+      /* ignore */
+    }
+  }, [bodySize]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROCESS_DETAIL_KEY, processDetail);
+    } catch {
+      /* ignore */
+    }
+  }, [processDetail]);
+
   function t(key: MsgKey, params?: TParams): string {
     const table = messages[lang] ?? messages.zh;
     let s = table[key] ?? messages.zh[key] ?? key;
@@ -156,6 +211,10 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
         setTheme: setThemeState,
         fontScale,
         setFontScale: setFontScaleState,
+        bodySize,
+        setBodySize: setBodySizeState,
+        processDetail,
+        setProcessDetail: setProcessDetailState,
         festive,
         setFestive: setFestiveState,
         lang,
@@ -170,6 +229,11 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
 export function useLanguage(): Lang {
   return useContext(Ctx)?.lang ?? readLang();
+}
+
+/** Read where a conversation is drawn; falls back outside the provider. */
+export function useProcessDetail(): ProcessDetail {
+  return useContext(Ctx)?.processDetail ?? 'standard';
 }
 
 export function useSettings(): SettingsCtx {

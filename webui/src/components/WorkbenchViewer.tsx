@@ -3,6 +3,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchPreview, workbenchRequest, type Change } from "../api";
 import { useSettings, useT } from "../settings";
+import { CodeLines, DiffLines } from "./CodeLines";
 import { Markdown } from "./Markdown";
 
 /** One `git status --porcelain` row, as the daemon reports it. Defined once in
@@ -126,7 +127,7 @@ export function FileContent({
           <Markdown content={loaded.text} sessionId={session} documentPath={path} />
         </div>
       ) : (
-        <pre tabIndex={0}>{loaded.text}</pre>
+        <CodeLines text={loaded.text} path={path} />
       )}
     </div>
   );
@@ -205,31 +206,9 @@ export function GitDiff({
           </button>
         </div>
       ) : (
-        <pre class="workbench-diff" aria-label={zh ? "当前 Git 差异" : "Current Git diff"}
-          aria-busy={diff === undefined} tabIndex={0}>
-          {diff === undefined
-            ? zh ? "正在读取差异…" : "Loading diff…"
-            : diff
-              ? diff.split("\n").map((line, index) => (
-                  <span
-                    key={index}
-                    class={
-                      line.startsWith("+")
-                        ? "diff-added"
-                        : line.startsWith("-")
-                          ? "diff-removed"
-                          : line.startsWith("@@")
-                            ? "diff-hunk"
-                            : ""
-                    }
-                  >
-                    {line || " "}
-                  </span>
-                ))
-              : zh
-                ? "此视图没有差异"
-                : "No diff in this view"}
-        </pre>
+        <DiffLines label={zh ? "当前 Git 差异" : "Current Git diff"} busy={diff === undefined}
+          text={diff === undefined ? (zh ? "正在读取差异…" : "Loading diff…")
+            : diff || (zh ? "此视图没有差异" : "No diff in this view")} />
       )}
     </>
   );

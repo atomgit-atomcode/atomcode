@@ -56,12 +56,12 @@ html {
   /* Elevation is a hairline plus a very soft shadow: floating surfaces separate
      by their edge, not by a dark halo. */
   --app-hairline:rgba(255,255,255,0.12);
+  --app-code-comment:#8b919b; --app-code-string:#8fc987; --app-code-number:#e0a86a; --app-code-keyword:#c39af0;
   --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(0,0,0,0.12);
   --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(0,0,0,0.36);
   --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(0,0,0,0.48);
   --app-bubble-background:#2c2c2e; --app-hover-background:#ffffff14;
   --app-sans-font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif;
-  --app-serif-font-family:'Tiempos Text','Source Serif 4','Songti SC',ui-serif,Georgia,Cambria,'Times New Roman',serif;
   /* Prefer explicit Latin and CJK faces so mixed paths remain stable on
      Windows, while retaining the generic family for minimal Linux/NAS and
      mobile environments where none of the named fonts may be installed. */
@@ -88,6 +88,7 @@ html {
   --app-spinner-foreground:var(--app-brand-button);
   --app-diff-deletion-foreground:#cf222e;
   --app-hairline:rgba(15,17,21,0.10);
+  --app-code-comment:#696e77; --app-code-string:#1a7340; --app-code-number:#94510c; --app-code-keyword:#7a3fb0;
   --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(15,17,21,0.04);
   --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(15,17,21,0.10);
   --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(15,17,21,0.18);
@@ -112,6 +113,7 @@ html {
     --app-spinner-foreground:var(--app-brand-button);
     --app-diff-deletion-foreground:#cf222e;
     --app-hairline:rgba(15,17,21,0.10);
+    --app-code-comment:#696e77; --app-code-string:#1a7340; --app-code-number:#94510c; --app-code-keyword:#7a3fb0;
     --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(15,17,21,0.04);
     --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(15,17,21,0.10);
     --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(15,17,21,0.18);

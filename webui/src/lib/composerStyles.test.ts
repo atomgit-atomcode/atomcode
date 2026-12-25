@@ -44,8 +44,8 @@ test('landing review shortcut uses the supported review command', () => {
 
   assert.match(chat, /insert: '\/review '/);
   assert.doesNotMatch(chat, /insert: '\/code-review '/);
-  assert.match(i18n, /'chat\.chipReview': '\/review /);
-  assert.doesNotMatch(i18n, /'chat\.chipReview': '\/code-review /);
+  assert.match(i18n, /'chat\.chipReviewHint': '[^']*\/review\b/);
+  assert.doesNotMatch(i18n, /'chat\.chipReview(?:Hint)?': '[^']*\/code-review/);
 });
 
 test('mobile composer isolates selectors from the send tap target', () => {

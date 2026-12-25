@@ -200,7 +200,7 @@ try {
     assert.equal(await page.locator('.sidebar-resize-handle').isVisible(), false, 'mobile drawer has no resize handle');
   }
   emit({type:'state', running:true});
-  try { await page.getByText('Running', {exact:false}).first().waitFor({timeout:5000}); } catch (e) { console.log(await page.locator('body').innerText()); throw e; }
+  try { await page.getByRole('img', {name:'Running', exact:true}).first().waitFor({state:'attached', timeout:5000}); } catch (e) { console.log(await page.locator('body').innerText()); throw e; }
   const before = switches;
   if (width < 600) await page.locator('.mobile-menu-btn').click();
   assert.equal(await page.locator('.session-browse-sidebar-hint').count(), 0);
@@ -333,7 +333,7 @@ try {
   await page.getByRole('button', {name:'Workspace', exact:true}).click();
   const panel = page.getByRole('complementary', {name:'Workspace panel'});
   await panel.waitFor();
-  await panel.getByRole('heading', {name:'Project workspace', exact:true}).waitFor();
+  await panel.getByRole('heading', {name:'Open a tab', exact:true}).waitFor();
   assert.equal(await panel.locator('.workbench-home-options button').count(), 3);
   await panel.locator('.workbench-home-options').getByRole('button', {name:'New terminal', exact:false}).click();
   await panel.getByRole('alert').waitFor();
@@ -342,10 +342,10 @@ try {
   assert.equal(await panel.locator('.workbench-home-options').getByRole('button', {name:'New terminal', exact:false}).isEnabled(), true);
   await panel.locator('.workbench-home-options').getByRole('button', {name:'Files', exact:false}).click();
   await panel.locator('.workbench-tree').waitFor();
-  await panel.locator('nav').getByRole('button', {name:'Start', exact:true}).click();
+  await panel.getByRole('button', {name:'Open a new tab', exact:true}).click();
   await panel.locator('.workbench-home-options').getByRole('button', {name:'Git', exact:false}).click();
   await panel.locator('.workbench-home').waitFor({state:'detached'});
-  await panel.locator('nav').getByRole('button', {name:'Start', exact:true}).click();
+  await panel.getByRole('button', {name:'Open a new tab', exact:true}).click();
 
   const layout = await page.evaluate(() => {
     const messages = document.querySelector('.session-chat-column .messages-container').getBoundingClientRect();

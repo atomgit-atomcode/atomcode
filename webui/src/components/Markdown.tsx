@@ -6,6 +6,7 @@ import { FileViewerContext } from '../lib/fileViewer';
 import { createMathExtensions } from '../lib/markdownMath';
 import { mathEngine, useMathReady } from '../lib/mathEngine';
 import { splitMarkdown } from '../lib/markdownBlocks';
+import { highlightCode } from '../lib/highlightCode';
 import { copyToClipboard } from '../lib/clipboard';
 import { showToast } from '../lib/toast';
 import { useT } from '../settings';
@@ -30,13 +31,13 @@ const renderCode = (copyLabel: string) => function (code: string, infostring?: s
   const text = code ?? '';
   if (!text.trim()) return '';
   const lang = (infostring ?? '').split(/\s+/)[0] ?? '';
-  // Escape HTML in code; syntax highlighting is intentionally omitted here.
-  const esc = escapeHtml(text);
+  const colored = highlightCode(text, lang)
+    .map(({ kind, text }) => kind === 'plain' ? escapeHtml(text) : `<span class="hl-${kind}">${escapeHtml(text)}</span>`).join('');
   return (
     `<div class="code-block-wrapper">` +
     `<div class="code-block-banner"><span class="code-block-lang">${escapeHtml(lang)}</span>` +
     `<button class="copy-button" type="button">${escapeHtml(copyLabel)}</button></div>` +
-    `<pre><code class="${lang ? `language-${escapeHtml(lang)}` : ''}">${esc}</code></pre>` +
+    `<pre><code class="${lang ? `language-${escapeHtml(lang)}` : ''}">${colored}</code></pre>` +
     `</div>`
   );
 };

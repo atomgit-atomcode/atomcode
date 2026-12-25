@@ -44,14 +44,11 @@ try {
   await page.clock.install();
   await page.goto(server.resolvedUrls.local[0] + '__refresh_fixture');
   const tree = page.locator('.workbench-tree');
-  await tree.getByRole('button', { name: 'file-0.txt', exact: false }).click();
-  await page.locator('.workbench-preview pre').filter({ hasText: 'Line 99' }).waitFor();
+  await tree.getByRole('button', { name: 'file-0.txt', exact: false }).waitFor();
   await tree.evaluate(el => {
     el.scrollTop = 120;
     window.originalRow = el.querySelector('button');
     window.originalScroll = el.scrollTop;
-    window.originalPreview = document.querySelector('.workbench-preview');
-    window.originalPreview.scrollTop = 80;
   });
   assert.ok(await page.evaluate(() => window.originalScroll > 0), 'fixture must have a scrolled directory');
   for (const trigger of ['focus', 'timer']) {
@@ -64,13 +61,27 @@ try {
     assert.equal(await tree.getByText('Loading directory…').count(), 0);
     assert.equal(await tree.getByRole('button').count(), rows.length);
     assert.ok(await tree.evaluate(el => el.querySelector('button') === window.originalRow && el.scrollTop === window.originalScroll));
-    assert.ok(await page.evaluate(() => document.querySelector('.workbench-preview') === window.originalPreview && window.originalPreview.scrollTop === 80));
     const response = page.waitForResponse(r => r.url().includes('/workbench/files?'));
     hold = false; pending.splice(0).forEach(resolve => resolve());
     await response;
     await page.waitForTimeout(80);
   }
+  // An open file covers the list, which keeps its rows and place behind it.
+  const viewTab = page.getByRole('button', { name: 'Files', exact: true });
+  await tree.getByRole('button', { name: 'file-9.txt', exact: false }).click();
+  await page.locator('.workbench-preview pre').filter({ hasText: 'Line 99' }).waitFor();
+  await page.evaluate(() => {
+    window.originalPreview = document.querySelector('.workbench-preview');
+    window.originalPreview.scrollTop = 80;
+  });
+  const refreshed = page.waitForResponse(r => r.url().includes('/workbench/files?'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await refreshed;
+  await page.waitForTimeout(80);
+  assert.ok(await page.evaluate(() => document.querySelector('.workbench-preview') === window.originalPreview && window.originalPreview.scrollTop === 80));
   assert.equal(previewReads, 1, 'directory refresh must not reload the file preview');
+  await viewTab.click();
+  assert.ok(await tree.evaluate(el => el.querySelector('button') === window.originalRow));
   rows.push({ name: 'added.txt', directory: false });
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await tree.getByRole('button', { name: 'added.txt', exact: false }).waitFor();

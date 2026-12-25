@@ -18,8 +18,13 @@ import { getProject, getConfig, changeDir, resolveSession, createSession, getSes
 import { useT, useSettings, SettingsSection } from './settings';
 import { Notice } from './components/Notice';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { MenuIcon, RightPanelIcon } from './components/icons';
-import { SettingsNavContext } from './components/SettingsShell';
+import { ListIcon, MenuIcon, RightPanelIcon } from './components/icons';
+import { McpPage, SkillsPage } from './components/CapabilityPages';
+import { SessionInfo, type ConversationInfo } from './components/SessionInfo';
+import type { InfoPlacement } from './lib/sessionInfo';
+import { useMcp } from './mcp';
+import { ProcessDetailPicker } from './components/ProcessDetailPicker';
+import { SettingsNavContext, type SettingsNavigation } from './components/SettingsShell';
 import { showToast } from './lib/toast';
 import { lazyPanel, preloadPanels } from './lib/lazyPanel';
 import { loadMathEngine } from './lib/mathEngine';
@@ -31,8 +36,7 @@ import { workspaceRelativePath } from './lib/turnArtifacts';
 
 const settingsDialogs = () => import('./components/SettingsDialogs');
 const DshPluginsDialog = lazyPanel(() => settingsDialogs().then(m => m.DshPluginsDialog));
-const ThemeDialog = lazyPanel(() => settingsDialogs().then(m => m.ThemeDialog));
-const LanguageDialog = lazyPanel(() => settingsDialogs().then(m => m.LanguageDialog));
+const GeneralDialog = lazyPanel(() => settingsDialogs().then(m => m.GeneralDialog));
 const RemoteAccessDialog = lazyPanel(() => settingsDialogs().then(m => m.RemoteAccessDialog));
 const NotificationsDialog = lazyPanel(() => settingsDialogs().then(m => m.NotificationsDialog));
 const ModelConfigDialog = lazyPanel(() => import('./components/ModelProviders').then(m => m.ModelConfigDialog));
@@ -52,6 +56,12 @@ function readSessionIdFromUrl(): string | null {
 // URL 里只放 UUID 前 8 位以缩短地址；刷新时按前缀在会话列表里还原成完整 id。
 function shortSessionId(id: string): string {
   return id.slice(0, 8);
+}
+
+const SESSION_INFO_KEY = 'atomcode-session-info';
+/** Remembered only where it fits beside the chat; it never greets a phone. */
+function readSessionInfoOpen(): boolean {
+  try { return window.innerWidth > 1200 && localStorage.getItem(SESSION_INFO_KEY) === '1'; } catch { return false; }
 }
 
 // Persistent sidebar width (localStorage-backed).
@@ -158,6 +168,20 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   const [projectHash, setProjectHash] = useState(initialProject?.project_hash ?? '');
   const [pending, setPending] = useState<any | null>(null);
   const [showCwd, setShowCwd] = useState(false);
+  // Skills and MCP are pages of the main column. The chat stays mounted behind.
+  const [page, setPage] = useState<'skills' | 'mcp' | null>(null);
+  const closePage = useCallback(() => setPage(null), []);
+  const mcp = useMcp(browseSession?.id ?? sessionId, page === 'mcp');
+  const [infoOpen, setInfoOpen] = useState(readSessionInfoOpen);
+  const [infoPlacement, setInfoPlacement] = useState<InfoPlacement | null>(null);
+  const [conversationInfo, setConversationInfo] = useState<ConversationInfo | null>(null);
+  const [teamCount, setTeamCount] = useState(0);
+  const [teamRosterHost, setTeamRosterHost] = useState<HTMLElement | null>(null);
+  const closeInfo = useCallback(() => setInfoOpen(false), []);
+  function chooseInfo(open: boolean) {
+    setInfoOpen(open);
+    try { localStorage.setItem(SESSION_INFO_KEY, open ? '1' : '0'); } catch { /* optional storage */ }
+  }
   const [showAutomation, setShowAutomation] = useState(false);
   const automationNavigation = useRef(0);
   const composerSequence = useRef(0);
@@ -209,6 +233,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     window.history.replaceState(null, '', url.pathname + url.search);
     setRouteHash('');
   }
+  const settingsNav = useMemo<SettingsNavigation>(() => ({
+    go: moveSettings,
+    openPackages: runtimePackages ? () => { setSettingsSection(null); openPackages(); } : undefined,
+  }), [moveSettings, runtimePackages]);
   const [headerDialog, setHeaderDialog] = useState<'rename' | 'delete' | null>(null);
   const [headerExporting, setHeaderExporting] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
@@ -744,6 +772,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     }
   }
 
+  const boundHeader = activeSession?.name && !isLanding && !browseSession ? activeSession : null;
+  const infoSession = infoOpen && boundHeader?.id === sessionId ? boundHeader : null;
+
   // 独立页面：只渲染插件页。对话仍在服务端继续，返回时按会话恢复。
   if (packagesPage) {
     return <PackageBrowser onClose={closePackages} />;
@@ -756,10 +787,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       <Sidebar
         activeSessionId={browseSession?.id ?? sessionId}
         runningSessionId={executionActive ? sessionId : null}
-        onSelect={handleSelectSession}
-        onNew={handleNewSession}
+        onSelect={(session) => { closePage(); handleSelectSession(session); }}
+        onNew={() => { closePage(); handleNewSession(); }}
         onOpenAutomation={() => { automationNavigation.current++; setSidebarOpen(false); setShowAutomation(true); }}
-        onNewInProject={handleNewInProject}
+        onNewInProject={(dir) => { closePage(); handleNewInProject(dir); }}
         open={sidebarOpen}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -771,11 +802,11 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         projectHash={projectHash}
         onSessionRenamed={handleSessionRenamed}
         onSessionDeleted={handleSessionDeleted}
-        onPickSkill={(name) => { setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }}
-        onOpenRemote={() => setSettingsSection('remote')}
+        page={page}
+        onOpenPage={(next) => { setSidebarOpen(false); setPage(next); }}
+        mcpCount={mcp.status?.servers?.length ?? 0}
         onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
-        onOpenPackages={runtimePackages ? openPackages : undefined}
       />
       {/* Resize handle: invisible drag strip on the sidebar's right edge.
           Hidden on mobile (sidebar is a drawer) and when collapsed (icon rail). */}
@@ -803,7 +834,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       />
 
       {/* ===== Main column: sticky session-title header + chat (no top bar) ===== */}
-      <div class="main-column">
+      <div class={'main-column' + (page ? ' has-page' : '')}>
+        {page === 'skills' && <SkillsPage onClose={closePage}
+          onPick={(name) => { closePage(); setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }} />}
+        {page === 'mcp' && <McpPage mcp={mcp} onClose={closePage} />}
         {browseSession
           // Browsing never activates the session: its workspace opens read-only.
           ? historyWorkbench !== browseSession.id && <button class="workbench-toggle" aria-expanded={false}
@@ -820,8 +854,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           <MenuIcon />
         </button>
 
-        {activeSession?.name && !isLanding && !browseSession && (
-          <header class="session-header" ref={headerMenuRef}>
+        {boundHeader && activeSession && (
+          <header class={"session-header" + (activeSession.id === sessionId ? " has-info" : "")} ref={headerMenuRef}>
             <button
               class="session-title-btn"
               title={activeSession.name}
@@ -854,8 +888,12 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
               </svg>
             </button>
             {activeSession.id === sessionId && activeSession.project_hash && (
-              <TeamMembers key={`${activeSession.project_hash}/${activeSession.id}`} project={activeSession.project_hash} lead={activeSession.id} panelHost={teamPanelHost} />
+              <TeamMembers key={`${activeSession.project_hash}/${activeSession.id}`} project={activeSession.project_hash} lead={activeSession.id} panelHost={teamPanelHost}
+                rosterHost={infoSession ? teamRosterHost : null} onCount={setTeamCount} onPick={closeInfo} />
             )}
+            {activeSession.id === sessionId && <ProcessDetailPicker />}
+            {activeSession.id === sessionId && <button type="button" class="session-info-toggle" aria-expanded={!!infoSession}
+              onClick={() => chooseInfo(!infoOpen)}><ListIcon size={16} /><span class="session-info-toggle-label">{t('info.title')}</span></button>}
             {headerMenuOpen && headerMenuPos && (
               <div
                 class="item-menu"
@@ -900,7 +938,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         </header>}
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
-          <div class="session-chat-column">
+          <div class={'session-chat-column' + (infoSession && infoPlacement ? ` info-${infoPlacement}` : '')}>
+          {infoSession && <SessionInfo sessionId={infoSession.id} projectHash={infoSession.project_hash} cwd={infoSession.working_dir || cwd}
+            info={conversationInfo} running={executionActive} teamCount={teamCount} onTeamHost={setTeamRosterHost}
+            onPlacement={setInfoPlacement} onClose={infoPlacement === 'over' ? closeInfo : () => chooseInfo(false)} />}
           {newChatHeld && <Notice class="session-fork-notice">{t('context.newChatHeld')}</Notice>}
           {forkNotice?.id === sessionId && <Notice class="session-fork-notice" onDismiss={() => setForkNotice(null)}>{forkNotice.text}</Notice>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
@@ -935,6 +976,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
+            onConversationInfo={setConversationInfo}
+            tasksShownElsewhere={!!infoSession}
             skillInsert={skillInsert}
             composerInsert={composerInsert}
             onForkSession={handleForkSession}
@@ -997,14 +1040,11 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           onClose={() => setShowSourceControl(false)}
         />
       )}
-      <SettingsNavContext.Provider value={moveSettings}>
+      <SettingsNavContext.Provider value={settingsNav}>
       <div class={settingsMoved ? 'settings-seat is-moved' : 'settings-seat'}>
       {settingsSection === 'plugins' && <DshPluginsDialog onClose={() => setSettingsSection(null)} />}
-      {settingsSection === 'theme' && (
-        <ThemeDialog onClose={() => setSettingsSection(null)} />
-      )}
-      {settingsSection === 'language' && (
-        <LanguageDialog onClose={() => setSettingsSection(null)} />
+      {settingsSection === 'general' && (
+        <GeneralDialog onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'model' && (
         <ModelConfigDialog onClose={() => setSettingsSection(null)} />

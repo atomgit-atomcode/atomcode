@@ -1,0 +1,101 @@
+import type { ComponentChildren } from 'preact';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { McpState } from '../mcp';
+import { refreshSkills, useSkills } from '../skills';
+import { useT } from '../settings';
+import { matchSkills } from '../lib/skillSearch';
+import { CloseIcon } from './icons';
+import { Notice } from './Notice';
+import './CapabilityPages.css';
+
+/** A page in the main column. The conversation stays mounted behind it, so a
+ *  running turn keeps streaming while this is open. */
+function CapabilityPage({ title, intro, actions, onClose, children }: {
+  title: string; intro: string; actions?: ComponentChildren; onClose: () => void; children: ComponentChildren;
+}) {
+  const t = useT();
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  return <section class="capability-page" aria-labelledby="capability-title" onKeyDown={event => {
+    if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) { event.preventDefault(); onClose(); }
+  }}>
+    <button type="button" class="capability-close" onClick={onClose} title={t('page.backToChat')} aria-label={t('page.backToChat')}><CloseIcon size={16} /></button>
+    <div class="capability-body">
+      <header class="capability-header">
+        <div><h2 id="capability-title" ref={heading} tabIndex={-1}>{title}</h2><p>{intro}</p></div>
+        {actions}
+      </header>
+      {children}
+    </div>
+  </section>;
+}
+
+export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void; onClose: () => void }) {
+  const t = useT();
+  const { items, loading, failed, error } = useSkills(true);
+  const [query, setQuery] = useState('');
+  const shown = matchSkills(items ?? [], query);
+  return <CapabilityPage title={t('sidebar.skills')} intro={t('skills.intro')} onClose={onClose}>
+    {(items?.length ?? 0) > 0 && <input class="menu-input capability-search" type="search" value={query}
+      placeholder={t('skills.search')} aria-label={t('skills.search')} onInput={event => setQuery(event.currentTarget.value)} />}
+    {failed && <Notice tone="warning" actions={<button type="button" class="btn" onClick={() => void refreshSkills()}>{t('cards.retry')}</button>}>
+      {t(items?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{error && ` ${error}`}
+    </Notice>}
+    {loading && !items && <p class="capability-empty" role="status">{t('sidebar.skillsLoading')}</p>}
+    {!loading && !failed && items?.length === 0 && <p class="capability-empty">{t('sidebar.skillsEmpty')}</p>}
+    {(items?.length ?? 0) > 0 && shown.length === 0 && <p class="capability-empty">{t('skills.noMatch')}</p>}
+    <ul class="capability-list">
+      {shown.map(skill => <li key={skill.name}>
+        <button type="button" class="capability-row" onClick={() => onPick(skill.name)}>
+          <span class="capability-main">
+            <span class="capability-name">{skill.display_name && <>{skill.display_name} </>}<code>/{skill.name}</code></span>
+            {skill.description && <span class="capability-desc">{skill.description}</span>}
+          </span>
+          <span class="capability-use">{t('skills.use')}</span>
+        </button>
+      </li>)}
+    </ul>
+  </CapabilityPage>;
+}
+
+const STATUS = { connected: 'sidebar.mcpConnected', connecting: 'sidebar.mcpConnecting', error: 'sidebar.mcpError' } as const;
+
+export function McpPage({ mcp, onClose }: { mcp: McpState; onClose: () => void }) {
+  const t = useT();
+  const servers = mcp.status?.servers ?? [];
+  const blocked = mcp.status?.blocked ?? [];
+  return <CapabilityPage title={t('sidebar.mcp')} intro={t('mcp.intro')} onClose={onClose}
+    actions={<button type="button" class="btn" disabled={mcp.loading} onClick={mcp.refresh}>{t('mcp.refresh')}</button>}>
+    {mcp.session && <div class="mcp-session-control">
+      <span>{t(mcp.session.paused ? 'mcp.sessionPaused' : 'mcp.sessionEnabled')}</span>
+      <button type="button" class="btn" disabled={mcp.switching} onClick={() => void mcp.toggleSession()}>
+        {mcp.switching ? '…' : t(mcp.session.paused ? 'mcp.resumeAll' : 'mcp.pauseAll')}
+      </button>
+    </div>}
+    {mcp.switchError && <div role="alert" class="mcp-blocked-error">{mcp.switchError}</div>}
+    {blocked.length > 0 && <div class="mcp-blocked-notice">
+      <span>{t('mcp.blockedUntrusted', { n: blocked.length })}</span>
+      <span class="capability-desc">{blocked.join(', ')}</span>
+      {mcp.trustError && <span role="alert" class="mcp-blocked-error">{mcp.trustError}</span>}
+      <button type="button" class="btn btn-primary" disabled={mcp.trusting} onClick={() => void mcp.trust()}>
+        {mcp.trusting ? '…' : t('mcp.trustProject')}
+      </button>
+    </div>}
+    {mcp.failed && <Notice tone="warning">{t('mcp.loadFailed')}</Notice>}
+    {!mcp.status && mcp.loading && <p class="capability-empty" role="status">{t('sidebar.mcpLoading')}</p>}
+    {mcp.status && !servers.length && !blocked.length && <p class="capability-empty">{t('sidebar.mcpEmpty')}</p>}
+    <ul class="capability-list">
+      {servers.map(server => <li key={server.name} class="capability-row">
+        <span class="capability-main">
+          <span class="capability-name">{server.name}</span>
+          {server.error && <span class="capability-error">{server.error}</span>}
+        </span>
+        <span class="capability-state">
+          <span class={`mcp-status-dot ${server.status}`} />
+          {t(STATUS[server.status as keyof typeof STATUS] ?? 'sidebar.mcpDisconnected')}
+          {server.tool_count != null && <span class="capability-count">{t('sidebar.mcpTools', { n: server.tool_count })}</span>}
+        </span>
+      </li>)}
+    </ul>
+  </CapabilityPage>;
+}
