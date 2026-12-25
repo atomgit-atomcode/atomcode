@@ -143,6 +143,25 @@ try {
     await context.close();
   }
 
+  // The find box and the panel want the same corner: every button of the box
+  // stays in reach (a click fails if something covers it), at any width.
+  for (const width of [1900, 1440, 1280, 900, 390]) {
+    const find = await open(width);
+    if (width < 1000) await find.locator('.session-info-toggle').click();
+    await find.locator('.session-info').waitFor();
+    await find.keyboard.press('Control+f');
+    await find.locator('.msg-search-input').fill('注册页');
+    await find.waitForFunction(() => /[1-9]/.test(document.querySelector('.msg-search-count')?.textContent ?? ''));
+    const at = await box(find.locator('.msg-search-float'));
+    assert(at.x >= 0 && at.x + at.width <= width, `${width}px: find box is cut off`);
+    if (width >= 1000) assert(apart(at, await box(find.locator('.session-info'))), `${width}px: find box overlaps the panel`);
+    if (process.env.SHOTS) await find.screenshot({ path: `${process.env.SHOTS}/find-${width}.png` });
+    for (const button of await find.locator('.msg-search-nav').all()) await button.click({ trial: true });
+    await find.locator('.msg-search-close').click();
+    await find.locator('.msg-search-float').waitFor({ state: 'detached' });
+    await find.close();
+  }
+
   // No room beside it: it opens over the chat and leaves with a click outside or Escape.
   for (const width of [900, 390]) {
     const narrow = await open(width);
