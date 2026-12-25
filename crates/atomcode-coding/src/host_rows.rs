@@ -2655,21 +2655,25 @@ impl Plugin for CapabilityCommandsPlugin {
                  with your response. For bounded work that may take a long time, including \
                  downloads, SDK installation, builds and tests, use bash_start and keep the \
                  real operation in that tracked job so its exit status and output are \
-                 available. While it runs, do independent work if useful; when you are \
-                 blocked on it, wait with bash_poll using a long wait_ms, and repeat while it \
-                 reports running. Before your final answer, collect every job whose result \
-                 matters and bash_kill jobs that stopped mattering. Do not wait with shell \
+                 available. While it runs, do independent work if useful. If the task requires \
+                 completion, wait with bash_poll using a long wait_ms, and repeat while it \
+                 reports running. Before your final answer, collect required results and \
+                 bash_kill jobs that stopped mattering. Do not wait with shell \
                  sleep, ls or pgrep. A file existing or a process disappearing does not prove \
                  success. Do not claim an untracked external process is being observed by \
                  the host.",
-                "This host does not resume the session when a background job finishes; the run ends with the model's response, so a bash_start job is waited for with bash_poll before answering.",
+                "This host does not resume the session when a background job finishes; the run ends with the model's response. Use bash_poll to wait for required results before answering.",
             )
         };
         atomcode_harness::plugins::tools::contribute_prompt(
             ctx,
             "background-completion-policy",
             52,
-            policy,
+            &format!(
+                "When the user asks for progress or output so far on a background shell job \
+                 with a known job ID, call bash_poll once with wait_ms=0 and report it immediately. \
+                 Only wait for completion when the task requires it. {policy}"
+            ),
         );
         atomcode_harness::plugins::self_knowledge::describes(
             ctx,

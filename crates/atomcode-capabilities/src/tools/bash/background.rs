@@ -1153,16 +1153,16 @@ impl Tool for BashStartTool {
                  once it has finished; wait for it the way this host's background completion policy \
                  says. Where the host resumes you, ending your response does not end the task: the \
                  completion notice starts your next turn and you continue the remaining steps from \
-                 there. Unless the host says it resumes you, wait with bash_poll until the job ends \
+                 there. Unless the host says it resumes you, use bash_poll to wait for required results \
                  before answering. Stop it with bash_kill {{\"job_id\":\"{id}\"}}."
             )),
             Ok(id) => ok(format!(
-                "Started background job {id}. Collect output with bash_poll {{\"job_id\":\"{id}\",\"wait_ms\":{}}} \
-                 to wait for exit or a status change within one bounded wait. Set \
-                 wait_until to output if you need to return early on new output. Repeat only \
-                 while the job keeps reporting running. Do not use \
-                 sleep or restart the same command while waiting. Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
-                MAX_POLL_WAIT_MS
+                "Started background job {id}. Collect output with bash_poll for the same job. \
+                 For current progress, use {{\"job_id\":\"{id}\",\"wait_ms\":0}} once. \
+                 To wait for completion, use {{\"job_id\":\"{id}\",\"wait_ms\":{MAX_POLL_WAIT_MS}}}. \
+                 To return early on new output, add wait_until=\"output\" to a positive wait. \
+                 Repeat a wait only while running. Do not sleep or restart the command. \
+                 Stop it with bash_kill {{\"job_id\":\"{id}\"}}."
             )),
             Err(e) => err(e),
         }
@@ -1230,15 +1230,13 @@ impl Tool for PreviewedPoll {
 
 fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
-        "Read output produced by a background `bash_start` job since your last poll, plus \
-         whether it is still running or has exited. Read-only. Waits up to wait_ms, until exit \
-         or, with wait_until=output, new output. To wait for a build or test to finish, use \
-         one long wait instead of a stream of short polls or shell sleep. If this job has \
-         notify_on_exit enabled and the host resumes you on completion, end your response and \
-         collect once with wait_ms 0 after the notification. Otherwise wait with bash_poll and \
-         repeat while it reports running. A wait timeout leaves the job running; it does not \
-         mean failure. Do not restart a running build. While there is no new output, do not \
-         narrate each check: report meaningful output, completion, failure, or a changed plan."
+        "Read a background job's status and output since the last poll. Read-only. \
+         For current progress or output so far, call once with wait_ms=0 to return immediately. \
+         Omitting wait_ms can block. To wait for new output, use wait_until=output \
+         with a positive wait_ms. For completion, if notifications are enabled and the host \
+         resumes you, end your response and collect once with wait_ms=0 after notification. \
+         Otherwise use a long wait_ms and repeat only while running. A timeout leaves the \
+         job running. Do not restart it, use shell sleep, or narrate empty checks."
     }; }
     if preview {
         concat!(
@@ -2342,7 +2340,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_manual_start_receipt_distinguishes_completion_from_new_output() {
+    async fn a_manual_start_receipt_distinguishes_progress_output_and_completion() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
         let started = BashStartTool::default()
@@ -2356,11 +2354,18 @@ mod tests {
             .content
             .split_once("Collect output with bash_poll ")
             .unwrap();
-        let (args, guidance) = poll.split_once(" to wait for ").unwrap();
-        let parsed: PollArgs = serde_json::from_str(args).unwrap();
+        let (_, examples) = poll.split_once("For current progress, use ").unwrap();
+        let (now, rest) = examples
+            .split_once(" once. To wait for completion, use ")
+            .unwrap();
+        let (wait, guidance) = rest.split_once(". ").unwrap();
+        let immediate: PollArgs = serde_json::from_str(now).unwrap();
+        let parsed: PollArgs = serde_json::from_str(wait).unwrap();
+        assert_eq!(immediate.job_id, parsed.job_id);
+        assert_eq!(immediate.wait_ms, Some(0));
         assert_eq!(parsed.wait_ms, Some(MAX_POLL_WAIT_MS));
         assert!(matches!(parsed.wait_until, PollWaitUntil::Exit));
-        assert!(guidance.contains("wait_until to output"));
+        assert!(guidance.contains(r#"wait_until="output""#));
         let _ = BashKillTool
             .execute(&json!({"job_id":parsed.job_id}).to_string(), &context)
             .await;

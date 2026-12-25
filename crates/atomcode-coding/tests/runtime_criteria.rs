@@ -1776,6 +1776,10 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
             !wakeups,
             "{shown}"
         );
+        assert!(
+            shown.contains("with a known job ID, call bash_poll once with wait_ms=0"),
+            "{shown}"
+        );
         let defs = recorder.defs.lock().unwrap().last().cloned().unwrap();
         for name in ["bash", "bash_start"] {
             assert!(
@@ -1783,6 +1787,12 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
                 "the request must advertise {name}"
             );
         }
+        let poll = defs
+            .iter()
+            .find(|def| def.name == "bash_poll")
+            .expect("the request must advertise bash_poll");
+        assert!(poll.description.contains("wait_ms=0 to return immediately"));
+        assert!(poll.description.contains("wait_until=output"));
         if wakeups {
             // A model that needs the result next reads "end your response" as
             // giving up the task, and copies any long poll it is shown instead —
