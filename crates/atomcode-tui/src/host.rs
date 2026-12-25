@@ -685,6 +685,10 @@ fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
     if upper == "turn_end" || lower == "turn_end" || upper == "shell_end" || lower == "shell_end" {
         return true;
     }
+    // Start the reply below a visible decision, folded or expanded.
+    if lower == "assistant" && matches!(upper, "choice" | "choice:auto") {
+        return true;
+    }
     if lower == "web_sources" {
         return true;
     }
@@ -10016,6 +10020,38 @@ mod tests {
         // Unrelated neighbours still butt together — the rule is the user bar,
         // not a blank between everything.
         assert!(!blank_between("assistant", "assistant", true));
+    }
+
+    #[test]
+    fn approval_and_reply_have_one_blank_row() {
+        let h = host();
+        let id = {
+            let mut stream = h.stream.write().unwrap();
+            let mut writer = stream.writer("asks");
+            let id = writer.emit(
+                crate::block::Coord::default(),
+                Arc::new(crate::content::ChoiceBlock {
+                    question: "write_file notes.md".into(),
+                    options: vec!["总是允许".into()],
+                    answer: Some("总是允许".into()),
+                }),
+            );
+            writer.emit(
+                crate::block::Coord::default(),
+                Arc::new(crate::content::ModelSaid("\n已完成。".into())),
+            );
+            id
+        };
+        let size = (80, 24);
+        let check = || {
+            let rows = stream_rows(&h, size);
+            let approval = rows.iter().position(|r| r.contains("→ 总是允许")).unwrap();
+            assert!(rows[approval + 1].is_empty(), "{rows:?}");
+            assert!(rows[approval + 2].contains("已完成。"), "{rows:?}");
+        };
+        check();
+        h.toggle_block(id, "choice");
+        check();
     }
 
     #[test]
