@@ -170,6 +170,25 @@ impl SessionManager {
     /// Returns the same informational summary recorded in the recovery notice.
     pub fn recover_interrupted_turn(&self, lease: &SessionLease) -> SessionResult<Option<String>> {
         let events = self.load_events(lease.id())?;
+        self.recover_interrupted_turn_in(lease, &events)
+    }
+
+    /// [`Self::recover_interrupted_turn`] for a caller that has just opened the
+    /// session, so that a long log is not read again to find nothing to recover.
+    /// After `Some`, what was opened no longer says all the log does.
+    pub fn recover_opened(
+        &self,
+        lease: &SessionLease,
+        opened: &super::events::OpenedLog,
+    ) -> SessionResult<Option<String>> {
+        self.recover_interrupted_turn_in(lease, opened.events())
+    }
+
+    fn recover_interrupted_turn_in(
+        &self,
+        lease: &SessionLease,
+        events: &[LoggedEvent],
+    ) -> SessionResult<Option<String>> {
         let inherited = self.read_event_header(lease.id())?.inherited;
         // An unfinished turn inherited from a fork belongs to its parent, not
         // this agent. Only this session's own work can be recovered here.

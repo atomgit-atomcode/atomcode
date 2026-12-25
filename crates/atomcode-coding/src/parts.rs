@@ -1265,19 +1265,32 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             // Only a cold acquisition can establish that the previous runtime
             // exited. Reload/model switches reuse ownership and must not close
             // an active turn or recover its preview as a second assistant reply.
+            // A lease a driver took and handed over is a cold one: every resume a
+            // person asks for arrives that way.
+            let rebuilds_live_session = reuse_lease.as_ref().is_some_and(|source| {
+                matches!(source, SessionLeaseSource::Existing { lease, .. } if lease.id() == id)
+            });
+            let mut notes = Vec::new();
+            let mut opened = manager
+                .open_for_resume_with_log(&lease, &mut notes)
+                .map_err(io::Error::from)?;
             let mut recovery_summary = None;
-            if !reuse_lease
-                .as_ref()
-                .is_some_and(|source| source.lease().id() == id)
-                && manager.is_event_session(id)
-            {
-                recovery_summary = manager
-                    .recover_interrupted_turn(&lease)
+            if !rebuilds_live_session {
+                if let (.., Some(log)) = &opened {
+                    recovery_summary = manager
+                        .recover_opened(&lease, log)
+                        .map_err(io::Error::from)?;
+                }
+            }
+            if recovery_summary.is_some() {
+                // Recovery closed the turn the first opening found unfinished.
+                notes.clear();
+                opened = manager
+                    .open_for_resume_with_log(&lease, &mut notes)
                     .map_err(io::Error::from)?;
             }
-            let (loaded, pending_resume_prompt, opened_log) = manager
-                .open_for_resume_with_log(&lease, &mut startup_warnings)
-                .map_err(io::Error::from)?;
+            startup_warnings.append(&mut notes);
+            let (loaded, pending_resume_prompt, opened_log) = opened;
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the
             // SAME session id and corrupt on-disk state.

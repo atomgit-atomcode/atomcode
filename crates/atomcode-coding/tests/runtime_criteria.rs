@@ -4749,11 +4749,35 @@ async fn cancel_hanging_turn(runtime: &mut CodingRuntime, recorder: &Recorder) {
     }
 }
 
-/// A cold resume closes the abandoned turn without dispatching any request or
-/// repeating a tool, and the next prompt sees the last saved work.
+/// The ways a person's resume reaches the runtime. Every shipped front end takes
+/// the lease first and hands it over.
+enum ColdResume {
+    RuntimeTakesLease,
+    LeaseHandedOver,
+    SwitchedToWithLease,
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_cold_resume_recovers_abandoned_progress_before_the_next_request() {
+    recovers_abandoned_progress(ColdResume::RuntimeTakesLease).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_resume_with_a_lease_handed_over_recovers_abandoned_progress() {
+    recovers_abandoned_progress(ColdResume::LeaseHandedOver).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn switching_to_an_abandoned_session_recovers_its_progress() {
+    recovers_abandoned_progress(ColdResume::SwitchedToWithLease).await;
+}
+
+/// A cold resume closes the abandoned turn without dispatching any request or
+/// repeating a tool, and the next prompt sees the last saved work.
+async fn recovers_abandoned_progress(how: ColdResume) {
     use atomcode_kernel::session::{LoggedEvent, SessionEvent};
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -4837,12 +4861,40 @@ async fn a_cold_resume_recovers_abandoned_progress_before_the_next_request() {
         )
         .unwrap();
     drop(lease);
-    let mut resumed =
-        CodingRuntime::start(production_start(env.project.path(), &recorder, |start| {
-            start.prepare.session = SessionMode::Resume(id.clone());
-        }))
+    let resuming = |session: SessionMode| {
+        production_start(env.project.path(), &recorder, |start| {
+            start.prepare.session = session;
+        })
+    };
+    let mut resumed = match how {
+        ColdResume::RuntimeTakesLease => {
+            CodingRuntime::start(resuming(SessionMode::Resume(id.clone())))
+                .await
+                .unwrap()
+        }
+        ColdResume::LeaseHandedOver => CodingRuntime::start_with_session_lease(
+            resuming(SessionMode::Resume(id.clone())),
+            atomcode_coding::ProviderBootstrap::Required,
+            manager.acquire_lease(&id).unwrap(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        ColdResume::SwitchedToWithLease => {
+            let other = CodingRuntime::start(resuming(SessionMode::Fresh))
+                .await
+                .unwrap();
+            other
+                .handle
+                .resume_session_with_lease(
+                    id.clone(),
+                    env.project.path().to_path_buf(),
+                    manager.acquire_lease(&id).unwrap(),
+                )
+                .await
+                .unwrap();
+            other
+        }
+    };
     assert!(
         recorder.requests.lock().unwrap().is_empty(),
         "resume must not generate or repeat work automatically"

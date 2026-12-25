@@ -3393,6 +3393,10 @@ impl OpenedLog {
     pub(super) fn new(events: Vec<LoggedEvent>, bytes: u64) -> Self {
         Self { events, bytes }
     }
+
+    pub(super) fn events(&self) -> &[LoggedEvent] {
+        &self.events
+    }
 }
 
 /// A snapshot of what `events` project to.
