@@ -216,8 +216,8 @@ cd ..
 ```
 
 不使用 webui 可跳过这一步（发布脚本会在 `cargo build` 前自动构建前端）。
-注意 cargo 不会跟踪 `webui/dist/` 的变化：重新构建前端后，需强制重编 daemon crate
-（`cargo clean -p atomcode-daemon`）才会重新嵌入新 bundle。然后构建并安装：
+重新构建前端后，下一次 Rust 构建会自动嵌入新 bundle；开发前端时如需免去每次重编 Rust，
+见 [webui/README.md](webui/README.md)。然后构建并安装：
 
 ```bash
 cargo install --path crates/atomcode-cli --locked

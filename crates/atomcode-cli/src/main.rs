@@ -2453,7 +2453,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 // assets every page would be a 404, and the cause is a build
                 // step, not anything the running server can recover from.
                 if !atomcode_daemon::webui::is_built() {
-                    eprint!("{}", atomcode_daemon::webui::NOT_BUILT_HELP);
+                    eprint!("{}", atomcode_daemon::webui::not_built_help());
                     return Ok(1);
                 }
                 let config =

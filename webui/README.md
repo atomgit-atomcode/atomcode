@@ -21,21 +21,23 @@ the page without it is shown where to get it.
 ```bash
 cd webui
 npm install
-npm run dev          # vite dev server on http://localhost:5173
+npm run watch        # rebuilds webui/dist-dev/ on every save
 ```
 
-For hot reload against a running daemon, set `ATOMCODE_WEBUI_DEV` so the daemon
-redirects page requests to the vite dev server instead of serving the embedded
-bundle:
+In another terminal, from the repository root, start a server that reads the page
+from that directory instead of the copy inside the binary:
 
 ```bash
-ATOMCODE_WEBUI_DEV=http://localhost:5173 atomcode webui
-# (or run the daemon directly)
-ATOMCODE_WEBUI_DEV=http://localhost:5173 cargo run -p atomcode-daemon -- --port 13456
+ATOMCODE_WEBUI_DIST=$PWD/webui/dist-dev atomcode webui --port 13460
 ```
 
-API calls still hit the daemon; only the static page is redirected, so you keep
-live HMR while talking to the real backend.
+Save, reload the browser, and the change is there: no Rust rebuild. The page and
+the API stay on one origin, so signing in works as usual. Use a port of its own:
+if a webui is already running on the port, `atomcode webui` only opens that one,
+which does not read the directory.
+
+`dist-dev/` is separate from `dist/` so that saving a frontend file does not make
+the next `cargo build` embed the page again.
 
 ## Look at the page without a daemon
 
@@ -58,23 +60,10 @@ npm run build        # outputs webui/dist/
 cargo build          # re-embeds webui/dist/ into the binary
 ```
 
-The compiled assets in `webui/dist/` are committed to the repo and embedded into
-the binary at build time via `rust-embed` (see
-`crates/atomcode-daemon/src/webui.rs`). After changing frontend code, run
-`npm run build` and commit the updated `dist/` so the embedded bundle stays in
-sync.
+`webui/dist/` is gitignored, not committed. `rust-embed` puts it into the binary
+at build time (see `crates/atomcode-daemon/src/webui.rs`), and the next `cargo
+build` picks up a new or changed `dist/` by itself. Without it the Rust build
+still succeeds, but `atomcode webui` only says how to build the frontend.
 
-## Build artifacts
-
-`webui/dist/` is **intentionally committed** to the repository. This allows
-`cargo build` to produce a working binary in any environment without requiring a
-Node.js / npm toolchain — the embedded UI is always available from the committed
-snapshot.
-
-The release scripts (`scripts/release.sh`, `scripts/release-daemon.sh`,
-`scripts/build-official.sh`, `scripts/linux-release-linux.sh`,
-`scripts/macos-release-linux.sh`, `scripts/macos-release-windows.sh`) each
-rebuild `webui/dist/` via `npm ci && npm run build` before invoking `cargo
-build`, so release binaries always embed the latest frontend. If `npm` is not
-available in the build environment, the scripts fall back to the committed
-`webui/dist/` with a warning rather than failing.
+The release scripts build the frontend before the Rust build and stop if they
+cannot.

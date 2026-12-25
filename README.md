@@ -226,10 +226,10 @@ cd ..
 ```
 
 Skip this step if you don't use the webui. The release scripts build the
-frontend automatically before `cargo build`. After rebuilding the frontend,
-force a daemon recompile so the new bundle is re-embedded (`cargo clean -p
-atomcode-daemon`) — cargo does not track changes under `webui/dist/`. Then
-build and install:
+frontend automatically before `cargo build`. After rebuilding the frontend, the
+next Rust build embeds the new bundle by itself; to work on the frontend without
+rebuilding Rust each time, see [webui/README.md](webui/README.md). Then build and
+install:
 
 ```bash
 cargo install --path crates/atomcode-cli --locked
