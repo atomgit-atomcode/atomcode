@@ -14823,6 +14823,52 @@ fn commit_into_live_log(
     }
 }
 
+/// Take what sits beside a conversation back with it: the statistics of turns
+/// that are `gone`, and what was shown after them. Returns what it held.
+fn take_back_sidecars(
+    meta: &mut atomcode_capabilities::session::SessionMeta,
+    presentation: &mut atomcode_capabilities::session::PresentationFile,
+    message_count: u32,
+    gone: impl Fn(&atomcode_capabilities::session::TurnStat) -> bool,
+) -> Result<NativeUndoSidecars, SessionStoreError> {
+    let mut sidecars = NativeUndoSidecars {
+        message_count: meta.message_count,
+        turn_count: meta.turn_count,
+        turn_stats: meta.turn_stats.clone(),
+        archived_turn_stats: Vec::new(),
+        removed_presentation: Vec::new(),
+        events_mark: None,
+        left: None,
+    };
+    sidecars.archived_turn_stats =
+        meta.archive_turn_stats_where(|stat| stat.position_valid && gone(stat));
+    let surviving_turn_ids: BTreeSet<_> = meta
+        .turn_stats
+        .iter()
+        .filter_map(|stat| (stat.position_valid && stat.turn_id != 0).then_some(stat.turn_id))
+        .collect();
+    let original_entries = std::mem::take(&mut presentation.entries);
+    for (index, entry) in original_entries.into_iter().enumerate() {
+        let keep = match entry.anchor {
+            DisplayAnchor::AtStart => true,
+            DisplayAnchor::AfterTurn { turn_id } => surviving_turn_ids.contains(&turn_id),
+        };
+        if keep {
+            presentation.entries.push(entry);
+        } else {
+            sidecars.removed_presentation.push((index, entry));
+        }
+    }
+    meta.message_count = message_count;
+    meta.turn_count =
+        u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::Corrupt {
+            kind: "session mutation",
+            message: "turn count exceeds native metadata".into(),
+        })?;
+    meta.updated_at = atomcode_capabilities::session::now_ms();
+    Ok(sidecars)
+}
+
 /// Take the stored conversation to `snapshot`, with the facts that make its
 /// projection that (`docs/adr/0024` §17). With a `live` agent they are committed
 /// into its log — every subscriber hears them and nothing is rebuilt; without
@@ -14846,118 +14892,82 @@ fn persist_runtime_undo(
         }
         return Ok(None);
     };
-    let mut live_change: Vec<atomcode_harness::session::SessionEvent> = Vec::new();
     let message_count = u32::try_from(snapshot.messages.len()).map_err(|_| {
         NativePersistenceError::certain("snapshot message count exceeds native metadata")
     })?;
+    let conflict = || SessionStoreError::Corrupt {
+        kind: "session mutation conflict",
+        message: "canonical snapshot changed before undo commit".into(),
+    };
+    let unexpected = |current: &SessionSnapshot| {
+        expected_snapshot.is_some_and(|expected| {
+            !atomcode_capabilities::session::events::same_conversation(
+                &current.messages,
+                &expected.messages,
+            )
+        })
+    };
     let mut snapshot_conflict = false;
-    let events = binding.manager.is_event_session(&binding.id);
-    let sidecars = binding
-        .manager
-        .commit_native_runtime_mutation(
+    let mut live_change: Vec<atomcode_harness::session::SessionEvent> = Vec::new();
+    let committed = if binding.manager.is_event_session(&binding.id) {
+        // The change is planned first, so the turns it leaves standing decide
+        // which statistics go; it is appended last, so a failure before that
+        // leaves nothing to undo.
+        binding.manager.commit_event_change(
             &binding.lease,
-            snapshot,
-            |current_snapshot, meta, presentation| {
-                if expected_snapshot.is_some_and(|expected| {
-                    !atomcode_capabilities::session::events::same_conversation(
-                        &current_snapshot.messages,
-                        &expected.messages,
-                    )
-                }) {
+            |log| {
+                if unexpected(&log.snapshot) {
                     snapshot_conflict = true;
-                    return Err(SessionStoreError::Corrupt {
-                        kind: "session mutation conflict",
-                        message: "canonical snapshot changed before undo commit".into(),
-                    });
+                    return Err(conflict());
                 }
-                let mut sidecars = NativeUndoSidecars {
-                    message_count: meta.message_count,
-                    turn_count: meta.turn_count,
-                    turn_stats: meta.turn_stats.clone(),
-                    archived_turn_stats: Vec::new(),
-                    removed_presentation: Vec::new(),
-                    events_mark: None,
-                    left: None,
+                let plan = log.plan_conversation_change(
+                    &snapshot.messages,
+                    taken_back,
+                    u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
+                );
+                let left = plan.snapshot();
+                let count = u32::try_from(left.messages.len()).unwrap_or(u32::MAX);
+                let visible = plan.visible_turns();
+                // A live agent's log takes the facts itself, once this lands.
+                let change = if live.is_some() {
+                    live_change = plan.change.into_iter().map(|e| e.event).collect();
+                    Vec::new()
+                } else {
+                    plan.change
                 };
-                // A log session's change is planned first, so the turns it
-                // leaves standing decide which statistics go; it is appended
-                // last, so a failure before that leaves nothing to undo.
-                let plan = events
-                    .then(|| {
-                        binding.manager.plan_conversation_change(
-                            &binding.id,
-                            &snapshot.messages,
-                            taken_back,
-                            u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-                        )
-                    })
-                    .transpose()?;
-                sidecars.left = plan.as_ref().map(|plan| plan.snapshot());
-                let visible = plan.as_ref().map(|plan| plan.visible_turns());
-                sidecars.archived_turn_stats =
-                    meta.archive_turn_stats_where(|stat| match &visible {
-                        Some(visible) => {
-                            stat.position_valid
-                                && stat.turn_id != 0
-                                && !visible.contains(&stat.turn_id)
-                        }
-                        None => stat.position_valid && stat.after_message > snapshot.messages.len(),
-                    });
-                let surviving_turn_ids: BTreeSet<_> = meta
-                    .turn_stats
-                    .iter()
-                    .filter_map(|stat| {
-                        (stat.position_valid && stat.turn_id != 0).then_some(stat.turn_id)
-                    })
-                    .collect();
-                let original_entries = std::mem::take(&mut presentation.entries);
-                for (index, entry) in original_entries.into_iter().enumerate() {
-                    let keep = match entry.anchor {
-                        DisplayAnchor::AtStart => true,
-                        DisplayAnchor::AfterTurn { turn_id } => {
-                            surviving_turn_ids.contains(&turn_id)
-                        }
-                    };
-                    if keep {
-                        presentation.entries.push(entry);
-                    } else {
-                        sidecars.removed_presentation.push((index, entry));
-                    }
-                }
-                meta.message_count = plan
-                    .as_ref()
-                    .map_or(message_count, |plan| plan.message_count());
-                meta.turn_count = u32::try_from(meta.turn_stats.len()).map_err(|_| {
-                    SessionStoreError::Corrupt {
-                        kind: "session mutation",
-                        message: "turn count exceeds native metadata".into(),
-                    }
+                Ok(((visible, left, count, plan.mark), change))
+            },
+            |(visible, left, count, mark), meta, presentation| {
+                let mut sidecars = take_back_sidecars(meta, presentation, count, |stat| {
+                    stat.turn_id != 0 && !visible.contains(&stat.turn_id)
                 })?;
-                meta.updated_at = atomcode_capabilities::session::now_ms();
-                if let Some(plan) = plan {
-                    if live.is_some() {
-                        live_change = plan
-                            .change
-                            .iter()
-                            .map(|logged| logged.event.clone())
-                            .collect();
-                    } else {
-                        binding
-                            .manager
-                            .append_events(&binding.lease, &plan.change)?;
-                    }
-                    sidecars.events_mark = Some(plan.mark);
-                }
+                sidecars.left = Some(left);
+                sidecars.events_mark = Some(mark);
                 Ok(sidecars)
             },
         )
-        .map_err(|error| {
-            if snapshot_conflict {
-                NativePersistenceError::snapshot_conflict(error.to_string())
-            } else {
-                NativePersistenceError::from(error)
-            }
-        })?;
+    } else {
+        binding.manager.commit_native_runtime_mutation(
+            &binding.lease,
+            snapshot,
+            |current_snapshot, meta, presentation| {
+                if unexpected(current_snapshot) {
+                    snapshot_conflict = true;
+                    return Err(conflict());
+                }
+                take_back_sidecars(meta, presentation, message_count, |stat| {
+                    stat.after_message > snapshot.messages.len()
+                })
+            },
+        )
+    };
+    let sidecars = committed.map_err(|error| {
+        if snapshot_conflict {
+            NativePersistenceError::snapshot_conflict(error.to_string())
+        } else {
+            NativePersistenceError::from(error)
+        }
+    })?;
     if let Some(live) = live {
         commit_into_live_log(runtime, live, live_change)?;
     }
@@ -15035,24 +15045,24 @@ fn persist_runtime_snapshot(
     snapshot: &SessionSnapshot,
 ) -> Result<(), NativePersistenceError> {
     if let Some(binding) = runtime.parts.session.as_ref() {
-        let events = binding.manager.is_event_session(&binding.id);
-        binding
-            .manager
-            .commit_native_runtime_mutation(
+        let committed = if binding.manager.is_event_session(&binding.id) {
+            binding.manager.commit_event_change(
+                &binding.lease,
+                |log| {
+                    let at = u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0);
+                    let plan = log.plan_conversation_change(&snapshot.messages, &[], at);
+                    Ok(((), plan.change))
+                },
+                |(), _meta, _presentation| Ok(()),
+            )
+        } else {
+            binding.manager.commit_native_runtime_mutation(
                 &binding.lease,
                 snapshot,
-                |_current_snapshot, _meta, _presentation| {
-                    if events {
-                        binding.manager.append_conversation_change(
-                            &binding.lease,
-                            &snapshot.messages,
-                            u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-                        )?;
-                    }
-                    Ok(())
-                },
+                |_current_snapshot, _meta, _presentation| Ok(()),
             )
-            .map_err(NativePersistenceError::from)
+        };
+        committed.map_err(NativePersistenceError::from)
     } else {
         runtime.parts.set_runtime_resume(snapshot.clone());
         Ok(())

@@ -215,23 +215,23 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     let target = undo.snapshot.messages.clone();
     let manager = &session.manager;
     let lease = &session.lease;
-    manager.commit_native_runtime_mutation(
+    manager.commit_event_change(
         lease,
-        &undo.snapshot,
-        move |current_snapshot, meta, presentation| {
-            if current_snapshot != &expected_snapshot {
+        |log| {
+            if log.snapshot != expected_snapshot {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
                     message: "session snapshot changed while preparing undo".into(),
                 });
             }
-            let plan = manager.plan_conversation_change(
-                lease.id(),
+            let plan = log.plan_conversation_change(
                 &target,
                 &undo.taken_back,
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-            )?;
-            let visible = plan.visible_turns();
+            );
+            Ok(((plan.visible_turns(), plan.message_count()), plan.change))
+        },
+        |(visible, message_count), meta, presentation| {
             meta.turn_stats.retain(|stat| {
                 !stat.position_valid || stat.turn_id == 0 || visible.contains(&stat.turn_id)
             });
@@ -243,7 +243,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = plan.message_count();
+            meta.message_count = message_count;
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -251,7 +251,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                     actual: meta.turn_stats.len(),
                 })?;
             meta.updated_at = atomcode_capabilities::session::now_ms();
-            manager.append_events(lease, &plan.change)
+            Ok(())
         },
     )?;
     Ok(CommandResult::Undo {
@@ -269,29 +269,27 @@ fn commit_native_compaction(
     use atomcode_coding::runtime::SnapshotCompactionMutation;
 
     let expected_snapshot = session.loaded.snapshot;
-    let mut snapshot = expected_snapshot.clone();
-    snapshot.messages = messages;
-    let target = snapshot.messages.clone();
+    let target = messages;
     let manager = &session.manager;
     let lease = &session.lease;
-    manager.commit_native_runtime_mutation(
+    manager.commit_event_change(
         lease,
-        &snapshot,
-        move |current_snapshot, meta, presentation| {
-            if current_snapshot != &expected_snapshot {
+        |log| {
+            if log.snapshot != expected_snapshot {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
                     message: "session snapshot changed while preparing compaction".into(),
                 });
             }
-            let plan = manager.plan_conversation_change(
-                lease.id(),
+            let plan = log.plan_conversation_change(
                 &target,
                 &[],
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-            )?;
+            );
+            Ok(((plan.visible_turns(), plan.message_count()), plan.change))
+        },
+        |(visible, message_count), meta, presentation| {
             if let SnapshotCompactionMutation::Replace { .. } = mutation {
-                let visible = plan.visible_turns();
                 let _ = meta.archive_turn_stats_where(|stat| {
                     stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
                 });
@@ -304,7 +302,7 @@ fn commit_native_compaction(
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = plan.message_count();
+            meta.message_count = message_count;
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -312,7 +310,7 @@ fn commit_native_compaction(
                     actual: meta.turn_stats.len(),
                 })?;
             meta.updated_at = atomcode_capabilities::session::now_ms();
-            manager.append_events(lease, &plan.change)
+            Ok(())
         },
     )?;
     Ok(())

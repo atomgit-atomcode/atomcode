@@ -418,6 +418,31 @@ impl SessionManager {
                 path: self.index_path(id)?,
             });
         }
+        let buffer = self.encode_facts(lease, events)?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        // Reserve the reader version after preflight and before exposing any
+        // extension bytes. Keep the index -> journal lock order used by mutations.
+        if holds_extension(events) {
+            self.with_meta_lock(id, || self.append_encoded(id, &buffer, true))?;
+        } else {
+            self.append_encoded(id, &buffer, false)?;
+        }
+        if project_events {
+            self.project_appended(id, events);
+        }
+        Ok(())
+    }
+
+    /// The lines `events` are stored as; pictures kept beside the log are
+    /// written on the way.
+    pub(super) fn encode_facts(
+        &self,
+        lease: &SessionLease,
+        events: &[LoggedEvent],
+    ) -> SessionResult<Vec<u8>> {
+        let id = lease.id();
         let mut buffer = Vec::new();
         for logged in events {
             if logged.event.is_transient() {
@@ -431,76 +456,62 @@ impl SessionManager {
                 Ok(true)
             })?);
         }
-        if buffer.is_empty() {
-            return Ok(());
+        Ok(buffer)
+    }
+
+    /// Append lines already encoded. With `extension` the caller holds the
+    /// metadata lock, for the index is raised to the version that reads them.
+    pub(super) fn append_encoded(
+        &self,
+        id: &str,
+        buffer: &[u8],
+        extension: bool,
+    ) -> SessionResult<()> {
+        let path = self.events_path(id)?;
+        let mut file = retry_transient_file_access(|| open_append_file(&path))?;
+        // Advisory locks where the filesystem has them, an atomic directory
+        // where it does not: Android's shared storage is FUSE and answers
+        // ENOSYS to `flock`, which used to fail every append.
+        let _held =
+            super::manager::lock_session_file(&file, &path, super::manager::META_LOCK_WAIT_TIMEOUT)
+                .map_err(|e| io_at(&path, e))?;
+        Self::drop_unterminated_tail(&mut file, &path)?;
+        let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
+            .unwrap_or(usize::MAX);
+        let next = current.saturating_add(buffer.len());
+        if next > MAX_JSONL_BYTES {
+            return Err(SessionStoreError::TooLarge {
+                kind: "session events",
+                limit: MAX_JSONL_BYTES,
+                actual: next,
+            });
         }
-        let extension = events.iter().any(|item| {
-            matches!(
-                item.event,
-                SessionEvent::ExtensionFact { .. }
-                    | SessionEvent::Injected {
-                        origin: InjectionOrigin::Extension { .. },
-                        ..
-                    }
-            )
-        });
-        let append = || {
-            let path = self.events_path(id)?;
-            let mut file = retry_transient_file_access(|| open_append_file(&path))?;
-            // Advisory locks where the filesystem has them, an atomic directory
-            // where it does not: Android's shared storage is FUSE and answers
-            // ENOSYS to `flock`, which used to fail every append.
-            let _held = super::manager::lock_session_file(
-                &file,
-                &path,
-                super::manager::META_LOCK_WAIT_TIMEOUT,
-            )
-            .map_err(|e| io_at(&path, e))?;
-            Self::drop_unterminated_tail(&mut file, &path)?;
-            let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
-                .unwrap_or(usize::MAX);
-            let next = current.saturating_add(buffer.len());
-            if next > MAX_JSONL_BYTES {
-                return Err(SessionStoreError::TooLarge {
-                    kind: "session events",
-                    limit: MAX_JSONL_BYTES,
-                    actual: next,
-                });
-            }
-            // The handle also carries plain write access so a torn tail can be cut
-            // off; anchor the record at the end instead of trusting the cursor.
-            file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
-            if extension {
-                let mut meta = self.read_meta(id)?;
-                if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
-                    meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
-                    self.write_index_unlocked(&meta, meta.format_version)?;
-                }
-            }
-            file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
-            drop(file);
-            Ok(())
-        };
-        // Reserve the reader version after preflight and before exposing any
-        // extension bytes. Keep the index -> journal lock order used by mutations.
+        // The handle also carries plain write access so a torn tail can be cut
+        // off; anchor the record at the end instead of trusting the cursor.
+        file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
         if extension {
-            self.with_meta_lock(id, append)?;
-        } else {
-            append()?;
+            let mut meta = self.read_meta(id)?;
+            if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
+                meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
+                self.write_index_unlocked(&meta, meta.format_version)?;
+            }
         }
-        if project_events {
-            self.index_session_title(id, events);
-        }
+        file.write_all(buffer).map_err(|e| io_at(&path, e))?;
+        Ok(())
+    }
+
+    /// Bring what is derived from the log along with facts just appended. Reads
+    /// the log again for an undo, so not under the metadata lock.
+    pub(super) fn project_appended(&self, id: &str, events: &[LoggedEvent]) {
+        self.index_session_title(id, events);
         #[cfg(feature = "tools")]
-        if project_events
-            && events.iter().any(|logged| match &logged.event {
-                SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
-                // Reconcile settled calls on interruption; undone cancellation
-                // also removes the interrupted turn from the projection.
-                SessionEvent::Interrupted { .. } => true,
-                _ => false,
-            })
-        {
+        if events.iter().any(|logged| match &logged.event {
+            SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
+            // Reconcile settled calls on interruption; undone cancellation
+            // also removes the interrupted turn from the projection.
+            SessionEvent::Interrupted { .. } => true,
+            _ => false,
+        }) {
             // Rebuild from standing turns so undo removes reverted changes,
             // while an ordinary interruption preserves the committed plan.
             if let Err(error) = self.rebuild_todo_sidecar_after_undo(id) {
@@ -513,7 +524,6 @@ impl SessionManager {
                 );
             }
         }
-        Ok(())
     }
 
     /// Append one fact whose sequence number is allocated under the log's write
@@ -1821,23 +1831,26 @@ impl SessionManager {
         taken_back: &[SeqNo],
         at: u64,
     ) -> SessionResult<ConversationChange> {
+        Ok(self
+            .read_stored_log(id)?
+            .plan_conversation_change(target, taken_back, at))
+    }
+
+    /// An event session's log as it stands now.
+    pub(super) fn read_stored_log(&self, id: &str) -> SessionResult<StoredLog> {
+        // Measured before the read: a log that grows during it is then not the
+        // one measured, and whoever commits against it reads it again.
         let mark = self.events_mark(id)?;
-        let mut after = self.load_events(id)?;
-        let next = after.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_undo(&after, target, taken_back)
-            .into_iter()
-            .enumerate()
-            .map(|(offset, event)| LoggedEvent {
-                seq: next + offset as SeqNo,
-                at,
-                event,
-            })
-            .collect();
-        after.extend(change.iter().cloned());
-        Ok(ConversationChange {
+        let (header, events) = self.read_event_log_bounded(id, MAX_JSONL_BYTES)?;
+        let header = header.ok_or_else(|| SessionStoreError::Corrupt {
+            kind: "session events",
+            message: format!("{id}: missing header"),
+        })?;
+        Ok(StoredLog {
+            snapshot: snapshot_of(&events),
+            events,
             mark,
-            change,
-            after,
+            version: header.version,
         })
     }
 
@@ -2169,6 +2182,61 @@ fn read_log_window(
     buffer.clear();
     buffer.resize(len, 0);
     file.read_exact(buffer).map_err(|error| io_at(path, error))
+}
+
+/// Whether storing any of `events` needs a reader that knows extension facts.
+pub(super) fn holds_extension(events: &[LoggedEvent]) -> bool {
+    events.iter().any(|item| {
+        matches!(
+            item.event,
+            SessionEvent::ExtensionFact { .. }
+                | SessionEvent::Injected {
+                    origin: InjectionOrigin::Extension { .. },
+                    ..
+                }
+        )
+    })
+}
+
+/// An event session's log, read whole: what a change to the session is planned
+/// from (see [`SessionManager::commit_event_change`]).
+#[derive(Clone, Debug)]
+pub struct StoredLog {
+    pub events: Vec<LoggedEvent>,
+    /// What `events` project to.
+    pub snapshot: SessionSnapshot,
+    /// How long the log was, which says whether it is still this one.
+    pub(super) mark: u64,
+    /// The format its header names.
+    pub(super) version: u32,
+}
+
+impl StoredLog {
+    /// See [`SessionManager::plan_conversation_change`].
+    pub fn plan_conversation_change(
+        &self,
+        target: &[Message],
+        taken_back: &[SeqNo],
+        at: u64,
+    ) -> ConversationChange {
+        let next = self.events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+        let change: Vec<LoggedEvent> = events_to_undo(&self.events, target, taken_back)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, event)| LoggedEvent {
+                seq: next + offset as SeqNo,
+                at,
+                event,
+            })
+            .collect();
+        let mut after = self.events.clone();
+        after.extend(change.iter().cloned());
+        ConversationChange {
+            mark: self.mark,
+            change,
+            after,
+        }
+    }
 }
 
 /// A change to a session's conversation, planned against its log.
@@ -12253,5 +12321,151 @@ mod tests {
             }
             assert!(cuts.projected <= 2, "{is_it}: {} times", cuts.projected);
         }
+    }
+
+    fn one_turn(turn: u64, first: SeqNo, text: &str) -> [LoggedEvent; 2] {
+        [
+            logged(first, 0, SessionEvent::TurnStart { turn }),
+            logged(
+                first + 1,
+                0,
+                SessionEvent::UserMessage {
+                    turn,
+                    text: text.into(),
+                    images: vec![],
+                },
+            ),
+        ]
+    }
+
+    /// Reading a log takes as long as it is large. A rename does not wait for
+    /// it, and the session read is the renamed one, not half of each.
+    #[test]
+    fn a_rename_does_not_wait_for_a_log_being_read() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager
+            .append_events(&lease, &one_turn(1, 1, "hello"))
+            .unwrap();
+        let pause = manager.pause_next_log_read();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| manager.load_native_session("s1"));
+            pause.wait_until_read();
+            let renamed = manager.update_meta("s1", |meta| meta.name = "renamed".into());
+            pause.resume();
+            renamed.unwrap();
+            let read = reader.join().unwrap().unwrap();
+            assert_eq!(read.meta.name, "renamed");
+            assert_eq!(read.snapshot.messages.len(), 1);
+        });
+    }
+
+    /// Nor for a change to the conversation being worked out. One worked out
+    /// against a log that has grown since is worked out again, and what was
+    /// written beside the log meanwhile stays.
+    #[test]
+    fn a_change_is_planned_again_when_the_log_grew() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager
+            .append_events(&lease, &one_turn(1, 1, "first"))
+            .unwrap();
+        let pause = manager.pause_next_log_read();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let mut planned = 0;
+                let done = manager.commit_event_change(
+                    &lease,
+                    |log| {
+                        planned += 1;
+                        let plan = log.plan_conversation_change(&[], &[], 7);
+                        Ok((plan.message_count(), plan.change))
+                    },
+                    |count, meta, _| {
+                        meta.message_count = count;
+                        Ok(())
+                    },
+                );
+                (planned, done)
+            });
+            pause.wait_until_read();
+            let renamed = manager.update_meta("s1", |meta| {
+                meta.name = "renamed".into();
+                meta.message_count = 9;
+            });
+            let grew = manager.append_events(&lease, &one_turn(2, 3, "second"));
+            pause.resume();
+            renamed.unwrap();
+            grew.unwrap();
+            let (planned, done) = change.join().unwrap();
+            done.unwrap();
+            assert_eq!(planned, 2);
+        });
+        let read = manager.load_native_session("s1").unwrap();
+        assert!(read.snapshot.messages.is_empty());
+        assert_eq!(read.meta.message_count, 0);
+        assert_eq!(read.meta.name, "renamed");
+        let seqs: Vec<SeqNo> = manager
+            .load_events("s1")
+            .unwrap()
+            .iter()
+            .map(|logged| logged.seq)
+            .collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    }
+
+    /// A log that keeps growing is in the end read where nothing else commits.
+    #[test]
+    fn a_change_to_a_log_that_never_rests_still_lands() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        let mut planned = 0;
+        manager
+            .commit_event_change(
+                &lease,
+                |log| {
+                    planned += 1;
+                    let next = log.events.len() as SeqNo + 1;
+                    manager.append_events(&lease, &one_turn(planned, next, "more"))?;
+                    Ok(((), Vec::new()))
+                },
+                |(), meta, _| {
+                    meta.turn_count = 5;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(planned, 4);
+        assert_eq!(manager.read_meta("s1").unwrap().turn_count, 5);
+    }
+
+    /// What an extension put in is written under the metadata lock, for the
+    /// index names the version that reads it. A change that holds the lock
+    /// already does not wait for itself.
+    #[test]
+    fn a_change_can_put_back_what_an_extension_injected() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        let note = SessionEvent::Injected {
+            turn: 1,
+            text: "note".into(),
+            origin: InjectionOrigin::Extension {
+                namespace: "ext".into(),
+                id: "one".into(),
+                source: serde_json::json!({}),
+            },
+        };
+        manager
+            .commit_event_change(
+                &lease,
+                |_| Ok(((), vec![logged(1, 0, note.clone())])),
+                |(), _, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(manager.load_events("s1").unwrap()[0].event, note);
+        assert_eq!(
+            manager.read_meta("s1").unwrap().format_version,
+            atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION
+        );
     }
 }

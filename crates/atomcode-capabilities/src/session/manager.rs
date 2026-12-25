@@ -1235,6 +1235,8 @@ pub struct SessionManager {
     #[cfg(test)]
     meta_scan_pause: Mutex<Option<Arc<MetaReadPause>>>,
     #[cfg(test)]
+    log_read_pause: Mutex<Option<Arc<MetaReadPause>>>,
+    #[cfg(test)]
     commit_write_faults: Mutex<VecDeque<CommitWriteFault>>,
     #[cfg(test)]
     commit_write_log: Mutex<Vec<CommitArtifact>>,
@@ -1434,6 +1436,8 @@ impl SessionManager {
             #[cfg(test)]
             meta_scan_pause: Mutex::new(None),
             #[cfg(test)]
+            log_read_pause: Mutex::new(None),
+            #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             commit_write_log: Mutex::new(Vec::new()),
@@ -1451,6 +1455,8 @@ impl SessionManager {
             meta_read_pause: Mutex::new(None),
             #[cfg(test)]
             meta_scan_pause: Mutex::new(None),
+            #[cfg(test)]
+            log_read_pause: Mutex::new(None),
             #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -2344,7 +2350,7 @@ impl SessionManager {
         // Measured before the read: a log that grows during it is then longer than
         // recorded, and whoever is offered these facts reads it again.
         let bytes = self.event_log_len(id)?;
-        let (mut loaded, mut events) = self.load_event_session_with_events(id)?;
+        let (mut loaded, mut events) = self.load_event_session_with_events(id, usize::MAX)?;
         let inherited = self.read_event_header(id)?.inherited;
         let own_events = &events[inherited.min(events.len())..];
 
@@ -3204,7 +3210,7 @@ impl SessionManager {
     /// any missing artifact is an explicit error; callers must cut over through the
     /// importer instead of manufacturing defaults.
     pub fn load_native_session(&self, id: &str) -> SessionResult<LoadedSession> {
-        self.with_meta_lock(id, || self.load_native_session_unlocked(id))
+        self.load_native_session_bounded(id, usize::MAX)
     }
 
     /// The same strict native aggregate, with a caller-specific per-content-file
@@ -3215,6 +3221,9 @@ impl SessionManager {
         id: &str,
         limit: usize,
     ) -> SessionResult<LoadedSession> {
+        if self.is_event_session(id) {
+            return Ok(self.load_event_session_with_events(id, limit)?.0);
+        }
         self.with_meta_lock(id, || self.load_native_session_unlocked_bounded(id, limit))
     }
 
@@ -3266,33 +3275,56 @@ impl SessionManager {
     /// An event session's strict aggregate and the facts its projection was made
     /// from, in one log read. Resume both decides whether a prompt is pending and
     /// returns the projected conversation; reading the same log twice is not free.
+    ///
+    /// The log is read without the metadata lock, which a rename, a usage record
+    /// and the end of a turn all wait for. What sits beside it is read under the
+    /// lock before and after: the same both times, no change to the session was
+    /// committed in between, and the parts belong together as if read at once.
     fn load_event_session_with_events(
         &self,
         id: &str,
+        limit: usize,
     ) -> SessionResult<(LoadedSession, Vec<LoggedEvent>)> {
-        self.with_meta_lock(id, || {
+        let beside = || {
             let meta = self.read_native_meta(id)?;
-            let (_, events) = self.read_event_log_bounded(id, usize::MAX)?;
-            let snapshot = super::events::snapshot_of(&events);
-            let presentation = match self.read_presentation_bounded(id, usize::MAX) {
+            let presentation = match self.read_presentation_bounded(id, limit) {
                 // An event session has display-only entries only if something
-                // added them. Any other session needs the file, the same way
-                // the strict aggregate does.
-                Err(error)
-                    if self.is_event_session(id) && error.kind() == io::ErrorKind::NotFound =>
-                {
+                // added them.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     PresentationFile::default()
                 }
                 other => other?,
             };
+            Ok((meta, presentation))
+        };
+        let read = |meta, presentation| {
+            let (_, events) = self.read_event_log_bounded(id, limit)?;
             Ok((
                 LoadedSession {
                     meta,
-                    snapshot,
+                    snapshot: super::events::snapshot_of(&events),
                     presentation,
                 },
                 events,
             ))
+        };
+        for _ in 0..UNLOCKED_LOG_READS {
+            let (meta, presentation) = self.with_meta_lock(id, beside)?;
+            // A read that fails may have met a rollback cutting the log: the
+            // one under the lock says.
+            let Ok(loaded) = read(meta, presentation) else {
+                break;
+            };
+            #[cfg(test)]
+            self.pause_after_log_read();
+            let (meta, presentation) = self.with_meta_lock(id, beside)?;
+            if loaded.0.meta == meta && loaded.0.presentation == presentation {
+                return Ok(loaded);
+            }
+        }
+        self.with_meta_lock(id, || {
+            let (meta, presentation) = beside()?;
+            read(meta, presentation)
         })
     }
 
@@ -3307,14 +3339,14 @@ impl SessionManager {
         apply: bool,
     ) -> SessionResult<NativeSessionRepairOutcome> {
         self.validate_active_lease(lease)?;
+        // Nothing of an event session's is missing without its presentation.
+        if self.is_event_session(lease.id()) {
+            return self
+                .load_native_session(lease.id())
+                .map(NativeSessionRepairOutcome::Healthy);
+        }
         self.with_meta_lock(lease.id(), || {
             let id = lease.id();
-            // Nothing of an event session's is missing without its presentation.
-            if self.is_event_session(id) {
-                return self
-                    .load_native_session_unlocked(id)
-                    .map(NativeSessionRepairOutcome::Healthy);
-            }
             let meta = self.read_meta(id)?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -4179,6 +4211,10 @@ impl SessionManager {
     /// cannot overwrite a concurrent rename or presentation append. All three
     /// payloads are validated and serialized before the first replacement;
     /// metadata is written last and is the catalog-visible commit point.
+    ///
+    /// An event session's content is its log, so `snapshot` is not written for
+    /// one, and `mutate` changes only what sits beside it. A change that reads or
+    /// adds to the log is [`Self::commit_event_change`]'s.
     pub fn commit_native_runtime_mutation<T>(
         &self,
         lease: &SessionLease,
@@ -4190,29 +4226,19 @@ impl SessionManager {
         ) -> SessionResult<T>,
     ) -> SessionResult<T> {
         self.validate_lease(lease)?;
+        if self.is_event_session(lease.id()) {
+            return self.commit_event_change(
+                lease,
+                |log| Ok((log.snapshot.clone(), Vec::new())),
+                |current, meta, presentation| mutate(&current, meta, presentation),
+            );
+        }
         validate_snapshot(snapshot)?;
         let snapshot_bytes = serialize_bounded(snapshot, "snapshot", MAX_SNAPSHOT_BYTES)?;
 
-        let events = self.is_event_session(lease.id());
         self.with_meta_lock(lease.id(), || {
-            // An event session's content is its log, committed fact by fact as it
-            // happens: what is mutated here is only what sits beside it. Taking
-            // conversation back is a `Rewound` fact, never a rewritten snapshot.
-            let (current_snapshot, original_snapshot_bytes, event_version) = if events {
-                let (header, facts) = self.read_event_log_bounded(lease.id(), MAX_JSONL_BYTES)?;
-                let header = header.ok_or_else(|| SessionStoreError::Corrupt {
-                    kind: "session events",
-                    message: format!("{}: missing header", lease.id()),
-                })?;
-                (
-                    super::events::snapshot_of(&facts),
-                    Vec::new(),
-                    Some(header.version),
-                )
-            } else {
-                let (snapshot, bytes) = self.read_snapshot_artifact(lease.id())?;
-                (snapshot, bytes, None)
-            };
+            let (current_snapshot, original_snapshot_bytes) =
+                self.read_snapshot_artifact(lease.id())?;
             let (mut meta, original_meta_bytes) = self.read_meta_artifact(lease.id())?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -4221,27 +4247,11 @@ impl SessionManager {
                     operation: "commit native runtime mutation",
                 });
             }
-            let (mut presentation, original_presentation_bytes) = if events {
-                match self.read_optional_presentation_artifact(lease.id())? {
-                    Some((presentation, bytes)) => (presentation, Some(bytes)),
-                    None => (PresentationFile::default(), None),
-                }
-            } else {
-                let (presentation, bytes) = self.read_presentation_artifact(lease.id())?;
-                (presentation, Some(bytes))
-            };
+            let (mut presentation, original_presentation_bytes) =
+                self.read_presentation_artifact(lease.id())?;
             let original_meta = meta.clone();
             let original_presentation = presentation.clone();
             let result = mutate(&current_snapshot, &mut meta, &mut presentation)?;
-            if let Some(version) = event_version {
-                // Current event kinds can require v15 even in a log whose
-                // original header is older. Only v16 headers enable sidecars.
-                meta.format_version = meta
-                    .format_version
-                    .max(original_meta.format_version)
-                    .max(version)
-                    .max(super::events::INLINE_TOOL_IMAGE_VERSION);
-            }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -4256,7 +4266,7 @@ impl SessionManager {
                 serialize_pretty_bounded(&presentation, "presentation", MAX_PRESENTATION_BYTES)?;
             let meta_bytes = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
             let mut replacements = Vec::with_capacity(3);
-            if !events && current_snapshot != *snapshot {
+            if current_snapshot != *snapshot {
                 replacements.push(CommitReplacement {
                     artifact: CommitArtifact::Snapshot,
                     path: self.snapshot_path(lease.id())?,
@@ -4268,7 +4278,7 @@ impl SessionManager {
                 replacements.push(CommitReplacement {
                     artifact: CommitArtifact::Presentation,
                     path: self.presentation_path(lease.id())?,
-                    before: original_presentation_bytes,
+                    before: Some(original_presentation_bytes),
                     after: presentation_bytes,
                 });
             }
@@ -4283,6 +4293,133 @@ impl SessionManager {
             self.commit_replacements_with_rollback(lease.id(), &replacements)?;
             Ok(result)
         })
+    }
+
+    /// Change an event session under its lease: append to its log, and bring what
+    /// sits beside it along, as one commit.
+    ///
+    /// `plan` works out the facts to append, and whatever `apply` needs, from the
+    /// log as it stands. Both that and reading the log are done before the
+    /// metadata lock is taken, for they take as long as the log is large and a
+    /// rename, a usage record and the end of a turn wait for the lock. If the log
+    /// is no longer the one read once the lock is held, `plan` is asked again, so
+    /// it must not have effects of its own. `apply` runs once, before the facts
+    /// are appended.
+    pub fn commit_event_change<P, T>(
+        &self,
+        lease: &SessionLease,
+        mut plan: impl FnMut(&super::events::StoredLog) -> SessionResult<(P, Vec<LoggedEvent>)>,
+        apply: impl FnOnce(P, &mut SessionMeta, &mut PresentationFile) -> SessionResult<T>,
+    ) -> SessionResult<T> {
+        self.validate_active_lease(lease)?;
+        let id = lease.id();
+        let mut apply = Some(apply);
+        let mut commit = |log: super::events::StoredLog, planned: P, change: &[LoggedEvent]| {
+            let apply = apply.take().expect("a change is committed once");
+            self.commit_event_change_unlocked(lease, log.version, planned, change, apply)
+        };
+        for _ in 0..UNLOCKED_LOG_READS {
+            let log = self.read_stored_log(id)?;
+            let (planned, change) = plan(&log)?;
+            #[cfg(test)]
+            self.pause_after_log_read();
+            let done = self.with_meta_lock(id, || {
+                if self.events_mark(id)? != log.mark {
+                    return Ok(None);
+                }
+                commit(log, planned, &change).map(Some)
+            })?;
+            if let Some(done) = done {
+                self.project_appended(id, &change);
+                return Ok(done);
+            }
+        }
+        let (done, change) = self.with_meta_lock(id, || {
+            let log = self.read_stored_log(id)?;
+            let (planned, change) = plan(&log)?;
+            Ok((commit(log, planned, &change)?, change))
+        })?;
+        self.project_appended(id, &change);
+        Ok(done)
+    }
+
+    fn commit_event_change_unlocked<P, T>(
+        &self,
+        lease: &SessionLease,
+        log_version: u32,
+        planned: P,
+        change: &[LoggedEvent],
+        apply: impl FnOnce(P, &mut SessionMeta, &mut PresentationFile) -> SessionResult<T>,
+    ) -> SessionResult<T> {
+        let id = lease.id();
+        let (mut meta, original_meta_bytes) = self.read_meta_artifact(id)?;
+        let foreign = |meta: &SessionMeta| SessionStoreError::OwnershipConflict {
+            id: id.to_string(),
+            owner: meta.owner.clone(),
+            operation: "commit event session change",
+        };
+        if meta.owner != StorageOwner::Native {
+            return Err(foreign(&meta));
+        }
+        let (mut presentation, original_presentation_bytes) =
+            match self.read_optional_presentation_artifact(id)? {
+                Some((presentation, bytes)) => (presentation, Some(bytes)),
+                None => (PresentationFile::default(), None),
+            };
+        let original_meta = meta.clone();
+        let original_presentation = presentation.clone();
+        let result = apply(planned, &mut meta, &mut presentation)?;
+        // Current event kinds can require v15 even in a log whose original
+        // header is older. Only v16 headers enable sidecars.
+        meta.format_version = meta
+            .format_version
+            .max(original_meta.format_version)
+            .max(log_version)
+            .max(super::events::INLINE_TOOL_IMAGE_VERSION);
+        let extension = super::events::holds_extension(change);
+        if extension {
+            meta.format_version = meta
+                .format_version
+                .max(atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION);
+        }
+        ensure_meta_id(id, &meta)?;
+        if meta.owner != StorageOwner::Native {
+            return Err(foreign(&meta));
+        }
+        validate_meta(&meta)?;
+        presentation.validate()?;
+        let presentation_bytes =
+            serialize_pretty_bounded(&presentation, "presentation", MAX_PRESENTATION_BYTES)?;
+        let meta_bytes = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
+        let facts = self.encode_facts(lease, change)?;
+        let mut original_meta_bytes = original_meta_bytes;
+        if !facts.is_empty() {
+            self.append_encoded(id, &facts, extension)?;
+            if extension {
+                // The append may have raised the version the index names. Those
+                // facts are in the log now: a rollback keeps it raised.
+                original_meta_bytes = self.read_meta_artifact(id)?.1;
+            }
+        }
+        let mut replacements = Vec::with_capacity(2);
+        if original_presentation != presentation {
+            replacements.push(CommitReplacement {
+                artifact: CommitArtifact::Presentation,
+                path: self.presentation_path(id)?,
+                before: original_presentation_bytes,
+                after: presentation_bytes,
+            });
+        }
+        if original_meta != meta {
+            replacements.push(CommitReplacement {
+                artifact: CommitArtifact::Meta,
+                path: self.meta_path(id)?,
+                before: Some(original_meta_bytes),
+                after: meta_bytes,
+            });
+        }
+        self.commit_replacements_with_rollback(id, &replacements)?;
+        Ok(result)
     }
 
     fn validate_lease(&self, lease: &SessionLease) -> SessionResult<()> {
@@ -4439,6 +4576,26 @@ impl SessionManager {
             }
             Ok(removed)
         })
+    }
+
+    /// Stop once after a log was read outside the metadata lock.
+    #[cfg(test)]
+    fn pause_after_log_read(&self) {
+        let pause = self.log_read_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.wait();
+            pause.resume.wait();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_log_read(&self) -> Arc<MetaReadPause> {
+        let pause = Arc::new(MetaReadPause {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        *self.log_read_pause.lock().unwrap() = Some(pause.clone());
+        pause
     }
 
     #[cfg(test)]
@@ -6386,6 +6543,9 @@ pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
 
 const TRANSIENT_FILE_ACCESS_RETRY_DELAYS_MS: [u64; 3] = [10, 30, 60];
 pub(super) const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often a log is read outside the metadata lock, and found changed, before
+/// it is read under it.
+const UNLOCKED_LOG_READS: usize = 3;
 const META_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn is_file_lock_contention(error: &io::Error) -> bool {
