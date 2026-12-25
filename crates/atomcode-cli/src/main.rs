@@ -1014,13 +1014,12 @@ enum Commands {
         /// The prompt string forwarded by sudo/ssh (e.g. "[sudo] password:").
         prompt: String,
     },
-    /// Run as an Agent Client Protocol (ACP) agent over stdio.
+    /// Run as an ACP agent over stdio, for editors such as Zed (experimental)
     ///
-    /// stdout is reserved exclusively for the ACP JSON-RPC stream.
-    /// Provider and model are taken from the active configuration
-    /// (same as the TUI/headless path); per-session cwd comes from
-    /// the ACP client's `session/new` request.
-    #[command(hide = true)]
+    /// Started by a client that speaks the Agent Client Protocol, not by hand:
+    /// stdout carries only the JSON-RPC stream. The model comes from the same
+    /// configuration as the terminal UI, and each session's directory from the
+    /// client. Options such as --provider and --model go before `acp`.
     Acp,
     #[command(name = "__acp-login", hide = true)]
     AcpLogin,
@@ -6047,6 +6046,22 @@ mod tests {
         );
     }
 
+    /// `acp` is typed into other programs' settings, so a person has to be able
+    /// to find it; the helpers AtomCode starts for itself stay out of sight.
+    #[test]
+    fn acp_is_listed_and_the_internal_helpers_are_not() {
+        let help = <super::Cli as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some("acp")),
+            "{help}"
+        );
+        assert!(!help.contains("__acp-login"), "{help}");
+        assert!(!help.contains("__askpass"), "{help}");
+    }
+
     /// What each subcommand is, for the worker count.
     ///
     /// The classification decides two things at once — whether the cores are
@@ -6756,8 +6771,12 @@ mod tests {
                 "{shell:?} script should not expose deprecated hidden aliases"
             );
             assert!(
-                !script.contains("acp"),
-                "{shell:?} script should not expose internal protocol commands"
+                script.contains("acp"),
+                "{shell:?} script should include the acp command"
+            );
+            assert!(
+                !script.contains("__acp-login"),
+                "{shell:?} script should not expose the internal acp login helper"
             );
         }
     }

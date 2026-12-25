@@ -112,6 +112,7 @@ Connect to any LLM that supports OpenAI's function-calling API:
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied
+- **ACP mode** (experimental) — `atomcode acp` connects editors and other [Agent Client Protocol](https://agentclientprotocol.com) clients such as Zed; see the [setup guide](https://atomcode.atomgit.com/docs/en/acp.html)
 - **Daemon mode** — `atomcode-daemon` exposes an HTTP API for session history and SSE streaming chat
 
 ### Terminal UI

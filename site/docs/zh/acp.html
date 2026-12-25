@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>编辑器接入（ACP） · AtomCode 文档</title>
+<meta name="description" content="用 atomcode acp 把 AtomCode 接入 Zed、cc-connect 等 ACP 客户端。">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="编辑器接入（ACP） · AtomCode 文档">
+<meta property="og:description" content="用 atomcode acp 把 AtomCode 接入 Zed、cc-connect 等 ACP 客户端。">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../docs.css">
+<script>try{if(localStorage.getItem('atomcode_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
+</head>
+<body data-page="acp" data-lang="zh">
+<div class="prog" id="prog"></div>
+
+<!-- ==================== 头部 ==================== -->
+<header class="dh">
+  <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
+  <nav class="dh-r">
+    <a class="ib txt" href="../../index.html">官网</a>
+    <a class="ib" href="../en/acp.html" id="langBtn" hreflang="en" aria-label="English">EN</a>
+    <button class="ib" id="themeBtn" aria-label="切换主题"><span class="i-moon">◐</span></button>
+    <a class="ib txt" href="https://atomgit.com/atomgit_atomcode/atomcode">仓库 ↗</a>
+  </nav>
+</header>
+
+<div class="dl">
+  <!-- ==================== 侧栏 ==================== -->
+  <aside class="ds" id="ds" aria-label="目录">
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">概览</div>
+<a class="sl" href="./index.html"><i>Ac</i><span>文档首页</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">开始</div>
+<a class="sl" href="./getting-started.html"><i>Qs</i><span>快速开始</span></a>
+<a class="sl" href="./login.html"><i>Lg</i><span>登录方式</span></a>
+<a class="sl" href="./configuration.html"><i>Cf</i><span>配置文件</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">使用</div>
+<a class="sl" href="./basic-usage.html"><i>Bu</i><span>基本使用</span></a>
+<a class="sl" href="./slash-commands.html"><i>Sc</i><span>斜杠命令</span></a>
+<a class="sl" href="./keybindings.html"><i>Kb</i><span>快捷键</span></a>
+<a class="sl" href="./sessions.html"><i>Ud</i><span>会话与撤销</span></a>
+<a class="sl" href="./interactive-questions.html"><i>Iq</i><span>交互提问</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">进阶</div>
+<a class="sl" href="./tools.html"><i>Tl</i><span>内置工具</span></a>
+<a class="sl" href="./subagents.html"><i>Sa</i><span>子代理</span></a>
+<a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
+<a class="sl" href="./skills.html"><i>Sk</i><span>Skills 扩展</span></a>
+<a class="sl" href="./mcp.html"><i>Mc</i><span>MCP 集成</span></a>
+<a class="sl" href="./plugins.html"><i>Pl</i><span>Plugin 系统</span></a>
+<a class="sl" href="./memory.html"><i>Me</i><span>永久记忆</span></a>
+<a class="sl" href="./project-instructions.html"><i>Pi</i><span>项目指令文件</span></a>
+<a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
+<a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
+<a class="sl on" href="./acp.html" aria-current="page"><i>Ed</i><span>编辑器接入（ACP）</span></a>
+</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
+<a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">发布</div>
+<a class="sl" href="./changelog.html"><i>Cl</i><span>更新日志</span></a>
+</div>
+  </aside>
+  <div class="ds-bg" id="dsBg"></div>
+
+  <!-- ==================== 正文 ==================== -->
+  <main class="dm">
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>编辑器接入（ACP）</b><em>4 分钟阅读</em></div>
+    <article class="prose" id="prose">
+<h1>编辑器接入（ACP）</h1>
+<p class="lede"><code>atomcode acp</code> 让支持 <a href="https://agentclientprotocol.com">Agent Client Protocol（ACP）</a>的编辑器和工具直接使用 AtomCode，例如 Zed 和 cc-connect。</p>
+<div class="callout callout-warn"><strong>实验性功能</strong><p>协议和各客户端都在变化，以后的版本可能调整行为。遇到问题请到仓库提 issue，并写明客户端名称和版本。</p></div>
+
+<h2 id="before">准备</h2>
+<ol>
+<li>在终端运行 <code>atomcode</code>，确认能正常对话。ACP 使用同一份配置和登录状态，见<a href="./login.html">登录方式</a>。</li>
+<li>把启动命令 <code>atomcode acp</code> 填到客户端里。这个命令由客户端启动，不需要手动运行；在终端里直接运行时，它只会等待协议消息。</li>
+</ol>
+
+<h2 id="zed">Zed</h2>
+<p>在 Zed 的 <code>settings.json</code> 中加入：</p>
+<pre><code>{
+  "agent_servers": {
+    "AtomCode": {
+      "type": "custom",
+      "command": "atomcode",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}</code></pre>
+<p>然后在 Agent 面板的新建会话菜单里选择 AtomCode。需要排查时，在命令面板运行 <code>dev: open acp logs</code> 查看通信记录。</p>
+
+<h2 id="cc-connect">cc-connect</h2>
+<p>cc-connect 可以把飞书等聊天工具接到 AtomCode。在它的项目配置里使用通用的 <code>acp</code> 类型：</p>
+<pre><code>[projects.agent]
+type = "acp"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+cmd = "atomcode"
+args = ["acp"]</code></pre>
+<p>聊天平台部分按 cc-connect 自己的文档配置。目前有用户反馈飞书文字对话可用，图片和审批还没有经过验证。</p>
+
+<h2 id="other">其他客户端</h2>
+<p>客户端需要能启动一个子进程，并通过标准输入输出收发 JSON-RPC 消息。命令填 <code>atomcode</code>，参数填 <code>acp</code>。<code>session/new</code> 必须带上绝对路径的 <code>cwd</code> 和 <code>mcpServers</code>，没有 MCP 服务时传空数组。</p>
+
+<h2 id="model">指定模型</h2>
+<p>默认使用 <code>config.toml</code> 里的模型，会话中也可以在客户端里切换。要固定服务商或模型，把选项写在 <code>acp</code> 前面：</p>
+<pre><code>"args": ["--provider", "my-provider", "--model", "my-model", "acp"]</code></pre>
+
+<h2 id="support">支持范围</h2>
+<div class="tw"><table>
+<thead><tr><th>功能</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>会话</td><td>新建、恢复、列出、关闭和删除，恢复时可显示历史对话</td></tr>
+<tr><td>输入</td><td>文字、图片，以及编辑器附带的文件内容</td></tr>
+<tr><td>输出</td><td>流式回复、思考过程、工具调用、文件差异、任务清单和用量</td></tr>
+<tr><td>审批</td><td>允许一次、始终允许、拒绝。客户端断开或没有给出有效答复时按拒绝处理</td></tr>
+<tr><td>模式与模型</td><td>在客户端里切换执行模式、模型和思考强度</td></tr>
+<tr><td>MCP</td><td>除 AtomCode 自己的配置外，还接受客户端传入的 stdio 和 HTTP 服务</td></tr>
+<tr><td>斜杠命令</td><td>客户端会列出可用的命令，例如 <code>/compact</code>、<code>/undo</code></td></tr>
+<tr><td>登录</td><td>带有 CodingPlan 登录功能的版本，可以从客户端发起浏览器登录</td></tr>
+</tbody>
+</table></div>
+<p>实际能看到哪些功能取决于客户端。协议 v1 和 v2 草案都支持，连接时自动协商。</p>
+
+<h2 id="limits">已知限制</h2>
+<ul>
+<li>不支持音频输入。</li>
+<li>不支持客户端传入的 SSE 类型 MCP 服务，这类服务会被忽略。</li>
+<li>还没有逐个验证各客户端和版本的兼容性。</li>
+</ul>
+
+<h2 id="trouble">常见问题</h2>
+<h3 id="not-found">客户端提示找不到 atomcode</h3>
+<p>从桌面启动的编辑器可能读不到终端里的 <code>PATH</code>。把命令改成完整路径，可以在终端用 <code>which atomcode</code>（Windows 用 <code>where atomcode</code>）查到。</p>
+<h3 id="auth">提示需要登录</h3>
+<p>在终端运行 <code>atomcode login</code>，或先按<a href="./configuration.html">配置文件</a>添加模型，再新建会话。</p>
+<h3 id="skip">能不能关闭审批</h3>
+<p>在 <code>acp</code> 前加上 <code>--dangerously-skip-permissions</code> 后，所有操作都会直接执行。只在隔离的环境里使用。</p>
+    </article>
+    <nav class="pager"><a class="pg prev" href="./webui-remote-access.html"><small>← 上一篇</small><b><i>Ra</i>远程访问指南</b></a><a class="pg next" href="./faq.html"><small>下一篇 →</small><b><i>Fq</i>常见问题</b></a></nav>
+    <footer class="df"><span>© 2026 AtomCode · MIT</span><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues">报告问题 ↗</a></footer>
+  </main>
+
+  <!-- ==================== 本页目录 ==================== -->
+  <aside class="toc" id="toc" aria-label="本页目录"><p>本页目录</p><nav id="tocList"></nav><button id="toTop">↑ 回到顶部</button></aside>
+</div>
+
+<!-- ==================== 搜索 ==================== -->
+<div class="sm" id="sm" role="dialog" aria-modal="true" aria-label="搜索文档…">
+  <div class="sm-box">
+    <div class="sm-in"><b>/</b><input id="sIn" type="search" autocomplete="off" spellcheck="false" placeholder="搜索文档…"><kbd>ESC</kbd></div>
+    <ul class="sm-list" id="sList" role="listbox"></ul>
+    <div class="sm-ft">↑↓ 选择 · ↵ 打开 · esc 关闭</div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<script>window.DOCS_UI={"copy": "复制", "copied": "已复制", "noRes": "没有匹配的结果"};</script>
+<script src="../search-index.zh.js"></script>
+<script src="../docs.js"></script>
+</body>
+</html>

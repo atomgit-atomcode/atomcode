@@ -68,6 +68,7 @@ GROUPS = [
         ('project-instructions', '项目指令文件', 'Project instructions', 'Pi'),
         ('webui', 'WebUI 界面', 'WebUI', 'Wb'),
         ('webui-remote-access', '远程访问指南', 'Remote access', 'Ra'),
+        ('acp', '编辑器接入（ACP）', 'Editors (ACP)', 'Ed'),
     ]),
     (('问题', 'Help'), [('faq', '常见问题', 'FAQ', 'Fq')]),
     (('发布', 'Releases'), [('changelog', '更新日志', 'Changelog', 'Cl')]),

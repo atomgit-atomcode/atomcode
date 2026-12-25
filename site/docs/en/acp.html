@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Editors (ACP) · AtomCode Docs</title>
+<meta name="description" content="Connect AtomCode to Zed, cc-connect and other ACP clients with atomcode acp.">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="Editors (ACP) · AtomCode Docs">
+<meta property="og:description" content="Connect AtomCode to Zed, cc-connect and other ACP clients with atomcode acp.">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../docs.css">
+<script>try{if(localStorage.getItem('atomcode_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
+</head>
+<body data-page="acp" data-lang="en">
+<div class="prog" id="prog"></div>
+
+<!-- ==================== 头部 ==================== -->
+<header class="dh">
+  <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
+  <nav class="dh-r">
+    <a class="ib txt" href="../../index.html">Home</a>
+    <a class="ib" href="../zh/acp.html" id="langBtn" hreflang="zh" aria-label="中文">中</a>
+    <button class="ib" id="themeBtn" aria-label="Toggle theme"><span class="i-moon">◐</span></button>
+    <a class="ib txt" href="https://atomgit.com/atomgit_atomcode/atomcode">Repository ↗</a>
+  </nav>
+</header>
+
+<div class="dl">
+  <!-- ==================== 侧栏 ==================== -->
+  <aside class="ds" id="ds" aria-label="Menu">
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Overview</div>
+<a class="sl" href="./index.html"><i>Ac</i><span>Docs home</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Start</div>
+<a class="sl" href="./getting-started.html"><i>Qs</i><span>Quickstart</span></a>
+<a class="sl" href="./login.html"><i>Lg</i><span>Login methods</span></a>
+<a class="sl" href="./configuration.html"><i>Cf</i><span>Configuration</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">Usage</div>
+<a class="sl" href="./basic-usage.html"><i>Bu</i><span>Basic usage</span></a>
+<a class="sl" href="./slash-commands.html"><i>Sc</i><span>Slash commands</span></a>
+<a class="sl" href="./keybindings.html"><i>Kb</i><span>Keybindings</span></a>
+<a class="sl" href="./sessions.html"><i>Ud</i><span>Sessions & undo</span></a>
+<a class="sl" href="./interactive-questions.html"><i>Iq</i><span>Interactive questions</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">Advanced</div>
+<a class="sl" href="./tools.html"><i>Tl</i><span>Built-in tools</span></a>
+<a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
+<a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
+<a class="sl" href="./skills.html"><i>Sk</i><span>Skills</span></a>
+<a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
+<a class="sl" href="./plugins.html"><i>Pl</i><span>Plugins</span></a>
+<a class="sl" href="./memory.html"><i>Me</i><span>Memory</span></a>
+<a class="sl" href="./project-instructions.html"><i>Pi</i><span>Project instructions</span></a>
+<a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
+<a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
+<a class="sl on" href="./acp.html" aria-current="page"><i>Ed</i><span>Editors (ACP)</span></a>
+</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
+<a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Releases</div>
+<a class="sl" href="./changelog.html"><i>Cl</i><span>Changelog</span></a>
+</div>
+  </aside>
+  <div class="ds-bg" id="dsBg"></div>
+
+  <!-- ==================== 正文 ==================== -->
+  <main class="dm">
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Editors (ACP)</b><em>3 min read</em></div>
+    <article class="prose" id="prose">
+<h1>Editors (ACP)</h1>
+<p class="lede"><code>atomcode acp</code> lets editors and tools that speak the <a href="https://agentclientprotocol.com">Agent Client Protocol (ACP)</a>, such as Zed and cc-connect, use AtomCode directly.</p>
+<div class="callout callout-warn"><strong>Experimental</strong><p>The protocol and its clients are still changing, and later versions may behave differently. If something goes wrong, open an issue in the repository with the client's name and version.</p></div>
+
+<h2 id="before">Before you start</h2>
+<ol>
+<li>Run <code>atomcode</code> in a terminal and check that you can chat. ACP uses the same configuration and sign-in; see <a href="./login.html">Login methods</a>.</li>
+<li>Give your client the command <code>atomcode acp</code>. The client starts it, so you do not run it yourself; in a terminal it only waits for protocol messages.</li>
+</ol>
+
+<h2 id="zed">Zed</h2>
+<p>Add this to Zed's <code>settings.json</code>:</p>
+<pre><code>{
+  "agent_servers": {
+    "AtomCode": {
+      "type": "custom",
+      "command": "atomcode",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}</code></pre>
+<p>Then pick AtomCode from the new-thread menu in the Agent Panel. To troubleshoot, run <code>dev: open acp logs</code> from the Command Palette to see the messages exchanged.</p>
+
+<h2 id="cc-connect">cc-connect</h2>
+<p>cc-connect links chat apps such as Feishu to AtomCode. Use its generic <code>acp</code> type in the project configuration:</p>
+<pre><code>[projects.agent]
+type = "acp"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+cmd = "atomcode"
+args = ["acp"]</code></pre>
+<p>Set up the chat platform by following cc-connect's own documentation. A user has reported that text chat through Feishu works; images and approvals have not been verified.</p>
+
+<h2 id="other">Other clients</h2>
+<p>The client must be able to start a child process and exchange JSON-RPC messages over standard input and output. The command is <code>atomcode</code> and the argument is <code>acp</code>. <code>session/new</code> must include an absolute <code>cwd</code> and <code>mcpServers</code>; pass an empty array if there are no MCP servers.</p>
+
+<h2 id="model">Choose a model</h2>
+<p>The model in <code>config.toml</code> is used by default, and you can switch it from the client during a session. To fix the provider or model, put the options before <code>acp</code>:</p>
+<pre><code>"args": ["--provider", "my-provider", "--model", "my-model", "acp"]</code></pre>
+
+<h2 id="support">What is supported</h2>
+<div class="tw"><table>
+<thead><tr><th>Feature</th><th>Details</th></tr></thead>
+<tbody>
+<tr><td>Sessions</td><td>Create, resume, list, close and delete; resuming can show the earlier conversation</td></tr>
+<tr><td>Input</td><td>Text, images, and file contents attached by the editor</td></tr>
+<tr><td>Output</td><td>Streaming replies, thinking, tool calls, file diffs, task lists and usage</td></tr>
+<tr><td>Approvals</td><td>Allow once, always allow, or reject. A disconnected client or an invalid answer counts as a rejection</td></tr>
+<tr><td>Modes and models</td><td>Switch execution mode, model and reasoning effort from the client</td></tr>
+<tr><td>MCP</td><td>Stdio and HTTP servers passed by the client, as well as those in AtomCode's own configuration</td></tr>
+<tr><td>Slash commands</td><td>The client is told which commands are available, such as <code>/compact</code> and <code>/undo</code></td></tr>
+<tr><td>Sign-in</td><td>Builds that include CodingPlan sign-in can start it in the browser from the client</td></tr>
+</tbody>
+</table></div>
+<p>What you actually see depends on the client. Protocol v1 and the v2 draft are both supported and negotiated on connection.</p>
+
+<h2 id="limits">Known limits</h2>
+<ul>
+<li>Audio input is not supported.</li>
+<li>SSE MCP servers passed by the client are not supported and are ignored.</li>
+<li>Compatibility has not been checked for every client and version.</li>
+</ul>
+
+<h2 id="trouble">Troubleshooting</h2>
+<h3 id="not-found">The client cannot find atomcode</h3>
+<p>An editor started from the desktop may not see your terminal's <code>PATH</code>. Use the full path as the command; <code>which atomcode</code> (<code>where atomcode</code> on Windows) prints it.</p>
+<h3 id="auth">It asks you to sign in</h3>
+<p>Run <code>atomcode login</code> in a terminal, or add a model as described in <a href="./configuration.html">Configuration</a>, then start a new session.</p>
+<h3 id="skip">Can approvals be turned off?</h3>
+<p>With <code>--dangerously-skip-permissions</code> before <code>acp</code>, every action runs without asking. Use it only in an isolated environment.</p>
+    </article>
+    <nav class="pager"><a class="pg prev" href="./webui-remote-access.html"><small>← Previous</small><b><i>Ra</i>Remote access</b></a><a class="pg next" href="./faq.html"><small>Next →</small><b><i>Fq</i>FAQ</b></a></nav>
+    <footer class="df"><span>© 2026 AtomCode · MIT</span><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues">Report an issue ↗</a></footer>
+  </main>
+
+  <!-- ==================== 本页目录 ==================== -->
+  <aside class="toc" id="toc" aria-label="On this page"><p>On this page</p><nav id="tocList"></nav><button id="toTop">↑ Back to top</button></aside>
+</div>
+
+<!-- ==================== 搜索 ==================== -->
+<div class="sm" id="sm" role="dialog" aria-modal="true" aria-label="Search docs…">
+  <div class="sm-box">
+    <div class="sm-in"><b>/</b><input id="sIn" type="search" autocomplete="off" spellcheck="false" placeholder="Search docs…"><kbd>ESC</kbd></div>
+    <ul class="sm-list" id="sList" role="listbox"></ul>
+    <div class="sm-ft">↑↓ select · ↵ open · esc close</div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<script>window.DOCS_UI={"copy": "Copy", "copied": "Copied", "noRes": "No results"};</script>
+<script src="../search-index.en.js"></script>
+<script src="../docs.js"></script>
+</body>
+</html>
