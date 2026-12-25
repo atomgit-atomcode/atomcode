@@ -1,0 +1,20 @@
+[package]
+name = "atomcode-grammars"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tree-sitter grammars whose parse tables are stored compressed and unpacked on first use"
+publish = false
+
+[dependencies]
+flate2 = "1"
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tree-sitter = "0.26"
+# What `grammars/kotlin` is generated from (scripts/compress-grammar.py) and is
+# compared with by the tests. Pinned: a new version needs regenerating.
+tree-sitter-kotlin = { version = "=0.4.1", package = "tree-sitter-kotlin-sg" }

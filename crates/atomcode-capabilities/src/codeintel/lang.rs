@@ -39,7 +39,7 @@ impl Lang {
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Lang::Html => tree_sitter_html::LANGUAGE.into(),
             Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-            Lang::Kotlin => tree_sitter_kotlin::LANGUAGE.into(),
+            Lang::Kotlin => atomcode_grammars::KOTLIN.into(),
         }
     }
 
