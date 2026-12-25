@@ -7219,9 +7219,7 @@ mod tests {
 
     #[test]
     fn missing_source_sha256_is_accepted() {
-        let json = meta_with_import(
-            r#"{"legacy_schema":"v1","importer_version":1,"kind":"full"}"#,
-        );
+        let json = meta_with_import(r#"{"legacy_schema":"v1","importer_version":1,"kind":"full"}"#);
         let meta: SessionMeta = serde_json::from_str(&json).expect("missing sha must deserialize");
         let import = meta.import_info.expect("import_info present");
         assert_eq!(import.kind, ImportKind::Full);
@@ -7234,7 +7232,10 @@ mod tests {
             r#"{"legacy_schema":"v1","source_sha256":"","importer_version":1,"kind":"metadata_only"}"#,
         );
         let meta: SessionMeta = serde_json::from_str(&json).unwrap();
-        assert!(validate_meta(&meta).is_ok(), "empty sha means source unknown");
+        assert!(
+            validate_meta(&meta).is_ok(),
+            "empty sha means source unknown"
+        );
 
         let json = meta_with_import(
             r#"{"legacy_schema":"v1","source_sha256":"not-a-digest","importer_version":1,"kind":"full"}"#,
@@ -11914,4 +11915,3 @@ mod tests {
         assert!(!offered.contains(&"review".to_string()));
     }
 }
-
