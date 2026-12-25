@@ -1712,7 +1712,7 @@ mod tests {
             let r = render_settled(text, width, Style::new());
             assert_eq!(r.settled, "before\n".len());
             assert_eq!(
-                render(&text[r.settled..], width, Style::new()),
+                render(text.get(r.settled..).unwrap(), width, Style::new()),
                 r.lines[r.settled_lines..]
             );
             let closed = format!("{text}````\n");

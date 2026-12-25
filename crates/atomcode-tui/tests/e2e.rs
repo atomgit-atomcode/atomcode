@@ -1061,7 +1061,9 @@ async fn a_resumed_session_keeps_its_welcome_when_the_host_is_slow_to_say_where_
         .and_then(|name| name.to_str())
         .expect("a name");
     // Read with the whitespace taken out: a long path wraps in the welcome.
-    let welcome: String = top[..history]
+    let welcome: String = top
+        .get(..history)
+        .unwrap()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();

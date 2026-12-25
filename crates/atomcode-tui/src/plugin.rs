@@ -1196,7 +1196,7 @@ fn same_mention_after_edit(previous: &str, current: &str) -> bool {
         .find_map(|((index, left), right)| (left != right).then_some(index))
         .unwrap_or(shorter.len());
     let edit_len = longer.len() - shorter.len();
-    longer.get(edit_start + edit_len..) == Some(&shorter[edit_start..])
+    longer.get(edit_start + edit_len..) == shorter.get(edit_start..)
 }
 
 /// What follows a leading skill marker while a skill is being named.
@@ -6751,18 +6751,18 @@ impl Tui {
             let head = std::mem::take(&mut m.handed_back_head);
             // Whole lines only: a draft that merely begins with the same words
             // is the person's own, not what was handed back.
-            let still_there = !head.is_empty()
-                && m.input
-                    .strip_prefix(head.as_str())
-                    .is_some_and(|after| after.is_empty() || after.starts_with('\n'));
-            let (head, rest) = if still_there {
-                let rest = m.input[head.len()..]
-                    .strip_prefix('\n')
-                    .unwrap_or_default()
-                    .to_string();
-                (format!("{head}\n{restored}"), rest)
-            } else {
-                (restored, m.input.clone())
+            let still_there = m
+                .input
+                .strip_prefix(head.as_str())
+                .filter(|_| !head.is_empty())
+                .and_then(|after| match after {
+                    "" => Some(""),
+                    _ => after.strip_prefix('\n'),
+                })
+                .map(str::to_string);
+            let (head, rest) = match still_there {
+                Some(rest) => (format!("{head}\n{restored}"), rest),
+                None => (restored, m.input.clone()),
             };
             m.input = if rest.is_empty() {
                 head.clone()
@@ -10094,8 +10094,10 @@ impl Tui {
                 // Continuation works even when the terminal cannot distinguish
                 // modified Enter keys. Only the slash immediately before the
                 // caret is consumed; text after the caret stays in place.
-                let at = m.caret.min(m.input.len());
-                if m.input[..at].ends_with('\\') {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let continued = m.input[..at].ends_with('\\');
+                if continued {
                     m.input.replace_range(at - 1..at, "\n");
                     m.caret = at;
                     m.history_at = None;
@@ -10269,7 +10271,7 @@ impl Tui {
                 return false;
             }
             Action::Insert(c) => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 if c == '!' && m.input.is_empty() {
                     m.input.push_str("! ");
                     m.caret = m.input.len();
@@ -10311,7 +10313,7 @@ impl Tui {
                     // The character the caret is ON, which is the one after it in
                     // byte order. Walk to the next boundary rather than assuming
                     // one byte: a `中` is three.
-                    let at = m.caret.min(m.input.len());
+                    let at = crate::text::snap(&m.input, m.caret);
                     if at < m.input.len() {
                         let mut end = at + 1;
                         while end < m.input.len() && !m.input.is_char_boundary(end) {
@@ -10323,7 +10325,8 @@ impl Tui {
                 }
             }
             Action::DeleteToEnd => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let end = m.input[at..].find('\n').map_or(m.input.len(), |n| {
                     if n == 0 {
                         at + 1
@@ -10335,7 +10338,8 @@ impl Tui {
                 m.caret = at;
             }
             Action::DeleteToStart => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let start = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
                 m.input.replace_range(start..at, "");
                 m.caret = start;
@@ -10388,7 +10392,7 @@ impl Tui {
                 return false;
             }
             Action::DeleteWord => {
-                let caret = m.caret;
+                let caret = crate::text::snap(&m.input, m.caret);
                 let from = crate::text::step_word(&m.input, caret, false);
                 // With the caret inside an `[Image #N]`, the whole marker goes:
                 // stopping at the caret would leave its `7]` tail as text.
@@ -10459,11 +10463,17 @@ impl Tui {
                     m.caret = at;
                 }
             }
-            Action::CaretHome => m.caret = m.input[..m.caret].rfind('\n').map_or(0, |n| n + 1),
+            Action::CaretHome => {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let line = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
+                m.caret = line;
+            }
             Action::CaretEnd => {
-                m.caret += m.input[m.caret..]
-                    .find('\n')
-                    .unwrap_or(m.input.len() - m.caret)
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let end = m.input[at..].find('\n').map_or(m.input.len(), |n| at + n);
+                m.caret = end;
             }
 
             // Inside the text they move the caret; at its edge they hand over
@@ -11447,7 +11457,7 @@ impl Tui {
                 return false;
             }
             Action::Newline => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 m.input.insert(at, '\n');
                 m.caret = at + 1;
                 m.history_at = None;
@@ -11798,7 +11808,7 @@ impl Tui {
             *record = record.take().and_then(|(declined_at, mut previous)| {
                 let (at, end) =
                     atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)?;
-                let current = &m.input[at..end];
+                let current = m.input.get(at..end)?;
                 if at != declined_at || !same_mention_after_edit(&previous, current) {
                     return None;
                 }
@@ -12195,7 +12205,7 @@ impl Tui {
             .lock()
             .expect("mention declined poisoned") =
             atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)
-                .map(|(at, end)| (at, m.input[at..end].to_string()));
+                .and_then(|(at, end)| Some((at, m.input.get(at..end)?.to_string())));
     }
 
     /// Put a path picked from the `@` menu on the line, in place of the `@…`
@@ -18175,8 +18185,8 @@ mod link_click_tests {
                 .position(|line| line.plain().contains(t(message).as_ref()))
                 .unwrap();
             let text = live.lines[row].plain();
-            let shortcut = text.find("Ctrl+O").unwrap();
-            let x = live.rect.x + crate::width::str_width(&text[..shortcut]) as u16;
+            let (before, _) = text.split_once("Ctrl+O").unwrap();
+            let x = live.rect.x + crate::width::str_width(before) as u16;
             let y = live.rect.y + row as u16;
             assert!(!host.reasoning_toggle_at(live.rect.right() - 1, y));
             assert!(host.reasoning_toggle_at(x, y));
@@ -19373,9 +19383,9 @@ mod paste_habit_tests {
             .unwrap()
             .0;
         assert!(start > 0);
-        let end = start + text[start..].chars().next().unwrap().len_utf8();
+        let end = crate::text::step_caret(&text, start, true);
         tui.act(Action::CaretHome, &tui.client);
-        for _ in text[..end].chars() {
+        for _ in text.get(..end).unwrap().chars() {
             tui.act(Action::CaretRight, &tui.client);
         }
         assert_eq!(host.moment.read().unwrap().caret, end);

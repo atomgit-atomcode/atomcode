@@ -116,12 +116,14 @@ impl Sources {
     pub(super) fn without_mentioned_links(mut self, reply: &str) -> Option<Self> {
         self.links.retain(|(url, _)| {
             !reply.match_indices(url).any(|(start, matched)| {
-                reply[start + matched.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| {
-                        ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '`')
-                    })
+                #[allow(
+                    clippy::string_slice,
+                    reason = "the end of a match `match_indices` found is a boundary"
+                )]
+                let after = &reply[start + matched.len()..];
+                after.chars().next().is_none_or(|ch| {
+                    ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '`')
+                })
             })
         });
         self.links.truncate(MAX_SOURCES);

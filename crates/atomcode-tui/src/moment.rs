@@ -1491,7 +1491,7 @@ impl Moment {
         self.recent_folded_paste = None;
         let line_count = text.lines().count().max(1);
         let char_count = text.chars().count();
-        let at = self.caret.min(self.input.len());
+        let at = crate::text::snap(&self.input, self.caret);
         if line_count >= PASTE_FOLD_LINES || char_count >= PASTE_FOLD_CHARS {
             let id = self.pastes.len() + 1;
             // A single long line uses `{N} chars`; `+1 lines` would misdescribe a
@@ -1525,13 +1525,8 @@ impl Moment {
     /// handling can never drift between them.
     pub fn insert_image(&mut self, image: atomcode_kernel::message::ImageContent) {
         let label = self.attachments.add(image);
-        let at = self.caret.min(self.input.len());
-        // Safe on the caret's invariant, the same one `DeleteWord` relies on:
-        // every writer of `self.caret` leaves it on a character boundary.
-        #[allow(
-            clippy::string_slice,
-            reason = "the caret is kept on a character boundary by every writer of it"
-        )]
+        let at = crate::text::snap(&self.input, self.caret);
+        #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
         let head = &self.input[..at];
         let gap = if !head.is_empty() && !head.ends_with(char::is_whitespace) {
             " "
