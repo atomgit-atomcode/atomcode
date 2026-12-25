@@ -164,20 +164,30 @@ on Windows — so pipes, `&&` and quoting work as they would in a terminal.
 
 ## Events
 
-All eight, with the snake_case alias each also accepts:
+All nine, with the snake_case alias each also accepts:
 
 | Event | Alias | Fires | Can affect the flow? |
 |-------|-------|-------|:--:|
 | `PreToolUse` | `pre_tool_use` | before a tool runs | ✅ allow / deny / ask / modify |
 | `PostToolUse` | `post_tool_use` | after a tool succeeds | ✅ block / rewrite output |
 | `PostToolUseFailure` | `post_tool_use_failure` | after a tool **fails** | ✅ block / rewrite output |
+| `PermissionRequest` | `permission_request` | when a tool call is waiting for approval | fire-and-forget |
 | `UserPromptSubmit` | `user_prompt_submit` | on a submitted prompt | ✅ block / inject context |
 | `SessionStart` | `session_start` | when a session begins | inject context |
 | `SessionEnd` | `session_end` | when a session ends | fire-and-forget |
 | `Stop` | `stop` | when a turn stops cleanly | fire-and-forget |
 | `StopFailure` | `stop_failure` | when a turn stops on error | fire-and-forget |
 
-Tool matchers (`matcher`) apply only to the three tool events.
+Tool matchers (`matcher`) apply only to the three tool events and
+`PermissionRequest`.
+
+`PermissionRequest` fires each time an approval is handed to the front end. It
+does not fire for a call that Auto mode, a permission rule or an earlier "always
+allow" lets through. It only notifies: unlike in Claude Code, a decision the hook
+prints is ignored, so a hook cannot approve or deny the call (use `PreToolUse`
+for that). The hook runs alongside the prompt and never delays it. Runs with
+nobody attending (`-p`, scheduled tasks) answer approvals themselves, and the
+event still fires there. There is no event for the answer itself.
 
 ## The stdin payload
 
@@ -187,6 +197,9 @@ The command reads a JSON object on stdin. Fields depend on the event:
   `tool_input` (the parsed argument object), `cwd`
 - **`PostToolUse` / `PostToolUseFailure`** — `session_id`, `hook_event_name`,
   `call_id`, `tool_name`, `tool_response`, `cwd`
+- **`PermissionRequest`** — `session_id`, `hook_event_name`, `call_id`,
+  `tool_name`, `tool_input`, `reason` (why it is being asked, or `null`), `cwd`,
+  `transcript_path`
 - **`UserPromptSubmit`** — `session_id`, `hook_event_name`, `cwd`, `prompt`
 - **`SessionStart` / `SessionEnd`** — `session_id`, `hook_event_name`, `cwd`
 - **`Stop` / `StopFailure`** — `session_id`, `hook_event_name`, `cwd`,

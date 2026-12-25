@@ -2941,7 +2941,9 @@ fn render_hooks_json_section() -> String {
     out.push_str(
         "# Events (PascalCase or snake_case): PreToolUse, PostToolUse, PostToolUseFailure,\n",
     );
-    out.push_str("#   SessionStart, SessionEnd, UserPromptSubmit, Stop, StopFailure\n");
+    out.push_str(
+        "#   PermissionRequest, SessionStart, SessionEnd, UserPromptSubmit, Stop, StopFailure\n",
+    );
     out.push_str("# matcher: tool names, `|`-separated, `*` as a wildcard (e.g. \"Edit|Write\", \"mcp__github__*\")\n");
     out.push_str(
         "# Input: a JSON object on stdin — hook_event_name, session_id, cwd, and tool_name /\n",

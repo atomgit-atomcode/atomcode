@@ -133,6 +133,13 @@ pub fn test_payload(event: HookEvent, cwd: &Path) -> Value {
             value["tool_input"] = json!({"command":"echo hello"});
             value["call_id"] = json!("hook-test");
         }
+        HookEvent::PermissionRequest => {
+            value["transcript_path"] = Value::Null;
+            value["tool_name"] = json!("bash");
+            value["tool_input"] = json!({"command":"echo hello"});
+            value["call_id"] = json!("hook-test");
+            value["reason"] = Value::Null;
+        }
         HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
             value["tool_name"] = json!("bash");
             value["call_id"] = json!("hook-test");

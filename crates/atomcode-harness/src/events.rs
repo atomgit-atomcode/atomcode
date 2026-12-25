@@ -9,6 +9,7 @@
 //!     assistant/message (emit)
 //!     for each tool call:
 //!       tools/execute   (waterfall)  gate, repair args, run, transform the result
+//!         approval/requested (emit)  the driver was asked, and the call waits
 //!       tool/result     (emit)
 //!     no tool calls -> stop
 //! turn/end
@@ -451,6 +452,19 @@ plexus_event!(ToolCallChunk, "assistant/tool-chunk", Emit, ToolChunk);
 plexus_event!(AssistantChunk, "assistant/chunk", Emit, Chunk);
 plexus_event!(AssistantMessage, "assistant/message", Emit, Message);
 plexus_event!(ToolResultEvent, "tool/result", Emit, ToolResult);
+
+plexus_event!(
+    /// An approval has been handed to the driver and the turn is waiting on it.
+    ///
+    /// Observation only: nothing a listener does answers the question. Not
+    /// emitted for a call a grant or Auto mode already settled, so hearing it
+    /// means the driver was really asked. The payload is the request the driver
+    /// got, arguments included, exactly as they will run.
+    ApprovalRequested,
+    "approval/requested",
+    Emit,
+    atomcode_capabilities::tools::ApprovalRequest
+);
 
 /// Ephemeral signal from the delegated-write guard, not a persisted fact.
 /// Deliberately carries no paths, tool arguments or raw refusal text.

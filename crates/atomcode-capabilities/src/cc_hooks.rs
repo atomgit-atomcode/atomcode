@@ -39,7 +39,7 @@ use atomcode_kernel::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use atomcode_kernel::request::RequestCtx;
 use atomcode_kernel::tool::{Tool, ToolCall, ToolResult};
 
-use crate::tools::{request_approval_decision, PermissionDecision, APPROVAL_KIND};
+use crate::tools::{request_approval_decision, ApprovalRequest, PermissionDecision, APPROVAL_KIND};
 
 // ───────────────────────────── event + config ─────────────────────────────
 
@@ -54,6 +54,10 @@ pub enum HookEvent {
     /// Fired when a tool call FAILS (`ToolResult.is_error`), so a plugin can tell
     /// "tool succeeded" (`PostToolUse`) apart from "tool failed" (`PostToolUseFailure`).
     PostToolUseFailure,
+    /// The driver was asked to approve a tool call and the turn is waiting. Unlike
+    /// CC's event of the same name it only NOTIFIES: a decision printed by the hook
+    /// is ignored, so a plugin cannot approve a call in the person's place.
+    PermissionRequest,
     SessionStart,
     SessionEnd,
     UserPromptSubmit,
@@ -72,6 +76,7 @@ impl HookEvent {
             "PreToolUse" | "pre_tool_use" => HookEvent::PreToolUse,
             "PostToolUse" | "post_tool_use" => HookEvent::PostToolUse,
             "PostToolUseFailure" | "post_tool_use_failure" => HookEvent::PostToolUseFailure,
+            "PermissionRequest" | "permission_request" => HookEvent::PermissionRequest,
             "SessionStart" | "session_start" => HookEvent::SessionStart,
             "SessionEnd" | "session_end" => HookEvent::SessionEnd,
             "UserPromptSubmit" | "user_prompt_submit" => HookEvent::UserPromptSubmit,
@@ -87,6 +92,7 @@ impl HookEvent {
             HookEvent::PreToolUse => "PreToolUse",
             HookEvent::PostToolUse => "PostToolUse",
             HookEvent::PostToolUseFailure => "PostToolUseFailure",
+            HookEvent::PermissionRequest => "PermissionRequest",
             HookEvent::SessionStart => "SessionStart",
             HookEvent::SessionEnd => "SessionEnd",
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
@@ -100,7 +106,7 @@ impl HookEvent {
 #[derive(Debug, Clone)]
 pub struct HookConfig {
     pub event: HookEvent,
-    /// Tool-name matcher (`PreToolUse`/`PostToolUse`/`PostToolUseFailure`). `None`/`"*"` = all;
+    /// Tool-name matcher (the tool events and `PermissionRequest`). `None`/`"*"` = all;
     /// `"foo_*"` = prefix; otherwise exact.
     pub matcher: Option<String>,
     pub command: String,
@@ -1394,6 +1400,35 @@ impl CCExternalHooks {
         .to_string()
     }
 
+    /// Tell the matching hooks that `request` is waiting for the person's answer.
+    /// Observation only: hooks run concurrently and their output is ignored.
+    pub async fn permission_request(&self, request: &ApprovalRequest) {
+        let matched = self.matching(HookEvent::PermissionRequest, Some(&request.tool));
+        if matched.is_empty() {
+            return;
+        }
+        let tool_input: Value = serde_json::from_str(&request.args)
+            .unwrap_or_else(|_| Value::String(request.args.clone()));
+        let payload = serde_json::json!({
+            "session_id": self.session_id,
+            "transcript_path": self.transcript_path,
+            "hook_event_name": HookEvent::PermissionRequest.cc_name(),
+            "call_id": request.call_id,
+            "tool_name": request.tool,
+            "tool_input": tool_input,
+            // Why this call is being asked about; null when the gate gave no reason.
+            "reason": request.reason,
+            "cwd": self.cwd,
+        })
+        .to_string();
+        futures::future::join_all(
+            matched
+                .iter()
+                .map(|h| run_command_hook(h, &self.cwd, &payload)),
+        )
+        .await;
+    }
+
     /// The PreToolUse fold, with an `ask` left UNRESOLVED for the caller.
     pub async fn pre_tool_gate(&self, call: &mut ToolCall) -> BeforeOutcome {
         let payload = self.pre_tool_payload(call);
@@ -1792,6 +1827,9 @@ mod tests {
             HookEvent::parse("UserPromptSubmit"),
             Some(HookEvent::UserPromptSubmit)
         );
+        for name in ["PermissionRequest", "permission_request"] {
+            assert_eq!(HookEvent::parse(name), Some(HookEvent::PermissionRequest));
+        }
         assert_eq!(HookEvent::parse("Stop"), Some(HookEvent::Stop));
         assert_eq!(HookEvent::parse("stop"), Some(HookEvent::Stop));
         assert_eq!(

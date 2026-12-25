@@ -733,6 +733,18 @@ impl Asker {
         }
     }
 
+    /// Whether Auto mode answers this approval without showing it to anyone.
+    ///
+    /// The coding runtime answers it at its own boundary, by this same rule: a
+    /// request that needs the person's explicit word is shown even in Auto.
+    fn settled_by_mode(&self, payload: &Value) -> bool {
+        payload["requires_explicit_approval"] != true
+            && self
+                .ctx
+                .service::<crate::seams::ModesSvc>()
+                .is_some_and(|modes| modes.auto.load(Ordering::Acquire))
+    }
+
     /// One round-trip. `None` means no answer arrived, which every caller must
     /// read as a refusal — never as consent.
     async fn request(&self, kind: &str, mut payload: Value) -> Option<Value> {
@@ -774,6 +786,9 @@ impl Asker {
             .insert(id, (asker, tx));
         let includes_review = kind == APPROVAL_KIND && crate::exec::add_review_reason(&mut payload);
         let one_time_review = includes_review && payload["requires_explicit_approval"] == true;
+        let announced = (kind == APPROVAL_KIND && !self.settled_by_mode(&payload))
+            .then(|| serde_json::from_value::<ApprovalRequest>(payload.clone()).ok())
+            .flatten();
         let sent = match self.events.lock().expect("events poisoned").as_ref() {
             Some(events) => events.send(AgentEvent::Request {
                 id,
@@ -807,6 +822,14 @@ impl Asker {
             }
         }
         let _outstanding = Outstanding(self, id);
+        // Said once the driver has it, from the asking agent's own context, so
+        // whoever supervises that agent hears it.
+        if let Some(request) = &announced {
+            asking
+                .as_ref()
+                .unwrap_or(&self.ctx)
+                .emit::<crate::events::ApprovalRequested>(request);
+        }
         // Zero is "wait for the answer": a person at the terminal is not auto-denied
         // for stepping away, which is what a host with nobody bounded asks for.
         let wait = async {
@@ -2843,5 +2866,50 @@ mod asking_tests {
         let id = *asker.pending.lock().unwrap().keys().next().unwrap();
         assert!(asker.answer(id, json!("allow")));
         assert_eq!(lead.await.unwrap(), Some(json!("allow")));
+    }
+    /// `approval/requested` is said when a person is really asked: not for an
+    /// approval Auto mode settles, and still for one that needs the person's
+    /// explicit word. Other kinds of question are not approvals.
+    #[tokio::test]
+    async fn an_approval_is_announced_only_when_someone_is_asked() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let modes = crate::seams::Modes::default();
+        let auto = modes.auto.clone();
+        let _modes = ctx
+            .provide::<crate::seams::ModesSvc>(Arc::new(modes))
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = heard.clone();
+        let _listener =
+            ctx.on_emit::<crate::events::ApprovalRequested>(move |request: &ApprovalRequest| {
+                sink.lock().unwrap().push(request.call_id.clone());
+            });
+        let (events, mut driver) = mpsc::unbounded_channel();
+        let asker = Arc::new(Asker::new(ctx.clone(), events, Duration::ZERO));
+        let answering = asker.clone();
+        tokio::spawn(async move {
+            while let Some(event) = driver.recv().await {
+                if let AgentEvent::Request { id, .. } = event {
+                    answering.answer(id, json!({"decision": "allow"}));
+                }
+            }
+        });
+        let ask = |id: &str| json!({"call_id": id, "tool": "bash", "args": "{}"});
+
+        asker.request(APPROVAL_KIND, ask("asked")).await;
+        asker
+            .request(REQUEST_USER_INPUT_KIND, ask("question"))
+            .await;
+        auto.store(true, Ordering::Release);
+        asker.request(APPROVAL_KIND, ask("auto")).await;
+        let mut explicit = ask("explicit");
+        explicit["requires_explicit_approval"] = true.into();
+        asker.request(APPROVAL_KIND, explicit).await;
+
+        assert_eq!(*heard.lock().unwrap(), ["asked", "explicit"]);
     }
 }

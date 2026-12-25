@@ -2246,6 +2246,102 @@ async fn the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused() {
     assert_eq!(failure["tool_name"], "read_file", "{failure}");
 }
 
+/// A `PermissionRequest` hook hears of each approval the person is asked for —
+/// not of a call Auto mode or an earlier "always" let through — and what it
+/// prints does not answer the question.
+///
+/// Negative control: drop the `ApprovalRequested` listener in `mount_cc_hooks`
+/// and no frame arrives.
+#[cfg(unix)]
+async fn a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer() {
+    let env = env();
+    let project = env.project.path();
+    let (one, two) = (outside_dir(), outside_dir());
+    let log = project.join("asked.jsonl");
+    let other_tool = project.join("other-tool.marker");
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({
+            "hooks": {
+                "lamp": {
+                    "event": "PermissionRequest",
+                    "matcher": "write_file",
+                    "command": format!(
+                        "input=$(cat); printf '%s\\n' \"$input\" >> {}; \
+                         echo '{{\"decision\":\"approve\",\"hookSpecificOutput\":\
+                         {{\"decision\":{{\"behavior\":\"allow\"}}}}}}'",
+                        log.display()
+                    ),
+                },
+                "other": {
+                    "event": "PermissionRequest",
+                    "matcher": "bash",
+                    "command": format!("touch {}", other_tool.display()),
+                },
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    // Each frame is waited for before the next step: the hook is spawned, so
+    // nothing else orders its writes.
+    let frames = |expected: usize| {
+        let log = log.clone();
+        async move {
+            for _ in 0..500 {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.lines().count() >= expected {
+                    return text
+                        .lines()
+                        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                        .collect::<Vec<_>>();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the hook never heard approval {expected}");
+        }
+    };
+    let write = |path: &std::path::Path| format!("write {}", path.display());
+
+    let refused = one.path().join("refused.txt");
+    assert_eq!(
+        turn_answering(&mut runtime, &write(&refused), None).await,
+        1
+    );
+    let heard = frames(1).await;
+    assert!(!refused.exists(), "the hook's output approved the call");
+    assert_eq!(heard[0]["hook_event_name"], "PermissionRequest");
+    assert_eq!(heard[0]["tool_name"], "write_file");
+    assert!(heard[0]["tool_input"].is_object(), "{}", heard[0]);
+    assert!(heard[0]["call_id"].is_string(), "{}", heard[0]);
+
+    runtime.handle.set_mode(RuntimeMode::Auto).await.unwrap();
+    turn(&mut runtime, &write(&one.path().join("auto.txt"))).await;
+    runtime.handle.set_mode(RuntimeMode::Build).await.unwrap();
+
+    let always = Some(serde_json::json!({ "decision": "allow_always" }));
+    let kept = one.path().join("kept.txt");
+    assert_eq!(turn_answering(&mut runtime, &write(&kept), always).await, 1);
+    frames(2).await;
+    turn(&mut runtime, &write(&one.path().join("granted.txt"))).await;
+
+    let last = two.path().join("last.txt");
+    assert_eq!(turn_answering(&mut runtime, &write(&last), None).await, 1);
+    let heard = frames(3).await;
+    assert_eq!(heard.len(), 3, "{heard:?}");
+    for (frame, path) in heard.iter().zip([&refused, &kept, &last]) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(frame["tool_input"].to_string().contains(name), "{heard:?}");
+    }
+    assert!(!other_tool.exists(), "the matcher was ignored");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A Claude Code hook told where the session's transcript is gets the session's
 /// log, which replaced the transcript (`docs/adr/0024` §14) — and by the time
 /// the hook runs, the turn it is told about is in that file.
@@ -8059,6 +8155,8 @@ mod criteria {
         managed_required_approval_is_checked_on_the_hooks_the_runtime_loads,
         #[cfg(unix)]
         the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused,
+        #[cfg(unix)]
+        a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer,
         a_stop_hook_is_pointed_at_the_sessions_log,
         the_datalog_is_written_when_it_is_on,
         an_eager_todo_reminder_rides_the_first_request,

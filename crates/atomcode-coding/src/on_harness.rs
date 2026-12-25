@@ -3476,6 +3476,16 @@ pub(crate) fn mount_cc_hooks(
     // to auto-approve the call out from under it. The chain registers it in
     // the same position, ahead of the workspace and approval gates.
     let _ = ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(hooks.clone(), true);
+    let asked = hooks.clone();
+    let _ = ctx.on_emit::<atomcode_harness::events::ApprovalRequested>(
+        move |request: &atomcode_capabilities::tools::ApprovalRequest| {
+            let engine = asked.engine.clone();
+            let request = request.clone();
+            // Spawned: the prompt is already up, and a slow hook must not hold
+            // back the person's answer to it.
+            tokio::spawn(async move { engine.permission_request(&request).await });
+        },
+    );
     let ended = hooks.clone();
     let _ = ctx.on_emit::<atomcode_harness::events::TurnEnd>(
         move |outcome: &atomcode_harness::seams::TurnOutcome| {
