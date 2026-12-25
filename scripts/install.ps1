@@ -131,13 +131,57 @@ attempted_at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 $Dest = Join-Path $Prefix "atomcode.exe"
 $TmpFile = Join-Path $env:TEMP "atomcode-download.exe"
 
+# Try the release's "<asset>.tar.gz" (about a third of the size), leaving the
+# unpacked binary at $OutFile. Returns $false on any failure: the archive is only
+# a smaller way to the same bytes, and not every release publishes one. It is used
+# only when the unpacked binary matches the digest published for the asset.
+function Get-BinaryFromArchive($AssetUrl, $OutFile) {
+    # Windows 10 1803+ ships tar.exe. Named in full: a tar from Git or MSYS that
+    # comes first on PATH reads "C:" as a remote host.
+    $Tar = Join-Path $env:SystemRoot "System32\tar.exe"
+    if (-not (Test-Path $Tar)) { return $false }
+    $Work = Join-Path $env:TEMP ("atomcode-download-" + [guid]::NewGuid().ToString("N"))
+    try {
+        $Digest = $null
+        foreach ($ManifestUrl in @("$RepoBase/$Version/latest.json", $RepoLatestManifest)) {
+            try {
+                $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
+                if ($Published.version -eq $Version) {
+                    $Digest = $Published.binaries."windows-$ArchTag".sha256
+                    if ($Digest) { break }
+                }
+            } catch { }
+        }
+        if (-not $Digest) { return $false }
+
+        $Unpacked = Join-Path $Work "unpacked"
+        New-Item -ItemType Directory -Path $Unpacked -Force | Out-Null
+        $Archive = Join-Path $Work "archive.tar.gz"
+        Invoke-WebRequest -Uri "$AssetUrl.tar.gz" -OutFile $Archive -UseBasicParsing
+        & $Tar -xzf $Archive -C $Unpacked | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $Files = @(Get-ChildItem -Path $Unpacked -File)
+        if ($Files.Count -ne 1) { return $false }
+        if ((Get-FileHash -Path $Files[0].FullName -Algorithm SHA256).Hash -ne $Digest) { return $false }
+        Move-Item -Path $Files[0].FullName -Destination $OutFile -Force
+        return $true
+    } catch {
+        return $false
+    } finally {
+        Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "==> Downloading $BinName"
 Write-Host "    from $Url"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $Url -OutFile $TmpFile -UseBasicParsing
+    if (-not (Get-BinaryFromArchive $Url $TmpFile)) {
+        Write-Host "==> No usable compressed download; fetching the uncompressed binary"
+        Invoke-WebRequest -Uri $Url -OutFile $TmpFile -UseBasicParsing
+    }
 } catch {
     Write-Host "Error: download failed." -ForegroundColor Red
     Write-Host "       $_" -ForegroundColor Red

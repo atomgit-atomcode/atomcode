@@ -132,6 +132,34 @@ else
     exit 1
 fi
 
+# Try the release's `<asset>.tar.gz` (about a third of the size), leaving the
+# unpacked binary in $DEST. Any failure returns non-zero: the archive is only a
+# smaller way to the same bytes, and not every target publishes one. Unpacking to
+# stdout keeps member names, and so their paths, out of it.
+from_archive=""
+download_archive() {
+    from_archive=""
+    command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || return 1
+    $_down "$TMP/archive.tar.gz" "$1.tar.gz" || return 1
+    if tar -xzOf "$TMP/archive.tar.gz" > "$DEST" 2>/dev/null && [ -s "$DEST" ]; then
+        rm -f "$TMP/archive.tar.gz"
+        from_archive=1
+        return 0
+    fi
+    rm -f "$TMP/archive.tar.gz" "$DEST"
+    return 1
+}
+
+# Download the asset at $1 to $DEST: compressed if possible, else as is. Returns
+# the plain download's status, which the Android fallback below reads.
+download_asset() {
+    if download_archive "$1"; then
+        return 0
+    fi
+    echo "==> No usable compressed download; fetching the uncompressed binary"
+    $_down "$DEST" "$1"
+}
+
 # Extract a release tag without introducing a Python/jq dependency. Reject
 # malformed metadata rather than treating it as a download path.
 release_tag() {
@@ -175,10 +203,10 @@ URL="${REPO_BASE}/${VERSION}/${BIN_NAME}"
 echo "==> Downloading $BIN_NAME"
 echo "    from $URL"
 if [ "$os" != "android" ]; then
-    $_down "$DEST" "$URL"
+    download_asset "$URL"
 else
     rc=0
-    $_down "$DEST" "$URL" || rc=$?
+    download_asset "$URL" || rc=$?
     # A missing asset is an HTTP error (curl -f exits 22, wget 8) or an HTML page.
     # Anything else — DNS, timeout, reset — is a failed download, not a reason
     # to install the Linux build this platform was moved off (#1800).
@@ -192,7 +220,7 @@ if [ "$os" = "android" ] && { [ "$rc" -ne 0 ] || head -c 4 "$DEST" | grep -q "<"
     BIN_NAME="atomcode-${VERSION}-${os}-${arch}${ext}"
     URL="${REPO_BASE}/${VERSION}/${BIN_NAME}"
     echo "==> No Android build in ${VERSION}; downloading $BIN_NAME instead"
-    $_down "$DEST" "$URL"
+    download_asset "$URL"
 fi
 
 # Sanity check: must be a real binary, not an HTML 404 page
@@ -234,15 +262,25 @@ if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
     entry=$(printf '%s' "$manifest_flat" | sed -n 's/.*"'"$target_key"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' | head -n 1)
     published_sha=$(printf '%s' "$entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p')
 fi
-actual_sha=""
-if [ -n "$published_sha" ]; then
+digest_dest() {
     # Fed through stdin, not as a filename argument: on MSYS a Windows path with
     # backslashes makes coreutils escape the WHOLE output line with a leading `\`,
     # which would compare against a hash that has one character too many.
     if command -v sha256sum >/dev/null 2>&1; then
-        actual_sha=$(sha256sum < "$DEST" | awk '{print $1}')
+        sha256sum < "$DEST" | awk '{print $1}'
     elif command -v shasum >/dev/null 2>&1; then
-        actual_sha=$(shasum -a 256 < "$DEST" | awk '{print $1}')
+        shasum -a 256 < "$DEST" | awk '{print $1}'
+    fi
+}
+actual_sha=""
+if [ -n "$published_sha" ]; then
+    actual_sha=$(digest_dest)
+    # The digest is the uncompressed asset's. An archive holding anything else was
+    # packed wrong; the asset itself then decides.
+    if [ -n "${from_archive:-}" ] && [ -n "$actual_sha" ] && [ "$actual_sha" != "$published_sha" ]; then
+        echo "==> Compressed download does not match the published digest; fetching the uncompressed binary"
+        $_down "$DEST" "$URL"
+        actual_sha=$(digest_dest)
     fi
 fi
 if [ -n "$published_sha" ] && [ -n "$actual_sha" ]; then

@@ -5,7 +5,8 @@
 //! 2. Detect current platform and pick the matching binary entry.
 //! 3. Verify we can write to `current_exe()`'s directory — if not, fail
 //!    with a precise message telling the user to re-run with `sudo`.
-//! 4. Download the binary to a sibling temp file, streaming progress.
+//! 4. Download the binary to a sibling temp file, streaming progress: from its
+//!    `.tar.gz` when the release has a usable one, else uncompressed.
 //! 5. Verify SHA256 against the manifest. Bail (and delete temp) on
 //!    mismatch — we never touch the live binary until verification
 //!    passes.
@@ -559,6 +560,140 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Put the release asset at `url` in `dest`, verified against the manifest.
+///
+/// Tries `<url>.tar.gz` first, about a third of the size. The manifest describes
+/// the uncompressed asset and the unpacked bytes are held to it, so the archive
+/// needs no digest of its own. Not every target publishes one, and one that is
+/// missing, damaged or holds something else costs only the detour: the
+/// uncompressed asset decides. A timeout is the exception, because the larger
+/// download cannot do better on the same connection.
+async fn download_asset(
+    url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    dest: &Path,
+    progress: &mpsc::UnboundedSender<UpgradeEvent>,
+) -> Result<()> {
+    match download_archive_and_verify(url, expected_sha256, expected_size, dest, progress).await {
+        Ok(()) => return Ok(()),
+        Err(error) if timed_out(&error) => return Err(error),
+        Err(error) => {
+            tracing::info!("compressed download unusable, fetching the binary itself: {error:#}")
+        }
+    }
+    download_and_verify(url, expected_sha256, expected_size, dest, progress).await
+}
+
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_timeout)
+}
+
+/// Download `<url>.tar.gz` and unpack the binary in it to `dest`. The archive
+/// stays in memory, so nothing but `dest` can be left behind.
+async fn download_archive_and_verify(
+    url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    dest: &Path,
+    progress: &mpsc::UnboundedSender<UpgradeEvent>,
+) -> Result<()> {
+    use futures::StreamExt;
+
+    let url = format!("{url}.tar.gz");
+    let client = apply_proxy_policy(reqwest::Client::builder())
+        .timeout(std::time::Duration::from_secs(600))
+        .user_agent(ATOMCODE_USER_AGENT)
+        .build()?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("downloading {url} returned HTTP {}", resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(expected_size);
+    let mut archive = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading response chunk")?;
+        // Bounds the memory: an archive larger than what it holds is not one.
+        if (archive.len() + chunk.len()) as u64 > expected_size {
+            return Err(anyhow!("{url} is larger than the binary it should hold"));
+        }
+        archive.extend_from_slice(&chunk);
+        let _ = progress.send(UpgradeEvent::Downloading {
+            bytes: archive.len() as u64,
+            total,
+        });
+    }
+
+    let _ = progress.send(UpgradeEvent::Verifying);
+    let expected_sha256 = expected_sha256.to_owned();
+    let dest = dest.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let unpacked = unpack_binary(&archive, &expected_sha256, expected_size, &dest);
+        if unpacked.is_err() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        unpacked
+    })
+    .await
+    .context("unpacking the download")?
+}
+
+/// Write the first file in `archive` to `dest` if it is the published binary.
+/// Its name is ignored: published archives do not agree on one.
+fn unpack_binary(
+    archive: &[u8],
+    expected_sha256: &str,
+    expected_size: u64,
+    dest: &Path,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries().context("reading archive")? {
+        let mut entry = entry.context("reading archive")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        // Checked before writing, so a small archive cannot fill the disk.
+        if entry.size() != expected_size {
+            return Err(anyhow!(
+                "archive holds {} bytes, expected {expected_size}",
+                entry.size()
+            ));
+        }
+        let mut file =
+            std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let read = entry.read(&mut buffer).context("unpacking archive")?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            file.write_all(&buffer[..read])
+                .context("writing download to disk")?;
+        }
+        let got = hex_encode(&hasher.finalize());
+        if !got.eq_ignore_ascii_case(expected_sha256) {
+            return Err(anyhow!(
+                "archive checksum mismatch: expected {expected_sha256}, got {got}"
+            ));
+        }
+        return Ok(());
+    }
+    Err(anyhow!("archive holds no file"))
+}
+
 /// Download `url` to `dest`, streaming SHA256 as bytes arrive.
 ///
 /// `progress` fires every chunk with (bytes_so_far, total). Callers
@@ -945,7 +1080,7 @@ pub async fn run_upgrade(
 
     let url = binary_url(&manifest.version, target);
     let download = download_path(&exe);
-    download_and_verify(&url, &entry.sha256, entry.size, &download, &tx).await?;
+    download_asset(&url, &entry.sha256, entry.size, &download, &tx).await?;
 
     let _ = tx.send(UpgradeEvent::Replacing);
     replace_binary(&download, &exe)?;
@@ -1285,7 +1420,7 @@ pub async fn prepare_deferred_upgrade(
 
     let staged_path = staged_binary_path(&manifest.version, target);
     let url = binary_url(&manifest.version, target);
-    download_and_verify(&url, &entry.sha256, entry.size, &staged_path, &tx).await?;
+    download_asset(&url, &entry.sha256, entry.size, &staged_path, &tx).await?;
 
     let pending = PendingUpgrade {
         version: manifest.version.clone(),
@@ -2806,5 +2941,104 @@ mod tests {
             "error should mention HTTP 404, got: {}",
             err
         );
+    }
+
+    // ── download_asset: the compressed asset and its fallback ──────────
+
+    fn tar_gz(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, name, data).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Serve `archive` (404 when `None`) beside the binary, run `download_asset`,
+    /// and return what it wrote with the paths requested, in order.
+    async fn fetch_asset(
+        binary: &[u8],
+        archive: Option<Vec<u8>>,
+    ) -> (Result<Vec<u8>>, Vec<String>) {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/binary"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(binary.to_vec()))
+            .mount(&server)
+            .await;
+        if let Some(archive) = archive {
+            Mock::given(path("/binary.tar.gz"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+                .mount(&server)
+                .await;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("download.bin");
+        let result = download_asset(
+            &format!("{}/binary", server.uri()),
+            &sha256_hex(binary),
+            binary.len() as u64,
+            &dest,
+            &tx,
+        )
+        .await
+        .map(|()| std::fs::read(&dest).unwrap());
+        let requested = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        (result, requested)
+    }
+
+    #[tokio::test]
+    async fn a_compressed_asset_is_used_without_fetching_the_binary() {
+        let binary = vec![0xCD_u8; 200_000];
+        for name in ["atomcode", "atomcode-v9.9.9-linux-x64"] {
+            let (result, requested) = fetch_asset(&binary, Some(tar_gz(name, &binary))).await;
+            assert_eq!(result.unwrap(), binary);
+            assert_eq!(requested, ["/binary.tar.gz"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_archive_falls_back_to_the_binary() {
+        let binary = vec![0xCD_u8; 200_000];
+        let good = tar_gz("atomcode", &binary);
+        let cases = [
+            ("missing", None),
+            ("html", Some(b"<html>not found</html>".to_vec())),
+            ("truncated", Some(good[..good.len() / 2].to_vec())),
+            (
+                "other content",
+                Some(tar_gz("atomcode", &vec![0xAB; 200_000])),
+            ),
+            ("other size", Some(tar_gz("atomcode", b"small"))),
+            ("larger than the binary", Some(vec![0; 200_001])),
+        ];
+        for (case, archive) in cases {
+            let (result, requested) = fetch_asset(&binary, archive).await;
+            assert_eq!(result.unwrap(), binary, "{case}");
+            assert_eq!(requested, ["/binary.tar.gz", "/binary"], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_archive_reports_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("download.bin");
+        let archive = tar_gz("atomcode", &[1; 64]);
+        let error = unpack_binary(&archive, &sha256_hex(&[2; 64]), 64, &dest).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        let error = unpack_binary(&archive, &sha256_hex(&[1; 64]), 65, &dest).unwrap_err();
+        assert!(error.to_string().contains("expected 65"), "{error}");
     }
 }
