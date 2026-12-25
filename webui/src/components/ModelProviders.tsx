@@ -224,7 +224,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     await reload(true);
   }
 
-  useEffect(() => { edited.current = false; }, [panel]);
+  // Before anything can be typed into the form just opened, not a frame later.
+  useLayoutEffect(() => { edited.current = false; }, [panel]);
   /** An edited form is not dropped without asking. */
   const mayLeave = (proceed: () => void) => {
     if (!panel || !edited.current) return true;

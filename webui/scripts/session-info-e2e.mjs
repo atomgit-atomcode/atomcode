@@ -35,13 +35,18 @@ try {
   assert.equal(await composer.isVisible(), false);
   fixture.emit({ type: 'user', text: '页面打开时到达的消息' });
   await page.getByLabel('搜索技能').fill('notes');
-  assert.equal(await page.locator('.capability-row').count(), 1);
+  assert.equal(await page.locator('.skill-row').count(), 1);
+  // In a long list a plugin's skills wait behind its name; a search looks into all.
+  await page.getByLabel('搜索技能').fill('');
+  assert.equal(await page.locator('.skill-row').count(), 2);
+  await page.locator('.skill-group-head').filter({ hasText: 'npu-model-kit' }).click();
+  assert.equal(await page.locator('.skill-row').count(), 14);
   await page.keyboard.press('Escape');
   await page.getByText('页面打开时到达的消息').first().waitFor();
   assert.equal(await composer.inputValue(), '还没发出去的草稿');
   await composer.fill('');
   await page.locator('.sidebar-action').filter({ hasText: '技能' }).click();
-  await page.locator('.capability-row').filter({ hasText: 'review' }).click();
+  await page.locator('.skill-row').filter({ hasText: 'review' }).click();
   await page.waitForFunction(() => document.querySelector('.message-input')?.value === '/review ');
   await composer.fill('');
 

@@ -102,7 +102,10 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     if (path === '/models') return json([model]);
     if (path === '/live/mode') return json({ mode: 'build' });
     if (path === '/live/switch_session') return json({ ok: true, session_id: 's1' });
-    if (path === '/skills') return json([{ name: 'review', description: 'Review the current diff' }, { name: 'release-notes', description: 'Draft release notes' }]);
+    if (path === '/skills') return json([{ name: 'review', description: 'Review the current diff' }, { name: 'release-notes', description: 'Draft release notes' },
+      ...['npu-model-kit', 'docs-writer', 'data-tools'].flatMap((plugin, p) => Array.from({ length: 12 }, (_, i) => ({
+        name: `${plugin}:${['adapt-agent', 'profiling', 'performance-tuning-guide', 'migration'][i % 4]}-${i + 1}`,
+        description: p % 2 ? 'Use when a document has to be written, restructured or checked against a style guide before it is shared.' : '采集训练或推理过程的性能数据，分析算子耗时、调用栈与内存瓶颈，并给出后续调优建议。适用于迁移后的首次验证。' })))]);
     if (path === '/mcp/status') return json({ trusted: true, blocked: [], servers: [{ name: 'filesystem', status: 'connected', tool_count: 6 }, { name: 'issue-tracker', status: 'error', error: '连接 https://mcp.example.com/sse 失败：401 Unauthorized' }] });
     if (path === '/live/mcp/session') return json({ paused: false });
     if (path === '/project/git-branch') return json({ working_dir: '/work/shop-web', branch: 'fix/login-overflow' });

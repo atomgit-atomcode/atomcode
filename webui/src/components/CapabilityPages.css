@@ -13,15 +13,25 @@
 .capability-search { width: 100%; box-sizing: border-box; margin-bottom: 12px; }
 .capability-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
 .capability-row { display: flex; align-items: center; gap: 16px; width: 100%; box-sizing: border-box; padding: 12px 16px; border: 1px solid var(--app-border-subtle); border-radius: var(--corner-radius-medium); background: transparent; color: var(--app-primary-foreground); font: inherit; font-size: .875rem; text-align: left; }
-button.capability-row { cursor: pointer; }
-button.capability-row:hover { background: var(--app-list-hover-background); }
+/* Skills: one line each, under the plugin they come from. */
+.skill-group { border-top: 1px solid var(--app-hairline); }
+.skill-group-head { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 0 8px; border: 0; background: transparent; color: var(--app-primary-foreground); font: inherit; font-size: .875rem; text-align: left; cursor: pointer; }
+.skill-group-head:not(:disabled):hover { background: var(--app-list-hover-background); }
+.skill-group-head:disabled { cursor: default; }
+.skill-group-head svg { flex: none; color: var(--app-caption-foreground); }
+.skill-group-name { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.skill-group-count { color: var(--app-caption-foreground); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.skill-list { list-style: none; margin: 0 0 12px; padding: 0; }
+.skill-row { display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); align-items: baseline; gap: 16px; width: 100%; padding: 8px 8px 8px 30px; border: 0; border-radius: var(--corner-radius-small); background: transparent; color: var(--app-primary-foreground); font: inherit; font-size: .8125rem; text-align: left; cursor: pointer; }
+.skill-row:hover { background: var(--app-list-hover-background); }
+.skill-name { overflow-wrap: anywhere; }
+.skill-desc { overflow: hidden; color: var(--app-secondary-foreground); text-overflow: ellipsis; white-space: nowrap; }
 .capability-main { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .capability-name { font-weight: 500; overflow-wrap: anywhere; }
 .capability-name code { font-family: var(--app-monospace-font-family); font-size: .8125rem; font-weight: 400; }
 .capability-desc { color: var(--app-secondary-foreground); font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
-button .capability-desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .capability-error { color: var(--app-error-foreground); font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
-.capability-use, .capability-state { flex: none; color: var(--app-secondary-foreground); font-size: .8125rem; }
+.capability-state { flex: none; color: var(--app-secondary-foreground); font-size: .8125rem; }
 .capability-state { display: flex; align-items: center; gap: 6px; }
 .capability-count { color: var(--app-caption-foreground); margin-left: 6px; }
 .capability-empty { margin: 24px 0; color: var(--app-secondary-foreground); font-size: .875rem; }
@@ -32,4 +42,7 @@ button .capability-desc { display: -webkit-box; -webkit-box-orient: vertical; -w
   .capability-body { padding: 60px 16px 32px; }
   .capability-close { width: 36px; height: 36px; top: 6px; right: 8px; }
   .capability-row { flex-wrap: wrap; gap: 8px 16px; }
+  /* No tooltip on a phone: the description gets two lines of its own. */
+  .skill-row { grid-template-columns: minmax(0, 1fr); gap: 2px; padding-block: 10px; }
+  .skill-desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
 }

@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { McpState } from '../mcp';
 import { refreshSkills, useSkills } from '../skills';
 import { useT } from '../settings';
-import { matchSkills } from '../lib/skillSearch';
-import { CloseIcon } from './icons';
+import { groupSkills, matchSkills } from '../lib/skillSearch';
+import { ChevronDown, ChevronRight, CloseIcon } from './icons';
 import { Notice } from './Notice';
 import './CapabilityPages.css';
 
@@ -34,7 +34,12 @@ export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void
   const t = useT();
   const { items, loading, failed, error } = useSkills(true);
   const [query, setQuery] = useState('');
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const shown = matchSkills(items ?? [], query);
+  const searching = query.trim() !== '';
+  const groups = groupSkills(shown);
+  // In a long list plugins start closed; a short one is simply shown.
+  const long = (items?.length ?? 0) > 30;
   return <CapabilityPage title={t('sidebar.skills')} intro={t('skills.intro')} onClose={onClose}>
     {(items?.length ?? 0) > 0 && <input class="menu-input capability-search" type="search" value={query}
       placeholder={t('skills.search')} aria-label={t('skills.search')} onInput={event => setQuery(event.currentTarget.value)} />}
@@ -44,17 +49,26 @@ export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void
     {loading && !items && <p class="capability-empty" role="status">{t('sidebar.skillsLoading')}</p>}
     {!loading && !failed && items?.length === 0 && <p class="capability-empty">{t('sidebar.skillsEmpty')}</p>}
     {(items?.length ?? 0) > 0 && shown.length === 0 && <p class="capability-empty">{t('skills.noMatch')}</p>}
-    <ul class="capability-list">
-      {shown.map(skill => <li key={skill.name}>
-        <button type="button" class="capability-row" onClick={() => onPick(skill.name)}>
-          <span class="capability-main">
-            <span class="capability-name">{skill.display_name && <>{skill.display_name} </>}<code>/{skill.name}</code></span>
-            {skill.description && <span class="capability-desc">{skill.description}</span>}
-          </span>
-          <span class="capability-use">{t('skills.use')}</span>
+    {groups.map(group => {
+      const label = group.plugin || t('skills.standalone');
+      const open = searching || groups.length === 1 || (toggled[group.plugin] ?? (!long || !group.plugin));
+      return <section key={group.plugin} class="skill-group" aria-label={label}>
+        <button type="button" class="skill-group-head" aria-expanded={open} disabled={searching || groups.length === 1}
+          onClick={() => setToggled(old => ({ ...old, [group.plugin]: !open }))}>
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <span class="skill-group-name">{label}</span>
+          <span class="skill-group-count">{group.skills.length}</span>
         </button>
-      </li>)}
-    </ul>
+        {open && <ul class="skill-list">
+          {group.skills.map(({ skill, short }) => <li key={skill.name}>
+            <button type="button" class="skill-row" title={`/${skill.name}\n${skill.description}`} onClick={() => onPick(skill.name)}>
+              <span class="skill-name">{skill.display_name || short}</span>
+              <span class="skill-desc">{skill.description}</span>
+            </button>
+          </li>)}
+        </ul>}
+      </section>;
+    })}
   </CapabilityPage>;
 }
 
