@@ -2533,7 +2533,10 @@ export async function setMarketBase(base: string): Promise<{ success: boolean; e
 
 // User-driven workspace pane. These calls never invoke an agent.
 export async function workbenchRequest<T>(path: string, body?: unknown, method?: string): Promise<T> {
-  const response = await apiFetch('/workbench/' + path, {
+  const url = '/workbench/' + path;
+  // Terminal polling has its own lifecycle. Never replay edits, Git actions or terminal input.
+  const read = body === undefined && (!method || method === 'GET') && !path.startsWith('terminals/');
+  const response = read ? await startupRead(url, { headers: authHeaders() }) : await apiFetch(url, {
     method: method || (body === undefined ? 'GET' : 'POST'),
     headers: { ...authHeaders(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -2542,7 +2545,7 @@ export async function workbenchRequest<T>(path: string, body?: unknown, method?:
   return readJson<T>(response);
 }
 export async function workbenchPreview(session: string, path: string, signal?: AbortSignal): Promise<Blob> {
-  const response = await apiFetch('/workbench/preview?' + new URLSearchParams({ session_id: session, path }), { headers: authHeaders(), signal });
+  const response = await startupRead('/workbench/preview?' + new URLSearchParams({ session_id: session, path }), { headers: authHeaders(), signal });
   if (!response.ok) throw await failure(response);
   return response.blob();
 }
