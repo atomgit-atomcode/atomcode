@@ -52,8 +52,10 @@ pub const ERASE_LINE: &str = "\x1b[K";
 /// next prompt. With it the terminal wraps the text in markers and it arrives
 /// as one event, which is what `Input::Paste` was always written for.
 ///
-/// DECSCUSR selects a blinking bar for the composer. The terminal handles
-/// blinking between frames, and leaving the UI resets the cursor style.
+/// DECSCUSR selects a blinking bar for the composer in this template. On
+/// HarmonyOS HiShell, which draws `5 q` with an invisible cursor, the runtime
+/// helpers [`enter`] and [`transcript_back`] switch it to a steady block `2 q`.
+/// Leaving the UI resets the cursor style.
 ///
 /// The keyboard protocol is not in here: it is [`KEYS_ON`], asked for only
 /// where the input reader can read what it turns on
@@ -111,19 +113,39 @@ pub const ALT_SCROLL_OFF: &str = "\x1b[?1007l";
 /// [`ENTER`] as this launch writes it: without the modes `ATOMCODE_TERM_SKIP`
 /// names (see [`without_modes`]).
 pub fn enter() -> String {
-    with_alternate_scroll(
-        without_modes(ENTER, skipped_modes()),
-        alternate_scroll_enabled(),
+    composer_cursor_for(
+        with_alternate_scroll(
+            without_modes(ENTER, skipped_modes()),
+            alternate_scroll_enabled(),
+        ),
+        cfg!(target_env = "ohos"),
     )
 }
 
 /// [`TRANSCRIPT_BACK`] as this launch writes it — the same modes left out, or
 /// coming back from `/raw` would put back what the launch left off.
 pub fn transcript_back() -> String {
-    with_alternate_scroll(
-        without_modes(TRANSCRIPT_BACK, skipped_modes()),
-        alternate_scroll_enabled(),
+    composer_cursor_for(
+        with_alternate_scroll(
+            without_modes(TRANSCRIPT_BACK, skipped_modes()),
+            alternate_scroll_enabled(),
+        ),
+        cfg!(target_env = "ohos"),
     )
+}
+
+/// HarmonyOS HiShell draws `\x1b[5 q` (blinking bar) with an invisible cursor,
+/// while `\x1b[2 q` (steady block) and `\x1b[0 q` (default) are both visible
+/// and arrow keys still arrive as `CSI D`/`CSI C` (measured on HarmonyOS PC
+/// HiShell, 2026-12-23). Use a steady block while this screen owns the cursor
+/// there; `LEAVE`/`TRANSCRIPT_OUT` still hand `0 q` back to the shell. The
+/// `ENTER`/`TRANSCRIPT_BACK` templates themselves stay platform-neutral.
+fn composer_cursor_for(seq: String, ohos: bool) -> String {
+    if ohos {
+        seq.replace("\x1b[5 q", "\x1b[2 q")
+    } else {
+        seq
+    }
 }
 
 /// Leave the retained screen for `/raw`. Turn alternate-scroll off first or a
@@ -1472,6 +1494,37 @@ mod tests {
             text.contains("hello") && text.ends_with("\x1b[0m\r\n"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn harmonyos_composer_uses_a_visible_steady_block_cursor() {
+        let ohos_enter = composer_cursor_for(ENTER.to_string(), true);
+        assert!(ohos_enter.contains("\x1b[2 q") && !ohos_enter.contains("\x1b[5 q"));
+        assert!(ohos_enter.contains("?25l") && ohos_enter.contains("?1049h"));
+
+        let ohos_back = composer_cursor_for(TRANSCRIPT_BACK.to_string(), true);
+        assert!(ohos_back.contains("\x1b[2 q") && !ohos_back.contains("\x1b[5 q"));
+
+        // Non-HarmonyOS keeps the blinking bar cursor; shell gets `0 q` back on exit.
+        assert_eq!(composer_cursor_for(ENTER.to_string(), false), ENTER);
+        assert_eq!(
+            composer_cursor_for(TRANSCRIPT_BACK.to_string(), false),
+            TRANSCRIPT_BACK
+        );
+        assert!(LEAVE.contains("\x1b[0 q") && TRANSCRIPT_OUT.contains("\x1b[0 q"));
+
+        // Pin the public entry wiring (`cfg!(target_env = "ohos")`), not just the
+        // private helper, so a dropped wrapper in either entry fails this test.
+        for seq in [enter(), transcript_back()] {
+            if cfg!(target_env = "ohos") {
+                assert!(
+                    seq.contains("\x1b[2 q") && !seq.contains("\x1b[5 q"),
+                    "{seq:?}"
+                );
+            } else {
+                assert!(seq.contains("\x1b[5 q"), "{seq:?}");
+            }
+        }
     }
 
     #[test]
