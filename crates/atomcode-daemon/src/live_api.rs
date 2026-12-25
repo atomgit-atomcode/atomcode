@@ -4482,6 +4482,7 @@ mod tests {
             source_seq: None,
             turn_id: None,
             task_spec_pinned: false,
+            reasoning: None,
             role: "user".into(),
             content: "识别一下".into(),
             synthetic: false,

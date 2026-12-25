@@ -1,42 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  appendReasoningEvent,
-  currentRoundStart,
+  createRoundTracker,
   lateReasoningFlags,
   reasoningRounds,
 } from '../../src/chat/streamBuffer';
 
 const event = (type: string, data: Record<string, unknown> = {}) => ({ type, data });
 
-test('normal reasoning appends at the tail and is not late', () => {
-  const buffer = [
-    event('userMessage', { text: 'hi' }),
-    event('toolResult', { id: 't0' }),
-  ];
-  const placed = appendReasoningEvent(buffer, (content) => event('reasoning', { content }), '思考');
-  assert.equal(placed.late, false);
-  assert.deepEqual(placed.buffer[placed.buffer.length - 1], event('reasoning', { content: '思考' }));
+test('streaming and replay agree across a tool boundary', () => {
+  const events = ['userMessage', 'reasoning', 'text', 'reasoning', 'toolResult', 'reasoning'].map(t => event(t));
+  const track = createRoundTracker();
+  const flags = events.map(e => track(e).late);
+  assert.deepEqual(flags, [false, false, false, true, false, false]);
+  assert.deepEqual(lateReasoningFlags(events), flags);
 });
 
-test('reasoning after visible output in the same round is flagged late', () => {
-  const buffer = [
-    event('userMessage', { text: 'hi' }),
-    event('reasoning', { content: '先想' }),
-    event('text', { content: '最终回答' }),
+test('text-first and tool-only rounds keep their slots, even without reasoning', () => {
+  const events = [
+    event('reasoning', { content: 'first' }), event('toolStart'), event('toolResult'),
+    event('toolStart'), event('toolResult'), event('text'),
   ];
-  const placed = appendReasoningEvent(buffer, (content) => event('reasoning', { content }), '迟到');
-  assert.equal(placed.late, true);
-  assert.equal(placed.buffer.length, buffer.length + 1);
+  assert.deepEqual(reasoningRounds(events), [['first'], [], []]);
+  events.push(event('reasoning', { content: 'late' }));
+  assert.deepEqual(reasoningRounds(events), [['first'], [], ['late']]);
+});
 
-  // After a tool result the round resets, so next-round reasoning is normal.
-  const nextRound = appendReasoningEvent(
-    [...placed.buffer, event('toolResult', { id: 't1' })],
-    (content) => event('reasoning', { content }),
-    '下一轮思考',
-  );
-  assert.equal(nextRound.late, false);
-  assert.equal(currentRoundStart(nextRound.buffer), nextRound.buffer.length - 1);
+test('multiple results of a single batch do not create extra rounds', () => {
+  const events = [
+    event('toolBatchStart', { calls: [{ id: 'a' }, { id: 'b' }] }),
+    event('toolStart', { id: 'a' }), event('toolResult', { id: 'a' }),
+    event('toolStart', { id: 'b' }), event('toolProgress', { id: 'b' }), event('toolResult', { id: 'b' }),
+    event('reasoning', { content: 'next' }), event('text'),
+  ];
+  assert.deepEqual(reasoningRounds(events), [[], ['next']]);
+  assert.equal(lateReasoningFlags(events)[6], false);
 });
 
 test('reasoning rounds keep late reasoning with the round that produced it', () => {

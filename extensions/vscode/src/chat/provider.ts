@@ -22,7 +22,7 @@ import {
 import { getQuickActionPrompt } from './quickActions';
 import { isBinaryBuffer, savePastedAttachment } from './attachments';
 import { matchClipboardPaths, readClipboardFilePaths } from './clipboardFiles';
-import { appendReasoningEvent, lateReasoningFlags, reasoningRounds } from './streamBuffer';
+import { createRoundTracker, lateReasoningFlags, reasoningRounds } from './streamBuffer';
 import {
   ApprovalMode,
   ApprovalModeState,
@@ -1522,6 +1522,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         : undefined;
     };
 
+    const track = createRoundTracker();
+    const record = (runtime: SessionRuntime, event: SessionRuntime['eventBuffer'][number]) => {
+      runtime.eventBuffer.push(event);
+      return track(event);
+    };
     rt.abortController = this._client.streamChat(request, {
       onRuntimeInfo: (provider, model) => {
         if (!runtimeForStream()) return;
@@ -1538,46 +1543,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       onText: (content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'text', data: { content } });
+        record(srt, { type: 'text', data: { content } });
         this._postStreamEventIfReady(streamSessionId, { type: 'text', content });
       },
       onReasoning: (content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        const placed = appendReasoningEvent(
-          srt.eventBuffer,
-          (chunk) => ({ type: 'reasoning' as const, data: { content: chunk } }),
-          content,
-        );
-        srt.eventBuffer = placed.buffer;
+        const { late } = record(srt, { type: 'reasoning', data: { content } });
         // Late reasoning after visible output is kept for history restoration
         // but never posted live behind the answer (old daemon defense).
-        if (!placed.late) {
+        if (!late) {
           this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
         }
       },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolBatchStart' as const, data: { calls } });
+        record(srt, { type: 'toolBatchStart' as const, data: { calls } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolBatchStart', calls });
       },
       onToolStart: (id, name, args) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolStart', data: { id, name, args } });
+        record(srt, { type: 'toolStart', data: { id, name, args } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolStart', id, name, args });
       },
       onToolProgress: (id, progress) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolProgress', data: { id, progress } });
+        record(srt, { type: 'toolProgress', data: { id, progress } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolProgress', id, progress });
       },
       onToolResult: (id, name, output, success, durationMs) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolResult', data: { id, name, output, success, durationMs } });
+        record(srt, { type: 'toolResult', data: { id, name, output, success, durationMs } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolResult', id, name, output, success, durationMs });
       },
       onPermissionRequest: (request) => {
@@ -1592,13 +1592,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           args: request.args,
           isDestructive: isDestructivePermissionTool(request.toolName),
         };
-        srt.eventBuffer.push({ type: 'permissionRequest', data: msg });
+        record(srt, { type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });
       },
       onPermissionResolved: (id, approvalId) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'permissionResolved', data: { id, approvalId } });
+        record(srt, { type: 'permissionResolved', data: { id, approvalId } });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionResolved', id, approvalId });
       },
       onUserInputRequest: (request) => {
@@ -1609,55 +1609,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           requestId: request.requestId,
           payload: request.payload,
         };
-        srt.eventBuffer.push({ type: 'userInputRequest', data: msg });
+        record(srt, { type: 'userInputRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'userInputRequest', ...msg });
       },
       onUserInputResolved: (requestId) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'userInputResolved', data: { requestId } });
+        record(srt, { type: 'userInputResolved', data: { requestId } });
         this._postStreamEventIfReady(streamSessionId, { type: 'userInputResolved', requestId });
       },
       onTokens: (prompt, completion, total) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'tokens', data: { prompt, completion, total } });
+        record(srt, { type: 'tokens', data: { prompt, completion, total } });
         this._postStreamEventIfReady(streamSessionId, { type: 'tokens', prompt, completion, total });
       },
       onArtifactStart: (id, artifactType, language, title) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactStart', data: { id, artifactType, language, title } });
+        record(srt, { type: 'artifactStart', data: { id, artifactType, language, title } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactStart', id, artifactType, language, title });
       },
       onArtifactContent: (id, content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactContent', data: { id, content } });
+        record(srt, { type: 'artifactContent', data: { id, content } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactContent', id, content });
       },
       onArtifactEnd: (id) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactEnd', data: { id } });
+        record(srt, { type: 'artifactEnd', data: { id } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactEnd', id });
       },
       onWarning: (message) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'warning', data: { message } });
+        record(srt, { type: 'warning', data: { message } });
         this._postStreamEventIfReady(streamSessionId, { type: 'warning', message });
       },
       onPersistenceWarning: (message) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'persistenceWarning', data: { message } });
+        record(srt, { type: 'persistenceWarning', data: { message } });
         this._postStreamEventIfReady(streamSessionId, { type: 'persistenceWarning', message });
       },
       onRateLimited: (event) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'rateLimited', data: event });
+        record(srt, { type: 'rateLimited', data: event });
         this._postStreamEventIfReady(streamSessionId, {
           type: 'rateLimited',
           message: event.message,
@@ -2030,16 +2030,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
       }
       rt.messages = messages;
-      // Reasoning and structured-question events never become part of the
-      // persisted history the daemon returns, so a plain reload would wipe
-      // those blocks. Reasoning placement is computed from the buffer and
-      // delivered inside the reload payload: replaying it as live events
-      // would append to the tail of the last message (after the answer) and
-      // re-mark the stream as active after the turn already ended.
-      // Reasoning is delivered inside the reload payload below, so it must not
-      // stay in the buffer: a later panel re-init replays the buffer through
-      // the live path, which would rebuild the reasoning as a NEW trailing
-      // message after the answer instead of placing it with its round.
+      // Keep structured questions for replay. Older daemons supply reasoning
+      // only via the stream, so retain its placements for subsequent reloads.
       const fullBuffer = rt.eventBuffer;
       const unpersisted = fullBuffer.filter((evt) =>
         evt.type === 'userInputRequest'
@@ -2058,22 +2050,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (rounds.length === assistantIndexes.length) {
         rounds.forEach((chunks, i) => {
           const content = chunks.join('');
-          if (content) restoredReasoning.push({ index: assistantIndexes[i], content });
+          const index = assistantIndexes[i];
+          if (content && messages[index].reasoning == null) restoredReasoning.push({ index, content });
         });
-      } else if (assistantIndexes.length > 0) {
-        // The persisted segmentation differs from the stream's rounds; the
-        // last assistant message owns all buffered reasoning.
-        const content = rounds.flat().join('');
-        if (content) restoredReasoning.push({ index: assistantIndexes[assistantIndexes.length - 1], content });
       }
-      // Reasoning is never persisted, so accumulate placements across turns:
-      // a reload after a later turn must keep earlier turns' reasoning blocks.
-      // Entries carry a fingerprint of the assistant message they belong to;
-      // compacted history can shift under index keys after compaction.
+      // If compaction changed segmentation, never guess which answer owns
+      // the buffered reasoning. Native history already carries its own text.
       const mergedRestores = new Map<number, { content: string; anchor: string }>();
       for (const entry of rt.reasoningRestores ?? []) {
         const message = messages[entry.index];
-        if (!message || message.role !== 'assistant') continue;
+        if (!message || message.role !== 'assistant' || message.reasoning != null) continue;
         if (reasoningAnchor(message) !== entry.anchor) continue;
         mergedRestores.set(entry.index, { content: entry.content, anchor: entry.anchor });
       }

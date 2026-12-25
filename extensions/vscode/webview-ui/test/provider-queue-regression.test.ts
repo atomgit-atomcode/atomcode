@@ -62,6 +62,37 @@ const { chatReducer, initialState } = require('../../webview-ui/src/state/reduce
 
 (Module as unknown as { _load: typeof Module['_load'] })._load = originalLoad;
 
+async function testReasoningAfterHistoryRefresh() {
+  const messages = [
+    { role: 'user', content: 'task' },
+    { role: 'assistant', content: 'checking' },
+    { role: 'tool', content: 'ok' },
+    { role: 'assistant', content: 'answer' },
+  ];
+  const provider: any = new ChatViewProvider({ fsPath: '/extension' } as never, {
+    getSession: async () => ({ messages }),
+  } as never);
+  const runtime = provider._getRuntime('s');
+  runtime.projectHash = 'p';
+  runtime.streamGeneration = 1;
+  const refresh = async () => {
+    runtime.eventBuffer = [
+      { type: 'userMessage', data: { text: 'task' } },
+      { type: 'reasoning', data: { content: 'first' } },
+      { type: 'toolStart', data: { id: 't' } },
+      { type: 'toolResult', data: { id: 't' } },
+      { type: 'text', data: { content: 'answer' } },
+    ];
+    await provider._reloadFinishedSessionHistory('s', 1);
+    return runtime.reasoningRestores.map(({ index, content }: any) => [index, content]);
+  };
+  assert.deepEqual(await refresh(), [[1, 'first']]);
+  Object.assign(messages[1], { reasoning: 'first + late' });
+  assert.deepEqual(await refresh(), [], 'native history supersedes stale stream cache');
+  messages.splice(1, 2);
+  assert.deepEqual(await refresh(), [], 'do not attach the first thought to the answer after compaction');
+}
+
 async function testLocalCommandHistoryRaceDoesNotDuplicateCachedTranscript() {
   for (const timing of ['before-save', 'after-save', 'after-refresh']) {
     let resolveHistory!: (detail: { messages: unknown[] }) => void;
@@ -2957,6 +2988,7 @@ Promise.resolve()
   .then(testGenerationStartedRoutesToTheRequestedSession)
   .then(testUnboundReadyPanelGetsAnOwnedSessionBeforeItsFirstTurn)
   .then(testExistingPanelSessionIsNeverReplacedJustBecauseRuntimeWasCold)
+  .then(testReasoningAfterHistoryRefresh)
   .then(testSecondReadyStillRestoresCompleteHistory)
   .then(testLateHistoryRefreshDoesNotRecreateADisposedPanelBinding)
   .then(testReadyDoesNotPublishHistoryCapturedFromAnOlderGeneration)

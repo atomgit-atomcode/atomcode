@@ -284,6 +284,7 @@ export interface SessionDetail {
 }
 
 export interface MessageInfo {
+  reasoning?: string;
   role: string;
   content: string;
   synthetic?: boolean;

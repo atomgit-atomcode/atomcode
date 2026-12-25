@@ -458,7 +458,7 @@ export class DaemonClient {
   }
 
   getSession(projectHash: string, id: string): Promise<SessionDetail> {
-    return this.get<SessionDetail>(`/projects/${projectHash}/sessions/${id}`);
+    return this.get<SessionDetail>(`/projects/${projectHash}/sessions/${id}?include_reasoning=true`);
   }
 
   createSession(name?: string, workingDir?: string): Promise<CreateSessionResponse> {

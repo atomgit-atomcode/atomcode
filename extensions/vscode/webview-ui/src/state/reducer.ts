@@ -1283,10 +1283,11 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
             ? [{ media_type: 'image/png', data: '', missing: true }]
             : undefined;
 
-        const restored = role === 'assistant'
-          ? action.restoredReasoning?.find((r) => r.index === rawIndex)
-          : undefined;
-        const restoredReasoningContent = restored?.content ?? '';
+        // Native projection includes late reasoning the live stream suppressed.
+        // Only older daemons need the extension's buffered placement.
+        const restoredReasoningContent = role === 'assistant'
+          ? m.reasoning ?? action.restoredReasoning?.find((r) => r.index === rawIndex)?.content ?? ''
+          : '';
         const candidate = priorMessages[messages.length];
         const messageId = canReuseId(candidate, role, displayText, toolCalls, restoredReasoningContent)
           ? candidate.id
@@ -1306,17 +1307,10 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           timestamp: Date.now(),
         };
         const built = { ...message, blocks: role === 'assistant' ? blocksFromLegacyMessage(message) : undefined };
-        // Reasoning is not part of the persisted history; the reload payload
-        // carries it keyed by raw message index. It is inserted before the
-        // first answer content — thinking precedes what it produced.
-        if (restored?.content && built.blocks) {
-          const at = built.blocks.findIndex((b) => b.type !== 'reasoning');
-          const insertAt = at < 0 ? built.blocks.length : at;
-          built.blocks = [
-            ...built.blocks.slice(0, insertAt),
-            { id: `${built.id}-restored-reasoning`, round: 0, type: 'reasoning' as const, content: restored.content },
-            ...built.blocks.slice(insertAt),
-          ];
+        if (restoredReasoningContent && built.blocks) {
+          built.blocks.unshift({
+            id: `${built.id}-restored-reasoning`, round: 0, type: 'reasoning', content: restoredReasoningContent,
+          });
         }
         messages.push(built);
       }

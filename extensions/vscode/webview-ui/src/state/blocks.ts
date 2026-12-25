@@ -55,46 +55,26 @@ export function openRound(blocks: MessageBlock[], kind: 'tool' | 'content'): num
  * an earlier round.
  */
 export function normalizeReasoningOrder(blocks: MessageBlock[], messageId: string): MessageBlock[] {
-  let result = [...blocks];
-  while (result.length > 0 && result[result.length - 1].type === 'reasoning') {
-    const trailing = result[result.length - 1];
-    const rounds = blockRounds(result);
-    const round = rounds[rounds.length - 1];
-    result = result.slice(0, -1);
-    const remainingRounds = blockRounds(result);
-    let firstVisible = -1;
-    let existingReasoning = -1;
-    for (let i = 0; i < result.length; i += 1) {
-      if (remainingRounds[i] !== round) continue;
-      if (result[i].type === 'reasoning') {
-        if (existingReasoning < 0) existingReasoning = i;
-      } else if (firstVisible < 0) {
-        firstVisible = i;
-      }
-    }
-    if (firstVisible < 0) {
-      // The message ends mid-think (no visible content in this round yet):
-      // the trailing reasoning block is already in its proper place.
-      result = [...result, { ...trailing, round }];
-      break;
-    }
-    if (existingReasoning >= 0 && existingReasoning < firstVisible) {
-      result = result.map((block, index) => index === existingReasoning
-        ? { ...block, type: 'reasoning' as const, content: (block as { content: string }).content + trailing.content }
-        : block);
-      continue;
-    }
-    result = [
-      ...result.slice(0, firstVisible),
-      {
-        id: trailing.id || `${messageId}-reasoning-${result.length}`,
-        round,
-        type: 'reasoning' as const,
-        content: trailing.content,
-      },
-      ...result.slice(firstVisible),
-    ];
-  }
+  // Read in arrival order. Popping the tail one chunk at a time reverses
+  // consecutive late chunks (and repeatedly scans the entire message).
+  const rounds = blockRounds(blocks);
+  const first = new Map<number, number>();
+  const reasoning = new Map<number, Extract<MessageBlock, { type: 'reasoning' }>>();
+  blocks.forEach((block, i) => {
+    const round = rounds[i];
+    if (!first.has(round)) first.set(round, i);
+    if (block.type !== 'reasoning') return;
+    const prior = reasoning.get(round);
+    if (prior) prior.content += block.content;
+    else reasoning.set(round, { ...block, round, id: block.id || `${messageId}-reasoning-${i}` });
+  });
+  const result: MessageBlock[] = [];
+  blocks.forEach((block, i) => {
+    const round = rounds[i];
+    const thought = reasoning.get(round);
+    if (thought && first.get(round) === i) result.push(thought);
+    if (block.type !== 'reasoning') result.push(block);
+  });
   return result;
 }
 

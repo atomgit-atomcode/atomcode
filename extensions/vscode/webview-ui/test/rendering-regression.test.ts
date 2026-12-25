@@ -1,3 +1,4 @@
+import { normalizeReasoningOrder } from '../src/state/blocks';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1563,3 +1564,28 @@ function testMidThinkTurnEndsWithoutReorderingReasoning() {
   assert.equal(message.blocks?.[0].type === 'reasoning' ? message.blocks[0].content : undefined, '只想到一半');
 }
 testMidThinkTurnEndsWithoutReorderingReasoning();
+
+function testConsecutiveLateReasoningKeepsArrivalOrder() {
+  const blocks = normalizeReasoningOrder([
+    { id: 'r0', round: 0, type: 'reasoning', content: 'before' },
+    { id: 'answer', round: 0, type: 'text', content: 'answer' },
+    { id: 'a', round: 0, type: 'reasoning', content: 'A' },
+    { id: 'b', round: 0, type: 'reasoning', content: 'B' },
+    { id: 'next', round: 1, type: 'reasoning', content: 'next' },
+  ], 'm');
+  assert.deepEqual(blocks.map(b => 'content' in b && b.content), ['beforeAB', 'answer', 'next']);
+}
+testConsecutiveLateReasoningKeepsArrivalOrder();
+
+function testNativeReasoningWinsOverPartialStream() {
+  const state = chatReducer(initialState, {
+    type: 'LOAD_SESSION_MESSAGES',
+    messages: [
+      { role: 'user', content: 'task' },
+      { role: 'assistant', content: 'answer', reasoning: 'early + late' },
+    ],
+    restoredReasoning: [{ index: 1, content: 'early' }],
+  });
+  assert.deepEqual(state.messages[1].blocks?.map(b => 'content' in b && b.content), ['early + late', 'answer']);
+}
+testNativeReasoningWinsOverPartialStream();

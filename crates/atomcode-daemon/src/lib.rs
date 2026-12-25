@@ -1172,6 +1172,9 @@ pub struct MessageInfo {
     pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_spec_pinned: bool,
+    /// Opt-in full history only. Never include provider signatures or signed blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub role: String,
     pub content: String,
     /// True when a `Role::User` message was injected by the agent/runtime rather
@@ -1320,6 +1323,7 @@ impl MessageInfo {
             source_seq: None,
             turn_id: None,
             task_spec_pinned: false,
+            reasoning: None,
             role: role.into(),
             content,
             synthetic: msg.synthetic,
@@ -3388,6 +3392,8 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
 #[derive(Default, serde::Deserialize)]
 struct DisplayHistoryQuery {
     #[serde(default)]
+    include_reasoning: bool,
+    #[serde(default)]
     recent: bool,
     before: Option<String>,
 }
@@ -3409,6 +3415,7 @@ async fn get_session_detail(
                 &session,
                 &turn_timestamps,
                 Some(&storage),
+                query.include_reasoning && !query.recent && query.before.is_none(),
             ) {
                 Ok(messages) => messages,
                 Err(error) => {
@@ -4035,13 +4042,14 @@ fn live_session_messages_for_display(
     if !display_history::matches_snapshot(live, &session.snapshot) {
         return Ok(None);
     }
-    merge_catalog_session_messages_for_display(session, timestamps, Some(storage)).map(Some)
+    merge_catalog_session_messages_for_display(session, timestamps, Some(storage), false).map(Some)
 }
 
 fn merge_catalog_session_messages_for_display(
     session: &crate::legacy_convert::CatalogSessionView,
     turn_timestamps: &TurnTimestamps,
     storage: Option<&NativeSessionManager>,
+    include_reasoning: bool,
 ) -> anyhow::Result<Vec<MessageInfo>> {
     use atomcode_capabilities::session::{DisplayAnchor, PresentationRole};
 
@@ -4095,6 +4103,7 @@ fn merge_catalog_session_messages_for_display(
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: match entry.role {
                     PresentationRole::User => "user",
                     PresentationRole::Assistant => "assistant",
@@ -4134,6 +4143,12 @@ fn merge_catalog_session_messages_for_display(
                 && atomcode_capabilities::reminder::is_system_reminder(&message.text));
         if !hidden_internal {
             let mut info = MessageInfo::from_kernel(message);
+            if include_reasoning
+                && message.role == atomcode_kernel::message::Role::Assistant
+                && message.internal_origin.is_none()
+            {
+                info.reasoning = message.reasoning.clone();
+            }
             if let (Some(result), Some(images)) =
                 (info.tool_result.as_mut(), tool_images.get(index))
             {
@@ -4168,6 +4183,7 @@ fn merge_catalog_session_messages_for_display(
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: match entry.role {
                     PresentationRole::User => "user",
                     PresentationRole::Assistant => "assistant",
@@ -10615,9 +10631,13 @@ mod tests {
         let cursor = display_history::window("project/live-paging", &mut recent, None)
             .unwrap()
             .unwrap();
-        let mut http =
-            merge_catalog_session_messages_for_display(&session, &timestamps, Some(&storage))
-                .unwrap();
+        let mut http = merge_catalog_session_messages_for_display(
+            &session,
+            &timestamps,
+            Some(&storage),
+            false,
+        )
+        .unwrap();
         display_history::window("project/live-paging", &mut http, Some(&cursor)).unwrap();
         assert_eq!(recent[0].content, "question 12");
         assert_eq!(http.last().unwrap().content, "answer 11");
@@ -10669,9 +10689,13 @@ mod tests {
             },
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         let text = displayed
             .iter()
             .map(|message| message.content.as_str())
@@ -10744,7 +10768,7 @@ mod tests {
         assert_eq!(live_messages[3].created_at, Some(1_700_000_100_000));
 
         let displayed =
-            merge_catalog_session_messages_for_display(&session, &timestamps, None).unwrap();
+            merge_catalog_session_messages_for_display(&session, &timestamps, None, false).unwrap();
         assert_eq!(displayed[0].created_at, Some(1_699_999_990_000));
         assert_eq!(displayed[1].created_at, Some(1_700_000_000_000));
         assert_eq!(displayed[2].created_at, Some(1_700_000_090_000));
@@ -10763,7 +10787,7 @@ mod tests {
         assert_eq!(live_messages[2].created_at, Some(1_700_000_090_000));
         assert_eq!(live_messages[3].created_at, None);
         let displayed =
-            merge_catalog_session_messages_for_display(&session, &running, None).unwrap();
+            merge_catalog_session_messages_for_display(&session, &running, None, false).unwrap();
         assert_eq!(displayed[1].created_at, Some(1_700_000_000_000));
         assert_eq!(displayed[2].created_at, Some(1_700_000_090_000));
         assert_eq!(displayed[3].created_at, None);
@@ -10801,6 +10825,37 @@ mod tests {
     }
 
     #[test]
+    fn display_reasoning_is_opt_in_and_bound_to_its_assistant() {
+        use atomcode_capabilities::session::{PresentationFile, SessionMeta};
+        use atomcode_kernel::message::{Message, SessionSnapshot};
+        let mut first = Message::assistant("first", vec![]);
+        first.reasoning = Some("late".into());
+        let session = crate::legacy_convert::CatalogSessionView {
+            snapshot: SessionSnapshot::new(vec![
+                Message::user("task"),
+                first,
+                Message::assistant("answer", vec![]),
+            ]),
+            meta: SessionMeta::new("reasoning-display", "/project", 1),
+            presentation: PresentationFile::default(),
+        };
+        let project = |include| {
+            let messages = merge_catalog_session_messages_for_display(
+                &session,
+                &TurnTimestamps::new(),
+                None,
+                include,
+            )
+            .unwrap();
+            serde_json::to_value(messages).unwrap()
+        };
+        assert!(project(false)[1].get("reasoning").is_none());
+        let full = project(true);
+        assert_eq!(full[1]["reasoning"], "late");
+        assert!(full[2].get("reasoning").is_none());
+    }
+
+    #[test]
     fn display_filter_keeps_assistant_explanations_of_reminder_markup() {
         use atomcode_capabilities::session::{
             DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole, SessionMeta,
@@ -10821,9 +10876,13 @@ mod tests {
             },
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(displayed.len(), 2);
         assert!(displayed.iter().all(|message| message.content == wrapped));
     }
@@ -10842,9 +10901,13 @@ mod tests {
             presentation: PresentationFile::default(),
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(displayed.len(), 2);
         assert_eq!(
             displayed[1].internal_origin.as_deref(),
@@ -15076,6 +15139,7 @@ done
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: role.into(),
                 content: String::new(),
                 synthetic: false,
