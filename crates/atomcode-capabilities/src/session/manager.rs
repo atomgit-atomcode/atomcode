@@ -478,11 +478,19 @@ impl Default for StorageOwner {
 pub enum ImportKind {
     Full,
     MetadataOnly,
+    /// Variant a writer we do not know about produced (older recovery tools used
+    /// e.g. `snapshot_only`). Without this the whole `.meta` fails to deserialize
+    /// and the session disappears from the catalog instead of being listed.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportInfo {
     pub legacy_schema: String,
+    /// Empty when the writer did not record a source digest — legacy recovery
+    /// tools omitted it, and a required field would drop such sessions.
+    #[serde(default)]
     pub source_sha256: String,
     pub importer_version: u32,
     pub kind: ImportKind,
@@ -6083,11 +6091,14 @@ pub(super) fn validate_meta(meta: &SessionMeta) -> SessionResult<()> {
                 message: "importer_version must be non-zero".into(),
             });
         }
-        if import.source_sha256.len() != 64
-            || !import
-                .source_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+        // An empty digest means "source unknown" — legacy writers omitted it.
+        // Anything non-empty still has to look like a digest.
+        if !import.source_sha256.is_empty()
+            && (import.source_sha256.len() != 64
+                || !import
+                    .source_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session meta",
@@ -7183,6 +7194,56 @@ mod tests {
 
     fn snap(texts: &[&str]) -> SessionSnapshot {
         SessionSnapshot::new(texts.iter().map(|t| Message::user(*t)).collect())
+    }
+
+    fn meta_with_import(import_json: &str) -> String {
+        format!(
+            r#"{{"id":"s-1","name":"n","working_dir":"/tmp","owner":"native",
+                 "created_at":1,"updated_at":1,"message_count":0,
+                 "import_info":{import_json}}}"#
+        )
+    }
+
+    #[test]
+    fn unknown_import_kind_is_accepted() {
+        // Older recovery tools wrote `snapshot_only`; rejecting the whole `.meta`
+        // made the session vanish from the catalog instead of being listed.
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"","importer_version":1,"kind":"snapshot_only"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).expect("unknown kind must deserialize");
+        let import = meta.import_info.expect("import_info present");
+        assert_eq!(import.kind, ImportKind::Unknown);
+        assert_eq!(import.source_sha256, "");
+    }
+
+    #[test]
+    fn missing_source_sha256_is_accepted() {
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","importer_version":1,"kind":"full"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).expect("missing sha must deserialize");
+        let import = meta.import_info.expect("import_info present");
+        assert_eq!(import.kind, ImportKind::Full);
+        assert_eq!(import.source_sha256, "");
+    }
+
+    #[test]
+    fn empty_sha_is_valid_but_a_bad_non_empty_one_is_not() {
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"","importer_version":1,"kind":"metadata_only"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).unwrap();
+        assert!(validate_meta(&meta).is_ok(), "empty sha means source unknown");
+
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"not-a-digest","importer_version":1,"kind":"full"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).unwrap();
+        assert!(
+            validate_meta(&meta).is_err(),
+            "a non-empty sha must still look like a digest"
+        );
     }
 
     fn native_artifact_bytes(mgr: &SessionManager, id: &str) -> [Vec<u8>; 3] {
@@ -11853,3 +11914,4 @@ mod tests {
         assert!(!offered.contains(&"review".to_string()));
     }
 }
+
