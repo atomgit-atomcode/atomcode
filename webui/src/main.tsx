@@ -1,4 +1,4 @@
-import { apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED_EVENT } from './lib/transport';
+import { prepareRelayPairing, apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED_EVENT } from './lib/transport';
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
@@ -138,8 +138,12 @@ function NoticeStack() {
 
 // Start the longer relay probe once, inside Root. Don't leave a blank page
 // while a sleeping host or a slow network is being checked.
+if (relayPage) {
+  render(<div class="auth-required" role="status"><span class="history-loading-spinner" /></div>,
+    document.getElementById('app')!);
+}
 const bootstrap = relayPage
-  ? Promise.resolve<WebuiAccess | 'checking'>(hasRelayPairing() ? 'checking' : 'denied')
+  ? prepareRelayPairing().then<WebuiAccess | 'checking'>(() => hasRelayPairing() ? 'checking' : 'denied')
   : probeWebuiAccess(apiFetch, getToken());
 void bootstrap.then((initial) => {
   render(

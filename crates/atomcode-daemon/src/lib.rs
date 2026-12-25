@@ -102,6 +102,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
+mod webui_devices;
 pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
 // First-run seeding of `[market] base` for builds that ship a known market (the
 // Android app). Only writes when the key is absent — see [`market::seed_base_if_absent`].
@@ -7919,6 +7920,19 @@ pub(crate) fn fire_turn(active: bool) {
     }
 }
 
+// Reopening /webui mints a new owner token and can change the page query
+// while the same tunnel is still running. Only the origin and route identify it.
+fn webui_relay_identity(link: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(link).ok()?;
+    let mut route = url.clone();
+    route.set_query(Some(url.fragment()?));
+    let (_, value) = route.query_pairs().find(|(key, _)| key == "relay")?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((url.origin().ascii_serialization(), value.into_owned()))
+}
+
 pub fn set_webui_relay_access(
     target: &WebuiRelayTarget,
     url: Option<String>,
@@ -7929,6 +7943,12 @@ pub fn set_webui_relay_access(
         .as_mut()
         .filter(|h| h.port == target.port && h.tokens.is_valid(&target.token))
     {
+        if let Some(previous) = handle.relay_url.as_deref() {
+            let next = url.as_deref().and_then(webui_relay_identity);
+            if next.is_none() || next != webui_relay_identity(previous) {
+                handle.tokens.devices.lock().unwrap().clear();
+            }
+        }
         handle.relay_url = url;
         handle.relay_error = error;
     }
@@ -7938,6 +7958,7 @@ pub fn set_webui_relay_access(
 pub fn clear_webui_relay_access() {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = guard.as_mut() {
+        handle.tokens.devices.lock().unwrap().clear();
         handle.relay_url = None;
         handle.relay_error = None;
     }
@@ -9840,6 +9861,18 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             get(live_api::approval_mode_get).post(live_api::approval_mode_set),
         )
         // 远程访问状态（Tailscale 探测 + 绑定可达性 + 二维码）
+        .route(
+            "/tunnel/devices",
+            get(webui_devices::list).post(webui_devices::enroll),
+        )
+        .route(
+            "/tunnel/devices/:id",
+            axum::routing::delete(webui_devices::revoke),
+        )
+        .route(
+            "/tunnel/forget",
+            axum::routing::delete(webui_devices::forget),
+        )
         .route("/tunnel/status", get(get_tunnel_status))
         .route("/tunnel/start", post(start_webui_relay))
         // Live session API (阶段②)
@@ -11931,6 +11964,59 @@ mod tests {
             StatusCode::FOUND,
             "the recovery handoff must still work during a block"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn webui_devices_preserve_owner_and_isolate_device_access() {
+        use tower::ServiceExt;
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        let owner = "dev1_legacy-owner";
+        state.webui_tokens.insert(owner.into());
+        let app = Router::new()
+            .route("/project", get(|| async { StatusCode::OK }))
+            .route(
+                "/tunnel/devices",
+                get(webui_devices::list).post(webui_devices::enroll),
+            )
+            .route(
+                "/tunnel/forget",
+                axum::routing::delete(webui_devices::forget),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            .with_state(state);
+        let send = |method: &str, path: &str, token: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let response = send("POST", "/tunnel/devices", owner).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let grant: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let device = grant["token"].as_str().unwrap();
+        for (method, path, token, status) in [
+            ("GET", "/project", device, 200),
+            ("POST", "/tunnel/devices", device, 403),
+            ("GET", "/tunnel/devices", device, 403),
+            ("DELETE", "/tunnel/forget", device, 204),
+            ("GET", "/project", device, 401),
+            ("GET", "/project", owner, 200),
+        ] {
+            assert_eq!(
+                send(method, path, token).await.unwrap().status().as_u16(),
+                status
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -14670,6 +14756,25 @@ done
         assert!(origin_is_allowed("http://127.0.0.1:3000", None));
         // Opaque / malformed origins are never reflected.
         assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
+    }
+
+    #[test]
+    fn webui_relay_identity_survives_new_tokens_but_not_tunnel_replacement() {
+        let first = webui_relay_identity("https://relay.example/webui/#relay=a&token=first");
+        assert!(first.is_some());
+        assert_eq!(
+            first,
+            webui_relay_identity("https://relay.example/webui/?sync=1#relay=a&token=second")
+        );
+        assert_ne!(
+            first,
+            webui_relay_identity("https://relay.example/webui/#relay=b&token=first")
+        );
+        assert_ne!(
+            first,
+            webui_relay_identity("https://other.example/webui/#relay=a&token=first")
+        );
+        assert!(webui_relay_identity("https://relay.example/webui/").is_none());
     }
 
     // Reuse the running WebUI fixture above so tests never compete for WEBUI.

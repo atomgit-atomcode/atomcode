@@ -962,6 +962,22 @@ export interface TunnelStatus {
   qr_svg: string | null;
 }
 
+export type RemoteDevice = { id: string; name: string; created: number; expires: number };
+
+export async function listRemoteDevices(): Promise<RemoteDevice[]> {
+  const resp = await apiFetch('/tunnel/devices', { headers: authHeaders() });
+  if (resp.status === 404 || resp.status === 403) return [];
+  const devices = await readJson<RemoteDevice[]>(resp);
+  return Array.isArray(devices) ? devices : [];
+}
+
+export async function revokeRemoteDevice(id: string): Promise<void> {
+  const resp = await apiFetch('/tunnel/devices/' + encodeURIComponent(id), {
+    method: 'DELETE', headers: authHeaders(),
+  });
+  if (!resp.ok && resp.status !== 404) throw await failure(resp);
+}
+
 export async function getTunnelStatus(): Promise<TunnelStatus> {
   const resp = await apiFetch('/tunnel/status', { headers: authHeaders() });
   return readJson(resp);
