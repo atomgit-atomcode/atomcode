@@ -27,18 +27,18 @@ impl Lang {
     /// The tree-sitter grammar for this language.
     pub fn grammar(&self) -> Language {
         match self {
-            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Lang::Python => tree_sitter_python::LANGUAGE.into(),
-            Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::Go => tree_sitter_go::LANGUAGE.into(),
-            Lang::Java => tree_sitter_java::LANGUAGE.into(),
-            Lang::C => tree_sitter_c::LANGUAGE.into(),
-            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::Rust => atomcode_grammars::RUST.into(),
+            Lang::Python => atomcode_grammars::PYTHON.into(),
+            Lang::JavaScript => atomcode_grammars::JAVASCRIPT.into(),
+            Lang::TypeScript => atomcode_grammars::TYPESCRIPT.into(),
+            Lang::Tsx => atomcode_grammars::TSX.into(),
+            Lang::Go => atomcode_grammars::GO.into(),
+            Lang::Java => atomcode_grammars::JAVA.into(),
+            Lang::C => atomcode_grammars::C.into(),
+            Lang::Cpp => atomcode_grammars::CPP.into(),
+            Lang::CSharp => atomcode_grammars::C_SHARP.into(),
             Lang::Html => tree_sitter_html::LANGUAGE.into(),
-            Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Lang::Php => atomcode_grammars::PHP.into(),
             Lang::Kotlin => atomcode_grammars::KOTLIN.into(),
         }
     }

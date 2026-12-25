@@ -2947,7 +2947,7 @@ pub(crate) fn parse_bash(command: &str) -> Option<tree_sitter::Tree> {
         let mut opt = slot.borrow_mut();
         if opt.is_none() {
             let mut p = tree_sitter::Parser::new();
-            p.set_language(&tree_sitter_bash::LANGUAGE.into()).ok()?;
+            p.set_language(&atomcode_grammars::BASH.into()).ok()?;
             *opt = Some(p);
         }
         opt.as_mut().unwrap().parse(command, None)

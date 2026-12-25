@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Split an upstream tree-sitter grammar into small C and compressed parse tables.
 
-    scripts/compress-grammar.py kotlin            # regenerate
-    scripts/compress-grammar.py kotlin --check    # fail if the committed copy differs
+    scripts/compress-grammar.py kotlin rust       # regenerate these
+    scripts/compress-grammar.py                   # regenerate all
+    scripts/compress-grammar.py --check           # fail if the committed copy differs
 
 Nearly all of a compiled grammar is two arrays of numbers in `parser.c`. This
 takes them out: the tables go to `tables.z`, everything else (lexer, scanner,
@@ -26,7 +27,23 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates/atomcode-grammars"
 # name -> (upstream crate, its directory holding parser.c)
-GRAMMARS = {"kotlin": ("tree-sitter-kotlin-sg", "src")}
+GRAMMARS = {
+    "bash": ("tree-sitter-bash", "src"),
+    "c": ("tree-sitter-c", "src"),
+    "c_sharp": ("tree-sitter-c-sharp", "src"),
+    "cpp": ("tree-sitter-cpp", "src"),
+    "go": ("tree-sitter-go", "src"),
+    "java": ("tree-sitter-java", "src"),
+    "javascript": ("tree-sitter-javascript", "src"),
+    "kotlin": ("tree-sitter-kotlin-sg", "src"),
+    "php": ("tree-sitter-php", "php/src"),
+    "python": ("tree-sitter-python", "src"),
+    "rust": ("tree-sitter-rust", "src"),
+    "tsx": ("tree-sitter-typescript", "tsx/src"),
+    "typescript": ("tree-sitter-typescript", "typescript/src"),
+}
+# A scanner two grammars of one crate share; copied beside each.
+SHARED = "../../common/scanner.h"
 
 DUMP = r'''
 #include "parser.c"
@@ -100,42 +117,59 @@ def generate(name):
 
     def own(text):
         # Its own symbols, so the tests can link upstream's beside them.
-        return text.replace(f"tree_sitter_{name}", f"atomcode_grammar_{name}")
+        return re.sub(rf"\btree_sitter_{name}(?=\(|_external_scanner_)",
+                      f"atomcode_grammar_{name}", text)
 
     files = {"parser.c": (header + own(parser)).encode()}
     for path in scanner:
-        files["scanner.c"] = (header + own(path.read_text(encoding="utf-8"))).encode()
+        text = path.read_text(encoding="utf-8")
+        if f'"{SHARED}"' in text:
+            text = text.replace(f'"{SHARED}"', '"scanner_shared.h"')
+            files["scanner_shared.h"] = (source / SHARED).read_bytes()
+        files["scanner.c"] = (header + own(text)).encode()
     for path in sorted((source / "tree_sitter").glob("*.h")):
         files[f"tree_sitter/{path.name}"] = path.read_bytes()
-    files["LICENSE"] = (root / "LICENSE").read_bytes()
+    # Some crates are published without theirs; that one came from the repository
+    # at the same tag and is kept as committed.
+    if (root / "LICENSE").exists():
+        files["LICENSE"] = (root / "LICENSE").read_bytes()
+    elif not (CRATE / "grammars" / name / "LICENSE").exists():
+        sys.exit(f"{package} ships no LICENSE: add it to grammars/{name}/ by hand")
     return files, dump_tables(source, scanner)
 
 
 def main():
     arguments = argparse.ArgumentParser(description=__doc__,
                                         formatter_class=argparse.RawDescriptionHelpFormatter)
-    arguments.add_argument("grammar", choices=GRAMMARS)
+    arguments.add_argument("grammar", nargs="*", help=f"default: all of {', '.join(GRAMMARS)}")
     arguments.add_argument("--check", action="store_true")
     arguments = arguments.parse_args()
-    out = CRATE / "grammars" / arguments.grammar
-    files, tables = generate(arguments.grammar)
-    if arguments.check:
-        stale = [name for name, body in files.items()
-                 if not (out / name).exists() or (out / name).read_bytes() != body]
+    if unknown := set(arguments.grammar) - set(GRAMMARS):
+        sys.exit(f"unknown grammar: {', '.join(sorted(unknown))}")
+    for name in arguments.grammar or GRAMMARS:
+        update(name, arguments.check)
+
+
+def update(name, check):
+    out = CRATE / "grammars" / name
+    files, tables = generate(name)
+    if check:
+        stale = [file for file, body in files.items()
+                 if not (out / file).exists() or (out / file).read_bytes() != body]
         # Compared unpacked: zlib versions compress differently.
         packed = out / "tables.z"
         if not packed.exists() or zlib.decompress(packed.read_bytes()) != tables:
             stale.append("tables.z")
         if stale:
             sys.exit(f"{out.relative_to(ROOT)} is stale: {', '.join(stale)}")
-        print(f"{arguments.grammar}: up to date")
+        print(f"{name}: up to date")
         return
     files["tables.z"] = zlib.compress(tables, 9)
-    for name, body in files.items():
-        (out / name).parent.mkdir(parents=True, exist_ok=True)
-        (out / name).write_bytes(body)
-        print(f"{len(body):>9} {(out / name).relative_to(ROOT)}")
-    print(f"tables: {len(tables)} -> {len(files['tables.z'])} bytes")
+    for file, body in files.items():
+        (out / file).parent.mkdir(parents=True, exist_ok=True)
+        (out / file).write_bytes(body)
+    rest = sum(map(len, files.values())) - len(files["tables.z"])
+    print(f"{out.name}: tables {len(tables)} -> {len(files['tables.z'])} bytes, source {rest}")
 
 
 if __name__ == "__main__":

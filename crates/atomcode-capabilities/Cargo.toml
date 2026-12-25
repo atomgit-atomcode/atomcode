@@ -101,28 +101,14 @@ pdf-inspector = { version = "1.27.2", optional = true, default-features = false 
 # Best-effort encoding detection for non-UTF-8 subprocess output on Unix and for
 # Windows codepages that are not covered by the explicit OEM mapping above.
 chardetng = { version = "0.1", optional = true }
-# `codeintel` capability deps (tree-sitter symbol extraction). Heavy C compilation, so
-# opt-in (NOT in default) — an embedder that wants only provider/tools skips all grammars.
+# `codeintel` capability deps (tree-sitter symbol extraction). Opt-in (NOT in default) —
+# an embedder that wants only provider/tools skips all grammars but Bash.
 tree-sitter = { version = "0.26", optional = true }
-# `tools` capability: AST-based read-only bash classification (is_read_only_bash walks a
-# tree-sitter-bash parse instead of hand-rolled string matching). Shares the vendored
-# tree-sitter runtime with codeintel above. Optional so a provider-only embedder skips it.
-tree-sitter-bash = { version = "0.25.1", optional = true }
-tree-sitter-rust = { version = "0.24", optional = true }
-tree-sitter-python = { version = "0.25", optional = true }
-tree-sitter-javascript = { version = "0.25", optional = true }
-tree-sitter-typescript = { version = "0.23", optional = true }
-tree-sitter-go = { version = "0.25", optional = true }
-tree-sitter-java = { version = "0.23", optional = true }
-tree-sitter-c = { version = "0.24", optional = true }
-tree-sitter-cpp = { version = "0.23", optional = true }
-tree-sitter-c-sharp = { version = "0.23", optional = true }
 tree-sitter-html = { version = "0.23", optional = true }
-tree-sitter-php = { version = "0.24", optional = true }
-# Kotlin grammar: the ast-grep-maintained fork (`tree-sitter-kotlin-sg`), the same one
-# oh-my-pi ships, with its parse tables stored compressed (5.7 MB → 0.6 MB). Covers the
-# main JVM language beside Java (SpringBoot / Android / KMP).
-atomcode-grammars = { path = "../atomcode-grammars", optional = true }
+# Every other grammar, with its parse tables stored compressed: 23 MB of them take 4 MB.
+# `tools` needs only Bash (AST-based read-only classification: is_read_only_bash walks a
+# parse instead of hand-rolled string matching); `codeintel` adds the languages.
+atomcode-grammars = { path = "../atomcode-grammars", default-features = false, optional = true }
 # `lsp` capability deps: detect whether a language server is installed + file:// URIs.
 which = { version = "7", optional = true }
 url = { version = "2", optional = true }
@@ -175,7 +161,7 @@ default = ["provider", "tools"]
 provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:atomcode-grammars", "atomcode-grammars/bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
 # The PDF parser, for the executable that serves as `read_file`'s PDF worker
 # (`tools::pdf::run_worker_if_requested`). Not in default: an embedder that registers
 # no worker reads PDFs as before, and should not carry the parser.
@@ -190,14 +176,10 @@ web = ["tools", "dep:reqwest", "dep:url", "dep:httpdate", "tokio/net"]
 atomgit = ["tools", "dep:reqwest", "dep:atomcode-auth"]
 grape = ["tools", "dep:reqwest", "dep:atomcode-auth"]
 # Code-intelligence tools (tree-sitter symbol extraction): list_symbols / read_symbol.
-# Opt-in (NOT default) — pulls 12 tree-sitter grammar crates (heavy C compilation).
+# Opt-in (NOT default) — pulls 13 tree-sitter grammars (C compilation).
 codeintel = [
     "dep:toml",
-    "dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python",
-    "dep:tree-sitter-javascript", "dep:tree-sitter-typescript", "dep:tree-sitter-go",
-    "dep:tree-sitter-java", "dep:tree-sitter-c", "dep:tree-sitter-cpp",
-    "dep:tree-sitter-c-sharp", "dep:tree-sitter-html", "dep:tree-sitter-php",
-    "dep:atomcode-grammars",
+    "dep:tree-sitter", "dep:tree-sitter-html", "dep:atomcode-grammars", "atomcode-grammars/code",
     # the cross-file graph layer (build_graph) walks the repo gitignore-aware
     "dep:ignore",
 ]

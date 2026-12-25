@@ -6,6 +6,13 @@ license.workspace = true
 description = "Tree-sitter grammars whose parse tables are stored compressed and unpacked on first use"
 publish = false
 
+[features]
+default = ["bash", "code"]
+# Shell command parsing, without the languages below.
+bash = []
+# The languages code intelligence reads.
+code = []
+
 [dependencies]
 flate2 = "1"
 tree-sitter-language = "0.1"
@@ -15,6 +22,17 @@ cc = "1"
 
 [dev-dependencies]
 tree-sitter = "0.26"
-# What `grammars/kotlin` is generated from (scripts/compress-grammar.py) and is
-# compared with by the tests. Pinned: a new version needs regenerating.
+# What `grammars/` is generated from (scripts/compress-grammar.py) and is compared
+# with by the tests. Pinned: a new version needs regenerating.
+tree-sitter-bash = "=0.25.1"
+tree-sitter-c = "=0.24.1"
+tree-sitter-c-sharp = "=0.23.5"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
 tree-sitter-kotlin = { version = "=0.4.1", package = "tree-sitter-kotlin-sg" }
+tree-sitter-php = "=0.24.2"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.1"
+tree-sitter-typescript = "=0.23.2"

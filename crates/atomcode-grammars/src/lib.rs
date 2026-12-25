@@ -1,7 +1,7 @@
 //! Tree-sitter grammars that take little room in the binary.
 //!
-//! A compiled grammar is mostly two arrays of numbers — 95% of Kotlin's 5.7 MB —
-//! that compress about seventeenfold. Here they are embedded compressed and
+//! A compiled grammar is mostly two arrays of numbers — 20 MB of the 23 MB these
+//! languages take — that compress about sixteenfold. Here they are embedded compressed and
 //! unpacked into memory the first time the language is asked for; a process that
 //! never parses it pays nothing. The lexer and scanner are upstream's C, compiled
 //! in as usual, so this needs no network, no dynamic loading and works in a static
@@ -15,25 +15,61 @@ use std::sync::OnceLock;
 
 use tree_sitter_language::LanguageFn;
 
-extern "C" {
-    fn atomcode_grammar_kotlin(parse_table: *const u16, small_parse_table: *const u16)
-        -> *const ();
+macro_rules! grammars {
+    ($($(#[$doc:meta])* $feature:literal $language:ident = $name:ident, $assemble:ident;)*) => {$(
+        $(#[$doc])*
+        #[cfg(feature = $feature)]
+        // SAFETY: the function returns the generated grammar's own `TSLanguage`.
+        pub const $language: LanguageFn = unsafe { LanguageFn::from_raw($name) };
+
+        #[cfg(feature = $feature)]
+        extern "C" fn $name() -> *const () {
+            extern "C" {
+                fn $assemble(parse_table: *const u16, small_parse_table: *const u16) -> *const ();
+            }
+            static GRAMMAR: OnceLock<Grammar> = OnceLock::new();
+            GRAMMAR
+                .get_or_init(|| Grammar::load(tables!($name), $assemble))
+                .0
+        }
+    )*};
 }
 
-/// Kotlin, from `tree-sitter-kotlin-sg`. Used like that crate's `LANGUAGE`.
-// SAFETY: `kotlin` returns the generated grammar's own `TSLanguage`.
-pub const KOTLIN: LanguageFn = unsafe { LanguageFn::from_raw(kotlin) };
+macro_rules! tables {
+    ($name:ident) => {
+        include_bytes!(concat!("../grammars/", stringify!($name), "/tables.z"))
+    };
+}
 
-extern "C" fn kotlin() -> *const () {
-    static GRAMMAR: OnceLock<Grammar> = OnceLock::new();
-    GRAMMAR
-        .get_or_init(|| {
-            Grammar::load(
-                include_bytes!("../grammars/kotlin/tables.z"),
-                atomcode_grammar_kotlin,
-            )
-        })
-        .0
+// Each is used like the upstream crate's `LANGUAGE`. HTML is not here: its whole
+// grammar is 17 KB.
+grammars! {
+    /// Bash, from `tree-sitter-bash`.
+    "bash" BASH = bash, atomcode_grammar_bash;
+    /// C, from `tree-sitter-c`.
+    "code" C = c, atomcode_grammar_c;
+    /// C#, from `tree-sitter-c-sharp`.
+    "code" C_SHARP = c_sharp, atomcode_grammar_c_sharp;
+    /// C++, from `tree-sitter-cpp`.
+    "code" CPP = cpp, atomcode_grammar_cpp;
+    /// Go, from `tree-sitter-go`.
+    "code" GO = go, atomcode_grammar_go;
+    /// Java, from `tree-sitter-java`.
+    "code" JAVA = java, atomcode_grammar_java;
+    /// JavaScript, from `tree-sitter-javascript`.
+    "code" JAVASCRIPT = javascript, atomcode_grammar_javascript;
+    /// Kotlin, from `tree-sitter-kotlin-sg`.
+    "code" KOTLIN = kotlin, atomcode_grammar_kotlin;
+    /// PHP inside HTML, from `tree-sitter-php`'s `LANGUAGE_PHP`.
+    "code" PHP = php, atomcode_grammar_php;
+    /// Python, from `tree-sitter-python`.
+    "code" PYTHON = python, atomcode_grammar_python;
+    /// Rust, from `tree-sitter-rust`.
+    "code" RUST = rust, atomcode_grammar_rust;
+    /// TypeScript with JSX, from `tree-sitter-typescript`'s `LANGUAGE_TSX`.
+    "code" TSX = tsx, atomcode_grammar_tsx;
+    /// TypeScript, from `tree-sitter-typescript`'s `LANGUAGE_TYPESCRIPT`.
+    "code" TYPESCRIPT = typescript, atomcode_grammar_typescript;
 }
 
 /// A `TSLanguage` with its tables in place.
@@ -80,7 +116,7 @@ fn unpack(compressed: &[u8]) -> (Vec<u16>, Vec<u16>) {
     (entries(parse_table), entries(small_parse_table))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bash", feature = "code"))]
 mod tests {
     use super::*;
 
@@ -102,15 +138,37 @@ mod tests {
     }
 
     #[test]
-    fn kotlin_tables_are_upstreams() {
-        let (parse_table, small_parse_table) =
-            unpack(include_bytes!("../grammars/kotlin/tables.z"));
+    fn tables_are_upstreams() {
+        macro_rules! check {
+            ($($name:ident $ours:ident $upstream:expr;)*) => {
+                $(assert_same(stringify!($name), tables!($name), $ours, $upstream);)*
+            };
+        }
+        check! {
+            bash BASH tree_sitter_bash::LANGUAGE;
+            c C tree_sitter_c::LANGUAGE;
+            c_sharp C_SHARP tree_sitter_c_sharp::LANGUAGE;
+            cpp CPP tree_sitter_cpp::LANGUAGE;
+            go GO tree_sitter_go::LANGUAGE;
+            java JAVA tree_sitter_java::LANGUAGE;
+            javascript JAVASCRIPT tree_sitter_javascript::LANGUAGE;
+            kotlin KOTLIN tree_sitter_kotlin::LANGUAGE;
+            php PHP tree_sitter_php::LANGUAGE_PHP;
+            python PYTHON tree_sitter_python::LANGUAGE;
+            rust RUST tree_sitter_rust::LANGUAGE;
+            tsx TSX tree_sitter_typescript::LANGUAGE_TSX;
+            typescript TYPESCRIPT tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
+        }
+    }
+
+    fn assert_same(name: &str, tables: &[u8], ours: LanguageFn, upstream: LanguageFn) {
+        let (parse_table, small_parse_table) = unpack(tables);
         // SAFETY: both functions return a live `TSLanguage`, whose layout starts
         // as above in every ABI version these grammars use.
         let (ours, upstream) = unsafe {
             (
-                &*KOTLIN.into_raw()().cast::<LanguageHead>(),
-                &*tree_sitter_kotlin::LANGUAGE.into_raw()().cast::<LanguageHead>(),
+                &*ours.into_raw()().cast::<LanguageHead>(),
+                &*upstream.into_raw()().cast::<LanguageHead>(),
             )
         };
         let counts = |head: &LanguageHead| {
@@ -127,26 +185,27 @@ mod tests {
                 head.max_alias_sequence_length.into(),
             ]
         };
-        assert_eq!(counts(ours), counts(upstream));
+        assert_eq!(counts(ours), counts(upstream), "{name}");
         assert_eq!(
             parse_table.len(),
-            (upstream.large_state_count * upstream.symbol_count) as usize
+            (upstream.large_state_count * upstream.symbol_count) as usize,
+            "{name}"
         );
         // SAFETY: upstream's arrays have the lengths they were extracted with.
-        unsafe {
-            let same = |ours: *const u16, theirs: *const u16, len| {
-                std::slice::from_raw_parts(ours, len) == std::slice::from_raw_parts(theirs, len)
-            };
-            assert!(same(
-                ours.parse_table,
-                upstream.parse_table,
-                parse_table.len()
-            ));
-            assert!(same(
+        let same = |ours: *const u16, theirs: *const u16, len| unsafe {
+            std::slice::from_raw_parts(ours, len) == std::slice::from_raw_parts(theirs, len)
+        };
+        assert!(
+            same(ours.parse_table, upstream.parse_table, parse_table.len()),
+            "{name}"
+        );
+        assert!(
+            same(
                 ours.small_parse_table,
                 upstream.small_parse_table,
                 small_parse_table.len()
-            ));
-        }
+            ),
+            "{name}"
+        );
     }
 }
