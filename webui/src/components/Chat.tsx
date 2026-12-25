@@ -2029,15 +2029,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
-  // 若 sync 初始值为 true（URL 带 sync=1），在挂载时自动连接实时流。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // A URL with a session is resolved asynchronously. Its switch above opens
+  // the scoped stream. An unscoped snapshot racing that lookup would replace
+  // the requested conversation with the terminal's current one on reload.
   useEffect(() => {
-    if (sync) {
+    if (sync && !restoring && !activeIdRef.current && !liveAbortRef.current) {
       startLiveStream();
     }
-    // 仅在挂载时执行一次；后续由 toggleSync 控制。
+    // Later sync changes are owned by toggleSync.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [restoring]);
 
   // 实时流保活看门狗：daemon 每 15s 发一次 keepalive ping，健康连接至少每
   // 15s 有字节。若 45s（约 3 个 ping）无任何字节，说明连接已「静默半开」
@@ -2048,7 +2049,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (!sync) return;
     const id = setInterval(() => {
-      if (reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
+      if (liveAbortRef.current && reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
         // startLiveStream 会先 abort 旧流再重连（内部已处理重入）。
         startLiveStream();
       }
@@ -5796,14 +5797,29 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (node && interactionHost.parentNode !== node) node.appendChild(interactionHost);
   }
   function withInteraction(view: ComponentChildren) {
+    const deferred = sessionSwitchNotice === t('browse.switchBusy');
+    // Rollback can change the ID before the sidebar supplies its metadata.
+    // Never put the rejected destination's name in the "still in" message.
+    const name = activeSession?.id === sessionId ? activeSession?.name?.trim() : null;
+    const label = name && name.length > 36 ? Array.from(name).slice(0, 35).join('') + '…' : name;
+    let notice = sessionSwitchNotice;
+    if (deferred && blockingInteraction) {
+      notice = blockingInteraction === livePermissionCard || blockingInteraction === chatPermissionCard || blockingInteraction === menuPermissionCard
+        ? t('browse.switchApproval') : t('browse.switchInteraction');
+    } else if (deferred && label) {
+      notice = t('browse.switchStayed', { name: label });
+    } else if (notice === t('sync.switching') && label) {
+      notice = t('browse.switchTo', { name: label });
+    }
     return <>
       {modelNotice && <div class="session-browse-notice session-switch-notice" role="status">{modelNotice}</div>}
-      {sessionSwitchNotice && <div class="session-browse-notice session-switch-notice" role="status">
-        <span>{sessionSwitchNotice}</span>
-        {switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
+      {notice && <div class={`session-switch-notice${deferred ? ' is-busy' : ''}`} role="status">
+        <span>{notice}</span>
+        {switchRetryTarget && deferred && <button type="button" class="session-switch-retry"
           disabled={busy || blockingInteraction != null}
           onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}
-        <button onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }} aria-label={t('attach.dismissError')}>×</button>
+        <button type="button" class="session-switch-dismiss" onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
+          aria-label={t('attach.dismissError')}>×</button>
       </div>}
       {view}{createPortal(blockingInteraction, interactionHost)}
     </>;

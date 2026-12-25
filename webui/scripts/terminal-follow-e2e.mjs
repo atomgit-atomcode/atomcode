@@ -166,7 +166,14 @@ try {
   await synced(two,false);
   assert.deepEqual(asked.splice(0),[[bravo.id,'when_free']]);
   assert.equal(terminal,charlie.id,'the terminal stays with its question');
-  await two.reload();await shows(two,bravo.id); // the list now says it waits
+  // The first stream after reload must already be scoped. Otherwise an
+  // unscoped snapshot of Charlie can arrive late and overwrite Bravo.
+  const [restored] = await Promise.all([
+    two.waitForRequest(req => new URL(req.url()).pathname === '/live', {timeout:10000}),
+    two.reload(),
+  ]);
+  assert.equal(new URL(restored.url()).searchParams.get('session_id'),bravo.id);
+  await shows(two,bravo.id); // the list now says it waits
   await two.getByText('Waiting',{exact:false}).first().waitFor({timeout:10000});
   await pick(two,charlie);await shows(two,charlie.id);
   await mayI().waitFor({timeout:10000});

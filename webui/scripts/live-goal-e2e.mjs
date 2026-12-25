@@ -34,6 +34,7 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(value));
   };
+  if (path === '/live/switch_session') return json({ok:true,session_id:session.id});
   if (path === '/live') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     emit(res, {

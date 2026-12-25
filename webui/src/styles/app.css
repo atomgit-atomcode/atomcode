@@ -5207,13 +5207,54 @@ button.connection-status {
 .msg-copy-btn:disabled { cursor: default; opacity: .4; }
 
 .session-switch-notice {
-  /* Keep actions out of the floating turn-navigation gutter without
-     raising this banner over the search controls. */
-  padding-inline-end: 56px;
-  flex-wrap: nowrap;
-  align-items: flex-start;
-  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex: none;
+  gap: 10px;
+  width: fit-content;
+  max-width: min(640px, calc(100% - 32px));
+  margin: 8px auto 4px;
+  padding: 7px 12px;
+  border: 1px solid var(--app-menu-border);
+  border-radius: 10px;
+  background: var(--app-primary-background);
+  color: var(--app-primary-foreground);
+  box-shadow: 0 2px 8px #0000000a;
+  text-align: center;
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.session-switch-notice.is-busy {
   background: var(--app-tool-background);
+  background: color-mix(in srgb, var(--app-brand) 7%, var(--app-primary-background));
+  border-color: var(--app-menu-border);
+  border-color: color-mix(in srgb, var(--app-brand) 34%, var(--app-menu-border));
+}
+.session-switch-notice > span { min-width: 0; max-height: 20vh; overflow-y: auto; }
+.session-switch-notice > button {
+  flex: none;
+  min-height: 32px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.session-switch-retry {
+  padding: 4px 11px;
+  border: 1px solid var(--app-input-border);
+  background: var(--app-primary-background);
+  font-weight: 500;
+}
+.session-switch-dismiss { width: 32px; margin-inline-end: -6px; font-size: 19px; color: var(--app-secondary-foreground); }
+.session-switch-notice > button:hover:not(:disabled) { background: var(--app-list-hover-background); }
+.session-switch-notice > button:focus-visible { outline: 2px solid var(--app-brand); outline-offset: 2px; }
+.session-switch-notice > button:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 768px) {
+  .session-switch-notice { gap: 6px; max-width: calc(100% - 24px); padding: 6px 10px; }
+  .session-switch-notice > button { min-height: 36px; }
+  .session-switch-dismiss { width: 36px; }
 }
 .pkg-manual > summary {
   padding: 11px 0;

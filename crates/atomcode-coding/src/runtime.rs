@@ -2439,6 +2439,9 @@ fn estimate_after_tokens(tokens_before: usize, bytes_before: usize, bytes_after:
 #[derive(Clone)]
 pub struct CodingRuntimeHandle {
     live_view: Arc<Mutex<Option<RuntimeLiveView>>>,
+    // Only a full runtime has a presentation sequencer. The view itself owns
+    // the generation, this channel just wakes readers after SessionChanged.
+    view_published: Option<watch::Receiver<()>>,
     tx: mpsc::UnboundedSender<CodingRuntimeControl>,
     state: Arc<AtomicU64>,
     provider_unavailable_reason: Arc<AtomicU8>,
@@ -4283,7 +4286,28 @@ impl CodingRuntimeHandle {
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
+        let changed = result.await.map_err(|_| RuntimeError::Unavailable)??;
+        // The owner has committed, but the sequencer may still be showing the
+        // previous session. A driver can immediately attach this handle to a
+        // shared terminal. Wait outside the owner, without consuming its events
+        // or replaying the command. Shutdown cannot undo a committed switch.
+        if changed.generation.0 != runtime_state_generation(state) {
+            if let Some(mut published) = self.view_published.clone() {
+                while self.status().generation == changed.generation.0
+                    && self
+                        .live_view
+                        .lock()
+                        .expect("live view poisoned")
+                        .as_ref()
+                        .is_some_and(|view| view.generation != changed.generation.0)
+                {
+                    if published.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(changed)
     }
 
     /// Stop the runtime. All concurrent callers observe the same terminal result.
@@ -4393,7 +4417,9 @@ impl CodingRuntime {
         // send them. The channel is usable the moment it exists; the loop that
         // reads it starts below, and a command that arrives before then waits in
         // it like any other.
-        let (handle, controls) = coding_runtime_control_channel();
+        let (mut handle, controls) = coding_runtime_control_channel();
+        let (view_published, published) = watch::channel(());
+        handle.view_published = Some(published);
         parts.set_runtime_commands(Arc::new(handle.clone()));
         // Said once, first, before anything the runtime does: what the
         // configuration asked for that was left out (see
@@ -4570,6 +4596,9 @@ impl CodingRuntime {
                             if let Some(view) = task_handle.live_view.lock().expect("live view poisoned").as_mut() {
                                 view.observe(&envelope, tagged.view_seed);
                             }
+                            if matches!(envelope.event, CodingRuntimeEvent::SessionChanged(_)) {
+                                view_published.send_replace(());
+                            }
                             if event_tx.send(envelope).is_err() {
                                 receiver_dropped = true;
                                 break;
@@ -4620,6 +4649,7 @@ impl CodingRuntime {
                 }
             }
 
+            drop(view_published);
             let exit = if receiver_dropped {
                 task_handle.shutdown().await.unwrap_or(RuntimeExit {
                     reason: RuntimeExitReason::OwnerStopped,
@@ -5264,6 +5294,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
     (
         CodingRuntimeHandle {
             live_view: Arc::new(Mutex::new(None)),
+            view_published: None,
             tx,
             state: Arc::clone(&state),
             provider_unavailable_reason: Arc::clone(&provider_unavailable_reason),
@@ -20039,6 +20070,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_waits_for_the_matching_live_view_before_handover() {
+        let (mut handle, mut controls) = coding_runtime_control_channel();
+        let (publish, published) = watch::channel(());
+        handle.view_published = Some(published);
+        let view = |generation, id: &str| {
+            RuntimeLiveView::from_snapshot(
+                generation,
+                id.to_owned(),
+                Default::default(),
+                SessionSnapshot::new(vec![]),
+            )
+        };
+        *handle.live_view.lock().unwrap() = Some(view(0, "old"));
+        let resume = handle.resume_session("next");
+        tokio::pin!(resume);
+        assert!(futures::poll!(&mut resume).is_pending());
+        let Some(CodingRuntimeControl::Reprepare { done, .. }) = controls.recv().await else {
+            panic!("expected resume");
+        };
+        handle
+            .state
+            .store(runtime_state(1, true), Ordering::Release);
+        done.send(Ok(SessionChanged {
+            generation: RuntimeGeneration(1),
+            session_id: Some("next".into()),
+            working_dir: Default::default(),
+        }))
+        .unwrap();
+        assert!(matches!(handle.live_view(), Err(RuntimeError::Busy)));
+        assert!(futures::poll!(&mut resume).is_pending());
+        publish.send_replace(());
+        assert!(
+            futures::poll!(&mut resume).is_pending(),
+            "a stale wakeup is not a handover"
+        );
+        *handle.live_view.lock().unwrap() = Some(view(1, "next"));
+        publish.send_replace(());
+        assert_eq!(resume.await.unwrap().session_id.as_deref(), Some("next"));
+        assert_eq!(handle.live_view().unwrap().session_id, "next");
+    }
+
+    #[tokio::test]
     async fn compact_emits_kernel_command() {
         let (handle, mut controls) = coding_runtime_control_channel();
 
@@ -24978,7 +25051,11 @@ type = "openai"
         ));
 
         drop(session_b_owner);
-        runtime.handle.resume_session("session-b").await.unwrap();
+        let changed = runtime.handle.resume_session("session-b").await.unwrap();
+        // The TUI reads this immediately to install the new shared binding.
+        let view = runtime.handle.live_view().unwrap();
+        assert_eq!(view.generation, changed.generation.0);
+        assert_eq!(view.session_id, "session-b");
         manager.acquire_lease("session-a").unwrap();
         assert!(matches!(
             manager.acquire_lease("session-b"),

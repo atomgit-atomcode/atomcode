@@ -21,6 +21,7 @@ const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname.replace(/^\/(webui|api)\//, '/');
   const json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
   if (!['GET', 'HEAD'].includes(req.method)) writes++;
+  if (path === '/live/switch_session') return json({ok:true,session_id:session.id});
   if (path === '/live') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: session.id, working_dir: '/fixture', project_hash: 'fixture', provider: 'glm', model: 'glm-5.3-flash-provider-qualified-preview-2026-11-16', mode: 'build', messages: [] })}\n\n`);
