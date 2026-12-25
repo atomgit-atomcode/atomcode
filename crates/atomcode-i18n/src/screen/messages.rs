@@ -1899,8 +1899,6 @@ pub enum Msg<'a> {
     WebPageNeedsBrowser,
     /// A fetched page with nothing to read in it.
     WebPageUnreadable,
-    /// The end of a folded row that has more to show.
-    ClickForDetails,
     OutcomeInterrupted,
     OutcomeFailedWith {
         first: &'a str,

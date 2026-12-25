@@ -2659,19 +2659,50 @@ impl Content for ToolCallBlock {
                 return Vec::new();
             }
             let caps = Caps::default();
-            let lead = format!("{} ", caps.g(Glyph::ToolMark));
-            // What it was for and why it came to nothing; the address is in the
-            // details, one click away.
-            let mut rows = self.head(w, &lead, self.mark(&ctx.caps).1, self.folded_reason_style());
-            if rows.len() > FOLDED_ROWS {
-                rows.truncate(FOLDED_ROWS);
-                if let Some(last) = rows.last_mut() {
-                    *last = ellipsized(last, w as usize);
-                }
-            }
-            let gutter = format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter));
-            let note = format!("{}{}", t(said), t(Msg::ClickForDetails));
-            rows.extend(wrapped(&note, w, muted(), &gutter));
+            let mark = (
+                format!("{} ", caps.g(Glyph::ToolMark)),
+                self.mark(&ctx.caps).1,
+            );
+            let gutter = (
+                format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter)),
+                muted(),
+            );
+            let mut rows = Vec::new();
+            // One row of the reason, so the row naming the page always follows.
+            let lead = if self.reason().is_some() {
+                let head = self.head(w, &mark.0, mark.1, self.folded_reason_style());
+                let cut = head.len() > 1;
+                rows.extend(head.into_iter().take(1).map(|row| {
+                    if cut {
+                        ellipsized(&row, w as usize)
+                    } else {
+                        row
+                    }
+                }));
+                gutter
+            } else {
+                mark
+            };
+            // The address gives way first: which tool and why must both survive.
+            let note = format!(" · {}", t(said));
+            let fixed = width::str_width(&lead.0)
+                + width::str_width(&self.called("-"))
+                + width::str_width(&note)
+                - 1;
+            let room = (w as usize).saturating_sub(fixed);
+            let subject = if room < 8 {
+                String::new()
+            } else {
+                width::elide_middle(&flatten(&self.subject()), room)
+            };
+            rows.push(
+                Line::from_spans(vec![
+                    Span::styled(lead.0, lead.1),
+                    Span::styled(self.called(&subject), self.folded_style()),
+                    Span::styled(note, muted()),
+                ])
+                .truncate(w as usize),
+            );
             return rows;
         }
         if self.reason().is_none() {
@@ -7734,18 +7765,43 @@ mod unread_page_display_tests {
         for args in [explained, r#"{"url":"https://x.example/app"}"#] {
             let block = fetch(args, NEEDS_JS);
             let folded = block.summary_lines(&ctx);
-            assert_eq!(folded.len(), 2, "{folded:?}");
-            assert!(folded[1]
-                .plain()
-                .contains("网页内容需要浏览器加载，未能读取 · 点击查看详情"));
+            let last = folded.last().expect("a row").plain();
+            assert!(
+                last.contains("WebFetch(https://x.example/app) · 需要浏览器加载，未能读取"),
+                "{last}"
+            );
+            let rows = if args == explained { 2 } else { 1 };
+            assert_eq!(folded.len(), rows, "{folded:?}");
             assert_eq!(alarmed(&folded), "");
             assert_eq!(folded[0].spans[0].style.fg, bad().fg, "the mark stays red");
 
             let open = block.lines(&ctx);
             assert_eq!(alarmed(&open), "");
             assert!(open.iter().any(|row| row.plain().contains("Title: 小模型")));
-            assert!(!open.iter().any(|row| row.plain().contains("点击查看详情")));
             assert!(block.is_failed(), "still a failure");
+        }
+    }
+
+    #[test]
+    fn a_narrow_row_shortens_the_address_not_the_tool_or_the_reason() {
+        let args = serde_json::json!({
+            "url": format!("https://x.example/{}", "long/".repeat(30)),
+            "intent": "读取魔搭小模型合集页，筛选近半年发布的量化模型".repeat(3),
+        })
+        .to_string();
+        let block = fetch(&args, NEEDS_JS);
+        for w in [100, 60, 40] {
+            let rows = block.summary_lines(&RenderCtx::bare(w));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|row| row.width() <= w as usize), "{rows:?}");
+            assert!(rows[0].plain().ends_with('…'), "{rows:?}");
+            let last = rows[1].plain();
+            assert!(last.contains("WebFetch"), "{last}");
+            assert!(last.ends_with("需要浏览器加载，未能读取"), "{last}");
+        }
+        for w in 0..40 {
+            let rows = block.summary_lines(&RenderCtx::bare(w));
+            assert!(rows.iter().all(|row| row.width() <= w as usize), "{rows:?}");
         }
     }
 
