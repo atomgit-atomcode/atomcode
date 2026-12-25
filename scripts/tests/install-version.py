@@ -87,7 +87,16 @@ printf 'RESULT=%s\\n' "$VERSION"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("ATOMCODE_VERSION", result.stderr)
                 self.assertNotIn("RESULT=", result.stdout)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 3)
+
+    def test_release_manifest_is_checked_between_api_and_main_manifest(self):
+        """API fails → release-asset latest.json → main-branch latest.json, in that order."""
+        result, calls = self.resolve("", '{"version":"v9.8.5"}', api_status=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("RESULT=v9.8.5", result.stdout)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].endswith("/releases/latest"))
+        self.assertTrue(calls[1].endswith("/releases/download/latest/latest.json"))
 
     @unittest.skipUnless(BASH, "no working bash is available")
     def test_empty_api_metadata_still_falls_back_with_pipefail(self):

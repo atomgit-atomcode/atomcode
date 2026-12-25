@@ -16,6 +16,7 @@ set -eu
 
 REPO_BASE="https://atomgit.com/atomgit_atomcode/atomcode/releases/download"
 REPO_LATEST_API="https://api.atomgit.com/api/v5/repos/atomgit_atomcode/atomcode/releases/latest"
+REPO_LATEST_RELEASE_MANIFEST="${REPO_BASE}/latest/latest.json"
 REPO_LATEST_MANIFEST="https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/latest.json"
 
 # --- detect platform ---
@@ -152,6 +153,12 @@ else
     fi
     if [ -z "$VERSION" ]; then
         echo "==> Release API unavailable; checking release manifest"
+        if metadata=$($_fetch "$REPO_LATEST_RELEASE_MANIFEST"); then
+            VERSION=$(printf '%s\n' "$metadata" | release_tag version)
+        fi
+    fi
+    if [ -z "$VERSION" ]; then
+        echo "==> Release manifest unavailable; checking main manifest"
         if metadata=$($_fetch "$REPO_LATEST_MANIFEST"); then
             VERSION=$(printf '%s\n' "$metadata" | release_tag version)
         fi
@@ -199,16 +206,25 @@ fi
 # --- verify the published digest ---
 #
 # latest.json publishes { version, commit, released_at, binaries: { "<target>":
-# { sha256, size } } } for the latest release. The digest travels over the same
-# channel as the binary, so this catches a truncated transfer or a swapped
-# mirror, not a compromised release host. A mismatch is fatal.
+# { sha256, size } } }. The digest travels over the same channel as the binary,
+# so this catches a truncated transfer or a swapped mirror, not a compromised
+# release host. A mismatch is fatal.
 #
-# Only the latest release carries a manifest: a pinned older tag, or a target the
-# release skipped, has no digest anywhere. Those are loud and need an explicit
-# opt-out rather than a silent unverified install.
+# Prefer the manifest shipped inside THIS release (releases/download/<VERSION>/latest.json):
+# the binary and its digest are published together, so a fresh release verifies
+# without waiting for main/latest.json to be synced (which can lag behind the
+# release). Fall back to the main-branch manifest for older releases that predate
+# the per-release asset.
+#
+# A release without any digest anywhere (an old pinned tag, a skipped target) is
+# loud and needs an explicit opt-out rather than a silent unverified install.
 target_key="${os}-${arch}"
-manifest=$($_fetch "$REPO_LATEST_MANIFEST" 2>/dev/null || true)
+manifest=$($_fetch "${REPO_BASE}/${VERSION}/latest.json" 2>/dev/null || true)
 manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
+if [ -z "$manifest_version" ] || [ "$manifest_version" != "$VERSION" ]; then
+    manifest=$($_fetch "$REPO_LATEST_MANIFEST" 2>/dev/null || true)
+    manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
+fi
 published_sha=""
 if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
     # The manifest may be single-line or pretty-printed (multi-line). Flatten
