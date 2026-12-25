@@ -411,10 +411,10 @@ try {
     "external writer\n",
   );
   assert.equal(await editor.inputValue(), "unsaved conflict draft\n");
-  page.once("dialog", (dialog) => dialog.dismiss());
   await panel
     .getByRole("button", { name: "Close hello.ts", exact: true })
     .click();
+  await page.getByRole("button", { name: /^(Keep editing|继续编辑)$/ }).last().click();
   assert.equal(await editor.isVisible(), true);
   let releaseReload;
   const reloadGate = new Promise(resolve => { releaseReload = resolve; });
@@ -423,11 +423,11 @@ try {
     await reloadGate;
     await route.fulfill({ response });
   });
-  page.once("dialog", (dialog) => dialog.accept());
   await panel
     .locator(".workbench-editor-actions")
     .getByRole("button", { name: "Reload", exact: true })
     .click();
+  await page.getByRole("button", { name: /^(Discard and reload|丢弃并重新载入)$/ }).click();
   await until(() => editor.evaluate(el => el.readOnly));
   await editor.focus();
   await page.keyboard.type("must not overwrite reload");
@@ -437,8 +437,8 @@ try {
   await page.unroute("**/workbench/text?*");
   await until(() => editor.evaluate(el => !el.readOnly));
   await editor.fill("session A retained draft\n");
-  page.once("dialog", (dialog) => dialog.accept());
   await panel.getByRole("button", {name:"Close workspace panel", exact:true}).click();
+  await page.getByRole("button", { name: /^(Keep drafts and close|保留草稿并关闭)$/ }).click();
   await page.locator(".workbench-toggle").click();
   assert.equal(await editor.inputValue(), "session A retained draft\n");
   await panel.getByRole("separator").focus();

@@ -1,3 +1,4 @@
+import { ChevronDown } from './icons';
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
@@ -290,7 +291,7 @@ export function WorkbenchGit({
           <span class="git-branch-name">{branchLabel}</span>
           {!readOnly && (
             <span class="git-branch-caret" aria-hidden="true">
-              ▾
+              <ChevronDown />
             </span>
           )}
         </button>

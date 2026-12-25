@@ -1,3 +1,4 @@
+import { ChevronDown } from './icons';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ApprovalMode } from '../api';
 import { useT } from '../settings';
@@ -56,7 +57,7 @@ export function ModeSelector({
       >
         <span class="effort-prefix">{t('mode.label')}</span>
         <span class="model-selector-label">{t(current.label)}</span>
-        <span class="model-selector-chevron">▾</span>
+        <span class="model-selector-chevron"><ChevronDown /></span>
       </button>
       {configuring && <ModeModelsDialog onClose={() => setConfiguring(false)} />}
       {open && (

@@ -9,21 +9,34 @@ import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
 import { Sidebar } from './components/Sidebar';
-import { Automation } from './components/Automation';
-import { DshPluginsDialog, ThemeDialog, LanguageDialog, RemoteAccessDialog, NotificationsDialog } from './components/SettingsDialogs';
-import { ModelConfigDialog } from './components/ModelProviders';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
-import { SourceControl } from './components/SourceControl';
-import { PackageBrowser } from './components/PackageBrowser';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
+import { Notice } from './components/Notice';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { MenuIcon, RightPanelIcon } from './components/icons';
+import { SettingsNavContext } from './components/SettingsShell';
+import { showToast } from './lib/toast';
+import { lazyPanel, preloadPanels } from './lib/lazyPanel';
+import { loadMathEngine } from './lib/mathEngine';
 import { applyConfigDefaults, initNotificationPermissionPrompt } from './lib/notifications';
 import { sessionMessagesToMarkdownLines } from './lib/historyMessages';
 import { ArtifactWorkspaceProvider } from './components/TurnArtifactsCard';
 import { FileViewerContext, type FileViewerRoute, type FileViewerView } from './lib/fileViewer';
 import { workspaceRelativePath } from './lib/turnArtifacts';
+
+const settingsDialogs = () => import('./components/SettingsDialogs');
+const DshPluginsDialog = lazyPanel(() => settingsDialogs().then(m => m.DshPluginsDialog));
+const ThemeDialog = lazyPanel(() => settingsDialogs().then(m => m.ThemeDialog));
+const LanguageDialog = lazyPanel(() => settingsDialogs().then(m => m.LanguageDialog));
+const RemoteAccessDialog = lazyPanel(() => settingsDialogs().then(m => m.RemoteAccessDialog));
+const NotificationsDialog = lazyPanel(() => settingsDialogs().then(m => m.NotificationsDialog));
+const ModelConfigDialog = lazyPanel(() => import('./components/ModelProviders').then(m => m.ModelConfigDialog));
+const Automation = lazyPanel(() => import('./components/Automation').then(m => m.Automation));
+const SourceControl = lazyPanel(() => import('./components/SourceControl').then(m => m.SourceControl));
+const PackageBrowser = lazyPanel(() => import('./components/PackageBrowser').then(m => m.PackageBrowser));
 
 // 从 URL (?session=<id>) 读取要打开的会话 id（短 id），用于刷新后恢复。
 function readSessionIdFromUrl(): string | null {
@@ -148,6 +161,12 @@ export function App() {
   // 插件只会越来越多，它需要自己的地址、自己的返回，也要能直接从外部打开。
   const [routeHash, setRouteHash] = useState(() => window.location.hash);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+  useEffect(() => preloadPanels([loadMathEngine]), []);
+  // Moving between sections swaps the dialog but not the panel people see, so
+  // only the first one arrives with the opening animation.
+  const [settingsMoved, setSettingsMoved] = useState(false);
+  const moveSettings = useCallback((section: SettingsSection) => { setSettingsMoved(true); setSettingsSection(section); }, []);
+  useEffect(() => { if (!settingsSection) setSettingsMoved(false); }, [settingsSection]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sessionListVersion, setSessionListVersion] = useState(0);
@@ -701,7 +720,7 @@ export function App() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch {
-      alert(t('sidebar.exportFailed'));
+      showToast(t('sidebar.exportFailed'), 'error');
     } finally {
       setHeaderExporting(false);
     }
@@ -770,8 +789,8 @@ export function App() {
         {browseSession
           // Browsing never activates the session: its workspace opens read-only.
           ? historyWorkbench !== browseSession.id && <button class="workbench-toggle" aria-expanded={false}
-              onClick={() => setHistoryWorkbench(browseSession.id)}>{lang === 'zh' ? '工作区' : 'Workspace'}</button>
-          : (!workbenchOpen || !sessionId) && <button class="workbench-toggle" disabled={restoring} onClick={() => { if (!sessionId) openNewSession(cwd || undefined); setWorkbenchOpen(true); }} aria-expanded={workbenchOpen && !!sessionId}>{lang === 'zh' ? '工作区' : 'Workspace'}</button>}
+              onClick={() => setHistoryWorkbench(browseSession.id)}><RightPanelIcon /><span class="workbench-toggle-label">{lang === 'zh' ? '工作区' : 'Workspace'}</span></button>
+          : (!workbenchOpen || !sessionId) && <button class="workbench-toggle" disabled={restoring} onClick={() => { if (!sessionId) openNewSession(cwd || undefined); setWorkbenchOpen(true); }} aria-expanded={workbenchOpen && !!sessionId}><RightPanelIcon /><span class="workbench-toggle-label">{lang === 'zh' ? '工作区' : 'Workspace'}</span></button>}
         {/* Mobile-only floating menu button (the old top bar carried the ☰; the
             redesign has no top bar, so a fixed button gives mobile drawer access). */}
         <button
@@ -780,7 +799,7 @@ export function App() {
           aria-label={t('header.menu')}
           title={t('header.sessionList')}
         >
-          ☰
+          <MenuIcon />
         </button>
 
         {activeSession?.name && !isLanding && !browseSession && (
@@ -834,7 +853,7 @@ export function App() {
                   <span>{t('sidebar.rename')}</span>
                 </button>
                 <button class="item-menu-row" disabled={forking || executionActive || !!browseSession}
-                  onClick={() => void handleForkSession().catch(error => alert(String(error)))}>
+                  onClick={() => void handleForkSession().catch(error => showToast(error instanceof Error ? error.message : String(error), 'error'))}>
                   <span>{t(forking ? 'cmd.fork.pending' : 'cmd.fork.desc')}</span>
                 </button>
                 <button
@@ -864,12 +883,13 @@ export function App() {
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
           <div class="session-chat-column">
-          {newChatHeld && <div class="session-fork-notice" role="status"><span>{t('context.newChatHeld')}</span></div>}
-          {forkNotice?.id === sessionId && <div class="session-fork-notice" role="status"><span>{forkNotice.text}</span></div>}
+          {newChatHeld && <Notice class="session-fork-notice">{t('context.newChatHeld')}</Notice>}
+          {forkNotice?.id === sessionId && <Notice class="session-fork-notice" onDismiss={() => setForkNotice(null)}>{forkNotice.text}</Notice>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
             sessionId: displayedSessionId,
             cwd: displayedCwd,
           }}>
+          <ErrorBoundary resetKey={displayedSessionId} class="view-failed-chat">
           <Chat
             browseSession={browseSession}
             onExecutionState={reportExecution}
@@ -903,6 +923,7 @@ export function App() {
             onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}
             onOpenPackages={runtimePackages ? openPackages : undefined}
           />
+          </ErrorBoundary>
           </ArtifactWorkspaceProvider>
           </div>
           {Array.from(new Set([...retainedWorkbenches,...((workbenchOpen || pluginRequest?.sessionId === sessionId) && sessionId ? [sessionId] : [])])).map(owner => {
@@ -958,6 +979,8 @@ export function App() {
           onClose={() => setShowSourceControl(false)}
         />
       )}
+      <SettingsNavContext.Provider value={moveSettings}>
+      <div class={settingsMoved ? 'settings-seat is-moved' : 'settings-seat'}>
       {settingsSection === 'plugins' && <DshPluginsDialog onClose={() => setSettingsSection(null)} />}
       {settingsSection === 'theme' && (
         <ThemeDialog onClose={() => setSettingsSection(null)} />
@@ -974,6 +997,8 @@ export function App() {
       {settingsSection === 'notifications' && (
         <NotificationsDialog onClose={() => setSettingsSection(null)} />
       )}
+      </div>
+      </SettingsNavContext.Provider>
       {headerDialog === 'rename' && activeSession && (
         <RenameDialog
           session={activeSession}

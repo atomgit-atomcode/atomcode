@@ -1,3 +1,5 @@
+import { ScheduleIcon } from './icons';
+import { WorkingMark } from './Loading';
 import { ModalOverlay } from './ModalOverlay';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useSettings } from '../settings';
@@ -8,9 +10,6 @@ import { foldScheduleRuns } from '../lib/scheduleHistory';
 import { ConfirmDialog } from './ConfirmDialog';
 import './Automation.css';
 
-export function ScheduleIcon() {
-  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2" stroke-linecap="round"/></svg>;
-}
 interface Props {
   cwd: string;
   onClose: () => void;
@@ -281,7 +280,7 @@ export function Automation({ cwd, onClose, onSession, onCreateInChat }: Props) {
           {notice && <div class="automation-feedback" role="status">{notice}</div>}
           <div class="automation-toolbar"><div class="segmented" role="group" aria-label={text('状态筛选', 'Filter status')}>{[['all', text('全部', 'All')], ['enabled', text('已启用', 'Enabled')], ['disabled', text('已暂停', 'Paused')]].map(([value, label]) => <button key={value} class={'segmented-btn' + (filter === value ? ' active' : '')} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><input class="menu-input automation-search" type="search" aria-label={text('搜索任务', 'Search tasks')} placeholder={text('搜索名称、指令或工作目录', 'Search name, instructions or directory')} value={query} onInput={event => setQuery(event.currentTarget.value)}/><button class="ghost-btn" onClick={() => void refresh()} aria-label={text('刷新任务列表', 'Refresh tasks')}>{loading && settled ? text('刷新中…', 'Refreshing…') : text('刷新', 'Refresh')}</button></div>
           {loadError && <div class="modal-error" role="alert">{loadError} <button class="btn" onClick={() => void refresh()}>{text('重试加载任务', 'Retry loading tasks')}</button></div>}
-          {!settled && loading && <div class="modal-loading">{text('正在加载任务…', 'Loading tasks…')}</div>}
+          {!settled && loading && <div class="modal-loading" role="status"><WorkingMark />{text('正在加载任务…', 'Loading tasks…')}</div>}
           {!selected && draft && <div class="automation-card is-open">{editor()}</div>}
           <div class="automation-catalog">{rows.map(entry => <article key={entry.task.id} class={'automation-card' + (selected?.task.id === entry.task.id ? ' is-open' : '')}>
             <button class="automation-card-heading" disabled={busy} aria-expanded={selected?.task.id === entry.task.id} onClick={() => navigate(() => selected?.task.id === entry.task.id ? closeEditor() : open(entry))}><ScheduleIcon/><div class="automation-card-content"><strong>{entry.task.title}</strong><span>{ruleText(entry.task.schedule)} · {entry.task.cwd}</span>{entry.next_run && entry.task.enabled && !(missing && selected?.task.id === entry.task.id) && <small>{text('预计下次（本设备）', 'Next (device time)')}: {date(entry.next_run.at)}</small>}</div><span class="automation-badge">{missing && selected?.task.id === entry.task.id ? text('已删除', 'Deleted') : entry.task.enabled ? text('已启用', 'Enabled') : text('已暂停', 'Paused')}</span>{entry.running && !(missing && selected?.task.id === entry.task.id) && <span class="automation-badge status-running">{text('运行中', 'Running')}</span>}{entry.task.enabled && entry.registration !== 'registered' && !(missing && selected?.task.id === entry.task.id) && <span class="automation-registration-warning" title={entry.registration_error || text('系统调度需检查', 'Check OS registration')}>!</span>}<span class="automation-chevron" aria-hidden="true">{selected?.task.id === entry.task.id ? '−' : '+'}</span></button>

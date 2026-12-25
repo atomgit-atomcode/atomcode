@@ -1,3 +1,4 @@
+import { ImageViewer } from './ImageViewer';
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchPreview, workbenchRequest, type Change } from "../api";
@@ -53,9 +54,11 @@ export function FileContent({
   const view = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<Loaded>();
   const [error, setError] = useState("");
+  const [enlarged, setEnlarged] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     setLoaded(undefined);
+    setEnlarged(false);
     setError("");
     if (draftText !== undefined) {
       setLoaded({ url: "", image: false, text: draftText });
@@ -109,8 +112,15 @@ export function FileContent({
       ) : !loaded ? (
         <p role="status" class="workbench-status">{t("filePreview.loading")}</p>
       ) : loaded.image ? (
-        <img src={loaded.url} alt={filename}
-          onError={() => setError(t("filePreview.invalidImage"))} />
+        <>
+          <button type="button" class="workbench-image" onClick={() => setEnlarged(true)}
+            aria-label={t("chat.previewImage", { n: 1 })}>
+            <img src={loaded.url} alt={filename}
+              onError={() => setError(t("filePreview.invalidImage"))} />
+          </button>
+          {enlarged && <ImageViewer images={[{ src: loaded.url!, alt: filename, filename }]} index={0}
+            onIndex={() => {}} onClose={() => setEnlarged(false)} />}
+        </>
       ) : /\.(md|markdown)$/i.test(path) ? (
         <div class="workbench-markdown">
           <Markdown content={loaded.text} sessionId={session} documentPath={path} />

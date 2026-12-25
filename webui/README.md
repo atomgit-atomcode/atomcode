@@ -37,6 +37,19 @@ ATOMCODE_WEBUI_DEV=http://localhost:5173 cargo run -p atomcode-daemon -- --port 
 API calls still hit the daemon; only the static page is redirected, so you keep
 live HMR while talking to the real backend.
 
+## Look at the page without a daemon
+
+`scripts/visual-fixture.mjs` serves the built page with made-up sessions, so a
+visual change can be checked without a provider or your own data:
+
+```bash
+npm run build
+node scripts/visual-fixture.mjs --out=/tmp/shots   # screenshots, light and dark
+node scripts/visual-fixture.mjs --serve            # leave it up to click through
+```
+
+`CONTEXT_BROWSER` points it at a Chromium other than Playwright's own.
+
 ## Build for release
 
 ```bash

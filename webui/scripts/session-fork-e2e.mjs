@@ -93,9 +93,8 @@ try {
     if(entry==='menu') {
       refused=true;
       await page.locator('.session-title-btn').click();
-      const refusal=page.waitForEvent('dialog').then(async dialog=>{assert(dialog.message().includes('session is busy'));await dialog.accept();});
       await page.getByRole('button',{name:'Copy this conversation and switch to the copy'}).click();
-      await refusal;
+      await page.getByRole('alert').filter({hasText:'session is busy'}).waitFor();
       assert.equal(copied,false);
       assert.equal(await page.locator('.session-title-text').textContent(),source.name);
       refused=false;requests=[];

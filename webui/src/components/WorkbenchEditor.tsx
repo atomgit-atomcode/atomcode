@@ -1,3 +1,4 @@
+import { ask } from "../lib/ask";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchRequest } from "../api";
 import {
@@ -95,11 +96,12 @@ export function WorkbenchEditor({
     if (busy) return;
     if (
       draftDirty(latest.current) &&
-      !confirm(
-        zh
-          ? "重新载入会丢弃这个文件的未保存草稿，确定继续？"
-          : "Reload and discard this file’s unsaved draft?",
-      )
+      !(await ask({
+        title: zh ? "丢弃未保存的草稿？" : "Discard the unsaved draft?",
+        body: zh ? "重新载入会用磁盘上的内容替换这份草稿。" : "Reloading replaces this draft with the file on disk.",
+        confirmLabel: zh ? "丢弃并重新载入" : "Discard and reload",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     setBusy(true);

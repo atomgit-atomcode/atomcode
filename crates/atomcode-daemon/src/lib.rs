@@ -2677,7 +2677,7 @@ async fn serve_webui_index(
             }
         }
     }
-    webui::serve_webui(uri).await
+    webui::serve_webui(uri, req.headers().clone()).await
 }
 
 /// First value for `key` in a raw `a=b&c=d` query string. Returns the raw

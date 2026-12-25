@@ -1,4 +1,5 @@
 import { SessionSettingsSection, useDshBrowserCatalog } from './DshCardCatalog';
+import { WorkingMark } from './Loading';
 import { ModalOverlay } from './ModalOverlay';
 // Individual settings dialogs: theme, language, notifications, remote access.
 // Model settings live in ./ModelProviders.
@@ -8,7 +9,11 @@ import { ComponentChildren } from 'preact';
 import DOMPurify from 'dompurify';
 import { useEffect, useId, useState, useRef } from 'preact/hooks';
 import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, trustDshPackage, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
-import { useSettings, Theme, FontScale } from '../settings';
+import { useSettings, Theme, FontScale, type SettingsSection } from '../settings';
+import { SettingsNav } from './SettingsShell';
+import { CloseIcon } from './icons';
+import { copyToClipboard } from '../lib/clipboard';
+import { showToast } from '../lib/toast';
 import { Lang } from '../i18n';
 import {
   loadPrefs,
@@ -24,16 +29,15 @@ function SettingsModal({
   wide,
   movable,
   cardClass,
-  hideFooter,
+  section,
   onClose,
   children,
 }: {
   title: string;
+  section: SettingsSection;
   wide?: boolean;
   movable?: boolean;
   cardClass?: string;
-  // 弹窗自带底部操作（如「添加模型」的 关闭/添加）时隐藏这里的页脚关闭，避免重复。
-  hideFooter?: boolean;
   onClose: () => void;
   children: ComponentChildren;
 }) {
@@ -79,23 +83,16 @@ function SettingsModal({
   } : undefined;
   return (
     <ModalOverlay>
-      <div ref={card} class={'modal-card' + (wide ? '' : ' modal-card-sm') + (cardClass ? ` ${cardClass}` : '')}
+      <div ref={card} class={'modal-card settings-shell' + (wide ? '' : ' modal-card-sm') + (cardClass ? ` ${cardClass}` : '')}
         style={movable && (offset.x || offset.y) ? { transform: `translate(${offset.x}px, ${offset.y}px)` } : undefined}>
         <div class="modal-header" {...move}>
-          <span>⚙</span>
           <h3>{title}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
-            ×
+            <CloseIcon />
           </button>
         </div>
+        <SettingsNav current={section} />
         <div class="modal-body">{children}</div>
-        {!hideFooter && (
-          <div class="modal-footer">
-            <button class="btn" onClick={onClose}>
-              {t('settings.close')}
-            </button>
-          </div>
-        )}
       </div>
     </ModalOverlay>
   );
@@ -117,7 +114,7 @@ export function ThemeDialog({ onClose }: { onClose: () => void }) {
     { value: 'xlarge', label: t('settings.fontScale.xlarge') },
   ];
   return (
-    <SettingsModal title={t('settings.menuTheme')} onClose={onClose}>
+    <SettingsModal section="theme" title={t('settings.menuTheme')} onClose={onClose}>
       <div class="field-group">
         <span class="modal-label">{t('settings.theme')}</span>
         <div class="segmented">
@@ -174,7 +171,7 @@ export function LanguageDialog({ onClose }: { onClose: () => void }) {
     { value: 'en', label: 'English' },
   ];
   return (
-    <SettingsModal title={t('settings.menuLang')} onClose={onClose}>
+    <SettingsModal section="language" title={t('settings.menuLang')} onClose={onClose}>
       <div class="field-group">
         <span class="modal-label">{t('settings.language')}</span>
         <div class="segmented">
@@ -235,7 +232,7 @@ export function NotificationsDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <SettingsModal title={t('settings.notifications.title')} onClose={onClose}>
+    <SettingsModal section="notifications" title={t('settings.notifications.title')} onClose={onClose}>
       <div class="field-group">
         {!supported && (
           <div class="field-hint">{t('settings.notifications.unsupported')}</div>
@@ -328,18 +325,19 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   function copy() {
     const url = status?.remote_url;
     if (!url) return;
-    navigator.clipboard?.writeText(url).then(() => {
+    void copyToClipboard(url).then(done => {
+      if (!done) { showToast(t('code.copyFailed'), 'error'); return; }
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
   }
 
   return (
-    <SettingsModal title={t('remote.title')} onClose={onClose}>
+    <SettingsModal section="remote" title={t('remote.title')} onClose={onClose}>
       <div class="field-group remote-access">
         <p class="field-hint">{t('remote.intro')}</p>
 
-        {loading && <div class="modal-loading">{t('remote.loading')}</div>}
+        {loading && <div class="modal-loading" role="status"><WorkingMark />{t('remote.loading')}</div>}
 
         {!loading && status && (
           <>
@@ -483,7 +481,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const setupError = error.includes('DSH requires Node >=24.9') || error.includes('fetch the pinned DSH runtime with Node 24.9')
     ? t('plugins.nodeRequired')
     : error.includes('Runtime download returned HTTP 404') ? t('plugins.runtimeUnavailable') : null;
-  return <SettingsModal title={t('plugins.title')} wide movable cardClass="dsh-plugin-dialog" onClose={onClose}>
+  return <SettingsModal section="plugins" title={t('plugins.title')} wide movable cardClass="dsh-plugin-dialog" onClose={onClose}>
     <form class="field-group" onSubmit={e => {
       e.preventDefault();
       if (!spec.trim() || installing) return;

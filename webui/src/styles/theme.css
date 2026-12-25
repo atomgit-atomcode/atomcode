@@ -52,7 +52,14 @@ html {
   --app-link-color:#4daafc; --app-modal-background:#00000073; --app-transparent-inner-border:#ffffff1a;
   --app-diff-deletion-foreground:#f14c4c; --app-diff-addition-foreground:#74c991;
   --app-spacing-small:4px; --app-spacing-medium:8px; --app-spacing-large:12px; --app-spacing-xlarge:16px;
-  --corner-radius-small:6px; --corner-radius-medium:10px; --corner-radius-large:14px;
+  --corner-radius-small:8px; --corner-radius-medium:12px; --corner-radius-large:16px; --corner-radius-panel:24px;
+  /* Elevation is a hairline plus a very soft shadow: floating surfaces separate
+     by their edge, not by a dark halo. */
+  --app-hairline:rgba(255,255,255,0.12);
+  --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(0,0,0,0.12);
+  --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(0,0,0,0.36);
+  --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(0,0,0,0.48);
+  --app-bubble-background:#2c2c2e; --app-hover-background:#ffffff14;
   --app-sans-font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif;
   --app-serif-font-family:'Tiempos Text','Source Serif 4','Songti SC',ui-serif,Georgia,Cambria,'Times New Roman',serif;
   /* Prefer explicit Latin and CJK faces so mixed paths remain stable on
@@ -80,6 +87,11 @@ html {
   --app-link-color:#0969da; --app-transparent-inner-border:#00000012;
   --app-spinner-foreground:var(--app-brand-button);
   --app-diff-deletion-foreground:#cf222e;
+  --app-hairline:rgba(15,17,21,0.10);
+  --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(15,17,21,0.04);
+  --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(15,17,21,0.10);
+  --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(15,17,21,0.18);
+  --app-bubble-background:#f3f4f6; --app-hover-background:#2631480f; --app-modal-background:#0000003d;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']):not([data-theme='light']) {
@@ -99,6 +111,11 @@ html {
     --app-link-color:#0969da; --app-transparent-inner-border:#00000012;
     --app-spinner-foreground:var(--app-brand-button);
     --app-diff-deletion-foreground:#cf222e;
+    --app-hairline:rgba(15,17,21,0.10);
+    --app-elevation-soft:0 0 0 1px var(--app-hairline),0 4px 16px rgba(15,17,21,0.04);
+    --app-elevation-panel:0 0 0 1px var(--app-hairline),0 8px 28px rgba(15,17,21,0.10);
+    --app-elevation-modal:0 0 0 1px var(--app-hairline),0 24px 64px rgba(15,17,21,0.18);
+    --app-bubble-background:#f3f4f6; --app-hover-background:#2631480f; --app-modal-background:#0000003d;
   }
 }
 

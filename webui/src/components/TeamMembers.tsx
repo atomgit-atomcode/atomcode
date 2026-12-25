@@ -1,3 +1,4 @@
+import { ChevronDown } from './icons';
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { getTeamMembers, getTeamTranscript, type TeamMember, type TeamTranscript } from '../api';
@@ -73,7 +74,7 @@ export function TeamMembers({ project, lead, panelHost }: {
   return <div class="team-switcher" ref={root}>
     <button ref={trigger} type="button" class="team-trigger" aria-expanded={open}
       aria-controls="team-roster" onClick={() => setOpen(value => !value)}>
-      <span>{t('team.button', { count: members.length })}</span><span aria-hidden="true">▾</span>
+      <span>{t('team.button', { count: members.length })}</span><ChevronDown />
     </button>
     {open && <div class="team-roster" id="team-roster" aria-label={t('team.title')}>
       <button type="button" class="team-row" aria-current={!member ? 'true' : undefined}

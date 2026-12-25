@@ -1,3 +1,4 @@
+import { SkeletonConversation } from './Loading';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { getSessionPage, type DisplayHistoryCursor, type SessionMetaWithProject } from '../api';
 import type { ComponentChildren } from 'preact';
@@ -139,6 +140,6 @@ export function SessionBrowse({ session, renderMessages, live = false, onReading
   }}><div class="timeline-inner">
     {older && <button class="history-load-more" disabled={loading} onClick={() => void loadOlder()}>{loading ? '…' : t('chat.loadEarlierHistory')}</button>}
     {failed && <div role="alert">{t('chat.historyFailed')}<button onClick={() => older ? void loadOlder() : setRetry(n => n + 1)}>{t('chat.historyRetry')}</button></div>}
-    {messages === null ? !failed && <div role="status">{t('chat.historyLoading')}</div> : renderMessages(messages, () => viewport.current, live || unsettled)}
+    {messages === null ? !failed && <SkeletonConversation label={t('chat.historyLoading')} /> : renderMessages(messages, () => viewport.current, live || unsettled)}
   </div></div>;
 }

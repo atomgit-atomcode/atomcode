@@ -2,11 +2,8 @@ import { apiFetch, hasRelayPairing } from './lib/transport';
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
-// Bundled serif for the landing greeting (close to claude.ai's display serif).
-import '@fontsource/source-serif-4/400.css';
+// Bundled serif for the wordmark, at the one weight nearest to what it uses.
 import '@fontsource/source-serif-4/500.css';
-// KaTeX 数学渲染样式（字体经 Vite 打包进 dist，随二进制嵌入）。
-import 'katex/dist/katex.min.css';
 import './styles/theme.css';
 import './styles/app.css';
 import './index.css';
@@ -14,6 +11,9 @@ import './index.css';
 import { AuthRequired } from './components/AuthRequired';
 import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { Toasts } from './components/Toasts';
+import { Questions } from './components/Questions';
 import { signedIn, probeWebuiAccess } from './lib/compat';
 import { createAccessRecovery } from './lib/accessRecovery';
 import { getToken } from './api';
@@ -124,11 +124,15 @@ function NoticeStack() {
 }
 
 void signedIn(apiFetch, getToken()).then((ok) => {
+  const root = document.getElementById('app')!;
+  root.textContent = ''; // the boot screen from index.html
   render(
     <SettingsProvider>
       <NoticeStack />
-      <Root signedIn={ok} />
+      <ErrorBoundary class="view-failed-page"><Root signedIn={ok} /></ErrorBoundary>
+      <Toasts />
+      <Questions />
     </SettingsProvider>,
-    document.getElementById('app')!,
+    root,
   );
 });

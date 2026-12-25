@@ -41,6 +41,8 @@ interface SettingsCtx {
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
+/** For class components, which cannot use the hooks below. */
+export const SettingsContext = Ctx;
 
 const THEME_KEY = 'atomcode.theme';
 const LANG_KEY = 'atomcode.lang';

@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { useT } from '../settings';
+import { Notice } from './Notice';
 import { compatNoticeDismissed, dismissCompatNotice, missingCssSince } from '../lib/compat';
 
 /**
@@ -14,19 +15,9 @@ export function CompatNotice() {
   const [hidden, setHidden] = useState(() => compatNoticeDismissed());
   if (since === null || hidden) return null;
   return (
-    <div class="compat-notice" role="status">
-      <span>{t('compat.oldBrowser', { version: String(since) })}</span>
-      <button
-        type="button"
-        class="compat-notice-close"
-        aria-label={t('compat.dismiss')}
-        onClick={() => {
-          dismissCompatNotice();
-          setHidden(true);
-        }}
-      >
-        ×
-      </button>
-    </div>
+    <Notice tone="warning" class="compat-notice" dismissLabel={t('compat.dismiss')} onDismiss={() => {
+      dismissCompatNotice();
+      setHidden(true);
+    }}>{t('compat.oldBrowser', { version: String(since) })}</Notice>
   );
 }

@@ -156,8 +156,9 @@ try {
   await panel.getByRole('button',{name:'Edit',exact:true}).click();
   await editor.fill('unsaved viewer draft');
   const writesBeforePreview=writes.length;
-  page.once('dialog', dialog=>dialog.accept());
-  await close();
+  await panel.getByRole('button',{name:'Close workspace panel',exact:true}).click();
+  await page.getByRole('button',{name:'Keep drafts and close',exact:true}).click();
+  await panel.waitFor({state:'hidden'});
   await link('Both').click();
   await preview().getByText('unsaved viewer draft',{exact:true}).waitFor();
   assert.equal(await editor.count(),0,'explicit content opening leaves edit mode');

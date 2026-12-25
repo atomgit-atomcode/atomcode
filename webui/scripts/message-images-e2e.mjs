@@ -98,6 +98,10 @@ try {
       input.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
     },{data:png,size:1_774_142});
     await page.locator('.input-thumb').waitFor();
+    await page.locator('.input-thumb-open').click(); await modal.waitFor();
+    assert.equal(await modal.getByRole('button',{name:'Next image',exact:true}).count(),0,'one image has nowhere to step to');
+    await page.keyboard.press('Escape'); await modal.waitFor({state:'detached'});
+    assert.equal(await composer.inputValue(),'Describe this image','previewing an attachment leaves the draft alone');
     await composer.press('Enter');
     await page.getByRole('alert').filter({hasText:'Compress the images'}).waitFor();
     assert.equal(await composer.inputValue(),'Describe this image');
@@ -113,6 +117,59 @@ try {
     assert.equal(submissions[1].body.message,'Describe this image');
     assert.equal(await page.locator('.input-thumb').count(),0);
   }
+  // Several attachments open as one set, and removing one keeps the others.
+  await page.evaluate(async()=>{
+    const clipboardData=new DataTransfer();
+    for(const [index,[w,h]] of [[2400,1600],[300,900],[640,480]].entries()){
+      const canvas=Object.assign(document.createElement('canvas'),{width:w,height:h});
+      const ink=canvas.getContext('2d');ink.fillStyle=['#d97757','#4a7ebb','#5a9a68'][index];ink.fillRect(0,0,w,h);
+      clipboardData.items.add(new File([await new Promise(done=>canvas.toBlob(done))],`${index}.png`,{type:'image/png'}));
+    }
+    document.querySelector('.message-input').dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+  });
+  await page.waitForFunction(()=>document.querySelectorAll('.input-thumb').length===3);
+  await page.setViewportSize({width:1000,height:700});
+  await page.locator('.input-thumb-open').first().click(); await modal.waitFor();
+  const count=modal.getByRole('status');
+  assert.equal(await count.innerText(),'1 / 3');
+  assert.equal(await modal.getByRole('button',{name:'Previous image',exact:true}).isDisabled(),true);
+  const picture=modal.locator('img');
+  await modal.locator('img.is-zoomable').waitFor();
+  const fitted=(await picture.boundingBox()).width;
+  await picture.click();
+  assert.ok((await picture.boundingBox()).width>fitted*1.5,'a click shows the picture at its own size');
+  const stage=modal.locator('.message-image-stage');
+  assert.ok(await stage.evaluate(view=>view.scrollLeft>0&&view.scrollTop>0),'zooming keeps the clicked spot in view');
+  const scrolled=await stage.evaluate(view=>view.scrollLeft);
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(from=>document.querySelector('.message-image-stage').scrollLeft>from,scrolled);
+  assert.equal(await count.innerText(),'1 / 3','zoomed in, the arrows move the picture');
+  await picture.click({position:{x:400,y:300}});
+  assert.equal(Math.round((await picture.boundingBox()).width),Math.round(fitted));
+  await page.keyboard.press('ArrowRight'); assert.equal(await count.innerText(),'2 / 3');
+  await modal.getByRole('button',{name:'Next image',exact:true}).click(); assert.equal(await count.innerText(),'3 / 3');
+  await page.keyboard.press('ArrowRight'); assert.equal(await count.innerText(),'3 / 3','stepping stops at the last image');
+  await page.keyboard.press('ArrowLeft'); assert.equal(await count.innerText(),'2 / 3','the arrows still work at the end');
+  await page.keyboard.press('ArrowRight');
+  assert.match(await modal.getByRole('link',{name:'Download',exact:true}).getAttribute('download'),/^image-3\.\w+$/);
+  if(process.env.IMAGES_SHOT) await page.screenshot({path:process.env.IMAGES_SHOT});
+  await page.keyboard.press('Escape'); await modal.waitFor({state:'detached'});
+  if(process.env.IMAGES_SHOT) await page.screenshot({path:process.env.IMAGES_SHOT.replace('.png','-composer.png')});
+  await page.locator('.input-thumb-remove').nth(1).click();
+  assert.equal(await page.locator('.input-thumb').count(),2);
+  // A picture dropped anywhere joins the draft, and the page stays where it is.
+  const prevented=await page.evaluate(async()=>{
+    const dataTransfer=new DataTransfer();
+    const canvas=Object.assign(document.createElement('canvas'),{width:40,height:40});
+    dataTransfer.items.add(new File([await new Promise(done=>canvas.toBlob(done))],'drop.png',{type:'image/png'}));
+    const send=type=>!document.querySelector('.messages-container').dispatchEvent(new DragEvent(type,{dataTransfer,bubbles:true,cancelable:true}));
+    const over=send('dragover');await new Promise(requestAnimationFrame);
+    const marked=!!document.querySelector('.input-box.is-drop-target');
+    return [over,marked,send('drop')];
+  });
+  assert.deepEqual(prevented,[true,true,true]);
+  await page.waitForFunction(()=>document.querySelectorAll('.input-thumb').length===3);
+  assert.equal(await page.locator('.input-box.is-drop-target').count(),0);
   assert.deepEqual(errors,[]);
   console.log('PASS: image previews, large clipboard upload, localized 413, and draft retry');
 } finally {

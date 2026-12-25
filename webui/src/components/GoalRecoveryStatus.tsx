@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { GoalRecoveryProgress } from '../api';
 import { useT } from '../settings';
+import { Notice } from './Notice';
 import { goalRecoveryDisplay } from '../lib/goalRecovery';
 
 // Tick this status alone, rather than re-rendering the whole conversation every second.
@@ -18,8 +19,8 @@ export function GoalRecoveryStatus({ recovery, sampledAt, kind = 'goal' }: {
   }, [sampledAt]);
   const display = goalRecoveryDisplay(recovery, sampledAt, now, kind);
   return (
-    <div class="goal-recovery-status" role="status" aria-live={display.secs > 0 ? 'off' : 'polite'}>
+    <Notice tone="warning" class="goal-recovery-status" live={display.secs > 0 ? 'off' : 'polite'}>
       {t(display.key, { attempt: recovery.attempt, max: recovery.max_attempts, secs: display.secs })}
-    </div>
+    </Notice>
   );
 }

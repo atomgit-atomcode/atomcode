@@ -4,6 +4,11 @@ import { useContext, useMemo } from 'preact/hooks';
 import { localFilePath } from '../lib/fileLinks';
 import { FileViewerContext } from '../lib/fileViewer';
 import { createMathExtensions } from '../lib/markdownMath';
+import { mathEngine, useMathReady } from '../lib/mathEngine';
+import { splitMarkdown } from '../lib/markdownBlocks';
+import { copyToClipboard } from '../lib/clipboard';
+import { showToast } from '../lib/toast';
+import { useT } from '../settings';
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -16,20 +21,22 @@ marked.use({ tokenizer: { del: () => undefined } });
 // 数学渲染：解析期分词（$...$、$$...$$、\(...\)、\[...\]），详见 lib/markdownMath.ts。
 // 扩展先于内置 tokenizer 执行；它只消费数学起点，并跳过 HTML 原文区，
 // 让代码 span/围栏由内置 tokenizer 消费（见 markdownMath.ts）。
-marked.use({ extensions: createMathExtensions() });
+marked.use({ extensions: createMathExtensions(mathEngine) });
 
 // Custom code-block renderer → matches the ported .code-block-wrapper CSS.
-const renderer = new marked.Renderer();
-renderer.code = function (code: string, infostring?: string) {
+const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+const renderCode = (copyLabel: string) => function (code: string, infostring?: string) {
   const text = code ?? '';
   if (!text.trim()) return '';
   const lang = (infostring ?? '').split(/\s+/)[0] ?? '';
   // Escape HTML in code; syntax highlighting is intentionally omitted here.
-  const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = escapeHtml(text);
   return (
     `<div class="code-block-wrapper">` +
-    `<pre><code class="${lang ? `language-${lang}` : ''}">${esc}</code></pre>` +
-    `<button class="copy-button" type="button" data-copy="${encodeURIComponent(text)}">Copy</button>` +
+    `<div class="code-block-banner"><span class="code-block-lang">${escapeHtml(lang)}</span>` +
+    `<button class="copy-button" type="button">${escapeHtml(copyLabel)}</button></div>` +
+    `<pre><code class="${lang ? `language-${escapeHtml(lang)}` : ''}">${esc}</code></pre>` +
     `</div>`
   );
 };
@@ -81,18 +88,31 @@ function highlightHtml(html: string, search: string): string {
   return doc.body.innerHTML;
 }
 
-export function Markdown({ content, search, sessionId, documentPath }: {
-  content: string; search?: string; sessionId?: string | null; documentPath?: string;
-}) {
+interface MarkdownProps { content: string; search?: string; sessionId?: string | null; documentPath?: string }
+
+/** Long replies render in pieces, so text still arriving re-renders only the last one. */
+export function Markdown({ content, ...rest }: MarkdownProps) {
+  const pieces = useMemo(() => splitMarkdown(content ?? ''), [content]);
+  const root = 'markdown-root assistant-message-content';
+  if (pieces.length === 1) return <MarkdownPiece {...rest} content={pieces[0]} class={root} />;
+  return <div class={root}>
+    {pieces.map((piece, index) => <MarkdownPiece key={index} {...rest} content={piece} class="markdown-piece" />)}
+  </div>;
+}
+
+function MarkdownPiece({ content, search, sessionId, documentPath, class: className }: MarkdownProps & { class: string }) {
   // Local links open in the owning session's workspace viewer. Without a
   // session or a viewer route they stay plain text: never browser navigation.
   const viewer = useContext(FileViewerContext);
   const linkable = Boolean(sessionId && viewer);
+  const translate = useT();
+  const copyLabel = translate('code.copy');
+  const mathReady = useMathReady();
   const { html, files } = useMemo(() => {
     const files: string[] = [];
     const links = new marked.Renderer();
     const originalLink = links.link.bind(links);
-    links.code = renderer.code;
+    links.code = renderCode(copyLabel);
     links.link = (href, title, text) => {
       const path = localFilePath(href, documentPath);
       if (path === null) return originalLink(href, title, text);
@@ -107,14 +127,14 @@ export function Markdown({ content, search, sessionId, documentPath }: {
     // （供无障碍/复制），DOMPurify 默认不放行这三个面，需显式 ADD。
     const clean = DOMPurify.sanitize(raw, {
       RETURN_DOM: true,
-      ADD_ATTR: ['data-copy', 'encoding'],
+      ADD_ATTR: ['encoding'],
       ADD_TAGS: ['semantics', 'annotation', 'maction'],
     }) as HTMLElement;
     // A blocked URL must not leave a blue, non-functional anchor behind.
     clean.querySelectorAll('a:not([href])').forEach(link => link.replaceWith(...link.childNodes));
     const sanitized = clean.innerHTML;
     return { html: search?.trim() ? highlightHtml(sanitized, search) : sanitized, files };
-  }, [content, search, linkable, documentPath]);
+  }, [content, search, linkable, documentPath, copyLabel, mathReady]);
 
   function onClick(e: MouseEvent) {
     const link = (e.target as HTMLElement)?.closest<HTMLAnchorElement>('a[data-local-file]');
@@ -125,19 +145,21 @@ export function Markdown({ content, search, sessionId, documentPath }: {
       return;
     }
     const t = (e.target as HTMLElement)?.closest('.copy-button') as HTMLElement | null;
-    if (t?.dataset.copy) {
-      navigator.clipboard?.writeText(decodeURIComponent(t.dataset.copy)).catch(() => {});
-      const prev = t.textContent;
-      t.textContent = 'Copied';
-      setTimeout(() => {
-        t.textContent = prev;
-      }, 1200);
+    // Read from the block itself: carrying a second, URL-encoded copy of every
+    // snippet in an attribute made a streaming answer re-encode all of them.
+    const code = t?.closest('.code-block-wrapper')?.querySelector('pre code')?.textContent;
+    if (t && code != null) {
+      void copyToClipboard(code).then(copied => {
+        if (!copied) { showToast(translate('code.copyFailed'), 'error'); return; }
+        t.textContent = translate('code.copied');
+        setTimeout(() => { t.textContent = copyLabel; }, 1200);
+      });
     }
   }
 
   return (
     <div
-      class="markdown-root assistant-message-content"
+      class={className}
       onClick={onClick}
       onAuxClick={event => { if ((event.target as HTMLElement)?.closest('a[data-local-file]')) event.preventDefault(); }}
       dangerouslySetInnerHTML={{ __html: html }}

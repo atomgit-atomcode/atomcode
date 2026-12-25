@@ -1,3 +1,4 @@
+import { ChevronDown } from './icons';
 import { ModelCardDialog } from './ModelCardDialog';
 import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { getModels, ModelInfo, postLiveReasoningEffort, ReasoningEffortError } from '../api';
@@ -227,7 +228,7 @@ export function ModelSelector({
           <span class="model-selector-label">{current ? current.model : t('model.label')}{currentTurn && <span class="model-next-turn-badge"> · {t('model.nextTurn')}</span>}</span>
           {current && isDup(current.model) && <span class="model-selector-provider">{providerLabel(current)}</span>}
           {current?.effort_applicable && effort !== null && <span class="model-effort-summary">{effortLabel(effort)}</span>}
-          <span class="model-selector-chevron" aria-hidden="true">▾</span>
+          <span class="model-selector-chevron"><ChevronDown /></span>
         </button>
         {effortOpen && current && (
           <div class="model-dropdown model-effort-panel" style={popupStyle}>

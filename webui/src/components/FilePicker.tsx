@@ -1,3 +1,4 @@
+import { FolderIcon, FileIcon } from './icons';
 import { ModalOverlay } from './ModalOverlay';
 // Server-side file picker modal. The browser's native file input can't expose
 // an absolute path (security), so we browse the daemon's filesystem via
@@ -94,7 +95,6 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
     <ModalOverlay>
       <div class="modal-card">
         <div class="modal-header">
-          <span>📄</span>
           <h3>{t('filepicker.title')}</h3>
           <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>×</button>
         </div>
@@ -124,14 +124,14 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
               {!loading &&
                 dirs.map((d) => (
                   <button key={'d:' + d} class="dir-item" onClick={() => enterDir(d)}>
-                    <span>📁</span>
+                    <span class="dir-row-icon"><FolderIcon /></span>
                     <span>{d}</span>
                   </button>
                 ))}
               {!loading &&
                 files.map((f) => (
                   <button key={'f:' + f} class="dir-item file-item" onClick={() => pickFile(f)}>
-                    <span>📄</span>
+                    <span class="dir-row-icon"><FileIcon /></span>
                     <span>{f}</span>
                   </button>
                 ))}

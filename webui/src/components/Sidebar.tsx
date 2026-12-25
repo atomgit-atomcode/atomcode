@@ -1,9 +1,11 @@
+import { SkeletonRows } from './Loading';
+import { showToast } from '../lib/toast';
 import { QuotaRing, useQuota } from './QuotaRing';
 import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
 import { visibleWorkspaces, applyWorkspacePreference } from '../lib/workspaceActions';
-import { ScheduleIcon } from './Automation';
+import { ScheduleIcon } from './icons';
 // Session sidebar (Claude-Code-inspired: brand + collapse at top, CC-style
 // new-conversation row, live-filtered session list, settings at the bottom;
 // collapses to an icon rail).
@@ -950,7 +952,7 @@ export function Sidebar({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch {
-      alert(t('sidebar.exportFailed'));
+      showToast(t('sidebar.exportFailed'), 'error');
     }
   }
 
@@ -1238,7 +1240,7 @@ export function Sidebar({
         >
           <ThemeGlyph />
           <span>{t('settings.menuTheme')}</span>
-          <span class="submenu-caret">{settingsSub === 'theme' ? '▾' : '▸'}</span>
+          <span class={'submenu-caret' + (settingsSub === 'theme' ? ' open' : '')}><ChevronDownIcon /></span>
         </button>
         {settingsSub === 'theme' && (
           <div class="settings-submenu">
@@ -1264,7 +1266,7 @@ export function Sidebar({
         >
           <LangGlyph />
           <span>{t('settings.menuLang')}</span>
-          <span class="submenu-caret">{settingsSub === 'language' ? '▾' : '▸'}</span>
+          <span class={'submenu-caret' + (settingsSub === 'language' ? ' open' : '')}><ChevronDownIcon /></span>
         </button>
         {settingsSub === 'language' && (
           <div class="settings-submenu">
@@ -1594,7 +1596,7 @@ export function Sidebar({
     <aside class={'session-list app-sidebar' + (open ? ' open' : '')}>
       <div class="sidebar-brand-row">
         <span class="sidebar-brand">
-<span class="sidebar-brand-name">AtomCode</span>
+          <span class="sidebar-brand-name">AtomCode</span>
         </span>
         <span class="sidebar-brand-btns">
           <button
@@ -1617,13 +1619,14 @@ export function Sidebar({
       </div>
 
       <div class="sidebar-actions">
-        {onOpenAutomation && <button class="sidebar-action" onClick={onOpenAutomation} title={lang === 'zh' ? '自动化任务' : 'Automations'}>
-          <ScheduleIcon/><span>{lang === 'zh' ? '自动化任务' : 'Automations'}</span>
-        </button>}
-        <button class="sidebar-action" onClick={onNew}>
+        <button class="sidebar-action sidebar-action-new" onClick={onNew}>
           <span class="sidebar-action-icon"><PlusIcon /></span>
           <span class="sidebar-action-label">{t('sidebar.newChat')}</span>
         </button>
+        {onOpenAutomation && <button class="sidebar-action" onClick={onOpenAutomation}>
+          <span class="sidebar-action-icon"><ScheduleIcon /></span>
+          <span class="sidebar-action-label">{lang === 'zh' ? '自动化任务' : 'Automations'}</span>
+        </button>}
         <button
           ref={skillsBtnRef}
           class={'sidebar-action' + (skillsMenuOpen ? ' open' : '')}
@@ -1710,7 +1713,7 @@ export function Sidebar({
         aria-busy={loading}
       >
         {loading && filtered.length === 0 && (viewMode === 'flat' || workspaceProjects.length === 0) && (
-          <div class="session-empty">{t('sidebar.loading')}</div>
+          <SkeletonRows label={t('sidebar.loading')} count={3} />
         )}
         {!loading && merged.length === 0 && (viewMode === 'flat' || workspaceProjects.length === 0) && (
           <div class="session-empty">{t(viewMode === 'flat' ? 'sidebar.empty' : 'sidebar.emptyInCwd')}</div>
@@ -1771,7 +1774,7 @@ export function Sidebar({
               {expanded && (
                 <div class="sidebar-project-sessions">
                   {projectLoading && projectSessions.length === 0 && (
-                    <div class="session-empty">{t('sidebar.loading')}</div>
+                    <SkeletonRows label={t('sidebar.loading')} count={3} />
                   )}
                   {projectFailed && !projectLoading && (
                     <button class="sidebar-project-retry" onClick={() => void loadProjectBucket(project.hash)}>

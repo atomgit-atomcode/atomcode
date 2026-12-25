@@ -1,14 +1,26 @@
 .workbench-toggle {
   position: absolute;
-  right: 18px;
-  top: 12px;
+  right: 12px;
+  top: 8px;
   z-index: 20;
-  border: 1px solid var(--app-border-subtle, rgba(128, 128, 128, 0.2));
-  border-radius: 7px;
-  padding: 6px 10px;
-  background: var(--app-primary-background, #151517);
-  color: inherit;
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: transparent;
+  color: var(--app-secondary-foreground, #adb2b8);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.workbench-toggle:hover {
+  background: var(--app-ghost-button-hover-background, rgba(128, 128, 128, 0.12));
+  color: var(--app-primary-foreground, #eee);
+}
+.workbench-toggle:focus-visible {
+  outline: 2px solid var(--app-accent-color, #d97757);
 }
 .workbench {
   position: relative;
@@ -53,7 +65,7 @@
   text-align: left;
 }
 .workbench button:focus-visible {
-  outline: 2px solid #7c6be8;
+  outline: 2px solid var(--app-accent-color, #d97757);
   outline-offset: -2px;
 }
 .workbench button:hover {
@@ -142,6 +154,21 @@
   max-width: 100%;
   height: auto;
 }
+.workbench-image {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  overflow: hidden;
+  background: transparent;
+  cursor: zoom-in;
+}
+.workbench-image:focus-visible {
+  outline: 2px solid var(--app-accent-color, #d97757);
+  outline-offset: 2px;
+}
 .workbench-empty {
   margin: auto;
   padding: 30px;
@@ -154,10 +181,13 @@
   margin-top: 10px;
 }
 .workbench-error {
-  color: #c44;
-  background: rgba(200, 60, 60, 0.06);
-  padding: 10px;
-  font-size: 12px;
+  margin: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(241, 76, 76, 0.1);
+  color: var(--app-error-foreground, #c44);
+  font-size: 0.8125rem;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 .workbench-terminal-actions {
@@ -202,6 +232,16 @@
   min-width: 0;
 }
 @media (max-width: 850px) {
+  /* The icon alone, still named for a screen reader. */
+  .workbench-toggle-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+@media (max-width: 850px) {
   .workbench {
     position: fixed;
     inset: 0 0 0 auto;
@@ -211,8 +251,9 @@
     box-shadow: -10px 0 40px #0002;
   }
   .workbench-toggle {
-    right: 60px;
-    top: 9px;
+    right: 8px;
+    top: 6px;
+    height: 36px;
   }
 }
 .workbench {
@@ -866,11 +907,7 @@
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
-.workbench-error button {
-  padding: 4px 10px;
-  border: 1px solid currentColor;
-  border-radius: 6px;
-}
+
 
 html[data-theme="dark"] .workbench {
   --workbench-diff-addition: #74c991;

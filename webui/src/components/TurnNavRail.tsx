@@ -1,3 +1,4 @@
+import { CloseIcon, ListIcon } from './icons';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getSessionTranscript, type TranscriptTurn } from '../api';
 import { navigationSummary, turnWindow, mergeTurnNavigation, type TurnNavigationItem } from '../lib/turnNavigation';
@@ -113,7 +114,7 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
     <button ref={toggleRef} class="turn-nav-toggle" type="button" aria-expanded={expanded}
       aria-label={t(expanded ? 'chat.turnNavCollapse' : 'chat.turnNavExpand')}
       title={t(expanded ? 'chat.turnNavCollapse' : 'chat.turnNavExpand')}
-      onClick={() => setExpanded(value => !value)}>{expanded ? '›' : '☷'}{expanded && <span>{t('chat.turnNav')} <small>{count}</small></span>}</button>
+      onClick={() => setExpanded(value => !value)}>{expanded ? <CloseIcon /> : <ListIcon />}{expanded && <span>{t('chat.turnNav')} <small>{count}</small></span>}</button>
     <div class="turn-nav-list" ref={listRef} onScroll={event => setTop(event.currentTarget.scrollTop)}
       onKeyDown={event => {
         const index = Number((event.target as HTMLElement).closest<HTMLElement>('[data-turn-index]')?.dataset.turnIndex);

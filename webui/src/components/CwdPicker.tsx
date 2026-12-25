@@ -1,3 +1,4 @@
+import { FolderIcon } from './icons';
 import { ModalOverlay } from './ModalOverlay';
 // Task 15b — Working directory picker modal
 
@@ -136,7 +137,6 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
     <ModalOverlay>
       <div class="modal-card cwd-picker">
         <div class="modal-header">
-          <span>📁</span>
           <h3>{t('cwd.title')}</h3>
           <span class="modal-sub" style="margin-left:auto">{t('cwd.affectsSession')}</span>
           <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>×</button>
@@ -194,7 +194,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
               {!dirLoading &&
                 dirs.map((d) => (
                   <button key={d} class="dir-item" onClick={() => handleSubdirClick(d)}>
-                    <span>📁</span>
+                    <span class="dir-row-icon"><FolderIcon /></span>
                     <span>{d}</span>
                   </button>
                 ))}

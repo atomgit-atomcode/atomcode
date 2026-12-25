@@ -1,3 +1,4 @@
+import { ask } from "../lib/ask";
 import { useDshBrowserCatalog } from './DshCardCatalog';
 import { canSplitDshPane, defaultFloatRect, dshDividerWidth } from '../lib/dshPaneLayout';
 import { randomId } from '../lib/randomId';
@@ -383,14 +384,15 @@ export function Workbench({
         : old.diffing.filter((f) => f !== path),
     }));
   }
-  function closeFile(file: string) {
+  async function closeFile(file: string) {
     if (
       draftDirty(current.current.drafts[file]) &&
-      !confirm(
-        zh
-          ? "关闭文件会丢弃它的未保存草稿，确定继续？"
-          : "Close this file and discard its unsaved draft?",
-      )
+      !(await ask({
+        title: zh ? "丢弃未保存的草稿？" : "Discard the unsaved draft?",
+        body: zh ? `关闭 ${file} 会丢弃它的未保存草稿。` : `Closing ${file} discards its unsaved draft.`,
+        confirmLabel: zh ? "丢弃并关闭" : "Discard and close",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     setSaved((old) => {
@@ -406,15 +408,18 @@ export function Workbench({
       };
     });
   }
-  function closePanel() {
+  async function closePanel() {
     if (
       !readOnly &&
       Object.values(current.current.drafts).some(draftDirty) &&
-      !confirm(
-        zh
-          ? "有未保存的修改，草稿会保留在当前浏览器标签页。仍要关闭面板？"
-          : "Unsaved changes remain. Keep drafts in this browser tab and close the panel?",
-      )
+      !(await ask({
+        title: zh ? "关闭工作区面板？" : "Close the workspace panel?",
+        body: zh
+          ? "有未保存的修改。草稿会保留在当前浏览器标签页，重新打开面板后可以继续编辑。"
+          : "There are unsaved changes. The drafts stay in this browser tab, ready when you open the panel again.",
+        confirmLabel: zh ? "保留草稿并关闭" : "Keep drafts and close",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     closeGeneration.current++;

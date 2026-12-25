@@ -1,4 +1,7 @@
 import { ModalOverlay } from './ModalOverlay';
+import { WorkingMark } from './Loading';
+import { SettingsNav } from './SettingsShell';
+import { CloseIcon } from './icons';
 import { ModeModelsDialog } from './ModeModelsDialog';
 import { invalidateSkills } from '../skills';
 import { headerBody, headerProblem, type HeaderRow } from "../lib/providerHeaders";
@@ -141,6 +144,10 @@ function modelsOf(config: ConfigInfo, account: ProviderAccountInfo): ProviderInf
 
 export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   const [modeSettings, setModeSettings] = useState(false);
+  // Typed into the open form since it was opened. The section list sits right
+  // beside the form, so a stray click there must not throw the draft away.
+  const edited = useRef(false);
+  const [leave, setLeave] = useState<(() => void) | null>(null);
   const { t } = useSettings();
   const [config, setConfig] = useState<ConfigInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -217,6 +224,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     await reload(true);
   }
 
+  useEffect(() => { edited.current = false; }, [panel]);
+
   const toggle = (next: Panel) => setPanel((cur) => (samePanel(cur, next) ? null : next));
 
   const accounts = useMemo(() => {
@@ -233,16 +242,20 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   return (
     <>
       <ModalOverlay>
-        <div class="modal-card model-config-modal">
+        <div class="modal-card settings-shell model-config-modal">
           <div class="modal-header">
-            <span>⚙</span>
             <h3>{t('settings.menuModel')}</h3>
             <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
-              ×
+              <CloseIcon />
             </button>
           </div>
+          <SettingsNav current="model" onLeave={proceed => {
+            if (!panel || !edited.current) return true;
+            setLeave(() => proceed);
+            return false;
+          }} />
           <div class="modal-body">
-            <div class="model-config-page">
+            <div class="model-config-page" onInput={() => { edited.current = true; }}>
               {modeSettings && <ModeModelsDialog onClose={() => setModeSettings(false)} />}
               <button class="provider-action-btn" type="button" onClick={() => setModeSettings(true)}>{t('modeBindings.title')}</button>
               <div class="model-config-intro">
@@ -266,7 +279,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                   {actionError}
                 </div>
               )}
-              {!config && !loadError && <div class="modal-loading">{t('settings.loading')}</div>}
+              {!config && !loadError && <div class="modal-loading" role="status"><WorkingMark />{t('settings.loading')}</div>}
               {config && (
                 <>
                   {config.vision_preprocessor_status !== undefined && (
@@ -335,6 +348,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       </ModalOverlay>
+      {leave && <ConfirmDialog title={t('settings.leaveTitle')} body={t('settings.leaveBody')} danger={false}
+        confirmLabel={t('settings.leaveConfirm')} cancelLabel={t('settings.leaveCancel')}
+        onConfirm={leave} onClose={() => setLeave(null)} />}
       {confirm && (
         <ConfirmDialog
           title={confirm.kind === 'account' ? t('providers.deleteAccountTitle') : t('settings.deleteTitle')}

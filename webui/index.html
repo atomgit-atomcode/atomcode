@@ -13,12 +13,19 @@
     />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#151517" media="(prefers-color-scheme: dark)" />
+    <script src="/theme-boot.js"></script>
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/png" href="./favicon.png" />
     <link rel="apple-touch-icon" href="./icon-192.png" />
   </head>
   <body>
-    <div id="app"></div>
+    <!-- Shown until the app draws; styled by `.boot` in app.css. -->
+    <div id="app">
+      <div class="boot" role="status" aria-label="AtomCode">
+        <span class="working-mark" aria-hidden="true"><span class="working-mark-orbit"></span></span>
+        <p class="boot-slow">加载时间比平时长，可以刷新页面重试<br />Taking longer than usual. Try reloading the page</p>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

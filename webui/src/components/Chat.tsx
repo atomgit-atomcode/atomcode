@@ -4,7 +4,7 @@ import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachm
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
-import { MessageImages } from './MessageImages';
+import { MessageImages, PendingImages } from './MessageImages';
 import { displayHistoryUser, displayImageMarkers } from '../lib/historyMessages';
 import { preservedHistoryPrefix } from '../lib/historyPaging';
 import { GoalRecoveryStatus } from './GoalRecoveryStatus';
@@ -161,6 +161,11 @@ import { createScrollRestoration } from '../lib/scrollRestoration';
 import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyboard';
 import { randomId } from '../lib/randomId';
 import { QueuedCards } from './QueuedCards';
+import { Notice } from './Notice';
+import { SkeletonConversation, WorkingMark } from './Loading';
+import { ArrowDown, ArrowUp, ChatIcon, ChevronDown, CloseIcon } from './icons';
+import { copyToClipboard } from '../lib/clipboard';
+import { showToast } from '../lib/toast';
 import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
@@ -280,11 +285,6 @@ const MAX_IMAGES = 6;
 /** Raw-size cap before we even try to decode; anything below is downscaled, not
  *  rejected (a phone photo is 3–8 MB and must still be attachable). */
 const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
-
-/** Build a displayable data URL from an ImageData. */
-function imageDataUrl(img: ImageData): string {
-  return `data:${img.media_type};base64,${img.data}`;
-}
 
 /**
  * 去掉 daemon 为「非视觉主模型」注入的图片识别（VL）标注块——它只是给盲文本模型读图的
@@ -4521,6 +4521,37 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
+  // A file dropped anywhere on the page: without this the browser leaves for the
+  // file itself and takes the conversation view with it. Images go to the draft.
+  const [dropping, setDropping] = useState(false);
+  const dropImages = useRef(addImageFiles);
+  dropImages.current = addImageFiles;
+  const acceptsDrop = !browseSession;
+  useEffect(() => {
+    const files = (event: DragEvent) => !event.defaultPrevented && event.dataTransfer?.types.includes('Files');
+    const over = (event: DragEvent) => {
+      if (!files(event)) return;
+      event.preventDefault();
+      event.dataTransfer!.dropEffect = acceptsDrop ? 'copy' : 'none';
+      setDropping(acceptsDrop);
+    };
+    const leave = (event: DragEvent) => { if (!event.relatedTarget) setDropping(false); };
+    const drop = (event: DragEvent) => {
+      setDropping(false);
+      if (!files(event)) return;
+      event.preventDefault();
+      if (acceptsDrop) void dropImages.current(event.dataTransfer!.files);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, [acceptsDrop]);
+
   const lastIdx = messages.length - 1;
 
   // 会话内搜索: Cmd/Ctrl+F 呼出浮动搜索框,Esc/× 关闭;输入关键词改变字符背景并高亮,
@@ -4973,7 +5004,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -4998,42 +5029,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />,
         document.body,
       )}
-      {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
+      {patchUploading && <Notice>{t('patch.importing')}</Notice>}
       {attachError && (
-        <div class="input-attach-error" role="alert">
-          <span>{attachError}</span>
-          <button
-            class="input-attach-error-close"
-            onClick={() => setAttachError(null)}
-            aria-label={t('attach.dismissError')}
-          >
-            ×
-          </button>
-        </div>
+        <Notice tone="error" onDismiss={() => setAttachError(null)}>{attachError}</Notice>
       )}
-      {pendingImages.length > 0 && (
-        <div class="input-thumbs">
-          {pendingImages.map((img, i) => (
-            <div key={i} class="input-thumb">
-              <img src={imageDataUrl(img)} alt="" />
-              <button
-                class="input-thumb-remove"
-                onClick={() => removePendingImage(i)}
-                title={t('attach.removeImage')}
-                aria-label={t('attach.removeImage')}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <PendingImages images={pendingImages} onRemove={removePendingImage} />
       {draft.references.length > 0 && <div class="session-reference-chips">
         {draft.references.map(ref => <span class="session-reference-chip" key={ref.occurrenceId} title={`${t('mention.readOnly')} · ${ref.bucket}/${ref.id}`}>
-          💬 {ref.label}<button type="button" aria-label={t('mention.remove')} onClick={() => {
+          <ChatIcon />{ref.label}<button type="button" aria-label={t('mention.remove')} onClick={() => {
             setInput(input.slice(0, ref.start) + input.slice(ref.end), ref.start);
             textareaRef.current?.focus();
-          }}>×</button>
+          }}><CloseIcon size={12} /></button>
         </span>)}
       </div>}
       {atOpen && (
@@ -5220,7 +5226,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                     title={t(canStop ? 'chat.queue' : 'chat.send')}
                     aria-label={t(canStop ? 'chat.queue' : 'chat.send')}
                   >
-                    ↑
+                    <ArrowUp />
                   </button>
                 )}
                 <button class="btn-stop"
@@ -5247,7 +5253,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 title={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
                 aria-label={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
               >
-                ↑
+                <ArrowUp />
               </button>
             )}
           </div>
@@ -5256,9 +5262,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     </div>
   );
 
-  // 输入框下方副栏：左 cwd 面包屑（点击切目录），右键盘提示（对齐设计的 Input Footer）。
-  const inputSubbar = (
-    <div class="input-subbar">
+  // cwd 面包屑（点击切目录）：对话里在输入框下方，落地页在输入框上方——先选在哪里干活。
+  const cwdChip = (
       <button class="input-cwd" onClick={() => onOpenCwd?.()} title={t('header.switchCwd')}>
         <svg class="input-cwd-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path
@@ -5274,13 +5279,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <span class="input-cwd-path muted">{t('header.noCwd')}</span>
         )}
         <GitBranch cwd={cwd || ''} />
-        <span class="input-cwd-chevron">▾</span>
+        <span class="input-cwd-chevron"><ChevronDown /></span>
       </button>
-      <span class="input-hint">
-        {t(coarsePointer ? 'chat.kbdHintMobile' : 'chat.kbdHint')}
-      </span>
-    </div>
   );
+  const keyboardHint = <span class="input-hint">{t(coarsePointer ? 'chat.kbdHintMobile' : 'chat.kbdHint')}</span>;
+  const inputSubbar = <div class="input-subbar">{cwdChip}{keyboardHint}</div>;
 
   const cacheHit = turnStats ? turnCacheHit(turnStats) : null;
   const turnStatsText = turnStats ? [
@@ -5429,13 +5432,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   function withInteraction(view: ComponentChildren) {
     return <>
-      {sessionSwitchNotice && <div class="session-browse-notice session-switch-notice" role="status">
-        <span>{sessionSwitchNotice}</span>
-        {switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
+      {sessionSwitchNotice && <Notice tone="warning" class="session-switch-notice"
+        onDismiss={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
+        actions={switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
           disabled={busy || blockingInteraction != null}
-          onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}
-        <button onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }} aria-label={t('attach.dismissError')}>×</button>
-      </div>}
+          onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}>
+        {sessionSwitchNotice}
+      </Notice>}
       {view}{createPortal(blockingInteraction, interactionHost)}
     </>;
   }
@@ -5520,15 +5523,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         <div class="chat-landing">
           <div class="landing-inner">
             <FestiveBanner />
-            <div class="landing-brand">
-              {/* <span class="landing-brand-logo" aria-hidden="true">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                  <rect x="6.4" y="6.4" width="11.2" height="11.2" rx="2.6" transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.8" />
-                </svg>
-              </span> */}
-              <span class="landing-brand-name">AtomCode</span>
-            </div>
-            <div class="landing-tagline">{t('chat.greeting')}</div>
+            <h1 class="landing-headline">{t('chat.greeting')}</h1>
             <div class="landing-input">
               {activityBar}
               {blockingInteraction ? (
@@ -5536,9 +5531,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               ) : (
                 <>
                   {inputDock}
+                  <div class="landing-workspace">{cwdChip}{keyboardHint}</div>
                   {sessionId && <ComposerOverlays session={sessionId} invocation={activePopup} />}
                   {inputBox}
-                  {inputSubbar}
                 </>
               )}
             </div>
@@ -5570,12 +5565,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         onKeyDown={interactWithTimeline}>
         <div class="timeline-inner">
         <HistoryLoading active={serverHistoryLoading} />
-        {serverHistoryError?.session === serverHistory.session && <div class="history-page-error" role="status">
-          <span>{t(serverHistoryError.expired ? 'chat.historyChanged' : 'chat.historyPageFailed')}</span>
+        {serverHistoryError?.session === serverHistory.session && <Notice tone="warning" class="history-page-error" actions={
           <button onClick={() => serverHistoryError.expired ? window.location.reload() : void loadServerHistory(true)}>
             {t(serverHistoryError.expired ? 'chat.historyRefresh' : 'chat.historyRetry')}
-          </button>
-        </div>}
+          </button>}>
+          {t(serverHistoryError.expired ? 'chat.historyChanged' : 'chat.historyPageFailed')}
+        </Notice>}
 
         {sessionId && activeSession?.id === sessionId && activeSession.project_hash && <CompactionHistory
           key={`${activeSession.project_hash}/${sessionId}`}
@@ -5594,13 +5589,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />}
 
         <HistoryLoading active={page.loading} />
-        {(page.error || timelineSearch.error) && <div class="timeline-history-status" role="alert">{t('chat.historyFailed')}<button onClick={page.retry}>{t('chat.historyRetry')}</button></div>}
+        {(page.error || timelineSearch.error) && <Notice tone="error" actions={<button onClick={page.retry}>{t('chat.historyRetry')}</button>}>{t('chat.historyFailed')}</Notice>}
         {messages.length === 0 && !historyHint && awaitingConversation && (
-          <div class="messages-empty">
-            <div>
-              {t('chat.loadingHistory')}
-            </div>
-          </div>
+          <SkeletonConversation label={t('chat.loadingHistory')} />
         )}
 
         {messages.length === 0 && historyHint && (
@@ -5727,7 +5718,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               title={t('chat.jumpToBottom')}
               aria-label={t('chat.jumpToBottom')}
             >
-              ↓
+              <ArrowDown />
             </button>
           </div>
         )}
@@ -5823,24 +5814,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
       {/* Floating input */}
       {persistenceWarning && (
-        <div class="persistence-warning" role="status">
-          <span aria-hidden="true">⚠</span>
-          <span>{persistenceWarning}</span>
-          <button
-            type="button"
-            class="persistence-warning-dismiss"
-            aria-label="Dismiss"
-            onClick={() => setPersistenceWarning(null)}
-          >
-            ×
-          </button>
-        </div>
+        <Notice tone="warning" class="persistence-warning" onDismiss={() => setPersistenceWarning(null)}>{persistenceWarning}</Notice>
       )}
       <div class="input-container">
         {(chatRecovery === 'terminal_unknown' || chatRecovery === 'detached_active') && (
-          <div class="chat-recovery-status" role="alert">
+          <Notice tone="error" class="chat-recovery-status">
             {t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}
-          </div>
+          </Notice>
         )}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
@@ -5858,7 +5838,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <GoalRecoveryStatus recovery={loopProgress.recovery} sampledAt={loopSampledAt} kind="loop" />
         )}
         {goalProgress?.phase === 'paused_at_cap' && !goalProgress.recovery && (
-          <div class="goal-recovery-status" role="status">{t('goal.recovery.paused')} {goalProgress.last_reason}</div>
+          <Notice tone="warning" class="goal-recovery-status">{t('goal.recovery.paused')} {goalProgress.last_reason}</Notice>
         )}
         {todoPanelVisible && (todoPreview ?? todoItems).length > 0 && (
           <TodoProgressPanel items={todoPreview ?? todoItems} projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined} sessionId={sessionId ?? undefined} sourceRevision={todoSourceRevision} />
@@ -6111,9 +6091,9 @@ function TurnProcessToggle({ process, expanded, onToggle }: {
 }) {
   const t = useT();
   return <button type="button" class="turn-process-toggle" aria-expanded={expanded} onClick={onToggle}>
-    <span class="turn-process-chevron" aria-hidden="true">{expanded ? '⌄' : '›'}</span>
     <span>{t('chat.processSummary', { steps: process.steps, tools: process.tools })}</span>
     {process.duration != null && <span class="turn-process-duration">{t('stats.duration', { duration: formatTurnDuration(process.duration) })}</span>}
+    <span class="turn-process-chevron"><ChevronDown /></span>
   </button>;
 }
 
@@ -6181,7 +6161,15 @@ function AssistantMessageView({
 
   function handleCopy() {
     setCopyError(false);
-    if (!navigator.clipboard) { setCopyError(true); return; }
+    if (!navigator.clipboard) {
+      // Plain http from another device: no clipboard API, only the older copy.
+      void copyText().then(copyToClipboard).then(done => {
+        if (!done) { setCopyError(true); return; }
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      }).catch(() => setCopyError(true));
+      return;
+    }
     // ClipboardItem promises preserve Safari's user activation across disk reads.
     const text = copyText();
     const write = typeof ClipboardItem !== 'undefined' && navigator.clipboard.write
@@ -6241,7 +6229,8 @@ function AssistantMessageView({
           {/* Segments in chronological order: text→tool→text→tool,
               matching the TUI. Consecutive tools share one tool-list. */}
           {renderAssistantParts(msg.parts, search, groups, sessionId)}
-          {streaming && (
+          {/* A running tool says so on its own row; dots under it would say it twice. */}
+          {streaming && !msg.parts.some(part => part.kind === 'tool' && part.tool.status === 'pending') && (
             <span class="waiting-dots assistant-waiting-dots" role="status" aria-label={t('chat.waiting')}>
               <span class="waiting-dot" />
               <span class="waiting-dot" />
@@ -6315,16 +6304,12 @@ function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: Poll
       }
     } else if (p.kind === 'notice') {
       out.push(
-        <div class="msg-notice" key={`nt-${i}`}>
-          {highlightText(p.text, search)}
-        </div>,
+        <Notice class="msg-notice" tone={p.text.startsWith('⚠') ? 'warning' : 'info'} key={`nt-${i}`}>{highlightText(p.text.replace(/^⚠\s*/, ''), search)}</Notice>,
       );
       i++;
     } else if (p.kind === 'rate_limited') {
       out.push(
-        <div class="rate-limited-notice" key={`rl-${i}`}>
-          {highlightText(p.text, search)}
-        </div>,
+        <Notice tone="warning" class="rate-limited-notice" key={`rl-${i}`}>{highlightText(p.text, search)}</Notice>,
       );
       i++;
     } else {
@@ -6392,10 +6377,11 @@ function UserMessageView({
   const [copied, setCopied] = useState(false);
 
   function handleCopy() {
-    navigator.clipboard.writeText(text).then(() => {
+    void copyToClipboard(text).then(done => {
+      if (!done) { showToast(t('code.copyFailed'), 'error'); return; }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    }).catch(() => {});
+    });
   }
 
   const images = <MessageImages images={msg.images} />;
@@ -6692,7 +6678,7 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
           </span>
         )}
         {hasDetail && (
-          <span class={'tool-chevron' + (expanded ? ' expanded' : '')}>▾</span>
+          <span class={'tool-chevron' + (expanded ? ' expanded' : '')}><ChevronDown /></span>
         )}
       </button>
       {tool.status === 'pending' && tool.progress && (
@@ -6744,7 +6730,8 @@ function ConversationActivity({ label, compression, hint }: {
   }, [since]);
   const seconds = compression ? Math.max(0, Math.floor((now - compression.since) / 1000)) : 0;
   return <><div class="conversation-activity">
-    <span role="status">{label}</span>
+    <WorkingMark />
+    <span class="conversation-activity-label" role="status">{label}</span>
     {compression?.utilization != null && <span>{t('context.pressure', { percent: Math.round(compression.utilization * 100) })}</span>}
     {compression && <span role="timer">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>}
   </div>

@@ -24,7 +24,8 @@ test('conversation text and composer share the compact 16px type rung', () => {
 
 test('display serif stays on branding while approval decisions use sans', () => {
   assert.match(appCss, /\.sidebar-brand-name\s*\{[^}]*font-family:\s*var\(--app-serif-font-family\);/s);
-  assert.match(appCss, /\.landing-brand-name\s*\{[^}]*font-family:\s*var\(--app-serif-font-family\);/s);
+  const headline = appCss.match(/\.landing-headline\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.ok(headline && !headline.includes('font-family'), 'the landing question uses the interface face');
   assert.match(appCss, /\.permission-title\s*\{[^}]*font-family:\s*var\(--app-sans-font-family\);/s);
   assert.match(appCss, /\.permission-lead\s*\{[^}]*font-family:\s*var\(--app-sans-font-family\);/s);
 });
