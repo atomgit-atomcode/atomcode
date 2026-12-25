@@ -1514,6 +1514,9 @@ impl LlmProvider for SlotProvider {
     fn context_window(&self) -> u32 {
         self.current().map(|p| p.context_window()).unwrap_or(0)
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.current().and_then(|p| p.default_max_output_tokens())
+    }
     fn compaction_window(&self) -> u32 {
         self.current().map(|p| p.compaction_window()).unwrap_or(0)
     }

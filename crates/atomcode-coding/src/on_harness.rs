@@ -1331,6 +1331,9 @@ impl LlmProvider for MountedProvider {
     fn context_window(&self) -> u32 {
         self.snapshot().0.context_window()
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.snapshot().0.default_max_output_tokens()
+    }
 
     fn compaction_window(&self) -> u32 {
         self.snapshot().0.compaction_window()

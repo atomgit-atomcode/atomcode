@@ -560,11 +560,12 @@ impl Waterfall<AgentRequest> for OnTruncation {
             .unwrap_or(false);
 
         let raised = if reasoning_only(&response) && !response.ended_in_reasoning {
-            let window = crate::agent::scoped(&self.ctx)
-                .service::<crate::seams::LlmSvc>()
-                .map_or(0, |provider| provider.context_window());
+            let provider = crate::agent::scoped(&self.ctx).service::<crate::seams::LlmSvc>();
+            let window = provider.as_ref().map_or(0, |p| p.context_window());
             raised_output_budget(
-                req.options.max_tokens,
+                req.options
+                    .max_tokens
+                    .or_else(|| provider.and_then(|p| p.default_max_output_tokens())),
                 self.max_reasoning_output_tokens,
                 window,
             )

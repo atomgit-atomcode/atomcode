@@ -1102,7 +1102,8 @@ impl CompactionDecision {
 #[derive(Clone, Debug)]
 pub struct CompactionAsk {
     /// Exclusive budget for session messages after reserving the request's
-    /// system prefix, output and estimation margin. None outside preflight/retry.
+    /// system prefix, output and estimation margin. None outside preflight/retry:
+    /// on an `Auto` ask it means the request about to go out does not fit.
     pub history_limit: Option<u32>,
     /// Pressure before a request, the provider refusing one as too long, or a
     /// person asking (with the topic they gave).
