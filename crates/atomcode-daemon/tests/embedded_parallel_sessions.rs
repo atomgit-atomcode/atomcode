@@ -39,6 +39,8 @@ impl LiveRuntimeControl for IdleControl {
 /// background slot. Remembers where it was asked to switch.
 struct Terminal {
     switched_to: std::sync::Mutex<Vec<String>>,
+    /// A question is on its screen, which it does not leave.
+    asking: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -50,6 +52,9 @@ impl EmbeddedSessions for Terminal {
         false
     }
     async fn switch(&self, _expected: String, session: String) -> Result<Resumed, HubError> {
+        if self.asking.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(HubError::ActiveTurn);
+        }
         self.switched_to.lock().unwrap().push(session.clone());
         Ok(Resumed {
             changed: atomcode_coding::SessionChanged {
@@ -289,6 +294,9 @@ api_key = "test"
         .unwrap();
     assert_eq!(switched["ok"], true, "{switched}");
     assert_eq!(switched["session_id"], third.as_str());
+    // No runtime moved, so no stream will announce it: the page must open the
+    // new session's stream itself.
+    assert_eq!(switched["moved_from"], serde_json::Value::Null);
     let terminal = || {
         atomcode_daemon::native_live::embedded_binding()
             .expect("the terminal is still sharing")
@@ -307,12 +315,14 @@ api_key = "test"
         .unwrap();
     assert_eq!(back["ok"], true, "{back}");
     assert_eq!(back["session_id"], "embedded-session");
+    assert_eq!(back["moved_from"], serde_json::Value::Null);
 
     // A session in one of the terminal's background slots is the terminal's
     // too: switching to it brings it to the terminal's front, as before —
     // opening it beside would collide with the lease the slot holds.
     let owner: Arc<Terminal> = Arc::new(Terminal {
         switched_to: Default::default(),
+        asking: Default::default(),
     });
     let weak: std::sync::Weak<dyn EmbeddedSessions> = Arc::downgrade(&owner) as _;
     atomcode_daemon::native_live::register_embedded_sessions(weak);
@@ -327,7 +337,111 @@ api_key = "test"
         .unwrap();
     assert_eq!(slot["ok"], true, "{slot}");
     assert_eq!(slot["session_id"], "background-slot");
+    assert_eq!(slot["moved_from"], "embedded-session");
     assert_eq!(*owner.switched_to.lock().unwrap(), ["background-slot"]);
+
+    // A page that follows the terminal takes it along, to a session nobody runs
+    // and to one the WebUI has been running beside it — whose runtime lets go
+    // first, or the terminal would find the lease held and open a copy.
+    let switch = |session: String, follow: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/live/switch_session"))
+                .json(&serde_json::json!({ "session_id": session, "follow": follow }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let moves = || owner.switched_to.lock().unwrap().split_off(1);
+    let idle = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project, "sync": true }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let followed = switch(idle.clone(), "when_free").await;
+    assert_eq!(followed["ok"], true, "{followed}");
+    assert_eq!(followed["session_id"], idle.as_str());
+    assert_eq!(followed["moved_from"], "embedded-session");
+    assert_eq!(moves(), [idle]);
+
+    // With a question on its screen the terminal stays, and the page goes on
+    // beside it; asking for the terminal itself says why it does not come.
+    let asked = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asking = |now| owner.asking.store(now, std::sync::atomic::Ordering::SeqCst);
+    asking(true);
+    let alone = switch(asked.clone(), "when_free").await;
+    assert_eq!(alone["ok"], true, "{alone}");
+    assert_eq!(alone["session_id"], asked.as_str());
+    assert_eq!(alone["forked_from"], serde_json::Value::Null);
+    assert_eq!(alone["moved_from"], serde_json::Value::Null);
+    assert!(atomcode_daemon::native_live::binding_in(&asked).is_some());
+    let refused = switch(asked.clone(), "now").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["active_turn"], true);
+    // Back to the terminal's own session, to answer: joined where it is.
+    let back = switch("embedded-session".into(), "when_free").await;
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["session_id"], "embedded-session");
+    assert!(moves().is_empty(), "the terminal stayed put");
+    asking(false);
+    // Answered, it follows again — also to the session a page just looked at and
+    // left: an idle one has no event that would tell the stream nobody reads it.
+    let left = client
+        .get(format!("http://{addr}/live?session_id={asked}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_sse_event(left).await["terminal"], "beside");
+    eventually("the terminal follows to a session left by its page", || {
+        let followed = switch(asked.clone(), "when_free");
+        async move { followed.await["moved_from"] == "embedded-session" }
+    })
+    .await;
+    assert_eq!(moves(), [asked]);
+
+    // Another window watches this one: navigating there joins it and leaves the
+    // terminal alone; only asking for it in the terminal hands it over.
+    let watching = client
+        .get(format!("http://{addr}/live?session_id={third}"))
+        .send()
+        .await
+        .unwrap();
+    let joined = switch(third.clone(), "when_free").await;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!(joined["moved_from"], serde_json::Value::Null);
+    assert!(moves().is_empty(), "the terminal stayed put");
+    assert_eq!(first_sse_event(watching).await["terminal"], "beside");
+    let handed = switch(third.clone(), "now").await;
+    assert_eq!(handed["ok"], true, "{handed}");
+    assert_eq!(handed["moved_from"], "embedded-session");
+    assert_eq!(moves(), [third.clone()]);
+    assert!(
+        atomcode_daemon::native_live::binding_in(&third).is_none(),
+        "its runtime beside the terminal is gone"
+    );
 
     // Serving the other conversations moved the registry's "current" session,
     // but a request that names none — the phone's stop, an unscoped answer,
@@ -454,6 +568,68 @@ api_key = "test"
     })
     .await;
     assert_eq!(health().await["active_live"], 2);
+    let delete = |session: String| {
+        let request = client.delete(format!(
+            "http://{addr}/projects/{bucket}/sessions/{session}"
+        ));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (status, response.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    // One that is working is not deleted from under its turn.
+    let (status, busy_delete) = delete(second.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{busy_delete}");
+    assert_eq!(busy_delete["code"], "SESSION_BUSY", "{busy_delete}");
+    // Nor is it handed to the terminal: that would cut its turn short.
+    let handed = switch(second.clone(), "now").await;
+    assert_eq!(handed["ok"], false, "{handed}");
+    assert_eq!(handed["active_turn"], true, "{handed}");
+    let joined = switch(second.clone(), "when_free").await;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!(joined["moved_from"], serde_json::Value::Null);
+    assert!(moves().is_empty());
+    assert_eq!(health().await["active_live"], 2, "both still run");
+    // A message queued in one conversation is taken back from that one. The
+    // terminal's, which a request naming no session is about, never had it.
+    let queued: serde_json::Value = client
+        .post(format!("http://{addr}/live/message"))
+        .json(&serde_json::json!({
+            "message": "then this",
+            "session_id": second,
+            "client_input_id": "web-queued",
+            "queue": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued["disposition"], "queued", "{queued}");
+    let remove = |session: Option<&String>| {
+        let request = client
+            .post(format!("http://{addr}/live/queue/action"))
+            .json(&serde_json::json!({
+                "client_input_id": "web-queued",
+                "action": "remove",
+                "session_id": session,
+            }));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(remove(None).await["applied"], false);
+    assert_eq!(remove(Some(&third)).await["applied"], false);
+    let removed = remove(Some(&second)).await;
+    assert_eq!(removed["applied"], true, "{removed}");
     // Stopping one stops that one: the other is still waiting on the model.
     let stopped: serde_json::Value = client
         .post(format!("http://{addr}/live/stop"))
@@ -470,6 +646,17 @@ api_key = "test"
         async move { health.await["active_live"] == 1 }
     })
     .await;
+    // An idle one beside the terminal is held only by this daemon's own runtime:
+    // deleting it works, also while another conversation is running.
+    let (status, deleted) = delete(fresh.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{deleted}");
+    assert!(atomcode_daemon::native_live::binding_in(&fresh).is_none());
+    // So does one that was just stopped, though the model has still not answered
+    // what its first prompt asked in the background (a name for it).
+    let (status, deleted) = delete(second.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{deleted}");
+    assert_eq!(terminal(), "embedded-session");
+    assert_eq!(health().await["active_live"], 1);
     model.release.send(true).unwrap();
     eventually("the other conversation finishes its turn", || {
         let health = health();

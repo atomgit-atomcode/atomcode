@@ -214,6 +214,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::InputAnswerKeys => "密码 · 不显示不留存 · enter 送出 · esc 不给".into(),
         Msg::InputHistoryNth { nth, total } => format!("历史 {nth}/{total}").into(),
         Msg::InputClipboardImage => "剪贴板有图片 · ctrl+v 粘贴".into(),
+        Msg::InputClipboardImageMac => "剪贴板有图片 · 按 Ctrl+V 或用 /paste 粘贴".into(),
         Msg::InputClipboardImageAltOrCommand => "剪贴板有图片 · ctrl+alt+v 或 /paste 粘贴".into(),
         Msg::InputSearchNth { query, nth, total } =>
             format!("搜索 '{query}' {nth}/{total}").into(),
@@ -973,7 +974,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  没有匹配的设置".into(),
-        Msg::FestiveNewYear => "元旦快乐 · 你好，2027".into(),
+        Msg::FestiveNewYear => "元旦快乐 · 2027".into(),
         Msg::FestiveSpring => "新春快乐 · 羊年大吉".into(),
         Msg::FestiveLantern => "福".into(),
         Msg::SettingsAbove { above } => format!("上面还有 {above} 行").into(),
@@ -1189,6 +1190,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::VerbMemory => "记忆".into(),
         Msg::VerbAsk => "提问".into(),
         Msg::AskAttachedImages { count } => format!("附 {count} 张图").into(),
+        Msg::WebPageNeedsBrowser => "需要浏览器加载，未能读取".into(),
+        Msg::WebPageUnreadable => "网页中没有可读取的正文".into(),
         Msg::EditTextMismatch => "原文未匹配，文件未修改；需按当前内容重试 · 点击查看详情".into(),
         Msg::OutcomeInterrupted => "已中断".into(),
         Msg::OutcomeFailedWith { first } => format!("失败 · {first}").into(),
@@ -1215,6 +1218,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderAuthenticationFailed => "模型服务身份验证失败".into(),
         Msg::ProviderRateLimitError => "模型服务限流".into(),
         Msg::ProviderConnectionError => "无法连接模型服务".into(),
+        Msg::ProviderModelProxyFailed => "无法通过模型代理连接模型服务。".into(),
+        Msg::ProviderCheckModelProxy => "请在 /config 中检查「模型代理」和「模型代理地址」。".into(),
         Msg::ProviderSystemProxyReadFailed => "无法读取系统代理设置。".into(),
         Msg::ProviderCheckSystemProxy => "请检查系统代理的地址和端口。如果当前网络允许直连，可输入 /proxy no_proxy 后重试。".into(),
         Msg::ProviderResponseTimeout => "模型服务未及时响应".into(),
@@ -1636,6 +1641,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("已删除 {deleted} 个旧会话，跳过 {skipped} 个，{failed} 个未能完成。移除了 {removed} 的会话文件。").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("出站代理（现在：{current}）").into(),
+        Msg::ProxyPickerModel { mode } => format!("；模型请求单独设置为 {mode}，在 /config 中修改").into(),
         Msg::ProxyFollowSystemAbout => "跟随环境和系统代理；模型请求在本地代理关闭时自动直连，恢复后重新使用（默认）".into(),
         Msg::ProxyDefaultProxyAbout { captured } => {
             format!("把这次启动时的代理固定写进配置，以后每次都用它：{captured}").into()

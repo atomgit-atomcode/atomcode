@@ -2562,25 +2562,101 @@ async fn a_picture_on_the_clipboard_is_offered_until_it_is_taken() {
     let _ = task.await;
 }
 
-/// The door most people use: `Cmd+V`, which the terminal swallows and delivers
-/// as a bracketed paste rather than as the `Ctrl+V` key. Nothing looks at the
-/// clipboard while it arrives — a paste is not a keystroke — so the look the
-/// *next* keystroke starts is the first to see that picture, and it has to
-/// recognize it as the one already on the line. The reported screen was the
-/// offer appearing after the paste, naming a picture already in the composer.
-///
-/// No focus event anywhere: the picture was copied with the terminal already in
-/// front, which is the case where no look has run at all before the paste.
+/// With a bitmap alone, Terminal.app and iTerm2 may send no bytes at all.
+/// Taking a screenshot while the terminal stays focused must still offer a key.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_mac_screenshot_with_no_input_event_offers_ctrl_v_without_attaching() {
+    let dir = scratch("silent-mac-paste");
+    let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
+    s.term.use_mac_clipboard();
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    // Let the initial look finish before the screenshot arrives.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    s.term.set_clipboard_image(screenshot("after"));
+    // No focus, key or empty bracketed paste.
+    until(&s, "剪贴板有图片").await;
+    let tip = part_text(&s, "tip");
+    assert!(tip.contains("Ctrl+V") && tip.contains("/paste"), "{tip}");
+    assert!(!part_text(&s, "input").contains("[Image"));
+    s.term.press(KeyPress::ctrl('v'));
+    until(&s, "[Image #1]").await;
+    assert!(!s.screen().contains("剪贴板有图片"), "{}", s.screen());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !s.screen().contains("剪贴板有图片"),
+        "same image offered twice"
+    );
+    s.term.focus(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.term.set_clipboard_image(screenshot("away"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !s.screen().contains("剪贴板有图片"),
+        "looked while unfocused"
+    );
+    s.term.focus(true);
+    until(&s, "剪贴板有图片").await;
+    until_gone(&s, "剪贴板有图片").await;
+    assert!(!part_text(&s, "input").contains("[Image #2]"));
+    task.abort();
+    let _ = task.await;
+}
+
+/// A terminal that forwards the key can attach directly, independently of
+/// both the terminal's own text paste and the existing Ctrl+V binding.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn forwarded_cmd_v_and_ctrl_v_keep_the_multiline_draft() {
+    use atomcode_tui::surface::Mods;
+    let dir = scratch("forwarded-cmd-v");
+    let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.set_clipboard_image(screenshot("first"));
+    s.term.paste("first line");
+    s.term.press(KeyPress::ctrl('j'));
+    s.term.type_text("second line");
+    s.term.press(KeyPress::ctrl('v'));
+    until(&s, "[Image #1]").await;
+    s.term.set_clipboard_image(screenshot("second"));
+    s.term.press(KeyPress::new(
+        Key::Char('v'),
+        Mods {
+            cmd: true,
+            ..Mods::NONE
+        },
+    ));
+    until(&s, "[Image #2]").await;
+    let field = part_text(&s, "input");
+    let mut lines = field.lines();
+    assert!(lines.any(|line| line.contains("first line")), "{field}");
+    let second = lines
+        .find(|line| line.contains("second line"))
+        .expect("Ctrl+J kept both lines");
+    assert!(
+        second.contains("[Image #1]") && second.contains("[Image #2]"),
+        "{field}"
+    );
+    assert!(!field.contains("[Image #3]"), "{field}");
+    task.abort();
+    let _ = task.await;
+}
+
+/// Some terminals do deliver an empty bracketed paste. A later look must
+/// recognize the picture already pasted and not offer it again.
 #[tokio::test]
-async fn a_picture_pasted_with_cmd_v_is_not_offered_back_afterwards() {
+async fn a_picture_from_an_empty_bracketed_paste_is_not_offered_back_afterwards() {
     let dir = scratch("cmd-v-offer");
     let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
     let task = s.open().await;
     s.quiet().await;
     s.term.set_clipboard_image(screenshot("cmd-v"));
 
-    // An empty bracketed paste is what a screenshot arrives as: the terminal
-    // has no text to hand over, and the picture is recovered from the clipboard.
     s.term.paste("");
     s.quiet().await;
     assert!(s.screen().contains("[Image #1]"), "{}", s.screen());
@@ -11247,14 +11323,20 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     // A child, for a tmux of its own.
     if std::env::var_os(IN_TMUX).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
-        let bin = scratch("tmux-mouse-off");
-        let tmux = bin.join("tmux");
+        let bin = tempfile::tempdir().unwrap();
+        let tmux = bin.path().join("tmux");
         std::fs::write(&tmux, "#!/bin/sh\necho 0 2\n").unwrap();
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // On macOS the first execution of a newly written script can exceed
+        // the real tmux query's 150 ms deadline. Warm up this fixture only.
+        let probe = std::process::Command::new(&tmux).output().unwrap();
+        assert!(probe.status.success(), "{probe:?}");
+        assert_eq!(probe.stdout, b"0 2\n");
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let path =
-            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
-                .unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -12029,7 +12111,6 @@ async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {
     s.term.type_line("/read");
     until(&s, "Esc 返回").await;
     assert!(s.term.last().unwrap().part("sheet").is_some());
-    until(&s, "READ-OUTPUT-0").await;
     // Where the sheet stands: the first row its header says is on screen.
     let first_row = |screen: &str| -> usize {
         screen
@@ -12038,15 +12119,22 @@ async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {
             .and_then(|rest| rest.trim().split('-').next()?.parse().ok())
             .unwrap_or_else(|| panic!("no reader header:\n{screen}"))
     };
-    let first_page = first_row(&s.screen());
-    s.term.press(KeyPress::ctrl('f'));
-    s.quiet().await;
-    let before_end = s.screen();
-    // A page forward, and not yet at the end. Checked on the header rather than
-    // on a reply row: the welcome block sits above the reply in the sheet, and
-    // its height is not this test's business.
-    assert!(first_row(&before_end) > first_page, "{before_end}");
-    assert!(!before_end.contains("READ-OUTPUT-99"), "{before_end}");
+    let mut page = part_text(&s, "sheet");
+    assert_eq!(first_row(&page), 1, "{page}");
+    // The welcome and cwd can fill the first page. Always exercise Ctrl+F
+    // and require forward progress until we see the beginning of the reply.
+    loop {
+        let from = first_row(&page);
+        let saw_start = page.contains("READ-OUTPUT-0");
+        s.term.press(KeyPress::ctrl('f'));
+        s.quiet().await;
+        page = part_text(&s, "sheet");
+        assert!(first_row(&page) > from, "{page}");
+        assert!(!page.contains("READ-OUTPUT-99"), "{page}");
+        if saw_start || page.contains("READ-OUTPUT-0") {
+            break;
+        }
+    }
     s.term.press(KeyPress::plain(Key::End));
     until(&s, "READ-OUTPUT-99").await;
     s.term.press(KeyPress::plain(Key::Esc));

@@ -2500,7 +2500,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let launched = atomcode::webui_relay::launch(
                     &host,
                     port,
-                    false,
+                    atomcode_daemon::WebuiPage::new(false, cli.festive.as_deref()),
                     !no_open,
                     !local && host == "127.0.0.1",
                 )
@@ -2751,6 +2751,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         "startup stage completed"
     );
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // ── i18n locale ──
     // Locale was already pre-resolved above (before clap parse) so --help
@@ -5768,6 +5769,7 @@ fn run_codingplan_core(
         }
     }
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // If the stored token is locally valid (file present, expires_in
     // not yet past) but the server rejects it (revoked, refresh-token

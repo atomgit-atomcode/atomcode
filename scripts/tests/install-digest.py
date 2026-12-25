@@ -54,7 +54,8 @@ def manifest(version: str, target: str | None, sha: str | None) -> str:
 
 @unittest.skipUnless(SH, "no working shell is available")
 class InstallerDigest(unittest.TestCase):
-    def run_verifier(self, manifest_body: str, allow_unverified: bool = False):
+    def run_verifier(self, manifest_body: str, allow_unverified: bool = False,
+                     release_manifest: str | None = None):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / "atomcode"
             dest.write_bytes(PAYLOAD)
@@ -64,6 +65,10 @@ _fetch=fake_fetch
 fake_fetch() {{
     if [ "$1" = "$REPO_LATEST_MANIFEST" ]; then
         printf '%s' {shlex.quote(manifest_body)}
+        return 0
+    fi
+    if [ "$1" = "${{REPO_BASE}}/${{VERSION}}/latest.json" ] && [ -n {shlex.quote(release_manifest or "")} ]; then
+        printf '%s' {shlex.quote(release_manifest or "")}
         return 0
     fi
     printf ''
@@ -117,7 +122,27 @@ echo VERIFIED_OK
         self.assertIn("installing unverified", result.stderr)
         self.assertIn("VERIFIED_OK", result.stdout)
 
-    def test_pretty_printed_manifest_installs(self):
+    def test_release_asset_manifest_verifies_without_main_sync(self):
+        """A fresh release ships its own latest.json; main/latest.json may still lag behind."""
+        sha = hashlib.sha256(PAYLOAD).hexdigest()
+        result = self.run_verifier(
+            manifest("v1.0.0", "linux-x64", "0" * 64),   # stale main manifest (previous release)
+            release_manifest=manifest("v9.9.9", "linux-x64", sha),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Digest verified", result.stdout)
+        self.assertIn("VERIFIED_OK", result.stdout)
+
+    def test_release_manifest_with_wrong_version_falls_back_to_main(self):
+        """If the per-release asset does not match VERSION, the main manifest is still consulted."""
+        sha = hashlib.sha256(PAYLOAD).hexdigest()
+        result = self.run_verifier(
+            manifest("v9.9.9", "linux-x64", sha),
+            release_manifest=manifest("v1.0.0", "linux-x64", "0" * 64),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Digest verified", result.stdout)
+        self.assertIn("VERIFIED_OK", result.stdout)
         """A pretty-printed (multi-line) manifest must still resolve the digest."""
         sha = hashlib.sha256(PAYLOAD).hexdigest()
         body = (

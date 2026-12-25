@@ -292,6 +292,8 @@ pub enum Msg<'a> {
     },
     /// A picture is on the clipboard, and `ctrl+v` takes it.
     InputClipboardImage,
+    /// A local Mac terminal may consume Cmd+V without sending any input.
+    InputClipboardImageMac,
     /// A picture is on the clipboard, on a terminal that keeps `ctrl+v` for its
     /// own text paste: `ctrl+alt+v` or `/paste` take it.
     InputClipboardImageAltOrCommand,
@@ -1894,6 +1896,10 @@ pub enum Msg<'a> {
         count: usize,
     },
     EditTextMismatch,
+    /// A fetched page whose content only a browser would load.
+    WebPageNeedsBrowser,
+    /// A fetched page with nothing to read in it.
+    WebPageUnreadable,
     OutcomeInterrupted,
     OutcomeFailedWith {
         first: &'a str,
@@ -1953,6 +1959,8 @@ pub enum Msg<'a> {
     ProviderConnectionError,
     ProviderSystemProxyReadFailed,
     ProviderCheckSystemProxy,
+    ProviderModelProxyFailed,
+    ProviderCheckModelProxy,
     ProviderResponseTimeout,
     ProviderConnectionTimeout,
     ProviderTlsInterrupted,
@@ -2589,6 +2597,10 @@ pub enum Msg<'a> {
     ProxyTakes,
     ProxyPickerTitle {
         current: &'a str,
+    },
+    /// Follows the title when model requests have a proxy of their own.
+    ProxyPickerModel {
+        mode: &'a str,
     },
     ProxyFollowSystemAbout,
     ProxyDefaultProxyAbout {

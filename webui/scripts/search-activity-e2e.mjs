@@ -14,6 +14,7 @@ const snapshot = () => ({ type: 'snapshot', session_id: id, session_name: meta.n
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname;
   const json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
+  if (path === '/live/switch_session') return json({ok:true,session_id:meta.id});
   if (path === '/live') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
     res.write(`data: ${JSON.stringify(snapshot())}\n\n`);

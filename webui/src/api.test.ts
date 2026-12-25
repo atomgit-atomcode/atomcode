@@ -833,6 +833,31 @@ test('a live switch to a session held elsewhere says which copy it opened', asyn
   );
 });
 
+test('a queued message is acted on in the session it is queued in', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const { postLiveQueueAction } = await import('./api.ts');
+    let body: unknown;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response('{"applied":true}', { status: 200 });
+    }) as typeof fetch;
+    assert.equal(await postLiveQueueAction('web-1', 'steer', 'session-b'), true);
+    assert.deepEqual(body, { client_input_id: 'web-1', action: 'steer', session_id: 'session-b' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a live switch says whose stream announces it, if any does', async () => {
+  const api = await import('./api.ts');
+  for (const [moved, expected] of [['"left-1"', 'left-1'], ['null', undefined]] as const) {
+    await serving(200, `{"ok":true,"session_id":"s-1","forked_from":null,"moved_from":${moved}}`, 'application/json', async () => {
+      assert.equal((await api.postLiveSwitchSession('s-1')).movedFrom, expected);
+    });
+  }
+});
+
 test('config reload returns pending or invalid live application separately from persistence', async () => {
   const originalFetch = globalThis.fetch;
   try {

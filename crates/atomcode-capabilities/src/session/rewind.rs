@@ -6,6 +6,8 @@
 //! repository: this keeps ignore semantics predictable and lets the UI fail
 //! closed instead of pretending arbitrary filesystem side effects are reversible.
 
+mod turn_sync;
+
 use atomcode_kernel::message::SessionSnapshot;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -283,7 +285,7 @@ pub struct RewindTotals {
 }
 
 impl RewindTotals {
-    fn from_files(files: &[FileChangeSummary]) -> Self {
+    pub(super) fn from_files(files: &[FileChangeSummary]) -> Self {
         let mut totals = Self {
             count: files.len(),
             additions: 0,

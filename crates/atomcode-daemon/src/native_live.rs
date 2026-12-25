@@ -168,15 +168,13 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
-                // A runtime with a turn running is not idle: it belongs to
+                // A runtime with a turn running, or a goal, loop, compaction or
+                // queue still to go on, is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
                 // work. It goes back into the map.
-                if matches!(
-                    runtime.handle.status().phase,
-                    RuntimePhase::InTurn
-                        | RuntimePhase::WaitingApproval
-                        | RuntimePhase::Reconfiguring
-                ) {
+                if runtime.handle.has_unfinished_work()
+                    || runtime.handle.status().phase == RuntimePhase::Reconfiguring
+                {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
@@ -524,6 +522,16 @@ fn bound_hub(session: &str) -> Option<Arc<LiveViewHub>> {
     })
 }
 
+/// The binding of the runtime this process runs `session` on, if it does: the
+/// terminal's, or one the WebUI opened beside it. [`binding`] answers for the
+/// unscoped session only.
+pub fn binding_in(session: &str) -> Option<LiveBinding> {
+    bound_hub(session)
+        .and_then(|hub| hub.binding().ok())
+        .or_else(|| binding().ok())
+        .filter(|binding| binding.session_id == session)
+}
+
 /// Whether switching a page to `session` opens that very conversation although
 /// a runtime holds it: the runtime is this process's own. A lease only says
 /// "held", which a page would otherwise read as "open in another terminal".
@@ -536,6 +544,12 @@ pub fn opens_in_place(session: &str) -> bool {
         Some(terminal) => terminal.session_id == session || bound_hub(session).is_some(),
         None => binding().is_ok_and(|binding| binding.session_id == session),
     }
+}
+
+/// Whether `session` runs in this process and waits for an answer. Its log says
+/// so for a question, but never for an approval.
+pub fn waits_for_answer(session: &str) -> bool {
+    bound_hub(session).is_some_and(|hub| hub.waits_for_answer())
 }
 
 /// The working directory of the session `session`, when it has one.
@@ -586,12 +600,18 @@ pub async fn enqueue_confirmed_with_echo(
         .await
 }
 
-/// 引导 or remove one queued message in the current session's hub.
+/// 引导 or remove one queued message of the session it names, or of the one a
+/// request naming none is about — see [`dispatch_in_session`].
 pub async fn queued_action(
+    session: Option<&str>,
     client_input_id: String,
     action: atomcode_coding::QueuedAction,
 ) -> Result<bool, HubError> {
-    hub().queued_action(client_input_id, action).await
+    let hub = match session {
+        Some(session) => bound_hub(session).ok_or(HubError::Unbound)?,
+        None => hub(),
+    };
+    hub.queued_action(client_input_id, action).await
 }
 
 pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
@@ -1072,6 +1092,64 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
         changed,
         forked_from: prepared.forked_from,
     })
+}
+
+/// Move the embedded terminal to `session`, for a page that follows it.
+///
+/// `Ok(None)` leaves the terminal where it is and the caller to its usual path:
+/// there is no terminal, it holds the session already, or — unless the person
+/// asked for exactly this (`now`) — the session is somebody else's view or is
+/// working on a runtime beside the terminal, which moving it would disturb, or
+/// the terminal cannot leave its own: a question on its screen stays there.
+///
+/// A session the WebUI runs beside the terminal is handed over: that runtime is
+/// stopped first, or its lease would make the terminal open a copy. The headless
+/// lock is held until the terminal has arrived, so a page reconnecting to the
+/// session in between cannot take the lease back.
+pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resumed>, HubError> {
+    // Detached: a browser that goes away must not leave the handover half done.
+    tokio::spawn(async move {
+        let mut owner = headless().lock().await;
+        match embedded_binding() {
+            Some(terminal) if terminal.session_id != session && !terminal_holds(&session) => {}
+            _ => return Ok(None),
+        }
+        let beside = owner
+            .iter()
+            .find(|(_, runtime)| headless_session(runtime) == session)
+            .map(|(hub_id, runtime)| (*hub_id, runtime.hub.clone()));
+        if let Some((hub_id, hub)) = beside {
+            if !now && hub.has_watchers() {
+                return Ok(None);
+            }
+            if hub.work_in_progress() {
+                return if now {
+                    Err(HubError::ActiveTurn)
+                } else {
+                    Ok(None)
+                };
+            }
+            if let Some(runtime) = owner.remove(&hub_id) {
+                let _ = hub.unbind_retired(&runtime.binding);
+                hubs().forget_hub(&hub);
+                if !matches!(
+                    tokio::time::timeout(FORCE_RELEASE_SHUTDOWN_TIMEOUT, runtime.handle.shutdown())
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    return Err(HubError::RuntimeRejected(format!(
+                        "session {session} could not be handed to the terminal"
+                    )));
+                }
+            }
+        }
+        match resume_or_fork_session(session).await {
+            Err(HubError::ActiveTurn) if !now => Ok(None),
+            resumed => resumed.map(Some),
+        }
+    })
+    .await
+    .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?
 }
 
 /// The session a conversation opened beside the terminal runs in: `session`

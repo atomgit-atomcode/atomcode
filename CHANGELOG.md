@@ -49,8 +49,8 @@
 ### 更新内容
 
 - **回合中消息排队**：新增 runtime 队列，TUI 通过 `/queue`、WebUI 通过输入框上方卡片管理待发消息；当前回合正常结束后逐条执行，取消、出错或替换时全部退回输入框，绝不自动执行；「引导」可把排队消息作为插话送进当前回合。TUI 与 WebUI 共用同一队列。
-- **每回合文件变更可查**：复用工作区检查点，把实际增删统计写入会话事件日志，WebUI 与 TUI 都能看到每个回合改了哪些文件、改了多少行。
-- **多会话并行与按会话审批**：内嵌 TUI 只共享自己的会话，WebUI 其余对话独立并行运行；审批模式按会话生效，被其他进程占用的会话切换时自动复制，`/health` 统计全部会话。
+- **每回合文件变更可查**：复用工作区检查点，把实际增删统计写入会话事件日志，WebUI 与 TUI 都能看到每个回合改了哪些文件、改了多少行；回合中经 Git 同步（合并、拉取等）引入的文件不再计入本轮变更，只有本回合真正改动的文件才算，撤销与回退记录仍完整保留磁盘上的全部变化。
+- **多会话并行与按会话审批**：WebUI 的多个对话可以与内嵌 TUI 独立并行运行，不互相打断；审批模式按会话生效，被其他进程占用的会话切换时自动复制，`/health` 统计全部会话。
 - **Office 文档直接读取**：`read_file` 直接提取 `.docx`/`.xlsx`/`.pptx` 文本并照常分页，计划模式下也能读文档；解压与提取有大小上限，加密、旧格式、损坏文件会给出原因。
 - **CLI 模型与用量查询**：新增查询与设置默认模型、查询套餐及会话用量的 CLI 命令。
 - **MCP HTTP 服务配置**：`mcp add` 支持配置 HTTP 服务、请求头和作用域。
@@ -76,12 +76,23 @@
 - **压缩中不会因切换会话而白费**：手动 `/compact` 进行时，新建、恢复、Fork 会话和切换目录会提示稍后再试，不再中断压缩；空闲时的 `/compact` 现在可以按 Esc 停止（之前按了没有效果），停止后历史不变，即可切换。
 - **对话开场更省上下文**：低频工具改为用到时再加载，并精简了重复的提示。
 - **WebUI 可以停止压缩**：回合之间手动压缩时也会显示停止按钮，摘要卡住时点一下即可停止，历史保持不变；与终端共享的会话刷新页面后仍可停止。同时修复刚共享终端会话、或在终端切换模式后，网页可能漏掉紧接着的一条事件（例如不显示压缩进度）。
+- **WebUI 断线后翻看历史更可靠**：翻页加载历史对话失败时，滚动不再反复触发失败请求；提示按原因区分——无法加载这段对话、连不上本机 AtomCode、连不上中继——并保留重试按钮；浏览器恢复联网后自动重试。
+- **模型请求可以单独设置代理**：在 `/config` 的「模型代理地址」填写后，只有模型请求走这个代理，命令行、网页抓取和 MCP 等仍按「网络代理」的设置；从下一次请求开始生效，不用重启（#1913）。默认与网络代理相同，原有行为不变；代理连不上时会指明是模型代理，不会悄悄改走直连。「网络代理」也可以在 `/config` 里切换。
+- **WebUI 并行会话可以删除，回复即时显示**：在终端共享的 WebUI 里打开过的其他会话，空闲后不再提示“还在别处打开着”而无法删除；切换或新建会话后发送消息，回复会直接显示，不用刷新页面；在这些会话里引导或移除排队消息也不再作用到终端的会话（#1905）。
+- **WebUI 同步按钮决定终端是否跟随**：同步开着时，在 WebUI 切换或新建会话，终端会一起切过去，正在运行的任务转到后台继续；同一浏览器有多个同步窗口时，切换的那个窗口自动转为独立会话，终端和其他窗口都不受影响，点同步按钮可让终端切到当前窗口的会话。有任务运行、或正在等待审批或回答时，点开别的会话也直接显示输入框，不再先进入只读页；等待中的问题留在原会话，终端停在原处，回去即可回答；等待下一轮的 goal/loop、进行中的压缩和排队消息会留在后台继续，任务失败时退回的排队消息在回到原会话后放进输入框（#1905）。
+- **改动文件很多的回合也能 `/rewind`**：一个回合改动上万个文件时（例如编译产物已被 Git 跟踪），原先会提示回退点无法保存，`/rewind` 里也找不到这一回合（#1912）。现在回退点照常保留，放不下的文件明细只显示总数，代码仍可完整恢复；会话记录里过长的文件列表同样只保留总数，避免会话文件迅速变大。
+- **保存配置不再丢失「上游重试次数」**：用 `/proxy` 切换代理或保存服务商时，`config.toml` 里的 `upstream_retry_max_attempts` 会被清掉、恢复成默认值，现在会保留。
+- **装了 DSH 插件时终端启动更快**：界面不再等插件的 Node 进程就绪，它改在后台启动；第一次提问会等它准备好，插件的工具和检查不会被跳过。刚打开的一两秒内，插件命令可能还没有出现在列表里。
 - **其他修复**：CodingPlan 启动同步统一并保留用户推理强度，未 `/login` 时启动仍能恢复模型，配置无变化时不改写 `config.toml`；会话建议优先预测用户对最后一条提问的回答；安装脚本兼容多行 `latest.json` 的 sha256 解析；技能可读取 AtomGit Issue 正文并按故障证据自动加载排障工作流；移除为 HarmonyBrew 预留的 `distro-pm` 构建；补齐 Android ARM64 的 Termux 安装与下载入口。
 
 ### Issues
 
 本节收录 [v5.3.1 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/55)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
 
+- [#1873 Code Review: Session Persistence Subsystem (`session/*`)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1873)
+- [#1887 Code Review: auth/ssh/oauth crate 剩余项跟踪（#1882 后续）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1887)
+- [#1890 ACP：建议补齐客户端可观测性与会话管理能力（压缩事件/MCP-over-ACP/session-list/缓存字段）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1890)
+- [#1891 [Feature] 每回合「改了哪些文件、改了多少行」应由 harness 确定性记录与展示，而不是靠模型报告](https://atomgit.com/atomgit_atomcode/atomcode/issues/1891)
 - [#1902 /webui 启动后默认不能选择模型，仅默认Qwen4, 在控制台下/login一次后再刷新web才可以出来glm5.3](https://atomgit.com/atomgit_atomcode/atomcode/issues/1902)
 - [#1903 webui中增加额度剩余功能，防止请求超限后中断任务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1903)
 - [#1904 TUI中/usage中显示的额度不能及时显示用量，只有每次重新/usage才显示实际用量](https://atomgit.com/atomgit_atomcode/atomcode/issues/1904)
@@ -90,6 +101,8 @@
 - [#1907 上下文压缩摘要不完整导致长会话无法继续，请求超出 context window 且压缩前后 token 数不变](https://atomgit.com/atomgit_atomcode/atomcode/issues/1907)
 - [#1908 [共创大赛][Bug] HarmonyOS 7中的两个展示问题](https://atomgit.com/atomgit_atomcode/atomcode/issues/1908)
 - [#1909 多条提示词要支持排队模式，当前仅支持插话模式](https://atomgit.com/atomgit_atomcode/atomcode/issues/1909)
+- [#1912 linux终端下执行提交推送后：(rewind ledger over budget: limit 4194304, got 7686670 (over by 3492366)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1912)
+- [#1913 [feature]关于代理的使用，希望有两套代理，一套应用于大模型调用的服务，一套用于本地业务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1913)
 
 ## v5.3.0 (2026-12-16)
 

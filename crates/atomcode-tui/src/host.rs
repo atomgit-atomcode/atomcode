@@ -1082,7 +1082,9 @@ fn lids(
                         .block()
                         .content
                         .as_tool_call()
-                        .is_some_and(|c| c.is_failed())
+                        // A page with nothing to read is not an alarm (see
+                        // `unread_page`), so it is not counted as one here.
+                        .is_some_and(|c| c.is_failed() && c.unread_page().is_none())
                 })
                 .count();
             // Live while the turn is still running and nothing visible follows
@@ -1977,6 +1979,7 @@ impl Host {
         let mut m = self.moment.write().expect("moment poisoned");
         m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
+        m.welcome_since = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
         m.scroll = crate::moment::ScrollPos::BOTTOM;
@@ -7216,10 +7219,18 @@ impl Host {
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let lines = match slot.rows_at(&ctx).1 {
+                let mut lines = match slot.rows_at(&ctx).1 {
                     Some(lines) => lines,
                     None => Arc::new(block.content.lines(&ctx)),
                 };
+                if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
+                    let elapsed = moment.now.0.saturating_sub(since.0);
+                    block.content.animate_opening(
+                        &ctx,
+                        elapsed,
+                        Arc::make_mut(&mut lines).as_mut_slice(),
+                    );
+                }
                 // A Head preview clips the drawing to the two ends, with the
                 // muted fold note between them — the row the index counted as
                 // one of `head_rows`, so the count and the picture agree. The
@@ -15724,6 +15735,52 @@ mod tests {
                 "`{subject}` is not on a row of its own:\n{rows:#?}"
             );
         }
+    }
+
+    #[test]
+    fn a_lid_does_not_count_a_page_with_nothing_to_read_as_a_failure() {
+        let lid = |first: &str| {
+            let h = host();
+            h.presentation
+                .write()
+                .unwrap()
+                .set_tool_output(crate::host::ToolOutput::Group);
+            for (id, content, is_error) in [("c1", first, true), ("c2", "ok", false)] {
+                h.absorb(&SessionEvent::AssistantMessage {
+                    turn: 1,
+                    round: 1,
+                    text: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                        id: id.into(),
+                        name: "web_fetch".into(),
+                        arguments: format!(r#"{{"url":"https://x.example/{id}"}}"#),
+                    }],
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                });
+                h.absorb(&SessionEvent::ToolResultLogged {
+                    turn: 1,
+                    round: 1,
+                    call_id: id.into(),
+                    content: content.into(),
+                    is_error,
+                    images: Vec::new(),
+                });
+            }
+            h.compose((80, 40))
+                .part("stream")
+                .expect("the conversation")
+                .lines
+                .iter()
+                .map(|l| l.plain())
+                .find(|r| r.contains("已执行了 2 个工具"))
+                .expect("one lid over both calls")
+        };
+        let unread = lid("web_fetch: page fetched but no readable text at https://x.example/c1.");
+        assert!(!unread.contains("失败"), "{unread}");
+        let broken = lid("web_fetch: HTTP 503 from https://x.example/c1");
+        assert!(broken.contains("1 失败"), "{broken}");
     }
 
     #[test]

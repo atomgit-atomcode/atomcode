@@ -15,7 +15,7 @@ render(h(SettingsProvider, null, h(Workbench, {session:'refresh-test',cwd:'/proj
 const server = await createServer({ root: resolve(import.meta.dirname, '..'), server: { host: '127.0.0.1', port: 0 }, plugins: [{
   name: 'workbench-refresh-fixture',
   configureServer(server) { server.middlewares.use((req, res, next) => {
-    if (req.url !== '/__refresh_fixture') return next();
+    if (!['/__refresh_fixture', '/webui/__refresh_fixture'].includes(req.url)) return next();
     res.setHeader('Content-Type', 'text/html');
     res.end('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/__refresh_fixture.js"></script></body></html>');
   }); },
@@ -117,6 +117,30 @@ try {
   gitState = 'failure';
   await page.getByTitle('Refresh files', { exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'Git permission denied' }).waitFor();
+  // A background relay miss must not replace the cached rows or show a raw alert.
+  const remote = await browser.newPage();
+  remote.setDefaultTimeout(5000);
+  let attempts = 0;
+  let offline = false;
+  await remote.route('**/api/workbench/files?*', route => {
+    attempts++;
+    return offline || attempts === 1
+      ? route.fulfill({ status: 503, json: { error: { code: 'daemon_offline' } } })
+      : route.fulfill({ json: rows });
+  });
+  await remote.goto(server.resolvedUrls.local[0] + 'webui/__refresh_fixture#relay=' + 'a'.repeat(32) + '&token=' + 'b'.repeat(32));
+  const remoteTree = remote.locator('.workbench-tree');
+  await remoteTree.getByText('added.txt', { exact: false }).waitFor();
+  assert.equal(attempts, 2);
+  offline = true;
+  await remote.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await remoteTree.getByText(/Showing the last directory listing/).waitFor();
+  assert.equal(await remote.locator('.workbench-error').count(), 0);
+  assert.equal(await remoteTree.locator(':scope > button').count(), rows.length);
+  offline = false;
+  await remoteTree.getByText('Retry').click();
+  await remoteTree.getByRole('status').waitFor({ state: 'detached' });
+  await remote.close();
   assert.deepEqual(errors, []);
   console.log('Mobile focus/timer refresh preserves rows, scroll and preview; new files, refresh failures and stale navigation responses behave correctly');
 } finally { await browser?.close(); await server.close(); }

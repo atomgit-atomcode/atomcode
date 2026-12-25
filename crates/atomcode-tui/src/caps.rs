@@ -198,6 +198,9 @@ pub enum PasteImage {
     /// `ctrl+v`.
     #[default]
     CtrlV,
+    /// A local Mac terminal may send nothing for Cmd+V on a screenshot.
+    /// Offer Ctrl+V and /paste even if no input event arrives.
+    Mac,
     /// `ctrl+alt+v`, or `/paste`.
     CtrlAltVOrCommand,
 }
@@ -556,6 +559,8 @@ impl Caps {
             graphics,
             paste_image: if cfg!(windows) {
                 PasteImage::CtrlAltVOrCommand
+            } else if cfg!(target_os = "macos") && env("TMUX").is_none() && !remote_session() {
+                PasteImage::Mac
             } else {
                 PasteImage::CtrlV
             },

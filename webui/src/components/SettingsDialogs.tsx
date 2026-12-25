@@ -1,3 +1,6 @@
+import { pairedDevice, relayPage } from '../lib/transport';
+import { ForgetDevice } from './AuthRequired';
+import { listRemoteDevices, revokeRemoteDevice, type RemoteDevice } from '../api';
 import { SessionSettingsSection, useDshBrowserCatalog } from './DshCardCatalog';
 import { WorkingMark } from './Loading';
 import { ModalOverlay } from './ModalOverlay';
@@ -294,8 +297,15 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   const [startError, setStartError] = useState('');
   const request = useRef<AbortController | null>(null);
 
+  const [devices, setDevices] = useState<RemoteDevice[]>([]);
+  const [deviceError, setDeviceError] = useState(false);
   const reload = () => {
+    if (pairedDevice()) return;
     setLoading(true);
+    if (!relayPage) {
+      setDeviceError(false);
+      listRemoteDevices().then(setDevices).catch(() => setDeviceError(true));
+    }
     getTunnelStatus()
       .then(setStatus)
       .catch(() => setStatus(null))
@@ -304,6 +314,13 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => { reload(); }, []);
 
   useEffect(() => () => { request.current?.abort(); }, []);
+
+  if (pairedDevice()) return (
+    <SettingsModal section="remote" title={t('remote.title')} onClose={onClose}>
+      <p>{t('remote.paired')}</p>
+      <ForgetDevice />
+    </SettingsModal>
+  );
 
   async function enableRelay() {
     if (request.current) return;
@@ -379,6 +396,21 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
           </>
         )}
 
+        {devices.length > 0 && <>
+          <strong>{t('remote.devices')}</strong>
+          {devices.map(device => <div key={device.id} class="remote-actions">
+            <span>{device.name === 'MicroMessenger' ? t('remote.wechat') : device.name} · {device.id.slice(-6)}
+              <br />{t('remote.expires')} {new Date(device.expires * 1000).toLocaleString()}</span>
+            <button class="btn" onClick={async () => {
+              if (!window.confirm(t('remote.confirmRevoke'))) return;
+              try {
+                await revokeRemoteDevice(device.id);
+                setDevices(current => current.filter(d => d.id !== device.id));
+              } catch { setDeviceError(true); }
+            }}>{t('remote.revoke')}</button>
+          </div>)}
+        </>}
+        {deviceError && <p role="alert">{t('remote.deviceError')}</p>}
         {startError && <p class="field-hint" role="alert">{startError}</p>}
         <div class="remote-actions">
           {status?.relay_start_supported && (status.mode !== 'relay' || !status.remote_url) && (

@@ -191,6 +191,10 @@ pub trait Content: Send + Sync + std::fmt::Debug {
     /// See `docs/adr/0025`.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line>;
 
+    /// Optional paint-only opening animation. The settled lines remain the
+    /// source of row counts and scrollback, so the geometry must stay fixed.
+    fn animate_opening(&self, _ctx: &RenderCtx, _elapsed: u64, _lines: &mut [Line]) {}
+
     /// Readable source for the terminal reader. Blocks with original prose or
     /// tool output override this to avoid copying width-clipped screen rows.
     fn reading_text(&self, ctx: &RenderCtx) -> String {

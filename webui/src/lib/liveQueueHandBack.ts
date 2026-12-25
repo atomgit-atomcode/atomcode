@@ -26,6 +26,8 @@ export function handBackDraft(
 export interface OwnQueuedEntry {
   text: string;
   images: ImageData[];
+  /** The session it is queued in. */
+  session?: string | null;
 }
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -42,12 +44,16 @@ const MAX_ENTRIES = 50;
  *  restores them a second time. */
 export class OwnQueued {
   private entries = new Map<string, OwnQueuedEntry>();
-  /** Ids read back from storage: their answer may have come while the page was
-   *  away, so they are restored only on a withdrawal the runtime still sends,
-   *  or on a session switch while still listed as waiting. */
+  /** Ids read back from storage, or of a session this page left: their answer
+   *  may have come while the page was away, so they are restored only on a
+   *  withdrawal the runtime still sends, or on a session switch while still
+   *  listed as waiting. */
   private carried = new Set<string>();
 
-  constructor(private storage?: StorageLike) {
+  private readonly storage?: StorageLike;
+
+  constructor(storage?: StorageLike) {
+    this.storage = storage;
     try {
       const saved: unknown = JSON.parse(storage?.getItem(STORAGE_KEY) ?? '[]');
       if (!Array.isArray(saved)) return;
@@ -58,6 +64,7 @@ export class OwnQueued {
         this.entries.set(item[0], {
           text: entry.text,
           images: Array.isArray(entry.images) ? entry.images : [],
+          session: typeof entry.session === 'string' ? entry.session : null,
         });
         this.carried.add(item[0]);
       }
@@ -68,9 +75,21 @@ export class OwnQueued {
     return this.entries.has(id);
   }
 
-  set(id: string, text: string, images: ImageData[]) {
+  /** Take one the runtime handed back. */
+  take(id: string): OwnQueuedEntry | undefined {
+    const entry = this.entries.get(id);
+    this.delete(id);
+    return entry;
+  }
+
+  /** This page goes elsewhere while the queue stays where it is. */
+  leave() {
+    for (const id of this.entries.keys()) this.carried.add(id);
+  }
+
+  set(id: string, text: string, images: ImageData[], session: string | null = null) {
     this.entries.delete(id);
-    this.entries.set(id, { text, images });
+    this.entries.set(id, { text, images, session });
     this.carried.delete(id);
     while (this.entries.size > MAX_ENTRIES) {
       const oldest = this.entries.keys().next().value as string;
@@ -88,13 +107,16 @@ export class OwnQueued {
 
   /** The runtime withdrew this tab's messages without a word (a session
    *  switch): everything still owed, in the order it was queued. One carried
-   *  over a reload counts only if `waiting` still lists it. */
-  takeAll(waiting: ReadonlySet<string>): OwnQueuedEntry[] {
-    const back = [...this.entries]
-      .filter(([id]) => !this.carried.has(id) || waiting.has(id))
-      .map(([, entry]) => entry);
-    this.entries.clear();
-    this.carried.clear();
+   *  over a reload counts only if `waiting` still lists it. Those queued in
+   *  another session than `session` are not concerned. */
+  takeAll(waiting: ReadonlySet<string>, session: string | null = null): OwnQueuedEntry[] {
+    const back: OwnQueuedEntry[] = [];
+    for (const [id, entry] of [...this.entries]) {
+      if (session && entry.session && entry.session !== session) continue;
+      if (!this.carried.has(id) || waiting.has(id)) back.push(entry);
+      this.entries.delete(id);
+      this.carried.delete(id);
+    }
     this.save();
     return back;
   }
@@ -115,7 +137,7 @@ export class OwnQueued {
       try {
         this.storage.setItem(
           STORAGE_KEY,
-          JSON.stringify(all.map(([id, entry]) => [id, { text: entry.text, images: [] }])),
+          JSON.stringify(all.map(([id, entry]) => [id, { ...entry, images: [] }])),
         );
       } catch { /* memory-only */ }
     }

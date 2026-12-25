@@ -358,6 +358,8 @@ pub(crate) fn chat_runtime_config(
     working_dir: &Path,
     telemetry: Arc<Telemetry>,
 ) -> atomcode_coding::CodingRuntimeConfig {
+    // This configuration was just read, so its model proxy is the current one.
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
     let resolved = config.provider_config_for_selection(provider_name);
@@ -1058,6 +1060,10 @@ pub(crate) enum LiveWireEvent {
         goal: Option<LiveGoalSnapshot>,
         #[serde(skip_serializing_if = "Option::is_none")]
         loop_progress: Option<atomcode_coding::LoopProgress>,
+        /// With a terminal embedded: `"here"` when this is the session it
+        /// shows, `"beside"` when the session runs next to it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terminal: Option<&'static str>,
     },
     #[serde(rename = "provider_selection_pending")]
     ProviderSelectionPending {
@@ -1242,7 +1248,12 @@ pub(crate) enum LiveWireEvent {
         images: Vec<crate::ImageData>,
     },
     #[serde(rename = "session_switched")]
-    SessionSwitched { session_id: String },
+    SessionSwitched {
+        session_id: String,
+        /// The session left behind keeps its runtime, and with it its queue.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        handed_over: bool,
+    },
     /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
     /// tab only updates its title when IT is viewing that session — the live
     /// broadcast reaches every subscribed tab, so an unscoped update would flip
@@ -1291,6 +1302,9 @@ impl NativeLiveWireProjector {
         observation: crate::live_hub::LiveObservation,
     ) -> Option<LiveWireEvent> {
         let mut wire = self.project(observation.event)?;
+        if let LiveWireEvent::SessionSwitched { handed_over, .. } = &mut wire {
+            *handed_over = observation.handed_over;
+        }
         if let LiveWireEvent::ContextCompacting {
             active: true,
             elapsed_ms,
@@ -1739,7 +1753,10 @@ impl NativeLiveWireProjector {
                 self.session_id = session_id.clone();
                 self.working_dir = Some(changed.working_dir);
                 self.summary_count = None;
-                LiveWireEvent::SessionSwitched { session_id }
+                LiveWireEvent::SessionSwitched {
+                    session_id,
+                    handed_over: false,
+                }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::WorkingDirectoryChanged(
                 working_dir,
@@ -2107,7 +2124,7 @@ pub(crate) async fn live_stream(
             .ok()
             .map(|events| crate::tool_images::from_events(&join.snapshot, &events))
             .unwrap_or_default();
-        for (index, ((info, (seq, pinned)), raw)) in snapshot_messages
+        for (index, ((info, source), raw)) in snapshot_messages
             .iter_mut()
             .zip(sources)
             .zip(&join.snapshot.messages)
@@ -2118,8 +2135,7 @@ pub(crate) async fn live_stream(
             {
                 result.images = images.clone();
             }
-            info.source_seq = seq;
-            info.task_spec_pinned = pinned;
+            info.attach_user_source(source);
             crate::attach_native_display_images(
                 info,
                 &display_manager,
@@ -2182,6 +2198,13 @@ pub(crate) async fn live_stream(
             working_dir: snapshot_wd.to_string_lossy().to_string(),
             goal: initial_goal.as_ref().map(goal_snapshot),
             loop_progress: join.loop_progress.clone(),
+            terminal: crate::native_live::embedded_binding().map(|terminal| {
+                if terminal.session_id == join.binding.session_id {
+                    "here"
+                } else {
+                    "beside"
+                }
+            }),
         },
     ));
     if let Some(current) = join.pending_turn_model.clone() {
@@ -2208,6 +2231,33 @@ pub(crate) async fn live_stream(
             let _ = tx.send((projector.session_id.clone(), w));
         }
     }
+    // Ahead of the replay: the list of what still waits closes a hand-back.
+    let handed_back = !join.withdrawn.is_empty();
+    for (client_input_id, input) in join.withdrawn {
+        if let Some(wire) = projector.project(crate::live_hub::LiveViewEvent::QueueWithdrawn {
+            client_input_id,
+            input,
+        }) {
+            let _ = tx.send((projector.session_id.clone(), wire));
+        }
+    }
+    let queue_listed = join.replay.iter().any(|observation| {
+        matches!(
+            observation.event,
+            crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::QueueChanged { .. }
+            )
+        )
+    });
+    if handed_back && !queue_listed {
+        let _ = tx.send((
+            projector.session_id.clone(),
+            LiveWireEvent::QueueChanged {
+                items: Vec::new(),
+                removed: Vec::new(),
+            },
+        ));
+    }
     for observation in join.replay {
         if let Some(mut wire) = projector.project_observation(observation) {
             if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
@@ -2220,7 +2270,13 @@ pub(crate) async fn live_stream(
     let mut rx = join.receiver;
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            // Gone with the page, not with the session's next event: an idle
+            // session has none, and would count as watched ever after.
+            let observed = tokio::select! {
+                _ = tx.closed() => break,
+                observed = rx.recv() => observed,
+            };
+            match observed {
                 Ok(observation) if observation.binding_id == binding_id => {
                     if let Some(w) = projector.project_observation(observation) {
                         let scoped = (projector.session_id.clone(), w);
@@ -2286,6 +2342,10 @@ pub(crate) struct LiveQueueActionReq {
     pub client_input_id: String,
     /// `steer` (引导: hand it to the running turn now) or `remove`.
     pub action: String,
+    /// The session it is queued in. Without it, the one a request naming none
+    /// is about — the terminal's, when one is embedded.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// POST /live/queue/action — 引导 or remove one queued message (issue #1909).
@@ -2305,7 +2365,8 @@ pub(crate) async fn live_queue_action(
             }))
         }
     };
-    match crate::native_live::queued_action(req.client_input_id, action).await {
+    let session = parse_session_id(req.session_id);
+    match crate::native_live::queued_action(session.as_deref(), req.client_input_id, action).await {
         Ok(applied) => Json(serde_json::json!({ "applied": applied })),
         Err(error) => Json(serde_json::json!({
             "applied": false,
@@ -2387,8 +2448,16 @@ pub(crate) async fn preprocess_image_input(
         match tokio::task::spawn_blocking(move || factory.build(&coding_cfg, sid.as_deref())).await
         {
             Ok(Ok(p)) => p,
-            _ => {
-                let reason = format!("VL provider '{vl_name}' build failed");
+            failure => {
+                use atomcode_coding::ProviderBuildError;
+                let detail = match failure {
+                    Ok(Err(ProviderBuildError::SourceBuildGatewayUnsupported { .. })) => {
+                        "this build cannot authenticate with the gateway"
+                    }
+                    Ok(Err(ProviderBuildError::Authentication(_))) => "authentication failed",
+                    _ => "provider setup failed",
+                };
+                let reason = format!("VL '{vl_model}': {detail}");
                 return (
                     atomcode_coding::UserInput {
                         text: fold_vl_failure(message),
@@ -2434,6 +2503,10 @@ pub(crate) async fn preprocess_image_input(
     }
 }
 
+// /chat (SSE error) and /live/message (rejected receipt) report the same
+// pre-submit failure. No conversation entry, sidecar or tool run on rejection.
+const IMAGE_REJECTED: &str = "Image input rejected: ";
+
 pub(crate) async fn preprocess_image_caption(
     config: &Config,
     supports_vision: bool,
@@ -2442,8 +2515,26 @@ pub(crate) async fn preprocess_image_caption(
     session_id: Option<&str>,
     message: &str,
     images: &[ImageContent],
-) -> String {
-    preprocess_image_input(
+) -> anyhow::Result<String> {
+    use atomcode_config::vision_preprocessor::{
+        vision_preprocessor_status, VisionPreprocessorStatus,
+    };
+    if images.is_empty() || supports_vision {
+        return Ok(message.to_owned());
+    }
+    match vision_preprocessor_status(config) {
+        VisionPreprocessorStatus::Resolved => {}
+        VisionPreprocessorStatus::Unconfigured => {
+            anyhow::bail!("{IMAGE_REJECTED}no vision model configured")
+        }
+        VisionPreprocessorStatus::Unresolvable => {
+            anyhow::bail!("{IMAGE_REJECTED}vision model not found")
+        }
+        VisionPreprocessorStatus::Unsupported => {
+            anyhow::bail!("{IMAGE_REJECTED}selected vision model does not accept images")
+        }
+    }
+    let (input, notice) = preprocess_image_input(
         config,
         supports_vision,
         working_dir,
@@ -2452,9 +2543,11 @@ pub(crate) async fn preprocess_image_caption(
         message,
         images,
     )
-    .await
-    .0
-    .text
+    .await;
+    if let Some(atomcode_coding::VisionNotice::Failed { reason }) = notice {
+        anyhow::bail!("{IMAGE_REJECTED}{reason}");
+    }
+    Ok(input.text)
 }
 
 /// Fold the `[图片识别失败]` marker into a caption (VL build/stream failure). The
@@ -2516,7 +2609,7 @@ fn stash_vl_display_images(
 
 /// 对 live 输入做视觉预处理：主模型不支持视觉时，用 VL 模型把图片转文字拼进 caption
 /// （原图始终保留在 MultiPart 里用于缩略图渲染）。与 `/chat` 路径共享
-/// [`preprocess_image_caption`]；任何 config/provider 加载失败都降级为原文，不阻断发送。
+/// [`preprocess_image_caption`]；无法确认图片可读时，在提交前拒绝本次发送。
 /// `provider_name` 为本轮已解析的 selection id；显式能力覆盖优先，Auto
 /// 才回退到模型名启发式判断。
 async fn preprocess_live_caption(
@@ -2526,20 +2619,20 @@ async fn preprocess_live_caption(
     session_id: Option<&str>,
     working_dir: &std::path::Path,
     telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>,
-) -> String {
+) -> anyhow::Result<String> {
     if images.is_empty() {
-        return message.to_string();
+        return Ok(message.to_string());
     }
     let config = match Config::load(&Config::default_path()) {
         Ok(c) => c,
-        Err(_) => return message.to_string(),
+        Err(_) => anyhow::bail!("{IMAGE_REJECTED}cannot read configuration"),
     };
     // The resolved model capability decides whether preprocessing is needed; the
     // one-off VL request rides `session_id` onto the same upstream account.
     let name = resolve_provider_name(&config, provider_name);
     let supports_vision = match config.provider_config_for_selection(&name) {
         Some(pc) => pc.accepts_images(),
-        None => return message.to_string(),
+        None => anyhow::bail!("{IMAGE_REJECTED}model not found"),
     };
     preprocess_image_caption(
         &config,
@@ -2677,7 +2770,7 @@ pub(crate) async fn live_message(
         .as_ref()
         .map(|model| model.provider.as_str())
         .unwrap_or(&provider_name);
-    let runtime_text = preprocess_live_caption(
+    let runtime_text = match preprocess_live_caption(
         &req.message,
         &original_images,
         Some(input_provider),
@@ -2685,7 +2778,15 @@ pub(crate) async fn live_message(
         &join.binding.working_dir,
         state.telemetry.clone(),
     )
-    .await;
+    .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            return Json(serde_json::json!({
+                "accepted": false, "error": error.to_string(), "provider_change_applied": provider_change_applied,
+            }))
+        }
+    };
     // VL preprocessing produced a caption ⇒ the runtime strips the image from the
     // conversation (it must never re-enter model context — see estimate_tokens). Stash the
     // originals in the display-only sidecar so a page refresh re-attaches the thumbnail.
@@ -2988,10 +3089,30 @@ pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveSwitchSessionReq {
     pub session_id: String,
+    /// Whether the embedded terminal goes along. Absent: it stays, unless it
+    /// holds the session itself.
+    #[serde(default)]
+    pub follow: Option<TerminalFollow>,
 }
 
-/// POST /live/switch_session — webui 切到「已存在」的会话时广播会话切换，
-/// 让同进程 sync 模式的 TUI 跟随加载该会话（含历史）。
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalFollow {
+    /// The page shows the terminal's session and navigates: the terminal goes
+    /// along unless that would disturb the session's own runtime or viewers.
+    WhenFree,
+    /// The person asked for this session in the terminal.
+    Now,
+}
+
+/// POST /live/switch_session — webui 切到「已存在」的会话。
+///
+/// 页面开着同步（`follow`）时 TUI 一起切过去，原来在跑的任务转到 TUI 后台。
+/// 否则内嵌 TUI 只共享它自己持有的会话（前台或后台槽位）：切到这些会话时 TUI
+/// 跟随；切到其他会话则在旁边另起运行时，TUI 不动。
+///
+/// `moved_from` 是被导航的运行时原来所在的会话：只有订阅着它的事件流会收到
+/// `session_switched`。为空表示没有运行时被导航，页面须自行改订目标会话的流。
 ///
 /// 目标会话在当前 live binding 的 project bucket 内精确定位，并在
 /// legacy 收敛后将同一 lease 交给 CodingRuntime。无绑定 runtime 时明确
@@ -3000,15 +3121,33 @@ pub(crate) async fn live_switch_session_endpoint(
     State(state): State<AppState>,
     Json(req): Json<LiveSwitchSessionReq>,
 ) -> impl IntoResponse {
-    // A terminal shares only its own session: another one is opened beside it
-    // rather than navigating the terminal away from what it is doing. The
-    // daemon's project view stays the terminal's, too.
-    if let Some(opened) = open_beside_terminal(&state, &req.session_id).await {
+    let before = crate::native_live::binding()
+        .ok()
+        .map(|binding| binding.session_id);
+    let moved = match req.follow {
+        Some(follow) => {
+            crate::native_live::move_terminal_to(
+                req.session_id.clone(),
+                follow == TerminalFollow::Now,
+            )
+            .await
+        }
+        None => Ok(None),
+    };
+    // Without a page that follows it, a terminal shares only its own session:
+    // another one is opened beside it rather than navigating the terminal away
+    // from what it is doing. The daemon's project view stays the terminal's, too.
+    let beside = match &moved {
+        Ok(None) => open_beside_terminal(&state, &req.session_id).await,
+        _ => None,
+    };
+    if let Some(opened) = beside {
         return Json(match opened {
             Ok((session_id, forked_from)) => serde_json::json!({
                 "ok": true,
                 "session_id": session_id,
                 "forked_from": forked_from,
+                "moved_from": null,
             }),
             Err(error) => serde_json::json!({
                 "ok": false,
@@ -3017,8 +3156,14 @@ pub(crate) async fn live_switch_session_endpoint(
             }),
         });
     }
-    match crate::native_live::resume_or_fork_session(req.session_id).await {
+    let resumed = match moved {
+        Ok(Some(resumed)) => Ok(resumed),
+        Ok(None) => crate::native_live::resume_or_fork_session(req.session_id).await,
+        Err(error) => Err(error),
+    };
+    match resumed {
         Ok(resumed) => {
+            let moved_from = before.filter(|id| resumed.changed.session_id.as_ref() != Some(id));
             crate::update_project_state(
                 &mut *state.project.write().await,
                 &resumed.changed.working_dir,
@@ -3029,6 +3174,7 @@ pub(crate) async fn live_switch_session_endpoint(
                 "ok": true,
                 "session_id": resumed.changed.session_id,
                 "forked_from": resumed.forked_from,
+                "moved_from": moved_from,
             }))
         }
         Err(error) => {
@@ -4334,6 +4480,7 @@ mod tests {
     fn missing_user_msg() -> crate::MessageInfo {
         crate::MessageInfo {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: "user".into(),
             content: "识别一下".into(),
@@ -4832,7 +4979,44 @@ mod tests {
             telemetry,
         )
         .await;
-        assert_eq!(out, "看下这个图片");
+        assert_eq!(out.unwrap(), "看下这个图片");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn caption_rejects_unavailable_vision_before_submitting_a_marker() {
+        let telemetry = atomcode_telemetry::Telemetry::init(
+            atomcode_telemetry::config::ResolvedConfig {
+                state: atomcode_telemetry::config::TelemetryState::Disabled("test"),
+                endpoint: String::new(),
+                atomcode_dir: std::env::temp_dir(),
+            },
+            "test".into(),
+        );
+        let mut config = Config::with_default_provider("text");
+        let images = [ImageContent {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }];
+        for selection in [None, Some("missing".to_owned())] {
+            config.vision_preprocessor_provider = selection;
+            let caption = |vision| {
+                preprocess_image_caption(
+                    &config,
+                    vision,
+                    Path::new("."),
+                    telemetry.clone(),
+                    None,
+                    "read",
+                    &images,
+                )
+            };
+            assert!(caption(false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with(IMAGE_REJECTED));
+            assert_eq!(caption(true).await.unwrap(), "read");
+        }
     }
 
     #[test]

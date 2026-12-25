@@ -37,10 +37,10 @@ try {
       localStorage.setItem('atomcode.theme', mobile ? 'dark' : 'light');
     }, mobile);
     const base = server.resolvedUrls.local[0];
-    await page.route(base + '__quota', r => r.fulfill({ contentType: 'text/html', body:
+    await page.route(url => ['/__quota', '/webui/__quota'].includes(url.pathname), r => r.fulfill({ contentType: 'text/html', body:
       '<!doctype html><meta name="viewport" content="width=device-width"><div id="root" style="display:flex;height:100vh"></div><script type="module" src="/__quota.js"></script>' }));
     for (const path of ['projects', 'sessions', 'skills']) {
-      await page.route(url => url.pathname === '/' + path, r => r.fulfill({ json: [] }));
+      await page.route(url => url.pathname === '/' + path || url.pathname === '/api/' + path, r => r.fulfill({ json: [] }));
     }
     let loggedIn = true, reads = 0;
     let username = 'TheoCui-with-a-very-long-account-name';
@@ -51,14 +51,19 @@ try {
     let data = { available: true, plan: { name: 'Pro' }, windows: [quota(66)] };
     await page.route('**/codingplan/usage/summary', r => {
       reads++;
-      return r.fulfill(data ? { json: data } : { status: 503 });
+      return r.fulfill(reads > 1 && data ? { json: data } : { status: 503 });
     });
-    await page.goto(base + '__quota');
+    await page.goto(base + '__quota', {timeout: 30000});
     const ring = page.locator('.quota-ring');
     const panel = page.locator('.quota-panel');
     const refresh = () => panel.locator('button').click();
     await ring.waitFor();
-    assert.match(await ring.getAttribute('aria-label'), /66%/);
+    assert.match(await ring.getAttribute('aria-label'), /额度暂时不可用|Usage unavailable/);
+    await ring.click();
+    await refresh();
+    await page.locator('.quota-ring[aria-label*="66%"]').waitFor();
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'detached' });
     const git = page.getByRole('button', { name: mobile ? 'Source control' : '源代码管理', exact: true });
     const runtimes = page.getByRole('button', { name: mobile ? 'Runtime environments' : '运行环境', exact: true });
     assert.equal(await runtimes.count(), 0);
@@ -161,6 +166,12 @@ try {
     await trigger.click();
     await runtimes.click();
     assert.equal(await page.evaluate(() => window.packageOpens), 1);
+    // First relay read fails, the next succeeds without a minute's polling delay.
+    loggedIn = true;
+    reads = 0;
+    await page.goto(base + 'webui/__quota#relay=' + 'a'.repeat(32) + '&token=' + 'b'.repeat(32));
+    await page.locator('.quota-ring[aria-label*="35%"]').waitFor();
+    assert.equal(reads, 2);
     assert.deepEqual(errors, []);
     await page.close();
   }

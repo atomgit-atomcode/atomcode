@@ -135,6 +135,7 @@ export function liveSnapshotQueueDisposition(
 export type ChatRecoveryState =
   | 'ready'
   | 'checking'
+  | 'discovery_failed'
   | 'detached_active'
   | 'terminal_unknown';
 
@@ -169,6 +170,7 @@ export function reduceChatRecovery(
     case 'active_check_succeeded':
       return event.active ? 'detached_active' : 'ready';
     case 'active_check_failed':
+      return 'discovery_failed';
     case 'transport_lost':
     case 'stop_failed':
       return 'terminal_unknown';

@@ -85,7 +85,11 @@ impl LlmProvider for Model {
         let last = messages.iter().rev().find(|m| !m.synthetic);
         if !tools.is_empty()
             && last.is_some_and(|m| {
-                m.role == Role::User && matches!(m.text.as_str(), "ask me" | "ask me slow")
+                m.role == Role::User
+                    && matches!(
+                        m.text.as_str(),
+                        "ask me" | "ask me slow" | "/skills probe ask me"
+                    )
             })
         {
             return Ok(Box::pin(futures::stream::iter(vec![
@@ -356,17 +360,17 @@ impl HostControl for CountingControl {
 
 impl Rig {
     async fn new() -> Self {
-        Self::build(false).await
+        Self::build(false, vec![]).await
     }
 
     /// The same rig on a host that refuses `HostCommand::BackgroundQuestion`
     /// (design §9): the screen keeps today's tip line, and a background
     /// question is answered by bringing its session forward with `/bg N`.
     async fn without_background_questions() -> Self {
-        Self::build(true).await
+        Self::build(true, vec![]).await
     }
 
-    async fn build(refuse_background_questions: bool) -> Self {
+    async fn build(refuse_background_questions: bool, skills: Vec<std::path::PathBuf>) -> Self {
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("ATOMCODE_HOME", home.path());
         atomcode_config::i18n::set_locale(atomcode_config::locale::Locale::ZhCn);
@@ -380,7 +384,8 @@ impl Rig {
         };
         let front_end = FrontEnd::new();
         let review_home = ReviewHome::new();
-        let (first, config) = start(project.path(), &script, front_end.clone(), &review_home);
+        let (mut first, config) = start(project.path(), &script, front_end.clone(), &review_home);
+        first.prepare.skill_dirs = Some(skills);
         let runtime = CodingRuntime::start(first).await.expect("starts");
         let (spawn_gate, spawn_ready) = watch::channel(true);
         let spawn_started = Arc::new(AtomicUsize::new(0));
@@ -510,6 +515,22 @@ impl Rig {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("`{needle}` never came on screen:\n{}", self.term.text());
+    }
+
+    /// The tool row can show the question before the runtime is waiting for
+    /// an answer. Only the ask panel signals that the person can reply.
+    async fn until_question(&self, question: &str) {
+        self.until(&format!("ask panel shows `{question}`"), |rig| {
+            rig.term.last().is_some_and(|frame| {
+                frame.part("ask").is_some_and(|panel| {
+                    panel
+                        .lines
+                        .iter()
+                        .any(|line| line.plain().contains(question))
+                })
+            })
+        })
+        .await;
     }
 
     async fn until_screen_lacks(&self, needle: &str) {
@@ -1260,7 +1281,7 @@ async fn resume_history_does_not_move_a_foreground_waiting_for_input() {
     let (rig, history) = a_history_and_fresh_foreground().await;
     let current = rig.client.root();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let result = rig
         .control()
         .call(HostCommand::Resume {
@@ -1271,7 +1292,7 @@ async fn resume_history_does_not_move_a_foreground_waiting_for_input() {
     assert!(matches!(result, Err(HostError::Busy { .. })), "{result:?}");
     assert_eq!(rig.client.root(), current);
     assert!(rig.background().await.is_empty());
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.quit().await;
 }
 
@@ -1389,13 +1410,13 @@ async fn a_question_arriving_during_resume_preparation_keeps_its_foreground() {
     rig.until("A stopped its old turn", |rig| rig.client.root_settled())
         .await;
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.spawn_gate.send(true).unwrap();
     let result = switching.await.unwrap();
     assert!(matches!(result, Err(HostError::Busy { .. })), "{result:?}");
     assert_eq!(rig.client.root(), current);
     assert!(rig.background().await.is_empty());
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.quit().await;
 }
 
@@ -1972,6 +1993,147 @@ model = "scripted"
     atomcode::tui_share::attach(&path).await.unwrap();
 }
 
+async fn rig_with_skill() -> (Rig, tempfile::TempDir) {
+    let skills = tempfile::tempdir().unwrap();
+    std::fs::create_dir(skills.path().join("probe")).unwrap();
+    std::fs::write(
+        skills.path().join("probe/SKILL.md"),
+        "---\nname: probe\ndescription: test\n---\nPRIVATE_SKILL_BODY",
+    )
+    .unwrap();
+    (Rig::build(false, vec![skills.path().into()]).await, skills)
+}
+
+fn prompts_and_tools(events: &[atomcode_daemon::live_hub::LiveObservation]) -> Vec<&str> {
+    use atomcode_coding::CodingRuntimeEvent;
+    use atomcode_daemon::live_hub::LiveViewEvent;
+    use atomcode_kernel::event::AgentEvent;
+    events
+        .iter()
+        .filter_map(|o| match &o.event {
+            LiveViewEvent::InputAccepted { input, .. } => Some(input.text.as_str()),
+            LiveViewEvent::Runtime(CodingRuntimeEvent::Agent(AgentEvent::ToolStarted { call })) => {
+                Some(call.name.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Open WebUI after the TUI has started a second turn. The browser receives
+/// committed history first and then replays the work still in progress.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomcode_home)]
+async fn webui_joining_a_running_tui_skill_sees_its_prompt_once() {
+    let (rig, _skills) = rig_with_skill().await;
+    rig.term.type_line("first question");
+    rig.until_screen("answer 1").await;
+    let prompt = "/skills probe slow task";
+    rig.term.type_line(prompt);
+    rig.until("skill reached the model", |r| {
+        r.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    share(&rig).await;
+    let joined = atomcode_daemon::native_live::join().unwrap();
+    assert!(joined
+        .snapshot
+        .messages
+        .iter()
+        .any(|m| m.text == "answer 1"));
+    assert_eq!(prompts_and_tools(&joined.replay), [prompt]);
+    rig.release();
+    rig.until_screen("slow done").await;
+    rig.until("finished snapshot", |_| {
+        atomcode_daemon::native_live::join()
+            .is_ok_and(|j| j.snapshot.messages.iter().any(|m| m.text == "slow done"))
+    })
+    .await;
+    let finished = atomcode_daemon::native_live::join().unwrap();
+    assert_eq!(
+        finished
+            .snapshot
+            .messages
+            .iter()
+            .filter(|m| m.text == prompt)
+            .count(),
+        1
+    );
+    assert!(prompts_and_tools(&finished.replay).is_empty());
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
+/// The TUI may already be sharing when the skill starts. Reconnecting in
+/// the middle of a tool must split the turns before showing any tool event.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomcode_home)]
+async fn webui_joining_a_running_tui_skill_before_cancel_sees_prompt_before_tool() {
+    use atomcode_coding::CodingRuntimeEvent;
+    use atomcode_daemon::live_hub::LiveViewEvent;
+    let (rig, _skills) = rig_with_skill().await;
+    share(&rig).await;
+    let mut connected = atomcode_daemon::native_live::join().unwrap().receiver;
+    rig.term.type_line("first question");
+    rig.until_screen("answer 1").await;
+    let prompt = "/skills probe ask me";
+    rig.term.type_line(prompt);
+    rig.until_question("Which one?").await;
+    shared_question_id().await;
+    let mut streamed = Vec::new();
+    while let Ok(o) = connected.try_recv() {
+        streamed.push(o);
+    }
+    assert_eq!(
+        prompts_and_tools(&streamed),
+        ["first question", prompt, "request_user_input"]
+    );
+    let joined = atomcode_daemon::native_live::join().unwrap();
+    assert_eq!(
+        prompts_and_tools(&joined.replay),
+        [prompt, "request_user_input"]
+    );
+    rig.client.cancel();
+    rig.until("cancelled", |r| r.client.root_settled()).await;
+    rig.until("cancelled replay cleared", |_| {
+        atomcode_daemon::native_live::join().is_ok_and(|j| {
+            !j.replay.iter().any(|o| {
+                matches!(
+                    o.event,
+                    LiveViewEvent::InputAccepted { .. }
+                        | LiveViewEvent::Runtime(CodingRuntimeEvent::Request(_))
+                )
+            })
+        })
+    })
+    .await;
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomcode_home)]
+async fn webui_joining_a_dequeued_tui_turn_sees_its_prompt_once() {
+    let rig = Rig::new().await;
+    rig.term.type_line("slow first question");
+    rig.until("first turn started", |r| {
+        r.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.term.type_line("/queue ask me");
+    rig.until_screen("ask me").await;
+    rig.release();
+    rig.until_question("Which one?").await;
+    share(&rig).await;
+    let joined = atomcode_daemon::native_live::join().unwrap();
+    assert_eq!(
+        prompts_and_tools(&joined.replay),
+        ["ask me", "request_user_input"]
+    );
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
 /// A stored conversation belonging to another project: its own working
 /// directory and its own storage bucket, leased while it is written and
 /// released before the caller navigates to it.
@@ -2390,7 +2552,7 @@ async fn a_shared_switch_rejected_by_approval_keeps_the_binding_and_task() {
     let target = rig.background().await[0].session.clone();
     share(&rig).await;
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let _ = shared_question_id().await;
     let old = atomcode_daemon::native_live::binding().unwrap();
     let refused = atomcode_daemon::native_live::resume_or_fork_session(target.clone()).await;
@@ -2412,7 +2574,7 @@ async fn answering_in_webui_releases_the_switch_guard_before_the_turn_finishes()
     let target = rig.background().await[0].session.clone();
     share(&rig).await;
     rig.term.type_line("ask me slow");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let id = shared_question_id().await;
     atomcode_daemon::native_live::respond_confirmed(id, serde_json::Value::Null)
         .await
@@ -2460,6 +2622,45 @@ async fn disconnecting_webui_does_not_abandon_a_preparing_session_switch() {
         atomcode_daemon::native_live::binding().unwrap().session_id,
         history
     );
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
+/// Between two rounds a loop runs no turn. A page taking the terminal to another
+/// session used to retire the runtime there and end the loop with it (#1905).
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn shared_navigation_keeps_a_loop_that_waits_for_its_next_round() {
+    let (rig, history) = a_history_and_fresh_foreground().await;
+    let looping = rig.client.root();
+    rig.term.type_line("/loop 1h hello");
+    rig.until_screen("answer 2").await;
+    rig.until("the round is over", |rig| rig.client.root_settled())
+        .await;
+    share(&rig).await;
+    atomcode_daemon::native_live::resume_or_fork_session(history.clone())
+        .await
+        .unwrap();
+    rig.until("history opened", |rig| rig.client.root() == history)
+        .await;
+    assert!(
+        rig.background().await.iter().any(|s| s.session == looping),
+        "the loop's session goes on in the background"
+    );
+    let back = atomcode_daemon::native_live::resume_or_fork_session(looping.clone())
+        .await
+        .unwrap();
+    assert_eq!(back.forked_from, None);
+    rig.until("back at the loop", |rig| rig.client.root() == looping)
+        .await;
+    assert!(
+        matches!(rig.control().call(HostCommand::Autonomy { session: looping.clone() }).await,
+        Ok(HostReply::Autonomy { running: Some(running) }) if running.kind == "loop")
+    );
+    assert!(atomcode_daemon::native_live::join()
+        .unwrap()
+        .loop_progress
+        .is_some());
     atomcode::tui_share::detach().unwrap();
     rig.quit().await;
 }
@@ -2757,9 +2958,8 @@ async fn a_question_asked_in_the_background_is_asked_again_on_return() {
         rig.client.root() == asking
     })
     .await;
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     // Enter takes the first option — only if the question is really up.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     rig.term.press(KeyPress::plain(Key::Enter));
     rig.until("the answered turn goes on to the model", |rig| {
         rig.script.count.load(Ordering::SeqCst) > before
@@ -2839,7 +3039,7 @@ async fn bg_is_refused_while_a_question_waits() {
     let rig = Rig::new().await;
     let first = rig.client.root();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let refused = rig
         .control()
         .call(HostCommand::Background {
@@ -2867,7 +3067,7 @@ async fn foreground_is_refused_while_the_current_session_waits_for_an_answer() {
     .await;
     let target = rig.background().await[0].session.clone();
     rig.term.type_line("ask me");
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     let result = rig
         .control()
         .call(HostCommand::Foreground {
@@ -3004,8 +3204,7 @@ async fn a_background_session_waiting_for_an_answer_is_told_on_the_foreground() 
 
     let before = rig.script.count.load(Ordering::SeqCst);
     rig.term.type_line("/bg 1");
-    rig.until_screen("Which one?").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.until_question("Which one?").await;
     rig.term.press(KeyPress::plain(Key::Enter));
     rig.until("answered", |rig| {
         rig.script.count.load(Ordering::SeqCst) > before
@@ -3405,7 +3604,7 @@ async fn a_background_batch_comes_out_as_a_batch() {
     .await;
     // 批是一块面板、一页一条：第一条在屏幕上就说明它整批都提上来了
     // （只提第一条的话，`batch_for` 根本不会被走到）。
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
 }
 
 /// **在前台回答后台的问询，答案真的到了那个会话**：它接着跑，人没有离开自己那段对话。
@@ -3425,7 +3624,7 @@ async fn answering_it_from_the_foreground_sends_the_answer_to_that_session() {
     let title = rig.background().await[0].title.clone().unwrap_or_default();
 
     // 它在当前这块屏上等着 —— 不用 /bg 切过去。
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
     rig.until_screen(&t(Msg::BgAsker {
         slot: 1,
         title: &title,
@@ -3468,7 +3667,7 @@ async fn a_dropped_background_question_is_withdrawn_not_refused() {
     })
     .await;
     let target = rig.background().await[0].session.clone();
-    rig.until_screen("Which one?").await;
+    rig.until_question("Which one?").await;
 
     // 问询面板亮着,键会被它吃掉——直接调宿主命令,而不是把 `/bg drop 1` 打进输入框。
     rig.control()

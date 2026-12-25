@@ -111,7 +111,7 @@ export function QuotaRing({ quota }: { quota: ReturnType<typeof useQuota> }) {
   }, [open, hover]);
 
   const main = windows[0];
-  if (!main) return null;
+  if (!main && !failed) return null;
   const left = failed ? 100 : main.remaining_percent;
   const label = (w: QuotaWindow) => t('quota.window', { hours: w.window_hours });
   const remaining = (n: number) => n === 0 ? t('quota.empty')

@@ -235,6 +235,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::InputAnswerKeys => "password · hidden · enter to send · esc to withhold".into(),
         Msg::InputHistoryNth { nth, total } => format!("history {nth}/{total}").into(),
         Msg::InputClipboardImage => "Image in clipboard · ctrl+v to paste".into(),
+        Msg::InputClipboardImageMac => "Image on clipboard · Ctrl+V or /paste to attach".into(),
         Msg::InputClipboardImageAltOrCommand => {
             "Image in clipboard · ctrl+alt+v or /paste".into()
         }
@@ -1252,6 +1253,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             1 => "1 image attached".into(),
             n => format!("{n} images attached").into(),
         },
+        Msg::WebPageNeedsBrowser => "needs a browser to load; not read".into(),
+        Msg::WebPageUnreadable => "no readable text on the page".into(),
         Msg::EditTextMismatch => "Original text did not match; file unchanged. Retry with current text · click for details".into(),
         Msg::OutcomeInterrupted => "stopped".into(),
         Msg::OutcomeFailedWith { first } => format!("failed · {first}").into(),
@@ -1278,6 +1281,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderAuthenticationFailed => "Model service authentication failed".into(),
         Msg::ProviderRateLimitError => "Model service rate limit reached".into(),
         Msg::ProviderConnectionError => "Cannot connect to the model service".into(),
+        Msg::ProviderModelProxyFailed => "Could not reach the model service through the model proxy.".into(),
+        Msg::ProviderCheckModelProxy => "Check Model proxy and Model proxy address in /config.".into(),
         Msg::ProviderSystemProxyReadFailed => "Could not read the system proxy settings.".into(),
         Msg::ProviderCheckSystemProxy => "Check the system proxy address and port. If your network allows direct connections, run /proxy no_proxy and try again.".into(),
         Msg::ProviderResponseTimeout => "The model service did not respond in time".into(),
@@ -1725,6 +1730,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("Deleted {deleted} old sessions, skipped {skipped}, and could not finish {failed}. Removed {removed} of session files.").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("Outbound proxy (now: {current})").into(),
+        Msg::ProxyPickerModel { mode } => format!("; model requests use their own setting, {mode} (change it in /config)").into(),
         Msg::ProxyFollowSystemAbout => {
             "follow environment/system proxies; model requests go direct if a local proxy stops, and reconnect when it returns (default)".into()
         }

@@ -1,4 +1,8 @@
-/** Browser-only relay credentials. No URL query, cookies or localStorage. */
+import { type ConnectionChoice, routeTag, prepareDevice, isDevice, forgetDevice } from './rememberDevice.ts';
+import { canReplacePairing } from './relayDraft.ts';
+import { previewSeason } from './festive.ts';
+
+/** Explicit API credentials. Never put them in query strings or localStorage. */
 export interface RelayCredentials { route: string; token: string }
 const STORAGE_KEY = 'atomcode.webuiRelay.v1';
 const credential = /^[A-Za-z0-9._-]{16,256}$/;
@@ -62,9 +66,32 @@ export function relayPairingSaved(
   } catch { return false; }
 }
 
-const relayPage = typeof location !== 'undefined' && location.pathname.startsWith('/webui/');
+// Accept a terminal link, never navigate to an arbitrary pasted URL or
+// carry over a session locator from the previous machine.
+export function relayPairingTarget(link: string, origin: string): string | null {
+  let url: URL;
+  try { url = new URL(link.trim()); } catch { return null; }
+  if (url.origin !== origin || url.username || url.password || url.pathname !== '/webui/') return null;
+  const pair = loadRelayCredentials(url.hash);
+  if (!pair) return null;
+  const query = new URLSearchParams();
+  if (url.searchParams.get('sync') === '1') query.set('sync', '1');
+  const festive = previewSeason(url.search);
+  if (festive) query.set('festive', festive);
+  return `/webui/${query.toString() ? '?' + query : ''}#relay=${pair.route}&token=${pair.token}`;
+}
+
+export const relayPage = typeof location !== 'undefined' && location.pathname.startsWith('/webui/');
 let relay: RelayCredentials | null = null;
+const explicitPairing = relayPage && hasPairing(new URLSearchParams(location.hash.slice(1)));
 if (relayPage) {
+  // A pasted URL differing only by its fragment does not restart the app.
+  // Reload so the new transport and all subscriptions use the same pairing.
+  window.addEventListener('hashchange', () => {
+    if (!hasPairing(new URLSearchParams(location.hash.slice(1)))) return;
+    if (canReplacePairing()) location.reload();
+    else history.replaceState(null, '', location.pathname + location.search);
+  });
   let storage: Storage | undefined;
   try { storage = sessionStorage; } catch { /* memory-only */ }
   relay = loadRelayCredentials(location.hash, storage);
@@ -141,7 +168,78 @@ export function createApiFetch(
   };
 }
 
-export const apiFetch = createApiFetch(relayPage, relay);
+export const UNAUTHORIZED_EVENT = 'atomcode:unauthorized';
+
+let transport = createApiFetch(relayPage, relay);
+export const apiFetch: typeof fetch = (input, init) => transport(input, init);
+
+export function pairedDevice(): boolean { return !!relay && isDevice(relay.token); }
+
+export let connectionChoices: ConnectionChoice[] = [];
+
+export async function prepareRelayPairing() {
+  if (!relayPage || location.protocol !== 'https:' || (!relay && location.hash)) return;
+  const before = location.hash;
+  const url = new URL(location.href);
+  const expected = explicitPairing ? null : url.searchParams.get('device');
+  const pair = await prepareDevice(relay, fetch, expected, choices => { connectionChoices = choices; });
+  if (before !== location.hash) return;
+  if (!validRelayCredentials(pair)) {
+    relay = null;
+    transport = createApiFetch(true, null);
+    return;
+  }
+  if (!isDevice(pair.token)) return;
+  const tag = await routeTag(pair.route);
+  if (before !== location.hash) return;
+  relay = {route:pair.route,token:pair.token};
+  transport = createApiFetch(true,relay);
+  try {
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(relay));
+    if (relayPairingSaved(relay, sessionStorage)) {
+      if (tag) url.searchParams.set('device', tag);
+      history.replaceState(null, '', url.pathname + url.search);
+    }
+  } catch { /* tab remains usable */ }
+}
+
+export async function forgetRelayPairing() {
+  if (!relay || !pairedDevice() || !canReplacePairing()) return;
+  await forgetDevice(relay);
+  try { sessionStorage.removeItem(STORAGE_KEY); } catch { /* memory-only */ }
+  // Never auto-open another computer saved by a newer tab.
+  location.replace('/webui/#forgotten');
+}
 
 /** UI may explain a rejected existing link without exposing either secret. */
 export function hasRelayPairing(): boolean { return relay !== null; }
+
+// Compare the route across a full reload without copying a credential
+// into draft storage. Without Web Crypto, require manual recovery.
+export async function relayRouteTag(): Promise<string | null> {
+  return relay ? routeTag(relay.route) : null;
+}
+
+// Retry only explicit startup reads. Never replay chat, stop, or a live stream.
+export function createStartupRead(fetchFn: typeof fetch, remote: boolean,
+  pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+  return async (path: string, init: Pick<RequestInit, 'headers' | 'signal'>): Promise<Response> => {
+    const read = () => fetchFn(path, { ...init, method: 'GET' });
+    if (!remote) return read();
+    for (const delay of [250, 750]) {
+      try {
+        const response = await read();
+        if (![502, 503, 504].includes(response.status)) return response;
+        void response.body?.cancel().catch(() => {});
+      } catch (error) {
+        if (!(error instanceof ApiTransportError)) throw error;
+      }
+      init.signal?.throwIfAborted();
+      await pause(delay);
+      init.signal?.throwIfAborted();
+    }
+    return read();
+  };
+}
+
+export const startupRead = createStartupRead(apiFetch, relayPage);

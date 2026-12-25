@@ -402,6 +402,7 @@ pub mod tui_front {
                 config_path: config_path.clone(),
             }),
             Arc::new(crate::tui_share::ShareRow {
+                festive: screen.festive.clone(),
                 config_path: config_path.clone(),
             }),
         ];
@@ -526,6 +527,8 @@ pub mod tui_front {
             } else {
                 Config::default()
             };
+            // A file edited by hand takes effect on `/reload` like the rest of it.
+            atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
             if let Some(model) = model {
                 config
                     .resolve_model(Some(model))
@@ -635,7 +638,8 @@ pub mod tui_front {
             if let Some(dir) = self.path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())
+            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
+            crate::tui_settings::apply_network(&self.path, id)
         }
 
         /// Take the key out, so the setting follows this build again.
@@ -661,7 +665,8 @@ pub mod tui_front {
                     .into_owned()
                 })?;
             spec.reset(&mut document);
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())
+            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
+            crate::tui_settings::apply_network(&self.path, id)
         }
 
         fn set_reasoning_effort(

@@ -10,7 +10,7 @@ function fixture(probe: () => Promise<WebuiAccess>) {
   let next = 0;
   const recovery = createAccessRecovery({
     probe, onResult: r => results.push(r), onChecking: v => checking.push(v),
-    schedule: (run, delay) => { assert.equal(delay, 5000); timers.set(++next, run); return next as unknown as ReturnType<typeof setTimeout>; },
+    schedule: (run, delay) => { assert.equal(delay, results.at(-1) === 'denied' ? 5000 : 500); timers.set(++next, run); return next as unknown as ReturnType<typeof setTimeout>; },
     cancel: id => { timers.delete(id as unknown as number); },
   });
   return { recovery, results, checking, timers };

@@ -815,10 +815,11 @@ impl SwappableClient {
         let mut current = self.current.write().unwrap_or_else(|p| p.into_inner());
         if current.2 != proxy {
             let fresh = (self.build)(current.1, proxy.as_ref())?;
-            if proxy
-                .as_ref()
-                .is_some_and(|cfg| cfg.http.is_none() && cfg.https.is_none())
-            {
+            if proxy.as_ref().is_some_and(|cfg| {
+                cfg.mode == atomcode_config::proxy::ProxyMode::FollowSystem
+                    && cfg.http.is_none()
+                    && cfg.https.is_none()
+            }) {
                 tracing::info!("代理路由已更新，正在直连（本地代理恢复后会自动重新使用）");
             } else {
                 tracing::info!("network proxy route refreshed; connection pool rebuilt");

@@ -171,7 +171,9 @@ test('detached and unknown chat recovery states block sends and queue draining',
   });
 
   state = reduceChatRecovery(state, { type: 'active_check_failed' });
-  assert.equal(state, 'terminal_unknown');
+  assert.equal(state, 'discovery_failed');
+  assert.equal(chatRecoveryPolicy(state).allowQueueDrain, false);
+  assert.equal(reduceChatRecovery(state, { type: 'active_check_succeeded', active: false }), 'ready');
   assert.equal(chatRecoveryPolicy(state).allowSend, false);
 
   state = reduceChatRecovery(state, { type: 'stop_failed' });

@@ -1,7 +1,10 @@
+import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
+import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
+import { ConnectionStatus } from './ConnectionStatus';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
 import { MessageImages, PendingImages } from './MessageImages';
@@ -12,7 +15,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
@@ -149,6 +152,8 @@ import {
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
+import { terminalFollow } from '../lib/terminalFollow';
+import { leavesRunning } from '../lib/sessionBrowse';
 import {
   acknowledgeLiveSteers,
   isSteerPending,
@@ -280,8 +285,17 @@ function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
 }
 
+// A disconnected relay does not change which runtime owns the conversation.
+function relayUnavailable(error: unknown): boolean {
+  return hasRelayPairing() && (error === undefined || error instanceof ApiTransportError || error instanceof ApiStreamInterruptedError
+    || (error instanceof ApiCallError
+      ? [401, 403, 404, 408, 429].includes(error.status) || error.status >= 500
+      : error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')));
+}
+
 /** Max attached images per message. */
 const MAX_IMAGES = 6;
+const IMAGE_REJECTED = 'Image input rejected: ';
 /** Raw-size cap before we even try to decode; anything below is downscaled, not
  *  rejected (a phone photo is 3–8 MB and must still be attachable). */
 const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
@@ -322,8 +336,10 @@ interface ChatProps {
   /** The browsed history is on screen at its end (nobody is reading back). */
   onBrowseReadingEnd?: (atEnd: boolean) => void;
   /** Whether this page shares the live runtime, and whether that runtime still
-   *  owes the bound session work between turns (a goal, a loop, a queue). */
-  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean }) => void;
+   *  owes the bound session work between turns (a goal, a loop, a queue).
+   *  `mayLeaveRunning`: its running turn goes on without this page.
+   *  `terminalAsks`: it is on the terminal's screen with a question. */
+  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean; terminalAsks: boolean }) => void;
   /** Set while a runtime this page cannot switch to (a TUI in another terminal) holds the browsed session. */
   browseActivity?: SessionActivity | null;
   onForkBrowse?: () => void;
@@ -716,6 +732,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
   const liveQueueRef = useRef(liveQueue);
   liveQueueRef.current = liveQueue;
+  // Messages on their way to that queue: until it has them, leaving loses them.
+  const [queueSending, setQueueSending] = useState(0);
   const [ownQueued] = useState(() => new OwnQueued(tabStorage()));
   // What the last hand-back put at the head of the composer: the next one goes
   // after it while it is still there (`handBackDraft`).
@@ -796,6 +814,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [currentTurnModel, setCurrentTurnModel] = useState<RuntimeModelIdentity | null>(null);
   const currentTurnModelRef = useRef<RuntimeModelIdentity | null>(null);
   const modelSwitchRequest = useRef(0);
+  const [modelNotice, setModelNotice] = useState('');
+  useEffect(() => {
+    if (!modelNotice) return;
+    const timer = window.setTimeout(() => setModelNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [modelNotice]);
   const prePlanModel = useRef<{model:string;reasoning_effort:string|null}|null>(null);
   const providerPinnedRef = useRef(false);
   const [runtimeModel, setRuntimeModel] = useState<RuntimeModelIdentity | null>(null);
@@ -824,6 +848,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const restored = draftAttachments(images, sessionId);
     setAttachments(current => [...restored, ...current]);
   }
+  const [relayWaiting, setRelayWaiting] = useState(false);
+  const [relaySessionMissing, setRelaySessionMissing] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [hooksOpen, setHooksOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -860,8 +886,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Retain this across reconnects so an already rendered conversation stays put.
   const [liveSnapshotReady, setLiveSnapshotReady] = useState(false);
   useEffect(() => { if (!sync) { setGoalProgress(null); setLoopProgress(null); } }, [sync]);
+  // A late switch reply must not revive a stream after explicit detach.
+  const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
+  useLayoutEffect(() => setModelNotice(''), [sessionId, sync]);
   syncRef.current = sync;
+  // Whether the session shown is the one the embedded terminal shows. Null:
+  // no terminal, or not known before the first snapshot.
+  const [terminalView, setTerminalView] = useState<'here' | 'beside' | null>(null);
+  useLayoutEffect(() => {
+    if (!sync) setTerminalView(null);
+    terminalFollow().set(sync && terminalView === 'here');
+  }, [sync, terminalView]);
+  useEffect(() => () => terminalFollow().set(false), []);
+  // Beside the terminal a page is live, but on its own.
+  const synced = sync && terminalView !== 'beside';
   useLayoutEffect(() => {
     rememberRuntimeModel(null);
     // A selection made in standalone chat is not a pending shared-runtime switch.
@@ -1046,6 +1085,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 已为哪个 sessionId 触发过历史加载（或它是本 Chat 自建的会话）。用于避免
   // project_hash 迟到（刷新后由 App 异步回填）导致的重复加载 / 覆盖当前对话。
   const loadedForRef = useRef<string | null>(null);
+  // If a switch receipt is lost, only a matching snapshot can release the
+  // existing history and detached-chat checks for that switch.
+  const relaySwitchRef = useRef<{ id: string; resolve: (accepted: boolean) => void } | null>(null);
+  function finishRelaySwitch(id?: string) {
+    const pending = relaySwitchRef.current;
+    relaySwitchRef.current = null;
+    pending?.resolve(pending.id === id);
+  }
   const switchReadyRef = useRef<{ id: string; generation: number; ready: Promise<boolean> } | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => { historyAbortRef.current?.abort(); serverHistoryRequest.current?.abort(); }, []);
@@ -1246,6 +1293,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         cacheSession(messageCacheRef.current, prevId, messagesRef.current.slice(residentStart(messagesRef.current, limits.resident, limits.residentBytes)).filter(message => !message.archiveKey));
       }
 
+      finishRelaySwitch();
+      // With a terminal the session left keeps its runtime, and its queue.
+      if (syncRef.current && terminalView !== null) ownQueued.leave();
       historyAbortRef.current?.abort();
       activeIdRef.current = sessionId;
       todoTitlesRef.current.clear();
@@ -1320,16 +1370,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
       // 无 id（新建）则不加载、直接落地。
       setLoading(sessionId != null && !cached);
-      // sync 模式：本端在侧栏切到另一个（已存在）会话时，通知后端广播会话切换，
-      // 使同进程 sync 模式的 TUI 跟随加载该会话历史。
+      // sync 模式：本端切到另一个会话时，请后端打开它。本窗口显示的正是 TUI 当前
+      // 会话、且没有别的窗口也在同步时，TUI 一起切过去；否则在旁边另起运行时，
+      // TUI 和别的窗口都不动。
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
         if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
-        const ready = postLiveSwitchSession(sessionId)
+        const epoch = syncEpoch.current;
+        const ready = postLiveSwitchSession(sessionId, terminalFollow().leads() ? 'when_free' : undefined)
           .then((result) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
             // Another atomcode held it, so the runtime opened a copy: follow it
             // there and say so — the original is untouched where it is open.
             if (result.ok && result.forkedFrom && result.sessionId) {
@@ -1340,6 +1394,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             }
             if (result.ok) {
               if (!carried) setSessionSwitchNotice(null);
+              // The stream open here announces the switch only if its own
+              // session's runtime moved. Otherwise it stays with the session
+              // left behind, and nothing said here would ever show (#1905).
+              const streaming = liveSessionIdRef.current;
+              if (streaming !== sessionId && (!result.movedFrom || result.movedFrom !== streaming)) {
+                setLiveQueue([]);
+                startLiveStream();
+              }
               return true;
             }
             if (result.activeTurn && liveSessionObservationRef.current > observedBeforeSwitch
@@ -1375,6 +1437,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           })
           .catch((error) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            // Detached meanwhile, or the stream announced the move before this reply.
+            if (epoch !== syncEpoch.current) return !syncRef.current || liveSessionIdRef.current === sessionId;
+            if (relayUnavailable(error)) {
+              // The switch may have succeeded before its reply was lost.
+              // Reconcile via the target's live snapshot, never repeat the POST.
+              setSessionSwitchNotice(null);
+              setRelayWaiting(true);
+              return new Promise<boolean>(resolve => {
+                relaySwitchRef.current = { id: sessionId, resolve };
+                startLiveStream();
+              });
+            }
             stopLiveStream();
             setCompacting(false);
             setSync(false);
@@ -1451,10 +1525,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           transitionChatRecovery({ type: 'active_check_failed' });
           if (!syncRef.current) setBusy(false);
           setQueued([]);
-          nextHint = t('chat.activeCheckFailed', { error: String(activeResult.reason) });
-          pushCommandNotice(nextHint);
-          // Allow a later metadata/session refresh to retry discovery.
-          loadedForRef.current = null;
+          // Retry only discovery, without reloading the conversation.
         }
 
         if (nextHint) setHistoryHint(nextHint);
@@ -1518,6 +1589,47 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // A fork may resolve its metadata later within the same project bucket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.id, activeSession?.project_hash]);
+
+  // Only retry a failed discovery read. Lost submissions and failed stops
+  // have different semantics and still require explicit reconciliation.
+  const retryDiscovery = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!sessionId || chatRecovery !== 'discovery_failed') return;
+    const revision = chatRecoveryRevision.current;
+    const generation = sessionGenerationRef.current;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && activeIdRef.current === sessionId
+      && sessionGenerationRef.current === generation && chatRecoveryRevision.current === revision;
+    let pending = false;
+    let delay = 2000;
+    let timer: number;
+    const check = async () => {
+      if (pending || !current()) return;
+      clearTimeout(timer);
+      pending = true;
+      try {
+        const active = (await getActiveChatSessions(controller.signal)).includes(sessionId);
+        if (!current()) return;
+        if (!active && requestIdRef.current === sessionId) requestIdRef.current = null;
+        transitionChatRecovery({ type: 'active_check_succeeded', active });
+      } catch {
+        if (!current()) return;
+        delay = Math.min(15000, delay * 2);
+        timer = window.setTimeout(check, delay);
+      } finally {
+        pending = false;
+      }
+    };
+    retryDiscovery.current = check;
+    timer = window.setTimeout(check, delay);
+    window.addEventListener('online', check);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      window.removeEventListener('online', check);
+      retryDiscovery.current = null;
+    };
+  }, [sessionId, chatRecovery]);
 
   // How close to the bottom (px) still counts as "at the bottom" — a small slack so
   // sub-pixel rounding / layout jitter during streaming doesn't wrongly release follow.
@@ -1659,6 +1771,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Abort the live (/live) stream + cancel any pending reconnect timer if the
   // component unmounts while sync is on.
   useEffect(() => () => {
+    syncEpoch.current++;
+    finishRelaySwitch();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
   }, []);
@@ -1827,6 +1941,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // events. Backoff caps the retry rate; after a run of failures (daemon
     // genuinely gone) we fall back to non-sync so the user isn't stuck.
     let attempt = 0;
+    let offlineAttempts = 0;
     const scheduleReconnect = (startedAt: number, error?: unknown) => {
       // Superseded by a newer stream (session switch / manual toggle / watchdog)
       // — that one owns reconnection now.
@@ -1838,8 +1953,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // whole conversation). NB: do NOT reset on every byte — the snapshot's
       // first byte would pin backoff at 1s forever.
       if (Date.now() - startedAt >= 30000) attempt = 0;
-      attempt += 1;
-      // A snapshot beyond the event limit can replay on every reconnect.
+      // Waiting for a sleeping host must not exhaust the ordinary failure
+      // budget. Only reconnect the read-only subscription, never a submission.
+      const offline = relayUnavailable(error);
+      if (offline) {
+        setRelaySessionMissing(error instanceof ApiCallError && error.status === 404);
+        setRelayWaiting(true);
+        attempt = 0;
+        offlineAttempts = Math.min(offlineAttempts + 1, 5);
+      } else {
+        attempt += 1;
+        offlineAttempts = 0;
+      }
       if (error instanceof SseEventTooLargeError || attempt > 6) {
         stopLiveStream();
         liveLifecycleRef.current = createLiveLifecycleState();
@@ -1855,7 +1980,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         pushNoticeToLastAssistant(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message);
         return;
       }
-      const delay = Math.min(1000 * 2 ** (attempt - 1), 15000);
+      const delay = Math.min(1000 * 2 ** ((offline ? offlineAttempts : attempt) - 1), 15000);
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
         if (!controller.signal.aborted) run();
@@ -1868,6 +1993,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // Abort alone does not retract a callback already queued by the old
           // reader. Controller identity is the live-stream generation fence.
           if (liveAbortRef.current === controller && !controller.signal.aborted) {
+            if (event.type === 'snapshot') {
+              finishRelaySwitch(event.session_id);
+              offlineAttempts = 0;
+              setRelaySessionMissing(false);
+              setRelayWaiting(false);
+            }
             onLiveEvent(event);
           }
         },
@@ -1884,7 +2015,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     run();
   }
 
-  function stopLiveStream() {
+  function stopLiveStream(detaching = false) {
+    syncEpoch.current++;
+    // Manual detach still needs the standalone history and active-chat checks.
+    finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
+    setRelaySessionMissing(false);
+    setRelayWaiting(false);
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
     if (reconnectTimerRef.current !== null) {
@@ -1893,15 +2029,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
-  // 若 sync 初始值为 true（URL 带 sync=1），在挂载时自动连接实时流。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // A URL with a session is resolved asynchronously. Its switch above opens
+  // the scoped stream. An unscoped snapshot racing that lookup would replace
+  // the requested conversation with the terminal's current one on reload.
   useEffect(() => {
-    if (sync) {
+    if (sync && !restoring && !activeIdRef.current && !liveAbortRef.current) {
       startLiveStream();
     }
-    // 仅在挂载时执行一次；后续由 toggleSync 控制。
+    // Later sync changes are owned by toggleSync.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [restoring]);
 
   // 实时流保活看门狗：daemon 每 15s 发一次 keepalive ping，健康连接至少每
   // 15s 有字节。若 45s（约 3 个 ping）无任何字节，说明连接已「静默半开」
@@ -1912,12 +2049,25 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (!sync) return;
     const id = setInterval(() => {
-      if (reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
+      if (liveAbortRef.current && reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
         // startLiveStream 会先 abort 旧流再重连（内部已处理重入）。
         startLiveStream();
       }
     }, 15000);
-    return () => clearInterval(id);
+    const resume = () => {
+      if (!hasRelayPairing() || !liveAbortRef.current) return;
+      if (reconnectTimerRef.current !== null || Date.now() - lastLiveActivityRef.current > 45000) {
+        startLiveStream();
+      }
+    };
+    const visible = () => { if (document.visibilityState === 'visible') resume(); };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', visible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sync]);
 
@@ -1956,6 +2106,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         loaded.push({
           role: 'user',
           sourceSeq: msg.source_seq,
+          turnId: msg.turn_id,
           specPinned: msg.task_spec_pinned,
           parts: [{ kind: 'text', text: displayUser.text }],
           images: displayUser.images,
@@ -2125,6 +2276,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setLoopSampledAt(Date.now());
       setLoopProgress(e.loop_progress ?? null);
       liveSessionIdRef.current = e.session_id || null;
+      setTerminalView(e.terminal ?? null);
       // Historical timestamps come from the daemon's native transcript projection.
       // Older sessions may not have transcript records; leave those timestamps absent
       // instead of relabelling the whole conversation with the reconnect wall clock.
@@ -2205,6 +2357,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       return;
     }
     if (e.type === 'provider') {
+      // A live selection supersedes any relay retry waiting on this tab.
+      if (hasRelayPairing()) modelSwitchRequest.current++;
       rememberRuntimeModel({ provider: e.provider, model: e.model });
       providerRef.current = e.provider;
       setProvider(e.provider);
@@ -2265,13 +2419,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
       setLiveQueue([]);
-      // Switching sessions withdraws the runtime's queue, and the answers for
-      // the session left behind may never reach this view: what this tab
-      // queued comes back to the composer here.
-      withdrawnRef.current.push(...ownQueued.takeAll(
-        new Set(liveQueueRef.current.map((item) => item.client_input_id)),
-      ));
-      flushWithdrawn();
+      // Moving the runtime to another session withdraws its queue, and the
+      // answers for the session left behind may never reach this view: what
+      // this tab queued comes back to the composer here. Handed over, the
+      // session keeps its runtime and the queue runs on there.
+      if (e.handed_over) ownQueued.leave();
+      else {
+        withdrawnRef.current.push(...ownQueued.takeAll(
+          new Set(liveQueueRef.current.map((item) => item.client_input_id)),
+          liveSessionIdRef.current,
+        ));
+        flushWithdrawn();
+      }
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
@@ -2447,8 +2606,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // never run. Only this tab's own; the tab that queued it restores it,
         // with the words and pictures the runtime held.
         if (!ownQueued.has(e.client_input_id)) break;
-        ownQueued.delete(e.client_input_id);
-        withdrawnRef.current.push({ text: e.text, images: e.images });
+        // A runtime left and come back to remembers the words, not the pictures.
+        const own = ownQueued.take(e.client_input_id);
+        withdrawnRef.current.push({ text: e.text, images: e.images.length ? e.images : own?.images ?? [] });
         break;
       }
       case 'steered': {
@@ -2514,8 +2674,39 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   // ── Sync toggle: start / stop the live stream ──
+  /** Bring the terminal to the session shown here, which so far runs beside it. */
+  function takeTerminalAlong() {
+    const sid = activeIdRef.current;
+    if (!sid) return;
+    const epoch = syncEpoch.current;
+    const generation = sessionGenerationRef.current;
+    const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
+    postLiveSwitchSession(sid, 'now')
+      .then((result) => {
+        if (!current()) return;
+        if (result.ok && result.forkedFrom && result.sessionId) {
+          noticeAfterSwitchRef.current = { sessionId: result.sessionId, text: t('sync.sessionForked') };
+          setSessionSwitchNotice(noticeAfterSwitchRef.current.text);
+          onSessionId(result.sessionId);
+        } else if (!result.ok) {
+          setSessionSwitchNotice(result.activeTurn ? t('sync.followBusy') : t('sync.switchFailed', { error: result.error ?? '' }));
+        }
+        // The runtime this page streamed from was handed over — and may be gone
+        // even when the terminal then refused to move.
+        startLiveStream();
+      })
+      .catch((error) => {
+        if (!current()) return;
+        // The reply was lost, not necessarily the move: the snapshot tells.
+        if (relayUnavailable(error)) setRelayWaiting(true);
+        else setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
+        startLiveStream();
+      });
+  }
+
   function toggleSync() {
     if (compactingRef.current || compactCommandRef.current) return;
+    if (sync && terminalView === 'beside') { takeTerminalAlong(); return; }
     setSync((prev) => {
       const next = !prev;
       if (next) {
@@ -2542,8 +2733,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // 重新开启同步：先让已绑定的 Coding Runtime 恢复当前会话，再读取 live hub 快照。
         const sid = activeIdRef.current;
         if (sid) {
-          postLiveSwitchSession(sid)
+          const epoch = syncEpoch.current;
+          const generation = sessionGenerationRef.current;
+          const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
+          postLiveSwitchSession(sid, 'now')
             .then((result) => {
+              if (!current()) return;
               if (!result.ok) {
                 if (result.activeTurn) {
                   setSync(false);
@@ -2562,6 +2757,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               startLiveStream();
             })
             .catch((error) => {
+              if (!current()) return;
+              if (relayUnavailable(error)) {
+                setRelayWaiting(true);
+                startLiveStream();
+                return;
+              }
               setSync(false);
               setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
               reportFailure(t('sync.switchFailed', { error: String(error) }));
@@ -2570,7 +2771,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           startLiveStream();
         }
       } else {
-        stopLiveStream();
+        stopLiveStream(true);
       }
       return next;
     });
@@ -2662,7 +2863,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
   async function queueLive(text: string, images: ImageData[]) {
     const id = 'web-' + randomId();
-    ownQueued.set(id, text, images);
+    ownQueued.set(id, text, images, activeIdRef.current);
+    setQueueSending((count) => count + 1);
     setLiveQueue((items) => items.some((item) => item.client_input_id === id)
       ? items
       : [...items, { client_input_id: id, text, images: images.length }]);
@@ -2691,14 +2893,25 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         showOversizedDraft(text, images);
         return;
       }
+      if (error instanceof RelayRejectedError) {
+        restoreRelayDraft(text, images, error);
+        return;
+      }
+      if (relayUnavailable(error)) {
+        restoreUncertainDraft(text, images);
+        return;
+      }
+      if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
       reportFailure(t('chat.connError', { msg: String(error) }));
+    } finally {
+      setQueueSending((count) => count - 1);
     }
   }
 
   async function actOnLiveQueued(id: string, action: 'steer' | 'remove') {
     try {
-      const applied = await postLiveQueueAction(id, action);
+      const applied = await postLiveQueueAction(id, action, liveSessionIdRef.current);
       if (applied && action === 'remove') {
         ownQueued.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
@@ -2708,9 +2921,76 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
+  // Only bridge explicit re-pairing in this tab. A new route, a different
+  // session, or an editor with new content always requires a manual choice.
+  const [previousDraft, setPreviousDraft] = useState(() => hasRelayPairing() ? takeRelayDraft() : null);
+  const [routeTag, setRouteTag] = useState<string | null>(null);
+  useEffect(() => {
+    if (hasRelayPairing()) void relayRouteTag().then(setRouteTag);
+  }, []);
+  useLayoutEffect(() => {
+    if (!hasRelayPairing()) return;
+    const save = (event: Event) => {
+      const owned = (!input || draft.owner === sessionId) && attachments.every(item => item.owner === sessionId);
+      const value = input || pendingImages.length ? {
+        text: input, images: pendingImages, routeTag, session: owned ? sessionId : null,
+        uncertain: attachError === t('sync.deliveryUnknown'),
+      } : previousDraft;
+      if (value && !saveRelayDraft(value) && !window.confirm(t('sync.discardConfirm'))) event.preventDefault();
+    };
+    window.addEventListener(BEFORE_REPAIR, save);
+    return () => window.removeEventListener(BEFORE_REPAIR, save);
+  }, [draft, attachments, sessionId, previousDraft, routeTag, attachError, t]);
+  function recoverPreviousDraft() {
+    if (!previousDraft) return;
+    restoreDraft(previousDraft.text, previousDraft.images);
+    if (previousDraft.uncertain) setAttachError(t('sync.deliveryUnknown'));
+    setPreviousDraft(null);
+  }
+  useEffect(() => {
+    if (!previousDraft || !routeTag || restoring || (sync && !liveSnapshotReady)) return;
+    if (sessionId && previousDraft.session === sessionId && previousDraft.routeTag === routeTag
+        && !input && !attachments.length) recoverPreviousDraft();
+  }, [previousDraft, routeTag, restoring, sync, liveSnapshotReady, sessionId, input, attachments]);
+
   function restoreDraft(text: string, images: ImageData[]) {
     setInput((current) => [text, current].filter(Boolean).join('\n'));
     restoreImages(images);
+  }
+
+  // The daemon rejects these before a turn or queue entry exists. Keep the
+  // picture with the original words, even if a new draft is already in progress.
+  function restoreRejectedImage(error: unknown, text: string, images: ImageData[]) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!images.length || !message.startsWith(IMAGE_REJECTED)) return false;
+    restoreDraft(text, images);
+    const reason = message.slice(IMAGE_REJECTED.length);
+    if (reason === 'no vision model configured') {
+      setAttachError(t('attach.visionRequired'));
+    } else {
+      setAttachError(t('attach.visionFailed', { reason }));
+    }
+    return true;
+  }
+
+  function restoreUncertainDraft(text: string, images: ImageData[]) {
+    restoreDraft(text, images);
+    setAttachError(t('sync.deliveryUnknown'));
+  }
+
+  function restoreRelayDraft(text: string, images: ImageData[], error: RelayRejectedError) {
+    restoreDraft(text, images);
+    if (error.code === 'daemon_busy') {
+      setAttachError(t('sync.relayBusy'));
+      return;
+    }
+    setAttachError(t('sync.relayNotSent'));
+    // A half-open SSE subscription can look connected after a laptop wakes.
+    // Reuse the existing reconnect loop, including its generation fence.
+    if (sync && reconnectTimerRef.current === null) {
+      setRelayWaiting(true);
+      startLiveStream();
+    }
   }
 
   function showOversizedDraft(text: string, images: ImageData[]) {
@@ -2770,6 +3050,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (modeState.pendingMode) return;
     const nextState = beginModeSwitch(modeState, m);
     if (nextState === modeState) return;
+    if (hasRelayPairing()) modelSwitchRequest.current++;
     setModeState(nextState);
     const beforeMode = modeState.displayMode;
     const selectedBefore = providerRef.current;
@@ -2809,7 +3090,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   /** Switch the active provider and notify the backend when in sync mode. */
   function switchProvider(name: string) {
     if (modeState.pendingMode) { pushCommandNotice(t('modeBindings.switching')); return; }
-    providerPinnedRef.current = true;
+    setModelNotice('');
+    const remote = sync && hasRelayPairing();
+    // Keep the last confirmed model visible during relay retries. A subsequent
+    // selection must never roll back to an earlier, rejected optimistic value.
+    providerPinnedRef.current = !remote;
     if (!sync) {
       providerRef.current = name;
       setProvider(name);
@@ -2822,25 +3107,54 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const previous = provider;
     const request = ++modelSwitchRequest.current;
     const generation = sessionGenerationRef.current;
-    providerRef.current = name;
-    setProvider(name);
-    void postLiveProvider(name, sessionId).then((res) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (res.ok) return;
-      if (providerRef.current !== name) return;
+    if (!remote) {
+      providerRef.current = name;
+      setProvider(name);
+    }
+    const epoch = syncEpoch.current;
+    const current = () => request === modelSwitchRequest.current && generation === sessionGenerationRef.current
+      && epoch === syncEpoch.current && syncRef.current && (remote || providerRef.current === name);
+    // Only these explicit relay rejections happen before forwarding. Never
+    // replay a POST after an ambiguous network failure or a newer selection.
+    async function select() {
+      for (const delay of [250, 750]) {
+        try {
+          return await postLiveProvider(name, sessionId);
+        } catch (error) {
+          if (!(error instanceof RelayRejectedError)) throw error;
+          await new Promise(resolve => window.setTimeout(resolve, delay));
+          if (!current()) return;
+        }
+      }
+      return postLiveProvider(name, sessionId);
+    }
+    void select().then((res) => {
+      if (!res || !current()) return;
+      if (res.ok) {
+        if (remote) {
+          providerRef.current = name;
+          setProvider(name);
+        }
+        return;
+      }
       // Rejected (e.g. a turn is running): undo the optimistic selection and unpin
       // so the selector resumes following the runtime's authoritative model.
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
       pushCommandNotice(res.activeTurn ? t('cmd.model.syncBusy') : (res.error ?? t('cmd.model.syncBusy')));
     }).catch((error) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (providerRef.current !== name) return;
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!current()) return;
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
-      reportFailure(t('chat.connError', { msg: String(error) }));
+      if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
+      else if (relayUnavailable(error)) setModelNotice(t('cmd.model.unconfirmed'));
+      else reportFailure(t('chat.connError', { msg: String(error) }));
     });
   }
 
@@ -3645,10 +3959,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
       } catch (error) {
         if (requestGeneration !== sessionGenerationRef.current) return false;
-        // Roll back the optimistic append — the send never reached the server.
+        // The HTTP response may be lost even after an authoritative SSE echo.
         const echoIndex = pendingSelfEchoRef.current.findIndex(
           (pending) => pending.id === pendingSteer.id,
         );
+        if (echoIndex < 0 && relayUnavailable(error)) {
+          setPendingSteers(pending => pending.filter(item => item.id !== pendingSteer.id));
+          return true;
+        }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
         setMessages((prev) => prev.filter((message) => message.pendingSteerId !== pendingSteer.id));
         setPendingSteers((pending) => pending.filter((item) => item.id !== pendingSteer.id));
@@ -3661,6 +3979,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           showOversizedDraft(text, images);
           return false;
         }
+        if (error instanceof RelayRejectedError) {
+          restoreRelayDraft(text, images, error);
+          return false;
+        }
+        if (relayUnavailable(error)) {
+          returnQueued();
+          restoreUncertainDraft(text, images);
+          return false;
+        }
+        if (restoreRejectedImage(error, text, images)) return false;
         if (steering) restoreDraft(text, images);
         setQueued([]);
         reportFailure(t('chat.connError', { msg: String(error) }));
@@ -3696,6 +4024,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     requestIdRef.current = requestId;
     const requestGeneration = sessionGenerationRef.current;
     let keepStopAlias = false;
+    let started = false;
+    let imageRejected = false;
     const requestedSessionId = sessionId;
 
     try {
@@ -3722,7 +4052,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               controller.signal.aborted,
             )
           ) {
-            if (event.type === 'turn_started') onAccepted?.();
+            if (event.type === 'turn_started') {
+              started = true;
+              onAccepted?.();
+            }
+            if (!started && !imageRejected && event.type === 'error' && images.length &&
+                event.message.startsWith(IMAGE_REJECTED)) {
+              imageRejected = true;
+              setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+              transitionChatRecovery({ type: 'authoritative_terminal' });
+              setBusy(false);
+              notificationTurnActiveRef.current = false;
+              turnStartedAtRef.current = null;
+              returnQueued();
+              restoreRejectedImage(event.message, text, images);
+              return;
+            }
             handleEvent(event);
           }
         },
@@ -3737,6 +4082,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         controller.signal.aborted,
       );
       const aborted = err instanceof Error && err.name === 'AbortError';
+      if (stillCurrent && !started && err instanceof RelayRejectedError) {
+        setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
+        setBusy(false);
+        notificationTurnActiveRef.current = false;
+        turnStartedAtRef.current = null;
+        returnQueued();
+        restoreRelayDraft(text, images, err);
+        return false;
+      }
       if (stillCurrent && err instanceof ApiCallError && err.status === 413) {
         setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
         setBusy(false);
@@ -3772,6 +4126,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (stillCurrent) {
         setBusy(false);
         returnQueued(); // 连接错误：与 stopped/error 一致，排队消息退回输入框
+        if (!aborted && !started && relayUnavailable(err)) restoreUncertainDraft(text, images);
         // 中止/连接错误时流被掐断，不会再有 done/stopped 事件 → 兜底清掉审批卡片，
         // 否则点「停止」时若正挂着审批卡片，它会一直残留。
         onPermissionResolved?.(null);
@@ -3794,7 +4149,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         !keepStopAlias
       ) requestIdRef.current = null;
     }
-    return !keepStopAlias;
+    return !keepStopAlias && !imageRejected;
   }
 
   function sendMessage() {
@@ -3803,6 +4158,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
+    if ((sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -3915,11 +4271,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     );
     if (disposition === 'blocked') { heldByCompaction(); return; }
 
-    if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
-      pushCommandNotice(t('chat.recoveryBlocked'));
-      return;
-    }
-
     // 清空输入框（无论立即发送还是排队）。
     setInput('');
     setAttachments([]);
@@ -3964,7 +4315,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (
       busy ||
-      compacting || queued.length === 0 ||
+      relayWaiting || compacting || queued.length === 0 ||
       modeState.pendingMode ||
       !chatRecoveryPolicy(chatRecoveryRef.current).allowQueueDrain
     ) return;
@@ -3973,7 +4324,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     void deliver(next.text, next.images ?? [], next.approvalMode);
     // deliver 为组件内函数声明，闭包始终取最新渲染值；仅以 busy/queued 触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, compacting, queued, modeState.pendingMode, chatRecovery]);
+  }, [busy, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
 
   function handleKeyDown(e: KeyboardEvent) {
     // Safari/WebKit and a few desktop IMEs can report keyCode=229 while
@@ -4945,10 +5296,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // session is still unknown, there is no stop button to press: offering one
   // that cannot say what it would stop is worse than offering none.
   const stopSessionId = liveSessionIdRef.current;
+  const discovering = chatRecovery === 'checking' || chatRecovery === 'discovery_failed';
+  const waitingForConnection = (sync && relayWaiting) || discovering;
+  const sendReady = recoveryPolicy.allowSend && !waitingForConnection;
   const canStop = (sync
     ? Boolean(stopSessionId)
     : true) &&
-    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+    (busy || (recoveryPolicy.allowStop && !discovering) || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   // A `/compact` between turns has no turn to stop, only itself: the live
   // runtime's when sharing, this window's own `/command` otherwise.
   const canStopCompaction = !canStop && (sync
@@ -4956,7 +5310,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     : Boolean(sessionId) && commandSince !== null);
   const canContinue = !awaitingConversation && cancelledTurn && cancelledTurn.session === sessionId
     && cancelledTurn.generation === sessionGenerationRef.current && cancelledTurn.sync === sync
-    && (!sync || stopSessionId === sessionId) && !busy && !canStop && recoveryPolicy.allowSend
+    && (!sync || stopSessionId === sessionId) && !busy && !canStop && sendReady
     && !input.trim() && !attachments.length && !(sync ? liveQueue : queued).length;
   function continueTurn() {
     // A new SSE turn or a session switch may precede the next render.
@@ -5004,7 +5358,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5029,6 +5383,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />,
         document.body,
       )}
+      {previousDraft && <Notice actions={<>
+        <button type="button" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
+        <button type="button" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
+      </>}>{t('sync.previousDraft')}</Notice>}
       {patchUploading && <Notice>{t('patch.importing')}</Notice>}
       {attachError && (
         <Notice tone="error" onDismiss={() => setAttachError(null)}>{attachError}</Notice>
@@ -5125,12 +5483,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             onAddImages={addImageFiles}
           />
           <button
-            class={'btn-sync' + (sync ? ' active' : '')}
+            class={'btn-sync' + (synced ? ' active' : '')}
             disabled={compacting}
             onClick={toggleSync}
-            title={sync ? t('sync.on') : t('sync.off')}
+            title={terminalView === 'here' ? t('sync.follows') : terminalView === 'beside' ? t('sync.beside') : synced ? t('sync.on') : t('sync.off')}
             aria-label={t('sync.toggle')}
-            aria-pressed={sync}
+            aria-pressed={synced}
           >
             {/* lucide `arrow-left-right` — matches the pencil design's sync icon. */}
             <svg
@@ -5150,8 +5508,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               <path d="M20 17H4" />
             </svg>
           </button>
+          {waitingForConnection ? (
+            <ConnectionStatus key={sessionId ?? ''} missing={relayWaiting && relaySessionMissing}
+              retry={sync && relayWaiting ? startLiveStream
+                : chatRecovery === 'discovery_failed' ? () => retryDiscovery.current?.() : undefined} />
+          ) : !recoveryPolicy.allowSend && (
+            <span class="connection-status" role="status"
+              title={t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}>
+              {t(chatRecovery === 'detached_active' ? 'chat.backgroundActive' : 'chat.statusUnknown')}
+            </span>
+          )}
           <span class="footer-spacer" />
-          {tokens && (
+          {sendReady && tokens && (
             <span class="footer-tokens">
               {(tokens.total / 1000).toFixed(1)}k tokens
             </span>
@@ -5218,7 +5586,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             {canStop || canStopCompaction ? (
               <>
                 {/* /live folds this into the active turn; /chat queues it for the next turn. */}
-                {recoveryPolicy.allowSend && (input.trim() || pendingImages.length > 0) && (
+                {sendReady && (input.trim() || pendingImages.length > 0) && (
                   <button
                     class="btn-send"
                     onClick={sendMessage}
@@ -5249,9 +5617,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               <button
                 class="btn-send"
                 onClick={sendMessage}
-                disabled={compacting || !recoveryPolicy.allowSend || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
-                title={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
-                aria-label={recoveryPolicy.allowSend ? t('chat.send') : t('chat.recoveryBlocked')}
+                disabled={compacting || !sendReady || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
+                title={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
+                aria-label={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
               >
                 <ArrowUp />
               </button>
@@ -5431,13 +5799,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (node && interactionHost.parentNode !== node) node.appendChild(interactionHost);
   }
   function withInteraction(view: ComponentChildren) {
+    const deferred = sessionSwitchNotice === t('browse.switchBusy');
+    // Rollback can change the ID before the sidebar supplies its metadata.
+    // Never put the rejected destination's name in the "still in" message.
+    const name = activeSession?.id === sessionId ? activeSession?.name?.trim() : null;
+    const label = name && name.length > 36 ? Array.from(name).slice(0, 35).join('') + '…' : name;
+    let notice = sessionSwitchNotice;
+    if (deferred && blockingInteraction) {
+      notice = blockingInteraction === livePermissionCard || blockingInteraction === chatPermissionCard || blockingInteraction === menuPermissionCard
+        ? t('browse.switchApproval') : t('browse.switchInteraction');
+    } else if (deferred && label) {
+      notice = t('browse.switchStayed', { name: label });
+    } else if (notice === t('sync.switching') && label) {
+      notice = t('browse.switchTo', { name: label });
+    }
     return <>
-      {sessionSwitchNotice && <Notice tone="warning" class="session-switch-notice"
+      {modelNotice && <Notice class="session-switch-notice">{modelNotice}</Notice>}
+      {notice && <Notice tone="warning" class="session-switch-notice"
         onDismiss={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
-        actions={switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
+        actions={switchRetryTarget && deferred && <button
           disabled={busy || blockingInteraction != null}
           onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}>
-        {sessionSwitchNotice}
+        {notice}
       </Notice>}
       {view}{createPortal(blockingInteraction, interactionHost)}
     </>;
@@ -5461,7 +5844,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
     || (sync ? liveQueue : queued).length > 0;
-  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting }); }, [sync, pendingWork, compacting, onRuntimeState]);
+  // With a terminal embedded the turn keeps its runtime when this page moves on.
+  // So does a question the runtime asked: it is shown again on coming back.
+  // A goal, a loop, a compression and the queue are the runtime's and go on too.
+  // Anything only this page would lose holds it: another card, or something
+  // sent that the runtime has not taken up yet.
+  const runtimeAsks = hasBlockingInteraction && (blockingInteraction === livePermissionCard
+    || (blockingInteraction === userInputCard && userInputReq?.response_transport === 'live'));
+  const mayLeaveRunning = sync && terminalView !== null && (!hasBlockingInteraction || runtimeAsks)
+    && pendingSteers.length === 0 && queueSending === 0 && commandSince === null;
+  const terminalAsks = hasBlockingInteraction && terminalView === 'here';
+  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning, terminalAsks }); },
+    [sync, pendingWork, compacting, mayLeaveRunning, terminalAsks, onRuntimeState]);
 
   // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
   const quickChips: { label: string; insert: string }[] = [
@@ -5486,10 +5880,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const target = activeSession?.name || sessionId || '';
     // Held by another runtime: only a copy can be continued here.
     const held = browseActivity ?? null;
+    const mayContinue = leavesRunning({ mayLeaveRunning, terminalAsks }, browseSession.in_terminal === true);
     const description = held === 'running' ? t('browse.heldRunning')
       : held === 'waiting' ? t('browse.heldWaiting')
       : held === 'open' ? t('browse.heldOpen')
-      : t(busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
+      : t(mayContinue ? hasBlockingInteraction ? 'browse.leaveAsking' : 'browse.leaveRunning' : busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
@@ -5509,7 +5904,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <div class="session-browse-actions">
             <button class="session-browse-return" onClick={onReturnToBound}>{t(executing ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
             {!executing && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
-            {!executing && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
+            {(!executing || mayContinue) && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
           </div>
         </div>
       </div>
@@ -5556,6 +5951,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   return withInteraction(
     <>
+      <FestiveBanner compact />
       {/* Message timeline */}
       <div class="messages-container" data-conversation-session={sessionId ?? ''} data-conversation-region="chat" ref={scrollRef} onScroll={onTimelineScroll}
         onWheel={interactWithTimeline}
@@ -5817,11 +6213,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         <Notice tone="warning" class="persistence-warning" onDismiss={() => setPersistenceWarning(null)}>{persistenceWarning}</Notice>
       )}
       <div class="input-container">
-        {(chatRecovery === 'terminal_unknown' || chatRecovery === 'detached_active') && (
-          <Notice tone="error" class="chat-recovery-status">
-            {t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}
-          </Notice>
-        )}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}
@@ -6137,7 +6528,12 @@ function AssistantMessageView({
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
   const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
-  const filesUnavailable = isLastInTurn && !streaming && fileChanges?.status === 'unavailable';
+  const filesNote = !isLastInTurn || streaming ? null
+    : fileChanges?.status === 'unavailable' ? t('chat.filesUnavailable')
+    : fileChanges?.status === 'summarized' ? t('chat.filesSummarized', {
+      count: fileChanges.count, added: fileChanges.additions, removed: fileChanges.deletions, binary: fileChanges.binary,
+    })
+    : null;
   const sources = isLastInTurn && !streaming && !isError && webSources
     ? visibleWebSources(webSources, text)
     : [];
@@ -6207,7 +6603,7 @@ function AssistantMessageView({
   const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
     ? groups.hidden.has(part.tool.id) : part.kind === 'text' && !part.text.trim());
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesUnavailable && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
@@ -6249,7 +6645,7 @@ function AssistantMessageView({
           </ul>
         </section>
       )}
-      {filesUnavailable && <div class="tool-progress">{t('chat.filesUnavailable')}</div>}
+      {filesNote && <div class="tool-progress">{filesNote}</div>}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}

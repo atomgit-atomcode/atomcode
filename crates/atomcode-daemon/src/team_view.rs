@@ -1,5 +1,5 @@
 //! Read-only team views addressed through their lead's native session.
-use atomcode_capabilities::session::{events, SessionActivity, SessionManager};
+use atomcode_capabilities::session::{SessionActivity, SessionManager};
 use atomcode_kernel::session::{
     retained_events, InjectionOrigin, LoggedEvent, MemberHeader, SessionEvent,
 };
@@ -45,7 +45,8 @@ fn manager(hash: &str, lead: &str) -> Result<SessionManager, StatusCode> {
 
 fn member_header(manager: &SessionManager, lead: &str, id: &str) -> Option<MemberHeader> {
     let header = manager.read_event_header(id).ok()?;
-    if header.parent.as_deref() != Some(lead) || events::storage_id(&header.id) != id {
+    if header.parent.as_deref() != Some(lead) || manager.resolve_storage_id(&header.id).ok()? != id
+    {
         return None;
     }
     header.member
@@ -150,7 +151,7 @@ fn transcript(events: &[LoggedEvent]) -> Transcript<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atomcode_capabilities::session::{SessionMeta, StorageOwner};
+    use atomcode_capabilities::session::{events, SessionMeta, StorageOwner};
     use atomcode_kernel::session::SessionHeader;
 
     fn create_child(manager: &SessionManager, parent: &str, name: &str, team: bool) -> String {

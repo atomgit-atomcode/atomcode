@@ -102,6 +102,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
+mod webui_devices;
 pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
 // First-run seeding of `[market] base` for builds that ship a known market (the
 // Android app). Only writes when the key is absent — see [`market::seed_base_if_absent`].
@@ -1166,6 +1167,9 @@ pub struct MessageInfo {
     /// Stable original user-event identity, present only for verified native projections.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_seq: Option<u64>,
+    /// Verified user event's turn. Never inferred from message offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_spec_pinned: bool,
     pub role: String,
@@ -1314,6 +1318,7 @@ impl MessageInfo {
         }
         Self {
             source_seq: None,
+            turn_id: None,
             task_spec_pinned: false,
             role: role.into(),
             content,
@@ -2132,6 +2137,10 @@ pub struct SessionSummary {
     /// it is ([`native_live::opens_in_place`]). Only said of a held session.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub opens_in_place: bool,
+    /// Held by the embedded terminal, on screen or in a background slot: a page
+    /// the terminal follows can bring it to the terminal's front.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_terminal: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2245,6 +2254,7 @@ fn catalog_entry_to_session_summary(
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
         opens_in_place: false,
+        in_terminal: false,
     }
 }
 
@@ -2421,6 +2431,7 @@ fn project_sessions(
         .map(|(entry, activity)| SessionSummary {
             activity,
             opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+            in_terminal: activity.is_some() && native_live::terminal_holds(&entry.id),
             ..catalog_entry_to_session_summary(entry, &dirs)
         })
         .collect()
@@ -2432,9 +2443,26 @@ fn session_activity(
     bucket: &NativeSessionManager,
     id: &str,
 ) -> Option<atomcode_capabilities::session::SessionActivity> {
-    bucket.activity(id).unwrap_or_else(|error| {
+    held_activity(bucket, id).unwrap_or_else(|error| {
         tracing::debug!(session = id, %error, "session activity probe failed");
         None
+    })
+}
+
+/// What the log says, and for a session of this process also what its runtime
+/// knows: a turn held up by an approval reads as merely running in the log.
+fn held_activity(
+    bucket: &NativeSessionManager,
+    id: &str,
+) -> atomcode_capabilities::session::SessionResult<
+    Option<atomcode_capabilities::session::SessionActivity>,
+> {
+    use atomcode_capabilities::session::SessionActivity;
+    Ok(match bucket.activity(id)? {
+        Some(SessionActivity::Running) if native_live::waits_for_answer(id) => {
+            Some(SessionActivity::Waiting)
+        }
+        activity => activity,
     })
 }
 
@@ -2542,16 +2570,52 @@ pub struct HealthResponse {
     pub pending_approvals: usize,
 }
 
-fn executable_sha256() -> &'static str {
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        use sha2::{Digest, Sha256};
+fn binary_sha256(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use std::fmt::Write;
 
-        std::env::current_exe()
-            .and_then(std::fs::read)
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or_else(|_| "unknown".to_string())
+    // Use the same accelerated SHA-256 as plugin bundle verification. Debug
+    // executables in particular can be hundreds of megabytes.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finish().as_ref() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(hex)
+}
+
+async fn executable_sha256() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    HASH.get_or_init(|| async {
+        tokio::task::spawn_blocking(|| {
+            std::env::current_exe()
+                .and_then(std::fs::File::open)
+                .and_then(binary_sha256)
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .unwrap_or_else(|_| "unknown".to_string())
     })
+    .await
+}
+
+#[test]
+fn binary_hash_matches_the_whole_file_across_read_boundaries() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = vec![0x5a; 128 * 1024 + 1];
+    assert_eq!(
+        binary_sha256(bytes.as_slice()).unwrap(),
+        format!("{:x}", Sha256::digest(&bytes))
+    );
 }
 
 /// GET /health - Health check endpoint
@@ -2568,7 +2632,7 @@ async fn health(
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         service: "atomcode-daemon",
-        binary_hash: executable_sha256(),
+        binary_hash: executable_sha256().await,
         instance_id: state.daemon_instance_id.to_string(),
         capabilities: &["goal", "session_scoped_live"],
         active_chats: state.active_chats.operations_count().await,
@@ -3287,7 +3351,8 @@ async fn get_todo_sources(
 
 /// GET /projects/:hash/sessions/:id/activity - What a runtime holding the
 /// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`,
-/// and `opens_in_place` when that runtime is this daemon's own.
+/// `opens_in_place` when that runtime is this daemon's own, and `in_terminal`
+/// when it is the embedded terminal's.
 ///
 /// One lease probe and a log tail, for a page watching a session another
 /// process holds; the listing answers the same for every row at once.
@@ -3299,15 +3364,17 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
-        let activity = bucket.activity(&id).map_err(std::io::Error::other)?;
+        let activity = held_activity(&bucket, &id).map_err(std::io::Error::other)?;
         let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
-        Ok((activity, opens_in_place))
+        let in_terminal = activity.is_some() && native_live::terminal_holds(&id);
+        Ok((activity, opens_in_place, in_terminal))
     })
     .await
     {
-        Ok((activity, opens_in_place)) => Json(serde_json::json!({
+        Ok((activity, opens_in_place, in_terminal)) => Json(serde_json::json!({
             "activity": activity,
             "opens_in_place": opens_in_place,
+            "in_terminal": in_terminal,
         }))
         .into_response(),
         Err(error) => {
@@ -3776,7 +3843,12 @@ fn snapshot_message_timestamp(
     message: &atomcode_kernel::message::Message,
     index: usize,
     turn_timestamps: &TurnTimestamps,
+    source_turn: Option<u64>,
 ) -> Option<u64> {
+    // Runtime positions may include a system prefix omitted on replay.
+    if let Some(turn) = source_turn {
+        return turn_timestamps.get(&turn)?.started_at;
+    }
     let direct_turn_id = message
         .meta
         .as_ref()
@@ -3833,7 +3905,8 @@ pub(crate) fn attach_snapshot_message_timestamps(
         .zip(snapshot.messages.iter())
         .enumerate()
     {
-        info.created_at = snapshot_message_timestamp(meta, message, index, turn_timestamps);
+        info.created_at =
+            snapshot_message_timestamp(meta, message, index, turn_timestamps, info.turn_id);
     }
 }
 
@@ -3857,14 +3930,31 @@ fn read_todo_sidecar_for_detail(
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UserSource {
+    seq: u64,
+    turn: u64,
+    pinned: bool,
+}
+
+impl MessageInfo {
+    fn attach_user_source(&mut self, source: Option<UserSource>) {
+        if let Some(source) = source {
+            self.source_seq = Some(source.seq);
+            self.turn_id = Some(source.turn).filter(|id| *id != 0);
+            self.task_spec_pinned = source.pinned;
+        }
+    }
+}
+
 /// Source IDs are derived from one native event projection. A snapshot that is
 /// stale relative to that projection gets no IDs rather than guessed matches.
 pub(crate) fn snapshot_spec_sources(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     working_dir: &std::path::Path,
     id: &str,
-) -> Vec<(Option<u64>, bool)> {
-    let unknown = vec![(None, false); snapshot.messages.len()];
+) -> Vec<Option<UserSource>> {
+    let unknown = vec![None; snapshot.messages.len()];
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let scan = NativeSessionManager::scan_catalog(&root);
@@ -3888,12 +3978,12 @@ pub(crate) fn snapshot_spec_sources(
 fn spec_sources_from_events(
     snapshot: &atomcode_kernel::message::SessionSnapshot,
     events: &[atomcode_kernel::session::LoggedEvent],
-) -> Vec<(Option<u64>, bool)> {
+) -> Vec<Option<UserSource>> {
     use atomcode_kernel::{
         message::Role,
         session::{derive_traced, retained_events, retention, Provenance, SessionEvent},
     };
-    let mut result = vec![(None, false); snapshot.messages.len()];
+    let mut result = vec![None; snapshot.messages.len()];
     let projected = derive_traced(events);
     let Some(head) = snapshot.messages.len().checked_sub(projected.len()) else {
         return result;
@@ -3913,14 +4003,21 @@ fn spec_sources_from_events(
     {
         return result;
     }
-    let originals: std::collections::BTreeSet<_> = retained_events(events)
-        .filter_map(|e| matches!(e.event, SessionEvent::UserMessage { .. }).then_some(e.seq))
+    let originals: std::collections::BTreeMap<_, _> = retained_events(events)
+        .filter_map(|e| match e.event {
+            SessionEvent::UserMessage { turn, .. } => Some((e.seq, turn)),
+            _ => None,
+        })
         .collect();
     let pins = retention::active_sources(events);
     for (index, item) in projected.iter().enumerate() {
         if let Provenance::Event(seq) = item.source {
-            if originals.contains(&seq) {
-                result[head + index] = (Some(seq), pins.contains_key(&seq));
+            if let Some(&turn) = originals.get(&seq) {
+                result[head + index] = Some(UserSource {
+                    seq,
+                    turn,
+                    pinned: pins.contains_key(&seq),
+                });
             }
         }
     }
@@ -3952,7 +4049,7 @@ fn merge_catalog_session_messages_for_display(
         Some(manager) => manager
             .load_events(&session.meta.id)
             .map(|events| spec_sources_from_events(&session.snapshot, &events))
-            .unwrap_or_else(|_| vec![(None, false); session.snapshot.messages.len()]),
+            .unwrap_or_else(|_| vec![None; session.snapshot.messages.len()]),
         None => snapshot_spec_sources(
             &session.snapshot,
             std::path::Path::new(&session.meta.working_dir),
@@ -3996,6 +4093,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -4041,9 +4139,14 @@ fn merge_catalog_session_messages_for_display(
             {
                 result.images = images.clone();
             }
-            (info.source_seq, info.task_spec_pinned) = spec_sources[index];
-            info.created_at =
-                snapshot_message_timestamp(&session.meta, message, index, turn_timestamps);
+            info.attach_user_source(spec_sources[index]);
+            info.created_at = snapshot_message_timestamp(
+                &session.meta,
+                message,
+                index,
+                turn_timestamps,
+                info.turn_id,
+            );
             attach_native_display_images(
                 &mut info,
                 &display_manager,
@@ -4063,6 +4166,7 @@ fn merge_catalog_session_messages_for_display(
             }
             messages.push(MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: match entry.role {
                     PresentationRole::User => "user",
@@ -4696,13 +4800,11 @@ async fn delete_session(
         }
         // A displayed session can still be the runtime's idle binding, which
         // keeps its lease for the whole binding lifetime. Do not bypass that
-        // lease: ask the single runtime owner to transition to a fresh staged
-        // session first. Its active turn fails closed as SESSION_BUSY; a lease held
+        // lease: ask the runtime that holds **this** session — the terminal's,
+        // or one opened beside it — to transition to a fresh staged session
+        // first. Its active turn fails closed as SESSION_BUSY; a lease held
         // by anyone else (another atomcode, a /chat run here) as SESSION_IN_USE.
-        let current_binding = match crate::native_live::binding()
-            .ok()
-            .filter(|binding| binding.session_id == id)
-        {
+        let current_binding = match crate::native_live::binding_in(&id) {
             Some(binding) => {
                 let sessions_root = NativeSessionManager::sessions_root(
                     &atomcode_coding::config::product_dirs_from_env(),
@@ -6803,6 +6905,7 @@ async fn process_chat_request(
     // Load config
     let config = atomcode_config::ConfigStore::default_store().read()?.config;
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+    atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.
@@ -6842,7 +6945,6 @@ async fn process_chat_request(
     active_chats
         .bind_session(&operation_id, &session_id)
         .await?;
-    publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
     // Key used to route interactive permission decisions back to this turn's
     // decider. We use the *actual* session id (not req.session_id, which may be
@@ -6875,7 +6977,7 @@ async fn process_chat_request(
                 ImageContent { media_type, data }
             })
             .collect();
-        let runtime_text = live_api::preprocess_image_caption(
+        let caption = live_api::preprocess_image_caption(
             &config,
             provider_config.accepts_images(),
             &working_dir,
@@ -6883,8 +6985,13 @@ async fn process_chat_request(
             Some(&session_id),
             &req.message,
             &images,
-        )
-        .await;
+        );
+        let runtime_text = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => req.message.clone(),
+            result = caption => result?,
+        };
+        publish_chat_session_assignment(&working_dir, &session_id, is_new_session, &event_tx)?;
 
         let mut conv = conversation.lock().await;
         if images.is_empty() {
@@ -7818,6 +7925,19 @@ pub(crate) fn fire_turn(active: bool) {
     }
 }
 
+// Reopening /webui mints a new owner token and can change the page query
+// while the same tunnel is still running. Only the origin and route identify it.
+fn webui_relay_identity(link: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(link).ok()?;
+    let mut route = url.clone();
+    route.set_query(Some(url.fragment()?));
+    let (_, value) = route.query_pairs().find(|(key, _)| key == "relay")?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((url.origin().ascii_serialization(), value.into_owned()))
+}
+
 pub fn set_webui_relay_access(
     target: &WebuiRelayTarget,
     url: Option<String>,
@@ -7828,6 +7948,12 @@ pub fn set_webui_relay_access(
         .as_mut()
         .filter(|h| h.port == target.port && h.tokens.is_valid(&target.token))
     {
+        if let Some(previous) = handle.relay_url.as_deref() {
+            let next = url.as_deref().and_then(webui_relay_identity);
+            if next.is_none() || next != webui_relay_identity(previous) {
+                handle.tokens.devices.lock().unwrap().clear();
+            }
+        }
         handle.relay_url = url;
         handle.relay_error = error;
     }
@@ -7837,6 +7963,7 @@ pub fn set_webui_relay_access(
 pub fn clear_webui_relay_access() {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = guard.as_mut() {
+        handle.tokens.devices.lock().unwrap().clear();
         handle.relay_url = None;
         handle.relay_error = None;
     }
@@ -8042,6 +8169,56 @@ pub async fn launch_webui_with_port(
     sync: bool,
     open_browser: bool,
 ) -> WebuiLaunch {
+    launch_webui_page(
+        host,
+        requested_port,
+        WebuiPage::new(sync, None),
+        open_browser,
+    )
+    .await
+}
+
+/// Per-link display options, independent of the reusable server and its credentials.
+#[derive(Clone, Copy)]
+pub struct WebuiPage {
+    sync: bool,
+    festive: Option<&'static str>,
+}
+
+impl WebuiPage {
+    pub fn new(sync: bool, festive: Option<&str>) -> Self {
+        Self {
+            sync,
+            festive: match festive {
+                Some("newyear") => Some("newyear"),
+                Some("spring") => Some("spring"),
+                _ => None,
+            },
+        }
+    }
+
+    /// Append to a local token query or start a relay query before its fragment.
+    pub fn query_suffix(self, separator: char) -> String {
+        let mut suffix = String::new();
+        if self.sync {
+            suffix.push(separator);
+            suffix.push_str("sync=1");
+        }
+        if let Some(name) = self.festive {
+            suffix.push(if self.sync { '&' } else { separator });
+            suffix.push_str("festive=");
+            suffix.push_str(name);
+        }
+        suffix
+    }
+}
+
+pub async fn launch_webui_page(
+    host: &str,
+    requested_port: WebuiPort,
+    page: WebuiPage,
+    open_browser: bool,
+) -> WebuiLaunch {
     let port = requested_port.requested().unwrap_or(WEBUI_DEFAULT_PORT);
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
     //    复用时连同其绑定地址一起取出：换绑需先 /webui stop。
@@ -8155,7 +8332,7 @@ pub async fn launch_webui_with_port(
     // - 回环（127.0.0.1/localhost/::1）或通配（0.0.0.0/::）绑定时，回环都在监听集合内，用 127.0.0.1；
     // - 绑定到具体非回环地址（如 Tailscale 100.x）时，socket 只监听那一个地址，127.0.0.1 不在
     //   监听集合内，用它打开会 ERR_CONNECTION_REFUSED。此时必须用真实绑定地址打开。
-    let sync_suffix = if sync { "&sync=1" } else { "" };
+    let page_suffix = page.query_suffix('&');
     let is_wildcard = bound_host == "0.0.0.0" || bound_host == "::";
     // 通配绑定（用户意在暴露到网络）时探测本机局域网 IP。
     let lan_ip = if is_wildcard {
@@ -8177,7 +8354,7 @@ pub async fn launch_webui_with_port(
         bound_host.clone()
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
-    let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
+    let local_url = format!("{endpoint}/?token={token}{page_suffix}");
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
     } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
@@ -8198,7 +8375,7 @@ pub async fn launch_webui_with_port(
         if is_wildcard {
             // The LAN address is primary; retain loopback as a local fallback.
             msg.push_str(&format!(
-                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{sync_suffix}"
+                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"
             ));
             msg.push_str(
                 "\n⚠️ 主地址为局域网 IP，仅同一网络内的设备可访问；公网访问请用隧道（如 cloudflared / Tailscale）。无 TLS，凡能访问者凭 token 即可进入。",
@@ -8229,6 +8406,22 @@ fn webui_qr_url(host: &str, url: String) -> Option<String> {
 #[cfg(test)]
 mod webui_qr_tests {
     use super::*;
+
+    #[test]
+    fn festive_preview_survives_token_handoff_with_or_without_sync() {
+        for (sync, name, expected) in [
+            (true, Some("newyear"), "sync=1&festive=newyear"),
+            (false, Some("spring"), "festive=spring"),
+            (true, None, "sync=1"),
+            (false, Some("spring&sync=1"), ""),
+        ] {
+            let suffix = WebuiPage::new(sync, name).query_suffix('&');
+            assert_eq!(
+                strip_query_key(&format!("token=abc{suffix}"), "token"),
+                expected
+            );
+        }
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn configured_webui_port_reports_conflict_without_trying_another_port() {
@@ -9595,6 +9788,9 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         cue_providers: api_cue::CueProviders::default(),
     };
 
+    // IDE clients compare the very first /health response with their binary.
+    // Start hashing before serving and let early probes await the same result.
+    tokio::spawn(executable_sha256());
     let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
@@ -9670,6 +9866,18 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             get(live_api::approval_mode_get).post(live_api::approval_mode_set),
         )
         // 远程访问状态（Tailscale 探测 + 绑定可达性 + 二维码）
+        .route(
+            "/tunnel/devices",
+            get(webui_devices::list).post(webui_devices::enroll),
+        )
+        .route(
+            "/tunnel/devices/:id",
+            axum::routing::delete(webui_devices::revoke),
+        )
+        .route(
+            "/tunnel/forget",
+            axum::routing::delete(webui_devices::forget),
+        )
         .route("/tunnel/status", get(get_tunnel_status))
         .route("/tunnel/start", post(start_webui_relay))
         // Live session API (阶段②)
@@ -10567,14 +10775,26 @@ mod tests {
             },
         );
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "ambiguous open turns must not manufacture a start clock"
         );
         running.remove(&3);
         session.meta.turn_stats[0].position_valid = false;
         assert_eq!(
-            snapshot_message_timestamp(&session.meta, &session.snapshot.messages[2], 2, &running),
+            snapshot_message_timestamp(
+                &session.meta,
+                &session.snapshot.messages[2],
+                2,
+                &running,
+                None
+            ),
             None,
             "a rewritten positional prefix is not a reliable clock boundary"
         );
@@ -11749,6 +11969,59 @@ mod tests {
             StatusCode::FOUND,
             "the recovery handoff must still work during a block"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn webui_devices_preserve_owner_and_isolate_device_access() {
+        use tower::ServiceExt;
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        let owner = "dev1_legacy-owner";
+        state.webui_tokens.insert(owner.into());
+        let app = Router::new()
+            .route("/project", get(|| async { StatusCode::OK }))
+            .route(
+                "/tunnel/devices",
+                get(webui_devices::list).post(webui_devices::enroll),
+            )
+            .route(
+                "/tunnel/forget",
+                axum::routing::delete(webui_devices::forget),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            .with_state(state);
+        let send = |method: &str, path: &str, token: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let response = send("POST", "/tunnel/devices", owner).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let grant: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let device = grant["token"].as_str().unwrap();
+        for (method, path, token, status) in [
+            ("GET", "/project", device, 200),
+            ("POST", "/tunnel/devices", device, 403),
+            ("GET", "/tunnel/devices", device, 403),
+            ("DELETE", "/tunnel/forget", device, 204),
+            ("GET", "/project", device, 401),
+            ("GET", "/project", owner, 200),
+        ] {
+            assert_eq!(
+                send(method, path, token).await.unwrap().status().as_u16(),
+                status
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -14490,6 +14763,25 @@ done
         assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
     }
 
+    #[test]
+    fn webui_relay_identity_survives_new_tokens_but_not_tunnel_replacement() {
+        let first = webui_relay_identity("https://relay.example/webui/#relay=a&token=first");
+        assert!(first.is_some());
+        assert_eq!(
+            first,
+            webui_relay_identity("https://relay.example/webui/?sync=1#relay=a&token=second")
+        );
+        assert_ne!(
+            first,
+            webui_relay_identity("https://relay.example/webui/#relay=b&token=first")
+        );
+        assert_ne!(
+            first,
+            webui_relay_identity("https://other.example/webui/#relay=a&token=first")
+        );
+        assert!(webui_relay_identity("https://relay.example/webui/").is_none());
+    }
+
     // Reuse the running WebUI fixture above so tests never compete for WEBUI.
     async fn check_relay_chat_origin(state: &AppState, token: &str) {
         use tower::ServiceExt;
@@ -14782,6 +15074,7 @@ done
         fn msg(role: &str, images: Option<Vec<ImageData>>) -> MessageInfo {
             MessageInfo {
                 source_seq: None,
+                turn_id: None,
                 task_spec_pinned: false,
                 role: role.into(),
                 content: String::new(),
@@ -15766,6 +16059,63 @@ mod task_spec_source_tests {
     use super::*;
     use atomcode_kernel::session::{retention, InjectionOrigin, LoggedEvent, SessionEvent};
     #[test]
+    fn restored_user_turn_takes_precedence_over_shifted_runtime_positions() {
+        use atomcode_capabilities::session::{SessionMeta, TurnStat};
+        use atomcode_kernel::message::SessionSnapshot;
+        let events = [8, 9].map(|turn| LoggedEvent {
+            seq: turn * 10,
+            at: turn * 1000,
+            event: SessionEvent::UserMessage {
+                turn,
+                text: "continue".into(),
+                images: vec![],
+            },
+        });
+        let snapshot =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&events));
+        let mut meta = SessionMeta::new("shifted", "/project", 1);
+        // The runtime had an extra system message, so offset 1 looks like turn 8.
+        meta.turn_stats.push(TurnStat {
+            turn_id: 8,
+            after_message: 2,
+            position_valid: true,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 1,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1000,
+            model_usage: Vec::new(),
+        });
+        let times = TurnTimestamps::from([8, 9].map(|turn| {
+            (
+                turn,
+                TurnTimestamp {
+                    started_at: Some(turn * 1000),
+                    completed_at: Some(turn * 1000 + 500),
+                },
+            )
+        }));
+        let mut messages: Vec<_> = snapshot
+            .messages
+            .iter()
+            .map(MessageInfo::from_kernel)
+            .collect();
+        for (message, source) in messages
+            .iter_mut()
+            .zip(spec_sources_from_events(&snapshot, &events))
+        {
+            message.attach_user_source(source);
+        }
+        attach_snapshot_message_timestamps(&mut messages, &snapshot, &meta, &times);
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(wire[0]["turn_id"], 8);
+        assert_eq!(wire[1]["turn_id"], 9);
+        assert_eq!(wire[1]["created_at"], 9000);
+    }
+
+    #[test]
     fn source_buttons_use_native_event_ids_even_when_user_text_is_identical() {
         let text = "identical original text";
         let event = |seq, event| LoggedEvent { seq, at: 0, event };
@@ -15814,10 +16164,18 @@ mod task_spec_source_tests {
         assert_eq!(
             spec_sources_from_events(&snapshot, &events),
             vec![
-                (None, false),
-                (Some(1), false),
-                (None, false),
-                (Some(3), true)
+                None,
+                Some(UserSource {
+                    seq: 1,
+                    turn: 1,
+                    pinned: false
+                }),
+                None,
+                Some(UserSource {
+                    seq: 3,
+                    turn: 2,
+                    pinned: true
+                })
             ]
         );
         snapshot
@@ -15828,7 +16186,7 @@ mod task_spec_source_tests {
         assert!(
             spec_sources_from_events(&snapshot, &events)
                 .iter()
-                .all(|(seq, _)| seq.is_none()),
+                .all(Option::is_none),
             "a stale projection must not guess identities from individual matching texts"
         );
     }

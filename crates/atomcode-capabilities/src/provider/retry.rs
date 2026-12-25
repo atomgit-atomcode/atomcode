@@ -477,6 +477,33 @@ pub(crate) fn proxy_unreachable_hint(chain: &str, proxy: Option<&str>) -> String
     )
 }
 
+/// Names the model proxy when a request that went through it could not connect.
+/// `None` when model requests use `[network.proxy]`, whose own hint applies;
+/// with a separate policy that hint would send the person to the wrong setting.
+fn model_proxy_hint(
+    e: &reqwest::Error,
+    policy: &atomcode_config::proxy::ModelProxyConfig,
+) -> Option<String> {
+    if policy.mode() == atomcode_config::proxy::ModelProxyMode::Inherit {
+        return None;
+    }
+    let shown = policy.fixed().ok().flatten().and_then(|route| {
+        let url = e.url().filter(|_| e.is_connect())?;
+        if !super::discovery::discovery_proxy_may_apply(url, Some(&route)) {
+            return None;
+        }
+        let address = if url.scheme() == "https" {
+            route.https
+        } else {
+            route.http
+        }?;
+        Some(atomcode_config::proxy::masked_address(&address))
+    });
+    Some(shown.map_or_else(String::new, |address| {
+        format!("无法通过模型代理 {address} 连接模型服务。请在 /config 中检查「模型代理地址」。")
+    }))
+}
+
 /// The user-facing `open failed: …` message for a connection-open failure,
 /// shared by every provider's `open_error`. Surfaces the full source chain so
 /// the cause (connection reset / dns / proxy) is visible instead of reqwest's
@@ -485,7 +512,8 @@ pub(crate) fn proxy_unreachable_hint(chain: &str, proxy: Option<&str>) -> String
 /// `retryable` decision via [`is_retryable_reqwest_error`].
 pub(crate) fn open_failed_message(e: &reqwest::Error) -> String {
     let chain = err_chain(e);
-    let hint = proxy_unreachable_hint(&chain, effective_proxy_env().as_deref());
+    let hint = model_proxy_hint(e, &atomcode_config::proxy::model_proxy())
+        .unwrap_or_else(|| proxy_unreachable_hint(&chain, effective_proxy_env().as_deref()));
     if hint.is_empty() {
         format!("open failed: {chain}")
     } else {

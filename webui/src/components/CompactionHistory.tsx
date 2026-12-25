@@ -4,6 +4,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { getSessionTranscript, type TranscriptTurn } from '../api';
 import { historyBoundary, historyWindow, hasHistoryPage, type HistoryMessage } from '../lib/inlineHistory';
 import { useT } from '../settings';
+import type { MsgKey } from '../i18n';
+import { ApiTransportError } from '../lib/transport';
+
+type Direction = 'before' | 'after' | 'target';
 
 /** Display-only paging. The runtime conversation and composer are never replaced. */
 export function CompactionHistory(props: {
@@ -22,10 +26,12 @@ export function CompactionHistory(props: {
   const latest = useRef(props); latest.current = props;
   const [window, setWindow] = useState<{ start: number; end: number; turns: TranscriptTurn[] } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<MsgKey | null>(null);
   const windowRef = useRef(window); windowRef.current = window;
   const pending = useRef<AbortController | null>(null);
-  const retry = useRef<() => void>(() => {});
+  // Scroll listeners live for the whole mount. Stop automatic requests at a
+  // failed edge synchronously, even before the error row has rendered.
+  const retry = useRef<{ direction: Direction; run: () => void } | null>(null);
   const epoch = useRef(0);
   // Ignore navigation/anchor correction frames; wheel and touch gestures still page immediately.
   const ignoreScrollUntil = useRef(0);
@@ -36,7 +42,7 @@ export function CompactionHistory(props: {
 
   function cancel() { epoch.current += 1; pending.current?.abort(); pending.current = null; }
   function reset() {
-    cancel(); setBusy(false); setError(''); setWindow(null); windowRef.current = null;
+    cancel(); retry.current = null; setBusy(false); setError(null); setWindow(null); windowRef.current = null;
     index.current = null; setBounds(null);
     latest.current.onWindow(false, true, 0);
   }
@@ -56,21 +62,36 @@ export function CompactionHistory(props: {
     }
   }, [props.messages]);
 
-  async function load(direction: 'before' | 'after' | 'target', target?: number) {
+  useEffect(() => {
+    if (error !== 'chat.historyLocalOffline' && error !== 'chat.historyRelayOffline') return;
+    const online = () => { if (!pending.current) retry.current?.run(); };
+    globalThis.addEventListener('online', online);
+    return () => globalThis.removeEventListener('online', online);
+  }, [error]);
+
+  async function load(direction: Direction, target?: number) {
     if (pending.current && direction !== 'target') return;
     if (direction !== 'target' && index.current) {
       const current = windowRef.current;
       const boundary = historyBoundary(index.current, latest.current.messages);
       const end = current && current.end > boundary.end ? index.current.length : boundary.end;
-      if (!hasHistoryPage(current, end, direction)) return;
+      if (!hasHistoryPage(current, end, direction)) {
+        // The live boundary may have moved since the failed request.
+        if (retry.current?.direction === direction) {
+          retry.current = null;
+          setError(null);
+        }
+        return;
+      }
     }
     cancel();
     const run = epoch.current;
     const controller = new AbortController(); pending.current = controller;
     const p = latest.current;
     const viewport = p.viewport();
-    retry.current = () => { void load(direction, target); };
-    setBusy(true); setError('');
+    // Keep the existing notice in the layout while retrying.
+    retry.current = null;
+    setBusy(true);
     try {
       // Refresh the index on explicit navigation and the first upward load, not per token.
       const records = direction === 'target' || !index.current
@@ -136,9 +157,18 @@ export function CompactionHistory(props: {
         }
       });
     } catch (err) {
-      if (!controller.signal.aborted) setError(String(err));
+      if (!controller.signal.aborted) {
+        retry.current = { direction, run: () => { void load(direction, target); } };
+        setError(err instanceof ApiTransportError
+          ? err.endpoint === 'relay' ? 'chat.historyRelayOffline' : 'chat.historyLocalOffline'
+          : 'chat.historyReadFailed');
+      }
     } finally {
-      if (!controller.signal.aborted) { pending.current = null; setBusy(false); }
+      if (!controller.signal.aborted) {
+        pending.current = null;
+        setBusy(false);
+        if (!retry.current) setError(null);
+      }
     }
   }
 
@@ -147,12 +177,14 @@ export function CompactionHistory(props: {
     if (!viewport) return;
     let previous = viewport.scrollTop;
     const older = () => {
+      if (retry.current?.direction === 'before') return;
       const first = windowRef.current?.turns[0];
       if (first && innerEdges.current.get(first.turn_id)?.before) return;
       if (latest.current.canLoadBefore === false) return;
       if (viewport.scrollTop <= 120 && (!windowRef.current || windowRef.current.start > 0)) void load('before');
     };
     const newer = () => {
+      if (retry.current?.direction === 'after') return;
       const turns = windowRef.current?.turns;
       const last = turns?.[turns.length - 1];
       if (last && innerEdges.current.get(last.turn_id)?.after) return;
@@ -192,8 +224,8 @@ export function CompactionHistory(props: {
   }, []);
 
   return <>
-    <HistoryLoading active={busy} />
-    {error && <div class="timeline-history-status" role="alert">{t('chat.historyFailed')} {error} <button onClick={() => retry.current()}>{t('chat.historyRetry')}</button></div>}
+    <HistoryLoading active={busy && !error} />
+    {error && <div class="timeline-history-status" role="alert">{t(error)} <button disabled={busy} onClick={() => retry.current?.run()}>{t('chat.historyRetry')}</button></div>}
     {window?.turns.map(turn => <div key={turn.turn_id} data-history-turn={turn.turn_id}
       class={turn.undone ? 'timeline-history-turn is-undone' : 'timeline-history-turn'}
       ref={node => { if (node) nodes.current.set(turn.turn_id, node); else { nodes.current.delete(turn.turn_id); innerEdges.current.delete(turn.turn_id); } }}>

@@ -2619,7 +2619,7 @@ impl SessionManager {
     }
 
     pub(super) fn path_for(&self, id: &str, extension: &str) -> SessionResult<PathBuf> {
-        validate_session_id(id)?;
+        validate_storage_id(id)?;
         Ok(self.root.join(format!("{id}.{extension}")))
     }
 
@@ -2628,7 +2628,7 @@ impl SessionManager {
     /// only a [`lease_is_held`](Self::lease_is_held) probe, which holds the
     /// lock for an instant, is waited out.
     pub fn acquire_lease(&self, id: &str) -> SessionResult<SessionLease> {
-        validate_session_id(id)?;
+        validate_storage_id(id)?;
         fs::create_dir_all(&self.root).map_err(|error| io_at(&self.root, error))?;
         let path = self.lease_path(id)?;
         reject_existing_non_regular(&path)?;
@@ -2841,7 +2841,7 @@ impl SessionManager {
         id: &str,
         operation: impl FnOnce() -> SessionResult<T>,
     ) -> SessionResult<T> {
-        validate_session_id(id)?;
+        validate_storage_id(id)?;
         fs::create_dir_all(&self.root).map_err(|e| io_at(&self.root, e))?;
         let lock_path = self.meta_lock_path(id)?;
         reject_existing_non_regular(&lock_path)?;
@@ -4131,7 +4131,7 @@ impl SessionManager {
             let path = self.events_path(id)?;
             ensure_size("session events", regular_file_len(&path)?, MAX_JSONL_BYTES)?;
             let header = self.read_event_header(id)?;
-            if super::events::storage_id(&header.id) != id {
+            if !super::events::matches_storage_id(&header, id) {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session events",
                     message: format!("{}: header belongs to a different session", path.display()),
@@ -4882,6 +4882,7 @@ impl SessionManager {
             let Some(parent) = &meta.parent else { continue };
             if covered.contains(&meta.id)
                 || delegated.contains(super::events::storage_id(parent).as_str())
+                || (parent.contains('/') && delegated.contains(parent.replace('/', "~").as_str()))
             {
                 continue;
             }
@@ -5363,7 +5364,7 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
                     continue;
                 }
             }
-            if let Err(error) = validate_session_id(id) {
+            if let Err(error) = validate_storage_id(id) {
                 out.diagnostics.push(catalog_diagnostic_from_error(
                     Some(bucket.to_string()),
                     path,
@@ -5429,7 +5430,7 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
                 continue;
             }
         }
-        if let Err(error) = validate_session_id(id) {
+        if let Err(error) = validate_storage_id(id) {
             out.diagnostics.push(catalog_diagnostic_from_error(
                 Some(bucket.to_string()),
                 path,
@@ -5982,7 +5983,23 @@ fn validate_session_query(query: &str) -> SessionResult<()> {
     Ok(())
 }
 
-fn validate_session_id(id: &str) -> SessionResult<()> {
+// A trailing dot is reserved for a member stem. Its nonzero slash mask
+// must fit the number of tildes and have a unique lowercase hex spelling.
+fn validate_storage_id(id: &str) -> SessionResult<()> {
+    let Some((flat, mask)) = id.strip_suffix('.').and_then(|s| s.rsplit_once('.')) else {
+        return validate_session_id(id);
+    };
+    validate_session_id(flat)?;
+    if let Ok(bits) = u128::from_str_radix(mask, 16) {
+        let width = (u128::BITS - bits.leading_zeros()) as usize;
+        if bits != 0 && width <= flat.matches('~').count() && format!("{bits:x}") == mask {
+            return Ok(());
+        }
+    }
+    Err(invalid_id(id, "invalid member separator mask"))
+}
+
+pub(super) fn validate_session_id(id: &str) -> SessionResult<()> {
     if id.is_empty() {
         return Err(invalid_id(id, "must not be empty"));
     }
@@ -6037,7 +6054,11 @@ fn is_windows_device_number(suffix: &str) -> bool {
 }
 
 pub(super) fn validate_meta(meta: &SessionMeta) -> SessionResult<()> {
-    validate_session_id(&meta.id)?;
+    if meta.parent.is_some() {
+        validate_storage_id(&meta.id)?;
+    } else {
+        validate_session_id(&meta.id)?;
+    }
     validate_string("session name", &meta.name, MAX_STORED_STRING_BYTES)?;
     validate_string(
         "working directory",
@@ -10200,8 +10221,13 @@ mod tests {
             lease
         };
         let lead = create("lead", "lead", None, old_ms);
-        drop(create("lead~scout", "lead/scout", Some("lead"), old_ms - 1));
-        let busy = create("lead~busy", "lead/busy", Some("lead"), old_ms - 2);
+        drop(create(
+            "lead~scout.1.",
+            "lead/scout",
+            Some("lead"),
+            old_ms - 1,
+        ));
+        let busy = create("lead~busy.1.", "lead/busy", Some("lead"), old_ms - 2);
 
         let cutoff = now - Duration::from_secs(30 * 24 * 60 * 60);
         let preview = mgr.preview_delegated_gc(cutoff);
@@ -10211,15 +10237,15 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].members[0].id, "lead~scout");
+        assert_eq!(candidates[0].members[0].id, "lead~scout.1.");
 
         let removed = mgr.apply_gc(&candidates[0]).unwrap();
         assert!(removed.is_some());
-        assert!(!mgr.is_event_session("lead~scout"));
-        assert!(!mgr.root().join("lead~scout.lease").exists());
-        assert!(!mgr.root().join("lead~scout.meta.lock").exists());
+        assert!(!mgr.is_event_session("lead~scout.1."));
+        assert!(!mgr.root().join("lead~scout.1..lease").exists());
+        assert!(!mgr.root().join("lead~scout.1..meta.lock").exists());
         assert!(mgr.is_event_session("lead"));
-        assert!(mgr.is_event_session("lead~busy"));
+        assert!(mgr.is_event_session("lead~busy.1."));
         assert!(mgr.is_event_session(&lead.id()));
         drop(busy);
         drop(lead);
@@ -11086,14 +11112,15 @@ mod tests {
         let mgr = SessionManager::with_root(dir.path());
         for (id, header_id, parent) in [
             ("lead", "lead", None),
-            ("lead~scout", "lead/scout", Some("lead".to_owned())),
+            ("lead~scout.1.", "lead/scout", Some("lead".to_owned())),
         ] {
             let lease = mgr.acquire_lease(id).unwrap();
             let mut meta = SessionMeta::new(id, "/workspace", 1);
             meta.owner = StorageOwner::Native;
             meta.parent = parent;
-            mgr.create_event_session(&lease, &SessionHeader::new(header_id), &meta)
-                .unwrap();
+            let mut header = SessionHeader::new(header_id);
+            header.parent = meta.parent.clone();
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
         }
         let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         let preview = || {
@@ -11104,7 +11131,7 @@ mod tests {
         let candidate = preview().unwrap();
         assert!(candidate.bytes > 0);
         assert!(mgr.is_event_session("lead"));
-        let child = mgr.acquire_lease("lead~scout").unwrap();
+        let child = mgr.acquire_lease("lead~scout.1.").unwrap();
         assert!(preview().is_none());
         assert!(mgr.apply_gc(&candidate).unwrap().is_none());
         // A valid append after the preview invalidates the plan even if the
@@ -11121,11 +11148,11 @@ mod tests {
         drop(child);
         assert!(mgr.apply_gc(&candidate).unwrap().is_none());
         assert!(mgr.is_event_session("lead"));
-        assert!(mgr.is_event_session("lead~scout"));
+        assert!(mgr.is_event_session("lead~scout.1."));
         let candidate = preview().unwrap();
         assert_eq!(mgr.apply_gc(&candidate).unwrap(), Some(candidate.bytes));
         assert!(!mgr.is_event_session("lead"));
-        assert!(!mgr.is_event_session("lead~scout"));
+        assert!(!mgr.is_event_session("lead~scout.1."));
     }
 
     #[test]

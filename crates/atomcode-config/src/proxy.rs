@@ -5,7 +5,12 @@
 //! reqwest builders.
 
 mod loopback;
+mod model;
 pub use loopback::is_loopback_proxy;
+pub use model::{
+    check_address, masked_address, model_proxy, refreshed_model_config, set_model_proxy,
+    ModelProxyConfig, ModelProxyError, ModelProxyMode,
+};
 
 use std::env;
 use std::path::PathBuf;
@@ -72,6 +77,13 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    pub fn has_address(&self) -> bool {
+        [&self.http, &self.https, &self.all]
+            .into_iter()
+            .flatten()
+            .any(|address| !address.trim().is_empty())
+    }
+
     pub fn capture_from_env() -> Self {
         let snapshot = startup_env();
         Self {
@@ -117,6 +129,8 @@ struct ProxyFileConfig {
 struct ProxyNetworkSection {
     #[serde(default)]
     proxy: ProxyConfig,
+    #[serde(default)]
+    model_proxy: ModelProxyConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -181,19 +195,20 @@ fn config_path() -> PathBuf {
     )
 }
 
-fn load_proxy_config_from_disk() -> ProxyConfig {
+fn load_proxy_config_from_disk() -> ProxyNetworkSection {
     let path = config_path();
     let Ok(content) = std::fs::read_to_string(path) else {
-        return ProxyConfig::default();
+        return ProxyNetworkSection::default();
     };
     toml::from_str::<ProxyFileConfig>(&content)
-        .map(|cfg| cfg.network.proxy)
+        .map(|cfg| cfg.network)
         .unwrap_or_default()
 }
 
 pub fn install_from_default_path_or_default() {
     let cfg = load_proxy_config_from_disk();
-    apply_process_proxy_config(&cfg);
+    apply_process_proxy_config(&cfg.proxy);
+    set_model_proxy(&cfg.model_proxy);
 }
 
 /// Ensure the process proxy env has been initialized from disk once. Public so the
@@ -245,10 +260,11 @@ pub fn refreshed_follow_system_config() -> anyhow::Result<Option<ProxyConfig>> {
     else {
         return Ok(None);
     };
-    Ok(Some(loopback::usable_routes(follow_system_config(
-        startup_env(),
-        &system,
-    ))))
+    Ok(Some(follow_system_routes(&system)))
+}
+
+fn follow_system_routes(system: &crate::system_proxy::SystemProxy) -> ProxyConfig {
+    loopback::usable_routes(follow_system_config(startup_env(), system))
 }
 
 fn refresh_system_proxy_for_mode(

@@ -1,4 +1,4 @@
-import { apiFetch } from '../lib/transport';
+import { apiFetch, relayPage, UNAUTHORIZED_EVENT } from '../lib/transport';
 
 // Account / login state for the settings menu (the gear's "Account" entry).
 // Self-contained: reads the webui token from the URL, calls /auth/* directly,
@@ -55,11 +55,6 @@ const L = {
   },
 };
 
-/** Fired when the daemon stops recognising this page (it restarted with a new
- *  token): `main.tsx` swaps the app for the page that says where to get the
- *  new link, since every request from here on would be refused. */
-export const UNAUTHORIZED_EVENT = 'atomcode:unauthorized';
-
 /** A sign-in in progress: the page to finish it on, and whether the browser
  *  let us open it. */
 export interface PendingLogin {
@@ -115,10 +110,10 @@ export function useAuth() {
   useEffect(() => {
     let active = true;
     const refreshWhileMounted = () => {
-      if (active) void refresh(() => active);
+      if (active && !(relayPage && document.hidden)) void refresh(() => active);
     };
     refreshWhileMounted();
-    const interval = window.setInterval(refreshWhileMounted, 2_000);
+    const interval = window.setInterval(refreshWhileMounted, relayPage ? 15_000 : 2_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refreshWhileMounted();
     };

@@ -8,6 +8,7 @@ import { useSettings } from '../settings';
 
 const W = 420;
 const H = 84;
+type Side = 'left' | 'right';
 const PLAY_MS = 2400;
 const RED = '#d9252b';
 const RED_DARK = '#a5121a';
@@ -32,7 +33,7 @@ function line(g: Ctx, x0: number, y0: number, x1: number, y1: number) {
   g.stroke();
 }
 
-function fireworks(g: Ctx, ms: number) {
+function fireworks(g: Ctx, ms: number, side?: Side) {
   const bursts = [
     [44, 50, 22],
     [124, 34, 28],
@@ -42,6 +43,8 @@ function fireworks(g: Ctx, ms: number) {
   ];
   g.lineCap = 'round';
   bursts.forEach(([cx, cy, reach], i) => {
+    // The compact greeting takes the centre burst's place.
+    if (side === 'left' && i >= 2 || side === 'right' && i <= 2) return;
     const since = ms - i * 300;
     if (since < 0) return;
     g.strokeStyle = g.fillStyle = SPARKS[i % SPARKS.length];
@@ -157,20 +160,22 @@ function lanterns(g: Ctx, ms: number, word: string) {
 }
 
 // `word` is blank where the language does not imply a Chinese font on the machine.
-function Picture({ season, word }: { season: Season; word: string }) {
+function Picture({ season, word, side }: { season: Season; word: string; side?: Side }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
     const g = canvas?.getContext('2d');
     if (!canvas || !g) return;
     const scale = Math.max(2, window.devicePixelRatio || 1);
-    canvas.width = W * scale;
+    const width = side ? 168 : W;
+    canvas.width = width * scale;
     canvas.height = H * scale;
     const paint = (ms: number) => {
       g.setTransform(scale, 0, 0, scale, 0, 0);
-      g.clearRect(0, 0, W, H);
+      g.clearRect(0, 0, width, H);
+      if (side === 'right') g.translate(width - W, 0);
       if (season === 'spring') lanterns(g, ms, word);
-      else fireworks(g, ms);
+      else fireworks(g, ms, side);
     };
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       paint(PLAY_MS);
@@ -184,21 +189,24 @@ function Picture({ season, word }: { season: Season; word: string }) {
       if (ms < PLAY_MS) frame = requestAnimationFrame(step);
     });
     return () => cancelAnimationFrame(frame);
-  }, [season, word]);
-  return <canvas ref={ref} class="landing-festive-art" aria-hidden="true" />;
+  }, [season, word, side]);
+  return <canvas ref={ref} class="landing-festive-art" data-side={side} aria-hidden="true" />;
 }
 
-export function FestiveBanner() {
+export function FestiveBanner({ compact = false }: { compact?: boolean }) {
   const { festive, lang, t } = useSettings();
   const [preview] = useState(() => previewSeason(location.search));
   const [today] = useState(() => seasonOn(new Date()));
   // One asked for by name is shown whatever the date and the setting say.
   const season = preview ?? (festive ? today : null);
   if (!season) return null;
+  const split = compact && season === 'newyear';
+  const word = lang === 'zh' ? '福' : '';
   return (
-    <div class="landing-festive">
-      <Picture season={season} word={lang === 'zh' ? '福' : ''} />
-      <span>{t(season === 'spring' ? 'festive.spring' : 'festive.newyear')}</span>
+    <div class={compact ? 'landing-festive festive-compact' : 'landing-festive'} data-preview={preview ?? undefined}>
+      <Picture season={season} word={word} side={split ? 'left' : undefined} />
+      <span>{t(split ? 'festive.newyearCompact' : season === 'spring' ? 'festive.spring' : 'festive.newyear')}</span>
+      {split && <Picture season={season} word={word} side="right" />}
     </div>
   );
 }

@@ -973,7 +973,14 @@ fn exec_status(
         .as_ref()
         .map(|c| c.network.proxy.summary())
         .unwrap_or_else(|| "follow_system".to_string());
-    let proxy_line = format!("  Proxy:  {}\n", proxy_summary);
+    let mut proxy_line = format!("  Proxy:  {}\n", proxy_summary);
+    if let Some(mode) = config
+        .as_ref()
+        .map(|c| c.network.model_proxy.mode())
+        .filter(|mode| *mode != atomcode_config::proxy::ModelProxyMode::Inherit)
+    {
+        proxy_line.push_str(&format!("  Model proxy:  {}\n", mode.as_str()));
+    }
 
     let text = assemble_status(
         &render_login_line_from_stored_auth(),

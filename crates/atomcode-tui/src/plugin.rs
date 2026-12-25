@@ -2645,6 +2645,7 @@ impl UserInterface for Tui {
 
         // A picture already on the clipboard when the screen comes up is as
         // much news as one that arrives later.
+        let mac_clipboard = self.surface.caps().paste_image == crate::caps::PasteImage::Mac;
         self.look_at_clipboard(true);
         let mut terminal_input_error = None;
         let mut quit = false;
@@ -2805,6 +2806,10 @@ impl UserInterface for Tui {
                         let opened = self
                             .host
                             .open_conversation(crate::block::Coord::default(), &open);
+                        if opened && season.is_some() {
+                            let mut m = self.host.moment.write().expect("moment poisoned");
+                            m.welcome_since = Some(m.now);
+                        }
                         if opened && setup_view.is_some() {
                             setup_opening = Some(open);
                         }
@@ -2915,17 +2920,29 @@ impl UserInterface for Tui {
                 let left = until.saturating_duration_since(now);
                 timer = Some(timer.map_or(left, |t| t.min(left)));
             }
-            {
+            let clipboard_due = {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
                     timer = Some(timer.map_or(left, |every| every.min(left)));
                 }
-                if let Some(left) = m
+                let panel = m
                     .festive_since
-                    .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)))
-                {
+                    .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)));
+                for left in [m.next_welcome_frame(), panel].into_iter().flatten() {
                     timer = Some(timer.map_or(left, |every| every.min(left)));
                 }
+                // Terminal.app and iTerm2 can keep focus throughout a screenshot
+                // and send nothing on Cmd+V. Check metadata on the existing
+                // loop, which wakes both on idle ticks and on streaming output.
+                mac_clipboard
+                    && composer_on_screen
+                    && self.focused.load(Ordering::SeqCst)
+                    && m.secret.is_none()
+                    && m.clip.due(now.into_std())
+                    && !self.surface.showing_transcript()
+            };
+            if clipboard_due {
+                self.look_at_clipboard(false);
             }
             if self.host.mcp_needs_poll() {
                 let every = std::time::Duration::from_secs(1);
@@ -3016,11 +3033,7 @@ impl UserInterface for Tui {
             if matches!(&woke, Wake::Tick | Wake::Input(Input::Key(_))) {
                 self.surface.heal_mouse();
             }
-            // A look at the clipboard, at the two moments a picture is worth
-            // offering: coming back to the terminal (from taking a screenshot,
-            // most often) — at once — and typing, spaced. Not on a timer: a look
-            // copies the picture's pixels, and a screen left open overnight has
-            // no one to offer anything to.
+            // A focus change bypasses the usual interval on all platforms.
             match &woke {
                 Wake::Input(Input::Focus(true)) => self.look_at_clipboard(true),
                 Wake::Input(Input::Key(_)) => self.look_at_clipboard(false),
@@ -6535,13 +6548,13 @@ impl Tui {
     ///
     /// `now` skips the spacing: coming back to the terminal is the moment, and
     /// waiting out the rest of a spacing would miss it. The read happens on a
-    /// blocking thread — it copies the picture's pixels out — and the loop is
+    /// blocking thread (on some platforms it copies pixels) and the loop is
     /// woken only when the offer actually appears or goes.
     fn look_at_clipboard(&self, now: bool) {
         let ticket = {
             let mut m = self.host.moment.write().expect("moment poisoned");
-            let at = std::time::Instant::now();
-            if !now && !m.clip.due(at) {
+            let at = tokio::time::Instant::now().into_std();
+            if m.secret.is_some() || (!now && !m.clip.due(at)) {
                 return;
             }
             m.clip.looking(at)
@@ -6558,12 +6571,12 @@ impl Tui {
             // Nobody answered, which is not "the clipboard is empty": recording
             // it as empty would forget the picture already seen and offer it
             // again as new once the clipboard answers.
-            if mark.is_none() && surface.clipboard_unresponsive() {
+            if mark.is_none() && surface.clipboard_mark_unavailable() {
                 return;
             }
             let showing = {
                 let mut m = host.moment.write().expect("moment poisoned");
-                let at = std::time::Instant::now();
+                let at = tokio::time::Instant::now().into_std();
                 m.clip.found(mark, at, ticket);
                 let showing = m.clip.showing(at);
                 let changed = m.clipboard_hint != showing;
@@ -6583,7 +6596,7 @@ impl Tui {
             // own look put its own timer in.
             tokio::time::sleep(crate::clip_hint::SHOWN_FOR).await;
             let mut m = host.moment.write().expect("moment poisoned");
-            if m.clipboard_hint && !m.clip.showing(std::time::Instant::now()) {
+            if m.clipboard_hint && !m.clip.showing(tokio::time::Instant::now().into_std()) {
                 m.clipboard_hint = false;
                 if let Some(wake) = &wake {
                     let _ = wake.send(Wake::Fact);
@@ -10499,14 +10512,9 @@ impl Tui {
                 // WeChat/iTerm2 save the clipboard image to a temp file and paste
                 // its path, and Finder drag/copy types the path (or a `file://`
                 // URL). Load the bytes now and drop in an `[Image #N]` marker
-                // instead of leaving the raw path in the composer (the reported
-                // "全部展示成路径"). And Cmd+V — swallowed by the terminal, so it
-                // never reaches the `AttachImage` key Ctrl+V is bound to — arrives
-                // here as a paste whose text is not a path; `image_for_paste` then
-                // recovers the picture straight from the clipboard, so Cmd+V
-                // attaches a screenshot the same as Ctrl+V. Reading at paste time
-                // keeps the attachment self-contained. Anything that is neither a
-                // path nor a clipboard image falls through to the text path.
+                // instead of leaving the raw path in the composer. A blank paste
+                // can recover a clipboard image. A terminal that sends nothing
+                // for Cmd+V never enters this branch.
                 if let Some(image) = crate::attach::image_for_paste(&text, self.surface.as_ref()) {
                     // Only a conversation with no model at all has nowhere to put a
                     // picture; a text-only model has the runtime caption it (a
@@ -10515,16 +10523,8 @@ impl Tui {
                         self.say_refused(&reason);
                         return false;
                     }
-                    // The clipboard road is the empty-text case; a pasted *path*
-                    // leaves the clipboard's own picture where it was, the same
-                    // split `/paste <file>` makes. This is the door most people
-                    // use (`Cmd+V` is swallowed by the terminal and never reaches
-                    // the `AttachImage` key), and it is not a keystroke, so no look
-                    // runs while it arrives: without these lines the next
-                    // keystroke's look read the picture just pasted as a new one
-                    // and offered it back. The fingerprint is what lets that look
-                    // recognize it — taken before the moment is locked, because it
-                    // copies the picture's pixels out.
+                    // Only a clipboard paste answers the hint. Read the mark
+                    // outside the lock so a later look recognizes this image.
                     let off_the_clipboard = text.trim().is_empty();
                     let mark = if off_the_clipboard {
                         self.surface.clipboard_image_mark()
@@ -19031,7 +19031,13 @@ mod paste_habit_tests {
 
     #[test]
     fn password_paste_gestures_never_edit_the_composer_or_attach_images() {
-        for gesture in ["middle", "menu", "ctrl-v"] {
+        for gesture in [
+            "middle",
+            "menu",
+            "ctrl-v",
+            #[cfg(target_os = "macos")]
+            "cmd-v",
+        ] {
             let (host, tui) = screen();
             tui.keys.add(&crate::keymap::Default_).unwrap();
             host.moment.write().unwrap().input = "keep draft".into();
@@ -19045,6 +19051,9 @@ mod paste_habit_tests {
                 }
                 "menu" => {
                     tui.run_menu_item("paste", &tui.client);
+                }
+                "cmd-v" => {
+                    tui.run_secret_key(crate::keymap::parse_chord("cmd+v").unwrap(), &tui.client)
                 }
                 _ => tui.run_secret_key(crate::surface::KeyPress::ctrl('v'), &tui.client),
             }

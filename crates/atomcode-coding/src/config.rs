@@ -656,7 +656,9 @@ pub fn describe_config_file_for(
          and the model; the IDE never holds a key. See docs/cue-inline-completion.md.\n\
          - `keep_interrupted_context` (keep a cancelled turn's partial work; default \
          true), `language` (`en` | `zh_CN`), `[network]` `upstream_retry_max_attempts`, \
-         and `[datalog]` `enabled` / `dir`.\n\
+         `[network.model_proxy]` (a proxy for model requests alone: `mode` = `inherit` (default) | \
+         `follow_system` | `default_proxy` | `no_proxy`, `all` = its address; absent = same as \
+         `[network.proxy]`), and `[datalog]` `enabled` / `dir`.\n\
          Sections not listed here are read by the front end, not by this runtime. \
          `describe_self` with `aspect: settings` lists the settings that are safe to \
          edit and when each takes effect.",

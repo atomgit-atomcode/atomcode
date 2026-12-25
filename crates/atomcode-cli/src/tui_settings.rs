@@ -114,7 +114,15 @@ impl ConfigSettings {
                     // panel in Chinese.
                     label: spec.label().to_string(),
                     value: spec.value(&config),
-                    kind: kind_of(spec.kind),
+                    kind: match spec.kind {
+                        atomcode_config::settings::SettingKind::Choice(_) => SettingKind::Choice(
+                            spec.choices(&config)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                        ),
+                        kind => kind_of(kind),
+                    },
                     applies: applies_of(spec.apply),
                 })
                 .chain(
@@ -307,6 +315,7 @@ impl Settings for ConfigSettings {
         if id == "language" {
             apply_language(value);
         }
+        apply_network(&self.path, id)?;
         Ok(self.read())
     }
 
@@ -354,6 +363,7 @@ impl Settings for ConfigSettings {
             // that answer is "ask the environment".
             apply_language("auto");
         }
+        apply_network(&self.path, id)?;
         Ok(self.read())
     }
 }
@@ -376,6 +386,26 @@ pub fn apply_language(value: &str) {
         .then(|| value.parse::<atomcode_config::locale::Locale>().ok())
         .flatten();
     atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(None, wanted));
+}
+
+/// Put a saved proxy setting to use in this process.
+///
+/// Shared by the two writers for the reason [`apply_language`] is. The network
+/// proxy still needs the reload its row asks for, because live clients keep the
+/// route they were built with; the model proxy is read again on every request.
+pub fn apply_network(path: &std::path::Path, id: &str) -> Result<(), String> {
+    use atomcode_config::proxy;
+    if !id.starts_with("network.") {
+        return Ok(());
+    }
+    let network = atomcode_config::Config::load(path)
+        .map_err(|error| format!("{error:#}"))?
+        .network;
+    if id.starts_with("network.proxy.") {
+        proxy::apply_process_proxy_config(&network.proxy);
+    }
+    proxy::set_model_proxy(&network.model_proxy);
+    Ok(())
 }
 
 /// The catalog's kind, as the gesture that edits it.
@@ -688,6 +718,48 @@ supports_vision = false
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    #[serial_test::serial(model_proxy)]
+    fn the_model_proxy_is_set_from_the_panel_and_used_at_once() {
+        use atomcode_config::proxy::{model_proxy, set_model_proxy, ModelProxyMode};
+        const MODE: &str = "network.model_proxy.mode";
+        const ADDRESS: &str = "network.model_proxy.all";
+        let path = scratch("model-proxy");
+        std::fs::write(&path, "[network.proxy]\nmode = 'no_proxy'\n").unwrap();
+        let port = ConfigSettings::new(path.clone());
+        let row = |view: SettingsView, id: &str| {
+            let row = view.rows().iter().find(|row| row.id == id).unwrap().clone();
+            let offered = match row.kind {
+                SettingKind::Choice(values) => values,
+                _ => Vec::new(),
+            };
+            (row.value, offered)
+        };
+        // Nothing to pin yet, so stepping through the choices never gets stuck.
+        assert_eq!(
+            row(port.rows(), MODE),
+            (
+                "inherit".into(),
+                vec!["inherit".into(), "follow_system".into(), "no_proxy".into()]
+            )
+        );
+        let view = port.set(ADDRESS, "me:secret@10.0.0.2:7890").unwrap();
+        assert_eq!(row(view.clone(), ADDRESS).0, "http://***@10.0.0.2:7890");
+        let (mode, offered) = row(view, MODE);
+        assert_eq!(mode, "default_proxy");
+        assert!(offered.contains(&"default_proxy".to_string()));
+        assert_eq!(model_proxy().mode(), ModelProxyMode::DefaultProxy);
+        let config = atomcode_config::Config::load(&path).unwrap();
+        assert_eq!(config.network.proxy.mode.as_str(), "no_proxy");
+
+        assert!(port.set(ADDRESS, "socks5://10.0.0.2:7890").is_err());
+        assert_eq!(model_proxy().mode(), ModelProxyMode::DefaultProxy);
+        port.reset(ADDRESS).unwrap();
+        assert_eq!(model_proxy().mode(), ModelProxyMode::Inherit);
+        set_model_proxy(&Default::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

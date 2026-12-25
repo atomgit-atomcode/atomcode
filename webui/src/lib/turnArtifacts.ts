@@ -7,7 +7,11 @@ export interface TurnFile {
   binary: boolean;
 }
 
-export type TurnFiles = { status: 'measured'; files: TurnFile[] } | { status: 'unavailable' };
+export type TurnFiles =
+  | { status: 'measured'; files: TurnFile[] }
+  /** Measured, but too many files to list: only the totals were recorded. */
+  | { status: 'summarized'; count: number; additions: number; deletions: number; binary: number }
+  | { status: 'unavailable' };
 
 export interface TurnArtifact {
   measured?: TurnFile;
@@ -200,6 +204,6 @@ export function filesByAssistantIndex(messages: ArtifactMessage[], turns: Record
 export function recordedArtifacts(files: TurnFiles | undefined, legacy: TurnArtifact[]): TurnArtifact[] {
   // Keep successful tool links in non-Git workspaces. Only a measured
   // empty diff can tell us there was no net change.
-  if (!files || files.status === 'unavailable') return legacy;
+  if (files?.status !== 'measured') return legacy;
   return files.files.map(measured => ({ path: measured.path, label: basename(measured.path), measured }));
 }

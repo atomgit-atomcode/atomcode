@@ -47,6 +47,9 @@ pub(crate) struct SessionMount {
     pub commands: Arc<dyn crate::runtime::RuntimeCommands>,
     pub resume: bool,
     pub cwd: std::path::PathBuf,
+    /// Mount without waiting for the sidecar, so a person's screen comes up
+    /// first. Steps and tool calls still wait for the start to settle.
+    pub background_start: bool,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +241,7 @@ impl Plugin for DshHost {
             self.0
                 .as_ref()
                 .and_then(|mount| drive::Drive::bind(ctx, mount, config)),
+            self.0.as_ref().is_some_and(|mount| mount.background_start),
         )
         .await
     }

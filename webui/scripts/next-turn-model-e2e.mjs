@@ -15,6 +15,7 @@ const server=createServer(async(req,res)=>{
  const path=new URL(req.url,'http://localhost').pathname;
  const json=value=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
  const body=async()=>{let b='';for await(const chunk of req)b+=chunk;return JSON.parse(b||'{}');};
+ if (path === '/live/switch_session') return json({ok:true,session_id:meta.id});
  if(path==='/live'){
   res.writeHead(200,{'Content-Type':'text/event-stream'});clients.add(res);req.on('close',()=>clients.delete(res));
   for(const event of [

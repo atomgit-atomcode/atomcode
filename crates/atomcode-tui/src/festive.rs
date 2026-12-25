@@ -64,7 +64,7 @@ pub fn season_at(unix_ms: u64) -> Option<Season> {
     season_on((at.year(), at.month(), at.day()))
 }
 
-/// How long the opening animation runs. It plays once and then stands still.
+/// A single pass. Settings play it once, the welcome allows a few repeats.
 const PLAY_MS: u64 = 2_400;
 const FRAME_MS: u64 = 100;
 
@@ -72,6 +72,37 @@ const FRAME_MS: u64 = 100;
 /// over, so a page left open asks for no timer.
 pub fn next_frame(elapsed: u64) -> Option<std::time::Duration> {
     (elapsed < PLAY_MS).then(|| std::time::Duration::from_millis(FRAME_MS))
+}
+
+// Keep the settled frame between passes. Only the lanterns need a dimming
+// interval before the next pass. Never schedule a fourth pass or a final fade.
+const WELCOME_ROUNDS: u64 = 3;
+const DIM_MS: u64 = 1_000;
+const CYCLE_MS: u64 = PLAY_MS + 1_000 + DIM_MS;
+const WELCOME_END_MS: u64 = (WELCOME_ROUNDS - 1) * CYCLE_MS + PLAY_MS;
+
+/// Drawing and wakeups use the same clock, so a late frame skips missed work.
+pub fn welcome_frame(season: Season, elapsed: u64) -> (u64, Option<std::time::Duration>) {
+    if elapsed >= WELCOME_END_MS {
+        return (PLAY_MS, None);
+    }
+    let phase = elapsed % CYCLE_MS;
+    if phase < PLAY_MS {
+        return (phase, next_frame(phase));
+    }
+    let remaining = CYCLE_MS - phase;
+    let dim = if season == Season::Spring { DIM_MS } else { 0 };
+    if remaining > dim {
+        return (
+            PLAY_MS,
+            Some(std::time::Duration::from_millis(remaining - dim)),
+        );
+    }
+    // Reverse the stagger so the lanterns go dark one by one.
+    (
+        remaining * PLAY_MS / DIM_MS,
+        Some(std::time::Duration::from_millis(FRAME_MS)),
+    )
 }
 
 /// What the terminal can draw, as far as the decoration cares.
@@ -481,7 +512,25 @@ mod tests {
     }
 
     #[test]
-    fn it_plays_once_and_then_asks_for_no_timer() {
+    fn welcome_plays_three_times_then_releases_its_timer() {
+        for season in [Season::NewYear, Season::Spring] {
+            for start in [0, CYCLE_MS, 2 * CYCLE_MS] {
+                assert_eq!(welcome_frame(season, start), (0, next_frame(0)));
+                assert_eq!(welcome_frame(season, start + 600).0, 600);
+            }
+            let (held, pause) = welcome_frame(season, PLAY_MS);
+            assert_eq!(held, PLAY_MS);
+            assert!(pause.unwrap().as_millis() >= 1000);
+            for elapsed in [WELCOME_END_MS, 3 * CYCLE_MS, u64::MAX] {
+                assert_eq!(welcome_frame(season, elapsed), (PLAY_MS, None));
+            }
+        }
+        assert_eq!(welcome_frame(Season::Spring, CYCLE_MS - 500).0, PLAY_MS / 2);
+        assert_eq!(welcome_frame(Season::NewYear, CYCLE_MS - 500).0, PLAY_MS);
+    }
+
+    #[test]
+    fn settings_play_once_and_then_ask_for_no_timer() {
         let _locale = crate::i18n::test_lock();
         for season in [Season::NewYear, Season::Spring] {
             let done = rows(season, 100, FULL, None);

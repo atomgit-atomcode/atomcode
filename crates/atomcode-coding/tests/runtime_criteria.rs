@@ -17,7 +17,7 @@ mod non_temp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use atomcode_capabilities::session::SessionManager;
+use atomcode_capabilities::session::{events::storage_id, SessionManager};
 use atomcode_coding::{
     CodingAgentConfig, CodingProviderFactory, CodingRuntime, CodingRuntimeEvent,
     CodingRuntimeStart, PrepareOptions, ProviderBuildError, RewindScope, RuntimeMode, SessionMode,
@@ -5687,7 +5687,7 @@ async fn a_member_with_an_occupied_log_is_rejected_before_it_can_run() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let member = format!("{id}~mapper");
+    let member = storage_id(&format!("{id}/mapper"));
     let lease = store.acquire_lease(&member).unwrap();
     turn(&mut runtime, "delegate a second").await;
     assert!(
@@ -5721,7 +5721,24 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let original = format!("{id}~mapper");
+    // A real lead already owns the old spelling. It must neither block the
+    // first delegation nor be mistaken for the stopped member on the second.
+    let literal = format!("{id}~mapper");
+    let literal_lease = store.acquire_lease(&literal).unwrap();
+    let mut meta = atomcode_capabilities::session::SessionMeta::new(
+        &literal,
+        project.display().to_string(),
+        0,
+    );
+    meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+    store
+        .create_event_session(
+            &literal_lease,
+            &atomcode_kernel::session::SessionHeader::new(&literal),
+            &meta,
+        )
+        .unwrap();
+    let original = storage_id(&format!("{id}/mapper"));
     turn(&mut runtime, "delegate a second").await;
     stored_until(&store, &original, "first member finished", |events| {
         turns_ended(events) >= 1
@@ -5742,6 +5759,7 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
     stored_until(&store, &id, "rejected reuse of a stopped member name", |events| events.iter().any(|e|
         matches!(&e.event, atomcode_kernel::session::SessionEvent::ToolResultLogged { is_error: true, content, .. } if content.contains("choose another")))).await;
     assert_eq!(store.load_events(&original).unwrap(), old_events);
+    assert!(store.load_events(&literal).unwrap().is_empty());
     assert_eq!(store.children(&id).len(), 1);
     assert!(!in_use(&store, &original));
     runtime.handle.shutdown().await.unwrap();
@@ -5769,8 +5787,8 @@ async fn a_team_is_kept_and_comes_back_with_its_lead() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let scout = format!("{id}~scout");
-    let mapper = format!("{id}~mapper");
+    let scout = storage_id(&format!("{id}/scout"));
+    let mapper = storage_id(&format!("{id}/mapper"));
     // A member's report wakes the lead for a turn of its own, so what each
     // step did is read from the store rather than from which turn finished.
     turn(&mut runtime, "delegate a team").await;
@@ -8361,16 +8379,24 @@ async fn skill_images_share_one_user_turn_and_use_normal_vision_preprocessing() 
                 )
                 .await
                 .unwrap();
+            let mut displayed = Vec::new();
             loop {
                 let event =
                     tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                if matches!(event.event, CodingRuntimeEvent::TurnFinished(_)) {
-                    break;
+                match event.event {
+                    CodingRuntimeEvent::TurnInput(input) => displayed.push(input),
+                    CodingRuntimeEvent::TurnFinished(_) => break,
+                    _ => {}
                 }
             }
+            assert_eq!(displayed.len(), 1);
+            assert!(displayed[0].text.contains("picture-probe"));
+            assert!(!displayed[0].text.contains("VISION_DESCRIPTION_PROBE"));
+            assert!(!displayed[0].text.contains("SKILL_CONTEXT_PROBE"));
+            assert_eq!(displayed[0].images.len(), 1);
             let request = recorder.last_turn_request();
             let user = request
                 .iter()
@@ -9430,6 +9456,101 @@ async fn unavailable_dsh_does_not_prevent_native_start_or_model_requests() {
         }
         runtime.handle.shutdown().await.unwrap();
     }
+}
+
+/// A terminal's screen does not wait for the sidecar, and nothing the sidecar
+/// may govern gets ahead of it: a tool call made outside any step waits, and so
+/// does the first model request, which then carries the plugin's tool.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_terminal_starts_before_dsh_is_ready_and_its_first_step_waits_for_it() {
+    use atomcode_harness::seams::{ToolDispatchSvc, ToolsSvc};
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let front = atomcode_coding::front_end::FrontEnd::new();
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.prepare.front_end = Some(front.clone());
+    // The handshake is held, so a start that waited for it would take the
+    // host's ten-second limit and then come up without the plugin's tool.
+    let mut runtime = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        CodingRuntime::start(config),
+    )
+    .await
+    .expect("the screen must not wait for the sidecar")
+    .unwrap();
+
+    let app = front.app().unwrap();
+    let dispatch = app.service::<ToolDispatchSvc>().unwrap();
+    let read = app.service::<ToolsSvc>().unwrap().get("read_file").unwrap();
+    assert!(dispatch.applies(&read), "its policies are not known yet");
+    let call = atomcode_kernel::tool::ToolCall {
+        id: "outside-a-step".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    };
+    let mut outside = tokio::spawn({
+        let (dispatch, read) = (dispatch.clone(), read.clone());
+        async move { dispatch.prepare(&call, &read).await }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut outside)
+            .await
+            .is_err(),
+        "a call outside a step must wait for the sidecar"
+    );
+    assert!(recorder.requests.lock().unwrap().is_empty());
+
+    std::fs::write(root.join("release"), "").unwrap();
+    assert!(outside.await.unwrap().unwrap().is_none());
+    assert!(!dispatch.applies(&read), "settled: nothing governs it");
+    turn(&mut runtime, "hello").await;
+    assert!(
+        recorder.tools.lock().unwrap()[0]
+            .iter()
+            .any(|name| name == "dsh_probe"),
+        "the first request must carry the plugin's tool"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Without a screen to bring up, the start still includes the sidecar: a caller
+/// may list or run a plugin's tools the moment it returns.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_start_without_a_terminal_returns_with_dsh_ready() {
+    let env = env();
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mjs"),
+        include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+    )
+    .unwrap();
+    std::fs::write(root.join("mode"), "late").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let started = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh));
+    tokio::pin!(started);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1500), &mut started)
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join("release"), "").unwrap();
+    let runtime = started.await.unwrap();
+    runtime.handle.shutdown().await.unwrap();
 }
 
 /// Hold the installer's OS lock from another process through a complete
@@ -10710,8 +10831,8 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
         .await
         .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
-    let scout = format!("{lead}~scout");
-    let mapper = format!("{lead}~mapper");
+    let scout = storage_id(&format!("{lead}/scout"));
+    let mapper = storage_id(&format!("{lead}/mapper"));
     use atomcode_kernel::session::SessionEvent;
     let count = |events: &[atomcode_kernel::session::LoggedEvent], kind: &str| {
         events.iter().filter(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,..} if event_type==kind)).count()
@@ -10746,7 +10867,7 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
             assert_eq!(command.run(agent, "").await.unwrap(), session);
             assert_eq!(
                 count(
-                    &manager.load_events(&format!("{lead}~{name}")).unwrap(),
+                    &manager.load_events(&storage_id(&session)).unwrap(),
                     "command/done"
                 ),
                 1
@@ -10825,7 +10946,7 @@ async fn dsh_member_followups_have_separate_approval_and_turn_terminals() {
     .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
     let session = format!("{lead}/scout");
-    let disk = format!("{lead}~scout");
+    let disk = storage_id(&session);
     runtime
         .handle
         .submit("delegate a team".into())

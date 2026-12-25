@@ -271,20 +271,12 @@ pub enum Action {
     ToggleFolds(Vec<&'static str>),
     /// Paste arrived as one event rather than N keystrokes.
     Paste(String),
-    /// Take whatever image the clipboard holds and attach it to what is being
-    /// typed. A no-op when there is none — the key is also how a person finds
-    /// out that there is none.
+    /// Paste from a forwarded key. The composer prefers a clipboard image
+    /// and falls back to text. Password fields accept only text.
     AttachImage,
     /// `/paste`: put what is in the clipboard — or in the named file — into the
     /// composer, **as whatever it is**: a picture attaches, anything else goes
     /// in as text.
-    ///
-    /// One action over both sources because `/paste` is one thing a person
-    /// means ("put that in here") and the source is its argument. And not
-    /// [`Action::AttachImage`] with a fallback, because `Ctrl+V` must never
-    /// paste text: on a terminal with no bracketed paste that chord arrives as
-    /// a literal `\x16`, and the terminal's own paste is already the way text
-    /// gets in.
     ///
     /// A file is named by the path the command already placed (`~` expanded,
     /// a relative one under the session's working directory) — the handler
@@ -606,7 +598,11 @@ impl Keys {
         let newline = self.newline.read().expect("keys poisoned");
         let mut out: Vec<_> = map
             .iter()
-            .filter(|(_, (_, action))| newline.is_none() || *action != Action::Newline)
+            .filter(|(key, (_, action))| {
+                newline
+                    .as_ref()
+                    .is_none_or(|keys| *action != Action::Newline && !keys.contains(key))
+            })
             .map(|(key, (_, action))| (format!("{key:?}"), format!("{action:?}")))
             .collect();
         if let Some(keys) = newline.as_ref() {
@@ -620,12 +616,23 @@ impl Keys {
     }
 }
 
-/// Whether a custom newline may take this chord over. The word chords have
-/// spares, and arrived after people could already have chosen one of them.
+#[cfg(target_os = "macos")]
+const CMD_V: KeyPress = KeyPress::new(
+    Key::Char('v'),
+    Mods {
+        cmd: true,
+        ..Mods::NONE
+    },
+);
+
+/// Preserve newline shortcuts chosen before these extra default bindings
+/// were added. The original shortcuts for those actions stay reserved.
 fn yields_to_newline(press: KeyPress, action: &Action) -> bool {
     match action {
         Action::Newline | Action::CaretWordLeft | Action::CaretWordRight => true,
         Action::DeleteWord => press.key == Key::Backspace,
+        #[cfg(target_os = "macos")]
+        Action::AttachImage => press == CMD_V,
         _ => false,
     }
 }
@@ -774,6 +781,10 @@ impl Keymap for Default_ {
             // vanishes. Ctrl+Shift+V stays unbound, so a terminal's own
             // "paste as plain text" still gets through.
             (KeyPress::ctrl('v'), Action::AttachImage),
+            // Some Mac terminals forward Cmd+V as a key. Terminals that
+            // handle it themselves may send a paste event or nothing at all.
+            #[cfg(target_os = "macos")]
+            (CMD_V, Action::AttachImage),
             (
                 KeyPress::new(
                     Key::Char('v'),
@@ -878,14 +889,21 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_newline_takes_over_a_word_chord_but_not_ctrl_w() {
-        for chord in ["alt+b", "alt+f", "ctrl+left", "alt+backspace"] {
+    fn a_custom_newline_can_keep_a_later_default_shortcut() {
+        for chord in ["alt+b", "alt+f", "ctrl+left", "alt+backspace", "cmd+v"] {
             let press = parse_chord(chord).unwrap();
             let custom = parse_newline_bindings(chord).unwrap();
             let keys = Keys::new();
             keys.add(&Default_).unwrap();
             keys.set_newline_bindings(custom.clone()).unwrap();
             assert_eq!(keys.resolve(press), Some(Action::Newline), "{chord}");
+            let described = keys.describe();
+            let active: Vec<_> = described
+                .iter()
+                .filter(|(key, _)| key == &format!("{press:?}"))
+                .map(|(_, action)| action.as_str())
+                .collect();
+            assert_eq!(active, ["Newline"], "{chord}");
             // The setting read before the bindings mount answers the same.
             let keys = Keys::new();
             keys.set_newline_bindings(custom).unwrap();
@@ -893,6 +911,8 @@ mod tests {
             assert_eq!(keys.resolve(press), Some(Action::Newline), "{chord}");
         }
         assert!(validate_newline_bindings("ctrl+w").is_err());
+        assert!(validate_newline_bindings("ctrl+v").is_err());
+        assert!(validate_newline_bindings("ctrl+alt+v").is_err());
     }
 
     #[test]
@@ -1133,6 +1153,25 @@ mod tests {
             Some(Action::DeleteForward),
             "^? is what they send for Delete"
         );
+    }
+
+    #[test]
+    fn paste_keeps_control_shortcuts_and_accepts_forwarded_cmd_v_on_macos() {
+        let keys = Keys::new();
+        keys.add(&Default_).unwrap();
+        for chord in ["ctrl+v", "ctrl+alt+v"] {
+            assert_eq!(
+                keys.resolve(parse_chord(chord).unwrap()),
+                Some(Action::AttachImage),
+                "{chord}"
+            );
+        }
+        assert_eq!(
+            keys.resolve(parse_chord("cmd+v").unwrap()),
+            cfg!(target_os = "macos").then_some(Action::AttachImage)
+        );
+        assert_eq!(keys.resolve(parse_chord("ctrl+shift+v").unwrap()), None);
+        assert_eq!(keys.resolve(KeyPress::ch('v')), Some(Action::Insert('v')));
     }
 
     #[test]

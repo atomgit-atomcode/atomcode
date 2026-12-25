@@ -22,6 +22,7 @@ const server = createServer(async (req,res) => {
     let body='';for await(const chunk of req) body+=chunk;
     const {session_id:id} = JSON.parse(body);switches++;
     if(id === target.id) {
+      if(mode === 'busy') return json({ok:false,active_turn:true,error:'session switch rejected: ActiveTurn'});
       if(mode === 'busy-late') {
         current=target.id;
         for(const client of clients) client.write(`data: ${JSON.stringify({type:'session_switched',session_id:target.id})}\n\n`);
@@ -59,7 +60,7 @@ const server = createServer(async (req,res) => {
 await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
 const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 try {
-  for(const width of [1200,390]) for(const scenario of ['reject','fork','http','busy-late']) {
+  for(const width of [1200,390]) for(const scenario of ['reject','fork','http','busy','busy-late']) {
     mode=scenario;current=original.id;
     const page=await browser.newPage({viewport:{width,height:900}});
     await page.addInitScript(() => {localStorage.setItem('atomcode.sidebar.view.v1','flat');localStorage.setItem('atomcode.lang','en');});
@@ -77,6 +78,23 @@ try {
       await page.close();continue;
     }
     await notice.waitFor();
+    if(scenario === 'busy') {
+      const retry=notice.getByRole('button',{name:'Retry switch',exact:true});
+      const dismiss=notice.getByRole('button',{name:'Dismiss',exact:true});
+      await retry.waitFor();
+      await notice.getByText('Couldn’t switch sessions. You’re still in “Original session”.',{exact:true}).waitFor({timeout:10000});
+      const column=await page.locator('.session-chat-column').boundingBox();
+      const banner=await notice.boundingBox();
+      const action=await retry.boundingBox(), close=await dismiss.boundingBox();
+      assert(Math.abs(banner.x+banner.width/2-column.x-column.width/2)<1,'notice centered in the chat column');
+      assert(banner.y>=column.y && banner.y-column.y<16,'notice at the top');
+      assert(action.x+action.width<close.x && close.width>=32,'separate action targets');
+      assert(close.x+close.width<=column.x+column.width,'dismiss stays inside chat');
+      await dismiss.click();
+      await notice.waitFor({state:'detached'});
+      assert.equal(current,original.id);
+      await page.close();continue;
+    }
     if(scenario === 'fork') {
       await page.waitForFunction(() => document.querySelector('.session-switch-notice')?.textContent.includes('forked'));
       await page.getByText('Persisted answer',{exact:true}).waitFor();

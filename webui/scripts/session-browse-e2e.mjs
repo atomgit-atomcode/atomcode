@@ -60,7 +60,7 @@ const server = createServer(async (req, res) => {
     switches++;
     let body=''; for await(const chunk of req)body+=chunk;
     if(switchRejection && JSON.parse(body).session_id!==id) return json(switchRejection);
-    return json({ok:true});
+    return json({ok:true,moved_from:id});
   }
   if (path === '/projects/fixture/sessions/' + other.id && pagedBrowse && new URL(req.url,'http://localhost').searchParams.has('before')) {
     if (failOlder) {failOlder=false; res.statusCode=503; return json({error:'temporary history failure'});}
@@ -538,7 +538,14 @@ try {
     pagedBrowse=true; failOlder=true;
     const page=await browser.newPage({viewport:{width:1200,height:900}});
     await page.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.sidebar.view.v1','flat');});
-    await page.goto(base+'/?sync=1&session=context-summary');
+    // The composer can render before URL restoration opens the scoped stream.
+    await Promise.all([
+      page.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === '/live' && url.searchParams.get('session_id') === id && r.ok();
+      }),
+      page.goto(base+'/?sync=1&session=context-summary'),
+    ]);
     await page.locator('.message-input').waitFor();
     emit({type:'state',running:true});
     await page.locator('.session-running-mark').waitFor();
@@ -580,7 +587,7 @@ try {
     await page.getByText('The resource read boundary is ready.',{exact:false}).waitFor();
     switchRejection=refusal;
     await page.locator('.session-item-main').filter({hasText:other.name}).click();
-    await page.locator('.session-switch-notice').filter({hasText:'Session switch was deferred because the runtime is busy.'}).waitFor();
+    await page.locator('.session-switch-notice').filter({hasText:'Couldn’t switch sessions.'}).waitFor();
     assert.equal(await page.locator('.session-switch-notice').innerText().then(t=>t.includes('RuntimeRejected')),false);
     await page.waitForFunction(name=>document.querySelector('.session-item.active .session-item-name')?.textContent===name,meta.name);
     assert.equal(await page.locator('.session-item.active .session-item-name').innerText(),meta.name);

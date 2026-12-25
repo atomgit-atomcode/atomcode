@@ -22,6 +22,15 @@ pub struct RuntimeLiveView {
     policy: Option<SequencedRuntimeEvent>,
     turn: Option<SequencedRuntimeEvent>,
     provider_pending: Option<SequencedRuntimeEvent>,
+    /// The latest list of queued messages, while any is waiting.
+    queue: Option<SequencedRuntimeEvent>,
+    /// Queued messages not answered yet, by receipt: still in the list, or
+    /// steered out of it and not taken by the turn.
+    owed: BTreeMap<atomcode_kernel::event::CommandId, String>,
+    /// Queued messages the runtime handed back, oldest first. Kept because the
+    /// page that queued one may be looking at another session when it happens.
+    pub withdrawn: Vec<(atomcode_kernel::event::CommandId, String)>,
+    compacting: bool,
     /// The input that opened the turn currently running, if any.
     ///
     /// A browser can attach while a turn is already in flight — the person opens
@@ -53,7 +62,52 @@ fn sample_controller(
     }
 }
 
+/// How many handed-back messages are remembered for a page that is away.
+const WITHDRAWN_KEPT: usize = 50;
+
 impl RuntimeLiveView {
+    /// Work that stopping the runtime would cut short although no turn runs: a
+    /// goal or loop between two of them, a compaction, messages in the queue.
+    pub(super) fn has_work_between_turns(&self) -> bool {
+        self.compacting
+            || !self.owed.is_empty()
+            || matches!(&self.goal, Some(SequencedRuntimeEvent {
+                event: CodingRuntimeEvent::GoalChanged(goal), ..
+            }) if goal.active)
+            || matches!(&self.looping, Some(SequencedRuntimeEvent {
+                event: CodingRuntimeEvent::LoopChanged(looping), ..
+            }) if looping.active)
+    }
+
+    fn observe_queue(&mut self, envelope: &SequencedRuntimeEvent) {
+        match &envelope.event {
+            CodingRuntimeEvent::QueueChanged { items, removed } => {
+                for receipt in removed {
+                    self.owed.remove(receipt);
+                }
+                for item in items {
+                    self.owed.insert(item.receipt.clone(), item.text.clone());
+                }
+                self.queue = (!items.is_empty()).then(|| envelope.clone());
+            }
+            CodingRuntimeEvent::Agent(AgentEvent::Accepted { command, .. }) => {
+                self.owed.remove(command);
+            }
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) => {
+                if let Some(text) = self.owed.remove(command) {
+                    if self.withdrawn.len() == WITHDRAWN_KEPT {
+                        self.withdrawn.remove(0);
+                    }
+                    self.withdrawn.push((command.clone(), text));
+                }
+            }
+            CodingRuntimeEvent::CompactionStarted { .. } => self.compacting = true,
+            CodingRuntimeEvent::CompactionFinished { .. }
+            | CodingRuntimeEvent::RuntimeStopped(_) => self.compacting = false,
+            _ => {}
+        }
+    }
+
     pub(super) fn has_pending_blocking_request(&self) -> bool {
         self.pending.values().any(|event| {
             matches!(&event.event,
@@ -87,15 +141,18 @@ impl RuntimeLiveView {
             policy: None,
             turn: None,
             provider_pending: None,
+            queue: None,
+            owed: BTreeMap::new(),
+            withdrawn: Vec::new(),
+            compacting: false,
             pending_input: None,
         }
     }
 
     /// Remember the input that opened a turn.
     ///
-    /// Called from the submit path the moment a receipt says the send opened a
-    /// turn. A steer keeps the turn's original input: the prompt the person is
-    /// waiting on is the one that started the work, not the aside they added.
+    /// A submit receipt or a catalog command identifies the opening input.
+    /// Steering a running turn keeps that original prompt.
     pub(super) fn record_turn_input(&mut self, input: UserInput) {
         self.pending_input = Some(input);
     }
@@ -136,6 +193,7 @@ impl RuntimeLiveView {
             .chain(self.policy.iter_mut())
             .chain(self.turn.iter_mut())
             .chain(self.provider_pending.iter_mut())
+            .chain(self.queue.iter_mut())
         {
             event.generation = generation;
         }
@@ -160,6 +218,10 @@ impl RuntimeLiveView {
             self.policy = None;
             self.turn = None;
             self.provider_pending = None;
+            self.queue = None;
+            self.owed.clear();
+            self.withdrawn.clear();
+            self.compacting = false;
             self.pending_input = None;
             self.valid = seed.is_some();
             if let Some((snapshot, mode, model)) = seed {
@@ -169,6 +231,10 @@ impl RuntimeLiveView {
             }
         } else if envelope.generation != self.generation {
             self.valid = false;
+        } else if let CodingRuntimeEvent::TurnInput(input) = &envelope.event {
+            // Attach seeds this before replaying events, just like a regular
+            // submit. Keep its sequence, but never replay the input twice.
+            self.record_turn_input(input.clone());
         } else {
             if let CodingRuntimeEvent::ModeChanged { mode } = &envelope.event {
                 self.mode = *mode;
@@ -184,6 +250,7 @@ impl RuntimeLiveView {
                 }
                 _ => {}
             }
+            self.observe_queue(envelope);
             // Cards remain small control state even if transcript replay hits
             // its bound. A later complete snapshot can then safely recover.
             match &envelope.event {
@@ -240,6 +307,7 @@ impl RuntimeLiveView {
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
                 );
                 if completed {
+                    self.pending_input = None;
                     self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if super::request_outlives_turn(&request.kind, &request.payload)));
                 }
                 self.events = self.pending.values().cloned().collect();
@@ -260,6 +328,7 @@ impl RuntimeLiveView {
                 self.events.extend(self.provider_pending.clone());
                 self.events.extend(self.goal.clone());
                 self.events.extend(self.looping.clone());
+                self.events.extend(self.queue.clone());
                 if matches!(
                     &envelope.event,
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
@@ -401,6 +470,74 @@ mod tests {
     }
 
     #[test]
+    fn queued_messages_and_compaction_are_work_until_answered() {
+        let mut view = view();
+        let list = |ids: &[&str]| CodingRuntimeEvent::QueueChanged {
+            items: ids
+                .iter()
+                .map(|id| QueuedPreview {
+                    receipt: (*id).into(),
+                    text: format!("text {id}"),
+                    images: 0,
+                })
+                .collect(),
+            removed: vec![],
+        };
+        let rejected = |id: &str| {
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                command: id.into(),
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            })
+        };
+        assert!(!view.has_work_between_turns());
+        view.observe(&event(1, list(&["a", "b"])), None);
+        // Steered out of the list, "a" is still owed an answer.
+        view.observe(&event(2, list(&["b"])), None);
+        view.observe(
+            &event(
+                3,
+                CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                    turn_id: 1,
+                    reason: StopReason::Stopped,
+                    snapshot: Arc::new(SessionSnapshot::new(vec![])),
+                    stats: Default::default(),
+                }),
+            ),
+            None,
+        );
+        assert!(
+            matches!(&view.events[..], [SequencedRuntimeEvent {
+                event: CodingRuntimeEvent::QueueChanged { items, .. }, ..
+            }] if items.len() == 1),
+            "the list outlives the turn it waited for"
+        );
+        view.observe(&event(4, rejected("a")), None);
+        assert!(view.has_work_between_turns());
+        view.observe(&event(5, rejected("b")), None);
+        view.observe(&event(6, list(&[])), None);
+        view.observe(&event(7, rejected("someone else's")), None);
+        assert!(!view.has_work_between_turns());
+        assert_eq!(
+            view.withdrawn,
+            [
+                ("a".to_string(), "text a".to_string()),
+                ("b".to_string(), "text b".to_string())
+            ]
+        );
+
+        view.observe(
+            &event(
+                8,
+                CodingRuntimeEvent::CompactionStarted {
+                    trigger: CompactTrigger::Manual { focus: None },
+                },
+            ),
+            None,
+        );
+        assert!(view.has_work_between_turns());
+    }
+
+    #[test]
     fn a_replacement_without_a_seed_never_exposes_the_previous_session() {
         let mut view = view();
         let change = event(
@@ -431,6 +568,7 @@ mod tests {
     #[test]
     fn completion_rebases_without_losing_a_pending_goal_question() {
         let mut view = view();
+        view.record_turn_input(UserInput::from("previous question"));
         view.observe(
             &event(
                 1,
@@ -469,6 +607,7 @@ mod tests {
             ),
             None,
         );
+        assert!(view.pending_input.is_none());
         assert_eq!(view.events.len(), 1);
         assert!(
             matches!(&view.events[0].event, CodingRuntimeEvent::Request(request) if request.id == 7)

@@ -5,7 +5,7 @@ import { randomId } from '../lib/randomId';
 import { DshPanelNavigation, DshPluginView, type PanelResource, type PanelPlacement } from './DshToolCard';
 import { lazy, Suspense } from "preact/compat";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ApiCallError, workbenchRequest } from "../api";
+import { ApiCallError, RelayRejectedError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
 import "./Workbench.css";
 import { WorkbenchEditor } from "./WorkbenchEditor";
@@ -190,7 +190,8 @@ export function Workbench({
   }
   const [entries, setEntries] = useState<Entry[]>([]);
   const directory = useRef<{ session: string; path: string; loaded: boolean } | null>(null);
-  const [filesState, setFilesState] = useState<"loading" | "ready" | "failed">("loading");
+  const [filesState, setFilesState] = useState<"loading" | "ready" | "failed" | "stale">("loading");
+  const [directoryError, setDirectoryError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
@@ -260,7 +261,7 @@ export function Workbench({
     // flashes the tree and resets its scroll/focus even when nothing changed.
     // A new directory still clears the old rows while its first load is pending.
     if (!scope.loaded) {
-      setError("");
+      setDirectoryError("");
       setEntries([]);
       setFilesState("loading");
     }
@@ -270,7 +271,7 @@ export function Workbench({
       .then((data) => {
         if (!cancelled) {
           scope.loaded = true;
-          setError("");
+          setDirectoryError("");
           setEntries(old => old.length === data.length && old.every((entry, i) =>
             entry.name === data[i].name && entry.directory === data[i].directory,
           ) ? old : data);
@@ -279,8 +280,8 @@ export function Workbench({
       })
       .catch((e) => {
         if (!cancelled) {
-          setError(String(e));
-          setFilesState("failed");
+          setDirectoryError(e instanceof RelayRejectedError ? "" : String(e));
+          setFilesState(scope.loaded ? "stale" : "failed");
         }
       });
     return () => {
@@ -755,6 +756,7 @@ export function Workbench({
             : "Browsing a past session: view files and current Git diffs only — no editing, saving or terminals. Content is the disk as it is now, not a snapshot from then."}
         </p>
       )}
+      {tab === "files" && directoryError && <p role="alert" class="workbench-error">{directoryError}</p>}
       {error && (
         <p role="alert" class="workbench-error">
           {error}
@@ -873,8 +875,10 @@ export function Workbench({
             aria-label={zh ? "文件列表" : "File list"}
           >
             {filesState === "loading" && <p role="status">{zh ? "正在加载目录…" : "Loading directory…"}</p>}
-            {filesState === "failed" && <p role="status">
-              {zh ? "目录加载失败。" : "Directory could not be loaded."}
+            {(filesState === "failed" || filesState === "stale") && <p role="status">
+              {filesState === "stale"
+                ? (zh ? "刷新失败，显示上次的目录。" : "Refresh failed. Showing the last directory listing.")
+                : (zh ? "目录加载失败。" : "Directory could not be loaded.")}
               <button onClick={() => setVersion(v => v + 1)}>{zh ? "重试" : "Retry"}</button>
             </p>}
             {filesState === "ready" && entries.length === 0 && <p role="status">{zh ? "空目录" : "Empty directory"}</p>}

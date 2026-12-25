@@ -24,6 +24,7 @@ if (-not $Invite) {
 
 $RepoBase = "https://atomgit.com/atomgit_atomcode/atomcode/releases/download"
 $RepoLatestApi = "https://api.atomgit.com/api/v5/repos/atomgit_atomcode/atomcode/releases/latest"
+$RepoLatestReleaseManifest = "$RepoBase/latest/latest.json"
 $RepoLatestManifest = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/latest.json"
 
 # --- detect arch ---
@@ -63,6 +64,16 @@ if ($env:ATOMCODE_VERSION) {
     }
     if (-not $Version) {
         Write-Host "==> Release API unavailable; checking release manifest"
+        try {
+            $Manifest = Invoke-RestMethod -Uri $RepoLatestReleaseManifest -UseBasicParsing -TimeoutSec 10
+            $Version = $Manifest.version
+            if ($Version -isnot [string] -or $Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?\z') { $Version = $null }
+        } catch {
+            $Version = $null
+        }
+    }
+    if (-not $Version) {
+        Write-Host "==> Release manifest unavailable; checking main manifest"
         try {
             $Manifest = Invoke-RestMethod -Uri $RepoLatestManifest -UseBasicParsing -TimeoutSec 10
             $Version = $Manifest.version

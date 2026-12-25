@@ -128,6 +128,9 @@ pub struct ReasoningEffortTransition {
 pub enum CodingRuntimeEvent {
     /// A kernel observation that is not owned as a runtime terminal/request.
     Agent(AgentEvent),
+    /// Display input opening a user turn. Only commands without a driver
+    /// echo need this on the public stream; ordinary submits seed the view.
+    TurnInput(UserInput),
     /// Structured Team Agent lifecycle projection. Drivers consume this typed
     /// event instead of parsing tool output or progress strings.
     Team {
@@ -1508,6 +1511,20 @@ impl RuntimeEventEmitter {
         self.publish_queue();
     }
 
+    /// Connected drivers already echo the submit under its own receipt.
+    /// Order the late-join copy with turn events, even for a message the
+    /// queue dispatched itself after its original caller returned.
+    fn seed_turn_input(&self, generation: u64, input: UserInput) {
+        if let Some(tagged) = &self.tagged {
+            let _ = tagged.send(GenerationTaggedRuntimeEvent {
+                view_only: true,
+                view_seed: None,
+                generation,
+                event: CodingRuntimeEvent::TurnInput(input),
+            });
+        }
+    }
+
     fn carry_live_view(&self, generation: u64) {
         if let Some(tagged) = &self.tagged {
             let _ = tagged.send(GenerationTaggedRuntimeEvent {
@@ -2422,6 +2439,9 @@ fn estimate_after_tokens(tokens_before: usize, bytes_before: usize, bytes_after:
 #[derive(Clone)]
 pub struct CodingRuntimeHandle {
     live_view: Arc<Mutex<Option<RuntimeLiveView>>>,
+    // Only a full runtime has a presentation sequencer. The view itself owns
+    // the generation, this channel just wakes readers after SessionChanged.
+    view_published: Option<watch::Receiver<()>>,
     tx: mpsc::UnboundedSender<CodingRuntimeControl>,
     state: Arc<AtomicU64>,
     provider_unavailable_reason: Arc<AtomicU8>,
@@ -2817,7 +2837,6 @@ impl CodingRuntimeHandle {
         receipt: atomcode_kernel::event::CommandId,
         input: UserInput,
     ) -> Result<SubmitReceipt, RuntimeError> {
-        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Enqueue {
@@ -2827,15 +2846,7 @@ impl CodingRuntimeHandle {
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
-        let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
-        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
-            // As `deliver_at_generation`: a view attaching mid-turn is told
-            // which prompt started it.
-            if let Some(view) = self.live_view.lock().expect("live view poisoned").as_mut() {
-                view.record_turn_input(echo);
-            }
-        }
-        result
+        result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
     /// 引导 or remove one queued message. `Ok(false)` when it is not queued any
@@ -2882,9 +2893,6 @@ impl CodingRuntimeHandle {
         extra_context: Option<String>,
     ) -> Result<SubmitReceipt, RuntimeError> {
         let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("runtime_deliver");
-        // Kept for the live view: whoever attaches mid-turn must be told which
-        // prompt started the work, and the command below consumes the original.
-        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
@@ -2901,12 +2909,6 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
         timing.returned();
-        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
-            let mut view = self.live_view.lock().expect("live view poisoned");
-            if let Some(view) = view.as_mut() {
-                view.record_turn_input(echo);
-            }
-        }
         result
     }
 
@@ -3029,6 +3031,23 @@ impl CodingRuntimeHandle {
             .as_ref()
             .filter(|view| view.generation == status.generation)?;
         Some(view.has_pending_blocking_request())
+    }
+
+    /// Whether stopping this runtime would cut something short: a turn, a goal
+    /// or loop that is only between two of them, a compaction, or messages
+    /// waiting in the queue. A runtime that ended has nothing left to go on.
+    pub fn has_unfinished_work(&self) -> bool {
+        match self.status().phase {
+            RuntimePhase::InTurn | RuntimePhase::WaitingApproval => true,
+            RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed => false,
+            RuntimePhase::Ready | RuntimePhase::Reconfiguring | RuntimePhase::AwaitingProvider => {
+                self.live_view
+                    .lock()
+                    .expect("live view poisoned")
+                    .as_ref()
+                    .is_some_and(|view| view.has_work_between_turns())
+            }
+        }
     }
 
     /// Read the sequenced presentation view without waiting for an agent turn.
@@ -4267,7 +4286,28 @@ impl CodingRuntimeHandle {
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
+        let changed = result.await.map_err(|_| RuntimeError::Unavailable)??;
+        // The owner has committed, but the sequencer may still be showing the
+        // previous session. A driver can immediately attach this handle to a
+        // shared terminal. Wait outside the owner, without consuming its events
+        // or replaying the command. Shutdown cannot undo a committed switch.
+        if changed.generation.0 != runtime_state_generation(state) {
+            if let Some(mut published) = self.view_published.clone() {
+                while self.status().generation == changed.generation.0
+                    && self
+                        .live_view
+                        .lock()
+                        .expect("live view poisoned")
+                        .as_ref()
+                        .is_some_and(|view| view.generation != changed.generation.0)
+                {
+                    if published.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(changed)
     }
 
     /// Stop the runtime. All concurrent callers observe the same terminal result.
@@ -4377,7 +4417,9 @@ impl CodingRuntime {
         // send them. The channel is usable the moment it exists; the loop that
         // reads it starts below, and a command that arrives before then waits in
         // it like any other.
-        let (handle, controls) = coding_runtime_control_channel();
+        let (mut handle, controls) = coding_runtime_control_channel();
+        let (view_published, published) = watch::channel(());
+        handle.view_published = Some(published);
         parts.set_runtime_commands(Arc::new(handle.clone()));
         // Said once, first, before anything the runtime does: what the
         // configuration asked for that was left out (see
@@ -4553,7 +4595,11 @@ impl CodingRuntime {
                         Some(tagged) => {
                             if tagged.view_only {
                                 if let Some(view) = task_handle.live_view.lock().expect("live view poisoned").as_mut() {
-                                    if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
+                                    if let CodingRuntimeEvent::TurnInput(input) = tagged.event {
+                                        if view.generation == tagged.generation {
+                                            view.record_turn_input(input);
+                                        }
+                                    } else if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
                                         let sequence = view.sequence;
                                         view.observe(&SequencedRuntimeEvent { generation: tagged.generation, sequence: sequence.unwrap_or(0), event: tagged.event }, tagged.view_seed);
                                         view.sequence = sequence;
@@ -4578,6 +4624,9 @@ impl CodingRuntime {
                             sequence = sequence.wrapping_add(1);
                             if let Some(view) = task_handle.live_view.lock().expect("live view poisoned").as_mut() {
                                 view.observe(&envelope, tagged.view_seed);
+                            }
+                            if matches!(envelope.event, CodingRuntimeEvent::SessionChanged(_)) {
+                                view_published.send_replace(());
                             }
                             if event_tx.send(envelope).is_err() {
                                 receiver_dropped = true;
@@ -4629,6 +4678,7 @@ impl CodingRuntime {
                 }
             }
 
+            drop(view_published);
             let exit = if receiver_dropped {
                 task_handle.shutdown().await.unwrap_or(RuntimeExit {
                     reason: RuntimeExitReason::OwnerStopped,
@@ -5273,6 +5323,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
     (
         CodingRuntimeHandle {
             live_view: Arc::new(Mutex::new(None)),
+            view_published: None,
             tx,
             state: Arc::clone(&state),
             provider_unavailable_reason: Arc::clone(&provider_unavailable_reason),
@@ -5661,6 +5712,9 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut next_turn_id = 0u64;
         let mut conversation_revision = 0u64;
         let mut active_turn = None;
+        // Log turn awaiting an opener the driver did not submit. The runtime's
+        // turn id can span several log turns and is not interchangeable with it.
+        let mut unsubmitted_turn = None;
         let mut turn_model_before_selection: Option<(u64, u64, RunningModelIdentity)> = None;
         let mut mode_model_return: Option<crate::mode_models::SavedModeModel> = None;
         // Keep each request kind until its correlated response is delivered.
@@ -7242,6 +7296,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         let original_steer_input = (matches!(receipt, SubmitReceipt::Steered { .. })
                             && held_turn.is_none())
                             .then(|| input.clone());
+                        // Capture the person's words and original images before
+                        // local context and vision rewrite them. Never show a
+                        // peer report as input or replace the opener on a steer.
+                        let opening_input = (matches!(receipt, SubmitReceipt::Started { .. })
+                            && from.is_none()).then(|| input.clone());
                         // Local context is what the driver queued to ride the person's
                         // next turn. A note is not that turn: spending the queue on a
                         // message nobody typed would hand it to the wrong request.
@@ -7381,6 +7440,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(extra) = recovery_context { context.push_str("\n\n"); context.push_str(&extra); }
                             target.send_contextual(input.text, atomcode_harness::agent::MessageOrigin::User,
                                 input.images, driver_receipt, (context, origin));
+                            if let Some(display) = opening_input {
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(display));
+                            }
                             kernel_turn_open = true;
                             let _ = done.send(Ok(receipt));
                             continue;
@@ -7425,6 +7487,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             None => command,
                         };
                         if send_agent_command(&agent, command) {
+                            if let Some(input) = opening_input {
+                                runtime_event_tx.seed_turn_input(generation, input);
+                            }
                             if !internal_display_receipt {
                                 if let Some(id) = driver_receipt {
                                     runtime_event_tx.receipt_sent(id);
@@ -11597,6 +11662,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 ));
                             }
                             AgentEvent::TurnComplete { reason, provider_failure, .. } => {
+                                unsubmitted_turn = None;
                                 if let Some(failure) = provider_failure {
                                     main_failure_retryable = Some(transient_provider_failure(Some(failure.retryable), failure.http_status, failure.code.as_deref(), failure.retry_after_secs));
                                     main_retry_after_secs = failure.retry_after_secs;
@@ -12103,7 +12169,17 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(event));
                             }
-                            AgentEvent::TurnStarted { .. } => {
+                            AgentEvent::Fact(fact) if matches!(fact.event, atomcode_kernel::session::SessionEvent::UserMessage { .. }) => {
+                                // Regular submissions already echo the original input
+                                // (before vision and local-context preprocessing).
+                                if let atomcode_kernel::session::SessionEvent::UserMessage { turn, text, images } = fact.event {
+                                    if unsubmitted_turn == Some(turn) {
+                                        unsubmitted_turn = None;
+                                        let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(UserInput { text, images }));
+                                    }
+                                }
+                            }
+                            AgentEvent::TurnStarted { turn } => {
                                 // Team reports may open an authorized kernel turn
                                 // without a user submit. Supersede the old quota wait,
                                 // but keep the loop and the same logical iteration.
@@ -12135,6 +12211,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // turn to account for — without an
                                 // `active_turn`, a cancel reads it as idle,
                                 // answers `Ok` and never reaches the kernel.
+                                unsubmitted_turn = turn.filter(|_| active_turn.is_none());
                                 if active_turn.is_none() {
                                     next_turn_id = next_turn_id.wrapping_add(1);
                                     active_turn = Some(next_turn_id);
@@ -20028,6 +20105,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_waits_for_the_matching_live_view_before_handover() {
+        let (mut handle, mut controls) = coding_runtime_control_channel();
+        let (publish, published) = watch::channel(());
+        handle.view_published = Some(published);
+        let view = |generation, id: &str| {
+            RuntimeLiveView::from_snapshot(
+                generation,
+                id.to_owned(),
+                Default::default(),
+                SessionSnapshot::new(vec![]),
+            )
+        };
+        *handle.live_view.lock().unwrap() = Some(view(0, "old"));
+        let resume = handle.resume_session("next");
+        tokio::pin!(resume);
+        assert!(futures::poll!(&mut resume).is_pending());
+        let Some(CodingRuntimeControl::Reprepare { done, .. }) = controls.recv().await else {
+            panic!("expected resume");
+        };
+        handle
+            .state
+            .store(runtime_state(1, true), Ordering::Release);
+        done.send(Ok(SessionChanged {
+            generation: RuntimeGeneration(1),
+            session_id: Some("next".into()),
+            working_dir: Default::default(),
+        }))
+        .unwrap();
+        assert!(matches!(handle.live_view(), Err(RuntimeError::Busy)));
+        assert!(futures::poll!(&mut resume).is_pending());
+        publish.send_replace(());
+        assert!(
+            futures::poll!(&mut resume).is_pending(),
+            "a stale wakeup is not a handover"
+        );
+        *handle.live_view.lock().unwrap() = Some(view(1, "next"));
+        publish.send_replace(());
+        assert_eq!(resume.await.unwrap().session_id.as_deref(), Some("next"));
+        assert_eq!(handle.live_view().unwrap().session_id, "next");
+    }
+
+    #[tokio::test]
     async fn compact_emits_kernel_command() {
         let (handle, mut controls) = coding_runtime_control_channel();
 
@@ -24967,7 +25086,11 @@ type = "openai"
         ));
 
         drop(session_b_owner);
-        runtime.handle.resume_session("session-b").await.unwrap();
+        let changed = runtime.handle.resume_session("session-b").await.unwrap();
+        // The TUI reads this immediately to install the new shared binding.
+        let view = runtime.handle.live_view().unwrap();
+        assert_eq!(view.generation, changed.generation.0);
+        assert_eq!(view.session_id, "session-b");
         manager.acquire_lease("session-a").unwrap();
         assert!(matches!(
             manager.acquire_lease("session-b"),
@@ -27152,6 +27275,91 @@ type = "openai"
                     assert_eq!(texts(&replayed), left);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn undo_keeps_the_first_rewind_point_when_memory_follows_a_retained_note() {
+        use atomcode_capabilities::session::{events::same_conversation, SessionManager};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(2)
+            .unwrap();
+        let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+        memory.synthetic = true;
+        for (later, by_turn) in [(false, false), (false, true), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || SessionManager::with_root(home.path().join("0123456789abcdef"));
+            let mut messages = vec![
+                Message::user("first"),
+                Message::assistant("ok", vec![]),
+                Message::synthetic_user(&observed),
+                Message::synthetic_user("kept"),
+            ];
+            if !later {
+                messages.push(memory.clone());
+            }
+            messages.extend([Message::user("second"), Message::assistant("ok", vec![])]);
+            if later {
+                messages.extend([
+                    memory.clone(),
+                    Message::user("third"),
+                    Message::assistant("ok", vec![]),
+                ]);
+            }
+            persist_native_session(
+                &manager(),
+                "old",
+                home.path(),
+                &SessionSnapshot::new(messages),
+            );
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let log = store.load_events("old").unwrap();
+            let undo = if by_turn {
+                undo_to_turn_in_log(&log, 2).unwrap()
+            } else {
+                undo_snapshot_to_prompt(&opened.snapshot, &log, Some(2)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undo.snapshot.messages, &undo.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            let log = store.load_events("old").unwrap();
+            let first = undo_to_turn_in_log(&log, 1).unwrap();
+            assert_eq!(first.restored_prompt, "first");
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                &undo.snapshot.messages
+            ));
+            assert!(
+                same_conversation(
+                    &opened.snapshot.messages,
+                    &[
+                        Message::user("first"),
+                        Message::assistant("ok", vec![]),
+                        Message::synthetic_user("kept"),
+                        memory.clone(),
+                    ]
+                ),
+                "later {later}, by turn {by_turn}"
+            );
+            let plan = store
+                .plan_conversation_change("old", &first.snapshot.messages, &first.taken_back, 3)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            let (opened, pending) = store.open_for_resume(&lease).unwrap();
+            assert!(pending.is_none());
+            assert!(same_conversation(
+                &opened.snapshot.messages,
+                std::slice::from_ref(&memory)
+            ));
         }
     }
 

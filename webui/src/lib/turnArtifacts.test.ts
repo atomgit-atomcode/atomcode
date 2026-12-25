@@ -144,6 +144,8 @@ test('recorded turn files override tool paths, preserve binary markers and disti
   assert.deepEqual(recordedArtifacts(undefined, legacy), legacy);
   assert.deepEqual(recordedArtifacts({ status: 'measured', files: [] }, legacy), []);
   assert.deepEqual(recordedArtifacts({ status: 'unavailable' }, legacy), legacy);
+  const totals: TurnFiles = { status: 'summarized', count: 25000, additions: 8, deletions: 3, binary: 2 };
+  assert.deepEqual(recordedArtifacts(totals, legacy), legacy);
 });
 
 test('file changes bind by live ID or unique restored time and never by repeated prompt text', () => {
