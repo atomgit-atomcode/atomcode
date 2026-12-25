@@ -2354,7 +2354,17 @@ pub fn events_to_undo(
     target: &[Message],
     taken_back: &[SeqNo],
 ) -> Vec<SessionEvent> {
-    if same_conversation(&derive_messages_with_meta(events), target) {
+    events_to_undo_trying(&mut Cuts::new(events), events, target, taken_back)
+}
+
+fn events_to_undo_trying(
+    cuts: &mut Cuts,
+    events: &[LoggedEvent],
+    target: &[Message],
+    taken_back: &[SeqNo],
+) -> Vec<SessionEvent> {
+    let wanted = as_compared(target);
+    if as_compared(&derive_messages_with_meta(events)) == wanted {
         return Vec::new();
     }
     let turn = events.iter().map(|e| e.event.turn()).max().unwrap_or(0);
@@ -2384,30 +2394,23 @@ pub fn events_to_undo(
             places.push(logged.seq);
         }
     }
-    let wanted = as_compared(target);
     let mut agrees: Option<(SeqNo, usize)> = None;
     let mut trailing_memory = None;
-    let mut probe = events.to_vec();
     for to in places {
         if taken_back.iter().any(|seq| *seq < to) {
             continue;
         }
-        probe.push(LoggedEvent {
-            seq: next,
-            at: 0,
-            event: rewound(to),
-        });
-        let left = as_compared(&derive_messages_with_meta(&probe));
-        probe.pop();
-        if left == wanted {
+        let left = cuts.taken_back_to(to, rewound(to), &wanted);
+        if left.is(&wanted) {
             return vec![rewound(to)];
         }
         if agrees.is_some() {
             continue;
         }
-        if wanted.starts_with(&left) {
+        if left.begins(&wanted, left.len()) {
             agrees = Some((to, left.len()));
-        } else if let Some((last, before)) = left.split_last() {
+        } else if let Some(last) = left.last() {
+            let before = left.len() - 1;
             // Rewinding across a memory refresh leaves it at the end of the
             // projection, even when notes that preceded it must be put back.
             // The latest memory replaces its predecessor, so the suffix can
@@ -2415,7 +2418,7 @@ pub fn events_to_undo(
             if last.role == Role::System
                 && last.synthetic
                 && last.text.starts_with(MEMORY_INJECTION_HEADER)
-                && wanted.starts_with(before)
+                && left.begins(&wanted, before)
                 && events.iter().any(|e| {
                     e.seq >= to
                         && matches!(
@@ -2427,10 +2430,10 @@ pub fn events_to_undo(
                         )
                 })
             {
-                agrees = Some((to, before.len()));
+                agrees = Some((to, before));
                 // A prompt undo can cut off the refresh itself. Keep it after
                 // the retained notes, unless the target already supplies it.
-                let rest = &wanted[before.len()..];
+                let rest = &wanted[before..];
                 if !rest.is_empty() && rest.iter().all(|m| m.synthetic && m.role == Role::User) {
                     trailing_memory = Some(last.clone());
                 }
@@ -2445,22 +2448,20 @@ pub fn events_to_undo(
         // own, so the log keeps its provenance instead of hiding it in a summary.
         .filter(|m| !m.text.starts_with(MEMORY_INJECTION_HEADER))
     {
-        for to in starts.iter().rev() {
-            let compacted = SessionEvent::Compacted {
-                turn,
-                through: to.saturating_sub(1),
-                summary: summary.text.clone(),
-                from: 0,
-            };
-            probe.push(LoggedEvent {
-                seq: next,
-                at: 0,
-                event: compacted.clone(),
-            });
-            if same_conversation(&derive_messages_with_meta(&probe), target) {
-                return vec![compacted];
+        let compacted = |to: SeqNo| SessionEvent::Compacted {
+            turn,
+            through: to.saturating_sub(1),
+            summary: summary.text.clone(),
+            from: 0,
+        };
+        cuts.forget();
+        for to in starts.iter().rev().copied() {
+            if cuts
+                .folded_before(to, starts[0], &compacted, &wanted)
+                .is(&wanted)
+            {
+                return vec![compacted(to)];
             }
-            probe.pop();
         }
     }
     // Agreeing nowhere, from the first thing said, which in a log converted from
@@ -2490,6 +2491,7 @@ pub fn events_to_undo(
     let mut reseeded = events_from_snapshot(&SessionSnapshot::new(suffix), 1);
     keep_origins(&mut reseeded, events, taken_back, from, prompts);
     let mut change = vec![rewound(from)];
+    let mut probe = std::mem::take(&mut cuts.log);
     probe.push(LoggedEvent {
         seq: next,
         at: 0,
@@ -2546,6 +2548,219 @@ pub fn events_to_undo(
         event
     }));
     change
+}
+
+/// What a log would project to with one fact more, for many such facts, without
+/// projecting it again for each.
+///
+/// Where the log is settled ([`CuttableProjection::settled_before`]) a rewind
+/// leaves what was said before it as it was and takes the rest, but for what
+/// stands for the session; a fold is the same from the other side. Only a fact
+/// in between that says how others are shown makes a difference, and there, as
+/// where the log is not settled, it is projected anew.
+struct Cuts {
+    /// The log, and room for the fact being tried.
+    log: Vec<LoggedEvent>,
+    next: SeqNo,
+    /// Facts that change how the ones before them are shown.
+    showing: Vec<SeqNo>,
+    memory: Option<SeqNo>,
+    pinned: std::collections::BTreeSet<SeqNo>,
+    base: Option<CutBase>,
+    /// Something other than a person's words is pinned. It may be waiting for
+    /// what a fold took, so no place is settled after one.
+    pins_more_than_words: bool,
+    /// Project for every cut.
+    always_project: bool,
+    /// How often the log was projected.
+    projected: usize,
+}
+
+struct CutBase {
+    /// Where the log was cut for it.
+    at: SeqNo,
+    projection: atomcode_kernel::session::CuttableProjection,
+    /// How many of its messages, from the first, are the wanted ones.
+    agrees: usize,
+}
+
+/// The messages a cut leaves, as places in the projection it is read from.
+struct Left<'a> {
+    base: &'a CutBase,
+    kept: Vec<usize>,
+}
+
+impl Cuts {
+    fn new(events: &[LoggedEvent]) -> Self {
+        let mut log = Vec::with_capacity(events.len() + 1);
+        log.extend_from_slice(events);
+        let pinned: std::collections::BTreeSet<SeqNo> =
+            atomcode_kernel::session::retention::active_sources(events)
+                .into_keys()
+                .collect();
+        Self {
+            next: events.iter().map(|e| e.seq).max().unwrap_or(0) + 1,
+            showing: events
+                .iter()
+                .filter(|logged| {
+                    matches!(
+                        logged.event,
+                        SessionEvent::Compacted { .. }
+                            | SessionEvent::ToolResultsStubbed { .. }
+                            | SessionEvent::MessagesRewritten { .. }
+                            | SessionEvent::ContextRetention { .. }
+                    )
+                })
+                .map(|logged| logged.seq)
+                .collect(),
+            memory: events
+                .iter()
+                .filter(|logged| {
+                    matches!(
+                        logged.event,
+                        SessionEvent::Injected {
+                            origin: InjectionOrigin::Memory,
+                            ..
+                        }
+                    )
+                })
+                .map(|logged| logged.seq)
+                .max(),
+            pins_more_than_words: events.iter().any(|logged| {
+                pinned.contains(&logged.seq)
+                    && !matches!(logged.event, SessionEvent::UserMessage { .. })
+            }),
+            pinned,
+            base: None,
+            // Cuts are told apart by sequence number; one out of order says
+            // nothing about what came before it.
+            always_project: !events.windows(2).all(|two| two[0].seq < two[1].seq),
+            projected: 0,
+            log,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.base = None;
+    }
+
+    fn project(&mut self, at: SeqNo, event: SessionEvent, wanted: &[Message]) {
+        self.log.push(LoggedEvent {
+            seq: self.next,
+            at: 0,
+            event,
+        });
+        let mut projection = atomcode_kernel::session::derive_cuttable(&self.log);
+        self.log.pop();
+        self.projected += 1;
+        // As `as_compared` has them.
+        projection
+            .messages
+            .retain(|m| m.message.role != Role::System || m.message.synthetic);
+        for traced in &mut projection.messages {
+            traced.message.meta = None;
+        }
+        let agrees = projection
+            .messages
+            .iter()
+            .zip(wanted)
+            .take_while(|(traced, wanted)| traced.message == **wanted)
+            .count();
+        self.base = Some(CutBase {
+            at,
+            projection,
+            agrees,
+        });
+    }
+
+    /// What `rewound`, a rewind to `to`, leaves. Asked from the end of the log
+    /// towards its start.
+    fn taken_back_to(&mut self, to: SeqNo, rewound: SessionEvent, wanted: &[Message]) -> Left<'_> {
+        use atomcode_kernel::session::Provenance;
+        let known = !self.always_project
+            && self.base.as_ref().is_some_and(|base| {
+                to <= base.at
+                    && base.projection.settled_before(to)
+                    && !self.showing.iter().any(|seq| (to..base.at).contains(seq))
+            });
+        if !known {
+            self.project(to, rewound, wanted);
+        }
+        let memory = self.memory;
+        self.left(|source| {
+            source.seq() < to
+                || matches!(source, Provenance::Summary(_))
+                || Some(source.seq()) == memory
+        })
+    }
+
+    /// What `compacted(to)`, folding everything before `to`, leaves; `first` is
+    /// the earliest `to` that will be asked about.
+    fn folded_before(
+        &mut self,
+        to: SeqNo,
+        first: SeqNo,
+        compacted: &impl Fn(SeqNo) -> SessionEvent,
+        wanted: &[Message],
+    ) -> Left<'_> {
+        use atomcode_kernel::session::Provenance;
+        let from = |base: &CutBase| base.at <= to && base.projection.settled_before(to);
+        if self.always_project || self.pins_more_than_words {
+            self.project(to, compacted(to), wanted);
+        } else if !self.base.as_ref().is_some_and(from) {
+            if self.base.as_ref().is_none_or(|base| base.at != first) {
+                self.project(first, compacted(first), wanted);
+            }
+            if !self.base.as_ref().is_some_and(from) {
+                self.project(to, compacted(to), wanted);
+            }
+        }
+        let (memory, pinned) = (self.memory, self.pinned.clone());
+        self.left(|source| {
+            source.seq() >= to
+                || matches!(source, Provenance::Summary(_))
+                || Some(source.seq()) == memory
+                || pinned.contains(&source.seq())
+        })
+    }
+
+    fn left(&self, keep: impl Fn(atomcode_kernel::session::Provenance) -> bool) -> Left<'_> {
+        let base = self.base.as_ref().expect("projected before it is read");
+        let kept = base
+            .projection
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(place, traced)| keep(traced.source).then_some(place))
+            .collect();
+        Left { base, kept }
+    }
+}
+
+impl Left<'_> {
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    fn last(&self) -> Option<&Message> {
+        let place = *self.kept.last()?;
+        Some(&self.base.projection.messages[place].message)
+    }
+
+    fn is(&self, wanted: &[Message]) -> bool {
+        self.len() == wanted.len() && self.begins(wanted, self.len())
+    }
+
+    /// Whether `wanted` starts with the first `count` of these.
+    fn begins(&self, wanted: &[Message], count: usize) -> bool {
+        count <= wanted.len()
+            && self.kept[..count].iter().enumerate().all(|(at, &place)| {
+                if place == at && at <= self.base.agrees {
+                    return at < self.base.agrees;
+                }
+                self.base.projection.messages[place].message == wanted[at]
+            })
+    }
 }
 
 /// Give the injections of `reseeded`, rebuilt from messages that cannot say who
@@ -11786,5 +12001,257 @@ mod tests {
         let again = manager.acquire_lease("s").unwrap();
         assert!(manager.lease_is_held("s").unwrap());
         drop(again);
+    }
+
+    /// A log of `turns` turns, of every fact that says something to the model or
+    /// about how the rest is shown, in orders a run can leave them in.
+    fn any_log(roll: &mut impl FnMut(u64) -> u64, turns: u64) -> Vec<LoggedEvent> {
+        let mut log: Vec<LoggedEvent> = Vec::new();
+        let picture = || atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        };
+        for turn in 1..=turns {
+            let mut say = |event| log.push(logged(log.len() as u64 + 1, 0, event));
+            let note = |roll: &mut dyn FnMut(u64) -> u64| {
+                let origin = match roll(7) {
+                    0 | 1 => InjectionOrigin::Memory,
+                    2 => InjectionOrigin::CompactionSummary,
+                    3 => InjectionOrigin::Skill { name: "k".into() },
+                    4 => InjectionOrigin::TeamNote { member: "m".into() },
+                    5 => InjectionOrigin::Peer {
+                        from: "m".into(),
+                        source_turn: None,
+                        outside: false,
+                    },
+                    _ => InjectionOrigin::Reminder,
+                };
+                let text = match origin {
+                    InjectionOrigin::Memory => format!("{MEMORY_INJECTION_HEADER}\n{}", roll(3)),
+                    _ => format!("note {}", roll(3)),
+                };
+                SessionEvent::Injected { turn, text, origin }
+            };
+            if roll(4) == 0 {
+                say(note(roll));
+            }
+            say(SessionEvent::TurnStart { turn });
+            if roll(8) > 0 {
+                say(SessionEvent::UserMessage {
+                    turn,
+                    text: format!("ask {}", roll(4)),
+                    images: (0..roll(5) / 4).map(|_| picture()).collect(),
+                });
+            }
+            for round in 1..=roll(3) as u32 {
+                let calls: Vec<String> = (0..roll(3)).map(|n| format!("c{n}")).collect();
+                say(SessionEvent::AssistantMessage {
+                    turn,
+                    round,
+                    text: format!("say {}", roll(4)),
+                    reasoning: String::new(),
+                    tool_calls: calls
+                        .iter()
+                        .map(|id| atomcode_kernel::tool::ToolCall {
+                            id: id.clone(),
+                            name: "bash".into(),
+                            arguments: "{}".into(),
+                        })
+                        .collect(),
+                    reasoning_blocks: vec![],
+                    meta: None,
+                });
+                for call_id in calls {
+                    if roll(5) == 0 {
+                        say(note(roll));
+                    }
+                    // Now and then one never came back.
+                    if roll(8) > 0 {
+                        say(SessionEvent::ToolResultLogged {
+                            turn,
+                            round,
+                            call_id,
+                            content: format!("out {}", roll(4)).repeat(200),
+                            is_error: false,
+                            images: (0..roll(4) / 3).map(|_| picture()).collect(),
+                        });
+                    }
+                }
+            }
+            let said: Vec<SeqNo> = log
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.event,
+                        SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. }
+                    )
+                })
+                .map(|e| e.seq)
+                .collect();
+            let so_far = log.len() as u64;
+            let mut say = |event| log.push(logged(log.len() as u64 + 1, 0, event));
+            match roll(14) {
+                0 => say(SessionEvent::Compacted {
+                    turn,
+                    through: roll(so_far) + 1,
+                    summary: format!("summary {}", roll(3)),
+                    from: roll(2) * roll(4),
+                }),
+                1 => say(SessionEvent::ToolResultsStubbed {
+                    turn,
+                    through: roll(so_far) + 1,
+                }),
+                2 if !said.is_empty() => say(SessionEvent::MessagesRewritten {
+                    turn,
+                    texts: vec![atomcode_kernel::session::RewrittenText {
+                        seq: said[roll(said.len() as u64) as usize],
+                        text: "rewritten".into(),
+                    }],
+                }),
+                3 if !said.is_empty() => say(SessionEvent::ContextRetention {
+                    turn,
+                    source: said[roll(said.len() as u64) as usize],
+                    active: roll(4) > 0,
+                    bytes: 0,
+                    sha256: String::new(),
+                }),
+                4 => say(SessionEvent::Rewound {
+                    turn,
+                    to: roll(so_far) + 1,
+                    scope: RewindScope::Conversation,
+                }),
+                5 | 6 => say(SessionEvent::Interrupted {
+                    turn,
+                    undone: roll(2) == 0,
+                }),
+                7 => say(SessionEvent::PartialReply {
+                    turn,
+                    round: 9,
+                    text: "half".into(),
+                    reasoning: String::new(),
+                }),
+                _ => {}
+            }
+            if roll(6) > 0 {
+                say(SessionEvent::TurnEnd {
+                    turn,
+                    stop: atomcode_kernel::event::StopReason::Stopped,
+                    error: None,
+                });
+            }
+        }
+        log
+    }
+
+    fn dice(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move |sides| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % sides
+        }
+    }
+
+    /// What a cut leaves, read off one projection, is what projecting the log
+    /// with that cut in it says.
+    #[test]
+    fn a_cut_leaves_what_projecting_it_would() {
+        let (mut asked, mut projected) = (0, 0);
+        for seed in 1..=600 {
+            let mut roll = dice(seed);
+            let turns = roll(9) + 1;
+            let log = any_log(&mut roll, turns);
+            let next = log.len() as u64 + 1;
+            let wanted = as_compared(&derive_messages_with_meta(&log[..roll(next) as usize]));
+            let anew = |event: SessionEvent| {
+                let mut log = log.clone();
+                log.push(logged(next, 0, event));
+                as_compared(&derive_messages_with_meta(&log))
+            };
+            let check = |left: Left<'_>, event: SessionEvent| {
+                let anew = anew(event.clone());
+                let read: Vec<Message> = left
+                    .kept
+                    .iter()
+                    .map(|&place| left.base.projection.messages[place].message.clone())
+                    .collect();
+                assert_eq!(read, anew, "seed {seed}, {event:?}, {log:#?}");
+                assert_eq!(left.is(&wanted), anew == wanted, "seed {seed}, {event:?}");
+                assert_eq!(
+                    left.begins(&wanted, left.len()),
+                    wanted.starts_with(&anew),
+                    "seed {seed}, {event:?}"
+                );
+            };
+            let rewound = |to| SessionEvent::Rewound {
+                turn: turns,
+                to,
+                scope: RewindScope::Conversation,
+            };
+            let compacted = |to: SeqNo| SessionEvent::Compacted {
+                turn: turns,
+                through: to - 1,
+                summary: "S".into(),
+                from: 0,
+            };
+            let mut cuts = Cuts::new(&log);
+            for to in (1..next).rev() {
+                check(cuts.taken_back_to(to, rewound(to), &wanted), rewound(to));
+            }
+            cuts.forget();
+            for to in (1..next).rev() {
+                check(
+                    cuts.folded_before(to, 1, &compacted, &wanted),
+                    compacted(to),
+                );
+            }
+            asked += 2 * (next - 1);
+            projected += cuts.projected as u64;
+        }
+        assert!(projected < asked, "every cut was projected");
+    }
+
+    /// Looking for where a long conversation is taken back to, or folded, does
+    /// not project all of it for every turn it has.
+    #[test]
+    fn a_long_log_is_not_projected_for_every_turn() {
+        let log: Vec<LoggedEvent> = (1..=200)
+            .flat_map(|turn| {
+                [
+                    SessionEvent::TurnStart { turn },
+                    SessionEvent::UserMessage {
+                        turn,
+                        text: format!("ask {turn}"),
+                        images: vec![],
+                    },
+                    SessionEvent::AssistantMessage {
+                        turn,
+                        round: 1,
+                        text: format!("say {turn}"),
+                        reasoning: String::new(),
+                        tool_calls: vec![],
+                        reasoning_blocks: vec![],
+                        meta: None,
+                    },
+                ]
+            })
+            .zip(1..)
+            .map(|(event, seq)| logged(seq, 0, event))
+            .collect();
+        let all = derive_messages_with_meta(&log);
+        let mut summary = Message::system("S");
+        summary.synthetic = true;
+        let folded: Vec<Message> = [summary].into_iter().chain(all[6..].to_vec()).collect();
+        for (target, is_it) in [(all[..6].to_vec(), "rewound"), (folded, "compacted")] {
+            let mut cuts = Cuts::new(&log);
+            let change = events_to_undo_trying(&mut cuts, &log, &target, &[]);
+            match (&change[..], is_it) {
+                ([SessionEvent::Rewound { to: 10, .. }], "rewound") => {}
+                ([SessionEvent::Compacted { through: 9, .. }], "compacted") => {}
+                _ => panic!("{is_it}: {change:?}"),
+            }
+            assert!(cuts.projected <= 2, "{is_it}: {} times", cuts.projected);
+        }
     }
 }

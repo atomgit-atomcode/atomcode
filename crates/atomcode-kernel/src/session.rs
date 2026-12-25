@@ -929,6 +929,7 @@ pub fn renumber(events: Vec<LoggedEvent>, first: SeqNo) -> Vec<LoggedEvent> {
 /// and reused by a persistence layer replaying someone else's events.
 pub fn derive_messages(events: &[LoggedEvent]) -> Vec<Message> {
     project(events, false)
+        .messages
         .into_iter()
         .map(|traced| traced.message)
         .collect()
@@ -968,7 +969,38 @@ pub struct TracedMessage {
 /// For a compaction policy that measures and cuts the conversation as the model
 /// sees it, and has to say where it cut in terms of the log.
 pub fn derive_traced(events: &[LoggedEvent]) -> Vec<TracedMessage> {
-    project(events, false)
+    project(events, false).messages
+}
+
+/// [`derive_messages_with_meta`], each message traced to its event, and where
+/// the log can be cut: for asking what many cuts of one log would leave without
+/// projecting it again for each.
+pub fn derive_cuttable(events: &[LoggedEvent]) -> CuttableProjection {
+    project(events, true)
+}
+
+/// See [`derive_cuttable`].
+#[derive(Clone, Debug)]
+pub struct CuttableProjection {
+    pub messages: Vec<TracedMessage>,
+    /// `(after, through]`: where something was still to come of the events
+    /// before — a call's result, a message held for it, a picture to be carried.
+    /// In order and apart.
+    unsettled: Vec<(SeqNo, SeqNo)>,
+}
+
+impl CuttableProjection {
+    /// Whether everything the events before `seq` say was already said when
+    /// `seq` was reached. Then their messages are the same, in the same place,
+    /// whatever comes after; elsewhere a later event can still move them.
+    pub fn settled_before(&self, seq: SeqNo) -> bool {
+        let next = self
+            .unsettled
+            .partition_point(|(_, through)| *through < seq);
+        self.unsettled
+            .get(next)
+            .is_none_or(|(after, _)| seq <= *after)
+    }
 }
 
 /// [`derive_messages`], with each assistant message's logged `meta` attached.
@@ -978,6 +1010,7 @@ pub fn derive_traced(events: &[LoggedEvent]) -> Vec<TracedMessage> {
 /// persistence and display so model context never becomes a new user message.
 pub fn derive_messages_with_meta(events: &[LoggedEvent]) -> Vec<Message> {
     project(events, true)
+        .messages
         .into_iter()
         .map(|traced| traced.message)
         .collect()
@@ -1182,6 +1215,9 @@ struct Projection {
     awaiting: Vec<String>,
     /// 在 `awaiting` 非空时落下的非 tool 消息，等这批结果到齐再放。
     held: Vec<TracedMessage>,
+    /// 走到的上一条事实，和还有东西没落下的那些区间（见 [`CuttableProjection`]）。
+    reached: SeqNo,
+    unsettled: Vec<(SeqNo, SeqNo)>,
 }
 
 impl Projection {
@@ -1192,7 +1228,21 @@ impl Projection {
             pending_from: 0,
             awaiting: Vec::new(),
             held: Vec::new(),
+            reached: 0,
+            unsettled: Vec::new(),
         }
+    }
+
+    /// 即将处理 `seq`：此刻若还有东西没落下，从上一条事实到这一条都不能切。
+    fn reach(&mut self, seq: SeqNo) {
+        let settled = self.awaiting.is_empty() && self.held.is_empty() && self.pending.is_empty();
+        if !settled {
+            match self.unsettled.last_mut() {
+                Some((_, through)) if *through == self.reached => *through = seq,
+                _ => self.unsettled.push((self.reached, seq)),
+            }
+        }
+        self.reached = seq;
     }
 
     /// 落一条消息。落下之前，若这一条不是 tool 结果而手里还攒着图片，说明上一批结果
@@ -1246,9 +1296,13 @@ impl Projection {
     }
 
     /// 日志走完：攒着的图片也要落下。
-    fn finish(mut self) -> Vec<TracedMessage> {
+    fn finish(mut self) -> CuttableProjection {
+        self.reach(SeqNo::MAX);
         self.release();
-        self.messages
+        CuttableProjection {
+            messages: self.messages,
+            unsettled: self.unsettled,
+        }
     }
 
     fn flush_images(&mut self) {
@@ -1264,7 +1318,7 @@ impl Projection {
     }
 }
 
-fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
+fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
     let taken_back = taken_back(events);
 
     // Each compaction folds what lies between the head it keeps and its
@@ -1363,6 +1417,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                 .any(|(from, through)| e.seq > *from && e.seq <= *through)
     }) {
         let seq = logged.seq;
+        projection.reach(seq);
         let text_of = |own: &str| rewritten.get(&seq).copied().unwrap_or(own).to_string();
         // What the lead is told about its team is not the work of whichever
         // of its turns it landed in either, so undoing that turn keeps it.
