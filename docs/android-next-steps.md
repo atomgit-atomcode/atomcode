@@ -146,16 +146,16 @@ rc=126
 
 ## 三、包体体积：helper 从 82 MB 降到 33 MB（已完成）
 
-**原来的问题**：`android-tools`（helper）的 APK 是 **82 MB**，其中 `libzig.so` 解压后
+**原来的问题**：`android/providers/tools`（helper）的 APK 是 **82 MB**，其中 `libzig.so` 解压后
 141 MB，占了绝对多数；而 zig 的标准库（`zig-lib`，20.4 MB）在市场上本来就是独立数据包。
 
 **做法**：zig 从 helper 里搬进**自己的 provider APK** `com.atomcode.tools.zig`
-（`android-zig/` 工程，`libzig.so` 一个文件），主应用把 `<product>/bin/zig` 链接到它的
+（`android/providers/zig/` 工程，`libzig.so` 一个文件），主应用把 `<product>/bin/zig` 链接到它的
 `nativeLibraryDir`。
 
 | 位置 | 改动 |
 |---|---|
-| `android-zig/` | **新增**：只有 `jniLibs/arm64-v8a/libzig.so` 的 provider APK（无 Activity/服务） |
+| `android/providers/zig/` | **新增**：只有 `jniLibs/arm64-v8a/libzig.so` 的 provider APK（无 Activity/服务） |
 | `shims::PROVIDER_TOOLS` | `("zig", "libzig.so")`：在**所有** provider 目录里查找 |
 | `shims::link_helper_tools` | 接收 `&[PathBuf]`，逐个 provider 找库；找不到就摘链接（卸载 provider 不留死链） |
 | `HostOptions::helper_lib_dirs` | 单个目录 → 列表；JNI 用一个 `

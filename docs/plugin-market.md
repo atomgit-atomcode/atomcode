@@ -92,7 +92,7 @@ path = "apk/com.atomcode.tools.zig.apk"
 - `/packages/market` 的响应里 `helpers[]` 是完整列表，`helper` 仍是第一项（向后兼容）。
 
 **当前在用的两个 provider**：`com.atomcode.tools`（make / tcc / CLI，33 MB）与
-`com.atomcode.tools.zig`（zig，53 MB APK；工程在 `android-zig/`）。把 zig 拆出去之前，
+`com.atomcode.tools.zig`（zig，53 MB APK；工程在 `android/providers/zig/`）。把 zig 拆出去之前，
 helper 是 82 MB。
 
 ### 真机验证（PLT140，2026-10-30）

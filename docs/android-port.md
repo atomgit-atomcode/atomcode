@@ -117,11 +117,11 @@ gradle assembleDebug --no-daemon
 
 ```bash
 # 1) 构建（产物 ~51 MB，含 zig 二进制）
-cd android-tools && gradle assembleDebug --no-daemon --offline
-#    → android-tools/app/build/outputs/apk/debug/app-debug.apk
+cd android/providers/tools && gradle assembleDebug --no-daemon --offline
+#    → android/providers/tools/app/build/outputs/apk/debug/app-debug.apk
 
 # 2) 安装
-adb install -r android-tools/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/providers/tools/app/build/outputs/apk/debug/app-debug.apk
 
 # 3) 确认主 APK 认到了它
 adb logcat -d | grep helperLibraryDir
@@ -2638,7 +2638,7 @@ rc=126
 
 | 位置 | 改动 |
 |---|---|
-| `android-zig/` | **新增**：`com.atomcode.tools.zig`，只带 `libzig.so`，无 Activity/服务 |
+| `android/providers/zig/` | **新增**：`com.atomcode.tools.zig`，只带 `libzig.so`，无 Activity/服务 |
 | `shims::PROVIDER_TOOLS` | `("zig","libzig.so")`，在**所有** provider 目录里查找 |
 | `shims::link_helper_tools(&[PathBuf], …)` | 逐个 provider 找库；找不到就摘链接（卸载 provider 不留死链） |
 | `HostOptions::helper_lib_dirs` | 单目录 → 列表；JNI 用 `
