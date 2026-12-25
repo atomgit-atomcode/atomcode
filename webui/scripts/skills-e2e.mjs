@@ -72,7 +72,7 @@ try {
     await input.fill('/clock-test  exact input');
     await input.press('Enter');
     await page.getByText(/Plugin command was replaced/).first().waitFor();
-    assert.deepEqual(calls.at(-1), {session_id:id, name:'clock-test', instance:'first', args:'  exact input'});
+    assert.deepEqual(calls.at(-1), {session_id:id, name:'clock-test', instance:'first', interactive:false, args:'  exact input'});
     await input.fill('/clock');
     await page.locator('.slash-row').filter({hasText:'Plugin clock'}).waitFor();
     await input.press('Enter');

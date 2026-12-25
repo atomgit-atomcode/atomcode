@@ -1,6 +1,6 @@
 import { CheckIcon, ChevronDown, DiffIcon, MaximizeIcon, MinusIcon, OpenIcon, PlusIcon, RefreshIcon, RestoreIcon, UndoIcon } from './icons';
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   commitGitStaged,
   discardGitPaths,
@@ -61,6 +61,19 @@ export function WorkbenchGit({
   const { lang } = useSettings();
   const zh = lang === "zh";
   const text = (zhText: string, enText: string) => (zh ? zhText : enText);
+  // List and diff share a row only where both can be read.
+  const root = useRef<HTMLDivElement>(null);
+  const [stacked, setStacked] = useState(true);
+  useLayoutEffect(() => {
+    const measure = () => {
+      // Zero while the panel is hidden: keep the last answer.
+      if (root.current?.offsetWidth) setStacked(root.current.offsetWidth < 760);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root.current!);
+    return () => observer.disconnect();
+  }, []);
   const [changes, setChanges] = useState<Change[]>([]);
   const [branches, setBranches] = useState<GitBranchList | null>(null);
   // The branch list can fail on its own (a broken HEAD, for instance) while the
@@ -273,7 +286,7 @@ export function WorkbenchGit({
         : text("不在仓库中", "Not a repository");
 
   return (
-    <div class={"workbench-git" + (!selectedRow && selection?.kind !== "commit" ? " workbench-git-list-only" : "")}>
+    <div ref={root} class={"workbench-git" + (stacked ? " workbench-git-stacked" : "") + (!selectedRow && selection?.kind !== "commit" ? " workbench-git-list-only" : "")}>
       <div class="workbench-git-toolbar">
         <button
           class="git-branch-button"

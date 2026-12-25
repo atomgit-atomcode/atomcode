@@ -110,6 +110,7 @@ try {
       };
     });
 
+    await page.getByText('Original output', { exact: true }).waitFor();
     assert.ok((await composer()).collapsed, `${width}px: a populated conversation starts collapsed`);
 
     // Tap the composer to reveal the toolbar, then tap the model entry.

@@ -195,8 +195,8 @@
   flex: 1;
   min-height: 0;
   flex-direction: column;
-  background: #16181d;
-  padding: 7px;
+  background: var(--app-primary-background);
+  padding: 8px 4px 8px 12px;
 }
 .workbench-terminal-host {
   flex: 1;
@@ -288,22 +288,38 @@
   color: var(--app-brand-ivory, #fff);
   border-radius: 5px;
 }
-.workbench-editor textarea {
+.editor-surface { position: relative; display: flex; flex: 1; min-height: 160px; overflow: hidden; }
+.editor-surface textarea, .editor-backdrop {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 12px 16px 24px;
+  font-family: var(--app-monospace-font-family);
+  font-size: 0.8125rem;
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  line-height: 1.7;
+  white-space: pre;
+  tab-size: 2;
+}
+.editor-surface textarea {
+  position: relative;
   flex: 1;
-  min-height: 160px;
   width: 100%;
   border: 0;
   outline: none;
   resize: none;
-  padding: 14px;
-  background: var(--app-primary-background);
+  background: transparent;
   color: var(--app-primary-foreground);
-  font:
-    12px/1.65 ui-monospace,
-    monospace;
-  white-space: pre;
-  tab-size: 2;
   overflow: auto;
+}
+.editor-surface.is-colored textarea, .editor-backdrop { padding-left: 60px; }
+/* The coloured copy behind is what is read; the text box keeps the caret. */
+.editor-surface.is-colored textarea { color: transparent; caret-color: var(--app-primary-foreground); }
+.editor-surface.is-colored textarea::selection { background: rgba(77, 132, 255, 0.3); color: transparent; }
+.editor-backdrop { position: absolute; top: 0; left: 0; min-width: 100%; color: var(--app-primary-foreground); pointer-events: none; }
+.editor-numbers { position: absolute; top: 12px; left: 8px; width: 36px; color: var(--app-caption-foreground); text-align: right; }
+@media (forced-colors: active) {
+  .editor-backdrop { display: none; }
 }
 /* Source control: branch bar, commit box, staged/changes sections and history
    on the left, the selected diff on the right. */
@@ -453,6 +469,18 @@
   min-width: 0;
   min-height: 0;
 }
+.workbench-git-stacked .workbench-git-body { flex-direction: column; }
+.workbench-git-stacked .workbench-git-list {
+  flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  max-height: 45%;
+  border-right: 0;
+  border-bottom: 1px solid var(--app-hairline);
+}
+.workbench-git-stacked.workbench-git-list-only .workbench-git-list { flex: 1; max-height: none; }
+.workbench-git-stacked.workbench-git-list-only .workbench-git-diff { flex: none; }
 
 /* Commit box */
 .git-commit-box {
@@ -802,8 +830,10 @@
 .workbench-diff > span::before { content: attr(data-line); display: inline-block; width: 48px; margin-right: 12px; color: var(--app-caption-foreground); text-align: right; user-select: none; }
 .workbench-diff > .diff-header { color: var(--app-caption-foreground); }
 .code-lines { counter-reset: line; }
-.code-line { display: block; }
-.code-line::before { counter-increment: line; content: counter(line); display: inline-block; width: 36px; margin-right: 16px; color: var(--app-caption-foreground); text-align: right; user-select: none; }
+/* The number is out of the flow, so tabs stop where they do in the source. */
+.code-line { position: relative; display: block; padding-left: 52px; }
+.code-line::before { counter-increment: line; content: counter(line); position: absolute; left: 0; width: 36px; color: var(--app-caption-foreground); text-align: right; user-select: none; }
+.workbench-diff > .diff-file { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--app-hairline); font-weight: 600; }
 .workbench-diff .diff-added { background: rgba(40, 140, 80, 0.12); }
 .workbench-diff .diff-removed { background: rgba(190, 60, 70, 0.12); }
 .workbench-diff .diff-hunk { color: var(--app-code-keyword); }
@@ -910,27 +940,6 @@
 @media (max-width: 850px) {
   /* A phone cannot show list and diff side by side: stack them and keep the
      row actions visible (there is no hover to reveal them). */
-  .workbench-git-body {
-    flex-direction: column;
-  }
-  .workbench-git-list {
-    width: 100%;
-    min-width: 0;
-    max-width: none;
-    border-right: 0;
-    border-bottom: 1px solid var(--app-border-subtle, rgba(128, 128, 128, 0.2));
-  }
-  .workbench-git-list {
-    flex-shrink: 0;
-    max-height: min(32dvh, 220px);
-  }
-  .workbench-git-list-only .workbench-git-list {
-    flex: 1;
-    max-height: none;
-  }
-  .workbench-git-list-only .workbench-git-diff {
-    flex: none;
-  }
   .workbench-list-hint {
     margin: 0;
     padding: 8px 12px;

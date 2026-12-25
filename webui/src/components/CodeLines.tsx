@@ -17,9 +17,24 @@ export function CodeLines({ text, path }: { text: string; path: string }) {
   </pre>;
 }
 
+/** What an editor draws behind its text box: the same text, coloured, and its
+ *  line numbers. Check `canColorWhileEditing` first: it runs on every keystroke. */
+export function EditorBackdrop({ text, path }: { text: string; path: string }) {
+  const tokens = useMemo(() => highlightCode(text, languageOf(path)), [text, path]);
+  const numbers = useMemo(() => Array.from({ length: text.split('\n').length }, (_, index) => index + 1).join('\n'), [text]);
+  // The last line has no height of its own when it is empty.
+  return <><span class="editor-numbers">{numbers}</span>{draw(tokens)}{'\n'}</>;
+}
+export const canColorWhileEditing = (text: string) => text.length <= MAX_HIGHLIGHT;
+
 /** A unified diff: coloured by what changed, numbered by the file's own lines. */
 export function DiffLines({ text, label, busy }: { text: string; label: string; busy?: boolean }) {
-  const lines = useMemo(() => parseDiff(text), [text]);
+  const lines = useMemo(() => {
+    const all = parseDiff(text);
+    const files = all.filter(line => line.kind === 'file').length;
+    // The bar above names a single file; only a diff of several says where each starts.
+    return all.filter(line => line.kind !== 'noise' && (line.kind !== 'file' || files > 1));
+  }, [text]);
   const colored = text.length <= MAX_HIGHLIGHT * 2;
   return <pre class="workbench-diff" aria-label={label} aria-busy={busy} tabIndex={0}>
     {lines.map(({ kind, text: line, line: number, language }, index) => {

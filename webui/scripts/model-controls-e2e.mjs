@@ -120,7 +120,8 @@ try {
     const label = page.locator('.unified-model-selector .model-selector-label');
     assert.equal(await label.evaluate(el => getComputedStyle(el).textOverflow), 'ellipsis');
     const longTrigger = await trigger.boundingBox();
-    assert.ok(longTrigger.width <= 221, 'the long model name respects the trigger width cap');
+    // A phone gives the model a row of its own.
+    assert.ok(longTrigger.width <= (mobile ? width - 24 : 221), 'the long model name respects the trigger width cap: ' + JSON.stringify(longTrigger));
     assert.ok(await label.evaluate(el => el.scrollWidth > el.clientWidth), 'the long model name is truncated');
     assert.match(await trigger.getAttribute('title'), /glm-5.3-flash-provider-qualified-preview/);
     if (mobile) assert.ok((await trigger.boundingBox()).height >= 44, 'mobile touch target stays accessible');
@@ -136,7 +137,7 @@ try {
     await page.locator('.model-effort-panel').waitFor();
     await page.waitForFunction(()=>document.querySelector('.model-effort-name')?.textContent.includes('lumen-alpha'));
     const shortTrigger = await trigger.boundingBox();
-    assert.ok(shortTrigger.width + 1 < longTrigger.width, `a short model name shrinks the trigger at ${width}px (${shortTrigger.width}px vs ${longTrigger.width}px)`);
+    if (!mobile) assert.ok(shortTrigger.width + 1 < longTrigger.width, `a short model name shrinks the trigger at ${width}px (${shortTrigger.width}px vs ${longTrigger.width}px)`);
     assert.ok(await label.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'the short model name fits');
     assert.equal(await slider.count(),0,'a model without adjustable effort still returns to its card');
     assert.ok(await page.locator('.model-effort-hint').isVisible());
@@ -202,6 +203,7 @@ try {
     models[0].effort_levels = ['low', 'high'];
     await context.close();
   }
+  models[0].reasoning_effort = 'low'; // the widths above left their own choice
   const remote = await browser.newPage({ serviceWorkers: 'block' });
   remote.setDefaultTimeout(6000);
   remote.on('pageerror', error => errors.push(error.message));

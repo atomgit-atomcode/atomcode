@@ -8,6 +8,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState }
 import { ApiCallError, RelayRejectedError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
 import { ArrowUp, CloseIcon, DiffIcon, FileIcon, FolderIcon, MaximizeIcon, PlusIcon, RefreshIcon, RestoreIcon, RightPanelIcon, SplitIcon, TerminalIcon } from "./icons";
+import { copyToClipboard } from "../lib/clipboard";
 import "./Workbench.css";
 import { WorkbenchEditor } from "./WorkbenchEditor";
 import { WorkbenchGit } from "./WorkbenchGit";
@@ -645,6 +646,8 @@ export function Workbench({
     : !readOnly && saved.editing.includes(saved.selected)
       ? "edit"
       : saved.diffing.includes(saved.selected) ? "diff" : "content";
+  const [shownText, setShownText] = useState<string | null>(null);
+  const copyable = fileMode === "edit" ? saved.drafts[saved.selected]?.text ?? null : shownText;
   // An open file or terminal is a tab of its own, so the one shown must be in view.
   useLayoutEffect(() => {
     panel.current?.querySelector(".workbench-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -919,6 +922,7 @@ export function Workbench({
                   >
                     {zh ? "差异" : "Current Git diff"}
                   </button>
+                  {fileMode !== "diff" && copyable !== null && <CopyButton key={saved.selected} text={copyable} zh={zh} />}
               </div>
               {fileMode === "diff" ? (
                 <FileGitDiff key={saved.selected} session={session}
@@ -955,6 +959,7 @@ export function Workbench({
                 />
               ) : (
                 <FileContent
+                  onText={setShownText}
                   key={saved.selected}
                   session={session}
                   path={saved.selected}
@@ -994,5 +999,19 @@ export function Workbench({
             </Suspense>
       )}
     </aside>
+  );
+}
+
+function CopyButton({ text, zh }: { text: string; zh: boolean }) {
+  const [result, setResult] = useState<"copied" | "failed" | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const timer = setTimeout(() => setResult(null), 1600);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return (
+    <button onClick={() => void copyToClipboard(text).then((ok) => setResult(ok ? "copied" : "failed"))}>
+      {result === "copied" ? (zh ? "已复制" : "Copied") : result === "failed" ? (zh ? "复制失败" : "Copy failed") : zh ? "复制" : "Copy"}
+    </button>
   );
 }

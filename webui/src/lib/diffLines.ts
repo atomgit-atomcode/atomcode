@@ -1,8 +1,9 @@
 import { languageOf } from './highlightCode.ts';
 
 export interface DiffLine {
-  kind: 'header' | 'hunk' | 'added' | 'removed' | 'context';
-  /** The line as Git wrote it, with its leading mark. */
+  /** `file` starts a file; `noise` repeats what `file` and the numbers already say. */
+  kind: 'file' | 'noise' | 'header' | 'hunk' | 'added' | 'removed' | 'context';
+  /** The line as Git wrote it, with its leading mark; for `file`, the path. */
   text: string;
   /** Its number in the new file, or in the old one for a removed line. */
   line?: number;
@@ -32,6 +33,9 @@ export function parseDiff(diff: string): DiffLine[] {
     }
     const file = /^(?:\+\+\+|---) (?!\/dev\/null)"?(?:[ab]\/)?(.*?)"?\t?$/.exec(text);
     if (file) language = languageOf(file[1]);
+    const start = /^diff --git (?:"?a\/.*? )?"?b\/(.*?)"?$/.exec(text);
+    if (start) return { kind: 'file', text: start[1], language };
+    if (file || /^(?:--- |\+\+\+ |index )/.test(text)) return { kind: 'noise', text, language };
     return { kind: 'header', text, language };
   });
 }

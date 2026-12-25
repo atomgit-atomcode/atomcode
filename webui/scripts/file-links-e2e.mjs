@@ -161,12 +161,12 @@ try {
   await card.getByRole('button',{name:'Show fewer files'}).click();
   await card.screenshot({path:`/tmp/atomcode-artifact-card-${width}.png`});
   await card.getByRole('button',{name:'View changes',exact:true}).click();
-  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'gen_share_card.py'}).waitFor();await close();
+  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'fixture index change'}).waitFor();await close();
   await card.locator('.turn-artifact-chip').first().click();await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();await noModal();
   await close();await page.locator('.workbench-toggle').click();
   await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();await close();
   await card.locator('.turn-artifact-diff').first().click();
-  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'gen_share_card.py'}).waitFor();await close();
+  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'fixture index change'}).waitFor();await close();
   await read('Both');
   await page.screenshot({path:`/tmp/atomcode-unified-content-${width}.png`});
   await panel.getByRole('button',{name:'Current Git diff',exact:true}).click();
@@ -225,7 +225,7 @@ try {
   assert.equal(await panel.getByRole('button',{name:'Terminal',exact:true}).count(),0);
   await panel.getByText(/read.only/i).first().waitFor();await noModal();
   await panel.getByRole('button',{name:'Current Git diff',exact:true}).click();
-  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'gen_share_card.py'}).waitFor();
+  await panel.getByLabel('Current Git diff',{exact:true}).filter({hasText:'fixture index change'}).waitFor();
   assert.equal(diffs.at(-1).session,history.id,'historical diff retains its session owner');
   assert.equal(switches,before);assert.equal(writes.length,writesBefore);
   await panel.getByRole('button',{name:'Content',exact:true}).click();await preview().locator('pre').waitFor();
@@ -235,12 +235,12 @@ try {
   tooMany=true;
   await page.goto(original);await link('Script').waitFor();
   await page.getByText('Files changed this turn: 25000 (+8 -3, 2 binary). Too many to list.',{exact:true}).waitFor();
-  await card.getByText('Files touched by tools: 7',{exact:true}).waitFor();
+  await card.getByText('Files involved: 7',{exact:true}).waitFor();
   tooMany=false;
   notGit=true;
   await page.goto(original);await link('Script').waitFor();
   await page.getByText('File changes unavailable for this turn',{exact:true}).waitFor();
-  await card.getByText('Files touched by tools: 7',{exact:true}).waitFor();
+  await card.getByText('Files involved: 7',{exact:true}).waitFor();
   assert.equal(await card.locator('.turn-artifact-diff').count(),0);
   await card.locator('.turn-artifact-chip').first().click();
   await preview().getByText(`${id}: print("generated")`,{exact:true}).waitFor();

@@ -1347,7 +1347,8 @@ body {
   gap: 6px;
   min-width: 0;
 }
-.input-footer-primary { flex: 1; }
+/* Its buttons never slide under the model controls, which give way instead. */
+.input-footer-primary { flex: 1 0 auto; }
 .input-footer-actions { flex-shrink: 1; }
 .model-controls,
 .input-turn-controls {
@@ -5598,7 +5599,7 @@ button.connection-status {
 
 .plugin-card-details { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .model-controls.has-pending-model { flex-wrap: wrap; justify-content: flex-end; }
-.model-controls.has-pending-model .model-next-turn { flex-basis: 100%; text-align: right; }
+.model-controls.has-pending-model .model-next-turn { flex-basis: 100%; min-width: 0; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The branch is display metadata, sharing the directory picker's target. */
 .input-cwd-branch {
@@ -5894,7 +5895,7 @@ button.connection-status {
 }
 
 /* Team navigation belongs to the session title; the transcript is an independent reader. */
-.workbench-toggle ~ .session-header:has(.team-switcher) { padding-right: 100px; }
+.workbench-toggle ~ .session-header:has(.team-switcher) { padding-right: 128px; }
 .session-header:has(.team-switcher) .session-title-btn { min-width: 0; }
 .team-switcher { position: relative; flex: 0 0 auto; }
 .team-trigger {

@@ -224,7 +224,9 @@ export function ModelSelector({
           onPointerUp={toolbarHold.onPointerUp}
           onPointerCancel={toolbarHold.onPointerCancel}
           onClick={() => {
-            if (open || effortOpen) { setOpen(false); setEffortOpen(false); }
+            // With no effort to set, the card only names the model: a click asks for the list.
+            if (effortOpen && !current?.effort_applicable) { setEffortOpen(false); setOpen(true); }
+            else if (open || effortOpen) { setOpen(false); setEffortOpen(false); }
             else if (current?.effort_applicable) setEffortOpen(true);
             else setOpen(true);
           }} type="button">

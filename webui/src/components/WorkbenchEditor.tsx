@@ -8,6 +8,7 @@ import {
   type WorkbenchDraft,
 } from "../lib/workbenchDraft";
 import { useSettings } from "../settings";
+import { canColorWhileEditing, EditorBackdrop } from "./CodeLines";
 
 export function WorkbenchEditor({
   session,
@@ -67,6 +68,14 @@ export function WorkbenchEditor({
     area.current.setSelectionRange(draft.cursor || 0, draft.cursor || 0);
     area.current.scrollTop = draft.scroll || 0;
   }, [draft]);
+  // The coloured copy behind the text box follows its scroll exactly.
+  const backdrop = useRef<HTMLPreElement>(null);
+  const follow = () => {
+    if (backdrop.current && area.current)
+      backdrop.current.style.transform = `translate(${-area.current.scrollLeft}px, ${-area.current.scrollTop}px)`;
+  };
+  useLayoutEffect(follow, [draft]);
+  const colored = !!draft && canColorWhileEditing(draft.text);
   async function save() {
     const sent = latest.current;
     if (!sent || !draftDirty(sent) || busy || conflict) return;
@@ -158,6 +167,8 @@ export function WorkbenchEditor({
         </p>
       )}
       {draft ? (
+        <div class={"editor-surface" + (colored ? " is-colored" : "")}>
+        {colored && <pre class="editor-backdrop" ref={backdrop} aria-hidden="true"><EditorBackdrop text={draft.text} path={path} /></pre>}
         <textarea
           ref={area}
           aria-label={zh ? "文件编辑器" : "File editor"}
@@ -181,6 +192,7 @@ export function WorkbenchEditor({
               });
           }}
           onScroll={(event) => {
+            follow();
             if (latest.current)
               publish({
                 ...latest.current,
@@ -209,6 +221,7 @@ export function WorkbenchEditor({
             }
           }}
         />
+        </div>
       ) : (
         !error && (
           <div class="workbench-empty">

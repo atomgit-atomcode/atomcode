@@ -1,7 +1,7 @@
 .session-info-toggle { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 32px; margin-left: auto; padding: 0 10px; border: 0; border-radius: var(--corner-radius-small); background: transparent; color: var(--app-secondary-foreground); font: inherit; font-size: .8125rem; cursor: pointer; }
 .session-info-toggle:hover, .session-info-toggle[aria-expanded="true"] { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
 /* The workspace button floats over the same corner. */
-.workbench-toggle ~ .session-header.has-info { padding-right: 104px; }
+.workbench-toggle ~ .session-header.has-info { padding-right: 128px; }
 .session-header.has-info .session-title-btn { min-width: 0; flex: 0 1 auto; }
 .session-chat-column.info-shift { padding-right: 344px; }
 /* The turn rail keeps to the edge of the conversation, not under the panel. */

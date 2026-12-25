@@ -88,9 +88,9 @@ try {
   if (!sync) {
     await input.fill('Queued follow-up');
     await page.locator('.btn-send').click();
-    await page.locator('.user-message-wrapper.queued').waitFor();
+    await page.locator('.queued-card').filter({hasText:'Queued follow-up'}).waitFor();
     assert.ok(Math.abs((await metrics()).top-before.top)<2,'queueing preserves the reader position');
-    await page.locator('.user-message-wrapper.queued button').evaluate(button => button.click());
+    await page.locator('.queued-card-remove').evaluate(button => button.click());
   }
   await page.locator('.jump-to-bottom').click();
   await page.waitForFunction(() => {

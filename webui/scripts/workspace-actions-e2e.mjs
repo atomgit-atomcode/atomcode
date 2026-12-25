@@ -50,6 +50,7 @@ const server = createServer(async (req,res) => {
   if(path==='/models')return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
   if(path.startsWith('/sessions/resolve/'))return json(sessions[0]);
   if(path==='/live/mode')return json({mode:'build'});
+  if(path==='/live/switch_session')return json({ok:true,session_id:'active'});
   if(path==='/live/session')return json({success:true,session_id:'active'});
   if(path==='/chat/active'||path==='/skills')return json([]);
   if(path==='/fs/list')return json({path:url.searchParams.get('path')||'/fixture/alpha',dirs:[]});

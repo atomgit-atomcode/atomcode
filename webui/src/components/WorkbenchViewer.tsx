@@ -42,12 +42,15 @@ export function FileContent({
   draftText,
   position = 0,
   onPosition,
+  onText,
 }: {
   session: string;
   path: string;
   draftText?: string;
   position?: number;
   onPosition?: (value: number) => void;
+  /** The text on show, or null for a picture or while there is none. */
+  onText?: (text: string | null) => void;
 }) {
   const t = useT();
   const { lang } = useSettings();
@@ -86,6 +89,7 @@ export function FileContent({
   useEffect(() => {
     if (loaded && view.current) view.current.scrollTop = position;
   }, [loaded]);
+  useEffect(() => { onText?.(loaded && !loaded.image && !error ? loaded.text : null); }, [loaded, error]);
   const filename = path.split(/[\\/]/).pop() || "download";
   return (
     <div

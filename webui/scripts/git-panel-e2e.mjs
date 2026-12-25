@@ -214,7 +214,8 @@ try {
   await rowIn(changesSection, "tracked.txt").locator(".git-row-main").click();
   await panel.locator(".workbench-git-diff .workbench-diff").waitFor();
   assert.equal(await hint.count(), 0);
-  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < 250);
+  // Stacked, the diff keeps the larger share.
+  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < (await panel.locator(".workbench-git-diff").boundingBox()).height);
   await page.setViewportSize({ width: 1440, height: 1000 });
 
   const logsHeader = changesSection.locator("summary.git-group-head").filter({ hasText: "logs/" });

@@ -93,6 +93,7 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     if (path === '/command') return json({ kind: 'context', used_tokens: 29400, total_messages: 9, ctx_window: 128000, utilization: 0.23, ctx_name: model.model });
     if (path === '/workbench/files') return json(files[new URL(req.url, 'http://localhost').searchParams.get('path') ?? ''] ?? []);
     if (path === '/workbench/preview') { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.end(css); }
+    if (path === '/workbench/text') return json({ content: css, revision: '1' });
     if (path === '/workbench/git') return json([{ path: 'src/pages/Login.css', index: ' ', worktree: 'M', additions: 1, deletions: 1 }]);
     if (path === '/workbench/diff') return json({ diff });
     if (path === '/chat/active' || path.startsWith('/workbench/')) return json([]);
@@ -173,6 +174,10 @@ if (direct && arg('serve')) {
       await page.locator('.workbench-tree').getByRole('button', { name: 'Login.css' }).click();
       await page.locator('.code-line').first().waitFor();
       await shot('workspace-file');
+      await page.locator('.workbench-file-mode').getByRole('button', { name: '编辑', exact: true }).click();
+      await page.locator('.editor-numbers').waitFor();
+      await page.locator('.workbench-editor textarea').evaluate(el => { el.focus(); el.setSelectionRange(20, 31); });
+      await shot('workspace-edit');
       await page.locator('.workbench nav').getByRole('button', { name: '变更', exact: true }).click();
       await page.locator('.git-row-main').first().click();
       await page.locator('.diff-added').waitFor();
