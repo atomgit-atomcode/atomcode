@@ -294,19 +294,24 @@ fn truncate_for_error(s: &str, max_chars: usize) -> String {
 ///   3. Raw text fallback — `CodingPlan <descriptor> returned <status> — <body>`
 ///      with a 200-char body cap.
 ///
+/// Shapes 1/2 require an object body; anything else (e.g. an HTML error page
+/// from a proxy or CDN) skips the parse and goes straight to shape 3.
+///
 /// `descriptor` is a short name for the caller (`claim` / `models` /
 /// `status`) used only in shape-3 fallback where no structured info exists.
 fn format_api_error(descriptor: &str, status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        // Shape 1: product payload with non-empty `message`.
-        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-            if !msg.is_empty() {
-                return msg.to_string();
+    if body.trim_start().starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+            // Shape 1: product payload with non-empty `message`.
+            if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+                if !msg.is_empty() {
+                    return msg.to_string();
+                }
             }
-        }
-        // Shape 2: Spring error body with `path` (and no usable message).
-        if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
-            return format!("HTTP {} — 接口暂不可用 ({})", status.as_u16(), path);
+            // Shape 2: Spring error body with `path` (and no usable message).
+            if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
+                return format!("HTTP {} — 接口暂不可用 ({})", status.as_u16(), path);
+            }
         }
     }
     // Shape 3: raw text fallback.
@@ -564,6 +569,14 @@ mod tests {
             "body should be echoed: {}",
             msg
         );
+    }
+
+    #[test]
+    fn format_api_error_parses_object_body_with_leading_whitespace() {
+        // The `{` guard must tolerate leading whitespace before the object.
+        let body = "  \n {\"message\":\"全平台日限额已满\"}";
+        let msg = format_api_error("claim", reqwest::StatusCode::TOO_MANY_REQUESTS, body);
+        assert_eq!(msg, "全平台日限额已满");
     }
 
     #[test]

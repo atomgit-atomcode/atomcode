@@ -90,22 +90,19 @@ pub fn streaks(active: &[bool]) -> (usize, usize) {
 
 pub fn compute_overview(resp: &UsageResponse) -> OverviewStats {
     // Favorite = model with the most tokens across the window. Prefer the
-    // top-level aggregate; fall back to summing rows if it's empty.
-    let mut model_tokens = resp.model_tokens.clone();
-    if model_tokens.is_empty() {
+    // top-level aggregate (borrowed — no clone); fall back to summing rows
+    // into an owned map only when it's empty.
+    let favorite_model = if !resp.model_tokens.is_empty() {
+        favorite_from(&resp.model_tokens)
+    } else {
+        let mut row_sum: HashMap<String, u64> = HashMap::new();
         for row in &resp.rows {
             for (m, t) in &row.model_tokens {
-                *model_tokens.entry(m.clone()).or_default() += t;
+                *row_sum.entry(m.clone()).or_default() += t;
             }
         }
-    }
-    // Tie-break by model name (smallest wins) so a token-count tie resolves
-    // deterministically instead of following HashMap iteration order.
-    let favorite_model = model_tokens
-        .iter()
-        .filter(|(_, t)| **t > 0)
-        .max_by_key(|(m, t)| (**t, std::cmp::Reverse((*m).clone())))
-        .map(|(m, _)| m.clone());
+        favorite_from(&row_sum)
+    };
 
     let total_tokens = if resp.total_tokens > 0 {
         resp.total_tokens
@@ -138,6 +135,17 @@ pub fn compute_overview(resp: &UsageResponse) -> OverviewStats {
         longest_streak,
         current_streak,
     }
+}
+
+/// Pick the model with the most tokens. Tie-break by model name (smallest
+/// wins) so a token-count tie resolves deterministically instead of
+/// following HashMap iteration order.
+fn favorite_from(model_tokens: &HashMap<String, u64>) -> Option<String> {
+    model_tokens
+        .iter()
+        .filter(|(_, t)| **t > 0)
+        .max_by_key(|(m, t)| (**t, std::cmp::Reverse((*m).clone())))
+        .map(|(m, _)| m.clone())
 }
 
 #[cfg(test)]
@@ -209,5 +217,18 @@ mod tests {
             "total_tokens":200,"total_counts":0}"#;
         let s = compute_overview(&parse_usage(json).unwrap());
         assert_eq!(s.favorite_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn compute_overview_sums_rows_when_top_level_empty() {
+        // No top-level model_tokens: the favorite must be summed from rows.
+        let json = r#"{"models":["a","b"],"rows":[
+            {"date":"2026-07-15","model_counts":{},"model_tokens":{"a":50,"b":10},"total_counts":1,"total_tokens":60},
+            {"date":"2026-07-16","model_counts":{},"model_tokens":{"a":20,"b":300},"total_counts":1,"total_tokens":320}],
+            "model_tokens":{},"model_counts":{},
+            "total_tokens":380,"total_counts":2}"#;
+        let s = compute_overview(&parse_usage(json).unwrap());
+        assert_eq!(s.favorite_model.as_deref(), Some("b")); // 310 > 70
+        assert_eq!(s.total_tokens, 380);
     }
 }
