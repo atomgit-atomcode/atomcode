@@ -60,8 +60,9 @@ pub mod jsonc;
 /// Provider- and UI-neutral contracts shared by Team Agent orchestration and drivers.
 pub mod team;
 
-/// Which files of a project may run commands here: `.hooks.json` and the shell
-/// snippets of project skills, each authorized by content.
+/// Which files of a project may run commands here, or waive the question before
+/// one: `.hooks.json`, the shell snippets of project skills, and the allow rules
+/// of project settings, each authorized by content.
 #[cfg(any(feature = "skills", feature = "cc-hooks"))]
 pub mod project_trust;
 

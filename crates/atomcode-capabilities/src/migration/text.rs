@@ -142,6 +142,10 @@ pub fn permissions_active() -> String {
     t(Msg::MigrationPermissionsActive).into_owned()
 }
 
+pub fn permissions_need_trust() -> String {
+    t(Msg::MigrationPermissionsNeedTrust).into_owned()
+}
+
 pub fn permissions_copyable(target: &std::path::Path) -> String {
     t(Msg::MigrationPermissionsCopyable {
         target: &target.display().to_string(),

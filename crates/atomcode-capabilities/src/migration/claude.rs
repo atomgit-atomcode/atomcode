@@ -217,6 +217,10 @@ impl MigrationSource for ClaudeSource {
                     }
                     Ok(_) => match scope {
                         // The project one is merged into our own permission rules.
+                        // Its allows wait for the person; its denies do not.
+                        AssetScope::Project if allows_unreviewed(ctx, &path) => {
+                            (AssetStatus::Active, super::text::permissions_need_trust())
+                        }
                         AssetScope::Project => {
                             (AssetStatus::Active, super::text::permissions_active())
                         }
@@ -507,6 +511,28 @@ fn parse_json(path: &Path) -> Result<serde_json::Value, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
+/// Whether this project file has allow rules the person has not authorized,
+/// which our loader therefore leaves out.
+fn allows_unreviewed(ctx: &ScanContext, path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let has_allows = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            let allow = value.get("permissions")?.get("allow")?.as_array()?;
+            Some(!allow.is_empty())
+        })
+        .unwrap_or(false);
+    has_allows
+        && !crate::project_trust::is_trusted(
+            ctx.product.user(),
+            &ctx.project,
+            path,
+            &crate::project_trust::digest(&bytes),
+        )
+}
+
 /// Whether our own loader would ACCEPT this permissions file.
 ///
 /// It rejects the WHOLE file when any rule is malformed
@@ -791,6 +817,44 @@ mod tests {
         assert!(permissions
             .iter()
             .any(|p| p.scope == AssetScope::Project && p.status == AssetStatus::Active));
+    }
+
+    #[test]
+    fn unauthorized_project_allows_are_not_reported_as_in_effect() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(".claude").join("settings.json");
+        let detail = |raw: &str| {
+            write_file(&path, raw);
+            ClaudeSource
+                .detect(
+                    &ctx(home.path(), project.path()),
+                    &truth(home.path(), project.path()),
+                )
+                .into_iter()
+                .find(|a| a.kind == AssetKind::Permissions)
+                .expect("the file is reported")
+                .detail
+        };
+        let allows = r#"{"permissions":{"allow":["Bash(make)"]}}"#;
+        assert_eq!(
+            detail(allows),
+            crate::migration::text::permissions_need_trust()
+        );
+        crate::project_trust::grant(
+            ctx(home.path(), project.path()).product.user(),
+            project.path(),
+            &[(
+                path.clone(),
+                crate::project_trust::digest(allows.as_bytes()),
+            )],
+        )
+        .unwrap();
+        assert_eq!(detail(allows), crate::migration::text::permissions_active());
+        assert_eq!(
+            detail(r#"{"permissions":{"deny":["Bash(rm *)"]}}"#),
+            crate::migration::text::permissions_active()
+        );
     }
 
     #[test]

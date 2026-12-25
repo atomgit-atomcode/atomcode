@@ -216,7 +216,7 @@ notify = ["dep:atomcode-config"]
 setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:zstd", "dep:tar"]
 # Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
 # sha2/tempfile: the project trust store that decides which project skills run commands.
-skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile"]
+skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile", "dep:fs2"]
 # CC-compatible external hooks: run the user's hooks.json commands on the kernel
 # seams (LifecycleHooks + ToolMiddleware). Spawns subprocesses, so it pulls the
 # process/io tokio features; `dirs` resolves $ATOMCODE_HOME. Opt-in (NOT default).

@@ -78,6 +78,11 @@ atomcode trust --revoke   # take it back
   Command syntax written inside a Markdown code example stays literal.
   A session warns when it skips shell snippets. Skills that only request tool
   grants use normal tool approval and can be reviewed with `atomcode trust`.
+- It also covers `permissions.allow` in the project's `settings.json` and
+  `settings.local.json` (`.claude/` and `.atomcode/`): until authorized, those rules
+  are left out and the calls ask as usual. `permissions.deny` always applies. A rule
+  you save from an approval prompt authorizes the file it is written to; the choice
+  is not offered while that file has allow rules you have not authorized.
 - A `deny` rule for the shell also holds a skill's snippets, authorized or not.
 
 Each entry:

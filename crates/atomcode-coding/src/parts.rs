@@ -795,7 +795,11 @@ pub struct CodingParts {
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
 /// looks exactly like one that passed.
-fn project_code_warning(hooks: usize, skills_with_shell: usize) -> Option<String> {
+fn project_code_warning(
+    hooks: usize,
+    skills_with_shell: usize,
+    allow_rules: usize,
+) -> Option<String> {
     let mut what = Vec::new();
     if hooks > 0 {
         what.push(format!("{hooks} hook(s) in .hooks.json"));
@@ -803,6 +807,12 @@ fn project_code_warning(hooks: usize, skills_with_shell: usize) -> Option<String
     if skills_with_shell > 0 {
         what.push(format!(
             "the shell snippets of {skills_with_shell} project skill(s) or command(s)"
+        ));
+    }
+    if allow_rules > 0 {
+        what.push(format!(
+            "{allow_rules} permission allow rule(s) in the project's settings files \
+             (deny rules still apply)"
         ));
     }
     (!what.is_empty()).then(|| {
@@ -1134,6 +1144,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             .iter()
             .filter(|skill| !skill.shell_snippets().is_empty())
             .count(),
+        // Unreadable settings are reported by the mount, which refuses them.
+        crate::permission_settings::project_allow_rules(&cfg.dirs, &cfg.working_dir)
+            .unwrap_or_default()
+            .iter()
+            .filter(|found| !found.trusted)
+            .map(|found| found.rules.len())
+            .sum(),
     ));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {

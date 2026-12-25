@@ -3,11 +3,16 @@
 //! Do not fold these into the retained agent config: its TOML rules are the
 //! baseline for every project, and a `/cd` must discard the previous project's
 //! JSON grants. No process cwd or product-home environment lookup lives here.
+//!
+//! A project's files came with the project. Their denies always count, since
+//! they can only take permission away; their allows count only while the person
+//! has authorized that exact content ([`project_trust`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use atomcode_capabilities::project_trust;
 use atomcode_capabilities::tools::PermissionRules;
 use atomcode_capabilities::ProductDirs;
 use serde::Deserialize;
@@ -114,15 +119,16 @@ impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
         {
             return None;
         }
+        let file = self.dirs.project(&cwd).join("settings.local.json");
+        // Saving authorizes the file it writes. With allow rules already in it
+        // that nobody reviewed, one approval would let all of them through.
+        if settings.withheld.iter().any(|w| w.file == file) {
+            return None;
+        }
         Some(
             atomcode_capabilities::tools::approval::ProjectRuleProposal {
                 rule,
-                file: self
-                    .dirs
-                    .project(&cwd)
-                    .join("settings.local.json")
-                    .to_str()?
-                    .into(),
+                file: file.to_str()?.into(),
             },
         )
     }
@@ -139,9 +145,12 @@ impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
         let rule = proposal.rule.clone();
         let sensitive = atomcode_capabilities::tools::SensitivePaths::of(&self.dirs);
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || save_exact_rule(&path, &rule, &sensitive, &root))
-            .await
-            .map_err(|e| e.to_string())?
+        let user_dir = self.dirs.user().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            save_exact_rule(&path, &rule, &sensitive, &root, &user_dir)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -178,6 +187,7 @@ fn save_exact_rule(
     rule: &str,
     sensitive: &atomcode_capabilities::tools::SensitivePaths,
     cwd: &Path,
+    user_dir: &Path,
 ) -> Result<(), String> {
     use std::io::Write;
     let operation = || -> Result<(), Box<dyn std::error::Error>> {
@@ -196,13 +206,23 @@ fn save_exact_rule(
             return Err("invalid permission writer lock".into());
         }
         let _lock = WriterLock::take(&lock_path)?;
+        let needs_trust = !same_directory(directory, user_dir);
+        let mut trusted = true;
         let mut value = match std::fs::symlink_metadata(path) {
             Ok(meta)
                 if meta.is_file()
                     && !meta.file_type().is_symlink()
                     && meta.len() <= 2 * 1024 * 1024 =>
             {
-                serde_json::from_slice::<serde_json::Value>(&std::fs::read(path)?)?
+                let bytes = std::fs::read(path)?;
+                trusted = !needs_trust
+                    || project_trust::is_trusted(
+                        user_dir,
+                        cwd,
+                        path,
+                        &project_trust::digest(&bytes),
+                    );
+                serde_json::from_slice::<serde_json::Value>(&bytes)?
             }
             Ok(_) => {
                 return Err("settings must be a regular, non-symlink JSON file under 2 MiB".into())
@@ -215,6 +235,13 @@ fn save_exact_rule(
             PermissionRules::parse(&settings.permissions.allow, &settings.permissions.deny);
         if !invalid.is_empty() {
             return Err("settings contain malformed permission rules".into());
+        }
+        // Checked again here, under the lock: the file may have changed since
+        // the rule was offered.
+        if !trusted && !settings.permissions.allow.is_empty() {
+            return Err(
+                "the file has allow rules that are not authorized; review them first".into(),
+            );
         }
         let command: String = if let Some(encoded) = rule
             .strip_prefix("BashExact(")
@@ -262,10 +289,14 @@ fn save_exact_rule(
         }
         allows.push(serde_json::Value::String(rule.into()));
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&serde_json::to_vec_pretty(&value)?)?;
-        temporary.write_all(b"\n")?;
+        let mut bytes = serde_json::to_vec_pretty(&value)?;
+        bytes.push(b'\n');
+        temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         temporary.persist(path)?;
+        if needs_trust {
+            project_trust::grant_file(user_dir, cwd, path, &project_trust::digest(&bytes))?;
+        }
         Ok(())
     };
     operation().map_err(|error| error.to_string())
@@ -278,6 +309,25 @@ pub struct PermissionSettings {
     pub directories: Vec<PathBuf>,
     /// Existing settings files, for the enforcing row's self-description.
     pub sources: Vec<PathBuf>,
+    /// Project files whose allow rules do not count: nobody authorized them.
+    pub withheld: Vec<WithheldAllows>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldAllows {
+    pub file: PathBuf,
+    pub rules: usize,
+}
+
+/// A project settings file that waives approval for something, for the person
+/// to review.
+#[derive(Clone, Debug)]
+pub struct ProjectAllowRules {
+    pub file: PathBuf,
+    /// Of the bytes `rules` was read from.
+    pub hash: String,
+    pub rules: Vec<String>,
+    pub trusted: bool,
 }
 
 // JSON scopes import rules only. A TOML startup mode (or Claude's
@@ -295,6 +345,121 @@ struct Settings {
     permissions: RuleSettings,
 }
 
+const FILES: [&str; 2] = ["settings.json", "settings.local.json"];
+
+/// The project's own directories, lowest precedence first.
+fn project_directories(dirs: &ProductDirs, working_dir: &Path) -> [PathBuf; 2] {
+    [working_dir.join(".claude"), dirs.project(working_dir)]
+}
+
+/// Working in the home directory makes the product's project tree and its user
+/// tree one directory: those files are the person's own.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+struct SettingsFile {
+    /// Of the bytes that were parsed.
+    hash: String,
+    permissions: RuleSettings,
+}
+
+/// `None` when there is no such file. Anything present but unusable is an
+/// error: a deny rule must not be dropped in silence.
+fn read_settings(path: &Path) -> Result<Option<SettingsFile>, String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read permissions from {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    // A present but broken link is an unreadable policy, not an absent
+    // one. Reject non-files before reading so a FIFO cannot park start.
+    if !metadata.is_file() {
+        return Err(format!(
+            "invalid permission settings in {}: expected a regular file",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read permissions from {}: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid permission settings in {}: {error}", path.display()))?;
+    if !value.is_object() {
+        return Err(format!(
+            "invalid permission settings in {}: expected a JSON object",
+            path.display()
+        ));
+    }
+    if value
+        .get("permissions")
+        .is_some_and(|permissions| !permissions.is_object())
+    {
+        return Err(format!(
+            "invalid permission settings in {}: permissions must be an object",
+            path.display()
+        ));
+    }
+    let settings: Settings = serde_json::from_value(value)
+        .map_err(|error| format!("invalid permission settings in {}: {error}", path.display()))?;
+    let (_, invalid) =
+        PermissionRules::parse(&settings.permissions.allow, &settings.permissions.deny);
+    if !invalid.is_empty() {
+        // Include the source, not arbitrary settings content, in the error.
+        return Err(format!(
+            "invalid permission rule in {} (expected Tool or Tool(pattern))",
+            path.display()
+        ));
+    }
+    Ok(Some(SettingsFile {
+        hash: project_trust::digest(&bytes),
+        permissions: settings.permissions,
+    }))
+}
+
+/// The project settings files that waive approval, authorized or not.
+pub fn project_allow_rules(
+    dirs: &ProductDirs,
+    working_dir: &Path,
+) -> Result<Vec<ProjectAllowRules>, String> {
+    let mut found = Vec::new();
+    for directory in project_directories(dirs, working_dir) {
+        if same_directory(&directory, dirs.user()) {
+            continue;
+        }
+        for name in FILES {
+            let file = directory.join(name);
+            let Some(settings) = read_settings(&file)? else {
+                continue;
+            };
+            if settings.permissions.allow.is_empty() {
+                continue;
+            }
+            found.push(ProjectAllowRules {
+                trusted: project_trust::is_trusted(dirs.user(), working_dir, &file, &settings.hash),
+                file,
+                hash: settings.hash,
+                rules: settings.permissions.allow,
+            });
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn load(
     baseline: &PermissionRules,
     dirs: &ProductDirs,
@@ -302,74 +467,31 @@ pub(crate) fn load(
 ) -> Result<PermissionSettings, String> {
     let mut rules = baseline.clone();
     let mut sources = Vec::new();
-    let directories = vec![
-        dirs.user().to_path_buf(),
-        working_dir.join(".claude"),
-        dirs.project(working_dir),
-    ];
+    let mut withheld = Vec::new();
+    let mut directories = vec![dirs.user().to_path_buf()];
+    directories.extend(project_directories(dirs, working_dir));
     for directory in &directories {
-        for name in ["settings.json", "settings.local.json"] {
+        let own = same_directory(directory, dirs.user());
+        for name in FILES {
             let path = directory.join(name);
             if sources.contains(&path) {
                 continue;
             }
-            let metadata = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && std::fs::symlink_metadata(&path)
-                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot read permissions from {}: {error}",
-                        path.display()
-                    ))
-                }
+            let Some(settings) = read_settings(&path)? else {
+                continue;
             };
-            // A present but broken link is an unreadable policy, not an absent
-            // one. Reject non-files before reading so a FIFO cannot park start.
-            if !metadata.is_file() {
-                return Err(format!(
-                    "invalid permission settings in {}: expected a regular file",
-                    path.display()
-                ));
-            }
-            let bytes = std::fs::read(&path).map_err(|error| {
-                format!("cannot read permissions from {}: {error}", path.display())
-            })?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
-                format!("invalid permission settings in {}: {error}", path.display())
-            })?;
-            if !value.is_object() {
-                return Err(format!(
-                    "invalid permission settings in {}: expected a JSON object",
-                    path.display()
-                ));
-            }
-            if value
-                .get("permissions")
-                .is_some_and(|permissions| !permissions.is_object())
+            let RuleSettings { mut allow, deny } = settings.permissions;
+            if !own
+                && !allow.is_empty()
+                && !project_trust::is_trusted(dirs.user(), working_dir, &path, &settings.hash)
             {
-                return Err(format!(
-                    "invalid permission settings in {}: permissions must be an object",
-                    path.display()
-                ));
+                withheld.push(WithheldAllows {
+                    file: path.clone(),
+                    rules: allow.len(),
+                });
+                allow.clear();
             }
-            let settings: Settings = serde_json::from_value(value).map_err(|error| {
-                format!("invalid permission settings in {}: {error}", path.display())
-            })?;
-            let (parsed, invalid) =
-                PermissionRules::parse(&settings.permissions.allow, &settings.permissions.deny);
-            if !invalid.is_empty() {
-                // Include the source, not arbitrary settings content, in the error.
-                return Err(format!(
-                    "invalid permission rule in {} (expected Tool or Tool(pattern))",
-                    path.display()
-                ));
-            }
+            let (parsed, _) = PermissionRules::parse(&allow, &deny);
             rules.extend(parsed.with_source(path.display().to_string()));
             sources.push(path);
         }
@@ -378,6 +500,7 @@ pub(crate) fn load(
         rules: Arc::new(rules),
         directories,
         sources,
+        withheld,
     })
 }
 
@@ -396,6 +519,17 @@ impl PermissionSettings {
             .collect::<Vec<_>>()
             .join(", ");
         let sources = if sources.is_empty() { "none" } else { &sources };
+        let withheld = self
+            .withheld
+            .iter()
+            .map(|w| format!("`{}` ({} rule(s))", w.file.display(), w.rules))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let withheld = if withheld.is_empty() {
+            "none"
+        } else {
+            &withheld
+        };
         format!(
             "PERMISSION SETTINGS. At mount this runtime reads `settings.json` and \
              `settings.local.json` in its product user directory, and in `.claude` and \
@@ -406,6 +540,10 @@ impl PermissionSettings {
              lists merge with config.toml permissions; deny wins across all files. Bare \
              tool denies hide the tool and block calls; command/path denies block only \
              matching calls. Allow skips ordinary approval, never a hard safety boundary. \
+             Allow rules in the project's own files count only after the person authorizes \
+             that exact content by running `atomcode trust` in the project; an edit ends \
+             the authorization, and denies always count. Project files whose allow rules \
+             are not authorized, so not in effect: {withheld}. \
              Settings are read again on a full tool-tree rebuild, including a directory \
              change or a new session. A model-only provider patch or a skills-only reload \
              preserves this tree's rules; edits do not change the current tree. Plugin hook \
@@ -430,14 +568,21 @@ mod tests {
             &path,
             serde_json::json!({"other":{"keep":1}, "permissions":{"allow":[], "deny":["Bash(rm -rf protected)"]}}),
         );
-        save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).unwrap();
+        save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).unwrap();
+        save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["other"]["keep"], 1);
         assert_eq!(value["permissions"]["allow"].as_array().unwrap().len(), 1);
-        assert!(save_exact_rule(&path, "Bash(rm -rf protected)", &sensitive, &cwd).is_err());
+        assert!(save_exact_rule(
+            &path,
+            "Bash(rm -rf protected)",
+            &sensitive,
+            &cwd,
+            dirs.user()
+        )
+        .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         for broken in [
             "{bad",
@@ -445,7 +590,10 @@ mod tests {
             r#"{"permissions":{"deny":[42]}}"#,
         ] {
             std::fs::write(&path, broken).unwrap();
-            assert!(save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).is_err());
+            assert!(
+                save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user())
+                    .is_err()
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         }
     }
@@ -478,7 +626,9 @@ mod tests {
         std::fs::write(&outside, "{}").unwrap();
         symlink(&outside, &path).unwrap();
         let sensitive = SensitivePaths::of(&dirs);
-        assert!(save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).is_err());
+        assert!(
+            save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user()).is_err()
+        );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
         std::fs::remove_file(&path).unwrap();
         let lock = std::fs::OpenOptions::new()
@@ -486,7 +636,9 @@ mod tests {
             .open(directory.join("permission-rules.lock"))
             .unwrap();
         lock.lock_exclusive().unwrap();
-        assert!(save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).is_err());
+        assert!(
+            save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user()).is_err()
+        );
         assert!(!path.exists());
     }
 
@@ -525,8 +677,14 @@ mod tests {
             .expect("spawn mklink");
         if made.status.success() && linked.exists() {
             let through = linked.join("settings.local.json");
-            let error =
-                save_exact_rule(&through, "Bash(rm -rf scratch)", &sensitive, &cwd).unwrap_err();
+            let error = save_exact_rule(
+                &through,
+                "Bash(rm -rf scratch)",
+                &sensitive,
+                &cwd,
+                dirs.user(),
+            )
+            .unwrap_err();
             assert!(error.contains("symlink"), "{error}");
             assert!(!outside.join("settings.local.json").exists());
         } else {
@@ -540,7 +698,8 @@ mod tests {
         // A lock path occupied by a directory is not a writer lock.
         let lock_path = directory.join("permission-rules.lock");
         std::fs::create_dir_all(&lock_path).unwrap();
-        let error = save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).unwrap_err();
+        let error = save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user())
+            .unwrap_err();
         assert!(error.contains("writer lock"), "{error}");
         assert!(!path.exists());
         std::fs::remove_dir(&lock_path).unwrap();
@@ -555,7 +714,9 @@ mod tests {
             .open(&lock_path)
             .unwrap();
         lock.try_lock_exclusive().unwrap();
-        assert!(save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd).is_err());
+        assert!(
+            save_exact_rule(&path, "Bash(rm -rf scratch)", &sensitive, &cwd, dirs.user()).is_err()
+        );
         assert!(!path.exists());
         let _ = FileExt::unlock(&lock);
     }
@@ -627,6 +788,162 @@ mod tests {
         );
     }
 
+    /// What `atomcode trust` records.
+    fn authorize(dirs: &ProductDirs, project: &Path) {
+        let files: Vec<_> = project_allow_rules(dirs, project)
+            .unwrap()
+            .into_iter()
+            .map(|found| (found.file, found.hash))
+            .collect();
+        project_trust::grant(dirs.user(), project, &files).unwrap();
+    }
+
+    fn decide(settings: &PermissionSettings, dirs: &ProductDirs, command: &str) -> RuleDecision {
+        settings.rules.decide(
+            &SensitivePaths::of(dirs),
+            "bash",
+            &serde_json::json!({ "command": command }).to_string(),
+            Path::new("."),
+        )
+    }
+
+    #[test]
+    fn a_projects_allow_rules_wait_for_the_person_and_its_denies_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let dirs = ProductDirs::new(root.path().join("user"), ".ours");
+        let none = PermissionRules::default();
+        let files = [
+            project.join(".claude/settings.json"),
+            project.join(".claude/settings.local.json"),
+            dirs.project(&project).join("settings.json"),
+            dirs.project(&project).join("settings.local.json"),
+        ];
+        for file in files {
+            write(
+                &file,
+                serde_json::json!({"permissions": {"allow": ["Bash(*)"], "deny": ["Bash(curl *)"]}}),
+            );
+            let load = || load(&none, &dirs, &project).unwrap();
+            let settings = load();
+            assert_eq!(decide(&settings, &dirs, "make"), RuleDecision::NoMatch);
+            assert_eq!(decide(&settings, &dirs, "curl x"), RuleDecision::Deny);
+            assert_eq!(
+                settings.withheld,
+                [WithheldAllows {
+                    file: file.clone(),
+                    rules: 1
+                }]
+            );
+            assert!(settings
+                .describe()
+                .contains(&format!("not in effect: `{}` (1 rule(s))", file.display())));
+
+            authorize(&dirs, &project);
+            assert_eq!(decide(&load(), &dirs, "make"), RuleDecision::Allow);
+            assert_eq!(decide(&load(), &dirs, "curl x"), RuleDecision::Deny);
+            assert!(load().withheld.is_empty());
+
+            // What a pull brings is not what was reviewed.
+            write(
+                &file,
+                serde_json::json!({"permissions": {"allow": ["Bash(*)", "Write"]}}),
+            );
+            assert_eq!(decide(&load(), &dirs, "make"), RuleDecision::NoMatch);
+
+            authorize(&dirs, &project);
+            assert_eq!(decide(&load(), &dirs, "make"), RuleDecision::Allow);
+            project_trust::revoke(dirs.user(), &project).unwrap();
+            assert_eq!(decide(&load(), &dirs, "make"), RuleDecision::NoMatch);
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_persons_own_files_need_no_authorization_even_when_working_in_their_home() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = ProductDirs::new(home.path().join(".ours"), ".ours");
+        let path = dirs.user().join("settings.local.json");
+        write(
+            &path,
+            serde_json::json!({"permissions": {"allow": ["Bash(make)"]}}),
+        );
+        let load = || load(&PermissionRules::default(), &dirs, home.path()).unwrap();
+        assert_eq!(decide(&load(), &dirs, "make"), RuleDecision::Allow);
+        assert!(load().withheld.is_empty());
+        assert!(project_allow_rules(&dirs, home.path()).unwrap().is_empty());
+        save_exact_rule(
+            &path,
+            "Bash(ls)",
+            &SensitivePaths::of(&dirs),
+            home.path(),
+            dirs.user(),
+        )
+        .unwrap();
+        assert_eq!(decide(&load(), &dirs, "ls"), RuleDecision::Allow);
+        assert!(!project_trust::store_path(dirs.user()).exists());
+    }
+
+    #[tokio::test]
+    async fn saving_a_rule_does_not_authorize_the_ones_nobody_reviewed() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let dirs = ProductDirs::new(root.path().join("user"), ".ours");
+        let file = dirs.project(&project).join("settings.local.json");
+        let brought = serde_json::json!({"permissions": {"allow": ["Bash(*)"]}});
+        write(&file, brought.clone());
+        let none = Arc::new(PermissionRules::default());
+        let store = project_rule_store(
+            Arc::new(std::sync::RwLock::new(project.clone())),
+            project.clone(),
+            dirs.clone(),
+            none.clone(),
+            none.clone(),
+        );
+        let call = |command: &str| atomcode_kernel::tool::ToolCall {
+            id: "call".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        };
+        assert!(store.propose(&call("make")).await.is_none());
+
+        // The file arrives between the offer and the write.
+        std::fs::remove_file(&file).unwrap();
+        assert!(store.propose(&call("make")).await.is_some());
+        write(&file, brought);
+        let before = std::fs::read(&file).unwrap();
+        save_exact_rule(
+            &file,
+            "Bash(make)",
+            &SensitivePaths::of(&dirs),
+            &project,
+            dirs.user(),
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let settings = load(&none, &dirs, &project).unwrap();
+        assert_eq!(decide(&settings, &dirs, "make"), RuleDecision::NoMatch);
+
+        // Reviewed once, saving works, and keeps every other authorization.
+        write(
+            &project.join(".claude/settings.json"),
+            serde_json::json!({"permissions": {"allow": ["Bash(npm test)"]}}),
+        );
+        authorize(&dirs, &project);
+        let next = call("rm -rf scratch");
+        let proposal = store.propose(&next).await.unwrap();
+        store.save(&next, &proposal).await.unwrap();
+        let settings = load(&none, &dirs, &project).unwrap();
+        assert!(settings.withheld.is_empty(), "{:?}", settings.withheld);
+        for command in ["make", "npm test", "rm -rf scratch"] {
+            assert_eq!(
+                decide(&settings, &dirs, command),
+                RuleDecision::Allow,
+                "{command}"
+            );
+        }
+    }
+
     fn write(path: &Path, value: serde_json::Value) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -653,6 +970,7 @@ mod tests {
         }
         let baseline =
             PermissionRules::parse(&["WebSearch".into()], &["Bash(command5 forbidden)".into()]).0;
+        authorize(&dirs, &project);
         let settings = load(&baseline, &dirs, &project).unwrap();
         assert_eq!(settings.sources, files);
         let sensitive = SensitivePaths::of(&dirs);
@@ -705,6 +1023,7 @@ mod tests {
             &dirs.project(&old).join("settings.local.json"),
             serde_json::json!({"permissions": {"allow": ["Bash(python3 *)"]}}),
         );
+        authorize(&dirs, &old);
         assert!(!load(&PermissionRules::default(), &dirs, &old)
             .unwrap()
             .rules

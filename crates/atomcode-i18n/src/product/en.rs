@@ -1888,6 +1888,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::MigrationPermissionsActive => {
             "Merged into this project's permission rules — already in effect".into()
         }
+        Msg::MigrationPermissionsNeedTrust => {
+            "Deny rules are in effect; allow rules wait for you to run `atomcode trust` in the project"
+                .into()
+        }
         Msg::MigrationPermissionsCopyable { target } => {
             format!("Copy it to {target} to make it a global permission rule").into()
         }

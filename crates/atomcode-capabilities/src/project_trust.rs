@@ -2,7 +2,9 @@
 //!
 //! A repository is somebody else's text until the person says otherwise, and
 //! some of that text is commands: `.hooks.json`, and the shell snippets in a
-//! project skill. Each such file runs only while its EXACT bytes are the ones
+//! project skill. Some of it waives the question before a command: the
+//! `permissions.allow` rules of a project's settings files. Each such file
+//! counts only while its EXACT bytes are the ones
 //! the person authorized for that project directory. An edit, a pull or a move
 //! of the project ends the authorization.
 //!
@@ -105,10 +107,58 @@ pub fn grant(user_dir: &Path, project: &Path, files: &[(PathBuf, String)]) -> st
             hash.clone(),
         );
     }
+    let _lock = StoreLock::take(user_dir)?;
     let mut store = load(user_dir);
     store.version = 1;
     store.projects.insert(key, granted);
     save(user_dir, &store)
+}
+
+/// Authorize one file on top of what `project` already has: for a file this
+/// program just wrote on the person's say-so, when nothing else was reviewed.
+pub fn grant_file(user_dir: &Path, project: &Path, file: &Path, hash: &str) -> std::io::Result<()> {
+    let refused = |what: &Path| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cannot authorize {}", what.display()),
+        )
+    };
+    let project_key = project_key(project).ok_or_else(|| refused(project))?;
+    let file_key = file_key(project, file).ok_or_else(|| refused(file))?;
+    let _lock = StoreLock::take(user_dir)?;
+    let mut store = load(user_dir);
+    store.version = 1;
+    store
+        .projects
+        .entry(project_key)
+        .or_default()
+        .insert(file_key, hash.to_owned());
+    save(user_dir, &store)
+}
+
+/// Held across one read-modify-write of the store, so two sessions recording
+/// at once do not drop each other's grant. Unlocked explicitly: a child being
+/// spawned holds a copy of the descriptor until it execs.
+struct StoreLock(std::fs::File);
+
+impl StoreLock {
+    fn take(user_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(user_dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(user_dir.join("project_trust.lock"))?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
 /// Forget `project`. `false` when nothing was authorized there.
@@ -116,6 +166,10 @@ pub fn revoke(user_dir: &Path, project: &Path) -> std::io::Result<bool> {
     let Some(key) = project_key(project) else {
         return Ok(false);
     };
+    if !store_path(user_dir).exists() {
+        return Ok(false);
+    }
+    let _lock = StoreLock::take(user_dir)?;
     let mut store = load(user_dir);
     if store.projects.remove(&key).is_none() {
         return Ok(false);
@@ -190,6 +244,19 @@ mod tests {
         assert!(!is_trusted(&user, &project, &old, &hash));
         std::fs::write(store_path(&user), "{broken").unwrap();
         assert!(!is_trusted(&user, &project, &file, &hash));
+    }
+
+    #[test]
+    fn granting_one_file_keeps_the_others() {
+        let (_root, user, project, file) = setup();
+        let hash = digest(b"one");
+        grant(&user, &project, &[(file.clone(), hash.clone())]).unwrap();
+        let second = project.join("settings.json");
+        grant_file(&user, &project, &second, &hash).unwrap();
+        assert!(is_trusted(&user, &project, &file, &hash));
+        assert!(is_trusted(&user, &project, &second, &hash));
+        grant_file(&user, &project, &second, &digest(b"two")).unwrap();
+        assert!(!is_trusted(&user, &project, &second, &hash));
     }
 
     #[test]

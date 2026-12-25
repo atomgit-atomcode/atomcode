@@ -182,6 +182,34 @@ fn revoke_takes_the_authorization_back() {
     );
 }
 
+/// An allow rule waives a question the person would have been asked, so it is
+/// shown and authorized like a command. A deny rule has nothing to authorize.
+#[test]
+fn a_projects_allow_rules_are_shown_and_authorized_too() {
+    let project = Project::new();
+    std::fs::remove_file(project.hooks_path()).unwrap();
+    std::fs::remove_dir_all(project.project.join(".atomcode")).unwrap();
+    let settings = project.project.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, r#"{"permissions":{"deny":["Bash(curl *)"]}}"#).unwrap();
+    let nothing = project.trust(&[]);
+    assert_eq!(nothing.status.code(), Some(0), "{}", stderr_of(&nothing));
+
+    std::fs::write(&settings, r#"{"permissions":{"allow":["Bash(*)"]}}"#).unwrap();
+    let refused = project.trust(&[]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_of(&refused));
+    assert!(
+        stdout_of(&refused).contains("allows without asking: Bash(*)"),
+        "{}",
+        stdout_of(&refused)
+    );
+    assert!(project.store().is_empty(), "nothing may be recorded");
+
+    assert_eq!(project.trust(&["--yes"]).status.code(), Some(0));
+    assert!(project.store().contains(".claude/settings.json"));
+    assert!(stdout_of(&project.trust(&[])).contains("Everything here is already authorized."));
+}
+
 /// Markdown examples on their own give the project nothing to authorize.
 #[test]
 fn a_project_with_only_shell_examples_says_there_is_nothing_to_authorize() {
@@ -196,7 +224,8 @@ fn a_project_with_only_shell_examples_says_there_is_nothing_to_authorize() {
     let output = project.trust(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(
-        stdout_of(&output).contains("No project hooks or project skills here ask to run commands."),
+        stdout_of(&output)
+            .contains("No project hooks, skills or permission rules here ask to run commands."),
         "{}",
         stdout_of(&output)
     );

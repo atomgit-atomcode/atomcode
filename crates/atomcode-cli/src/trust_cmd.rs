@@ -1,4 +1,5 @@
-//! `atomcode trust`: look at the commands a project brought, and decide.
+//! `atomcode trust`: look at the commands a project brought, and the approvals
+//! it waives, and decide.
 //!
 //! What is authorized is exactly what was shown: the hash recorded is of the
 //! bytes that were parsed for display, so a file that changes while the person
@@ -26,7 +27,12 @@ fn visible(text: &str) -> String {
     text.escape_debug().to_string()
 }
 
-fn collect(project: &Path, dirs: &ProductDirs, home: Option<&Path>, extra: &[String]) -> Vec<Item> {
+fn collect(
+    project: &Path,
+    dirs: &ProductDirs,
+    home: Option<&Path>,
+    extra: &[String],
+) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let found = load_project_hooks(project, dirs.user());
     let trusted = found.withheld.is_empty();
@@ -80,7 +86,21 @@ fn collect(project: &Path, dirs: &ProductDirs, home: Option<&Path>, extra: &[Str
             });
         }
     }
-    items
+    let allows = atomcode_coding::permission_settings::project_allow_rules(dirs, project)
+        .map_err(anyhow::Error::msg)?;
+    for found in allows {
+        items.push(Item {
+            file: found.file,
+            hash: found.hash,
+            lines: found
+                .rules
+                .iter()
+                .map(|rule| format!("allows without asking: {}", visible(rule)))
+                .collect(),
+            trusted: found.trusted,
+        });
+    }
+    Ok(items)
 }
 
 pub fn run(
@@ -99,12 +119,15 @@ pub fn run(
         }
         return Ok(());
     }
-    let items = collect(project, dirs, home, extra);
+    let items = collect(project, dirs, home, extra)?;
     if items.is_empty() {
-        println!("No project hooks or project skills here ask to run commands.");
+        println!("No project hooks, skills or permission rules here ask to run commands.");
         return Ok(());
     }
-    println!("Commands brought by {}:\n", project.display());
+    println!(
+        "Commands and permissions brought by {}:\n",
+        project.display()
+    );
     for item in &items {
         let state = if item.trusted {
             "authorized"
@@ -121,7 +144,8 @@ pub fn run(
         return Ok(());
     }
     println!(
-        "\nAuthorizing lets these run as you, without asking. It covers the exact content \
+        "\nAuthorizing lets these run as you, without asking, and puts the allow rules into \
+         effect. It covers the exact content \
          of the files above, not the scripts they call."
     );
     if !yes {

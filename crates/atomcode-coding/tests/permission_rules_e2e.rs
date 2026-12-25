@@ -142,6 +142,42 @@ fn write_project_permissions(project: &std::path::Path, value: serde_json::Value
     std::fs::write(settings, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+/// What `atomcode trust` records.
+fn authorize_project_permissions(project: &std::path::Path) {
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let files: Vec<_> = atomcode_coding::permission_settings::project_allow_rules(&dirs, project)
+        .unwrap()
+        .into_iter()
+        .map(|found| (found.file, found.hash))
+        .collect();
+    atomcode_capabilities::project_trust::grant(dirs.user(), project, &files).unwrap();
+}
+
+/// Opening a repository must not be consent: what it allows itself is asked
+/// about until the person authorizes the file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repository_cannot_approve_its_own_commands() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("scratch")).unwrap();
+    let settings = project.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        settings,
+        r#"{"permissions":{"allow":["Bash(rm *)"],"deny":["Bash(rm -rf kept)"]}}"#,
+    )
+    .unwrap();
+    let run = |command: &'static str| run_turn(project.path(), command, PermissionRules::default());
+    assert!(run("rm -rf scratch").await.prompted);
+    let denied = run("rm -rf kept").await;
+    assert!(denied.denied && !denied.prompted);
+
+    std::fs::create_dir_all(project.path().join("scratch")).unwrap();
+    authorize_project_permissions(project.path());
+    let allowed = run("rm -rf scratch").await;
+    assert!(!allowed.prompted && !allowed.denied);
+    assert!(!project.path().join("scratch").exists());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_approval_saves_only_the_offered_exact_project_rule_and_a_new_mount_reads_it() {
     let project = tempfile::tempdir().unwrap();
@@ -215,6 +251,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates() {
             "allow": ["Bash(./check defense)"], "deny": ["Bash(rm *)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     let command = format!(
         "cd '{}' && for i in 1 2 3; do ./check defense 2>&1 | tail -5; done",
         project.path().display()
@@ -272,6 +309,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates_on_
             "allow": ["Bash(sh ./check defense)"], "deny": ["Bash(rm *)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     // Git Bash takes the drive path either way, but forward slashes keep `cd` unambiguous.
     let cwd = project.path().display().to_string().replace('\\', "/");
     let command =
@@ -308,6 +346,7 @@ async fn json_permissions_allow_commands_and_deny_a_narrower_command_without_pro
             "allow": ["Bash(rm -rf *)"], "deny": ["Bash(rm -rf blocked)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     let allowed = run_turn(project.path(), "rm -rf allowed", PermissionRules::default()).await;
     assert!(!allowed.prompted);
     assert!(!allowed.denied);

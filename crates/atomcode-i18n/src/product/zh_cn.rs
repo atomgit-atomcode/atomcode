@@ -1810,6 +1810,9 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         }
         Msg::MigrationInstructionsEmpty => "这个文件是空的，因此没有加载任何内容".into(),
         Msg::MigrationPermissionsActive => "已并入本项目的权限规则 —— 已经生效".into(),
+        Msg::MigrationPermissionsNeedTrust => {
+            "deny 规则已经生效；allow 规则需要先在项目目录运行 `atomcode trust` 授权".into()
+        }
         Msg::MigrationPermissionsCopyable { target } => {
             format!("复制到 {target} 后即成为全局权限规则").into()
         }

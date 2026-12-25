@@ -354,6 +354,9 @@ eager = "auto"
 #   <工作目录>/.atomcode/settings.json、.atomcode/settings.local.json
 # 用户目录遵循 ATOMCODE_HOME；项目文件只查当前工作目录，不向上查找。
 # settings.json 适合提交到仓库共享，settings.local.json 适合个人本地配置。
+# 项目目录里的文件随仓库而来：其中的 deny 始终生效，allow 须先在项目目录运行 atomcode trust
+# 查看并授权才生效，文件内容一变就要重新授权。在审批时选择「保存到项目」会自动授权写入后的文件；
+# 如果文件里已有未授权的 allow，则不提供保存选项。用户目录和 config.toml 里的规则不受影响。
 #
 # {
 #   "permissions": {

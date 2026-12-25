@@ -2530,6 +2530,7 @@ pub enum Msg<'a> {
     },
     MigrationInstructionsEmpty,
     MigrationPermissionsActive,
+    MigrationPermissionsNeedTrust,
     MigrationPermissionsCopyable {
         target: &'a str,
     },
