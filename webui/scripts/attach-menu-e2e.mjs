@@ -54,7 +54,7 @@ try {
     if (width <= 480) await trigger.tap();
     else await trigger.click();
     const menu = page.locator('.attach-popover');
-    await menu.locator('.attach-skill-row').first().waitFor({ state: 'attached' });
+    await menu.waitFor();
     return { page, trigger, menu };
   };
 
@@ -63,7 +63,7 @@ try {
     const box = await menu.boundingBox();
     assert(box.y >= 0 && box.y + box.height <= height, `popover overflows the ${height}px viewport`);
     const fixedRows = menu.locator('.attach-fixed-rows .attach-row');
-    assert.equal(await fixedRows.count(), 4);
+    assert.equal(await fixedRows.count(), 5);
     for (const row of await fixedRows.all()) {
       assert(await row.evaluate(button => {
         const box = button.getBoundingClientRect();
@@ -71,7 +71,6 @@ try {
         return button.contains(hit);
       }), `a fixed action is clipped at ${height}px`);
     }
-    assert(await menu.locator('.attach-skill-list').evaluate(list => list.scrollHeight > list.clientHeight));
     if (height === 1000) {
       const anchor = await trigger.boundingBox();
       assert(box.y + box.height <= anchor.y, 'tall viewport keeps the upward placement');
@@ -86,7 +85,7 @@ try {
     await page.close();
   }
 
-  const tiny = await open(320, false, 360);
+  const tiny = await open(240, false, 360);
   assert(await tiny.menu.evaluate(menu => menu.scrollHeight > menu.clientHeight));
   const tinyRows = tiny.menu.locator('.attach-fixed-rows .attach-row');
   const last = tinyRows.last();
@@ -105,8 +104,13 @@ try {
   const conversation = await open(450, true);
   const bounds = await conversation.menu.boundingBox();
   assert(bounds.y >= 0 && bounds.y + bounds.height <= 450);
-  await conversation.menu.locator('.attach-skill-row').first().click();
-  assert.match(await conversation.page.locator('.message-input').inputValue(), /^\/fixture-skill-/);
+  // Skills open on their page; the one picked goes in front of the draft.
+  await conversation.page.keyboard.press('Escape');
+  await conversation.page.locator('.message-input').fill('/old-skill look at src/a.ts');
+  await conversation.trigger.click();
+  await conversation.menu.getByRole('button', { name: 'Skills' }).click();
+  await conversation.page.locator('.skill-row').first().click();
+  assert.match(await conversation.page.locator('.message-input').inputValue(), /^\/fixture-skill-\d+ look at src\/a\.ts$/);
   await conversation.trigger.click();
   await conversation.page.keyboard.press('Escape');
   await conversation.menu.waitFor({ state: 'detached' });
@@ -117,7 +121,7 @@ try {
     .then(x => conversation.page.locator('.message-input').click({ position: { x, y: 10 } }));
   await conversation.menu.waitFor({ state: 'detached' });
   await conversation.page.close();
-  console.log('Attachment menu: viewport fit, fixed actions, scrolling, focus and skill insertion passed');
+  console.log('Attachment menu: viewport fit, fixed actions, scrolling, focus and skill choice passed');
 } finally {
   await browser.close();
   server.closeAllConnections();

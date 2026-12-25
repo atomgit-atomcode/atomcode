@@ -94,9 +94,9 @@ try {
   await mount({ ...base, request_id: 3, questions });
   await (await edit('用方案 A', 'A batch')).press('Enter');
   await (await edit('用方案 B', 'B batch')).press('Enter');
-  await page.getByRole('button', { name: '→', exact: true }).click();
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.locator('textarea').fill('Example project');
-  await page.getByRole('button', { name: '←', exact: true }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   assert.equal(await page.getByRole('checkbox', { name: /A batch/ }).isChecked(), true);
   assert.equal(await page.getByRole('checkbox', { name: 'B batch', exact: true }).isChecked(), true);
   field = await edit('用方案 A', 'A batch revision');
@@ -106,7 +106,7 @@ try {
   assert.ok(box && box.x >= 0 && box.x + box.width <= 390, 'editor fits a narrow viewport');
   await page.screenshot({ path: '/tmp/atomcode-question-edit-narrow.png', fullPage: true });
   await field.press('Escape');
-  await page.getByRole('button', { name: '→', exact: true }).click();
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
   assert.equal(await page.locator('textarea').inputValue(), 'Example project');
   await page.getByRole('button', { name: 'Submit', exact: true }).click();
   await page.waitForFunction(() => window.done === 3);

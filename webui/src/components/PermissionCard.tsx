@@ -4,6 +4,9 @@ import { useState } from 'preact/hooks';
 import { respondPermission } from '../api';
 import { useT } from '../settings';
 import { InteractionDock } from './InteractionDock';
+import { CloseIcon } from './icons';
+import { approvalParts } from '../lib/approvalView';
+import { toolKind } from '../lib/toolRuns';
 
 interface PermissionRequest {
   session_id: string;
@@ -27,23 +30,6 @@ interface PermissionCardProps {
    *  default respondPermission call. Used by live-session approval (POST /live/permission)
    *  so the non-sync /chat path is unchanged. */
   onDecide?: (decision: 'allow' | 'deny' | 'always_allow' | 'allow_persist' | 'allow_all_bash' | 'allow_project', toolName?: string) => Promise<boolean>;
-}
-
-function formatArgs(args: unknown): string {
-  if (typeof args === 'string') {
-    // Try to pretty-print if it looks like JSON
-    try {
-      const parsed = JSON.parse(args);
-      return JSON.stringify(parsed, null, 2);
-    } catch {
-      return args;
-    }
-  }
-  try {
-    return JSON.stringify(args, null, 2);
-  } catch {
-    return String(args);
-  }
 }
 
 export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: PermissionCardProps) {
@@ -81,19 +67,19 @@ export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: Permi
     return (
       <div role="status">
         {t('perm.requestExpired')}
-        <button class="btn" onClick={onDone} aria-label={t('attach.dismissError')}>×</button>
+        <button class="btn" onClick={onDone} aria-label={t('attach.dismissError')}><CloseIcon /></button>
       </div>
     );
   }
 
-  const argsDisplay = formatArgs(req.arguments);
+  const kind = toolKind(req.tool_name);
 
   return (
     <InteractionDock
-      title={t('perm.title')}
+      title={t(kind === 'run' ? 'perm.titleRun' : kind === 'edit' ? 'perm.titleEdit' : 'perm.title')}
       tag={req.tool_name}
       icon={
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
           <rect
             x="6.4"
             y="6.4"
@@ -135,10 +121,15 @@ export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: Permi
       {req.reason && <p class="permission-lead">{req.reason}</p>}
       {req.project_rule && <div class="field-group"><span class="modal-label">{t('perm.projectRule')}</span><pre class="tool-body-row-content">{req.project_rule.rule}{'\n'}{req.project_rule.file}</pre><p>{t('perm.projectRuleActivation')}</p></div>}
       {failed && <p class="permission-lead permission-failed">{t('perm.sendFailed', { error: failed })}</p>}
-      <div class="field-group">
-        <span class="modal-label">{t('perm.args')}</span>
-        <pre class="tool-body-row-content">{argsDisplay}</pre>
-      </div>
+      {approvalParts(req.tool_name, req.arguments).map((part, i) => {
+        if (part.kind === 'file') return <code key={i} class="approval-file">{part.path}</code>;
+        if (part.kind === 'command') return <pre key={i} class="approval-code approval-command">{part.text}</pre>;
+        if (part.kind === 'change') return <pre key={i} class="approval-code">{part.lines.map((line, n) =>
+          <span key={n} class={line.mark === '+' ? 'approval-line added' : line.mark === '-' ? 'approval-line removed' : 'approval-line'}>{line.mark} {line.text}{'\n'}</span>)}</pre>;
+        return part.value.includes('\n') || part.value.length > 80 || !part.name
+          ? <div key={i} class="field-group">{part.name && <span class="approval-name">{part.name}</span>}<pre class="approval-code">{part.value}</pre></div>
+          : <div key={i} class="approval-field"><span class="approval-name">{part.name}</span><code>{part.value}</code></div>;
+      })}
     </InteractionDock>
   );
 }

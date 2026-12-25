@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
 import { useT } from '../settings';
 import { InteractionDock } from './InteractionDock';
+import { PencilIcon } from './icons';
 import { OTHER_SENTINEL, emptyAnswer, declinedAnswer, buildAnswer, answerReady, beginOptionEdit, saveOptionEdit, cancelOptionEdit, type AnswerState } from '../lib/userInput';
 
 interface UserInputCardProps {
@@ -73,7 +74,7 @@ function QuestionBody({ q, nameSuffix, state, setState, disabled, onConfirm }: {
         <div class="field-group">
           {q.options.map((opt, i) => (
             <div key={i} class="user-input-option-row">
-              <div class="user-input-option-main">
+              <div class={'user-input-option-main' + ((q.mode === 'single' ? state.singleSelected === i : state.multiSelected.has(i)) ? ' selected' : '')}>
                 <label class="user-input-option">
                   <input
                     type={q.mode === 'single' ? 'radio' : 'checkbox'}
@@ -91,11 +92,12 @@ function QuestionBody({ q, nameSuffix, state, setState, disabled, onConfirm }: {
                   <button
                     ref={(el) => { editButtons.current[i] = el; }}
                     type="button"
-                    class="btn user-input-edit-button"
+                    class="ghost-btn user-input-edit-button"
+                    title={t('userInput.edit')}
                     aria-label={`${t('userInput.edit')}: ${opt.label}`}
                     disabled={disabled || state.editing !== null}
                     onClick={() => setState(beginOptionEdit(q, state, i))}
-                  >{t('userInput.edit')}</button>
+                  ><PencilIcon /></button>
                 )}
               </div>
               {state.editing?.option === i && (
@@ -129,7 +131,7 @@ function QuestionBody({ q, nameSuffix, state, setState, disabled, onConfirm }: {
             </div>
           ))}
           {showOther && (
-            <label class="user-input-option">
+            <label class={'user-input-option user-input-option-main' + (otherActive ? ' selected' : '')}>
               <input
                 type={q.mode === 'single' ? 'radio' : 'checkbox'}
                 name={`uiq-${nameSuffix}`}
@@ -192,7 +194,7 @@ function CardShell({
     <InteractionDock
       title={title}
       icon={
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
           <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
           <line x1="12" y1="8" x2="12" y2="13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           <circle cx="12" cy="16" r="0.9" fill="currentColor" />
@@ -340,11 +342,11 @@ function BatchCard({ req, onDone, submitAnswer }: UserInputCardProps) {
           </button>
           {step > 0 && (
             <button class="btn" disabled={loading} onClick={back}>
-              ←
+              {t('userInput.back')}
             </button>
           )}
           <button class="btn btn-primary" disabled={nextDisabled} onClick={() => next()}>
-            {isLast ? t('userInput.submit') : '→'}
+            {isLast ? t('userInput.submit') : t('userInput.next')}
           </button>
         </>
       }

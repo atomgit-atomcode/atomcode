@@ -33,7 +33,7 @@ import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
 import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
 import { loadAfterSessionSwitch } from '../lib/sessionSwitch';
-import { detectSlashMenuQuery } from '../lib/slashCommands';
+import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
 import { useSkills, refreshSkills, invalidateSkills } from '../skills';
 import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabilities } from '../api';
 // Task 13 — Chat view with streaming rendering
@@ -173,7 +173,7 @@ import { randomId } from '../lib/randomId';
 import { QueuedCards } from './QueuedCards';
 import { Notice } from './Notice';
 import { SkeletonConversation, WorkingMark } from './Loading';
-import { ArrowDown, ArrowUp, ChatIcon, ChevronDown, CloseIcon, FolderIcon, ReviewIcon, SuccessIcon, SyncIcon } from './icons';
+import { ArrowDown, ArrowUp, ChatIcon, ChevronDown, CloseIcon, CompressIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, InfoIcon, ListIcon, ReviewIcon, ShieldIcon, SparklesIcon, SuccessIcon, SyncIcon, TargetIcon, TerminalIcon, UndoIcon, WarningIcon, PuzzleIcon } from './icons';
 import { copyToClipboard } from '../lib/clipboard';
 import { showToast } from '../lib/toast';
 import { completedTurnStats, formatTurnDuration, formatTurnTime, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
@@ -386,6 +386,7 @@ interface ChatProps {
   tasksShownElsewhere?: boolean;
   /** 侧栏「技能」菜单选中的技能：变化时把 `/name ` 插入输入框。 */
   skillInsert?: { name: string; seq: number } | null;
+  onOpenPage: (page: 'skills' | 'mcp') => void;
   /** A scoped new-task request. Prefill only; never submits or writes a task. */
   composerInsert?: { text: string; seq: number; sessionId: string } | null;
   /** 打开插件页：落地区「还差 N 个基础运行时」的唯一入口。 */
@@ -564,7 +565,12 @@ function queueMenuChange(session:string, change:(signal:AbortSignal) => Promise<
   return pending;
 }
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, tasksShownElsewhere, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+const SLASH_ICONS: Record<string, typeof ReviewIcon> = {
+  review: ReviewIcon, compact: CompressIcon, plan: ListIcon, build: ShieldIcon, goal: TargetIcon, diff: DiffIcon,
+  undo: UndoIcon, fork: CopyIcon, context: InfoIcon, memory: ChatIcon, skills: SparklesIcon, mcp: PuzzleIcon,
+};
+
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, tasksShownElsewhere, skillInsert, onOpenPage, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -3267,6 +3273,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
         });
       },
+      openPage: onOpenPage,
       notice: (text) => pushCommandNotice(text),
       submitPrompt: (text) => {
         if (busyRef.current) {
@@ -4355,11 +4362,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // Never below 0: on an empty list `length - 1` is -1, and the skills
         // arriving afterwards would leave Enter reading `mergedItems[-1]`.
         setSlashIndex((i) => Math.max(0, Math.min(i + 1, mergedItems.length - 1)));
+        keepInView(slashRef);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         setSlashIndex((i) => Math.max(i - 1, 0));
+        keepInView(slashRef);
         return;
       }
       if (e.key === 'Enter' && mergedItems.length > 0) {
@@ -4367,7 +4376,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // The list can change under the index (the skills land after the menu
         // opened), so the lit row is clamped into it rather than trusted.
         const at = Math.min(Math.max(slashIndex, 0), mergedItems.length - 1);
-        insertSkill(mergedItems[at].name);
+        pickSlashItem(mergedItems[at]);
         return;
       }
       if (e.key === 'Escape') {
@@ -4386,11 +4395,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setAtIndex((i) => Math.max(0, Math.min(i + 1, atRows.length - 1)));
+        keepInView(atRef);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         setAtIndex((i) => Math.max(i - 1, 0));
+        keepInView(atRef);
         return;
       }
       // Enter/Tab：目录→进入，文件→选定。Tab 便于逐级深入。
@@ -4536,6 +4547,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
+  /** The arrow keys can move past the edge of a scrolling menu. */
+  function keepInView(menu: { current: HTMLElement | null }) {
+    requestAnimationFrame(() => menu.current?.querySelector('.active:not([role="tab"])')?.scrollIntoView({ block: 'nearest' }));
+  }
+  function pickSlashItem(item: SlashMenuItem) {
+    if (!item.page) return insertSkill(item.name);
+    // The page opens over the draft, which only loses the command itself.
+    const ta = textareaRef.current;
+    const pos = ta?.selectionStart ?? input.length;
+    const range = detectSlashMenuQuery(ta?.value ?? input, pos);
+    if (range) setInput(input.slice(0, range.start) + input.slice(pos), range.start);
+    setSlashOpen(false);
+    onOpenPage(item.page);
+  }
   // 从光标前的 / 替换为选中的技能名。
   function insertSkill(name: string) {
     const ta = textareaRef.current;
@@ -4698,7 +4723,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function insertAtCursor(text: string, replaceSkill = false) {
     const ta = textareaRef.current;
     if (replaceSkill) {
-      setInput(text);
+      // The skill goes in front of what was already written, in place of one
+      // chosen before; the draft becomes what it is asked to do.
+      setInput(text + (ta?.value ?? input).replace(/^\/[^\s/]+(?:\s+|$)/, ''), text.length);
     } else if (!ta) {
       setInput((v) => v + text);
     } else {
@@ -5435,7 +5462,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               >{t(`mention.${kind}`)}</button>)}
           </div>
           {atKind !== 'files' && atSessionError && <div class="at-empty">{t('mention.error')}</div>}
-          {atMenuLoading && <div class="at-loading">Loading...</div>}
+          {atMenuLoading && <div class="at-loading">{t('attach.skillsLoading')}</div>}
           {!atMenuLoading && atRows.map((item, i) => (
             <button
               key={item.session ? `s:${item.session.project_hash}/${item.session.id}` : (item.up ? 'up:' : item.is_dir ? 'd:' : 'f:') + item.name}
@@ -5451,8 +5478,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               type="button"
               title={item.session ? `${item.session.working_dir} · ${item.session.id}` : item.up ? '..' : (item.full ?? atDirPart + item.name + (item.is_dir ? '/' : ''))}
             >
-              <span class="at-icon">{item.session ? '💬' : item.up ? '⬆' : item.is_dir ? '📁' : '📄'}</span>
-              <span class="at-name">{item.session ? `${t('mention.sessionLabel')} · ${!item.session.name || item.session.name.startsWith('session-') ? `${t('mention.unnamedSession')} · ${new Date(item.session.updated_at * 1000).toLocaleString()}` : item.session.name}` : item.up ? '..' : (item.full ?? atDirPart + item.name + (item.is_dir ? '/' : ''))}</span>
+              <span class="at-icon">{item.session ? <ChatIcon /> : item.up ? <ArrowUp size={14} /> : item.is_dir ? <FolderIcon size={14} /> : <FileIcon size={14} />}</span>
+              <span class="at-name">{item.session ? `${t('mention.sessionLabel')} · ${!item.session.name || item.session.name.startsWith('session-') ? `${t('mention.unnamedSession')} · ${new Date(item.session.updated_at * 1000).toLocaleString()}` : item.session.name}` : item.up ? '..' : item.name.replace(/\/$/, '').split('/').pop()}</span>
+              {!item.session && !item.up && <small class="at-session-meta">{(item.full ?? atDirPart + item.name).replace(/\/$/, '').split('/').slice(0, -1).join('/')}</small>}
               {item.session && <small class="at-session-meta">{item.session.working_dir} · {new Date(item.session.updated_at * 1000).toLocaleString()}</small>}
             </button>
           ))}
@@ -5464,24 +5492,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       {hooksOpen && <HooksDialog key={sessionId} onClose={() => setHooksOpen(false)} />}
       {slashOpen && (
         <div class="slash-popover" ref={slashRef}>
-          {slashLoading && <div class="at-empty">{t('attach.skillsLoading')}</div>}
-          {slashFailed && <button class="slash-row" onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); void refreshSkills(); }}>{t(slashSkills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{slashError && <span class="slash-desc">{slashError}</span>}</button>}
-          {!slashLoading && !slashFailed && slashSkillsOnly && slashSkills?.length === 0 && <div class="at-empty">{t('attach.skillsEmpty')}</div>}
-          {slashItems.map((item, i) => (
-            <button
+          {(slashQuery || slashSkillsOnly) && slashLoading && <div class="at-empty">{t('attach.skillsLoading')}</div>}
+          {(slashQuery || slashSkillsOnly) && slashFailed && <button type="button" class="slash-row" onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); void refreshSkills(); }}><WarningIcon /><span class="slash-name">{t(slashSkills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}</span>{slashError && <span class="slash-desc">{slashError}</span>}</button>}
+          {!slashLoading && !slashFailed && slashItems.length === 0 && <div class="at-empty">{t(slashSkillsOnly && slashSkills?.length === 0 ? 'attach.skillsEmpty' : 'mention.empty')}</div>}
+          {slashItems.map((item, i) => {
+            const ItemIcon = item.kind === 'skill' ? SparklesIcon : SLASH_ICONS[item.name] ?? TerminalIcon;
+            return <button
               key={`${item.kind}:${item.name}`}
               class={'slash-row' + (i === slashIndex ? ' active' : '')}
               // stopPropagation for the same reason as the @-menu rows above: keep
               // this inside-click from reaching the document click-outside handler.
-              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); insertSkill(item.name); }}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); pickSlashItem(item); }}
               onMouseEnter={() => setSlashIndex(i)}
               type="button"
               title={item.description || ''}
             >
-              <span class="slash-name">{item.display_name ? `${item.display_name} · /${item.name}` : `/${item.name}`}{item.usage && ` ${item.usage}`}</span>
-              {item.description && <span class="slash-desc">{item.description}</span>}
-            </button>
-          ))}
+              <ItemIcon size={16} />
+              <span class="slash-name">{item.title ?? item.display_name ?? `/${item.name}`}</span>
+              <span class="slash-desc">{item.description}</span>
+              {(item.title || item.display_name || item.usage) && <span class="slash-command">{(item.title || item.display_name) && `/${item.name}`}{item.usage && ` ${item.usage}`}</span>}
+            </button>;
+          })}
+          {!slashQuery && !slashSkillsOnly && <div class="slash-hint">{t('slash.more')}</div>}
         </div>
       )}
       <textarea
@@ -5500,7 +5532,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       <div class="input-footer">
         <div class="input-footer-primary">
           <AttachMenu
-            onInsert={insertAtCursor}
+            onOpenSkills={() => onOpenPage('skills')}
             onPickFile={() => setShowFilePicker(true)}
             onImportPatch={uploadPatch}
             onManageSpecs={()=>setSpecPicker('list')}

@@ -6,7 +6,7 @@ import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
 import { visibleWorkspaces, applyWorkspacePreference } from '../lib/workspaceActions';
-import { GearIcon, ScheduleIcon } from './icons';
+import { GearIcon, ScheduleIcon, PencilIcon, SparklesIcon } from './icons';
 import { BrandMark } from './BrandMark';
 // Session sidebar (Claude-Code-inspired: brand + collapse at top, CC-style
 // new-conversation row, live-filtered session list, settings at the bottom;
@@ -139,16 +139,6 @@ function PanelIcon() {
   );
 }
 
-/** Sparkles glyph for the Skills action. */
-function SparklesIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M8 1.3l1.15 3.1a2 2 0 0 0 1.2 1.2L13.4 6.8l-3.05 1.15a2 2 0 0 0-1.2 1.2L8 12.2 6.85 9.15a2 2 0 0 0-1.2-1.2L2.6 6.8l3.05-1.2a2 2 0 0 0 1.2-1.2z" />
-      <path d="M12.7 10.4l.5 1.35.5-1.35 1.35-.5-1.35-.5-.5-1.35-.5 1.35-1.35.5z" />
-    </svg>
-  );
-}
-
 /** Chevron-down glyph (for the Skills action's caret). */
 function ChevronDownIcon() {
   return (
@@ -204,14 +194,6 @@ function KebabIcon() {
       <circle cx="8" cy="3" r="1.4" />
       <circle cx="8" cy="8" r="1.4" />
       <circle cx="8" cy="13" r="1.4" />
-    </svg>
-  );
-}
-
-function PencilIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M10.8 2.6l2.6 2.6-7.3 7.3-3 .7.7-3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
     </svg>
   );
 }

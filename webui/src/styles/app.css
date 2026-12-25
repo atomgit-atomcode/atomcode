@@ -2609,10 +2609,13 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   overflow: hidden;
   color: var(--app-menu-foreground);
   background: var(--app-menu-background);
-  border: 1px solid var(--app-menu-border);
+  border: 1px solid var(--app-border-strong);
   border-radius: var(--corner-radius-large);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.24);
+  box-shadow: var(--app-elevation-panel);
 }
+/* Focused when it appears so the keyboard and screen readers are in it; its
+   buttons show their own focus. */
+.interaction-dock-card:focus { outline: none; }
 
 .interaction-dock-header,
 .interaction-dock-footer {
@@ -2632,13 +2635,13 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 /* No divider lines: the header/body/footer read as one calm surface rather
    than three boxed-off sections, matching the borderless landing hero. */
 .permission-card .permission-header {
-  gap: 10px;
-  padding: 18px 20px 4px;
+  gap: 8px;
+  padding: 14px 16px 2px;
   border-bottom: none;
 }
-.permission-card .modal-body { padding: 12px 20px; }
+.permission-card .modal-body { gap: 10px; padding: 8px 16px 12px; }
 .permission-card .permission-footer {
-  padding: 8px 20px 18px;
+  padding: 4px 16px 14px;
   border-top: none;
 }
 .permission-logo {
@@ -2650,19 +2653,16 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 .permission-title {
   font-family: var(--app-sans-font-family);
-  font-size: 1.125rem !important;
+  font-size: 0.9375rem !important;
   font-weight: 600 !important;
-  letter-spacing: -0.01em;
-  color: var(--app-brand-text) !important;
+  color: var(--app-primary-foreground) !important;
 }
-.permission-card .permission-tag {
-  background: rgba(128, 128, 128, 0.10); background: color-mix(in srgb, var(--app-brand), transparent 84%);
-  color: var(--app-brand);
-}
+.permission-card .permission-tag { padding: 0; background: transparent; color: var(--app-caption-foreground); }
 /* Brief lead-in line under the header. */
 .permission-lead {
   font-family: var(--app-sans-font-family);
-  font-size: 1rem;
+  font-size: 0.875rem;
+  line-height: 1.55;
   color: var(--app-secondary-foreground);
   margin: 0;
 }
@@ -2675,13 +2675,16 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   background: var(--app-tool-background);
   border-radius: var(--corner-radius-medium);
 }
-/* Pill-shaped actions to match the landing suggestions. A single clay
-   accent (批准) carries the eye; every other action is a quiet ghost button —
-   no competing green/filled colors. */
-.permission-footer .btn {
-  border-radius: 999px;
-  padding: 0 18px;
-}
+/* What the call would do. It wraps rather than scrolls sideways: nothing may
+   be off to the right of what is being approved. */
+.approval-code { margin: 0; padding: 10px 12px; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); color: var(--app-primary-foreground); font-family: var(--app-monospace-font-family); font-size: 0.8125rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-line { display: block; margin: 0 -12px; padding: 0 12px; }
+.approval-line.added { background: rgba(40, 140, 80, 0.16); }
+.approval-line.removed { background: rgba(190, 60, 70, 0.16); }
+.approval-file { color: var(--app-primary-foreground); font-family: var(--app-monospace-font-family); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.approval-field { display: flex; gap: 12px; font-size: 0.8125rem; }
+.approval-field code { min-width: 0; font-family: var(--app-monospace-font-family); overflow-wrap: anywhere; white-space: pre-wrap; }
+.approval-name { flex: none; color: var(--app-caption-foreground); font-size: 0.8125rem; }
 
 /* === UserInputCard (request_user_input tool) === */
 /* Option row: wraps a radio/checkbox + label body inline; the whole label is
@@ -2695,7 +2698,18 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   cursor: pointer;
   transition: background 0.1s;
 }
-.user-input-option:hover { background: var(--app-list-hover-background); }
+/* The whole row answers; what changes its wording sits at its end. */
+.user-input-option-main { display: flex; align-items: center; border-radius: var(--corner-radius-small); }
+.user-input-option-main:hover { background: var(--app-list-hover-background); }
+.user-input-option-main.selected { background: var(--app-list-active-background); }
+.user-input-option-main > .user-input-option { flex: 1; min-width: 0; }
+.user-input-edit-button { margin-right: 6px; color: var(--app-secondary-foreground); }
+@media (hover: hover) {
+  .user-input-option-main:not(:hover):not(:focus-within) > .user-input-edit-button { opacity: 0; }
+}
+.user-input-option-editor { display: flex; flex-direction: column; gap: 8px; padding: 6px 10px 8px 34px; }
+.user-input-edit-actions { display: flex; gap: 8px; }
+.policy-recovery-action:hover { background: var(--app-list-hover-background); }
 .user-input-option input[type="radio"],
 .user-input-option input[type="checkbox"] {
   flex-shrink: 0;
@@ -2711,7 +2725,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   min-width: 0;
 }
 .user-input-option-label {
-  font-size: 1rem;
+  font-size: 0.875rem;
   font-weight: 400;
   color: var(--app-primary-foreground);
   line-height: 1.4;
@@ -4303,153 +4317,61 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 
 .attach-divider { height: 1px; background: var(--app-input-border); margin: 4px 2px; }
 
-.attach-section-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 9px 3px;
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-}
-
-.attach-skill-list {
-  min-height: 44px;
-  max-height: 220px;
+/* === Completion above the composer: / commands and @ mentions ===
+   As wide as the composer, one line a choice. */
+.slash-popover,
+.at-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: min(340px, 40vh); max-height: min(340px, 40dvh);
   overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--app-menu-border);
+  border-radius: var(--corner-radius-large);
+  background: var(--app-menu-background);
+  box-shadow: var(--app-elevation-panel);
   display: flex;
   flex-direction: column;
 }
-.attach-note { padding: 8px 10px; font-size: 0.8125rem; line-height: 1.55; color: var(--app-secondary-foreground); word-break: break-word; }
-
-.attach-skill-row {
+.slash-row,
+.at-row {
   display: flex;
   flex-shrink: 0;
-  flex-direction: column;
-  gap: 1px;
+  align-items: center;
+  gap: 10px;
   width: 100%;
-  padding: 6px 9px;
+  min-height: 34px;
+  padding: 0 10px;
   border: none;
   background: transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  text-align: left;
-}
-.attach-skill-row:hover { background: var(--app-ghost-button-hover-background); }
-.attach-skill-name {
-  font-size: 0.8125rem;
-  font-family: var(--app-monospace-font-family);
+  border-radius: var(--corner-radius-small);
   color: var(--app-primary-foreground);
-}
-.attach-skill-desc {
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* === Slash-command (/) completion popover === */
-.slash-popover {
-  position: absolute;
-  bottom: calc(100% + 4px);
-  left: 0;
-  z-index: 40;
-  min-width: 220px;
-  max-width: 340px;
-  max-height: 240px;
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--app-input-border);
-  border-radius: var(--corner-radius-large);
-  background: var(--app-input-secondary-background);
-  box-shadow: 0 6px 24px #00000033;
-  display: flex;
-  flex-direction: column;
-}
-.slash-row {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  width: 100%;
-  padding: 6px 9px;
-  border: none;
-  background: transparent;
-  border-radius: 6px;
   cursor: pointer;
   text-align: left;
   font-family: inherit;
+  font-size: 0.875rem;
 }
-.slash-row.active {
-  background: var(--app-command-menu-active-background);
-  box-shadow: inset 2px 0 0 var(--app-command-menu-active-accent);
-}
-.slash-row:hover { background: var(--app-command-menu-hover-background); }
-.slash-name {
-  font-size: 0.8125rem;
-  font-family: var(--app-monospace-font-family);
-  color: var(--app-primary-foreground);
-  flex-shrink: 0;
-}
-.slash-desc {
-  font-size: 0.75rem;
-  color: var(--app-secondary-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* === @-mention file completion popover === */
-.at-popover {
-  position: absolute;
-  bottom: calc(100% + 4px);
-  left: 0;
-  z-index: 40;
-  min-width: 220px;
-  max-width: 340px;
-  max-height: 240px;
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--app-input-border);
-  border-radius: var(--corner-radius-large);
-  background: var(--app-input-secondary-background);
-  box-shadow: 0 6px 24px #00000033;
-  display: flex;
-  flex-direction: column;
-}
+.slash-row.active, .slash-row:hover,
+.at-row.active, .at-row:hover { background: var(--app-ghost-button-hover-background); }
+.slash-row svg, .at-icon { flex: none; color: var(--app-secondary-foreground); }
+.at-icon { display: inline-flex; }
+.slash-name, .at-name { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slash-desc,
+.at-session-meta { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--app-caption-foreground); font-size: 0.8125rem; text-overflow: ellipsis; white-space: nowrap; }
+.slash-command { flex: 0 1 auto; max-width: 40%; overflow: hidden; color: var(--app-caption-foreground); font-family: var(--app-monospace-font-family); font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.slash-hint { padding: 8px 10px 4px; color: var(--app-caption-foreground); font-size: 0.75rem; }
 .at-loading,
 .at-empty {
   padding: 10px;
   font-size: 0.8125rem;
   color: var(--app-secondary-foreground);
-  text-align: center;
 }
-.at-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 5px 8px;
-  border: none;
-  background: transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  text-align: left;
-  font-family: inherit;
-}
-.at-row.active {
-  background: var(--app-command-menu-active-background);
-  box-shadow: inset 2px 0 0 var(--app-command-menu-active-accent);
-}
-.at-row:hover { background: var(--app-command-menu-hover-background); }
-.at-icon { flex-shrink: 0; font-size: 0.875rem; }
-.at-name {
-  font-size: 0.8125rem;
-  font-family: var(--app-monospace-font-family);
-  color: var(--app-primary-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.at-tabs { display: flex; flex-shrink: 0; gap: 4px; padding: 0 0 6px; }
+.at-tabs button { border: 0; border-radius: var(--corner-radius-small); padding: 5px 10px; background: transparent; color: var(--app-secondary-foreground); font: inherit; font-size: 0.8125rem; cursor: pointer; }
+.at-tabs button.active { background: var(--app-list-active-background); color: var(--app-primary-foreground); font-weight: 500; }
 
 /* === Image attachments (pending thumbnails in input + in-message) === */
 .input-thumbs {
@@ -4963,10 +4885,6 @@ button.connection-status {
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
 
-.at-tabs { display: flex; gap: 4px; padding: 6px; border-bottom: 1px solid var(--app-input-border); }
-.at-tabs button { border: 0; border-radius: 5px; padding: 5px 12px; background: transparent; color: inherit; cursor: pointer; }
-.at-tabs button.active { background: var(--app-command-menu-active-background); font-weight: 600; }
-.at-session-meta { font-size: 11px; color: var(--app-secondary-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
 .session-reference-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
 .session-reference-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; border-radius: var(--corner-radius-small); padding: 5px 8px; font-size: 0.75rem; background: var(--app-tool-background); }
 .session-reference-chip button { border: 0; background: transparent; color: inherit; cursor: pointer; }

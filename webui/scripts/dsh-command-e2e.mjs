@@ -986,7 +986,7 @@ async function verify() {
     if (!skip) {
       await card.locator('.user-input-textarea').fill('amber-fixture');
       if (command === 'batch-question') {
-        await card.getByRole('button', {name:'→',exact:true}).click();
+        await card.getByRole('button', {name:/^(→|Next|下一题)$/}).click();
         await page.locator('.interaction-dock-card').filter({hasText:'Which region?'}).locator('textarea').fill('north-fixture');
       }
     }

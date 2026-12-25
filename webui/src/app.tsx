@@ -1018,6 +1018,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             onConversationInfo={setConversationInfo}
             tasksShownElsewhere={!!infoSession}
             skillInsert={skillInsert}
+            onOpenPage={setPage}
             composerInsert={composerInsert}
             onForkSession={handleForkSession}
             onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}

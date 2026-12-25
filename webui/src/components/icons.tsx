@@ -10,6 +10,14 @@ export const ChevronDown = ({ size = 12 }: { size?: number }) => <Icon size={siz
 export const ChevronRight = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="m6 4 4 4-4 4" /></Icon>;
 export const SearchIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><circle cx="7" cy="7" r="4.2" /><path d="m10.2 10.2 3.3 3.3" /></Icon>;
 export const ArrowLeft = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M13 8H3M7.2 3.8 3 8l4.2 4.2" /></Icon>;
+export const PencilIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m10.4 3.1 2.5 2.5-7.4 7.4-3 .5.5-3z" /></Icon>;
+export const TargetIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><circle cx="8" cy="8" r="5.5" /><circle cx="8" cy="8" r="2" /></Icon>;
+export const CompressIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 2v4M6 4.3 8 6.2l2-1.9M8 14v-4M6 11.7l2-1.9 2 1.9M3 8h10" /></Icon>;
+export const CopyIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><rect x="5" y="5" width="8" height="8" rx="1.5" /><path d="M3 10.5V4.2C3 3.5 3.5 3 4.2 3h6.3" /></Icon>;
+export const SparklesIcon = ({ size = 16 }: { size?: number }) => <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+  <path d="M8 1.3l1.15 3.1a2 2 0 0 0 1.2 1.2L13.4 6.8l-3.05 1.15a2 2 0 0 0-1.2 1.2L8 12.2 6.85 9.15a2 2 0 0 0-1.2-1.2L2.6 6.8l3.05-1.2a2 2 0 0 0 1.2-1.2z" />
+  <path d="M12.7 10.4l.5 1.35.5-1.35 1.35-.5-1.35-.5-.5-1.35-.5 1.35-1.35.5z" />
+</svg>;
 export const ArrowUp = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 13V3M3.8 7.2 8 3l4.2 4.2" /></Icon>;
 export const ArrowDown = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 3v10M3.8 8.8 8 13l4.2-4.2" /></Icon>;
 export const CloseIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m4 4 8 8M12 4l-8 8" /></Icon>;

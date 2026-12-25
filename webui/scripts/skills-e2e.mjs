@@ -79,6 +79,21 @@ try {
     await input.press('Enter');
     await page.getByText('Clock command completed', {exact:true}).waitFor();
     assert.equal(calls.at(-1).instance, 'second');
+    // A bare slash offers the common commands, not the skills; the keyboard
+    // reaches the last one in view, and that one opens its page.
+    await input.fill('/');
+    await page.locator('.slash-row').filter({ hasText: 'Code review' }).waitFor();
+    assert.equal(await page.locator('.slash-row').filter({ hasText: skill.name }).count(), 0);
+    const rows = await page.locator('.slash-row').count();
+    for (let i = 1; i < rows; i++) await input.press('ArrowDown');
+    await page.waitForFunction(() => {
+      const menu = document.querySelector('.slash-popover')?.getBoundingClientRect();
+      const active = document.querySelector('.slash-row.active')?.getBoundingClientRect();
+      return menu && active && active.top >= menu.top && active.bottom <= menu.bottom;
+    });
+    await page.locator('.slash-row').filter({ hasText: '/skills' }).click();
+    await page.locator('.skill-row').filter({ hasText: 'atomcode-smoke-test' }).click();
+    assert.equal(await input.inputValue(), `/${skill.name} `);
     await input.fill('/skills atom');
     const row = page.locator('.slash-row').filter({ hasText: skill.name });
     await row.waitFor();
