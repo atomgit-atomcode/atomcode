@@ -1479,7 +1479,7 @@ impl Plugin for CcHooksHostPlugin {
         "cc-hooks-host"
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["approval", "tools"]
+        &["approval", "tools", "agent-notice-sink"]
     }
     fn description(&self) -> &'static str {
         "run the hooks.json engine the coding runtime loaded, plugin hooks included"

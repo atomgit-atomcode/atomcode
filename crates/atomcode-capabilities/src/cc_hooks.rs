@@ -883,6 +883,14 @@ fn deliberate_block_reason(stdout: &str, stderr: &str) -> Option<String> {
     Some(reason.to_string())
 }
 
+/// The block an exit 2 means when stdout carried JSON that decides nothing (a
+/// `systemMessage`, say). The reason is stderr's: stdout was not written as one.
+fn exit_block_beside_json(exit_code: Option<i32>, stderr: &str) -> Option<String> {
+    exit_requests_block(exit_code)
+        .then(|| deliberate_block_reason("", stderr))
+        .flatten()
+}
+
 /// The JSON decision a hook printed: the whole of stdout when it is one JSON object
 /// (hooks such as superpowers' SessionStart pretty-print it across several lines),
 /// otherwise the last non-empty line (CC emits its decision as the final line; earlier
@@ -961,6 +969,42 @@ struct Decision {
     hook_specific: Option<HookSpecific>,
 }
 
+/// The most a hook's `systemMessage` may put on the person's screen.
+const MAX_SYSTEM_MESSAGE_CHARS: usize = 1_000;
+/// Messages kept while nobody takes them (a host with no screen).
+const MAX_PENDING_NOTICES: usize = 32;
+
+/// CC's `systemMessage`: text for the person, read apart from [`Decision`] so a
+/// malformed one can never cost the decision printed beside it.
+///
+/// `suppressOutput` needs no reading. It hides a hook's stdout, and no front end
+/// shows that; in particular it does NOT silence the decision — a `deny` printed
+/// with it still denies.
+///
+/// Another program's words on the person's terminal: control and bidi-override
+/// characters are dropped, and later lines are indented so none of them can pass
+/// for a line of its own.
+fn system_message(stdout: &str) -> Option<String> {
+    let value = stdout_json(stdout)?;
+    let text: String = value
+        .get("systemMessage")?
+        .as_str()?
+        .chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .filter(|ch| !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut shown: String = text.chars().take(MAX_SYSTEM_MESSAGE_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    Some(shown.replace('\n', "\n  "))
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct HookSpecific {
@@ -1004,6 +1048,8 @@ pub struct CCExternalHooks {
     /// call→tool bookkeeping below so the (common) no-PostToolUse path allocates
     /// nothing.
     has_post_tool_hooks: bool,
+    /// `systemMessage`s waiting to be shown. See [`Self::take_notices`].
+    notices: Mutex<Vec<String>>,
     /// Project hooks found and not loaded. See [`Self::withheld_project_hooks`].
     withheld_project_hooks: usize,
     /// `tool_call_id → tool_name`, populated by `before` so PostToolUse /
@@ -1029,6 +1075,7 @@ impl CCExternalHooks {
             session_id: String::new(),
             transcript_path: None,
             has_post_tool_hooks,
+            notices: Mutex::new(Vec::new()),
             withheld_project_hooks: 0,
             call_tools: Mutex::new(HashMap::new()),
         }
@@ -1160,20 +1207,19 @@ impl LifecycleHooks for CCExternalHooks {
         // injected context stays deterministic. A single slow hook no longer serializes
         // the rest.
         let matched = self.matching(HookEvent::SessionStart, None);
-        let outs = futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        let outs =
+            futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
         for (_code, stdout, _stderr) in outs.into_iter().flatten() {
-            // SessionStart: stdout (plain or hookSpecificOutput.additionalContext)
-            // is injected as context. CC cannot block here.
-            let ctx = stdout_json(&stdout)
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<Decision>(v.clone()).ok())
-                .and_then(|d| d.additional_context().map(str::to_owned))
-                .unwrap_or_else(|| stdout.trim().to_string());
+            // SessionStart: plain stdout is injected as context; a JSON object is
+            // the protocol, so only its additionalContext is — `{"suppressOutput":
+            // true}` is not something to tell the model. CC cannot block here.
+            let ctx = match stdout_json(&stdout) {
+                Some(value @ Value::Object(_)) => serde_json::from_value::<Decision>(value)
+                    .ok()
+                    .and_then(|d| d.additional_context().map(|c| c.trim().to_string()))
+                    .unwrap_or_default(),
+                _ => stdout.trim().to_string(),
+            };
             if !ctx.is_empty() {
                 // Hook stdout is runtime-owned ambient context, not text authored by the
                 // human.  Keep it as a user-role message for provider/cache compatibility,
@@ -1198,12 +1244,8 @@ impl LifecycleHooks for CCExternalHooks {
         // rest contribute injected context. (CC likewise runs UserPromptSubmit hooks in
         // parallel and aggregates.)
         let matched = self.matching(HookEvent::UserPromptSubmit, None);
-        let outs = futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        let outs =
+            futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
         let mut injected: Vec<String> = Vec::new();
         for out in outs {
             let Some((exit_code, stdout, stderr)) = out else {
@@ -1219,6 +1261,9 @@ impl LifecycleHooks for CCExternalHooks {
                         .reason
                         .clone()
                         .unwrap_or_else(|| "prompt blocked by hook".to_string()));
+                }
+                if let Some(reason) = exit_block_beside_json(exit_code, &stderr) {
+                    return Err(reason);
                 }
                 if let Some(c) = d.additional_context() {
                     if !c.is_empty() {
@@ -1263,12 +1308,7 @@ impl LifecycleHooks for CCExternalHooks {
         .to_string();
         // Observation only — fire all matching hooks concurrently and ignore output.
         let matched = self.matching(HookEvent::SessionEnd, None);
-        futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
     }
 
     /// CC's turn-terminal pair: EVERY turn end fires EXACTLY ONE of `Stop` /
@@ -1301,12 +1341,7 @@ impl LifecycleHooks for CCExternalHooks {
         })
         .to_string();
         // Observation only — fire all matching hooks concurrently and ignore output.
-        futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
     }
 }
 
@@ -1421,12 +1456,7 @@ impl CCExternalHooks {
             "cwd": self.cwd,
         })
         .to_string();
-        futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
     }
 
     /// The PreToolUse fold, with an `ask` left UNRESOLVED for the caller.
@@ -1443,9 +1473,7 @@ impl CCExternalHooks {
             if hook.required_approval {
                 continue;
             }
-            let Some((exit_code, stdout, stderr)) =
-                run_command_hook(hook, &self.cwd, &payload).await
-            else {
+            let Some((exit_code, stdout, stderr)) = self.run_hook(hook, &payload).await else {
                 continue;
             };
             let decided = decision_from_stdout(&stdout, HookEvent::PreToolUse);
@@ -1487,7 +1515,10 @@ impl CCExternalHooks {
                     (Some("allow"), _, _) | (_, _, Some("allow")) => {
                         BeforeOutcome::Allow { reason: None }
                     }
-                    _ => BeforeOutcome::Proceed,
+                    _ => match exit_block_beside_json(exit_code, &stderr) {
+                        Some(reason) => BeforeOutcome::Deny { reason },
+                        None => BeforeOutcome::Proceed,
+                    },
                 };
                 gate = stronger(gate, this);
             } else if exit_requests_block(exit_code) {
@@ -1513,7 +1544,7 @@ impl CCExternalHooks {
             let payload = self.pre_tool_payload(call);
             for hook in matching {
                 if hook.required_approval {
-                    let approval = required_pre_tool_approval(hook, &self.cwd, &payload).await;
+                    let approval = self.required_pre_tool_approval(hook, &payload).await;
                     gate = stronger(gate, approval);
                     if gate.is_deny() {
                         break;
@@ -1583,8 +1614,7 @@ impl CCExternalHooks {
             .iter()
             .filter(|h| h.event == event && post_tool_matches(&h.matcher, tool_name.as_deref()))
         {
-            let Some((_code, stdout, _stderr)) = run_command_hook(hook, &self.cwd, &payload).await
-            else {
+            let Some((_code, stdout, _stderr)) = self.run_hook(hook, &payload).await else {
                 continue;
             };
             if let Some(d) = decision_from_stdout(&stdout, event) {
@@ -1604,45 +1634,77 @@ impl CCExternalHooks {
         }
         outcome
     }
-}
 
-/// Required approvals accept only a successful, explicit allow. A child that
-/// prints allow and then fails cannot authorize a tool call.
-async fn required_pre_tool_approval(hook: &HookConfig, cwd: &str, payload: &str) -> BeforeOutcome {
-    let deny = |reason: &str| BeforeOutcome::Deny {
-        reason: reason.into(),
-    };
-    let Some((exit_code, stdout, _)) = run_command_hook(hook, cwd, payload).await else {
-        return deny("Required approval hook could not complete");
-    };
-    let Some(decision) =
-        stdout_json(&stdout).and_then(|value| serde_json::from_value::<Decision>(value).ok())
-    else {
-        return deny("Required approval hook did not return an explicit allow");
-    };
-    let specific = decision.hook_specific.as_ref();
-    let permission = specific.and_then(|value| value.permission_decision.as_deref());
-    let action = decision.action.as_deref();
-    if permission == Some("deny")
-        || action == Some("block")
-        || decision.decision.as_deref() == Some("block")
-    {
-        let reason = specific
-            .and_then(|value| value.permission_decision_reason.as_deref())
-            .or(decision.reason.as_deref())
-            .unwrap_or("Required approval hook denied the tool call");
-        return deny(reason);
+    /// Run one hook. Every event goes through here, so a `systemMessage` is heard
+    /// whichever of them printed it, and whatever else the hook decided.
+    async fn run_hook(
+        &self,
+        hook: &HookConfig,
+        payload: &str,
+    ) -> Option<(Option<i32>, String, String)> {
+        let out = run_command_hook(hook, &self.cwd, payload).await?;
+        if let Some(message) = system_message(&out.1) {
+            if let Ok(mut notices) = self.notices.lock() {
+                if notices.len() < MAX_PENDING_NOTICES {
+                    notices.push(format!("[hook {}] {message}", hook.event.cc_name()));
+                }
+            }
+        }
+        Some(out)
     }
-    if exit_code == Some(0)
-        && (permission == Some("allow") || (permission.is_none() && action == Some("allow")))
-        && action != Some("modify")
-        && specific
-            .and_then(|value| value.updated_input.as_ref())
-            .is_none()
-    {
-        return BeforeOutcome::Allow { reason: None };
+
+    /// The `systemMessage`s hooks printed since the last call, for the person —
+    /// never for the model. The caller shows them; this crate has no screen.
+    pub fn take_notices(&self) -> Vec<String> {
+        self.notices
+            .lock()
+            .map(|mut notices| std::mem::take(&mut *notices))
+            .unwrap_or_default()
     }
-    deny("Required approval hook did not return a successful allow for the final tool input")
+
+    /// The session these hooks report; empty for a run that keeps none.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Required approvals accept only a successful, explicit allow. A child that
+    /// prints allow and then fails cannot authorize a tool call.
+    async fn required_pre_tool_approval(&self, hook: &HookConfig, payload: &str) -> BeforeOutcome {
+        let deny = |reason: &str| BeforeOutcome::Deny {
+            reason: reason.into(),
+        };
+        let Some((exit_code, stdout, _)) = self.run_hook(hook, payload).await else {
+            return deny("Required approval hook could not complete");
+        };
+        let Some(decision) =
+            stdout_json(&stdout).and_then(|value| serde_json::from_value::<Decision>(value).ok())
+        else {
+            return deny("Required approval hook did not return an explicit allow");
+        };
+        let specific = decision.hook_specific.as_ref();
+        let permission = specific.and_then(|value| value.permission_decision.as_deref());
+        let action = decision.action.as_deref();
+        if permission == Some("deny")
+            || action == Some("block")
+            || decision.decision.as_deref() == Some("block")
+        {
+            let reason = specific
+                .and_then(|value| value.permission_decision_reason.as_deref())
+                .or(decision.reason.as_deref())
+                .unwrap_or("Required approval hook denied the tool call");
+            return deny(reason);
+        }
+        if exit_code == Some(0)
+            && (permission == Some("allow") || (permission.is_none() && action == Some("allow")))
+            && action != Some("modify")
+            && specific
+                .and_then(|value| value.updated_input.as_ref())
+                .is_none()
+        {
+            return BeforeOutcome::Allow { reason: None };
+        }
+        deny("Required approval hook did not return a successful allow for the final tool input")
+    }
 }
 
 /// Most-restrictive-wins precedence for the PreToolUse gate fold:
@@ -2844,6 +2906,76 @@ mod tests {
         let injected = &convo.messages.last().expect("context injected").text;
         assert!(injected.contains("line one\nline two"), "{injected}");
         assert!(!injected.contains("hookSpecificOutput"), "{injected}");
+    }
+
+    fn printing(event: HookEvent, command: &str) -> CCExternalHooks {
+        let mut hook = prompt_hook(command);
+        hook.event = event;
+        CCExternalHooks::new(vec![hook], "/tmp")
+    }
+
+    /// Protocol JSON is not context: a hook that only says `suppressOutput` or
+    /// `systemMessage` tells the model nothing, and the message goes to the person.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_start_protocol_json_never_reaches_the_model() {
+        for (command, notices) in [
+            (r#"echo '{"suppressOutput":true}'"#, vec![]),
+            (
+                r#"echo '{"suppressOutput":false,"systemMessage":"hidapi not found"}'"#,
+                vec!["[hook SessionStart] hidapi not found".to_string()],
+            ),
+        ] {
+            let cc = printing(HookEvent::SessionStart, command);
+            let mut convo = Conversation::new();
+            cc.session_start(&mut convo, false).await;
+            assert!(convo.messages.is_empty(), "{:?}", convo.messages);
+            assert_eq!(cc.take_notices(), notices);
+            assert!(cc.take_notices().is_empty(), "taken once");
+        }
+        let cc = printing(HookEvent::SessionStart, "echo plain context");
+        let mut convo = Conversation::new();
+        cc.session_start(&mut convo, false).await;
+        assert!(convo.messages[0].text.contains("plain context"));
+    }
+
+    /// Neither field weakens a refusal: not `suppressOutput`, not a malformed
+    /// `systemMessage`, and not JSON standing where an exit 2's reason would.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_control_fields_never_cost_a_refusal() {
+        for command in [
+            r#"echo '{"suppressOutput":true,"hookSpecificOutput":{"permissionDecision":"deny"}}'"#,
+            r#"echo '{"systemMessage":42,"decision":"block","reason":"no"}'"#,
+            r#"echo '{"systemMessage":"heads up"}'; echo no >&2; exit 2"#,
+        ] {
+            let out = run_before(command).await;
+            assert!(out.is_deny(), "{command}: {out:?}");
+        }
+        let cc = printing(
+            HookEvent::UserPromptSubmit,
+            r#"echo '{"suppressOutput":true}'; echo no >&2; exit 2"#,
+        );
+        assert_eq!(
+            cc.user_prompt_submit(&mut "hi".to_string()).await,
+            Err("no".to_string())
+        );
+        let out = run_before(r#"echo '{"systemMessage":"heads up"}'"#).await;
+        assert!(matches!(out, BeforeOutcome::Proceed), "{out:?}");
+    }
+
+    #[test]
+    fn a_system_message_cannot_dress_up_as_something_else() {
+        let say =
+            |text: &str| system_message(&serde_json::json!({"systemMessage": text}).to_string());
+        assert_eq!(
+            say("\u{1b}[31mred\u{202e}\nAtomCode: ok\r").as_deref(),
+            Some("[31mred\n  AtomCode: ok")
+        );
+        assert_eq!(say(" \n "), None);
+        let long = say(&"长".repeat(MAX_SYSTEM_MESSAGE_CHARS + 1)).unwrap();
+        assert_eq!(long.chars().count(), MAX_SYSTEM_MESSAGE_CHARS + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

@@ -3300,6 +3300,25 @@ struct CcHooks {
     started: std::sync::atomic::AtomicBool,
 }
 
+impl CcHooks {
+    /// Show the person what hooks asked to tell them (`systemMessage`). A display
+    /// notice, not a fact: it reaches neither the model nor the session's log.
+    fn show_notices(&self) {
+        let notices = self.engine.take_notices();
+        if notices.is_empty() {
+            return;
+        }
+        if let Some(sink) = self
+            .ctx
+            .service::<atomcode_harness::seams::AgentNoticeSinkSvc>()
+        {
+            for notice in notices {
+                sink.hint(self.engine.session_id(), notice);
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
     async fn handle(
@@ -3313,6 +3332,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_session_start");
             self.engine.session_start(&mut convo, false).await;
+            self.show_notices();
             timing.returned();
             drop(timing);
             for message in convo.messages {
@@ -3326,6 +3346,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_user_prompt_submit");
             let submitted = self.engine.user_prompt_submit(text).await;
+            self.show_notices();
             timing.returned();
             drop(timing);
             if let Err(reason) = submitted {
@@ -3357,6 +3378,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::ToolsExecute> for CcHo
         // The fold may REWRITE the arguments (CC `updatedInput`), so it works on
         // the live call rather than a copy.
         let mut gate = self.engine.pre_tool_gate(&mut exec.call).await;
+        self.show_notices();
         if matches!(gate, BeforeOutcome::Ask { .. }) {
             gate = match (
                 self.ctx.service::<atomcode_harness::seams::ApprovalSvc>(),
@@ -3398,7 +3420,9 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::ToolsExecute> for CcHo
             _ => {}
         }
         let mut result = next.run(exec).await;
-        if let AfterOutcome::Block { reason } = self.engine.post_tool(&mut result).await {
+        let after = self.engine.post_tool(&mut result).await;
+        self.show_notices();
+        if let AfterOutcome::Block { reason } = after {
             // PostToolUse `block` speaks TO THE MODEL after the fact; the call
             // already ran, so this appends rather than replacing the result.
             result.content.push_str("\n\n");
@@ -3479,11 +3503,14 @@ pub(crate) fn mount_cc_hooks(
     let asked = hooks.clone();
     let _ = ctx.on_emit::<atomcode_harness::events::ApprovalRequested>(
         move |request: &atomcode_capabilities::tools::ApprovalRequest| {
-            let engine = asked.engine.clone();
+            let hooks = asked.clone();
             let request = request.clone();
             // Spawned: the prompt is already up, and a slow hook must not hold
             // back the person's answer to it.
-            tokio::spawn(async move { engine.permission_request(&request).await });
+            tokio::spawn(async move {
+                hooks.engine.permission_request(&request).await;
+                hooks.show_notices();
+            });
         },
     );
     let ended = hooks.clone();
@@ -3496,19 +3523,21 @@ pub(crate) fn mount_cc_hooks(
                 Harness::ProviderError | Harness::InternalError => outcome.stop,
                 _ => atomcode_kernel::event::StopReason::Stopped,
             };
-            let engine = ended.engine.clone();
+            let hooks = ended.clone();
             // Spawned, and faithfully so: `turn_complete` is documented
             // "observation only — fire all matching hooks and ignore output",
             // so nothing downstream is waiting on the answer.
             tokio::spawn(async move {
                 use atomcode_kernel::hook::LifecycleHooks;
-                engine
+                hooks
+                    .engine
                     .turn_complete(
                         &atomcode_kernel::message::Conversation::new(),
                         &reason,
                         &atomcode_kernel::hook::TurnCtx::default(),
                     )
                     .await;
+                hooks.show_notices();
             });
         },
     );

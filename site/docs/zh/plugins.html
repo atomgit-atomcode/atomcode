@@ -245,8 +245,14 @@ atomcode plugin marketplace remove|update|list</code></pre>
         <li><strong>stdout 输出 JSON</strong> <code>{"decision": "block", "reason": "..."}</code> —— 阻断,显式给原因。</li>
         <li><strong>stdout 输出 JSON</strong> <code>{"hookSpecificOutput": {"additionalContext": "..."}}</code> —— 把 <code>additionalContext</code> 追加到用户消息后,作为 LLM 的额外上下文。</li>
         <li><strong>stdout 输出纯文本</strong> —— 整段作为 <code>additionalContext</code> 注入。</li>
-        <li><strong>空 stdout / 不可解析 JSON</strong> —— 放行,prompt 原样进入 LLM。</li>
+        <li><strong>空 stdout,或不含上述字段的 JSON</strong> —— 放行,prompt 原样进入 LLM。不可解析的 JSON 按纯文本处理。</li>
       </ul>
+      <p>所有会触发的事件都支持以下两个字段,可与其他字段同时输出:</p>
+      <ul>
+        <li><code>{"systemMessage": "..."}</code> —— 只显示给用户,不发给 LLM,也不写入会话。显示为 <code>[hook 事件名] ...</code>,最多 1000 字符。</li>
+        <li><code>{"suppressOutput": true}</code> —— 兼容 Claude Code。hook 的 stdout 本来就不展示给用户;同时输出的阻断等决定仍然生效。</li>
+      </ul>
+      <p><code>SessionStart</code> 输出 JSON 对象时,只有 <code>additionalContext</code> 会给 LLM;输出纯文本时整段作为上下文。调试日志请写到 stderr。各事件的完整 stdout 格式见仓库中的 <code>docs/hooks.md</code>。</p>
       <p>AtomCode 解析 stdout 时,优先用<strong>最后一个非空行</strong>试 JSON;失败再回退到整段文本注入 —— 让 hook 脚本可以前置打印 debug 输出而不影响最终决策。</p>
 
       <h3 id="路径变量">路径变量</h3>

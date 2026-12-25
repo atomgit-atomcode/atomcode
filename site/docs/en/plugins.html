@@ -245,8 +245,14 @@ atomcode plugin marketplace remove|update|list</code></pre>
         <li><strong>JSON on stdout</strong> <code>{"decision": "block", "reason": "..."}</code> — block with an explicit reason.</li>
         <li><strong>JSON on stdout</strong> <code>{"hookSpecificOutput": {"additionalContext": "..."}}</code> — append <code>additionalContext</code> to the user message as extra LLM context.</li>
         <li><strong>Plain text on stdout</strong> — the whole block is injected as <code>additionalContext</code>.</li>
-        <li><strong>Empty stdout / unparseable JSON</strong> — passthrough; the prompt reaches the LLM unchanged.</li>
+        <li><strong>Empty stdout, or JSON with none of the fields above</strong> — passthrough; the prompt reaches the LLM unchanged. Unparseable JSON is treated as plain text.</li>
       </ul>
+      <p>Every event that fires accepts these two fields, next to any others:</p>
+      <ul>
+        <li><code>{"systemMessage": "..."}</code> — shown to the user only; not sent to the LLM or saved in the session. It appears as <code>[hook EventName] ...</code>, at most 1,000 characters.</li>
+        <li><code>{"suppressOutput": true}</code> — accepted for Claude Code compatibility. A hook's stdout is never shown to the user anyway; a block or other decision printed beside it still applies.</li>
+      </ul>
+      <p>When <code>SessionStart</code> prints a JSON object, only its <code>additionalContext</code> reaches the LLM; plain text is used whole as context. Write debug output to stderr. <code>docs/hooks.md</code> in the repository lists the full stdout format of each event.</p>
       <p>When parsing stdout, AtomCode first tries the <strong>last non-empty line</strong> as JSON; on failure it falls back to whole-text injection — so a hook script can print debug output earlier without affecting the final decision.</p>
 
       <h3 id="path-variables">Path variables</h3>

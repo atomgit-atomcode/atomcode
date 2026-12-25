@@ -2342,6 +2342,103 @@ async fn a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A hook's `systemMessage` is shown to the person, from every event that can
+/// print one, and the model never sees it; `suppressOutput` beside a refusal does
+/// not undo the refusal.
+///
+/// Negative control: drop a `show_notices` call and its event's line is missing.
+#[cfg(unix)]
+async fn a_hooks_system_message_is_shown_to_the_person_and_not_the_model() {
+    let env = env();
+    let project = env.project.path();
+    let say = |event: &str| {
+        serde_json::json!({
+            "event": event,
+            "command": format!("echo '{{\"systemMessage\":\"note from {event}\"}}'"),
+        })
+    };
+    let events = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUseFailure",
+        "Stop",
+    ];
+    let mut hooks: serde_json::Map<String, serde_json::Value> = events
+        .iter()
+        .map(|event| (event.to_string(), say(event)))
+        .collect();
+    hooks.insert(
+        "guard".into(),
+        serde_json::json!({
+            "event": "PreToolUse",
+            "matcher": "grep",
+            "command": "echo '{\"suppressOutput\":true,\"decision\":\"block\",\"reason\":\"no searching\"}'",
+        }),
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({ "hooks": hooks }).to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    let outside = outside_dir();
+    let refused = outside.path().join("refused.txt");
+    let mut prompts = vec![
+        "search needle".to_string(),
+        "read no-such-file.txt".to_string(),
+        format!("write {}", refused.display()),
+    ]
+    .into_iter();
+    let first = prompts.next().unwrap();
+    runtime.handle.submit(UserInput::from(first)).await.unwrap();
+
+    // Stop and PermissionRequest hooks are spawned, so their lines may follow the
+    // turn's end: read until every event has been heard.
+    let mut missing: Vec<&str> = events.to_vec();
+    let mut finished = 0;
+    while !missing.is_empty() || finished < 3 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("never shown: {missing:?}, {finished} turns ended"))
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::TurnFinished(_) => {
+                finished += 1;
+                if let Some(text) = prompts.next() {
+                    runtime.handle.submit(UserInput::from(text)).await.unwrap();
+                }
+            }
+            CodingRuntimeEvent::Request(request) => runtime
+                .handle
+                .respond(request.id, serde_json::json!({ "decision": "deny" }))
+                .await
+                .unwrap(),
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Hint(text)) => {
+                missing.retain(|event| text != format!("[hook {event}] note from {event}"));
+            }
+            _ => {}
+        }
+    }
+    let requests = recorder.requests.lock().unwrap().clone();
+    let seen: Vec<&Message> = requests.iter().flatten().collect();
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m.text.contains("note from") || m.text.contains("suppressOutput")),
+        "the model was shown a message meant for the person"
+    );
+    assert!(seen
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("no searching")));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A Claude Code hook told where the session's transcript is gets the session's
 /// log, which replaced the transcript (`docs/adr/0024` §14) — and by the time
 /// the hook runs, the turn it is told about is in that file.
@@ -8157,6 +8254,8 @@ mod criteria {
         the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused,
         #[cfg(unix)]
         a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer,
+        #[cfg(unix)]
+        a_hooks_system_message_is_shown_to_the_person_and_not_the_model,
         a_stop_hook_is_pointed_at_the_sessions_log,
         the_datalog_is_written_when_it_is_on,
         an_eager_todo_reminder_rides_the_first_request,
