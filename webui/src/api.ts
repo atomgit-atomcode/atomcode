@@ -137,7 +137,7 @@ export interface QuotaWindow {
 }
 
 export async function getCodingPlanQuota(signal: AbortSignal) {
-  const response = await apiFetch('/codingplan/usage/summary', { headers: authHeaders(), signal });
+  const response = await startupRead('/codingplan/usage/summary', { headers: authHeaders(), signal });
   const summary = await readJson<{
     available: boolean;
     plan?: { name: string } | null;
@@ -858,6 +858,8 @@ export interface ProjectState {
   // list by this (not the mutable `working_dir` string) so sessions whose
   // stored working_dir was restamped can't leak across projects.
   project_hash?: string;
+  /** Whether this host can run runtime packages; only the Android app can. */
+  runtime_packages?: boolean;
 }
 
 export async function getProject(): Promise<ProjectState> {
@@ -960,6 +962,22 @@ export interface TunnelStatus {
   remote_url: string | null;
   /** SVG string of the QR code for remote_url; null when not usable */
   qr_svg: string | null;
+}
+
+export type RemoteDevice = { id: string; name: string; created: number; expires: number };
+
+export async function listRemoteDevices(): Promise<RemoteDevice[]> {
+  const resp = await apiFetch('/tunnel/devices', { headers: authHeaders() });
+  if (resp.status === 404 || resp.status === 403) return [];
+  const devices = await readJson<RemoteDevice[]>(resp);
+  return Array.isArray(devices) ? devices : [];
+}
+
+export async function revokeRemoteDevice(id: string): Promise<void> {
+  const resp = await apiFetch('/tunnel/devices/' + encodeURIComponent(id), {
+    method: 'DELETE', headers: authHeaders(),
+  });
+  if (!resp.ok && resp.status !== 404) throw await failure(resp);
 }
 
 export async function getTunnelStatus(): Promise<TunnelStatus> {
@@ -2515,7 +2533,10 @@ export async function setMarketBase(base: string): Promise<{ success: boolean; e
 
 // User-driven workspace pane. These calls never invoke an agent.
 export async function workbenchRequest<T>(path: string, body?: unknown, method?: string): Promise<T> {
-  const response = await apiFetch('/workbench/' + path, {
+  const url = '/workbench/' + path;
+  // Terminal polling has its own lifecycle. Never replay edits, Git actions or terminal input.
+  const read = body === undefined && (!method || method === 'GET') && !path.startsWith('terminals/');
+  const response = read ? await startupRead(url, { headers: authHeaders() }) : await apiFetch(url, {
     method: method || (body === undefined ? 'GET' : 'POST'),
     headers: { ...authHeaders(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -2524,7 +2545,7 @@ export async function workbenchRequest<T>(path: string, body?: unknown, method?:
   return readJson<T>(response);
 }
 export async function workbenchPreview(session: string, path: string, signal?: AbortSignal): Promise<Blob> {
-  const response = await apiFetch('/workbench/preview?' + new URLSearchParams({ session_id: session, path }), { headers: authHeaders(), signal });
+  const response = await startupRead('/workbench/preview?' + new URLSearchParams({ session_id: session, path }), { headers: authHeaders(), signal });
   if (!response.ok) throw await failure(response);
   return response.blob();
 }

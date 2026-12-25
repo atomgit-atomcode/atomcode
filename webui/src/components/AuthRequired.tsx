@@ -1,6 +1,6 @@
 import { canReplacePairing } from '../lib/relayDraft';
 import { useEffect, useState } from 'preact/hooks';
-import { relayPairingTarget } from '../lib/transport';
+import { connectionChoices, relayPairingTarget, forgetRelayPairing, pairedDevice } from '../lib/transport';
 import { useT } from '../settings';
 
 /**
@@ -33,7 +33,15 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
   return (
     <div class="auth-required">
       <div class="auth-required-card">
-        {relayStatus ? <>
+        {relayStatus === 'missing' && connectionChoices.length > 0 ? <>
+          <h1>{t('remote.choose')}</h1>
+          {connectionChoices.map(({ device, project }) =>
+            <button class="btn-auth-retry" key={device} onClick={() => {
+              const query = new URLSearchParams({ device });
+              if (new URLSearchParams(location.search).get('sync') === '1') query.set('sync', '1');
+              location.replace('/webui/?' + query);
+            }}><bdi>{project || 'WebUI'}</bdi> · {device.slice(0, 6)}</button>)}
+        </> : relayStatus ? <>
           <h1>{t(relayStatus === 'waiting' ? 'auth.relay.waiting' : 'auth.relay.title')}</h1>
           <p role="status">{t(`auth.relay.${relayStatus}Body` as const)}</p>
           {relayStatus === 'waiting' && !replaceLink
@@ -60,10 +68,27 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
         <p>{t(recovering ? 'auth.recover.body' : 'auth.required.body')}</p>
         <p class="auth-required-hint">{t('auth.required.hint')}</p>
         </>}
+        {pairedDevice() && <ForgetDevice />}
         {onRetry && relayStatus !== 'missing' && <button class="btn-auth-retry" onClick={onRetry} disabled={checking}>
           {t(checking ? 'auth.recover.checking' : 'auth.recover.retry')}
         </button>}
       </div>
     </div>
   );
+}
+
+export function ForgetDevice() {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return <>
+    <button class="btn" disabled={busy} onClick={async () => {
+      if (!window.confirm(t('remote.confirmForget'))) return;
+      setBusy(true);
+      try { await forgetRelayPairing(); }
+      catch { setFailed(true); }
+      finally { setBusy(false); }
+    }}>{t('remote.forget')}</button>
+    {failed && <p role="alert">{t('remote.deviceError')}</p>}
+  </>;
 }

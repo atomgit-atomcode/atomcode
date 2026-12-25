@@ -1078,7 +1078,9 @@ fn lids(
                         .block()
                         .content
                         .as_tool_call()
-                        .is_some_and(|c| c.is_failed())
+                        // A page with nothing to read is not an alarm (see
+                        // `unread_page`), so it is not counted as one here.
+                        .is_some_and(|c| c.is_failed() && c.unread_page().is_none())
                 })
                 .count();
             // Live while the turn is still running and nothing visible follows
@@ -15506,6 +15508,52 @@ mod tests {
                 "`{subject}` is not on a row of its own:\n{rows:#?}"
             );
         }
+    }
+
+    #[test]
+    fn a_lid_does_not_count_a_page_with_nothing_to_read_as_a_failure() {
+        let lid = |first: &str| {
+            let h = host();
+            h.presentation
+                .write()
+                .unwrap()
+                .set_tool_output(crate::host::ToolOutput::Group);
+            for (id, content, is_error) in [("c1", first, true), ("c2", "ok", false)] {
+                h.absorb(&SessionEvent::AssistantMessage {
+                    turn: 1,
+                    round: 1,
+                    text: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                        id: id.into(),
+                        name: "web_fetch".into(),
+                        arguments: format!(r#"{{"url":"https://x.example/{id}"}}"#),
+                    }],
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                });
+                h.absorb(&SessionEvent::ToolResultLogged {
+                    turn: 1,
+                    round: 1,
+                    call_id: id.into(),
+                    content: content.into(),
+                    is_error,
+                    images: Vec::new(),
+                });
+            }
+            h.compose((80, 40))
+                .part("stream")
+                .expect("the conversation")
+                .lines
+                .iter()
+                .map(|l| l.plain())
+                .find(|r| r.contains("已执行了 2 个工具"))
+                .expect("one lid over both calls")
+        };
+        let unread = lid("web_fetch: page fetched but no readable text at https://x.example/c1.");
+        assert!(!unread.contains("失败"), "{unread}");
+        let broken = lid("web_fetch: HTTP 503 from https://x.example/c1");
+        assert!(broken.contains("1 失败"), "{broken}");
     }
 
     #[test]

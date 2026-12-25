@@ -168,7 +168,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     return () => window.removeEventListener('hashchange', sync);
   }, []);
 
-  const packagesPage = routeHash === '#packages';
+  // Runtime packages only run where the host ships their launcher (the Android
+  // app). Asked of the daemon, not this browser: a computer may be looking at a
+  // phone. Until it answers, the page neither opens nor starts its disk scan.
+  const [runtimePackages, setRuntimePackages] = useState<boolean | null>(null);
+  const packagesPage = routeHash === '#packages' && runtimePackages === true;
+  useEffect(() => {
+    if (runtimePackages === false && routeHash === '#packages') closePackages();
+  }, [runtimePackages, routeHash]);
 
   function openPackages() {
     // 抽屉是“对话页”的导航；进了独立页再回来时它不该还开着。
@@ -340,6 +347,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     if (!initialProject) getProject()
       .then((p) => {
         if (cancelled) return;
+        setRuntimePackages(p.runtime_packages === true);
         if (p.working_dir) setCwd((c) => c || p.working_dir);
         if (p.project_hash) setProjectHash((h) => h || p.project_hash!);
       })
@@ -748,7 +756,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         onOpenRemote={() => setSettingsSection('remote')}
         onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
-        onOpenPackages={openPackages}
+        onOpenPackages={runtimePackages ? openPackages : undefined}
       />
       {/* Resize handle: invisible drag strip on the sidebar's right edge.
           Hidden on mobile (sidebar is a drawer) and when collapsed (icon rail). */}
@@ -911,7 +919,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             composerInsert={composerInsert}
             onForkSession={handleForkSession}
             onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}
-            onOpenPackages={openPackages}
+            onOpenPackages={runtimePackages ? openPackages : undefined}
           />
           </ArtifactWorkspaceProvider>
           </div>

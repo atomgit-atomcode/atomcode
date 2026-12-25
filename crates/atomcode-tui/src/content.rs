@@ -1549,6 +1549,34 @@ impl ToolCallBlock {
                     && text.contains("The file was NOT modified."))
     }
 
+    /// What to say of a page that was fetched but had no text in it; `None` for
+    /// every other call.
+    ///
+    /// Still a failure to the model, and the mark stays red. But it is ordinary
+    /// on the web, the agent goes on to another source, and there is nothing for
+    /// the person to do, so the words are not in the alarm colour. Blocked
+    /// addresses, HTTP errors and network failures keep the ordinary display.
+    pub(crate) fn unread_page(&self) -> Option<Msg<'static>> {
+        let Outcome::Failed(text) = &self.outcome else {
+            return None;
+        };
+        if self.name != "web_fetch"
+            || !text.starts_with("web_fetch: page fetched but no readable text at ")
+        {
+            return None;
+        }
+        // The explanation is the second line; a page's own title comes after it.
+        let needs_browser = text
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("JavaScript"));
+        Some(if needs_browser {
+            Msg::WebPageNeedsBrowser
+        } else {
+            Msg::WebPageUnreadable
+        })
+    }
+
     fn mark(&self, caps: &ShapeCaps) -> (&'static str, Style) {
         match &self.outcome {
             Outcome::Pending => (caps.g(Glyph::Pending), tool()),
@@ -1933,6 +1961,8 @@ impl ToolCallBlock {
     fn activity_note(&self) -> (String, Style) {
         if let Some(progress) = self.progress.as_ref().filter(|_| self.is_running()) {
             (progress.clone(), muted())
+        } else if let Some(said) = self.unread_page() {
+            (t(said).into_owned(), muted())
         } else {
             outcome_note(&self.outcome)
         }
@@ -2536,7 +2566,7 @@ impl Content for ToolCallBlock {
             // rather than clipped — an image-attachment note or a one-line message
             // is never cut off at the edge. A failure keeps its `失败 ·` word and
             // the alarm colour; a clean result shows its own text.
-            1 => {
+            1 if self.unread_page().is_none() => {
                 let line = body
                     .lines()
                     .find(|l| !l.trim().is_empty())
@@ -2555,7 +2585,9 @@ impl Content for ToolCallBlock {
             // A multi-line result: the `⎿ N 行` count, then the whole body under it.
             _ => {
                 out.push(self.note_line(w));
-                let detail = if matches!(self.outcome, Outcome::Failed(_)) {
+                let detail = if self.unread_page().is_some() {
+                    muted()
+                } else if matches!(self.outcome, Outcome::Failed(_)) {
                     bad()
                 } else {
                     Style::new()
@@ -2619,6 +2651,58 @@ impl Content for ToolCallBlock {
             );
             let gutter = format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter));
             rows.extend(wrapped(&t(Msg::EditTextMismatch), w, muted(), &gutter));
+            return rows;
+        }
+        if let Some(said) = self.unread_page() {
+            let w = ctx.width;
+            if w == 0 {
+                return Vec::new();
+            }
+            let caps = Caps::default();
+            let mark = (
+                format!("{} ", caps.g(Glyph::ToolMark)),
+                self.mark(&ctx.caps).1,
+            );
+            let gutter = (
+                format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter)),
+                muted(),
+            );
+            let mut rows = Vec::new();
+            // One row of the reason, so the row naming the page always follows.
+            let lead = if self.reason().is_some() {
+                let head = self.head(w, &mark.0, mark.1, self.folded_reason_style());
+                let cut = head.len() > 1;
+                rows.extend(head.into_iter().take(1).map(|row| {
+                    if cut {
+                        ellipsized(&row, w as usize)
+                    } else {
+                        row
+                    }
+                }));
+                gutter
+            } else {
+                mark
+            };
+            // The address gives way first: which tool and why must both survive.
+            let note = format!(" · {}", t(said));
+            let fixed = width::str_width(&lead.0)
+                + width::str_width(&self.called("-"))
+                + width::str_width(&note)
+                - 1;
+            let room = (w as usize).saturating_sub(fixed);
+            let subject = if room < 8 {
+                String::new()
+            } else {
+                width::elide_middle(&flatten(&self.subject()), room)
+            };
+            rows.push(
+                Line::from_spans(vec![
+                    Span::styled(lead.0, lead.1),
+                    Span::styled(self.called(&subject), self.folded_style()),
+                    Span::styled(note, muted()),
+                ])
+                .truncate(w as usize),
+            );
             return rows;
         }
         if self.reason().is_none() {
@@ -7645,6 +7729,112 @@ mod recap_block_tests {
             .filter(|s| !s.text.trim().is_empty())
             .all(|s| s.style.fg == muted().fg));
         assert!(block.always_open());
+    }
+}
+
+#[cfg(test)]
+mod unread_page_display_tests {
+    use super::*;
+
+    const NEEDS_JS: &str = "web_fetch: page fetched but no readable text at https://x.example/app.\nThe HTML has an empty body and scripts, so its content is most likely loaded by JavaScript, which web_fetch does not run.\n\nThe page only declares:\nTitle: 小模型";
+
+    fn fetch(args: &str, result: &str) -> ToolCallBlock {
+        ToolCallBlock {
+            call_id: "web-1".into(),
+            name: "web_fetch".into(),
+            args: args.into(),
+            outcome: Outcome::Failed(result.into()),
+            dir: None,
+            progress: None,
+        }
+    }
+
+    /// The text drawn in the alarm colour, the `●` mark aside.
+    fn alarmed(rows: &[Line]) -> String {
+        rows.iter()
+            .flat_map(|row| row.spans.iter())
+            .filter(|span| span.style.fg == bad().fg && !span.text.trim().starts_with('●'))
+            .map(|span| span.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_page_that_needs_a_browser_says_so_quietly_and_opens_to_the_details() {
+        let ctx = RenderCtx::bare(100);
+        let explained = r#"{"url":"https://x.example/app","intent":"读取合集页"}"#;
+        for args in [explained, r#"{"url":"https://x.example/app"}"#] {
+            let block = fetch(args, NEEDS_JS);
+            let folded = block.summary_lines(&ctx);
+            let last = folded.last().expect("a row").plain();
+            assert!(
+                last.contains("WebFetch(https://x.example/app) · 需要浏览器加载，未能读取"),
+                "{last}"
+            );
+            let rows = if args == explained { 2 } else { 1 };
+            assert_eq!(folded.len(), rows, "{folded:?}");
+            assert_eq!(alarmed(&folded), "");
+            assert_eq!(folded[0].spans[0].style.fg, bad().fg, "the mark stays red");
+
+            let open = block.lines(&ctx);
+            assert_eq!(alarmed(&open), "");
+            assert!(open.iter().any(|row| row.plain().contains("Title: 小模型")));
+            assert!(block.is_failed(), "still a failure");
+        }
+    }
+
+    #[test]
+    fn a_narrow_row_shortens_the_address_not_the_tool_or_the_reason() {
+        let args = serde_json::json!({
+            "url": format!("https://x.example/{}", "long/".repeat(30)),
+            "intent": "读取魔搭小模型合集页，筛选近半年发布的量化模型".repeat(3),
+        })
+        .to_string();
+        let block = fetch(&args, NEEDS_JS);
+        for w in [100, 60, 40] {
+            let rows = block.summary_lines(&RenderCtx::bare(w));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|row| row.width() <= w as usize), "{rows:?}");
+            assert!(rows[0].plain().ends_with('…'), "{rows:?}");
+            let last = rows[1].plain();
+            assert!(last.contains("WebFetch"), "{last}");
+            assert!(last.ends_with("需要浏览器加载，未能读取"), "{last}");
+        }
+        for w in 0..40 {
+            let rows = block.summary_lines(&RenderCtx::bare(w));
+            assert!(rows.iter().all(|row| row.width() <= w as usize), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_page_is_not_blamed_on_the_browser() {
+        // A page's own title must not decide the reason either.
+        for result in [
+            "web_fetch: page fetched but no readable text at https://x.example/.",
+            "web_fetch: page fetched but no readable text at https://x.example/.\n\nThe page only declares:\nTitle: JavaScript",
+        ] {
+            let block = fetch("{}", result);
+            for rows in [
+                block.summary_lines(&RenderCtx::bare(100)),
+                block.lines(&RenderCtx::bare(100)),
+            ] {
+                assert!(rows
+                    .iter()
+                    .any(|row| row.plain().contains("网页中没有可读取的正文")));
+                assert_eq!(alarmed(&rows), "");
+            }
+        }
+    }
+
+    #[test]
+    fn other_fetch_failures_keep_the_alarm_colour() {
+        for result in [
+            "web_fetch: HTTP 503 from https://x.example/",
+            "web_fetch blocked: refusing to connect to 127.0.0.1",
+        ] {
+            let block = fetch("{}", result);
+            assert!(alarmed(&block.lines(&RenderCtx::bare(100))).contains("失败"));
+            assert!(!alarmed(&block.summary_lines(&RenderCtx::bare(100))).is_empty());
+        }
     }
 }
 

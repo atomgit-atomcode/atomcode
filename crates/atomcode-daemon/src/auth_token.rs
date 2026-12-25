@@ -67,6 +67,7 @@ struct FailureWindow {
 #[derive(Clone, Default)]
 pub struct WebuiTokenStore {
     inner: Arc<RwLock<HashSet<String>>>,
+    pub(crate) devices: Arc<Mutex<crate::webui_devices::Devices>>,
     /// 按来源地址记录失败认证，用于限制暴力猜测。
     failures: Arc<Mutex<HashMap<String, FailureWindow>>>,
 }
@@ -193,7 +194,7 @@ impl WebuiTokenStore {
 }
 
 /// 常量时间字节比较。长度不同一定返回 false；比较次数只取决于较长的一方。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     let longest = a.len().max(b.len());
     for index in 0..longest {
@@ -295,6 +296,34 @@ pub async fn require_webui_token(
     // Use THIS instance's pre-resolved port-scoped cookie name (computed once on
     // AppState) so a sibling `/webui` on another localhost port can't shadow us.
     let token = token.or_else(|| token_from_cookie(cookie, &state.webui_cookie_name));
+    let grant = token
+        .as_deref()
+        .filter(|t| t.starts_with("dev1_") && !state.webui_tokens.is_valid(t))
+        .and_then(|tok| state.webui_tokens.devices.lock().unwrap().authorize(tok));
+    if let Some((cancel, deadline)) = grant {
+        state.webui_tokens.note_auth_success(&source);
+        let path = req.uri().path();
+        if path.starts_with("/tunnel/") && path != "/tunnel/forget" {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+        if path == "/tunnel/forget" {
+            return Ok(next.run(req).await);
+        }
+        // End existing SSE subscriptions too. Do not replay or cancel accepted work.
+        let response = next.run(req).await;
+        let (parts, body) = response.into_parts();
+        use futures::StreamExt;
+        let stream = body.into_data_stream().take_until(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => (),
+                _ = tokio::time::sleep_until(deadline.into()) => (),
+            }
+        });
+        return Ok(Response::from_parts(
+            parts,
+            axum::body::Body::from_stream(stream),
+        ));
+    }
     match token {
         Some(tok) if state.webui_tokens.is_valid(&tok) => {
             state.webui_tokens.note_auth_success(&source);

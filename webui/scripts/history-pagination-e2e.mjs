@@ -26,6 +26,7 @@ const server = createServer(async (req,res) => {
   const url = new URL(req.url,'http://localhost');
   const path = url.pathname;
   const json = data => {res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
+  if (path === '/live/switch_session') return json({ok:true,session_id:meta.id});
   if(path==='/live') {
     assert.equal(url.searchParams.get('recent'),'true');
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});

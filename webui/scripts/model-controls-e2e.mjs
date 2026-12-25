@@ -18,9 +18,10 @@ let running = false;
 const effortWrites = [];
 const streams = new Set();
 const server = createServer(async (req, res) => {
-  const path = new URL(req.url, 'http://localhost').pathname;
+  const path = new URL(req.url, 'http://localhost').pathname.replace(/^\/(webui|api)\//, '/');
   const json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
   if (!['GET', 'HEAD'].includes(req.method)) writes++;
+  if (path === '/live/switch_session') return json({ok:true,session_id:session.id});
   if (path === '/live') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: session.id, working_dir: '/fixture', project_hash: 'fixture', provider: 'glm', model: 'glm-5.3-flash-provider-qualified-preview-2026-11-16', mode: 'build', messages: [] })}\n\n`);
@@ -66,7 +67,8 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await e2eLaunch({ executablePath: process.env.MODEL_CARDS_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
 try {
-  for (const width of [1440, 390, 320]) {
+  const relayOnly = process.argv.includes('--relay-only');
+  for (const width of relayOnly ? [] : [1440, 390, 320]) {
     const mobile = width <= 600;
     models[0].reasoning_effort = 'low';
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 1000 }, hasTouch: mobile });
@@ -200,8 +202,48 @@ try {
     models[0].effort_levels = ['low', 'high'];
     await context.close();
   }
+  const remote = await browser.newPage({ serviceWorkers: 'block' });
+  remote.setDefaultTimeout(6000);
+  remote.on('pageerror', error => errors.push(error.message));
+  await remote.addInitScript(() => localStorage.setItem('atomcode.lang', 'en'));
+  let attempts = 0, rejection = 'daemon_offline', recover = true;
+  await remote.route('**/api/live/provider', route => {
+    attempts++;
+    if (recover && attempts > 1) return route.continue();
+    return route.fulfill({ status: 503, json: { error: { code: rejection } } });
+  });
+  await remote.goto(base + '/webui/?sync=1&session=' + session.id + '#relay=' + 'a'.repeat(32) + '&token=' + 'b'.repeat(32));
+  await remote.waitForFunction(() => document.querySelector('.model-effort-summary')?.textContent === 'Low');
+  await remote.locator('.unified-model-selector .model-selector-trigger').click();
+  const choose = async text => {
+    await remote.locator('.model-effort-name').click();
+    await remote.locator('.model-item').filter({hasText:text}).click();
+  };
+  await Promise.all([remote.waitForResponse(r => r.url().endsWith('/live/provider') && r.ok()), choose('lumen-alpha')]);
+  assert.equal(attempts, 2);
+  recover = false;
+  attempts = 0;
+  await choose('glm-5.3-flash');
+  await remote.getByText(/Relay unavailable. Model unchanged/).waitFor();
+  assert.equal(attempts, 3);
+  assert.match(await remote.locator('.model-effort-name').innerText(), /lumen-alpha/);
+  assert.doesNotMatch(await remote.locator('body').innerText(), /Relay tunnel offline/);
+  rejection = 'unknown';
+  attempts = 0;
+  await choose('glm-5.3-flash');
+  await remote.getByText(/Could not confirm the model/).waitFor();
+  assert.equal(attempts, 1);
+  // Two selections fail in succession. The later rollback must never
+  // resurrect the earlier selection, even during the first retry delay.
+  rejection = 'daemon_busy';
+  await Promise.all([remote.waitForResponse(r => r.url().endsWith('/live/provider')), choose('glm-5.3-flash')]);
+  await choose('minimax-m3.1-flash');
+  await remote.getByText(/Relay unavailable. Model unchanged/).waitFor();
+  assert.match(await remote.locator('.model-effort-name').innerText(), /lumen-alpha/);
+  await remote.close();
   assert.deepEqual(errors, []);
-  console.log('unified model/effort: declared levels, save, rollback, keyboard, capability, desktop/mobile passed');
+  console.log('Relay model selection: transient rejection, rollback and ambiguous failure passed');
+  if (!relayOnly) console.log('unified model/effort: declared levels, save, rollback, keyboard, capability, desktop/mobile passed');
 } finally {
   await browser.close();
   for (const stream of streams) stream.end();

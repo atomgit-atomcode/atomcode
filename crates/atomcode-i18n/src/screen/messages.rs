@@ -1895,6 +1895,10 @@ pub enum Msg<'a> {
         count: usize,
     },
     EditTextMismatch,
+    /// A fetched page whose content only a browser would load.
+    WebPageNeedsBrowser,
+    /// A fetched page with nothing to read in it.
+    WebPageUnreadable,
     OutcomeInterrupted,
     OutcomeFailedWith {
         first: &'a str,

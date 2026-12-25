@@ -814,6 +814,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [currentTurnModel, setCurrentTurnModel] = useState<RuntimeModelIdentity | null>(null);
   const currentTurnModelRef = useRef<RuntimeModelIdentity | null>(null);
   const modelSwitchRequest = useRef(0);
+  const [modelNotice, setModelNotice] = useState('');
+  useEffect(() => {
+    if (!modelNotice) return;
+    const timer = window.setTimeout(() => setModelNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [modelNotice]);
   const prePlanModel = useRef<{model:string;reasoning_effort:string|null}|null>(null);
   const providerPinnedRef = useRef(false);
   const [runtimeModel, setRuntimeModel] = useState<RuntimeModelIdentity | null>(null);
@@ -883,6 +889,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // A late switch reply must not revive a stream after explicit detach.
   const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
+  useLayoutEffect(() => setModelNotice(''), [sessionId, sync]);
   syncRef.current = sync;
   // Whether the session shown is the one the embedded terminal shows. Null:
   // no terminal, or not known before the first snapshot.
@@ -2022,15 +2029,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
-  // 若 sync 初始值为 true（URL 带 sync=1），在挂载时自动连接实时流。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // A URL with a session is resolved asynchronously. Its switch above opens
+  // the scoped stream. An unscoped snapshot racing that lookup would replace
+  // the requested conversation with the terminal's current one on reload.
   useEffect(() => {
-    if (sync) {
+    if (sync && !restoring && !activeIdRef.current && !liveAbortRef.current) {
       startLiveStream();
     }
-    // 仅在挂载时执行一次；后续由 toggleSync 控制。
+    // Later sync changes are owned by toggleSync.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [restoring]);
 
   // 实时流保活看门狗：daemon 每 15s 发一次 keepalive ping，健康连接至少每
   // 15s 有字节。若 45s（约 3 个 ping）无任何字节，说明连接已「静默半开」
@@ -2041,7 +2049,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (!sync) return;
     const id = setInterval(() => {
-      if (reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
+      if (liveAbortRef.current && reconnectTimerRef.current === null && Date.now() - lastLiveActivityRef.current > 45000) {
         // startLiveStream 会先 abort 旧流再重连（内部已处理重入）。
         startLiveStream();
       }
@@ -2349,6 +2357,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       return;
     }
     if (e.type === 'provider') {
+      // A live selection supersedes any relay retry waiting on this tab.
+      if (hasRelayPairing()) modelSwitchRequest.current++;
       rememberRuntimeModel({ provider: e.provider, model: e.model });
       providerRef.current = e.provider;
       setProvider(e.provider);
@@ -3040,6 +3050,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (modeState.pendingMode) return;
     const nextState = beginModeSwitch(modeState, m);
     if (nextState === modeState) return;
+    if (hasRelayPairing()) modelSwitchRequest.current++;
     setModeState(nextState);
     const beforeMode = modeState.displayMode;
     const selectedBefore = providerRef.current;
@@ -3079,7 +3090,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   /** Switch the active provider and notify the backend when in sync mode. */
   function switchProvider(name: string) {
     if (modeState.pendingMode) { pushCommandNotice(t('modeBindings.switching')); return; }
-    providerPinnedRef.current = true;
+    setModelNotice('');
+    const remote = sync && hasRelayPairing();
+    // Keep the last confirmed model visible during relay retries. A subsequent
+    // selection must never roll back to an earlier, rejected optimistic value.
+    providerPinnedRef.current = !remote;
     if (!sync) {
       providerRef.current = name;
       setProvider(name);
@@ -3092,25 +3107,54 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const previous = provider;
     const request = ++modelSwitchRequest.current;
     const generation = sessionGenerationRef.current;
-    providerRef.current = name;
-    setProvider(name);
-    void postLiveProvider(name, sessionId).then((res) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (res.ok) return;
-      if (providerRef.current !== name) return;
+    if (!remote) {
+      providerRef.current = name;
+      setProvider(name);
+    }
+    const epoch = syncEpoch.current;
+    const current = () => request === modelSwitchRequest.current && generation === sessionGenerationRef.current
+      && epoch === syncEpoch.current && syncRef.current && (remote || providerRef.current === name);
+    // Only these explicit relay rejections happen before forwarding. Never
+    // replay a POST after an ambiguous network failure or a newer selection.
+    async function select() {
+      for (const delay of [250, 750]) {
+        try {
+          return await postLiveProvider(name, sessionId);
+        } catch (error) {
+          if (!(error instanceof RelayRejectedError)) throw error;
+          await new Promise(resolve => window.setTimeout(resolve, delay));
+          if (!current()) return;
+        }
+      }
+      return postLiveProvider(name, sessionId);
+    }
+    void select().then((res) => {
+      if (!res || !current()) return;
+      if (res.ok) {
+        if (remote) {
+          providerRef.current = name;
+          setProvider(name);
+        }
+        return;
+      }
       // Rejected (e.g. a turn is running): undo the optimistic selection and unpin
       // so the selector resumes following the runtime's authoritative model.
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
       pushCommandNotice(res.activeTurn ? t('cmd.model.syncBusy') : (res.error ?? t('cmd.model.syncBusy')));
     }).catch((error) => {
-      if (request !== modelSwitchRequest.current || generation !== sessionGenerationRef.current) return;
-      if (providerRef.current !== name) return;
-      providerRef.current = previous;
-      setProvider(previous);
+      if (!current()) return;
+      if (!remote) {
+        providerRef.current = previous;
+        setProvider(previous);
+      }
       providerPinnedRef.current = false;
-      reportFailure(t('chat.connError', { msg: String(error) }));
+      if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
+      else if (relayUnavailable(error)) setModelNotice(t('cmd.model.unconfirmed'));
+      else reportFailure(t('chat.connError', { msg: String(error) }));
     });
   }
 
@@ -5303,7 +5347,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           plugin={voiceChoices.plugin}
           model={voiceChoices.model}
           onRecord={beginVoiceRecording}
-          onOpenPlugins={() => { setVoiceChoices(null); onOpenPackages?.(); }}
+          onOpenPlugins={onOpenPackages && (() => { setVoiceChoices(null); onOpenPackages(); })}
           onClose={() => setVoiceChoices(null)}
         />,
         document.body,
@@ -5753,13 +5797,29 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (node && interactionHost.parentNode !== node) node.appendChild(interactionHost);
   }
   function withInteraction(view: ComponentChildren) {
+    const deferred = sessionSwitchNotice === t('browse.switchBusy');
+    // Rollback can change the ID before the sidebar supplies its metadata.
+    // Never put the rejected destination's name in the "still in" message.
+    const name = activeSession?.id === sessionId ? activeSession?.name?.trim() : null;
+    const label = name && name.length > 36 ? Array.from(name).slice(0, 35).join('') + '…' : name;
+    let notice = sessionSwitchNotice;
+    if (deferred && blockingInteraction) {
+      notice = blockingInteraction === livePermissionCard || blockingInteraction === chatPermissionCard || blockingInteraction === menuPermissionCard
+        ? t('browse.switchApproval') : t('browse.switchInteraction');
+    } else if (deferred && label) {
+      notice = t('browse.switchStayed', { name: label });
+    } else if (notice === t('sync.switching') && label) {
+      notice = t('browse.switchTo', { name: label });
+    }
     return <>
-      {sessionSwitchNotice && <div class="session-browse-notice session-switch-notice" role="status">
-        <span>{sessionSwitchNotice}</span>
-        {switchRetryTarget && sessionSwitchNotice === t('browse.switchBusy') && <button
+      {modelNotice && <div class="session-browse-notice session-switch-notice" role="status">{modelNotice}</div>}
+      {notice && <div class={`session-switch-notice${deferred ? ' is-busy' : ''}`} role="status">
+        <span>{notice}</span>
+        {switchRetryTarget && deferred && <button type="button" class="session-switch-retry"
           disabled={busy || blockingInteraction != null}
           onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}
-        <button onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }} aria-label={t('attach.dismissError')}>×</button>
+        <button type="button" class="session-switch-dismiss" onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
+          aria-label={t('attach.dismissError')}>×</button>
       </div>}
       {view}{createPortal(blockingInteraction, interactionHost)}
     </>;
@@ -5888,7 +5948,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 ))}
               </div>
             )}
-            {!blockingInteraction && <LandingRuntimes onOpen={onOpenPackages} />}
+            {!blockingInteraction && onOpenPackages && <LandingRuntimes onOpen={onOpenPackages} />}
           </div>
         </div>
         {filePickerModal}
