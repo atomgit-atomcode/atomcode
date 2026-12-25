@@ -86,5 +86,16 @@
   "The running task keeps its previous mode. The new mode applies from the next message.": "正在运行的任务仍使用原来的模式，新模式从下一条消息开始生效。",
   "The language bridge needs a folder on this host's local filesystem.": "IDE 语言服务桥接需要本机文件系统上的文件夹。",
   "This extension host has no local filesystem for the bridge connection file.": "当前扩展宿主没有可供桥接连接文件使用的本地文件系统。",
-  "This session is in use by another client (the terminal or another IDE). Close it there or switch to a different session, then open it here. (session {0})": "该会话正在终端或其他客户端中使用。请先在那边退出或切换到别的会话，再在这里打开。（会话 {0}）"
+  "This session is in use by another client (the terminal or another IDE). Close it there or switch to a different session, then open it here. (session {0})": "该会话正在终端或其他客户端中使用。请先在那边退出或切换到别的会话，再在这里打开。（会话 {0}）",
+  "Daemon {0} · Port {1}": "服务版本 {0} · 端口 {1}",
+  "Source unverified": "来源未确认",
+  "Global AtomCode": "全局 AtomCode",
+  "User-configured executable": "用户指定的程序",
+  "Standalone daemon": "独立服务",
+  "Bundled daemon": "插件内置服务",
+  "Matching file: {0}": "匹配文件：{0}",
+  "Global version {0} differs from bundled version {1}.": "全局版本 {0} 与内置版本 {1} 不一致。",
+  "Global AtomCode was not found.": "未找到全局 AtomCode。",
+  "Could not connect to the global daemon.": "无法连接全局服务。",
+  "Could not verify that the global version matches.": "无法确认全局版本与内置版本一致。"
 }

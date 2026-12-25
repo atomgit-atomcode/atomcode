@@ -3,23 +3,42 @@ import * as child_process from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import { createHash } from 'crypto';
+import { daemonBinaries, DaemonBinary, matchedBinary } from './binary';
 import { DaemonClient } from './client';
 import { HealthResponse } from './types';
 import { DEFAULT_PORT } from '../config';
 import { normalizeDaemonEnvForUtf8Locale } from './env';
 import { daemonIdentityMatches } from './identity';
 import { acquireLaunchLock, daemonPorts, findCompatibleDaemon, isPortOccupied } from './connection';
-import type { ExpectedDaemonIdentity } from './identity';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
-interface DaemonBinary {
-  path: string;
-  args: string[];
+export interface DaemonStatus {
+  port: number;
+  health: HealthResponse;
+  binary?: DaemonBinary;
 }
 
 export class DaemonProcess {
+  private status?: DaemonStatus;
+  onStatus?: (status?: DaemonStatus) => void;
+
+  async refreshStatus(): Promise<void> {
+    if (this._ensureRunningPromise || this.disposed) return;
+    const previous = this.status;
+    const port = this.client.getPort();
+    const health = await this.client.health().catch(() => undefined);
+    if (this.disposed || this._ensureRunningPromise || this.status !== previous || port !== this.client.getPort()) return;
+    if (!health) {
+      this.onStatus?.();
+      return;
+    }
+    const sameBuild = previous?.port === port && previous.health.binary_hash === health.binary_hash
+      && previous.health.version === health.version;
+    this.status = { port, health, binary: sameBuild ? previous.binary : undefined };
+    this.onStatus?.(this.status);
+  }
+
   private disposed = false;
   private client: DaemonClient;
   private readonly extensionUri: vscode.Uri;
@@ -45,32 +64,28 @@ export class DaemonProcess {
     }
     this._ensureRunningPromise = this._ensureRunningImpl().finally(() => {
       this._ensureRunningPromise = null;
+      if (!this.disposed) this.onStatus?.(this.status);
     });
     return this._ensureRunningPromise;
   }
 
   private async _ensureRunningImpl(): Promise<boolean> {
+    this.status = undefined;
     const previousPort = this.client.getPort();
-    const expected = this.getExpectedBundledIdentity();
-    const binary = this.findBinary(this.defaultPort);
-    const identity = expected.binaryHash || expected.version || binary?.path || 'external';
-    const ports = daemonPorts(this.defaultPort, this.client.getPort(), identity);
-    const probes = new Map<number, DaemonClient>();
-    const probe = (port: number) => {
-      let client = probes.get(port);
-      if (!client) { client = new DaemonClient(port); probes.set(port, client); }
-      return client;
-    };
-    const port = await findCompatibleDaemon(ports, expected, this.autoStart, {
-      health: async (candidate) => {
-        try { return await probe(candidate).health(); } catch { return null; }
-      },
-      occupied: isPortOccupied,
-      lock: acquireLaunchLock,
-      start: (candidate) => this.start(candidate, expected, probe(candidate)),
-      wait: () => sleep(100),
-      active: () => !this.disposed,
-    });
+    const bundled = this.findBundledDaemon();
+    const version = bundled ? this.getExpectedVersion() : '';
+    let port: number | null = null;
+    let foundBinary = false;
+    for await (const binary of daemonBinaries(this.configBinaryPath, bundled, version)) {
+      if (this.disposed) return false;
+      foundBinary = true;
+      port = await this.connect(binary);
+      if (port !== null) break;
+    }
+    if (!foundBinary && !this.disposed) {
+      // Source builds may only have a standalone daemon, or an external service.
+      port = await this.connect(this.findStandaloneDaemon());
+    }
     if (port === null || this.disposed) {
       if (!this.disposed) vscode.window.showWarningMessage(vscode.l10n.t(
         'No compatible AtomCode daemon is available. Existing services were left running. Check the daemon binary or configure another daemon port.',
@@ -85,6 +100,45 @@ export class DaemonProcess {
       console.log(`[AtomCode] Using compatible daemon on port ${port}; port ${this.defaultPort} was left untouched.`);
     }
     return true;
+  }
+
+  private async connect(binary?: DaemonBinary): Promise<number | null> {
+    const expected = binary?.expected ?? {};
+    const identity = expected.binaryHash || expected.version || binary?.path || 'external';
+    const ports = daemonPorts(this.defaultPort, this.client.getPort(), identity);
+    const probes = new Map<number, DaemonClient>();
+    const probe = (port: number) => {
+      let client = probes.get(port);
+      if (!client) { client = new DaemonClient(port); probes.set(port, client); }
+      return client;
+    };
+    let failedCli = false;
+    const responses = new Map<number, HealthResponse>();
+    const port = await findCompatibleDaemon(ports, expected, this.autoStart && !!binary, {
+      health: async (candidate) => {
+        try {
+          const health = await probe(candidate).health();
+          responses.set(candidate, health);
+          return health;
+        } catch { return null; }
+      },
+      occupied: isPortOccupied,
+      lock: acquireLaunchLock,
+      start: async (candidate) => {
+        if (!binary) return false;
+        const started = await this.start(candidate, binary, probe(candidate));
+        // A failed global launch should fall back once, not repeat on every port.
+        failedCli = !started && binary.cli && !!expected.binaryHash;
+        return started;
+      },
+      wait: () => sleep(100),
+      active: () => !this.disposed && !failedCli,
+    });
+    if (port !== null) {
+      const health = responses.get(port)!;
+      this.status = { port, health, binary: await matchedBinary(binary, health.binary_hash) };
+    }
+    return port;
   }
 
   private getExpectedVersion(): string {
@@ -105,35 +159,23 @@ export class DaemonProcess {
     return '';
   }
 
-  private getExpectedBundledIdentity(): ExpectedDaemonIdentity {
-    // A user-configured/external daemon is authoritative. Only pin identity
-    // when this extension will launch its own bundled executable.
-    if (this.configBinaryPath) return {};
-    const bundled = this.findBundledDaemon();
-    if (!bundled) return {};
-
-    let binaryHash: string | undefined;
-    try {
-      binaryHash = createHash('sha256').update(fs.readFileSync(bundled)).digest('hex');
-    } catch {
-      console.warn('[AtomCode] Could not hash bundled daemon, falling back to version check');
-    }
-
-    return {
-      version: this.getExpectedVersion() || undefined,
-      binaryHash,
-    };
-  }
-
-  private async start(port: number, expected: ExpectedDaemonIdentity, probe: DaemonClient): Promise<boolean> {
-    const binary = this.findBinary(port);
-    if (!binary || this.disposed) return false;
+  private async start(port: number, binary: DaemonBinary, probe: DaemonClient): Promise<boolean> {
+    if (this.disposed) return false;
+    const expected = binary.expected;
+    const args = ['--port', String(port), '--client', 'vscode'];
+    if (binary.cli) args.unshift('daemon');
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    const child = child_process.spawn(binary.path, binary.args, {
-      detached: true, stdio: 'ignore', windowsHide: true,
-      env: normalizeDaemonEnvForUtf8Locale(process.env),
-      ...(cwd ? { cwd } : {}),
-    });
+    let child: child_process.ChildProcess;
+    try {
+      child = child_process.spawn(binary.path, args, {
+        detached: true, stdio: 'ignore', windowsHide: true,
+        env: normalizeDaemonEnvForUtf8Locale(process.env),
+        ...(cwd ? { cwd } : {}),
+      });
+    } catch {
+      // Some launch errors are synchronous and never emit a ChildProcess error.
+      return false;
+    }
     let failed = false;
     child.once('error', () => { failed = true; });
     child.unref();
@@ -154,63 +196,9 @@ export class DaemonProcess {
     return false;
   }
 
-  /**
-   * Find the atomcode binary. Returns the path and args to start the daemon.
-   *
-   * Search order:
-   * 1. User-configured binaryPath
-   * 2. Bundled standalone atomcode-daemon in the extension package
-   * 3. `atomcode` in PATH (uses `atomcode daemon` subcommand)
-   * 4. Common install locations
-   * 5. Workspace build outputs (for developers)
-   */
-  private findBinary(port: number): DaemonBinary | undefined {
-    const portArgs = ['--port', String(port), '--client', 'vscode'];
-
-    // 1. User-configured path (could be atomcode or atomcode-daemon)
-    if (this.configBinaryPath && fs.existsSync(this.configBinaryPath)) {
-      const name = path.basename(this.configBinaryPath);
-      if (name.includes('daemon')) {
-        return { path: this.configBinaryPath, args: portArgs };
-      }
-      return { path: this.configBinaryPath, args: ['daemon', ...portArgs] };
-    }
-
-    // 2. Bundled standalone atomcode-daemon binary
-    const bundled = this.findBundledDaemon();
-    if (bundled) {
-      return { path: bundled, args: portArgs };
-    }
-
-    // 3. Check PATH via `which` (Unix) or `where` (Windows)
-    try {
-      const command = process.platform === 'win32' ? 'where atomcode' : 'which atomcode 2>/dev/null';
-      const resolved = child_process.execSync(command, { encoding: 'utf-8', windowsHide: true }).trim();
-      if (resolved) {
-        // On Windows, 'where' returns all matches, take first line
-        const firstMatch = process.platform === 'win32' ? resolved.split('\n')[0].trim() : resolved;
-        return { path: firstMatch, args: ['daemon', ...portArgs] };
-      }
-    } catch {
-      // not in PATH
-    }
-
-    const home: string = os.homedir();
+  private findStandaloneDaemon(): DaemonBinary | undefined {
+    const home = os.homedir();
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-
-    // 4. Common install locations (atomcode main binary with daemon subcommand)
-    const atomcodePaths = [
-      path.join(home, '.atomcode', 'bin', 'atomcode'),
-      path.join(home, '.cargo', 'bin', 'atomcode'),
-      '/usr/local/bin/atomcode',
-    ];
-    for (const p of atomcodePaths) {
-      if (fs.existsSync(p)) {
-        return { path: p, args: ['daemon', ...portArgs] };
-      }
-    }
-
-    // 5. Standalone atomcode-daemon binary (fallback)
     const daemonPaths = [
       path.join(home, '.atomcode', 'bin', 'atomcode-daemon'),
       path.join(home, '.cargo', 'bin', 'atomcode-daemon'),
@@ -218,7 +206,7 @@ export class DaemonProcess {
     ];
     for (const p of daemonPaths) {
       if (fs.existsSync(p)) {
-        return { path: p, args: portArgs };
+        return { source: 'standalone', path: p, cli: false, expected: {} };
       }
     }
 
@@ -235,7 +223,7 @@ export class DaemonProcess {
         vscode.window.showWarningMessage(
           `AtomCode is using a development build of the daemon (${p}). The bundled daemon was not found. Reinstall the extension or set atomcode.daemon.binaryPath in settings.`
         );
-        return { path: p, args: portArgs };
+        return { source: 'standalone', path: p, cli: false, expected: {} };
       }
     }
 

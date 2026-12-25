@@ -46,6 +46,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   // 2. Initialize status bar
   extensionState.statusBar = new StatusBarManager();
+  extensionState.daemonProcess.onStatus = status => extensionState.statusBar.update(status);
   context.subscriptions.push({ dispose: () => extensionState.statusBar.dispose() });
 
   // 3. Register ChatViewProvider before daemon startup so commands are never blocked by daemon readiness.
@@ -157,7 +158,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   // 8. Wire model selection to status bar
   extensionState.chatProvider.onModelSelected = (model: string) => {
-    extensionState.statusBar.update(true, model);
+    extensionState.statusBar.setModel(model);
   };
 
   // 9. Listen for active editor changes → send context to webview (only on editor switch, not selection changes)
@@ -169,8 +170,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   // 10. Periodic health check (every 30s)
   extensionState.healthCheckInterval = setInterval(async () => {
-    const isRunning = await extensionState.client.isRunning();
-    extensionState.statusBar.update(isRunning, undefined, undefined);
+    await extensionState.daemonProcess.refreshStatus();
   }, 30000);
 
   // 11. Listen for config changes
@@ -204,19 +204,17 @@ async function runCommand(label: string, command: () => Thenable<unknown> | Prom
 async function initializeDaemon() {
   try {
     const connected = await extensionState.daemonProcess.ensureRunning();
-    extensionState.statusBar.update(connected);
 
     if (connected) {
       try {
         const models = await extensionState.client.listModels();
         const defaultModel = models.find(m => m.is_default);
-        if (defaultModel) extensionState.statusBar.update(true, defaultModel.model);
+        if (defaultModel) extensionState.statusBar.setModel(defaultModel.model);
       } catch {
         // Model fetch failed, keep connected status without model name
       }
     }
   } catch (e) {
-    extensionState.statusBar.update(false);
     const message = e instanceof Error ? e.message : String(e);
     vscode.window.showWarningMessage(vscode.l10n.t('AtomCode daemon startup failed: {message}', { message }));
   }
