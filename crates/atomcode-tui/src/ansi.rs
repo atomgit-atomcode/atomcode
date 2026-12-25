@@ -54,7 +54,7 @@ pub const ERASE_LINE: &str = "\x1b[K";
 ///
 /// DECSCUSR selects a blinking bar for the composer in this template. On
 /// HarmonyOS HiShell, which draws `5 q` with an invisible cursor, the runtime
-/// helpers [`enter`] and [`transcript_back`] switch it to a steady block `2 q`.
+/// helpers [`enter`] and [`transcript_back`] request the terminal default (`0 q`).
 /// Leaving the UI resets the cursor style.
 ///
 /// The keyboard protocol is not in here: it is [`KEYS_ON`], asked for only
@@ -134,15 +134,12 @@ pub fn transcript_back() -> String {
     )
 }
 
-/// HarmonyOS HiShell draws `\x1b[5 q` (blinking bar) with an invisible cursor,
-/// while `\x1b[2 q` (steady block) and `\x1b[0 q` (default) are both visible
-/// and arrow keys still arrive as `CSI D`/`CSI C` (measured on HarmonyOS PC
-/// HiShell, 2026-12-23). Use a steady block while this screen owns the cursor
-/// there; `LEAVE`/`TRANSCRIPT_OUT` still hand `0 q` back to the shell. The
-/// `ENTER`/`TRANSCRIPT_BACK` templates themselves stay platform-neutral.
+/// HiShell 6.1.0.130 renders both the default (`0 q`) and the requested
+/// steady block (`2 q`) as a blinking block. Bars and underlines are invisible.
+/// Use the terminal default on OHOS, as on exit and when entering `/raw`.
 fn composer_cursor_for(seq: String, ohos: bool) -> String {
     if ohos {
-        seq.replace("\x1b[5 q", "\x1b[2 q")
+        seq.replace("\x1b[5 q", "\x1b[0 q")
     } else {
         seq
     }
@@ -1497,33 +1494,28 @@ mod tests {
     }
 
     #[test]
-    fn harmonyos_composer_uses_a_visible_steady_block_cursor() {
-        let ohos_enter = composer_cursor_for(ENTER.to_string(), true);
-        assert!(ohos_enter.contains("\x1b[2 q") && !ohos_enter.contains("\x1b[5 q"));
-        assert!(ohos_enter.contains("?25l") && ohos_enter.contains("?1049h"));
+    fn harmonyos_composer_uses_the_terminal_default_cursor() {
+        for template in [ENTER, TRANSCRIPT_BACK] {
+            assert_eq!(composer_cursor_for(template.to_owned(), false), template);
+            let (before, after) = template.split_once("\x1b[5 q").unwrap();
+            assert_eq!(
+                composer_cursor_for(template.to_owned(), true),
+                format!("{before}\x1b[0 q{after}")
+            );
+        }
 
-        let ohos_back = composer_cursor_for(TRANSCRIPT_BACK.to_string(), true);
-        assert!(ohos_back.contains("\x1b[2 q") && !ohos_back.contains("\x1b[5 q"));
-
-        // Non-HarmonyOS keeps the blinking bar cursor; shell gets `0 q` back on exit.
-        assert_eq!(composer_cursor_for(ENTER.to_string(), false), ENTER);
-        assert_eq!(
-            composer_cursor_for(TRANSCRIPT_BACK.to_string(), false),
-            TRANSCRIPT_BACK
-        );
-        assert!(LEAVE.contains("\x1b[0 q") && TRANSCRIPT_OUT.contains("\x1b[0 q"));
-
-        // Pin the public entry wiring (`cfg!(target_env = "ohos")`), not just the
-        // private helper, so a dropped wrapper in either entry fails this test.
+        // Check the actual entry points after mode filtering and scroll setup.
+        let expected = if cfg!(target_env = "ohos") {
+            "\x1b[0 q"
+        } else {
+            "\x1b[5 q"
+        };
         for seq in [enter(), transcript_back()] {
-            if cfg!(target_env = "ohos") {
-                assert!(
-                    seq.contains("\x1b[2 q") && !seq.contains("\x1b[5 q"),
-                    "{seq:?}"
-                );
-            } else {
-                assert!(seq.contains("\x1b[5 q"), "{seq:?}");
-            }
+            assert!(seq.contains(expected), "{seq:?}");
+            assert_eq!(seq.matches(" q").count(), 1, "{seq:?}");
+        }
+        for seq in [leave(), transcript_out()] {
+            assert!(seq.contains("\x1b[0 q"), "{seq:?}");
         }
     }
 
