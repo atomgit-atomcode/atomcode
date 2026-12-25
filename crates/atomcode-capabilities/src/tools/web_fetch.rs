@@ -278,6 +278,9 @@ fn render_body(
 
 /// Explain an HTML page whose body rendered to nothing, handing over what its `<head>` does say.
 /// Still an error: the content the caller asked for was not read.
+///
+/// The TUI recognizes this result by its first line and by "JavaScript" on the second
+/// (`ToolCallBlock::unread_page`); keep the two in step.
 fn empty_page_message(final_url: &str, head: &PageHead, hit_cap: bool) -> String {
     let mut msg = format!("web_fetch: page fetched but no readable text at {final_url}.");
     if hit_cap {
