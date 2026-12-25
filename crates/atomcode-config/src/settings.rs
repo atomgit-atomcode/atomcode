@@ -9,7 +9,7 @@
 //! on whether the active selection uses the legacy or account/model schema.
 
 use anyhow::{bail, Result};
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use crate::Config;
 
@@ -1092,21 +1092,25 @@ const fn optional_bool_setting(
 
 fn set_path(document: &mut DocumentMut, path: &[&str], item: Item) {
     let (leaf, parents) = path.split_last().expect("setting paths are non-empty");
-    let mut table = document.as_table_mut();
+    let mut table: &mut dyn TableLike = document.as_table_mut();
     for key in parents {
-        if !table.contains_key(key) || !table[key].is_table() {
+        // `network = { … }` is a table too: replacing it would drop its other keys.
+        if !table.get(key).is_some_and(Item::is_table_like) {
             table.insert(key, Item::Table(Table::new()));
         }
-        table = table[key].as_table_mut().expect("inserted table");
+        table = table
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .expect("inserted table");
     }
     table.insert(leaf, item);
 }
 
 fn remove_path(document: &mut DocumentMut, path: &[&str]) {
     let (leaf, parents) = path.split_last().expect("setting paths are non-empty");
-    let mut table = document.as_table_mut();
+    let mut table: &mut dyn TableLike = document.as_table_mut();
     for key in parents {
-        let Some(next) = table.get_mut(key).and_then(Item::as_table_mut) else {
+        let Some(next) = table.get_mut(key).and_then(Item::as_table_like_mut) else {
             return;
         };
         table = next;
@@ -1116,9 +1120,9 @@ fn remove_path(document: &mut DocumentMut, path: &[&str]) {
 
 fn integer_at_path(document: &DocumentMut, path: &[&str]) -> Option<i64> {
     let (leaf, parents) = path.split_last()?;
-    let mut table = document.as_table();
+    let mut table: &dyn TableLike = document.as_table();
     for key in parents {
-        table = table.get(key)?.as_table()?;
+        table = table.get(key)?.as_table_like()?;
     }
     table.get(leaf)?.as_integer()
 }
@@ -1153,7 +1157,7 @@ pub fn patch_selection_retry_max_attempts(
         document
             .as_table()
             .get(parent)
-            .and_then(Item::as_table)
+            .and_then(Item::as_table_like)
             .is_some_and(|table| table.contains_key(selection))
     };
     let parent = if contains("models") {
@@ -1180,6 +1184,26 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    /// Setting one key of an inline table keeps its others.
+    #[test]
+    fn an_inline_section_is_patched_in_place() {
+        use super::*;
+        let source = "ui = { keep = 1, history_replay_max_rows = 5 }\nmodels = { m = { account = \"a\", model = \"m\" } }\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        set_path(&mut document, &["ui", "deep", "mouse"], value(false));
+        remove_path(&mut document, &["ui", "history_replay_max_rows"]);
+        patch_selection_retry_max_attempts(&mut document, "m", Some("4")).unwrap();
+        let read = document.to_string().parse::<DocumentMut>().unwrap();
+        assert_eq!(integer_at_path(&read, &["ui", "keep"]), Some(1));
+        assert_eq!(read["ui"]["deep"]["mouse"].as_bool(), Some(false));
+        assert!(read["ui"].get("history_replay_max_rows").is_none());
+        assert_eq!(read["models"]["m"]["model"].as_str(), Some("m"));
+        assert_eq!(
+            read["models"]["m"]["retry_max_attempts"].as_integer(),
+            Some(4)
+        );
+    }
+
     #[test]
     fn the_model_proxy_turns_on_with_its_address_and_never_shows_the_account() {
         use super::*;

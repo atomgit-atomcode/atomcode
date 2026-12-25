@@ -14,7 +14,7 @@
 //! module only knows how to put an answer into the file.
 
 use anyhow::Result;
-use toml_edit::{value, DocumentMut, Item, Table, Value};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike, Value};
 
 /// Set `key` without disturbing what a person wrote around it.
 ///
@@ -23,7 +23,7 @@ use toml_edit::{value, DocumentMut, Item, Table, Value};
 /// existing key silently eats the comment above it. Assigning to the item
 /// leaves the key, its comment and its spacing where they are. The first real
 /// run of the providers panel lost the first line of a config file this way.
-fn set_key(table: &mut Table, key: &str, item: Item) {
+fn set_key(table: &mut dyn TableLike, key: &str, item: Item) {
     match table.get_mut(key) {
         Some(existing) => *existing = item,
         None => {
@@ -75,7 +75,7 @@ impl<T> Edit<T> {
 }
 
 /// Apply one [`Edit`] to `key`.
-fn edit_key(table: &mut Table, key: &str, edit: Edit<Item>) {
+fn edit_key(table: &mut dyn TableLike, key: &str, edit: Edit<Item>) {
     match edit {
         Edit::Keep => {}
         Edit::Set(item) => set_key(table, key, item),
@@ -148,7 +148,7 @@ pub struct ModelPatch<'a> {
 
 /// Write one account under `[provider_accounts.<id>]`, creating it if it is new.
 pub fn put_account(document: &mut DocumentMut, id: &str, patch: &AccountPatch<'_>) -> Result<()> {
-    let table = sub_table(document, "provider_accounts", id);
+    let table = sub_table(document, "provider_accounts", id)?;
     set_key(table, "provider", value(patch.provider));
     match patch.base_url {
         Some(url) => {
@@ -170,9 +170,10 @@ pub fn put_account(document: &mut DocumentMut, id: &str, patch: &AccountPatch<'_
     Ok(())
 }
 
-pub(crate) fn disable_account_api_key_fallback(document: &mut DocumentMut, id: &str) {
-    let table = sub_table(document, "provider_accounts", id);
+pub(crate) fn disable_account_api_key_fallback(document: &mut DocumentMut, id: &str) -> Result<()> {
+    let table = sub_table(document, "provider_accounts", id)?;
     set_key(table, "disable_api_key_fallback", value(true));
+    Ok(())
 }
 
 /// Write one model profile under `[models.<id>]`.
@@ -181,7 +182,7 @@ pub(crate) fn disable_account_api_key_fallback(document: &mut DocumentMut, id: &
 /// or a `note` written by hand survives an edit made here, which is the whole
 /// reason this is a patch and not a rewrite.
 pub fn put_model(document: &mut DocumentMut, id: &str, patch: &ModelPatch<'_>) -> Result<()> {
-    let table = sub_table(document, "models", id);
+    let table = sub_table(document, "models", id)?;
     // Saved from the panel, it is the person's now: a command that manages its
     // own set (`/openrouter`'s free models, `ModelProfileConfig::origin`) must
     // not replace or remove an entry someone has since edited.
@@ -196,7 +197,7 @@ pub fn put_model(document: &mut DocumentMut, id: &str, patch: &ModelPatch<'_>) -
 
 /// The keys both table shapes share: `[models.<id>]` and a legacy
 /// `[providers.<id>]` carry the same per-model settings under the same names.
-fn write_model_keys(table: &mut Table, patch: &ModelPatch<'_>) {
+fn write_model_keys(table: &mut dyn TableLike, patch: &ModelPatch<'_>) {
     set_key(table, "context_window", value(patch.context_window as i64));
     let vision = match patch.supports_vision {
         Edit::Keep => Edit::Keep,
@@ -234,7 +235,7 @@ pub fn patch_legacy_provider(
     id: &str,
     provider_type: Option<&str>,
     base_url: Option<&str>,
-    api_key: Option<&str>,
+    api_key: KeyWrite<'_>,
 ) -> Result<()> {
     let Some(table) = existing_sub_table(document, "providers", id) else {
         anyhow::bail!("配置里没有 [providers.{id}]");
@@ -245,8 +246,12 @@ pub fn patch_legacy_provider(
     if let Some(url) = base_url {
         set_key(table, "base_url", value(url));
     }
-    if let Some(key) = api_key {
-        set_key(table, "api_key", value(key));
+    match api_key {
+        KeyWrite::Keep => {}
+        KeyWrite::Set(key) => set_key(table, "api_key", value(key)),
+        KeyWrite::Clear => {
+            table.remove("api_key");
+        }
     }
     Ok(())
 }
@@ -303,42 +308,58 @@ pub fn clear_default_provider(document: &mut DocumentMut) {
 
 /// `[<parent>.<id>]`, made if it is not there.
 ///
+/// However it was written: `mine = { provider = "…" }` is the same account as
+/// `[provider_accounts.mine]`, and is edited in place. A value that is no table
+/// at all is refused, never replaced — what is there is the person's, and a
+/// replacement would take every other account in it along.
+///
 /// Implicit parent: `[provider_accounts]` itself is never written as a header of
 /// its own, so a file that had no accounts gains `[provider_accounts.mine]` and
 /// not an empty table above it.
-fn sub_table<'a>(document: &'a mut DocumentMut, parent: &str, id: &str) -> &'a mut Table {
+fn sub_table<'a>(
+    document: &'a mut DocumentMut,
+    parent: &str,
+    id: &str,
+) -> Result<&'a mut dyn TableLike> {
     let root = document.as_table_mut();
-    if !root.contains_key(parent) || !root[parent].is_table() {
-        let mut made = Table::new();
-        made.set_implicit(true);
-        root.insert(parent, Item::Table(made));
+    if !root.contains_key(parent) {
+        root.insert(parent, Item::Table(Table::new()));
     }
-    let parent_table = root[parent].as_table_mut().expect("inserted table");
-    parent_table.set_implicit(true);
-    if !parent_table.contains_key(id) || !parent_table[id].is_table() {
+    let parent_item = &mut root[parent];
+    if let Some(table) = parent_item.as_table_mut() {
+        table.set_implicit(true);
+    }
+    let Some(parent_table) = parent_item.as_table_like_mut() else {
+        anyhow::bail!("`{parent}` in the config file is not a table");
+    };
+    if !parent_table.contains_key(id) {
+        // In an inline parent this becomes an inline table of its own.
         parent_table.insert(id, Item::Table(Table::new()));
     }
-    parent_table[id].as_table_mut().expect("inserted table")
+    parent_table
+        .get_mut(id)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| anyhow::anyhow!("`{parent}.{id}` in the config file is not a table"))
 }
 
 fn existing_sub_table<'a>(
     document: &'a mut DocumentMut,
     parent: &str,
     id: &str,
-) -> Option<&'a mut Table> {
+) -> Option<&'a mut dyn TableLike> {
     document
         .as_table_mut()
         .get_mut(parent)?
-        .as_table_mut()?
+        .as_table_like_mut()?
         .get_mut(id)?
-        .as_table_mut()
+        .as_table_like_mut()
 }
 
 fn remove_sub_table(document: &mut DocumentMut, parent: &str, id: &str) {
     if let Some(table) = document
         .as_table_mut()
         .get_mut(parent)
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
     {
         table.remove(id);
     }
@@ -371,6 +392,20 @@ note = "hand-written"
 
     fn doc() -> DocumentMut {
         FILE.parse::<DocumentMut>().expect("the fixture parses")
+    }
+
+    /// What is there and is no table is refused, not replaced.
+    #[test]
+    fn a_value_that_is_no_table_is_never_replaced() {
+        for source in [
+            "provider_accounts = \"oops\"\n",
+            "[[provider_accounts]]\nprovider = \"x\"\n",
+            "[provider_accounts]\nmine = \"oops\"\n",
+        ] {
+            let mut document = source.parse::<DocumentMut>().unwrap();
+            assert!(put_account(&mut document, "mine", &AccountPatch::default()).is_err());
+            assert_eq!(document.to_string(), source);
+        }
     }
 
     /// The property the whole module exists for: a write touches its own keys
@@ -602,7 +637,7 @@ origin = "openrouter-free"
             "deepseek",
             Some("anthropic"),
             Some("https://legacy.example.com"),
-            None,
+            KeyWrite::Keep,
         )
         .unwrap();
         let out = document.to_string();
@@ -613,7 +648,8 @@ origin = "openrouter-free"
             "an untouched credential stays: {out}"
         );
         assert!(
-            patch_legacy_provider(&mut document, "nope", Some("openai"), None, None).is_err(),
+            patch_legacy_provider(&mut document, "nope", Some("openai"), None, KeyWrite::Keep)
+                .is_err(),
             "editing one that is not there is refused rather than created"
         );
     }
@@ -653,7 +689,7 @@ pub fn put_headers(
         return Ok(());
     };
     changes.validate().map_err(anyhow::Error::msg)?;
-    let table = sub_table(document, section, id);
+    let table = sub_table(document, section, id)?;
     let mut next = toml_edit::InlineTable::new();
     for (name, value) in &changes.0 {
         let stored = table

@@ -1,7 +1,9 @@
 //! Account HTTP headers. Values are credentials: serialization is for storage,
 //! while Debug exposes names only. Header names are canonicalized at the boundary.
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -90,9 +92,25 @@ impl std::fmt::Debug for ProviderHeaders {
             .finish()
     }
 }
+/// Every pair as sent. Collecting into a map would keep the last of two equal
+/// names, and the duplicate check below would never see the first.
+struct Pairs<V>(PhantomData<V>);
+impl<'de, V: Deserialize<'de>> Visitor<'de> for Pairs<V> {
+    type Value = Vec<(String, V)>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map of HTTP headers")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(pair) = map.next_entry()? {
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}
 impl<'de> Deserialize<'de> for ProviderHeaders {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, String>::deserialize(d)?;
+        let raw = d.deserialize_map(Pairs::<String>(PhantomData))?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
@@ -133,7 +151,7 @@ impl std::fmt::Debug for HeaderChanges {
 }
 impl<'de> Deserialize<'de> for HeaderChanges {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, Option<String>>::deserialize(d)?;
+        let raw = d.deserialize_map(Pairs::<Option<String>>(PhantomData))?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
@@ -151,6 +169,20 @@ impl<'de> Deserialize<'de> for HeaderChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_name_sent_twice_is_refused_however_it_is_cased() {
+        for raw in [
+            r#"{"x-token":"one","x-token":"two"}"#,
+            r#"{"x-token":"one","X-Token":"two"}"#,
+        ] {
+            for error in [
+                serde_json::from_str::<ProviderHeaders>(raw).unwrap_err(),
+                serde_json::from_str::<HeaderChanges>(raw).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("Duplicate HTTP header name"));
+            }
+        }
+    }
     #[test]
     fn disk_validation_errors_never_echo_the_secret_source_line() {
         let raw = r#"[provider_accounts.gateway]

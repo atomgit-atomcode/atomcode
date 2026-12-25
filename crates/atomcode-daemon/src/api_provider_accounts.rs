@@ -482,36 +482,26 @@ pub(crate) async fn edit_account(
     if let Err(refusal) = refuse_gateway(req.base_url.as_deref()) {
         return refusal;
     }
-    let book = ProviderBook::default_book();
-    let config = book.load();
-    let Some(account) = config.logical_accounts().remove(&id) else {
-        return refused(BookError::NotFound(id));
-    };
+    // Left out, the protocol and the endpoint are the ones it has — read by the
+    // book under the lock, so a change made meanwhile is not written back over.
     let protocol = req
         .provider
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| account.provider.clone());
-    if provider_preset::preset(&protocol).is_none() {
+        .filter(|p| !p.is_empty());
+    if let Some(protocol) = protocol.filter(|p| provider_preset::preset(p).is_none()) {
         return bad_request("unknown_provider", format!("Unknown provider '{protocol}'"));
     }
-    // Left out, the endpoint is the one it has — not "back to the default".
-    let endpoint = match req.base_url.as_deref() {
-        Some(url) => url.to_string(),
-        None => account.base_url.clone().unwrap_or_default(),
-    };
     let display_name = match req.display_name.as_deref().map(str::trim) {
         None => Edit::Keep,
         Some("") => Edit::Clear,
         Some(name) => Edit::Set(name),
     };
-    match book.edit_account(
+    match ProviderBook::default_book().edit_account(
         &id,
         &AccountEdit {
-            protocol: &protocol,
-            endpoint: &endpoint,
+            protocol,
+            endpoint: req.base_url.as_deref(),
             key: req.api_key.as_deref(),
             headers: req.headers.as_ref(),
             display_name,
@@ -547,7 +537,7 @@ pub(crate) fn add_models(
     let inputs = model_inputs(models, false);
     // The same model twice under one account is a second row nobody can tell
     // apart from the first: refused, decided by the book under the lock.
-    match ProviderBook::default_book().add_models(account, &inputs, true) {
+    match ProviderBook::default_book().add_models(account, &inputs) {
         Ok(created) => written(
             StatusCode::CREATED,
             serde_json::json!({ "created": created }),
@@ -600,9 +590,7 @@ pub(crate) async fn edit_model(
         .model
         .as_deref()
         .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string)
-        .unwrap_or(existing.model.clone());
+        .filter(|m| !m.is_empty());
     let display_name = match req.display_name.as_deref().map(str::trim) {
         None => Edit::Keep,
         Some("") => Edit::Clear,
@@ -670,7 +658,7 @@ pub(crate) async fn edit_model(
     match book.edit_model(
         &id,
         &ModelEdit {
-            model: &model,
+            model,
             window: req.context_window,
             vision,
             display_name,

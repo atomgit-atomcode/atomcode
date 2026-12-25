@@ -369,7 +369,7 @@ fn preserve_unmodelled_sections(path: &Path, rendered: String) -> String {
     };
     let mut carried = false;
     for (key, item) in old.iter() {
-        if item.is_table() && !new.contains_key(key) {
+        if item.is_table_like() && !new.contains_key(key) {
             new.insert(key, item.clone());
             carried = true;
         }
@@ -618,6 +618,32 @@ model = "demo"
         );
         assert!(written.contains("media_base"), "{written}");
         assert!(written.contains("[providers.new]"), "{written}");
+    }
+
+    /// The same section written inline is the same section.
+    #[test]
+    fn saving_keeps_an_unmodelled_section_written_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "market = { base = \"https://example.invalid/market\" }\n\n[providers.old]\ntype = \"openai\"\nmodel = \"demo\"\n",
+        )
+        .unwrap();
+        ConfigStore::new(&path)
+            .update(|config| {
+                config.default_provider = "old".into();
+                Ok(())
+            })
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let document = written.parse::<DocumentMut>().unwrap();
+        assert_eq!(
+            document["market"]["base"].as_str(),
+            Some("https://example.invalid/market"),
+            "{written}"
+        );
+        assert_eq!(document["default_provider"].as_str(), Some("old"));
     }
 
     #[test]
