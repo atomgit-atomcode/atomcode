@@ -8110,19 +8110,21 @@ pub enum WebuiPort {
     Default,
     Preferred(u16),
     Fixed(u16),
+    /// Explicit reopen reuses any live binding. Only a cold start enforces this port.
+    ReuseOrFixed(u16),
 }
 
 impl WebuiPort {
     pub fn requested(self) -> Option<u16> {
         match self {
             Self::Default => None,
-            Self::Preferred(port) | Self::Fixed(port) => Some(port),
+            Self::Preferred(port) | Self::Fixed(port) | Self::ReuseOrFixed(port) => Some(port),
         }
     }
 
     fn scan_limit(self) -> u16 {
         match self {
-            Self::Fixed(_) | Self::Preferred(0) => 1,
+            Self::Fixed(_) | Self::ReuseOrFixed(_) | Self::Preferred(0) => 1,
             _ => 100,
         }
     }
@@ -8202,8 +8204,9 @@ async fn open_webui_browser(url: &str) -> bool {
         |u| async move {
             match atomcode_capabilities::tools::open_local_url(&u).await {
                 Ok(_) => true,
-                Err(error) => {
-                    tracing::warn!(target: "atomcode::webui", %error, "webui browser auto-open failed");
+                Err(_) => {
+                    // The opener includes the full one-time URL in its manual fallback.
+                    tracing::warn!(target: "atomcode::webui", "webui browser auto-open failed");
                     false
                 }
             }
@@ -8516,6 +8519,28 @@ mod webui_qr_tests {
             assert_eq!(attempted, ["127.0.0.1:20000"]);
             assert!(bind_failure_hint(&result.unwrap_err(), windows).contains("--port 0"));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn webui_reopen_reuses_the_actual_port_without_relaxing_fixed_startup() {
+        let host = "127.0.0.1";
+        let first = launch_webui_with_port(host, WebuiPort::Preferred(0), false, false)
+            .await
+            .relay_target
+            .unwrap();
+        let configured = if first.port == 20000 { 20001 } else { 20000 };
+        let fixed = launch_webui_with_port(host, WebuiPort::Fixed(configured), false, false).await;
+        assert!(fixed.relay_target.is_none());
+        let reopen = WebuiPort::ReuseOrFixed(configured);
+        assert_eq!(reopen.requested(), Some(configured));
+        assert_eq!(reopen.scan_limit(), 1);
+        let second = launch_webui_with_port(host, reopen, true, false)
+            .await
+            .relay_target
+            .unwrap();
+        stop_server();
+        assert_eq!(first.endpoint, second.endpoint);
+        assert!(first.token != second.token);
     }
 
     #[tokio::test]

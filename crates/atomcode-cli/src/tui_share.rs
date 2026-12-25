@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use atomcode_coding::{CodingRuntimeEvent, CodingRuntimeHandle, SequencedRuntimeEvent, UserInput};
-use atomcode_daemon::live_hub::LiveBinding;
+use atomcode_daemon::{live_hub::LiveBinding, WebuiPort};
 
 /// 活着的那个 runtime,照共享要用的样子。
 ///
@@ -776,7 +776,7 @@ fn webui_feedback(
 #[derive(Debug, PartialEq, Eq)]
 struct WebuiOptions {
     host: String,
-    port: atomcode_daemon::WebuiPort,
+    port: WebuiPort,
     open_browser: bool,
     remote: bool,
 }
@@ -785,9 +785,7 @@ fn webui_options(
     args: &str,
     config: &atomcode_config::config::WebuiConfig,
 ) -> Result<WebuiOptions, String> {
-    // `/webui open` 沿用默认绑定参数(host/port 与运行实例一致),让标签页被关掉或上次没打开时
-    // 能再敲一次;与默认 `/webui` 不同,显式 `open` 即使配置了非回环 host 也强制开浏览器
-    // (`launch_webui_with_port` 的 local_url 已是该绑定可达的地址)。不另存状态或 token。
+    // Explicit open may target a running instance started with a CLI override.
     let reopen = args.trim() == "open";
     let args = if reopen { "" } else { args };
     let mut host = None;
@@ -835,8 +833,11 @@ fn webui_options(
     } else {
         host
     };
-    let (host, port) = crate::webui_relay::bind_options(config, host, port);
+    let (host, mut port) = crate::webui_relay::bind_options(config, host, port);
     if reopen {
+        if let WebuiPort::Fixed(saved) = port {
+            port = WebuiPort::ReuseOrFixed(saved);
+        }
         open_browser = true;
     } else {
         open_browser &= crate::webui_relay::is_loopback(&host);
@@ -907,6 +908,10 @@ mod tests {
         let options = super::webui_options("", &config.webui).unwrap();
         assert_eq!(options.host, "0.0.0.0");
         assert_eq!(options.port, WebuiPort::Fixed(20000));
+        assert_eq!(
+            super::webui_options("open", &config.webui).unwrap().port,
+            WebuiPort::ReuseOrFixed(20000)
+        );
         assert!(!options.open_browser);
         let options = super::webui_options("--host 127.0.0.1 --port 0", &config.webui).unwrap();
         assert_eq!(options.host, "127.0.0.1");

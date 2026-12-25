@@ -29,9 +29,7 @@ const AA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub fn open_url(url: &str) -> Result<(), String> {
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err(format!(
-            "refusing to open a non-web URL in the browser: {url}"
-        ));
+        return Err("refusing to open a non-web URL in the browser".into());
     }
     let mut cmd = Command::new(ohos_aa_program(Path::new("/bin/aa").is_file()));
     for arg in ohos_aa_argv(url) {
@@ -143,9 +141,8 @@ fn shell_fallback_command(cmd: &Command, path: &Path) -> Command {
     sh
 }
 
-/// aa is a short-lived request dispatcher. Check its exit status, not just
-/// process creation. File-backed diagnostics avoid pipe-fill and inherited-pipe
-/// hangs; only a bounded prefix is read back into memory.
+/// A failed start can be reported on stdout with exit status zero. File-backed
+/// diagnostics avoid pipe-fill and inherited-pipe hangs. Read a bounded prefix.
 pub fn run_aa(mut cmd: Command, timeout: std::time::Duration) -> Result<(), String> {
     use std::io::Read;
     let output = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -215,13 +212,29 @@ pub fn run_aa(mut cmd: Command, timeout: std::time::Duration) -> Result<(), Stri
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
+                // OAuth callers log errors. An aa wrapper may echo the entire
+                // -U argument, including the authorization state or WebUI token.
+                if !status.success() && cmd.get_args().any(|arg| arg == "-U") {
+                    return Err(format!("aa exited with {status}"));
+                }
                 let mut raw = Vec::new();
-                let _ = output
+                output
                     .reopen()
-                    .and_then(|file| file.take(4096).read_to_end(&mut raw));
-                return Err(exit_status_error(&status, &raw));
+                    .and_then(|file| file.take(4096).read_to_end(&mut raw))
+                    .map_err(|e| format!("cannot read aa response: {e}"))?;
+                if !status.success() {
+                    return Err(exit_status_error(&status, &raw));
+                }
+                // HarmonyOS PC 6.1 returns 0 even for a missing ability.
+                // Some successful wrappers are silent.
+                for line in String::from_utf8_lossy(&raw).lines() {
+                    let line = line.trim_start().to_ascii_lowercase();
+                    if line.starts_with("error:") || line.starts_with("error code:") {
+                        return Err("aa failed to start the browser ability".into());
+                    }
+                }
+                return Ok(());
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20))
@@ -304,19 +317,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn failed_url_dispatch_does_not_echo_credentials() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"echo "$@" >&2; exit 42"#, "aa"]);
+        command.args(ohos_aa_argv("http://127.0.0.1/?token=private-test-value"));
+        let error = run_aa(command, AA_TIMEOUT).unwrap_err();
+        assert!(error.contains("42"));
+        assert!(!error.contains("private-test-value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aa_zero_exit_does_not_hide_a_rejected_ability() {
+        for (response, accepted) in [
+            (
+                "error: failed to start ability.\nError Code:10104001",
+                false,
+            ),
+            ("  Error Code:10104001  Error Message:missing", false),
+            ("start ability successfully.", true),
+            ("", true),
+        ] {
+            let mut command = Command::new("sh");
+            command.args(["-c", r#"echo "$1""#, "aa", response]);
+            assert_eq!(run_aa(command, AA_TIMEOUT).is_ok(), accepted, "{response}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_aa_checks_exit_status_missing_command_and_script_fallbacks() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        assert!(run_aa(
-            Command::new(dir.path().join("missing-aa")),
-            std::time::Duration::from_secs(1)
-        )
-        .is_err());
+        assert!(run_aa(Command::new(dir.path().join("missing-aa")), AA_TIMEOUT).is_err());
 
         let script = dir.path().join("fake-aa");
         std::fs::write(&script, "#!/bin/sh\necho rejected >&2\nexit 42\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let error = run_aa(Command::new(&script), std::time::Duration::from_secs(1)).unwrap_err();
+        let error = run_aa(Command::new(&script), AA_TIMEOUT).unwrap_err();
         assert!(
             error.contains("42") && error.contains("rejected"),
             "{error}"
@@ -324,13 +362,13 @@ mod tests {
 
         // Plain text without a shebang runs through `sh` on ENOEXEC.
         std::fs::write(&script, "exit 0\n").unwrap();
-        assert!(run_aa(Command::new(&script), std::time::Duration::from_secs(1)).is_ok());
+        assert!(run_aa(Command::new(&script), AA_TIMEOUT).is_ok());
 
         // EACCES falls back to PATH `aa`; when PATH has no `aa` it reports both.
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut blocked = Command::new(&script);
         blocked.env("PATH", dir.path());
-        let error = run_aa(blocked, std::time::Duration::from_secs(1)).unwrap_err();
+        let error = run_aa(blocked, AA_TIMEOUT).unwrap_err();
         assert!(error.contains("PATH fallback"), "{error}");
     }
 }
