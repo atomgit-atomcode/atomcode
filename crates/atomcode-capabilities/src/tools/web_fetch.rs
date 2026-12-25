@@ -248,10 +248,14 @@ fn render_body(
     // Shape-sniff only when no Content-Type was sent (don't misread JSON starting with '<').
     let is_html = ct_is_html || (ct_header.is_none() && body.trim_start().starts_with('<'));
     let text = if is_html {
-        match fmt {
+        let text = match fmt {
             OutputFormat::Markdown => html_to_markdown(&body),
             OutputFormat::Text => html_to_text(&body),
+        };
+        if text.trim().is_empty() {
+            return err(empty_page_message(final_url, &page_head(&body), hit_cap));
         }
+        text
     } else {
         body
     };
@@ -259,9 +263,7 @@ fn render_body(
     let output = apply_char_cap(text, max);
     if output.trim().is_empty() {
         return err(format!(
-            "web_fetch: page fetched but no readable text at {final_url}.\n\n\
-             Hint: If this page belongs to a specific platform (e.g. GitCode/GitHub issues, documentation databases, API specs), \
-             check if there is a dedicated skill listed under AVAILABLE SKILLS in the system prompt that can fetch it via API."
+            "web_fetch: page fetched but no readable text at {final_url}."
         ));
     }
     let cap_note = if hit_cap {
@@ -272,6 +274,38 @@ fn render_body(
         String::new()
     };
     ok(format!("Content from {final_url}:\n\n{output}{cap_note}"))
+}
+
+/// Explain an HTML page whose body rendered to nothing, handing over what its `<head>` does say.
+/// Still an error: the content the caller asked for was not read.
+fn empty_page_message(final_url: &str, head: &PageHead, hit_cap: bool) -> String {
+    let mut msg = format!("web_fetch: page fetched but no readable text at {final_url}.");
+    if hit_cap {
+        msg.push_str(&format!(
+            "\nThe response was cut at {MAX_RESPONSE_BYTES} bytes, before any body text."
+        ));
+    } else if head.has_script {
+        msg.push_str(
+            "\nThe HTML has an empty body and scripts, so its content is most likely loaded by \
+             JavaScript, which web_fetch does not run. Retrying, or fetching the same URL with \
+             curl, will return the same empty page.",
+        );
+    }
+    if head.title.is_some() || head.description.is_some() {
+        msg.push_str("\n\nThe page only declares:");
+        if let Some(title) = &head.title {
+            msg.push_str(&format!("\nTitle: {title}"));
+        }
+        if let Some(description) = &head.description {
+            msg.push_str(&format!("\nDescription: {description}"));
+        }
+    }
+    msg.push_str(
+        "\n\nHint: if a dedicated skill listed under AVAILABLE SKILLS covers this platform, use it. \
+         Otherwise look for the site's public API (JSON endpoints can be read with web_fetch) or \
+         use web_search to find the same information elsewhere.",
+    );
+    msg
 }
 
 /// Flatten an error's `source()` chain into one line. reqwest's top-level `Display` for a
@@ -1145,9 +1179,188 @@ fn strip_content_elements(html: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Longest title / description repeated from a page that has no body text.
+const MAX_HEAD_FIELD_CHARS: usize = 500;
+
+/// What a page says about itself outside its body.
+#[derive(Default)]
+struct PageHead {
+    title: Option<String>,
+    description: Option<String>,
+    has_script: bool,
+}
+
+/// Read the title, description and presence of scripts. `<title>` and `name="description"`
+/// win over their `og:` counterparts.
+fn page_head(html: &str) -> PageHead {
+    let mut head = PageHead::default();
+    let (mut og_title, mut og_description) = (None, None);
+    let mut i = 0;
+    while let Some(offset) = html[i..].find('<') {
+        let lt = i + offset;
+        let rest = &html[lt + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            i = comment
+                .find("-->")
+                .map_or(html.len(), |end| lt + 4 + end + 3);
+            continue;
+        }
+        if !rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            i = lt + 1;
+            continue;
+        }
+        let name_len = rest
+            .bytes()
+            .take_while(|&b| !is_tag_boundary(Some(b)))
+            .count();
+        let name = &rest[..name_len];
+        let attrs = &rest[name_len..name_len + tag_end(&rest[name_len..])];
+        i = lt + 1 + name_len + attrs.len();
+        if name.eq_ignore_ascii_case("meta") {
+            let key = attr_value(attrs, "name").or_else(|| attr_value(attrs, "property"));
+            let slot = match key.map(str::to_ascii_lowercase).as_deref() {
+                Some("description") => &mut head.description,
+                Some("og:title") => &mut og_title,
+                Some("og:description") => &mut og_description,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = attr_value(attrs, "content").and_then(head_field);
+            }
+        } else if ["script", "style", "title"]
+            .iter()
+            .any(|tag| name.eq_ignore_ascii_case(tag))
+        {
+            // Raw text: markup inside these is not markup.
+            let end = i + raw_text_end(&html[i..], name);
+            if name.eq_ignore_ascii_case("script") {
+                head.has_script = true;
+            } else if name.eq_ignore_ascii_case("title") && head.title.is_none() {
+                let raw = &html[i..end];
+                head.title = head_field(&raw[..raw.rfind("</").unwrap_or(raw.len())]);
+            }
+            i = end;
+        }
+    }
+    head.title = head.title.or(og_title);
+    head.description = head.description.or(og_description);
+    head
+}
+
+/// Decode, flatten to one line and cap a head field; `None` when nothing is left.
+fn head_field(raw: &str) -> Option<String> {
+    let text = collapse_ws(&decode_entities(raw));
+    let text = text.trim();
+    let mut out: String = text.chars().take(MAX_HEAD_FIELD_CHARS).collect();
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The raw value of attribute `wanted` in a tag's attribute text.
+fn attr_value<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        let name_len = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))
+            .unwrap_or(rest.len());
+        if name_len == 0 {
+            return None;
+        }
+        let name = &rest[..name_len];
+        rest = rest[name_len..].trim_start();
+        let Some(value) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let (value, after) = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].split_once(q).unwrap_or((&value[1..], "")),
+            _ => value.split_at(
+                value
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(value.len()),
+            ),
+        };
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(value);
+        }
+        rest = after;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fetch_html(html: &str, hit_cap: bool, fmt: OutputFormat) -> ToolResult {
+        render_body(
+            "https://x/app",
+            200,
+            Some("text/html; charset=utf-8".into()),
+            html.as_bytes().to_vec(),
+            hit_cap,
+            fmt,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_script_rendered_page_says_so_and_keeps_its_title_and_description() {
+        let html = "<!DOCTYPE html><html><head><title>小模型</title>\
+            <meta name=\"description\" content=\"如 A &amp; B > C\" />\
+            <meta property=\"og:title\" content=\"other\" />\
+            <script>var t = '<title>fake</title>';</script></head>\
+            <body><div id=\"root\"></div><script src=\"/umi.js\"></script></body></html>";
+        for fmt in [OutputFormat::Text, OutputFormat::Markdown] {
+            let r = fetch_html(html, false, fmt);
+            assert!(r.is_error, "the content was not read: {r:?}");
+            assert!(r.content.contains("JavaScript"), "{r:?}");
+            assert!(r.content.contains("Title: 小模型\n"), "{r:?}");
+            assert!(r.content.contains("Description: 如 A & B > C\n"), "{r:?}");
+            assert!(r.content.contains("AVAILABLE SKILLS"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_page_is_blamed_on_scripts_only_when_that_fits() {
+        let plain = fetch_html("<html><body></body></html>", false, OutputFormat::Text);
+        assert!(plain.is_error && !plain.content.contains("JavaScript"));
+        assert!(!plain.content.contains("only declares"), "{plain:?}");
+
+        let cut = fetch_html("<head><script>var a = 1;", true, OutputFormat::Text);
+        assert!(cut.is_error && !cut.content.contains("JavaScript"));
+        assert!(cut.content.contains("was cut at"), "{cut:?}");
+    }
+
+    #[test]
+    fn page_head_reads_loose_markup() {
+        let head = page_head(
+            "<!-- <title>no</title> --><META content='og text' property=og:description>\
+             <meta charset=utf-8><meta property=\"og:title\" content=\"  From\n og \"><title> </title>",
+        );
+        assert_eq!(head.title.as_deref(), Some("From og"));
+        assert_eq!(head.description.as_deref(), Some("og text"));
+        assert!(!head.has_script);
+
+        // Unterminated input must end, not loop or panic.
+        for html in [
+            "<",
+            "<meta",
+            "<meta name=\"描",
+            "<title>标",
+            "<meta = x>",
+            "<script",
+        ] {
+            page_head(html);
+        }
+        let long = page_head(&format!("<title>{}</title>", "字".repeat(600)));
+        assert_eq!(
+            long.title.unwrap().chars().count(),
+            MAX_HEAD_FIELD_CHARS + 1
+        );
+    }
 
     #[test]
     fn description_prefers_web_fetch_for_user_supplied_urls() {
