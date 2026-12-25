@@ -898,6 +898,33 @@ mod tests {
         super::webui_options(args, &Default::default())
     }
 
+    /// The same file read again is the same configuration. This program is
+    /// built with `serde_json/preserve_order`, under which the order of a hash map
+    /// reached the hash, and a message could reload the model for no reason.
+    #[test]
+    fn reading_the_same_configuration_again_keeps_its_fingerprint() {
+        let read = || {
+            let config: atomcode_config::config::Config = toml::from_str(
+                r#"
+                default_provider = "a"
+                [providers.a]
+                type = "openai"
+                model = "a"
+                [providers.b]
+                type = "openai"
+                model = "b"
+                [providers.c]
+                type = "openai"
+                model = "c"
+                "#,
+            )
+            .unwrap();
+            atomcode_daemon::native_live::provider_fingerprint(&config, "a").unwrap()
+        };
+        let first = read();
+        assert!((0..32).all(|_| read() == first));
+    }
+
     #[test]
     fn webui_reads_saved_binding_and_respects_explicit_options() {
         use atomcode_daemon::WebuiPort;

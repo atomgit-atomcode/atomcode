@@ -5278,7 +5278,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const awaitingConversation = Boolean(restoring) || loading
     || (sessionId !== null && activeIdRef.current !== sessionId)
     || (sync && !liveSnapshotReady);
-  const landing = messages.length === 0 && !historyHint && !awaitingConversation;
+  // A conversation just created has nothing to wait for: it stays on this page
+  // instead of flashing the other layout while its (empty) history loads.
+  const justCreated = !restoring && sessionId !== null && activeSession?.id === sessionId && activeSession.message_count === 0;
+  const landing = messages.length === 0 && !historyHint && (!awaitingConversation || justCreated);
+  // The two layouts each mount a message box. Whoever is typing when they swap
+  // keeps the caret, or every further key would go nowhere.
+  const composer = textareaRef.current;
+  const caret = composer && document.activeElement === composer
+    ? [composer.selectionStart, composer.selectionEnd] as const : null;
+  useLayoutEffect(() => {
+    const next = textareaRef.current;
+    if (!caret || !next || document.activeElement === next) return;
+    next.focus({ preventScroll: true });
+    next.setSelectionRange(caret[0], caret[1]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [landing]);
 
   // 上报落地态给 App（决定是否显示会话标题头）。
   useEffect(() => {

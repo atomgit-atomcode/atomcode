@@ -8,7 +8,9 @@ const root = resolve(import.meta.dirname, '../dist');
 const original = {id:'switch-original', name:'Original session', working_dir:'/fixture', project_hash:'fixture', created_at:1700000000, updated_at:1700000001, message_count:2};
 const target = {...original, id:'switch-occupied', name:'Occupied session'};
 const copy = {...target, id:'switch-copy', name:'Copied session'};
-const metadata = id => [original,target,copy].find(row => row.id === id) ?? original;
+const created = {...original, id:'switch-created', name:'New session', message_count:0};
+const slow = ms => new Promise(resolve=>setTimeout(resolve,ms));
+const metadata = id => [original,target,copy,created].find(row => row.id === id) ?? original;
 const messages = [{role:'user',content:'Persisted question'}, {role:'assistant',content:'Persisted answer'}];
 let mode = 'reject';
 let current = original.id;
@@ -22,6 +24,7 @@ const server = createServer(async (req,res) => {
   if(path === '/live/switch_session') {
     let body='';for await(const chunk of req) body+=chunk;
     const {session_id:id} = JSON.parse(body);switches++;
+    if(mode === 'new' && id === created.id) {await slow(250);current=id;return json({ok:true,session_id:id});}
     if(mode === 'cold') return json({ok:false,active_turn:false,error:'session switch rejected: Unbound'});
     if(id === target.id) {
       if(mode === 'busy') return json({ok:false,active_turn:true,error:'session switch rejected: ActiveTurn'});
@@ -41,7 +44,7 @@ const server = createServer(async (req,res) => {
     if(mode === 'cold' || mode === 'early') current=url.searchParams.get('session_id') ?? current;
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
     if(mode === 'early') {res.flushHeaders();await new Promise(resolve=>{early=resolve;setTimeout(resolve,8000);});}
-    res.write(`data: ${JSON.stringify({type:'snapshot',session_id:current,session_name:metadata(current).name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages})}\n\n`);
+    res.write(`data: ${JSON.stringify({type:'snapshot',session_id:current,session_name:metadata(current).name,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages:current === created.id ? [] : messages})}\n\n`);
     res.write('data: {"type":"state","running":false}\n\n');clients.add(res);req.on('close',()=>clients.delete(res));return;
   }
   if(path === '/live/message') {
@@ -52,12 +55,13 @@ const server = createServer(async (req,res) => {
     for(const client of clients) client.write(`data: ${JSON.stringify({type:'user',session_id:current,text:message,images:[],client_input_id,turn_id:1})}\n\ndata: ${JSON.stringify({type:'text',session_id:current,content:'Early reply'})}\n\n`);
     return json({accepted:true,disposition:'started',generation:1,turn_id:1,provider:'fixture',provider_change_applied:true});
   }
+  if(path === '/sessions' && req.method === 'POST') {await slow(100);return json(created);}
   if(path === '/project') return json({working_dir:'/fixture',project_hash:'fixture'});
   if(path === '/config') return json({providers:[],notifications:{enabled:false}});
   if(path === '/models') return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
   if(path.startsWith('/sessions/resolve/')) return json(metadata(path.split('/').pop()));
   if(path.endsWith('/transcript')) return json({session_id:current,turns:[]});
-  if(path.startsWith('/projects/fixture/sessions/')) return json({...metadata(path.split('/').pop()),messages});
+  if(path.startsWith('/projects/fixture/sessions/')) return json({...metadata(path.split('/').pop()),messages:path.endsWith(created.id) ? [] : messages});
   if(path === '/live/mode') return json({mode:'build'});
   if(path === '/live/session') return json({success:true,session_id:current});
   if(path === '/sessions' || path === '/projects/fixture/sessions') return json([original,target]);
@@ -142,6 +146,25 @@ try {
     if(scenario === 'http') assert.equal(await page.locator('.session-switch-notice').innerText().then(text=>/Error:/.test(text)),false);
     assert.equal(new URL(page.url()).searchParams.get('sync'),scenario === 'cold' ? '1' : null);
     assert.equal(current,scenario === 'cold' ? target.id : original.id);
+    await page.close();
+  }
+  // Typing starts at once in a new conversation, while it is still being made:
+  // the page neither flashes the other layout nor takes the caret away.
+  {
+    mode='new';current=original.id;
+    const page=await browser.newPage({viewport:{width:1200,height:900}});
+    await page.addInitScript(() => localStorage.setItem('atomcode.lang','en'));
+    await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=switch-original`);
+    await page.getByText('Persisted answer',{exact:true}).waitFor({timeout:10000});
+    await page.getByRole('button',{name:'New chat'}).first().click();
+    await page.locator('.landing-suggestion').first().waitFor();
+    await page.evaluate(() => {window.flashes=0;new MutationObserver(() => {if(!document.querySelector('.landing-suggestion')) window.flashes++;}).observe(document.body,{childList:true,subtree:true});});
+    await page.locator('.message-input').click();
+    const typed='typed while the conversation is being created';
+    await page.keyboard.type(typed,{delay:20});
+    assert.equal(current,created.id);
+    assert.equal(await page.locator('.message-input').inputValue(),typed);
+    assert.equal(await page.evaluate(() => window.flashes),0);
     await page.close();
   }
   // Sent before the stream delivered its first snapshot: the message and its

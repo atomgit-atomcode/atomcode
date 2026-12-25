@@ -21,10 +21,12 @@ pub fn provider_fingerprint(config: &Config, provider_name: &str) -> Result<Stri
     }
     let mut normalized = config.clone();
     normalized.default_provider = provider_name.to_string();
-    // Serialize through Value so map keys are canonicalized before hashing;
-    // Config contains HashMaps whose iteration order differs across processes.
-    let canonical = serde_json::to_value(&normalized)
+    // Config contains HashMaps whose iteration order differs from one load to
+    // the next. A Value alone does not settle it: a dependency can turn on
+    // `serde_json/preserve_order`, and then it keeps that order.
+    let mut canonical = serde_json::to_value(&normalized)
         .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
+    canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))

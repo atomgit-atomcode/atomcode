@@ -8565,7 +8565,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             Err(error) => { let _ = done.send(Err(error)); continue; }
                         };
                         if let Some(next) = next {
-                            if active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some() || next_prompt_task.is_some() || pending_wakeup.is_some() {
+                            // Not `next_prompt_task`: suggesting the next prompt has a
+                            // provider of its own, and its handle outlives the work.
+                            if active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some() || pending_wakeup.is_some() {
                                 let _ = done.send(Err(RuntimeError::ReconfigureFailed("Stop the current task before changing a mode-bound model".into()))); continue;
                             }
                             if agent.is_none() || !agent_available { let _ = done.send(Err(RuntimeError::Unavailable)); continue; }
@@ -24053,6 +24055,31 @@ type = "openai"
             "base"
         );
         runtime.handle.cancel().await.unwrap();
+        runtime.handle.shutdown().await.unwrap();
+    }
+
+    /// The next prompt is suggested after every turn that ends by itself. That
+    /// is not a task the person could stop, and used to count as one for good.
+    #[tokio::test]
+    async fn mode_model_changes_are_allowed_once_a_turn_with_a_suggestion_ended() {
+        let mut start = mode_model_start(false);
+        start.agent.next_prompt_suggestions = true;
+        start.provider_factory = Arc::new(UsageProviderFactory::default());
+        let mut runtime = CodingRuntime::start(start).await.unwrap();
+        runtime
+            .handle
+            .submit(UserInput::from("first prompt"))
+            .await
+            .unwrap();
+        while !matches!(
+            runtime.events.recv().await.unwrap().event,
+            CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
+        ) {}
+        runtime.handle.set_mode(RuntimeMode::Plan).await.unwrap();
+        assert_eq!(
+            runtime.handle.model_selection().await.unwrap().model,
+            "planner"
+        );
         runtime.handle.shutdown().await.unwrap();
     }
 
