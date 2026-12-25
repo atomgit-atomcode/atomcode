@@ -4993,7 +4993,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           plugin={voiceChoices.plugin}
           model={voiceChoices.model}
           onRecord={beginVoiceRecording}
-          onOpenPlugins={() => { setVoiceChoices(null); onOpenPackages?.(); }}
+          onOpenPlugins={onOpenPackages && (() => { setVoiceChoices(null); onOpenPackages(); })}
           onClose={() => setVoiceChoices(null)}
         />,
         document.body,
@@ -5551,7 +5551,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 ))}
               </div>
             )}
-            {!blockingInteraction && <LandingRuntimes onOpen={onOpenPackages} />}
+            {!blockingInteraction && onOpenPackages && <LandingRuntimes onOpen={onOpenPackages} />}
           </div>
         </div>
         {filePickerModal}

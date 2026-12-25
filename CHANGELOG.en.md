@@ -32,6 +32,7 @@ For whoever edits this file; this block is never shown.
 - **The wheel works in tmux without any setup**: with tmux's mouse off, AtomCode now takes the mouse while its pane is the only one showing in the window (or is zoomed), so the wheel scrolls the conversation instead of recalling old input. Beside other panes the mouse is still left to the terminal, so text there can be selected by dragging. It switches by itself when panes are split or closed or tmux's mouse setting changes, with no restart. `Ctrl+G`, `--no-mouse` and `[ui] mouse = false` work as before.
 - **`/desktop` opens the installed desktop app on HarmonyOS PCs**: it used to offer a download even when the app was installed; now it starts it. A slow start is given up to 3 seconds, and only the new app opens when the old one is installed too. If it does not start and AtomCode cannot tell whether it is installed, you get both the reason and the download address.
 - **Resizing the window keeps your place**: when you have scrolled back and resize or drag the terminal window, what you were reading stays on screen, and dragging back and forth no longer drifts; at the bottom, the view still follows new output. (#1458)
+- **The "Runtime environments" page is no longer shown on desktop**: the packages it installs only run in the Android app, so on a computer it showed errors and scanned your whole home folder. It is unchanged on Android, including when you open the phone from a computer's browser.
 
 ## v5.3.1 (2026-12-24)
 

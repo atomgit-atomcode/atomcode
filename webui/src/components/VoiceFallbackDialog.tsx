@@ -28,7 +28,8 @@ export function VoiceFallbackDialog({
   /** A provider that offers the audio endpoint, when one is configured. */
   model: { provider: string; model: string } | null;
   onRecord: () => void;
-  onOpenPlugins: () => void;
+  /** Absent where there are no runtime packages (any host but the Android app). */
+  onOpenPlugins?: () => void;
   onClose: () => void;
 }) {
   const t = useT();
@@ -50,14 +51,14 @@ export function VoiceFallbackDialog({
           {canRecord ? (
             <p class="field-hint">{t('chat.voiceFallbackEngine', { engine: engine ?? '' })}</p>
           ) : (
-            <div class="modal-error">{t('chat.voiceFallbackNone')}</div>
+            <div class="modal-error">{t(onOpenPlugins ? 'chat.voiceFallbackNone' : 'chat.voiceFallbackNoModel')}</div>
           )}
-          <p class="field-hint">{t('chat.voiceFallbackRecognizerHint')}</p>
+          {onOpenPlugins && <p class="field-hint">{t('chat.voiceFallbackRecognizerHint')}</p>}
         </div>
         <div class="modal-footer">
-          <button class="btn" onClick={onOpenPlugins}>
+          {onOpenPlugins && <button class="btn" onClick={onOpenPlugins}>
             {t('chat.voiceFallbackPlugin')}
-          </button>
+          </button>}
           <button class="btn btn-primary" onClick={onRecord} disabled={!canRecord}>
             {t('chat.voiceFallbackRecord')}
           </button>

@@ -2485,7 +2485,7 @@ fn bin_dir() -> PathBuf {
 /// A package's own name and its aliases become commands only when the launcher
 /// is actually installed; on a desktop build there is nothing to point at, and
 /// writing dead links would be worse than doing nothing.
-fn launcher_available() -> bool {
+pub(crate) fn launcher_available() -> bool {
     bin_dir().join("pluginhost").exists()
 }
 
