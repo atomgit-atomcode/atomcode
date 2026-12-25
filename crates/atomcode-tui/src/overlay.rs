@@ -77,6 +77,11 @@ pub trait Overlay: Send + Sync {
     fn rows(&self) -> Option<u16> {
         None
     }
+    /// How often to be drawn again while it is up, when something in it moves by
+    /// itself (see [`crate::module::View::tick`]).
+    fn tick(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// One row of a picker.

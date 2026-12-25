@@ -863,6 +863,80 @@ async fn two_ctrl_c_on_an_idle_line_exits() {
     assert!(quit.is_ok(), "two Ctrl+C must exit");
 }
 
+/// Nothing moves on a screen between turns, so it is looked at once a second
+/// and no more — a terminal left open must not cost the machine nine frames a
+/// second. While a turn runs its spinner gets every frame it needs.
+#[tokio::test]
+async fn a_screen_on_which_nothing_moves_is_drawn_once_a_second() {
+    let dir = scratch("idle-beat");
+    let script = replay(
+        r#"{ calls = [ { name = "bash", args = { command = "sleep 2" } } ] }, { text = "Done." }"#,
+    );
+    let s = start(tree(&dir, &script, &[])).await;
+    let task = s.open().await;
+    s.quiet().await;
+
+    // Past the opening's own waits, which are short and end.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let before = s.term.frame_count();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let idle = s.term.frame_count() - before;
+    assert!((1..=4).contains(&idle), "{idle} frames in 3s of nothing");
+
+    s.term.type_text("go");
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "sleep 2").await;
+    let before = s.term.frame_count();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let working = s.term.frame_count() - before;
+    assert!(working >= 5, "{working} frames in 1s of a running turn");
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// The exit hint is up for exactly as long as a second Ctrl+C quits, and the
+/// screen has nothing else to wake it when that window closes. Pressed when the
+/// last frame is old: the window counts from the press, not from that frame.
+#[tokio::test]
+async fn the_exit_hint_leaves_an_idle_screen_on_time() {
+    let dir = scratch("ctrlc-expires");
+    let s = start(tree(&dir, &replay(r#"{ text = "hi" }"#), &[])).await;
+    let task = s.open().await;
+    s.quiet().await;
+    until_the_frame_is_old(&s).await;
+
+    s.term.press(KeyPress::ctrl('c'));
+    let pressed = std::time::Instant::now();
+    until(&s, "再按 Ctrl+C 退出").await;
+    until_gone(&s, "再按 Ctrl+C 退出").await;
+    let up = pressed.elapsed();
+    assert!(up >= Duration::from_millis(1_900), "{up:?}");
+    assert!(up < Duration::from_millis(2_700), "{up:?}");
+
+    s.term.press(KeyPress::ctrl('c'));
+    until(&s, "再按 Ctrl+C 退出").await;
+    assert!(
+        !task.is_finished(),
+        "a press after the window only arms again"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Wait until an idle screen has gone most of a second without a frame.
+async fn until_the_frame_is_old(s: &Session) {
+    let drawn = s.term.frame_count();
+    for _ in 0..400 {
+        if s.term.frame_count() > drawn {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
 /// A single Ctrl+C is disarmed by any other key, so it takes a fresh pair to
 /// quit — a stray press followed by real typing never leaves the terminal one
 /// keystroke from exit.

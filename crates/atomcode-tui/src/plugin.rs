@@ -1408,6 +1408,10 @@ async fn answer_prompts(
     }
 }
 
+/// How often a screen on which nothing moves is still looked at: the mouse mode
+/// said again, the branch and the date read, the allowance asked for when due.
+pub const IDLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The least time between two questions about the allowance.
 ///
 /// The question costs a round trip on the account, so it is asked after a
@@ -2905,11 +2909,15 @@ impl UserInterface for Tui {
                 .is_some();
             edge_due = held.then(|| edge_due.unwrap_or(now + EDGE_SCROLL_EVERY));
             let edge = edge_due.map(|due| due.saturating_duration_since(now));
-            let tick = self.host.modules.tick();
-            let mut timer = match (tick, edge) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let mut timer = self.next_look();
+            if !opening_notices.is_empty() || !opening_events.is_empty() {
+                // Held back for up to `OPENING_NOTICE_WAIT`, which only a wake
+                // finds has passed.
+                timer = timer.min(crate::module::SPINNER_FRAME);
+            }
+            if let Some(left) = edge {
+                timer = timer.min(left);
+            }
             if let Some(until) = self
                 .host
                 .moment
@@ -2918,18 +2926,18 @@ impl UserInterface for Tui {
                 .scrollbar_until
             {
                 let left = until.saturating_duration_since(now);
-                timer = Some(timer.map_or(left, |t| t.min(left)));
+                timer = timer.min(left);
             }
             let clipboard_due = {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 let panel = m
                     .festive_since
                     .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)));
                 for left in [m.next_welcome_frame(), panel].into_iter().flatten() {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 // Terminal.app and iTerm2 can keep focus throughout a screenshot
                 // and send nothing on Cmd+V. Check metadata on the existing
@@ -2945,23 +2953,23 @@ impl UserInterface for Tui {
                 self.look_at_clipboard(false);
             }
             if self.host.mcp_needs_poll() {
-                let every = std::time::Duration::from_secs(1);
-                timer = Some(timer.map_or(every, |t| t.min(every)));
+                timer = timer.min(std::time::Duration::from_secs(1));
             }
             let woke = match replay.pop_front() {
                 Some(again) => again,
                 // Due already: the queue kept the loop busy past the beat.
                 None if edge.is_some_and(|left| left.is_zero()) => Wake::EdgeScroll,
-                None => match timer {
-                    Some(every) => match tokio::time::timeout(every, wake.recv()).await {
-                        Ok(Some(w)) => w,
-                        Ok(None) => Wake::Closed,
-                        Err(_) if edge == Some(every) => Wake::EdgeScroll,
-                        Err(_) => Wake::Tick,
-                    },
-                    None => wake.recv().await.unwrap_or(Wake::Closed),
+                None => match tokio::time::timeout(timer, wake.recv()).await {
+                    Ok(Some(w)) => w,
+                    Ok(None) => Wake::Closed,
+                    Err(_) if edge == Some(timer) => Wake::EdgeScroll,
+                    Err(_) => Wake::Tick,
                 },
             };
+            // What woke the loop happened now, and the last frame may be a whole
+            // `IDLE_LOOK` old: a notice said at that frame's reading would leave
+            // that much too soon.
+            clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
             let (woke, input_approval, input_receipt) = match woke {
                 Wake::InputOverApproval(input, receipt) => {
                     let approval =
@@ -3524,9 +3532,6 @@ impl UserInterface for Tui {
                 // history — in the alternate screen that history is the shell's,
                 // so a wheel the terminal keeps would scroll the wrong thing.
                 Wake::Input(Input::Mouse(click, x, y)) => {
-                    if matches!(click, Click::Press | Click::Release) {
-                        clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
-                    }
                     // A shift-press is a press in everything but what it does
                     // to a held selection, which is decided where a press
                     // becomes a selection gesture (below).
@@ -7510,6 +7515,25 @@ impl Tui {
                 repaint.now();
             }
         });
+    }
+
+    /// How long the loop may sleep before it draws again by itself: a frame while
+    /// something moves, until a notice runs out, or [`IDLE_LOOK`].
+    fn next_look(&self) -> std::time::Duration {
+        let m = self.host.moment.read().expect("moment poisoned");
+        let notice = m
+            .notice
+            .as_ref()
+            .filter(|notice| notice.is_live(m.now))
+            .map(|notice| std::time::Duration::from_millis(notice.until.0.saturating_sub(m.now.0)));
+        [
+            self.host.modules.tick(&m),
+            self.host.overlays.current().and_then(|up| up.tick()),
+            notice,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(IDLE_LOOK, std::time::Duration::min)
     }
 
     /// The idle beat: the account may have refreshed mid-window while nobody
