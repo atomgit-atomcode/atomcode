@@ -137,7 +137,7 @@ export interface QuotaWindow {
 }
 
 export async function getCodingPlanQuota(signal: AbortSignal) {
-  const response = await apiFetch('/codingplan/usage/summary', { headers: authHeaders(), signal });
+  const response = await startupRead('/codingplan/usage/summary', { headers: authHeaders(), signal });
   const summary = await readJson<{
     available: boolean;
     plan?: { name: string } | null;

@@ -1541,7 +1541,7 @@ export function Sidebar({
     ? filtered.find((s) => s.id === menuFor) ?? sessions.find((s) => s.id === menuFor) ?? null
     : null;
 
-  const ring = quota.windows?.length ? <QuotaRing key={quota.account} quota={quota} /> : null;
+  const ring = signedIn && (quota.windows?.length || quota.failed) ? <QuotaRing key={auth.user?.username} quota={quota} /> : null;
   const accountMenu = (
     <button type="button"
       class={collapsed ? 'rail-btn rail-btn-settings' : signedIn ? 'sidebar-account sidebar-settings-btn' : 'sidebar-icon-btn sidebar-settings-btn'}
