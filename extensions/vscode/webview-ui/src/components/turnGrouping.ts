@@ -1,5 +1,5 @@
 import { ChatMessage, MessageBlock } from '../state/types';
-import { blocksFromLegacyMessage } from '../state/blocks';
+import { blockRounds, blocksFromLegacyMessage } from '../state/blocks';
 import { shouldRenderToolCall } from '../state/todo';
 
 export interface TurnBlockEntry {
@@ -41,20 +41,29 @@ function verifiedSummary(messages: ChatMessage[], blocks: MessageBlock[][], anch
 }
 
 // Live messages span tool rounds, while history has one message per round.
-// Scan past trailing actions, then keep the final text up to the previous
-// tool boundary. Even a hidden todo call separates rounds.
+// The final answer is the last round (within the last message that carries
+// text) holding a non-empty text block. Round membership comes from explicit
+// block.round when streaming set it, otherwise from tool boundaries; either
+// way a reasoning block cannot move an answer into the process fold.
 function answerBlocks(messages: ChatMessage[], blocks: MessageBlock[][]): Set<MessageBlock> {
   const answer = new Set<MessageBlock>();
   for (let i = blocks.length - 1; i >= 0; i--) {
-    for (let j = blocks[i].length - 1; j >= 0; j--) {
-      const block = blocks[i][j];
-      if (block.type === 'tool' && answer.size) break;
+    const messageBlocks = blocks[i];
+    if (!messageBlocks.length) continue;
+    const rounds = blockRounds(messageBlocks);
+    let lastTextRound = -1;
+    for (let j = 0; j < messageBlocks.length; j++) {
+      const block = messageBlocks[j];
+      if (block.type === 'text' && block.content.trim()) lastTextRound = rounds[j];
+    }
+    if (lastTextRound < 0) continue;
+    for (let j = 0; j < messageBlocks.length; j++) {
+      const block = messageBlocks[j];
+      if (rounds[j] !== lastTextRound) continue;
       if (block.type === 'text' && block.content.trim()) answer.add(block);
     }
-    if (answer.size) {
-      for (const block of verifiedSummary(messages, blocks, i)) answer.add(block);
-      break;
-    }
+    for (const block of verifiedSummary(messages, blocks, i)) answer.add(block);
+    break;
   }
   return answer;
 }

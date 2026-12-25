@@ -2066,8 +2066,13 @@ impl RunningAgent {
         });
     }
 
-    fn emit_pending_reasoning(&self, prefix: &mut Option<usize>, reasoning: &str) {
-        if prefix.is_some() {
+    fn emit_pending_reasoning(
+        &self,
+        prefix: &mut Option<usize>,
+        reasoning: &str,
+        output_started: bool,
+    ) {
+        if prefix.is_some() && !output_started {
             let text = reasoning_without_legacy_tail(reasoning);
             if !text.trim().is_empty() && !crate::stream::is_reasoning_placeholder(text) {
                 *prefix = None;
@@ -2854,7 +2859,11 @@ impl RunningAgent {
                 let ev = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                        self.emit_pending_reasoning(
+                            &mut reasoning_prefix,
+                            &reasoning,
+                            !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                        );
                         self.finish_cancelled(
                             convo,
                             rollback_len,
@@ -2925,7 +2934,11 @@ impl RunningAgent {
                         }
                         if saw_stream_content {
                             let progress_len = convo.messages.len();
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3081,7 +3094,11 @@ impl RunningAgent {
                                 continue;
                             }
                             if assistant_text.is_empty() {
-                                self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                                self.emit_pending_reasoning(
+                                    &mut reasoning_prefix,
+                                    &reasoning,
+                                    saw_tool_stream || !pending_calls.is_empty(),
+                                );
                             }
                             assistant_text.push_str(&t);
                             self.rt.emit(AgentEvent::TextDelta(t));
@@ -3115,6 +3132,16 @@ impl RunningAgent {
                             // stored block is transformed consistently with the flat
                             // `reasoning` and the live channel.
                             reasoning_block_text.push_str(&t);
+                            // Reasoning that arrives after this round's visible
+                            // output (text or tool stream) is late/interleaved:
+                            // keep it in the stored reasoning, but never emit it
+                            // behind the answer on the live channel.
+                            if !assistant_text.is_empty()
+                                || saw_tool_stream
+                                || !pending_calls.is_empty()
+                            {
+                                continue;
+                            }
                             if let Some(verified) = reasoning_prefix {
                                 // A delta containing only "·" may be part of real
                                 // text. Wait until the accumulated prefix resolves.
@@ -3142,7 +3169,12 @@ impl RunningAgent {
                         if suppress_internal_stream {
                             continue;
                         }
-                        if reasoning_prefix.take().is_some() && !reasoning.is_empty() {
+                        if reasoning_prefix.take().is_some()
+                            && !reasoning.is_empty()
+                            && assistant_text.is_empty()
+                            && !saw_tool_stream
+                            && pending_calls.is_empty()
+                        {
                             self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
                         }
                         reasoning_blocks.push(crate::message::ReasoningBlock {
@@ -3209,7 +3241,11 @@ impl RunningAgent {
                         // but do not auto-retry this partially-consumed stream. A 429 before
                         // the first content event remains safe to retry below.
                         if saw_stream_content {
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3327,7 +3363,11 @@ impl RunningAgent {
                             && !saw_tool_stream
                             && partial_stream_recoveries < MAX_PARTIAL_STREAM_RECOVERIES;
                         if saw_stream_content {
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3439,7 +3479,12 @@ impl RunningAgent {
                 && crate::stream::is_reasoning_placeholder(&cleaned_reasoning);
             if is_placeholder {
                 cleaned_reasoning.clear();
-            } else if reasoning_prefix.is_some() && !cleaned_reasoning.trim().is_empty() {
+            } else if reasoning_prefix.is_some()
+                && !cleaned_reasoning.trim().is_empty()
+                && assistant_text.is_empty()
+                && !saw_tool_stream
+                && pending_calls.is_empty()
+            {
                 self.rt
                     .emit(AgentEvent::Reasoning(cleaned_reasoning.clone()));
             }

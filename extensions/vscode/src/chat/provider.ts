@@ -22,6 +22,7 @@ import {
 import { getQuickActionPrompt } from './quickActions';
 import { isBinaryBuffer, savePastedAttachment } from './attachments';
 import { matchClipboardPaths, readClipboardFilePaths } from './clipboardFiles';
+import { appendReasoningEvent, lateReasoningFlags, reasoningRounds } from './streamBuffer';
 import {
   ApprovalMode,
   ApprovalModeState,
@@ -1543,8 +1544,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       onReasoning: (content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'reasoning', data: { content } });
-        this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
+        const placed = appendReasoningEvent(
+          srt.eventBuffer,
+          (chunk) => ({ type: 'reasoning' as const, data: { content: chunk } }),
+          content,
+        );
+        srt.eventBuffer = placed.buffer;
+        // Late reasoning after visible output is kept for history restoration
+        // but never posted live behind the answer (old daemon defense).
+        if (!placed.late) {
+          this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
+        }
       },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
@@ -2038,18 +2048,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Stream rounds map 1:1 onto persisted assistant messages: a round ends
       // at its tool results, so each reasoning chunk belongs to the round it
       // arrived in — not to whichever message happens to be last.
-      const rounds: string[][] = [[]];
-      let afterToolResult = false;
-      for (const evt of fullBuffer) {
-        if (evt.type === 'reasoning') {
-          if (afterToolResult) { rounds.push([]); afterToolResult = false; }
-          rounds[rounds.length - 1].push(evt.data.content ?? '');
-        } else if (evt.type === 'toolResult') {
-          afterToolResult = true;
-        } else if (evt.type === 'text' || evt.type === 'toolStart' || evt.type === 'toolBatchStart') {
-          afterToolResult = false;
-        }
-      }
+      const rounds = reasoningRounds(fullBuffer);
       const assistantIndexes: number[] = [];
       let turnStarted = false;
       messages.forEach((m, i) => {
@@ -2781,6 +2780,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const replayedEvents = rt.eventBuffer.length;
     const snapshot = rt.eventBuffer.slice(fromIndex, replayedEvents);
+    const lateReasoning = lateReasoningFlags(rt.eventBuffer);
 
     if (fromIndex === 0) {
       for (const evt of snapshot) {
@@ -2791,13 +2791,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       post({ type: 'resumeStreaming' });
     }
 
+    let bufferIndex = fromIndex;
     for (const evt of snapshot) {
+      const lateReasoningEvent = evt.type === 'reasoning' && lateReasoning[bufferIndex] === true;
+      bufferIndex += 1;
       switch (evt.type) {
         case 'text':
           post({ type: 'text', content: evt.data.content });
           break;
         case 'reasoning':
-          post({ type: 'reasoning', content: evt.data.content });
+          // Late reasoning stays buffered for history restoration but is not
+          // replayed behind the answer; live forwarding already dropped it.
+          if (!lateReasoningEvent) {
+            post({ type: 'reasoning', content: evt.data.content });
+          }
           break;
         case 'toolBatchStart':
           post({ type: 'toolBatchStart', calls: evt.data.calls });

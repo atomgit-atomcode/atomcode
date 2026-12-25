@@ -1507,3 +1507,59 @@ function testPermissionResolvedElsewhereIsPutAway() {
   assert.equal(status(chatReducer(resolved, { type: 'PERMISSION_RESPONSE_RESULT', id: 'call', approvalId: 'token', success: false, expired: true })), 'resolved');
 }
 testPermissionResolvedElsewhereIsPutAway();
+
+function testLateStreamingReasoningIsPlacedBeforeRoundAnswer() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '最终回答' });
+  // A late reasoning chunk (old daemon / retried stream) must not append
+  // behind the answer in the live streaming message.
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '迟到的思考' });
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '继续' });
+
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['reasoning', 'text']);
+  const reasoning = message.blocks?.[0];
+  const answer = message.blocks?.[1];
+  assert.equal(reasoning?.type === 'reasoning' ? reasoning.content : undefined, '迟到的思考继续');
+  assert.equal(answer?.type === 'text' ? answer.content : undefined, '最终回答');
+  assert.equal(reasoning?.round, 0);
+  assert.equal(answer?.round, 0);
+
+  // The same block order after generation settles must keep the answer visible.
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['最终回答']);
+  assert.deepEqual(grouped.processBlocks.map((item) => item.block.type), ['reasoning']);
+}
+
+function testReasoningAfterToolResultOpensNextRound() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '先看文件' });
+  state = chatReducer(state, { type: 'TOOL_BATCH_START', calls: [{ id: 't1', name: 'read_file', args: '{}' }] });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 't1', name: 'read_file', output: 'ok', success: true, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '再想一步' });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '最终回答' });
+
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['text', 'tool', 'reasoning', 'text']);
+  assert.deepEqual(message.blocks?.map((block) => block.round ?? null), [0, 0, 1, 1]);
+
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['最终回答']);
+  assert.deepEqual(
+    grouped.processBlocks.map((item) => item.block.type),
+    ['text', 'tool', 'reasoning'],
+  );
+}
+testLateStreamingReasoningIsPlacedBeforeRoundAnswer();
+testReasoningAfterToolResultOpensNextRound();
+
+function testMidThinkTurnEndsWithoutReorderingReasoning() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '只想到一半' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['reasoning']);
+  assert.equal(message.blocks?.[0].type === 'reasoning' ? message.blocks[0].content : undefined, '只想到一半');
+}
+testMidThinkTurnEndsWithoutReorderingReasoning();

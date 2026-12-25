@@ -154,14 +154,20 @@ export interface StatusData {
   maxAttempts?: number;
 }
 
+interface BlockMeta {
+  id: string;
+  /** Tool round this block belongs to within an assistant message. */
+  round?: number;
+}
+
 export type MessageBlock =
-  | { id: string; type: 'text'; content: string }
-  | { id: string; type: 'reasoning'; content: string }
-  | { id: string; type: 'tool'; tool: ToolCallData }
-  | { id: string; type: 'artifact'; artifact: ArtifactData }
-  | { id: string; type: 'permission'; request: PermissionRequestData }
-  | { id: string; type: 'question'; request: UserInputQuestionData }
-  | { id: string; type: 'status'; status: StatusData };
+  | (BlockMeta & { type: 'text'; content: string })
+  | (BlockMeta & { type: 'reasoning'; content: string })
+  | (BlockMeta & { type: 'tool'; tool: ToolCallData })
+  | (BlockMeta & { type: 'artifact'; artifact: ArtifactData })
+  | (BlockMeta & { type: 'permission'; request: PermissionRequestData })
+  | (BlockMeta & { type: 'question'; request: UserInputQuestionData })
+  | (BlockMeta & { type: 'status'; status: StatusData });
 
 /** A single chat message (user or assistant) */
 export interface ChatMessage {

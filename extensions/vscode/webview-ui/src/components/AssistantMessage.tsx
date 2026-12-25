@@ -160,7 +160,11 @@ export function AssistantMessage({ message, className = '', searchQuery, isCurre
   const dotClass = getDotClass(isStreaming, hasError);
   const [copied, setCopied] = useState(false);
   const [reasoningExpanded, setReasoningExpanded] = useState<Record<string, boolean>>({});
-  const activeBlockId = isStreaming && allBlocks.length > 0
+  // Only a trailing reasoning block is the live "thinking" box. Reasoning
+  // placed before its round's visible content must not steal focus/open.
+  const activeBlockId = isStreaming
+    && allBlocks.length > 0
+    && allBlocks[allBlocks.length - 1].type === 'reasoning'
     ? allBlocks[allBlocks.length - 1].id
     : undefined;
 

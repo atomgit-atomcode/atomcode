@@ -16,7 +16,7 @@ import type {
   TodoItemData,
   TodoStatus,
 } from './types';
-import { blocksFromLegacyMessage } from './blocks';
+import { blocksFromLegacyMessage, normalizeReasoningOrder, openRound, placeReasoningBlock } from './blocks';
 import { applyTodoCall, reduceTodosFromMessages } from './todo';
 import { buildSearchMatches } from '../utils/search';
 import { createTranslator } from '../i18n';
@@ -159,39 +159,14 @@ function appendTextBlock(message: ChatMessage, content: string): ChatMessage {
       ]
     : [
         ...blocks,
-        { id: `${message.id}-text-${blocks.length}`, type: 'text' as const, content },
+        { id: `${message.id}-text-${blocks.length}`, round: openRound(blocks, 'content'), type: 'text' as const, content },
       ];
   return { ...message, text: message.text + content, blocks: nextBlocks };
 }
 
 function appendReasoningBlock(message: ChatMessage, content: string): ChatMessage {
   if (!content) return message;
-  const blocks = currentBlocks(message);
-  const last = blocks[blocks.length - 1];
-  let nextBlocks: MessageBlock[];
-  if (last?.type === 'reasoning') {
-    nextBlocks = [
-      ...blocks.slice(0, -1),
-      { ...last, content: last.content + content },
-    ];
-  } else if (!message.streaming && blocks.some((b) => b.type !== 'reasoning')) {
-    // A reasoning event replayed into a settled message belongs BEFORE the
-    // answer content it produced, not at the tail of the finished message.
-    // Multiple restored segments keep their order: each inserts at the first
-    // non-reasoning block, i.e. after previously restored segments.
-    const idx = blocks.findIndex((b) => b.type !== 'reasoning');
-    nextBlocks = [
-      ...blocks.slice(0, idx),
-      { id: `${message.id}-reasoning-${blocks.length}`, type: 'reasoning' as const, content },
-      ...blocks.slice(idx),
-    ];
-  } else {
-    nextBlocks = [
-      ...blocks,
-      { id: `${message.id}-reasoning-${blocks.length}`, type: 'reasoning' as const, content },
-    ];
-  }
-  return { ...message, blocks: nextBlocks };
+  return { ...message, blocks: placeReasoningBlock(message, content) };
 }
 
 function upsertToolBlock(message: ChatMessage, tool: ToolCallData): ChatMessage {
@@ -199,7 +174,7 @@ function upsertToolBlock(message: ChatMessage, tool: ToolCallData): ChatMessage 
   const existing = blocks.findIndex((block) => block.type === 'tool' && block.tool.id === tool.id);
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'tool' ? { ...block, tool } : block)
-    : [...blocks, { id: `${message.id}-tool-${tool.id}`, type: 'tool' as const, tool }];
+    : [...blocks, { id: `${message.id}-tool-${tool.id}`, round: openRound(blocks, 'tool'), type: 'tool' as const, tool }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -222,7 +197,7 @@ function upsertArtifactMetadataBlock(message: ChatMessage, artifact: ArtifactDat
             }
           : block,
       )
-    : [...blocks, { id: `${message.id}-artifact-${artifact.id}`, type: 'artifact' as const, artifact }];
+    : [...blocks, { id: `${message.id}-artifact-${artifact.id}`, round: openRound(blocks, 'content'), type: 'artifact' as const, artifact }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -253,6 +228,7 @@ function appendArtifactContentBlock(message: ChatMessage, id: string, content: s
         ...blocks,
         {
           id: `${message.id}-artifact-${id}`,
+          round: openRound(blocks, 'content'),
           type: 'artifact' as const,
           artifact: {
             id,
@@ -289,7 +265,7 @@ function upsertQuestionBlock(message: ChatMessage, request: UserInputQuestionDat
   }
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'question' ? { ...block, request } : block)
-    : [...blocks, { id: `${message.id}-question-${request.requestId}`, type: 'question' as const, request }];
+    : [...blocks, { id: `${message.id}-question-${request.requestId}`, round: openRound(blocks, 'content'), type: 'question' as const, request }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -330,7 +306,7 @@ function upsertPermissionBlock(message: ChatMessage, request: PermissionRequestD
   const existing = blocks.findIndex((block) => block.type === 'permission' && block.request.id === request.id);
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'permission' ? { ...block, request } : block)
-    : [...blocks, { id: `${message.id}-permission-${request.id}`, type: 'permission' as const, request }];
+    : [...blocks, { id: `${message.id}-permission-${request.id}`, round: openRound(blocks, 'content'), type: 'permission' as const, request }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -340,7 +316,7 @@ function appendStatusBlock(message: ChatMessage, status: StatusData): ChatMessag
     ...message,
     blocks: [
       ...blocks,
-      { id: `${message.id}-status-${status.kind}-${blocks.length}`, type: 'status' as const, status },
+      { id: `${message.id}-status-${status.kind}-${blocks.length}`, round: openRound(blocks, 'content'), type: 'status' as const, status },
     ],
   };
 }
@@ -352,7 +328,7 @@ function upsertStatusBlock(message: ChatMessage, status: StatusData): ChatMessag
     ? blocks.map((block, index) => index === existing && block.type === 'status' ? { ...block, status } : block)
     : [
         ...blocks,
-        { id: `${message.id}-status-${status.kind}`, type: 'status' as const, status },
+        { id: `${message.id}-status-${status.kind}`, round: openRound(blocks, 'content'), type: 'status' as const, status },
       ];
   return { ...message, blocks: nextBlocks };
 }
@@ -365,20 +341,14 @@ function expirePendingPermission(request: PermissionRequestData): PermissionRequ
 
 function normalizeTrailingReasoning(message: ChatMessage): ChatMessage {
   const blocks = message.blocks;
-  if (!blocks || blocks.length === 0) return message;
-  let lastContent = -1;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    if (blocks[i].type !== 'reasoning') { lastContent = i; break; }
+  if (!blocks || blocks.length === 0 || blocks[blocks.length - 1]?.type !== 'reasoning') {
+    return message;
   }
-  if (lastContent < 0 || lastContent === blocks.length - 1) return message;
-  // Late or replayed reasoning chunks can land at the tail (retried streams,
-  // reload races). Move the trailing reasoning run back before the last
-  // content block — the round whose thinking it was. A message that ends
-  // mid-think (no content after the reasoning started) is left alone.
-  const trailing = blocks.slice(lastContent + 1);
-  const next = [...blocks.slice(0, lastContent + 1)];
-  next.splice(lastContent, 0, ...trailing);
-  return { ...message, blocks: next };
+  // Late or replayed reasoning chunks can land at the tail (older daemons,
+  // replayed buffers). Move them back before their own round's visible content
+  // without crossing a tool round boundary. A message that ends mid-think (no
+  // visible content in that round yet) is left alone by the helper.
+  return { ...message, blocks: normalizeReasoningOrder(blocks, message.id) };
 }
 
 function settleOpenTools(
@@ -1344,7 +1314,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           const insertAt = at < 0 ? built.blocks.length : at;
           built.blocks = [
             ...built.blocks.slice(0, insertAt),
-            { id: `${built.id}-restored-reasoning`, type: 'reasoning' as const, content: restored.content },
+            { id: `${built.id}-restored-reasoning`, round: 0, type: 'reasoning' as const, content: restored.content },
             ...built.blocks.slice(insertAt),
           ];
         }
