@@ -16,6 +16,7 @@ use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 mod cloud_cmd;
+mod file_log;
 use atomcode::browser_cmd;
 use atomcode::git_auth_cmd;
 mod grape_cmd;
@@ -3463,21 +3464,6 @@ fn atomcode_log_path(config_dir: std::path::PathBuf) -> std::path::PathBuf {
 const DEFAULT_LOG_DIRECTIVES: &str =
     "info,hyper=warn,hyper_util=warn,h2=warn,rustls=warn,reqwest=warn,tower=warn,mio=warn";
 
-/// Roll size cap for the tracing log. Above this the live file is rotated to a single
-/// `.old` generation, bounding on-disk usage at ~2× this (an always-on `info` log
-/// would otherwise append forever across every session).
-const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
-
-/// If the log already exceeds [`LOG_ROTATE_BYTES`], move it aside to `<path>.old`
-/// (single generation) so the live file restarts small. Best-effort; errors ignored.
-fn rotate_log_if_large(path: &std::path::Path) {
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > LOG_ROTATE_BYTES {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".old"); // atomcode.log -> atomcode.log.old
-        let _ = std::fs::rename(path, std::path::PathBuf::from(old));
-    }
-}
-
 /// Install a global tracing subscriber that writes to `<config_dir>/logs/atomcode.log`.
 ///
 /// The whole workspace emits `tracing::` diagnostics but historically installed NO
@@ -3497,12 +3483,7 @@ fn init_file_logging() {
             return;
         }
     }
-    rotate_log_if_large(&path);
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    else {
+    let Ok(mut log) = file_log::RotatingLog::open(path) else {
         return;
     };
     // Session marker so users can tell one run's lines from another's when grepping.
@@ -3510,22 +3491,23 @@ fn init_file_logging() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let _ = writeln!(file, "--- atomcode session start (unix={epoch_secs}) ---");
+    let marker = format!("--- atomcode session start (unix={epoch_secs}) ---\n");
+    let _ = log.write_all(marker.as_bytes());
 
     let filter = std::env::var("RUST_LOG")
         .ok()
         .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_DIRECTIVES));
 
-    // `Mutex<File>` is tracing-subscriber's OWN built-in `MakeWriter`: its
+    // A `Mutex` over a writer is tracing-subscriber's OWN built-in `MakeWriter`: its
     // `MutexGuardWriter` holds the lock for the WHOLE formatted event, so concurrent
     // traces from tokio workers can't interleave mid-line (a per-`write()` re-lock
-    // would). No custom writer needed.
+    // would).
     let _ = tracing_subscriber::fmt()
         .log_internal_errors(false)
         .with_ansi(false) // file, not a terminal
         .with_env_filter(filter)
-        .with_writer(std::sync::Mutex::new(file))
+        .with_writer(std::sync::Mutex::new(log))
         .try_init(); // Err only if a subscriber is already set — fine, ignore.
 }
 
