@@ -93,7 +93,7 @@ try {
     });
     await page.locator('.slash-row').filter({ hasText: '/skills' }).click();
     await page.locator('.skill-row').filter({ hasText: 'atomcode-smoke-test' }).click();
-    assert.equal(await input.inputValue(), `/${skill.name} `);
+    await page.waitForFunction(value => document.querySelector('.message-input').value === value, `/${skill.name} `);
     await input.fill('/skills atom');
     const row = page.locator('.slash-row').filter({ hasText: skill.name });
     await row.waitFor();

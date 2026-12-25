@@ -27,6 +27,10 @@ import {
   CdResponse,
 } from '../api';
 import { useT } from '../settings';
+import { ModalOverlay } from './ModalOverlay';
+import { WorkingMark } from './Loading';
+import { DiffLines } from './CodeLines';
+import { BranchIcon, CloseIcon, RefreshIcon } from './icons';
 import { needsCleartextWarning, schemeFor } from '../lib/gitCredentialScheme';
 
 /** Turn anything thrown by the API client into one readable line. */
@@ -54,6 +58,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   const [cloneDir, setCloneDir] = useState('');
   // Credentials: hosts + accounts only; the token is write-only.
   const [credentials, setCredentials] = useState<GitCredential[]>([]);
+  const [credentialError, setCredentialError] = useState<string | null>(null);
   const [credentialHost, setCredentialHost] = useState('');
   const [credentialUser, setCredentialUser] = useState('');
   const [credentialToken, setCredentialToken] = useState('');
@@ -87,8 +92,9 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   async function reloadCredentials() {
     try {
       setCredentials(await listGitCredentials());
+      setCredentialError(null);
     } catch (failure) {
-      setError(errText(failure));
+      setCredentialError(errText(failure));
     }
   }
 
@@ -109,7 +115,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
         if (live) setCredentials(next);
       })
       .catch((failure) => {
-        if (live) setError(errText(failure));
+        if (live) setCredentialError(errText(failure));
       });
     return () => {
       live = false;
@@ -168,7 +174,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       <div class="scm-diff-result">
         {result.binary && <p class="scm-note">{t('scm.binaryDiff')}</p>}
         {!result.binary && (
-          <pre class="scm-diff-patch">{result.patch || t('scm.emptyDiff')}</pre>
+          result.patch ? <DiffLines text={result.patch.replace(/\n$/, '')} label={result.path} /> : <p class="scm-note">{t('scm.emptyDiff')}</p>
         )}
         {result.truncated && <p class="scm-hint">{t('scm.truncatedDiff')}</p>}
       </div>
@@ -242,11 +248,11 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     const username = credentialUser.trim();
     const token = credentialToken.trim();
     if (!host || !username || !token) {
-      setError(t('scm.credentialRequired'));
+      setCredentialError(t('scm.credentialRequired'));
       return;
     }
     setBusy(t('scm.saveCredential'));
-    setError(null);
+    setCredentialError(null);
     setNotice(null);
     try {
       const saved = await storeGitCredential(
@@ -263,7 +269,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       await reloadCredentials();
       setNotice(t('scm.credentialSaved', { host: saved.host }));
     } catch (failure) {
-      setError(errText(failure));
+      setCredentialError(errText(failure));
     } finally {
       setBusy('');
     }
@@ -271,13 +277,13 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
 
   async function handleRemoveCredential(host: string) {
     setBusy(t('scm.removeCredential'));
-    setError(null);
+    setCredentialError(null);
     setNotice(null);
     try {
       await removeGitCredential(host);
       await reloadCredentials();
     } catch (failure) {
-      setError(errText(failure));
+      setCredentialError(errText(failure));
     } finally {
       setBusy('');
     }
@@ -329,92 +335,115 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     );
   }
 
+  function gitButton(label: string, action: () => Promise<{ output?: string }>, off: boolean) {
+    return (
+      <button type="button" class="btn" disabled={disabled || off} onClick={() => void run(label, action)}>
+        {busy === label ? t('scm.working') : label}
+      </button>
+    );
+  }
+
+  const noRemoteBranch = !hasRemotes || !status?.branch;
+
   return (
-    <div
-      class="modal-overlay"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div class="modal-card source-control">
+    <ModalOverlay>
+      <div class="modal-card source-control" role="dialog" aria-modal="true" aria-labelledby="scm-title">
         <div class="modal-header">
-          <span aria-hidden="true">⑂</span>
-          <h3>{t('scm.title')}</h3>
-          {hasRepo && status?.root && <span class="modal-sub">{status.root}</span>}
-          <button class="btn modal-close" onClick={onClose} aria-label={t('scm.close')}>
-            ✕
+          <BranchIcon />
+          <h3 id="scm-title">{t('scm.title')}</h3>
+          {hasRepo && status?.root && <span class="modal-sub" title={status.root}>{status.root}</span>}
+          <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('scm.close')}>
+            <CloseIcon size={16} />
           </button>
         </div>
 
-        <div class="modal-body">
-          {loading && <p class="scm-note" role="status">{t('scm.loading')}</p>}
+        {hasRepo && status && (
+          <div class="scm-repo-row">
+            <span class="scm-branch" title={status.branch || t('scm.detached')}>{status.branch || t('scm.detached')}</span>
+            <span class="scm-upstream" title={status.upstream || undefined}>
+              {status.upstream || t('scm.noUpstream')}
+              {status.upstream && ` ↑${status.ahead} ↓${status.behind}`}
+            </span>
+            {gitButton(t('scm.pull'), () => gitPull(), noRemoteBranch)}
+            {gitButton(t('scm.push'), () => gitPush(), noRemoteBranch)}
+            <button
+              type="button"
+              class="ghost-btn"
+              title={t('scm.refresh')}
+              aria-label={t('scm.refresh')}
+              disabled={disabled}
+              onClick={() => void run(t('scm.refresh'), () => Promise.resolve({ output: '' }))}
+            >
+              <RefreshIcon size={15} />
+            </button>
+          </div>
+        )}
 
-          {!loading && !hasRepo && (
-            <section class="scm-section">
-              <p class="scm-note">{status?.error || t('scm.notRepo')}</p>
-              <p class="scm-hint">{t('scm.notRepoHint')}</p>
-              <div class="scm-actions">
-                <button class="btn" disabled={disabled} onClick={() => void handleInit()}>
+        {/* Above the scrolling list: what the commit box at the bottom led to is always in view. */}
+        {(error || notice || output) && (
+          <div class="scm-messages">
+            {error && <p class="scm-note scm-error" role="alert">{error}</p>}
+            {notice && <p class="scm-note scm-ok" role="status">{notice}</p>}
+            {output && <pre class="scm-output">{output}</pre>}
+          </div>
+        )}
+
+        <div class="modal-body">
+          {loading && <p class="modal-loading" role="status"><WorkingMark />{t('scm.loading')}</p>}
+
+          {!loading && status && !hasRepo && (
+            <>
+              <section class="scm-section">
+                <strong>{status.error || t('scm.notRepo')}</strong>
+                <p class="scm-hint">{t('scm.notRepoHint')}</p>
+              </section>
+              <section class="scm-choice">
+                <span>{t('scm.startHere')}</span>
+                <button type="button" class="btn" disabled={disabled} onClick={() => void handleInit()}>
                   {busy === t('scm.init') ? t('scm.working') : t('scm.init')}
                 </button>
-              </div>
-              <div class="scm-field-group">
-                <span class="modal-label">{t('scm.clone')}</span>
-                <input
-                  class="menu-input"
-                  type="text"
-                  value={cloneUrl}
-                  placeholder="https://atomgit.com/owner/repo.git"
-                  onInput={(event) => setCloneUrl((event.target as HTMLInputElement).value)}
-                  onKeyDown={(event) => {
-                    if (event.isComposing) return;
-                    if (event.key === 'Enter') void handleClone();
-                  }}
-                />
-                <input
-                  class="menu-input"
-                  type="text"
-                  value={cloneDir}
-                  placeholder={t('scm.cloneDir')}
-                  onInput={(event) => setCloneDir((event.target as HTMLInputElement).value)}
-                />
-                <div class="scm-actions">
-                  <button class="btn btn-primary" disabled={disabled} onClick={() => void handleClone()}>
+              </section>
+              <section class="scm-section">
+                <div class="scm-fields">
+                  <label class="scm-wide">
+                    <span>{t('scm.cloneUrl')}</span>
+                    <input
+                      class="menu-input"
+                      type="text"
+                      value={cloneUrl}
+                      placeholder="https://atomgit.com/owner/repo.git"
+                      onInput={(event) => setCloneUrl((event.target as HTMLInputElement).value)}
+                      onKeyDown={(event) => {
+                        if (event.isComposing) return;
+                        if (event.key === 'Enter') void handleClone();
+                      }}
+                    />
+                  </label>
+                  <label class="scm-wide">
+                    <span>{t('scm.cloneDirLabel')}</span>
+                    <input
+                      class="menu-input"
+                      type="text"
+                      value={cloneDir}
+                      placeholder={t('scm.cloneDir')}
+                      onInput={(event) => setCloneDir((event.target as HTMLInputElement).value)}
+                    />
+                  </label>
+                </div>
+                <div class="scm-actions scm-actions-end">
+                  <button type="button" class="btn btn-primary" disabled={disabled || !cloneUrl.trim()} onClick={() => void handleClone()}>
                     {busy === t('scm.clone') ? t('scm.working') : t('scm.clone')}
                   </button>
                 </div>
-              </div>
-            </section>
+              </section>
+            </>
           )}
 
           {hasRepo && status && (
             <>
-              <section class="scm-repo-row">
-                <span class="scm-branch" title={status.branch || t('scm.detached')}>
-                  {status.branch || t('scm.detached')}
-                </span>
-                <span class="scm-upstream">
-                  {status.upstream || t('scm.noUpstream')}
-                </span>
-                {status.upstream && (
-                  <span class="scm-ahead-behind">
-                    ↑{status.ahead} ↓{status.behind}
-                  </span>
-                )}
-                <button
-                  class="btn scm-refresh"
-                  disabled={disabled}
-                  onClick={() => void run(t('scm.refresh'), () => Promise.resolve({ output: '' }))}
-                >
-                  {t('scm.refresh')}
-                </button>
-              </section>
-
               {conflicts.length > 0 && (
                 <section class="scm-section scm-conflicts">
-                  <span class="modal-label">
-                    {t('scm.conflicts')} · {conflicts.length}
-                  </span>
+                  <h4>{t('scm.conflicts')} <small>{conflicts.length}</small></h4>
                   {conflicts.map((change) =>
                     renderChange(change.path, change.status, 'conflict', change.orig_path),
                   )}
@@ -422,9 +451,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               )}
 
               <section class="scm-section">
-                <span class="modal-label">
-                  {t('scm.staged')} · {staged.length}
-                </span>
+                <h4>{t('scm.staged')} <small>{staged.length}</small></h4>
                 {staged.length === 0 && <p class="scm-note">{t('scm.noStaged')}</p>}
                 {staged.map((change) =>
                   renderChange(change.path, change.status, 'staged', change.orig_path),
@@ -432,9 +459,10 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               </section>
 
               <section class="scm-section">
-                <span class="modal-label">
-                  {t('scm.changes')} · {unstaged.length}
-                </span>
+                <h4>
+                  {t('scm.changes')} <small>{unstaged.length}</small>
+                  {unstaged.length > 1 && gitButton(t('scm.stageAll'), () => gitStage(unstaged.map((change) => change.path)), false)}
+                </h4>
                 {unstaged.length === 0 && <p class="scm-note">{t('scm.noChanges')}</p>}
                 {unstaged.map((change) =>
                   renderChange(
@@ -444,88 +472,26 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
                     change.orig_path,
                   ),
                 )}
-                {unstaged.length > 1 && (
-                  <div class="scm-actions">
-                    <button
-                      class="btn"
-                      disabled={disabled}
-                      onClick={() =>
-                        void run(t('scm.stageAll'), () =>
-                          gitStage(unstaged.map((change) => change.path)),
-                        )
-                      }
-                    >
-                      {t('scm.stageAll')}
-                    </button>
-                  </div>
-                )}
               </section>
 
-              <section class="scm-section">
-                <span class="modal-label">{t('scm.commit')}</span>
-                <textarea
-                  class="menu-input scm-message"
-                  rows={3}
-                  value={message}
-                  placeholder={t('scm.commitMessage')}
-                  onInput={(event) => setMessage((event.target as HTMLTextAreaElement).value)}
-                />
-                <div class="scm-actions">
-                  <button
-                    class="btn btn-primary"
-                    disabled={disabled || !message.trim() || staged.length === 0 || conflicts.length > 0}
-                    onClick={() => void handleCommit()}
-                  >
-                    {busy === t('scm.commit') ? t('scm.working') : t('scm.commit')}
-                  </button>
-                </div>
-                {conflicts.length > 0 && <p class="scm-hint">{t('scm.commitConflictHint')}</p>}
-                {conflicts.length === 0 && staged.length === 0 && (
-                  <p class="scm-hint">{t('scm.commitHint')}</p>
-                )}
-              </section>
-
-              <section class="scm-section">
-                <div class="scm-actions">
-                  <button
-                    class="btn"
-                    disabled={disabled || !hasRemotes || !status.branch}
-                    onClick={() => void run(t('scm.pull'), () => gitPull())}
-                  >
-                    {busy === t('scm.pull') ? t('scm.working') : t('scm.pull')}
-                  </button>
-                  <button
-                    class="btn"
-                    disabled={disabled || !hasRemotes || !status.branch}
-                    onClick={() => void run(t('scm.push'), () => gitPush())}
-                  >
-                    {busy === t('scm.push') ? t('scm.working') : t('scm.push')}
-                  </button>
-                </div>
-              </section>
-
-              <section class="scm-section">
-                <span class="modal-label">{t('scm.remotes')}</span>
-                {status.remotes.length === 0 && <p class="scm-note">{t('scm.noRemotes')}</p>}
+              <details class="scm-more">
+                <summary>{t('scm.remotes')}<small>{status.remotes.length === 0 ? t('scm.noRemotes') : status.remotes.map((remote) => remote.name).join(', ')}</small></summary>
                 {status.remotes.map((remote) => (
                   <div class="scm-row" key={remote.name}>
                     <span class="scm-remote-name">{remote.name}</span>
-                    <span class="scm-row-path mono" title={remote.url}>
-                      {remote.url}
-                    </span>
+                    <span class="scm-row-path" title={remote.url}>{remote.url}</span>
                   </div>
                 ))}
-              </section>
+              </details>
             </>
           )}
 
-          <section class="scm-section">
-            <span class="modal-label">{t('scm.credentials')}</span>
+          <details class="scm-more">
+            <summary>{t('scm.credentials')}<small>{credentials.length === 0 ? t('scm.noCredentials') : t('scm.savedCount', { n: credentials.length })}</small></summary>
             <p class="scm-hint">{t('scm.credentialsHint')}</p>
-            {credentials.length === 0 && <p class="scm-note">{t('scm.noCredentials')}</p>}
             {credentials.map((credential) => (
               <div class="scm-row" key={credential.host}>
-                <span class="scm-remote-name mono">{credential.host}</span>
+                <span class="scm-remote-name">{credential.host}</span>
                 <span class="scm-row-path">{credential.username}</span>
                 {needsCleartextWarning(credential.scheme) && (
                   <span class="scm-credential-warning">
@@ -542,67 +508,91 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
                 </button>
               </div>
             ))}
-            <div class="scm-field-group">
-              <input
-                class="menu-input"
-                type="text"
-                value={credentialHost}
-                placeholder={t('scm.host')}
-                onInput={(event) => setCredentialHost((event.target as HTMLInputElement).value)}
-              />
-              <input
-                class="menu-input"
-                type="text"
-                value={credentialUser}
-                placeholder={t('scm.username')}
-                onInput={(event) => setCredentialUser((event.target as HTMLInputElement).value)}
-              />
-              <input
-                class="menu-input"
-                type="password"
-                value={credentialToken}
-                placeholder={t('scm.token')}
-                autocomplete="off"
-                onInput={(event) => setCredentialToken((event.target as HTMLInputElement).value)}
-                onKeyDown={(event) => {
-                  if (event.isComposing) return;
-                  if (event.key === 'Enter') void handleAddCredential();
-                }}
-              />
-              <label class="scm-credential-insecure">
+            <div class="scm-fields">
+              <label class="scm-wide">
+                <span>{t('scm.host')}</span>
                 <input
-                  type="checkbox"
-                  checked={credentialInsecure}
-                  onChange={(event) =>
-                    setCredentialInsecure((event.target as HTMLInputElement).checked)
-                  }
+                  class="menu-input"
+                  type="text"
+                  value={credentialHost}
+                  onInput={(event) => setCredentialHost((event.target as HTMLInputElement).value)}
                 />
-                <span>{t('scm.httpOnly')}</span>
               </label>
-              {credentialInsecure && (
-                <p class="scm-hint scm-credential-warning">{t('scm.httpWarning')}</p>
-              )}
-              <div class="scm-actions">
-                <button
-                  class="btn btn-primary"
-                  disabled={disabled || !credentialHost.trim() || !credentialUser.trim() || !credentialToken.trim()}
-                  onClick={() => void handleAddCredential()}
-                >
-                  {t('scm.saveCredential')}
-                </button>
-              </div>
+              <label>
+                <span>{t('scm.username')}</span>
+                <input
+                  class="menu-input"
+                  type="text"
+                  value={credentialUser}
+                  onInput={(event) => setCredentialUser((event.target as HTMLInputElement).value)}
+                />
+              </label>
+              <label>
+                <span>{t('scm.token')}</span>
+                <input
+                  class="menu-input"
+                  type="password"
+                  value={credentialToken}
+                  autocomplete="off"
+                  onInput={(event) => setCredentialToken((event.target as HTMLInputElement).value)}
+                  onKeyDown={(event) => {
+                    if (event.isComposing) return;
+                    if (event.key === 'Enter') void handleAddCredential();
+                  }}
+                />
+              </label>
             </div>
-          </section>
-
-          {notice && <p class="scm-note scm-ok" role="status">{notice}</p>}
-          {error && <p class="scm-note scm-error" role="alert">{error}</p>}
-          {output && <pre class="scm-output">{output}</pre>}
+            <label class="scm-credential-insecure">
+              <input
+                type="checkbox"
+                checked={credentialInsecure}
+                onChange={(event) =>
+                  setCredentialInsecure((event.target as HTMLInputElement).checked)
+                }
+              />
+              <span>{t('scm.httpOnly')}</span>
+            </label>
+            {credentialInsecure && (
+              <p class="scm-hint scm-credential-warning">{t('scm.httpWarning')}</p>
+            )}
+            {credentialError && <p class="scm-note scm-error" role="alert">{credentialError}</p>}
+            <div class="scm-actions">
+              <button
+                type="button"
+                class="btn"
+                disabled={disabled || !credentialHost.trim() || !credentialUser.trim() || !credentialToken.trim()}
+                onClick={() => void handleAddCredential()}
+              >
+                {t('scm.saveCredential')}
+              </button>
+            </div>
+          </details>
         </div>
 
-        <div class="modal-footer">
-          <button class="btn" onClick={onClose}>{t('scm.close')}</button>
-        </div>
+        {hasRepo && status && (
+          <div class="modal-footer scm-commit">
+            <textarea
+              class="menu-input scm-message"
+              rows={2}
+              value={message}
+              aria-label={t('scm.commitMessage')}
+              placeholder={t('scm.commitMessage')}
+              onInput={(event) => setMessage((event.target as HTMLTextAreaElement).value)}
+            />
+            <span class="scm-hint">
+              {conflicts.length > 0 ? t('scm.commitConflictHint') : staged.length === 0 ? t('scm.commitHint') : ''}
+            </span>
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={disabled || !message.trim() || staged.length === 0 || conflicts.length > 0}
+              onClick={() => void handleCommit()}
+            >
+              {busy === t('scm.commit') ? t('scm.working') : t('scm.commit')}
+            </button>
+          </div>
+        )}
       </div>
-    </div>
+    </ModalOverlay>
   );
 }

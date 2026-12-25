@@ -520,7 +520,7 @@
 .git-commit-button {
   padding: 5px 14px;
   border-radius: var(--corner-radius-small, 6px);
-  background: var(--app-button-background, #c2613f);
+  background: var(--app-button-background, #b95a38);
   color: var(--app-button-foreground, #fff);
   font-weight: 600;
   transition: background 120ms ease;

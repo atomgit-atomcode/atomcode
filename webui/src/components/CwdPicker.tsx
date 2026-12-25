@@ -1,4 +1,5 @@
-import { FolderIcon } from './icons';
+import { Fragment } from 'preact';
+import { CloseIcon, FolderIcon, PlusIcon } from './icons';
 import { ModalOverlay } from './ModalOverlay';
 // Task 15b — Working directory picker modal
 
@@ -23,6 +24,9 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [confirming, setConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  // Typed but not gone to yet: the listing below is still of another folder.
+  const [typed, setTyped] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [newFolder, setNewFolder] = useState('');
   const [mkdirError, setMkdirError] = useState<string | null>(null);
   const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
@@ -61,25 +65,15 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
       .catch(() => setProjects([]));
   }, []);
 
+  function goTo(path: string) {
+    setBrowsePath(path);
+    setInputPath(path);
+    setTyped(false);
+  }
+
   function handleJump() {
     const p = inputPath.trim();
-    if (p) setBrowsePath(p);
-  }
-
-  function handleSubdirClick(dirName: string) {
-    const newPath = joinPath(browsePath, dirName, windowsHost);
-    setBrowsePath(newPath);
-    setInputPath(newPath);
-  }
-
-  function handleBreadcrumbClick(fullPath: string) {
-    setBrowsePath(fullPath);
-    setInputPath(fullPath);
-  }
-
-  function handleProjectClick(workingDir: string) {
-    setBrowsePath(workingDir);
-    setInputPath(workingDir);
+    if (p) goTo(p);
   }
 
   async function handleDeleteProject(hash: string, e: MouseEvent) {
@@ -99,16 +93,16 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
     setMkdirError(null);
     try {
       const result = await mkdir(browsePath.replace(/\/+$/, '') + '/' + name);
-      setBrowsePath(result.path);
-      setInputPath(result.path);
+      goTo(result.path);
       setNewFolder('');
+      setCreating(false);
     } catch (e: unknown) {
-      setMkdirError(t('cwd.createFailed'));
+      setMkdirError(`${t('cwd.createFailed')}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
   async function handleConfirm() {
-    const finalPath = browsePath.trim() || inputPath.trim();
+    const finalPath = (typed && inputPath.trim()) || browsePath.trim();
     if (!finalPath) return;
     setConfirming(true);
     setConfirmError(null);
@@ -138,21 +132,20 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
       <div class="modal-card cwd-picker">
         <div class="modal-header">
           <h3>{t('cwd.title')}</h3>
-          <span class="modal-sub" style="margin-left:auto">{t('cwd.affectsSession')}</span>
-          <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>×</button>
+          <span class="modal-sub">{t('cwd.affectsSession')}</span>
+          <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}><CloseIcon size={16} /></button>
         </div>
 
         <div class="modal-body">
-          {/* Path input */}
           <div class="field-group">
-            <span class="modal-label">{t('cwd.path')}</span>
             <div class="field-row">
               <input
                 ref={inputRef}
                 type="text"
                 class="menu-input"
+                aria-label={t('cwd.path')}
                 value={inputPath}
-                onInput={(e) => setInputPath((e.target as HTMLInputElement).value)}
+                onInput={(e) => { setInputPath((e.target as HTMLInputElement).value); setTyped(true); }}
                 onKeyDown={(e) => {
                   // 忽略输入法组字阶段的回车（选词确认），避免误触发跳转。
                   if (e.isComposing || e.keyCode === 229) return;
@@ -160,51 +153,36 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
                 }}
                 placeholder="~/..."
               />
-              <button class="btn btn-primary" onClick={handleJump}>
-                {t('cwd.jump')}
-              </button>
+              <button type="button" class="btn" onClick={handleJump} disabled={!typed}>{t('cwd.jump')}</button>
             </div>
-            <p class="field-hint">
-              {t('cwd.hintBefore')} <code>~</code> {t('cwd.hintAfter')}
-            </p>
+            <p class="field-hint">{t('cwd.hint')}</p>
           </div>
 
-          {/* Directory browser */}
           <div class="dir-browser">
             <div class="dir-breadcrumb">
               {crumbs.map((crumb, i) => (
-                <span key={i}>
-                  <span
-                    onClick={() => handleBreadcrumbClick(crumb.fullPath)}
+                <Fragment key={i}>
+                  {i > 0 && crumbs[i - 1].label !== '/' && <span aria-hidden="true">/</span>}
+                  <button
+                    type="button"
+                    onClick={() => goTo(crumb.fullPath)}
                     class={'dir-crumb' + (i === crumbs.length - 1 ? ' current' : '')}
                   >
                     {crumb.label}
-                  </span>
-                  {i < crumbs.length - 1 && <span> / </span>}
-                </span>
-              ))}
-            </div>
-
-            <div class="dir-list">
-              {dirLoading && <div class="dir-note">{t('cwd.loading')}</div>}
-              {dirError && <div class="dir-note error">{dirError}</div>}
-              {!dirLoading && !dirError && dirs.length === 0 && (
-                <div class="dir-note">{t('cwd.noSubdirs')}</div>
-              )}
-              {!dirLoading &&
-                dirs.map((d) => (
-                  <button key={d} class="dir-item" onClick={() => handleSubdirClick(d)}>
-                    <span class="dir-row-icon"><FolderIcon /></span>
-                    <span>{d}</span>
                   </button>
-                ))}
+                </Fragment>
+              ))}
+              <button type="button" class="ghost-btn dir-new" aria-expanded={creating} title={t('cwd.newFolder')} aria-label={t('cwd.newFolder')}
+                onClick={() => { setCreating(!creating); setNewFolder(''); setMkdirError(null); }}><PlusIcon size={14} /></button>
             </div>
 
-            <div class="cwd-newfolder">
+            {creating && <div class="cwd-newfolder">
               <input
                 type="text"
                 class="menu-input"
+                ref={(el) => { if (el && !el.dataset.focused) { el.dataset.focused = '1'; el.focus(); } }}
                 placeholder={t('cwd.folderName')}
+                aria-label={t('cwd.folderName')}
                 value={newFolder}
                 onInput={(e) => {
                   setNewFolder((e.target as HTMLInputElement).value);
@@ -215,46 +193,51 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
                   if (e.key === 'Enter') handleCreateFolder();
                 }}
               />
-              <button class="btn btn-primary" onClick={handleCreateFolder}>
-                {t('cwd.create')}
-              </button>
+              <button type="button" class="btn" onClick={handleCreateFolder} disabled={!newFolder.trim()}>{t('cwd.create')}</button>
+            </div>}
+            {mkdirError && <div class="dir-note error" role="alert">{mkdirError}</div>}
+
+            <div class="dir-list">
+              {dirLoading && <div class="dir-note">{t('cwd.loading')}</div>}
+              {dirError && <div class="dir-note error" role="alert">{dirError}</div>}
+              {!dirLoading && !dirError && dirs.length === 0 && (
+                <div class="dir-note">{t('cwd.noSubdirs')}</div>
+              )}
+              {!dirLoading &&
+                dirs.map((d) => (
+                  <button type="button" key={d} class="dir-item" onClick={() => goTo(joinPath(browsePath, d, windowsHost))}>
+                    <span class="dir-row-icon"><FolderIcon /></span>
+                    <span>{d}</span>
+                  </button>
+                ))}
             </div>
-            {mkdirError && <div class="dir-note error">{mkdirError}</div>}
           </div>
 
-          {/* Recent projects */}
           {projects.some(p => !p.hidden) && (
             <div class="field-group">
               <span class="modal-label">{t('cwd.recentProjects')}</span>
               <div class="cwd-recent-list">
-                {projects.filter(p => !p.hidden).slice(0, 6).map((p) => {
-                  const isCurrent = p.working_dir === browsePath;
-                  return (
-                    <div
-                      key={p.hash}
-                      class={'list-row' + (isCurrent ? ' active' : '')}
-                      onClick={() => handleProjectClick(p.working_dir)}
+                {projects.filter(p => !p.hidden).slice(0, 6).map((p) => (
+                  <div key={p.hash} class={'list-row' + (p.working_dir === browsePath ? ' active' : '')}>
+                    <button type="button" class="cwd-recent-pick mono" title={p.working_dir} onClick={() => goTo(p.working_dir)}>{p.working_dir}</button>
+                    {p.working_dir === current && <span class="cwd-current">{t('cwd.current')}</span>}
+                    <button
+                      type="button"
+                      class="ghost-btn"
+                      title={t('workspace.remove')}
+                      aria-label={t('workspace.remove')}
+                      onClick={(e) => handleDeleteProject(p.hash, e)}
                     >
-                      <span class="mono" style="flex:1;min-width:0">{p.working_dir}</span>
-                      {isCurrent && <span class="badge">● {t('cwd.current')}</span>}
-                      <button
-                        type="button"
-                        title={t('workspace.remove')}
-                        aria-label={t('workspace.remove')}
-                        style="background:none;border:none;cursor:pointer;padding:2px 4px;opacity:0.6;font-size:0.75rem;margin-left:auto;color:inherit;"
-                        onClick={(e) => handleDeleteProject(p.hash, e)}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  );
-                })}
+                      <CloseIcon size={12} />
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}
         </div>
 
-        {confirmError && <div class="dir-note error">{confirmError}</div>}
+        {confirmError && <div class="dir-note error" role="alert">{confirmError}</div>}
         <div class="modal-footer">
           <button class="btn" onClick={onClose}>
             {t('cwd.cancel')}

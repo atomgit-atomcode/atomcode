@@ -4723,9 +4723,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function insertAtCursor(text: string, replaceSkill = false) {
     const ta = textareaRef.current;
     if (replaceSkill) {
-      // The skill goes in front of what was already written, in place of one
-      // chosen before; the draft becomes what it is asked to do.
-      setInput(text + (ta?.value ?? input).replace(/^\/[^\s/]+(?:\s+|$)/, ''), text.length);
+      setInput(text, text.length);
     } else if (!ta) {
       setInput((v) => v + text);
     } else {
@@ -5288,7 +5286,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!skillInsert) return;
     if (lastSkillSeqRef.current === skillInsert.seq) return;
     lastSkillSeqRef.current = skillInsert.seq;
-    insertAtCursor(`/${skillInsert.name} `, true);
+    // The skill goes in front of what was already written, in place of one
+    // chosen before; the draft becomes what it is asked to do.
+    const draftText = (textareaRef.current?.value ?? input).replace(/^\/[^\s/]+(?:\s+|$)/, '');
+    insertAtCursor(`/${skillInsert.name} ${draftText}`, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [skillInsert]);
 

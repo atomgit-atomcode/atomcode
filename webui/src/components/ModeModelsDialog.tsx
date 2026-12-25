@@ -1,4 +1,6 @@
 import { ModalOverlay } from './ModalOverlay';
+import { CloseIcon } from './icons';
+import { WorkingMark } from './Loading';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { getModeModels, saveModeModels, type ModeModelsInfo, type ModeBindings } from '../api';
@@ -39,22 +41,23 @@ export function ModeModelsDialog({onClose}: {onClose: () => void}) {
   }
   return createPortal(<ModalOverlay>
     <section ref={dialog} class="modal-card mode-models-modal" role="dialog" aria-modal="true" aria-labelledby="mode-bindings-title">
-      <header class="modal-header"><h3 id="mode-bindings-title">{t('modeBindings.title')}</h3><button class="ghost-btn modal-close" type="button" onClick={onClose} disabled={saving} aria-label={t('modeBindings.close')}>×</button></header>
+      <header class="modal-header"><h3 id="mode-bindings-title">{t('modeBindings.title')}</h3><button class="ghost-btn modal-close" type="button" onClick={onClose} disabled={saving} aria-label={t('modeBindings.close')}><CloseIcon size={16} /></button></header>
       <div class="modal-body mode-bindings-body">
-        <p>{t('modeBindings.description')}</p>
-        {!data&&!error&&<p role="status">{t('settings.loading')}</p>}
-        {(['plan','build'] as const).map(mode=>{
+        <p class="mode-bindings-note">{t('modeBindings.description')}</p>
+        {!data&&!error&&<p class="modal-loading" role="status"><WorkingMark />{t('settings.loading')}</p>}
+        {data&&(['plan','build'] as const).map(mode=>{
           const binding=draft[mode];
-          const choice=data?.models.find(item=>item.id===binding.model);
-          const levels=choice?.effort_levels ?? data?.reasoning_effort_levels ?? [];
-          return <fieldset disabled={!data||saving} key={mode}><legend>{mode==='plan'?'Plan':'Build'}</legend>
-            <label>{t('modeBindings.model')}<select value={binding.model??''} onChange={event=>{
+          const choice=data.models.find(item=>item.id===binding.model);
+          const levels=choice?.effort_levels ?? data.reasoning_effort_levels ?? [];
+          return <fieldset class="mode-binding" disabled={saving} key={mode}><legend>{mode==='plan'?'Plan':'Build'}</legend>
+            <p class="mode-bindings-note">{t(mode==='plan'?'modeBindings.planHint':'modeBindings.buildHint')}</p>
+            <label><span>{t('modeBindings.model')}</span><select value={binding.model??''} onChange={event=>{
               const model=event.currentTarget.value;
               setDraft(old=>({...old,[mode]:{...(model?{model}:{})}}));
             }}><option value="">{t(mode==='plan'?'modeBindings.follow':'modeBindings.restore')}</option>
-              {data?.models.map(model=><option key={model.id} value={model.id}>{model.label}</option>)}
+              {data.models.map(model=><option key={model.id} value={model.id}>{model.label}</option>)}
             </select></label>
-            <label>{t('modeBindings.effort')}<select value={binding.reasoning_effort??''} onChange={event=>{
+            <label><span>{t('modeBindings.effort')}</span><select value={binding.reasoning_effort??''} onChange={event=>{
               const value=event.currentTarget.value;setDraft(old=>({...old,[mode]:{...old[mode],reasoning_effort:value||undefined}}));
             }}><option value="">{t('modeBindings.profile')}</option>
               {levels.length>0&&<option value="default">{t('modeBindings.apiDefault')}</option>}
@@ -62,7 +65,7 @@ export function ModeModelsDialog({onClose}: {onClose: () => void}) {
             </select></label>
           </fieldset>;
         })}
-        <p>{t('modeBindings.temporary')}</p>
+        {data&&<p class="mode-bindings-note">{t('modeBindings.temporary')}</p>}
         {error&&<p class="modal-error" role="alert">{error}</p>}
       </div>
       <footer class="modal-footer"><button class="btn" onClick={onClose} disabled={saving}>{t('modeBindings.cancel')}</button><button class="btn btn-primary" onClick={save} disabled={!data||saving}>{saving?t('modeBindings.saving'):t('modeBindings.save')}</button></footer>

@@ -1,4 +1,5 @@
 import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
+import { httpFailureText } from './lib/httpFailure.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -57,7 +58,7 @@ async function readJson<T>(r: Response): Promise<T> {
  * JSON string on some (`/sessions/resolve/:id`'s 409 names the buckets an id is
  * duplicated across). Either way that sentence is the part a person can act
  * on, and "HTTP 409 Conflict" alone is the part they cannot. An HTML error
- * page from a proxy is not shown — only its status.
+ * page from a proxy is not shown — only what its status means.
  */
 export async function failure(r: Response): Promise<ApiCallError> {
   // Ask Root to revalidate /project immediately. A provider or another
@@ -65,7 +66,6 @@ export async function failure(r: Response): Promise<ApiCallError> {
   if (hasRelayPairing() && (r.status === 401 || r.status === 403)) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
-  const status = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
   const text = await r.text().catch(() => '');
   let said = '';
   let code: string | undefined;
@@ -90,7 +90,7 @@ export async function failure(r: Response): Promise<ApiCallError> {
   // The daemon's sentence alone when it gave one — that is what the person
   // reads, and the model settings page shows it verbatim; the status stays on
   // `.status` for code that branches on it.
-  return new ApiCallError(said || `${status} ${r.url}`, r.status, code);
+  return new ApiCallError(said || httpFailureText(r.status), r.status, code);
 }
 
 export type SSEEvent =
@@ -1026,6 +1026,8 @@ export class ApiCallError extends Error {
     this.status = status;
     this.code = code;
   }
+  /** The sentence alone: `String(error)` is what most panels show. */
+  toString(): string { return this.message; }
 }
 
 export class RelayRejectedError extends ApiCallError {

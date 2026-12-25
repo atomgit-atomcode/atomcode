@@ -6,7 +6,7 @@ import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
 import { visibleWorkspaces, applyWorkspacePreference } from '../lib/workspaceActions';
-import { GearIcon, ScheduleIcon, PencilIcon, SparklesIcon } from './icons';
+import { BranchIcon, GearIcon, ScheduleIcon, PencilIcon, SparklesIcon } from './icons';
 import { BrandMark } from './BrandMark';
 // Session sidebar (Claude-Code-inspired: brand + collapse at top, CC-style
 // new-conversation row, live-filtered session list, settings at the bottom;
@@ -228,18 +228,6 @@ function McpIcon() {
 }
 
 /** Git branch glyph for the source-control action. */
-function BranchIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="4.5" cy="3.5" r="1.8" stroke="currentColor" stroke-width="1.2" />
-      <circle cx="4.5" cy="12.5" r="1.8" stroke="currentColor" stroke-width="1.2" />
-      <circle cx="11.5" cy="6.5" r="1.8" stroke="currentColor" stroke-width="1.2" />
-      <path d="M4.5 5.3v5.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-      <path d="M11.5 8.3c0 2.2-2.2 2.4-4.2 3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-    </svg>
-  );
-}
-
 function PinIcon() {
   return (
     <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">

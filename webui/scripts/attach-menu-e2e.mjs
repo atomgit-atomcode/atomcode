@@ -110,7 +110,7 @@ try {
   await conversation.trigger.click();
   await conversation.menu.getByRole('button', { name: 'Skills' }).click();
   await conversation.page.locator('.skill-row').first().click();
-  assert.match(await conversation.page.locator('.message-input').inputValue(), /^\/fixture-skill-\d+ look at src\/a\.ts$/);
+  await conversation.page.waitForFunction(() => /^\/fixture-skill-\d+ look at src\/a\.ts$/.test(document.querySelector('.message-input').value));
   await conversation.trigger.click();
   await conversation.page.keyboard.press('Escape');
   await conversation.menu.waitFor({ state: 'detached' });

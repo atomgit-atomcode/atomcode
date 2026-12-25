@@ -702,6 +702,7 @@ function AddProviderCard({
       <div class="add-model-field">
         <label class="add-model-label">{mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}</label>
         <Select
+          label={mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}
           value={draft.provider}
           options={choices.map((p) => {
             const host = providerHost(p.default_base_url);
@@ -721,6 +722,7 @@ function AddProviderCard({
         <div class="add-model-field">
           <label class="add-model-label">{t('providers.protocol')}</label>
           <Select
+            label={t('providers.protocol')}
             value={selectedType ?? ''}
             options={connections.map((option) => ({ value: option.type, label: option.type === 'anthropic' ? 'Anthropic' : 'OpenAI' }))}
             onChange={(type) => {
@@ -978,6 +980,7 @@ function ModelRowsEditor({
               onInput={(e) => update(i, { maxTokens: (e.target as HTMLInputElement).value })}
             />
             <Select
+              label={t('providers.vision')}
               value={row.vision === null ? 'auto' : row.vision ? 'on' : 'off'}
               options={[
                 { value: 'auto', label: t('providers.visionAuto') },
@@ -1104,6 +1107,7 @@ function ReasoningFields({
           <div class="reasoning-row">
             <span class="add-model-label">{t('providers.reasoningDefault')}</span>
             <Select
+              label={t('providers.reasoningDefault')}
               value={value.effort ?? ''}
               options={[
                 { value: '', label: t('providers.reasoningDefaultAuto') },
@@ -1517,6 +1521,7 @@ function ModelEditor({
           onInput={(e) => setMaxTokens((e.target as HTMLInputElement).value)}
         />
         <Select
+          label={t('providers.vision')}
           value={vision}
           options={[
             { value: 'auto', label: t('providers.visionAuto') },
@@ -1531,6 +1536,7 @@ function ModelEditor({
       <div class="reasoning-row">
         <span class="add-model-label">{t('providers.reasoningHistory')}</span>
         <Select
+          label={t('providers.reasoningHistory')}
           value={history}
           options={[
             { value: '', label: t('providers.reasoningHistoryAuto') },

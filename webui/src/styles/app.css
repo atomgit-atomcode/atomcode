@@ -2267,46 +2267,38 @@ body {
 .source-control .modal-body { gap: 12px; }
 .source-control .modal-header h3 { flex-shrink: 0; }
 .source-control .modal-header .modal-sub {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--app-monospace-font-family);
 }
 
-.scm-repo-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border-radius: var(--corner-radius-medium, 6px);
-  background: rgba(128, 128, 128, 0.08);
-}
-.scm-branch {
-  font-family: var(--app-monospace-font-family);
-  font-weight: 600;
-  color: var(--app-primary-foreground);
-}
-.scm-upstream {
-  font-family: var(--app-monospace-font-family);
-  font-size: 0.8125rem;
-  color: var(--app-secondary-foreground);
-}
-.scm-ahead-behind {
-  font-family: var(--app-monospace-font-family);
-  font-size: 0.8125rem;
-  color: var(--app-secondary-foreground);
-}
-.scm-refresh { margin-left: auto; }
-
-.scm-section {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.scm-section + .scm-section {
-  padding-top: 10px;
-  border-top: 1px solid var(--app-menu-border);
+.scm-repo-row { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin: 0 16px; padding: 8px 8px 8px 12px; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); }
+.scm-branch { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--app-primary-foreground); font-family: var(--app-monospace-font-family); font-size: 0.8125rem; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.scm-upstream { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--app-caption-foreground); font-family: var(--app-monospace-font-family); font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.scm-messages { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; margin: 10px 16px 0; }
+.scm-section { display: flex; flex-direction: column; gap: 4px; }
+.scm-section h4 { display: flex; align-items: center; gap: 6px; min-height: 28px; margin: 0; color: var(--app-secondary-foreground); font-size: 0.8125rem; font-weight: 500; }
+.scm-section h4 small, .scm-more summary small { color: var(--app-caption-foreground); font-size: 0.75rem; font-weight: 400; }
+.scm-section h4 .btn { margin-left: auto; }
+.scm-section h4 .btn, .scm-row .scm-row-action { height: 26px; padding: 0 10px; font-size: 0.75rem; }
+.scm-choice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); font-size: 0.8125rem; }
+.scm-actions-end { justify-content: flex-end; margin-top: 6px; }
+/* What is set once and rarely looked at again stays folded. */
+.scm-more { border-top: 1px solid var(--app-menu-border); padding-top: 10px; font-size: 0.8125rem; }
+.scm-more[open] > * + * { margin-top: 10px; }
+.scm-more summary { color: var(--app-secondary-foreground); cursor: pointer; }
+.scm-more summary small { margin-left: 8px; }
+.scm-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.scm-fields label { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--app-secondary-foreground); font-size: 0.75rem; }
+.scm-wide { grid-column: 1 / -1; }
+.scm-commit .scm-message { flex: 1 0 100%; height: auto; min-height: 52px; padding: 8px 10px; }
+.scm-commit .scm-hint { flex: 1; min-width: 0; }
+@media (max-width: 640px) {
+  .scm-repo-row { flex-wrap: wrap; }
+  .scm-upstream { flex-basis: 55%; }
+  .scm-fields { grid-template-columns: 1fr; }
 }
 
 .scm-row {
@@ -2351,21 +2343,8 @@ body {
   margin: 2px 0 8px 28px;
   min-width: 0;
 }
-.scm-diff-patch {
-  margin: 0;
-  padding: 10px;
-  max-height: 320px;
-  overflow: auto;
-  border-radius: var(--corner-radius-medium, 6px);
-  background: var(--app-tool-background);
-  color: var(--app-primary-foreground);
-  font-family: var(--app-monospace-font-family);
-  font-size: 0.75rem;
-  line-height: 1.45;
-  white-space: pre;
-  user-select: text;
-}
-.scm-conflicts .modal-label { color: var(--app-error-foreground); }
+.scm-diff-result { max-height: 320px; overflow: auto; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); }
+.scm-conflicts h4 { color: var(--app-error-foreground); }
 .scm-remote-name {
   font-family: var(--app-monospace-font-family);
   font-weight: 600;
@@ -2373,13 +2352,6 @@ body {
   color: var(--app-primary-foreground);
 }
 
-.scm-field-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-}
-.scm-field-group .menu-input { width: 100%; }
 .scm-message {
   resize: vertical;
   font-family: inherit;
@@ -2416,7 +2388,7 @@ body {
 .scm-output {
   margin: 0;
   padding: 8px 10px;
-  max-height: 180px;
+  max-height: 120px;
   overflow: auto;
   border-radius: var(--corner-radius-medium, 6px);
   background: rgba(128, 128, 128, 0.08);
@@ -2894,19 +2866,12 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 .btn-primary:hover { filter: brightness(1.1); background: var(--app-brand-button); }
 
-.btn-success {
-  background: var(--app-success-foreground);
-  border-color: var(--app-success-foreground);
-  color: #06210f;
-}
-.btn-success:hover { filter: brightness(1.05); background: var(--app-success-foreground); }
-
 .btn-danger {
-  background: var(--app-error-foreground);
-  border-color: var(--app-error-foreground);
+  background: var(--app-danger-button);
+  border-color: var(--app-danger-button);
   color: #ffffff;
 }
-.btn-danger:hover { filter: brightness(1.08); background: var(--app-error-foreground); }
+.btn-danger:hover { filter: brightness(1.08); background: var(--app-danger-button); }
 
 /* Inputs in modals */
 .menu-input {
@@ -3149,6 +3114,10 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .cwd-picker .modal-body { min-height: 0; }
 .cwd-picker .modal-body > * { flex-shrink: 0; }
 .cwd-recent-list { max-height: 180px; overflow-y: auto; }
+.cwd-recent-list .list-row { padding: 0 6px 0 0; }
+.cwd-recent-list .list-row.active { border-color: transparent; }
+.list-row .cwd-recent-pick { flex: 1; min-width: 0; padding: 8px 10px; border: 0; background: transparent; color: inherit; font-size: 0.8125rem; text-align: left; cursor: pointer; }
+.cwd-current { flex: none; color: var(--app-caption-foreground); font-size: 0.75rem; }
 .cwd-picker .dir-breadcrumb { overflow-wrap: anywhere; }
 
 /* Directory browser */
@@ -3169,10 +3138,11 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   font-size: 0.75rem;
   color: var(--app-secondary-foreground);
 }
-.dir-crumb { cursor: pointer; }
-.dir-crumb:hover { color: var(--app-brand); }
-.dir-crumb.current { color: var(--app-primary-foreground); font-weight: 600; cursor: default; }
-.dir-list { max-height: 180px; overflow-y: auto; }
+.dir-crumb { border: 0; border-radius: 4px; padding: 2px 4px; background: transparent; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.dir-crumb:hover { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
+.dir-new { margin-left: auto; }
+.dir-crumb.current { color: var(--app-primary-foreground); font-weight: 600; }
+.dir-list { height: 190px; overflow-y: auto; padding: 4px; }
 .dir-item {
   display: flex;
   align-items: center;
@@ -3186,7 +3156,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   font-size: 0.8125rem;
   text-align: left;
 }
-.dir-item:hover { background: var(--app-menu-selection-background); }
+.dir-item { border-radius: var(--corner-radius-small); }
+.dir-item:hover { background: var(--app-ghost-button-hover-background); }
+.dir-row-icon { display: inline-flex; color: var(--app-secondary-foreground); }
 .dir-note { padding: 8px 12px; font-size: 0.75rem; color: var(--app-secondary-foreground); }
 .dir-note.error { margin: 8px 12px; }
 
@@ -3194,7 +3166,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .cwd-newfolder {
   display: flex;
   gap: 6px;
-  padding: 6px 8px 4px;
+  padding: 8px 8px 4px;
   align-items: center;
 }
 .cwd-newfolder .menu-input { flex: 1; min-width: 0; }
@@ -3540,6 +3512,17 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 .add-model-field-type { flex: 1; min-width: 0; }
 
+/* Models by mode: a block for each mode, its two choices side by side. */
+.mode-bindings-note { margin: 0; color: var(--app-secondary-foreground); font-size: 0.8125rem; line-height: 1.6; }
+.mode-binding { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px 12px; min-width: 0; margin: 0; padding: 12px 14px 14px; border: 0; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); }
+.mode-binding legend { float: left; grid-column: 1 / -1; padding: 0; color: var(--app-primary-foreground); font-size: 0.875rem; font-weight: 500; }
+.mode-binding .mode-bindings-note { grid-column: 1 / -1; margin-top: -8px; color: var(--app-caption-foreground); font-size: 0.75rem; }
+.mode-binding label { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--app-secondary-foreground); font-size: 0.75rem; }
+.mode-binding select { width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--app-input-border); border-radius: var(--corner-radius-small); background: var(--app-input-background); color: var(--app-input-foreground); font: inherit; font-size: 0.8125rem; text-overflow: ellipsis; }
+.mode-binding select option { background: var(--app-menu-background); color: var(--app-menu-foreground); }
+.mode-binding select:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: 1px; }
+@media (max-width: 480px) { .mode-binding { grid-template-columns: minmax(0, 1fr); } }
+
 /* Custom dropdown select */
 .custom-select { position: relative; }
 .custom-select-trigger {
@@ -3556,12 +3539,11 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   font-size: 0.8125rem;
   font-family: inherit;
   cursor: pointer;
-  outline: none;
   box-sizing: border-box;
 }
 .custom-select-trigger:hover { border-color: var(--app-input-active-border); }
 .custom-select-trigger.open { border-color: var(--app-brand); }
-.custom-select-value { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.custom-select-value { flex: 1; min-width: 0; white-space: nowrap; text-align: left; overflow: hidden; text-overflow: ellipsis; }
 .custom-select-arrow { flex-shrink: 0; color: var(--app-secondary-foreground); transition: transform 0.15s; }
 .custom-select-trigger.open .custom-select-arrow { transform: rotate(180deg); }
 .custom-select-dropdown {
@@ -3577,6 +3559,11 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   overflow: hidden;
 }
 .custom-select-option {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 8px;

@@ -24,7 +24,7 @@ html {
 
 :root {
   color-scheme: dark;
-  --app-brand:#d97757; --app-brand-button:#c2613f; --app-brand-ivory:#ffffff; --app-brand-slate:#0f1115;
+  --app-brand:#d97757; --app-brand-button:#b95a38; --app-brand-ivory:#ffffff; --app-brand-slate:#0f1115;
   /* Long reading: a step softer than titles and controls. */
   --app-prose-foreground:#e2e4e8;
   --app-primary-foreground:#f9fafb; --app-primary-background:#151517; --app-brand-text:#f9fafb;
@@ -32,12 +32,12 @@ html {
   /* Four text rungs keep metadata, hints, and timestamps from competing with
      conversation content. Layer/border aliases give components the same
      hierarchy in both themes without baking palette values into app.css. */
-  --app-tertiary-foreground:#adb2b8; --app-caption-foreground:#979da6;
+  --app-tertiary-foreground:#adb2b8; --app-caption-foreground:#a0a6af;
   --app-layer-1-background:#232324; --app-layer-2-background:#2c2c2e;
   --app-border-subtle:#292b2f; --app-border-strong:#43454a;
   --app-input-foreground:#f9fafb; --app-input-background:var(--app-layer-2-background); --app-input-border:#3c3d40;
   --app-input-active-border:#d97757; --app-input-placeholder-foreground:#81858c; --app-input-secondary-background:var(--app-layer-1-background);
-  --app-button-foreground:#ffffff; --app-button-background:#c2613f; --app-button-hover-background:#d97757; --app-ghost-button-hover-background:#ffffff14;
+  --app-button-foreground:#ffffff; --app-button-background:#b95a38; --app-button-hover-background:#d97757; --app-ghost-button-hover-background:#ffffff14;
   --app-tool-background:#1b1b1c; --app-header-background:#151517; --app-primary-border-color:var(--app-border-subtle); --app-accent-color:#d97757;
   /* Table cell border — brighter than the primary border so GFM tables read on the dark canvas. */
   --app-table-border:var(--app-border-strong);
@@ -48,7 +48,7 @@ html {
   --app-composer-max-width:min(780px, 100%);
   --app-list-hover-background:#232324; --app-list-active-background:#353638; --app-list-active-foreground:#ffffff;
   --app-menu-background:#2c2c2e; --app-menu-border:#43454a; --app-menu-foreground:#f9fafb; --app-menu-selection-background:#3a302d;
-  --app-success-foreground:#74c991; --app-error-foreground:#f14c4c; --app-warning-accent:#e5a54b;
+  --app-success-foreground:#74c991; --app-error-foreground:#ff8078; --app-danger-button:#c93c3c; --app-warning-accent:#e5a54b;
   --app-timeline-end-dot:var(--app-warning-accent); --app-spinner-foreground:var(--app-brand); --app-disabled-foreground:#777777;
   --app-link-color:#4daafc; --app-modal-background:#00000073; --app-transparent-inner-border:#ffffff1a;
   --app-diff-deletion-foreground:#f14c4c; --app-diff-addition-foreground:#74c991;
@@ -86,6 +86,7 @@ html {
   --app-menu-background:#ffffff; --app-menu-border:#dfe2e6; --app-menu-foreground:#0f1115; --app-menu-selection-background:#f6ece8;
   --app-link-color:#0969da; --app-transparent-inner-border:#00000012;
   --app-spinner-foreground:var(--app-brand-button);
+  --app-success-foreground:#1a7340; --app-error-foreground:#c21c28; --app-warning-accent:#8a5c00;
   --app-diff-deletion-foreground:#cf222e;
   --app-hairline:rgba(15,17,21,0.10);
   --app-code-comment:#696e77; --app-code-string:#1a7340; --app-code-number:#94510c; --app-code-keyword:#7a3fb0;
@@ -110,6 +111,7 @@ html {
     --app-menu-background:#ffffff; --app-menu-border:#dfe2e6; --app-menu-foreground:#0f1115; --app-menu-selection-background:#f6ece8;
     --app-link-color:#0969da; --app-transparent-inner-border:#00000012;
     --app-spinner-foreground:var(--app-brand-button);
+    --app-success-foreground:#1a7340; --app-error-foreground:#c21c28; --app-warning-accent:#8a5c00;
     --app-diff-deletion-foreground:#cf222e;
     --app-hairline:rgba(15,17,21,0.10);
     --app-code-comment:#696e77; --app-code-string:#1a7340; --app-code-number:#94510c; --app-code-keyword:#7a3fb0;

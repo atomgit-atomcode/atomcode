@@ -10,6 +10,7 @@ export const ChevronDown = ({ size = 12 }: { size?: number }) => <Icon size={siz
 export const ChevronRight = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="m6 4 4 4-4 4" /></Icon>;
 export const SearchIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><circle cx="7" cy="7" r="4.2" /><path d="m10.2 10.2 3.3 3.3" /></Icon>;
 export const ArrowLeft = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M13 8H3M7.2 3.8 3 8l4.2 4.2" /></Icon>;
+export const BranchIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><circle cx="4.5" cy="3.5" r="1.8" /><circle cx="4.5" cy="12.5" r="1.8" /><circle cx="11.5" cy="6.5" r="1.8" /><path d="M4.5 5.3v5.4M11.5 8.3c0 2.2-2.2 2.4-4.2 3" /></Icon>;
 export const PencilIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m10.4 3.1 2.5 2.5-7.4 7.4-3 .5.5-3z" /></Icon>;
 export const TargetIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><circle cx="8" cy="8" r="5.5" /><circle cx="8" cy="8" r="2" /></Icon>;
 export const CompressIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 2v4M6 4.3 8 6.2l2-1.9M8 14v-4M6 11.7l2-1.9 2 1.9M3 8h10" /></Icon>;
