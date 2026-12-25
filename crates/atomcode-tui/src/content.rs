@@ -306,15 +306,10 @@ impl Mascot {
 
 /// The pixel cat a terminal without pictures draws in place of `mascot.png`.
 ///
-/// **The same cat as the picture, at the picture's size.** It fills the 18 x 8
-/// cells the image is given ([`crate::terminal_image::MASCOT_WIDTH`] x
-/// [`MASCOT_HEIGHT`](crate::terminal_image::MASCOT_HEIGHT)) at two pixels per
-/// cell, so the welcome block has one shape whichever the terminal shows, and
-/// it carries what makes the picture *that* cat: pointed ears, the headphones,
-/// the pale band with a star for each eye, a smile, a gold jacket. The cat it
-/// replaces was tuix's 9 x 8: two ears and two eyes, which in Terminal.app read
-/// as a box wearing sunglasses — and tuix, the front end it was kept in step
-/// with, is gone.
+/// **It is coarse, and that is the art.** 9 x 4 cells is enough for two ears,
+/// two eyes and a chin. A redraw at the picture's size, with its headphones and
+/// jacket, shipped in v5.3.1 and was taken back: at this resolution the extra
+/// detail reads worse, not better.
 ///
 /// **The palette is literal on purpose.** I first wrote these as roles and it
 /// produced a magenta cat that read as a bug — the reason is worth keeping:
@@ -325,64 +320,24 @@ impl Mascot {
 /// cannot show them.
 impl Default for Mascot {
     fn default() -> Self {
-        Self::from_pixels(
-            &[
-                "...o..........o...",
-                "..ooo........ooo..",
-                "..odoo......oodo..",
-                "..oddooooooooddo..",
-                "..oooooooooooooo..",
-                "gwowwwwwwwwwwwwowg",
-                "gwowwwywwwwywwwowg",
-                "gwowwyyywwyyywwowg",
-                "gwowwwywwwwywwwowg",
-                "gwowwwwwwwwwwwwowg",
-                "..ooooooppoooooo..",
-                "..ooookooookoooo..",
-                "...ooookkkkoooo...",
-                "....oooooooooo....",
-                "...yyyywwwwyyyy...",
-                "..yyyyywwwwyyyyy..",
-            ],
-            [
-                ('o', 202u8), // fur           #ff5f00
-                ('d', 166),   // inner ear     #d75f00
-                ('w', 231),   // band, phones  white
-                ('g', 250),   // phone rim     #bcbcbc
-                ('y', 214),   // stars, jacket #ffaf00
-                ('p', 217),   // nose          #ffafaf
-                ('k', 232),   // smile         near-black
-            ],
-        )
-    }
-}
-
-impl Mascot {
-    /// Art drawn as a picture — one character per pixel, one string per pixel
-    /// row — folded into [`Mascot::rows`]' cells of an upper and a lower pixel.
-    ///
-    /// So the source reads as the cat it draws. A trailing odd row gets a
-    /// transparent lower half.
-    fn from_pixels(pixels: &[&str], palette: impl IntoIterator<Item = (char, u8)>) -> Self {
-        let rows = pixels
-            .chunks(2)
-            .map(|pair| {
-                let upper: Vec<char> = pair[0].chars().collect();
-                let lower: Vec<char> = pair.get(1).map_or_else(Vec::new, |r| r.chars().collect());
-                let width = upper.len().max(lower.len());
-                (0..width)
-                    .flat_map(|x| {
-                        [
-                            upper.get(x).copied().unwrap_or('.'),
-                            lower.get(x).copied().unwrap_or('.'),
-                        ]
-                    })
-                    .collect()
-            })
-            .collect();
         Self {
-            rows,
-            palette: palette.into_iter().collect(),
+            rows: [
+                "oooo.o.o.o.o.ooooo",
+                "ooooooewekooewekoo",
+                "ooooookokoookokooo",
+                "..o.ooooooooooo...",
+            ]
+            .iter()
+            .map(|row| (*row).to_string())
+            .collect(),
+            palette: [
+                ('o', 202u8), // orange        #ff5f00
+                ('e', 166),   // eyebrow       #d75f00
+                ('w', 231),   // highlight     white
+                ('k', 232),   // pupil         near-black
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 }
@@ -539,11 +494,9 @@ impl Content for WelcomeBlock {
         }
 
         // ---- The right column: a heading and the tips ----
-        // A mascot as tall as the picture — the picture, or the pixel cat drawn
-        // at its size — leaves room for a spaced heading and a fifth tip. A
-        // shorter (a fork's) art keeps three random tips plus optional login.
-        let tall_mascot = left.len() >= crate::terminal_image::MASCOT_HEIGHT as usize;
-        let limit = if tall_mascot {
+        let image_mascot = uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref());
+        // Preserve the pixel layout's three random tips plus optional login.
+        let limit = if image_mascot {
             5
         } else {
             3 + usize::from(self.tips.first().is_some_and(|(name, _)| name == "/login"))
@@ -555,7 +508,7 @@ impl Content for WelcomeBlock {
                 width::take_width(&self.heading, content_w),
                 muted(),
             ));
-            if tall_mascot {
+            if image_mascot {
                 right.push(Line::empty());
             }
             let command_w = tips
@@ -5310,20 +5263,14 @@ mod tests {
             assert!(lines.iter().any(|line| line.contains("Esc")));
             lines
                 .iter()
-                // More half blocks on a row than the mascot is wide: the QR code.
-                .any(|line| {
-                    line.chars().filter(|ch| *ch == '▀').count()
-                        > crate::terminal_image::MASCOT_WIDTH as usize
-                })
+                .any(|line| line.chars().filter(|ch| *ch == '▀').count() > 9)
         };
         assert!(shows_qr(40));
         assert!(!shows_qr(12));
     }
 
     #[test]
-    fn a_tall_mascot_spaces_the_heading_and_shows_a_fifth_tip() {
-        // The picture and the pixel cat are the same 8 rows, so they lay the
-        // tips out alike; only a shorter (a fork's) art keeps the compact form.
+    fn image_welcome_spaces_the_heading_and_shows_a_fifth_tip() {
         let mut block = welcome();
         block.tips = (1..=5)
             .map(|n| (format!("/tip{n}"), "description".into()))
@@ -5333,19 +5280,7 @@ mod tests {
         let mut image_ctx = pixel_ctx;
         image_ctx.caps.graphics = crate::caps::Graphics::ITerm2;
         let image = block.lines(&image_ctx);
-        let short = WelcomeBlock {
-            tips: block.tips.clone(),
-            brand: std::sync::Arc::new(Brand {
-                mascot: Some(Mascot {
-                    rows: vec!["oooo".into(), "oooo".into()],
-                    palette: [('o', 202u8)].into_iter().collect(),
-                }),
-                ..Brand::default()
-            }),
-            ..welcome()
-        };
-        let short = short.lines(&pixel_ctx);
-        for (rows, gap, fifth) in [(&pixel, 2, true), (&image, 2, true), (&short, 1, false)] {
+        for (rows, gap, fifth) in [(&pixel, 1, false), (&image, 2, true)] {
             let heading = rows
                 .iter()
                 .position(|row| row.plain().contains("上手提示"))
@@ -5486,15 +5421,10 @@ mod tests {
                 .expect("image placement");
             assert_eq!((image.rect.w, image.rect.h), (18, 8));
             assert!(!rows.iter().any(|row| row.plain().contains('▀')));
-            // Too narrow for the picture is too narrow for the pixel cat as
-            // well: they are the same size, and a sliced cat is worse than none.
             ctx.width = 20;
             let narrow = welcome().lines(&ctx);
             assert!(narrow.iter().all(|row| row.image.is_none()));
-            assert!(!narrow.iter().any(|row| row.plain().contains('▀')));
-            ctx.width = 22;
-            let fits = welcome().lines(&ctx);
-            assert!(fits.iter().any(|row| row.image.is_some()));
+            assert!(narrow.iter().any(|row| row.plain().contains('▀')));
             ctx.width = 80;
             let mut custom = welcome();
             std::sync::Arc::make_mut(&mut custom.brand)
@@ -5516,39 +5446,41 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_cat_takes_the_pictures_place_exactly() {
-        // Same footprint as `mascot.png`, so a terminal without pictures gets
-        // the same welcome shape; checked against the shipped value.
+    fn the_mascot_is_the_small_orange_cat() {
+        // Checked against the shipped value rather than a transcription of it.
         let art = Mascot::default();
-        assert_eq!(art.cells(), crate::terminal_image::MASCOT_WIDTH as usize);
-        assert_eq!(
-            art.rows.len(),
-            crate::terminal_image::MASCOT_HEIGHT as usize
-        );
+        let cells = art.cells();
+        for (i, row) in art.rows.iter().enumerate() {
+            assert_eq!(
+                row.chars().count(),
+                cells * 2,
+                "row {i} is not {cells} cells of two pixels"
+            );
+            assert!(
+                row.chars()
+                    .all(|c| c == '.' || art.palette.contains_key(&c)),
+                "row {i} has a legend character the palette does not colour"
+            );
+        }
         assert_eq!(
             art.palette.get(&'o'),
             Some(&202),
             "orange fur, stated, not a role"
         );
+        assert_eq!(art.palette.get(&'e'), Some(&166), "dark-orange eyebrow");
+        assert_eq!(art.palette.get(&'w'), Some(&231), "white highlight");
+        assert_eq!(art.palette.get(&'k'), Some(&232), "black pupil");
         assert_eq!(art.palette.get(&'.'), None, "transparent, not a colour");
-        // Two star eyes on the band: the stars' colour appears in exactly two
-        // places above the jacket rows.
-        let stars = art.palette[&'y'];
-        let face: Vec<_> = (0..art.cells())
-            .filter(|&x| {
-                (2..5).any(|row| {
-                    art.cell(&art.rows[row], x).0 == Some(stars)
-                        || art.cell(&art.rows[row], x).1 == Some(stars)
-                })
-            })
-            .collect();
-        assert_eq!(face, [5, 6, 7, 10, 11, 12], "a star per eye: {face:?}");
-    }
 
-    #[test]
-    fn pixel_rows_fold_into_upper_and_lower_halves() {
-        let art = Mascot::from_pixels(&["ab", "cd", "e"], [('a', 1u8)]);
-        assert_eq!(art.rows, ["acbd", "e."]);
+        // What makes the art a cat: one white highlight per eye, eyebrows
+        // above them. If the bytes are ever edited, this says what they must keep.
+        let eyes = &art.rows[1];
+        assert_eq!(eyes.matches('w').count(), 2, "one highlight per eye");
+        assert_eq!(
+            eyes.matches('e').count(),
+            4,
+            "an eyebrow per eye, 2 cells wide"
+        );
     }
 
     /// The identity is data: a build that calls itself something else says so,
@@ -5916,7 +5848,8 @@ mod tests {
 
     #[test]
     fn the_art_source_is_well_formed() {
-        // If the art is ever edited, this says what the reader below assumes.
+        // If the art is ever edited, this says
+        // what the reader below assumes.
         let art = Mascot::default();
         let cells = art.cells();
         for (i, row) in art.rows.iter().enumerate() {
@@ -5927,8 +5860,8 @@ mod tests {
             );
             assert!(
                 row.chars()
-                    .all(|c| c == '.' || art.palette.contains_key(&c)),
-                "row {i} has a legend character the palette does not colour"
+                    .all(|c| matches!(c, '.' | 'o' | 'e' | 'w' | 'k')),
+                "row {i} has a legend character nobody draws"
             );
         }
     }
