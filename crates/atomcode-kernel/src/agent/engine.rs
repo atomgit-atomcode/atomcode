@@ -3244,7 +3244,9 @@ impl RunningAgent {
                             self.emit_pending_reasoning(
                                 &mut reasoning_prefix,
                                 &reasoning,
-                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                                !assistant_text.is_empty()
+                                    || saw_tool_stream
+                                    || !pending_calls.is_empty(),
                             );
                             Self::persist_partial_assistant(
                                 convo,
@@ -3366,7 +3368,9 @@ impl RunningAgent {
                             self.emit_pending_reasoning(
                                 &mut reasoning_prefix,
                                 &reasoning,
-                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                                !assistant_text.is_empty()
+                                    || saw_tool_stream
+                                    || !pending_calls.is_empty(),
                             );
                             Self::persist_partial_assistant(
                                 convo,
