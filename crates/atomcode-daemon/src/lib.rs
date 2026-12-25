@@ -8178,6 +8178,59 @@ pub async fn launch_webui(
     launch_webui_with_port(host, port, sync, open_browser).await
 }
 
+/// Which browser launcher `/webui` uses. On HarmonyOS both paths reach the device
+/// browser via `aa`; `open_local_url` keeps the `aa` wait on `spawn_blocking`
+/// (plus the `ATOMCODE_OPEN_COMMAND` override) rather than blocking a runtime thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebuiBrowserLauncher {
+    LocalUrl,
+    AuthOpenBrowser,
+}
+
+fn webui_browser_launcher(ohos: bool) -> WebuiBrowserLauncher {
+    if ohos {
+        WebuiBrowserLauncher::LocalUrl
+    } else {
+        WebuiBrowserLauncher::AuthOpenBrowser
+    }
+}
+
+async fn open_webui_browser(url: &str) -> bool {
+    dispatch_webui_browser(
+        webui_browser_launcher(cfg!(target_env = "ohos")),
+        url.to_string(),
+        |u| async move {
+            match atomcode_capabilities::tools::open_local_url(&u).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(target: "atomcode::webui", %error, "webui browser auto-open failed");
+                    false
+                }
+            }
+        },
+        |u| atomcode_auth::oauth::open_browser(&u).is_ok(),
+    )
+    .await
+}
+
+/// Run the branch selected by `launcher` through the two given opener calls, so
+/// tests can observe which one actually runs without spawning a real browser.
+async fn dispatch_webui_browser<F, Fut>(
+    launcher: WebuiBrowserLauncher,
+    url: String,
+    open_local: F,
+    open_auth: impl FnOnce(String) -> bool,
+) -> bool
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    match launcher {
+        WebuiBrowserLauncher::LocalUrl => open_local(url).await,
+        WebuiBrowserLauncher::AuthOpenBrowser => open_auth(url),
+    }
+}
+
 /// Launch with an explicit binding policy, including fixed ports from config.
 pub async fn launch_webui_with_port(
     host: &str,
@@ -8371,9 +8424,10 @@ pub async fn launch_webui_page(
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
     let local_url = format!("{endpoint}/?token={token}{page_suffix}");
+    let browser_opened = open_browser && open_webui_browser(&local_url).await;
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
-    } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
+    } else if browser_opened {
         format!("已在浏览器打开 webui：{local_url}")
     } else {
         format!("请手动在浏览器打开：{local_url}")
@@ -8488,6 +8542,50 @@ mod webui_qr_tests {
             webui_qr_url("192.168.1.9", url.into()).as_deref(),
             Some(url)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn harmonyos_webui_browser_open_uses_local_url_opener_not_auth_xdg_open() {
+        use std::sync::{Arc, Mutex};
+        let url = "http://127.0.0.1:20001/?token=t";
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let local_calls = calls.clone();
+        let auth_calls = calls.clone();
+        let opened_via_local = dispatch_webui_browser(
+            webui_browser_launcher(true),
+            url.to_string(),
+            move |u| {
+                local_calls.lock().unwrap().push(format!("local:{u}"));
+                std::future::ready(true)
+            },
+            move |u| {
+                auth_calls.lock().unwrap().push(format!("auth:{u}"));
+                false
+            },
+        )
+        .await;
+        assert!(opened_via_local);
+        assert_eq!(calls.lock().unwrap().as_slice(), [format!("local:{url}")]);
+
+        calls.lock().unwrap().clear();
+        let local_calls = calls.clone();
+        let auth_calls = calls.clone();
+        let opened_via_auth = dispatch_webui_browser(
+            webui_browser_launcher(false),
+            url.to_string(),
+            move |u| {
+                local_calls.lock().unwrap().push(format!("local:{u}"));
+                std::future::ready(true)
+            },
+            move |u| {
+                auth_calls.lock().unwrap().push(format!("auth:{u}"));
+                false
+            },
+        )
+        .await;
+        assert!(!opened_via_auth);
+        assert_eq!(calls.lock().unwrap().as_slice(), [format!("auth:{url}")]);
     }
 }
 

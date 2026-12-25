@@ -1,0 +1,10 @@
+[package]
+name = "atomcode-ohos-browser"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "HarmonyOS PC URL browser launch via explicit `aa` dispatch; core-free std+tempfile leaf."
+publish = false
+
+[dependencies]
+tempfile = "3"

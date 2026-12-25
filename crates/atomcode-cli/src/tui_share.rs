@@ -785,6 +785,11 @@ fn webui_options(
     args: &str,
     config: &atomcode_config::config::WebuiConfig,
 ) -> Result<WebuiOptions, String> {
+    // `/webui open` 沿用默认绑定参数(host/port 与运行实例一致),让标签页被关掉或上次没打开时
+    // 能再敲一次;与默认 `/webui` 不同,显式 `open` 即使配置了非回环 host 也强制开浏览器
+    // (`launch_webui_with_port` 的 local_url 已是该绑定可达的地址)。不另存状态或 token。
+    let reopen = args.trim() == "open";
+    let args = if reopen { "" } else { args };
     let mut host = None;
     let mut port = None;
     let mut open_browser = true;
@@ -831,7 +836,11 @@ fn webui_options(
         host
     };
     let (host, port) = crate::webui_relay::bind_options(config, host, port);
-    open_browser &= crate::webui_relay::is_loopback(&host);
+    if reopen {
+        open_browser = true;
+    } else {
+        open_browser &= crate::webui_relay::is_loopback(&host);
+    }
     Ok(WebuiOptions {
         remote,
         host,
@@ -1078,6 +1087,29 @@ mod tests {
             assert!(!options.open_browser);
         }
         assert!(!webui_options("lan").unwrap().open_browser);
+        assert_eq!(webui_options("open").unwrap(), webui_options("").unwrap());
+        assert_eq!(
+            webui_options("  open  ").unwrap(),
+            webui_options("").unwrap()
+        );
+        assert!(webui_options("open").unwrap().open_browser);
+        for invalid in ["open lan", "open --no-open", "open extra"] {
+            assert!(webui_options(invalid).is_err(), "{invalid}");
+        }
+        let mut lan_config = atomcode_config::config::WebuiConfig::default();
+        for saved_host in ["0.0.0.0", "192.168.1.9"] {
+            lan_config.host = Some(saved_host.into());
+            assert!(
+                !super::webui_options("", &lan_config).unwrap().open_browser,
+                "plain /webui keeps non-loopback auto-open off for {saved_host}"
+            );
+            assert!(
+                super::webui_options("open", &lan_config)
+                    .unwrap()
+                    .open_browser,
+                "explicit /webui open must open browser even for saved host {saved_host}"
+            );
+        }
         for args in [
             "remote lan",
             "remote --local",

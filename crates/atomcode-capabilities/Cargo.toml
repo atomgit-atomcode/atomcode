@@ -20,6 +20,9 @@ tar = "0.4"
 fs-notify = { package = "notify", version = "8.2", optional = true }
 # L0 only. NEVER add atomcode-core or any L2/L3 crate here (layering is compile-enforced).
 atomcode-kernel = { path = "../atomcode-kernel" }
+# Pure std+tempfile `aa` URL launcher for HarmonyOS PC, shared by `tools` and `mcp`
+# without pulling `atomcode-auth` into features that do not otherwise need it.
+atomcode-ohos-browser = { path = "../atomcode-ohos-browser" }
 
 # Shared leaf translations for memory diagnostics; no driver/config dependency.
 atomcode-i18n = { path = "../atomcode-i18n", optional = true }

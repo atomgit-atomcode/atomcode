@@ -777,8 +777,17 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-// Termux ships `xdg-open` (termux-tools), handing the URL to Android.
-#[cfg(target_os = "linux")]
+/// HarmonyOS has `target_os = "linux"` but no `xdg-open`; hand the URL to the
+/// device's own browser through the explicit `aa` dispatch. Checks `aa`'s exit
+/// status, so callers only report success when the request was accepted.
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub fn open_browser(url: &str) -> Result<()> {
+    atomcode_ohos_browser::open_url(url).map_err(anyhow::Error::msg)
+}
+
+// Termux ships `xdg-open` (termux-tools), handing the URL to Android. HarmonyOS
+// also reports `target_os = "linux"` but ships no `xdg-open`, hence the exclusion.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)

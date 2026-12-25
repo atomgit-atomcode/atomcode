@@ -1584,10 +1584,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         )
         .into(),
         Msg::ShareNoModel => "no model is configured yet — run /login or /model first".into(),
-        Msg::CmdAboutWebui => "open locally, use setup for browser configuration, remote for relay access, lan for LAN access, or stop to end".into(),
-        Msg::WebuiTakes => "[remote | lan | --host <addr>] [--port <port>] [--no-open] | setup | stop".into(),
+        Msg::CmdAboutWebui => "open locally, open to reopen the browser, setup for browser configuration, remote for relay access, lan for LAN access, or stop to end".into(),
+        Msg::WebuiTakes => "[remote | lan | --host <addr>] [--port <port>] [--no-open] | open | setup | stop".into(),
         Msg::WebuiSetupStarted => "WebUI opened in standalone mode. Configure a model provider in Settings.".into(),
-        Msg::WebuiInvalidArguments { argument } => format!("Invalid /webui argument near `{argument}`. Use /webui [remote | lan | --host <addr>] [--port <0-65535>] [--no-open], /webui setup, or /webui stop.").into(),
+        Msg::WebuiInvalidArguments { argument } => format!("Invalid /webui argument near `{argument}`. Use /webui [remote | lan | --host <addr>] [--port <0-65535>] [--no-open], /webui open, /webui setup, or /webui stop.").into(),
         Msg::CmdAboutSync => "share this session without opening anything (off to stop)".into(),
         Msg::SyncTakes => "[off]".into(),
         Msg::CmdAboutDesktop => "open the desktop app".into(),
