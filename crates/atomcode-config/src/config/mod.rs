@@ -236,6 +236,9 @@ pub struct SearchToolConfig {
     pub timeout_secs: u64,
     /// Clamped to 1..=1,000,000 visited entries at mounting.
     pub max_entries: usize,
+    /// Files Grep reads at once, clamped to 1..=8 at mounting; 1 reads them one
+    /// after another.
+    pub threads: usize,
 }
 impl Default for SearchToolConfig {
     fn default() -> Self {
@@ -245,6 +248,7 @@ impl Default for SearchToolConfig {
             follow_symlinks: false,
             timeout_secs: 30,
             max_entries: 100_000,
+            threads: 8,
         }
     }
 }

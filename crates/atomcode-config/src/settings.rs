@@ -231,6 +231,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         apply: ApplyPolicy::CapabilityReprepare,
     },
     SettingSpec {
+        id: "tools.search.threads",
+        path: &["tools", "search", "threads"],
+        label_en: "Grep threads",
+        label_zh: "Grep 线程数",
+        aliases: &["search", "grep", "parallel"],
+        kind: SettingKind::Integer { min: 1, max: 8 },
+        apply: ApplyPolicy::CapabilityReprepare,
+    },
+    SettingSpec {
         id: "tools.mcp.tool_search",
         path: &["tools", "mcp", "tool_search"],
         label_en: "MCP tool schema search",
@@ -748,6 +757,7 @@ impl SettingSpec {
             "tools.search.follow_symlinks" => config.tools.search.follow_symlinks.to_string(),
             "tools.search.timeout_secs" => config.tools.search.timeout_secs.to_string(),
             "tools.search.max_entries" => config.tools.search.max_entries.to_string(),
+            "tools.search.threads" => config.tools.search.threads.to_string(),
             "tools.mcp.tool_search" => format!("{:?}", config.tools.mcp.tool_search).to_lowercase(),
             "tools.todo.enabled" => config.tools.todo.enabled.to_string(),
             "tools.atomgit.tool_search" => config.tools.atomgit.tool_search.to_string(),

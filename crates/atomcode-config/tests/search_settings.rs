@@ -6,9 +6,11 @@ fn search_settings_are_backwards_compatible_and_round_trip() {
     assert!(!old.tools.search.include_hidden);
     assert!(!old.tools.search.follow_symlinks);
     assert!(!toml::to_string(&old).unwrap().contains("[tools.search]"));
-    let cfg:Config=toml::from_str("[tools.search]\nrespect_gitignore=false\ninclude_hidden=true\nfollow_symlinks=true\ntimeout_secs=12\nmax_entries=5000\n").unwrap();
+    let cfg:Config=toml::from_str("[tools.search]\nrespect_gitignore=false\ninclude_hidden=true\nfollow_symlinks=true\ntimeout_secs=12\nmax_entries=5000\nthreads=2\n").unwrap();
     let again: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(again.tools.search, cfg.tools.search);
+    assert_eq!(again.tools.search.threads, 2);
+    assert_eq!(old.tools.search.threads, 8);
 }
 #[test]
 fn project_search_overrides_only_named_fields_and_rejects_invalid_files() {

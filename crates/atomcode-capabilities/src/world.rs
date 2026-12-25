@@ -196,6 +196,10 @@ pub struct FileInfo {
     pub len: u64,
 }
 
+/// More than this gains nothing on files already in memory, and takes the
+/// machine from the person at it on files that are not.
+pub const MAX_SEARCH_THREADS: usize = 8;
+
 /// Read-only discovery policy. Defaults preserve existing ignore and link behavior.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,6 +209,9 @@ pub struct WalkOptions {
     pub follow_symlinks: bool,
     pub timeout_secs: u64,
     pub max_entries: usize,
+    /// How many files a content search reads at once, at most; fewer on a
+    /// machine with fewer cores, or while other searches are running.
+    pub threads: usize,
     #[serde(skip)]
     pub progress: atomcode_kernel::tool::ProgressSink,
 }
@@ -216,6 +223,7 @@ impl Default for WalkOptions {
             follow_symlinks: false,
             timeout_secs: 30,
             max_entries: 100_000,
+            threads: MAX_SEARCH_THREADS,
             progress: Default::default(),
         }
     }
@@ -224,6 +232,7 @@ impl WalkOptions {
     pub fn bounded(mut self) -> Self {
         self.timeout_secs = self.timeout_secs.clamp(1, 300);
         self.max_entries = self.max_entries.clamp(1, 1_000_000);
+        self.threads = self.threads.clamp(1, MAX_SEARCH_THREADS);
         self
     }
     pub fn filter_hint(&self, scope: &str) -> String {
@@ -2016,74 +2025,449 @@ impl FileSystem for LocalFs {
         .map_err(FsError::io)?
     }
 
-    /// The streaming search `grep` always ran, verbatim: the same walker, one
-    /// [`grep::searcher::Searcher`] per call with a per-file heap cap so a
-    /// multi-MB single line cannot grow the buffer without bound, matches
-    /// stopping the walk at the cap. Fenced like everything else here.
+    /// The files are read by several threads and their matches put together in
+    /// the order of the walk, so the answer, its limits included, is the one a
+    /// single thread gives. A per-file heap cap keeps a multi-MB single line
+    /// from growing a searcher's buffer without bound. Fenced like everything
+    /// else here.
     #[cfg(feature = "tools")]
     async fn search(&self, root: &Path, query: &SearchQuery) -> Result<SearchResult, FsError> {
         let root = self.resolve(root)?;
         let matcher = build_matcher(query)?;
         let query = query.clone();
         let world = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut result = SearchResult::default();
-            let mut searcher = build_searcher(query.context);
-            let mut budget = ScanBudget::new(query.walk.clone().bounded());
-            let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            for entry in option_walker(
-                &root,
-                Arc::clone(&query.skip_dir),
-                world.clone(),
-                &query.walk,
-                skipped.clone(),
-            ) {
-                if result.matches >= query.max_matches
-                    || result.scan.byte_limit_reached
-                    || !budget.next(&query.cancel)
-                {
-                    break;
-                }
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        budget.scan.skipped_entries += 1;
-                        continue;
+        tokio::task::spawn_blocking(move || Ok(search_tree(&world, &root, &query, &matcher)))
+            .await
+            .map_err(FsError::io)?
+    }
+}
+
+/// Entries of the walk one thread takes at a time.
+#[cfg(feature = "tools")]
+const SEARCH_BATCH: usize = 32;
+
+/// What became of one entry of the walk.
+#[cfg(feature = "tools")]
+enum Visit {
+    /// Unreadable, or outside what may be read.
+    Skipped,
+    /// A directory, or a file the search leaves out.
+    Passed,
+    /// Its rows in the batch end at `rows`; `cut` when no more bytes fitted.
+    Searched {
+        rows: usize,
+        failed: bool,
+        cut: bool,
+    },
+    /// The time ran out before it was looked at.
+    OutOfTime,
+}
+
+/// Consecutive entries of the walk, searched.
+#[cfg(feature = "tools")]
+struct SearchedBatch {
+    /// With each, how many entries the walk had held back by the time it came.
+    visits: Vec<(Visit, usize)>,
+    /// Held to the limits of a whole search, which it can reach no later than
+    /// the search does: what is cut off here would have been cut off there.
+    found: SearchResult,
+    /// What the walk had held back when the entry after these came; `None` when
+    /// these are the last.
+    after: Option<usize>,
+}
+
+/// Entries of the walk, each with how many it had held back by then.
+#[cfg(feature = "tools")]
+struct EntryBatch {
+    number: usize,
+    entries: Vec<WalkedEntry>,
+    after: Option<usize>,
+}
+
+#[cfg(feature = "tools")]
+type WalkedEntry = (Result<ignore::DirEntry, ignore::Error>, usize);
+
+/// The walk, and how much of it was handed out.
+#[cfg(feature = "tools")]
+struct SearchSource {
+    walk: ignore::Walk,
+    held_back: Arc<std::sync::atomic::AtomicUsize>,
+    ahead: Option<WalkedEntry>,
+    batches: usize,
+}
+
+#[cfg(feature = "tools")]
+impl SearchSource {
+    fn new(walk: ignore::Walk, held_back: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let mut source = Self {
+            walk,
+            held_back,
+            ahead: None,
+            batches: 0,
+        };
+        source.step();
+        source
+    }
+
+    /// Hand out the entry ahead and look for the one after it.
+    fn step(&mut self) -> Option<WalkedEntry> {
+        let next = self.walk.next().map(|entry| {
+            (
+                entry,
+                self.held_back.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        std::mem::replace(&mut self.ahead, next)
+    }
+
+    /// The next entries, fewer once `stopped`; `None` past the last.
+    fn next(&mut self, stopped: &dyn Fn() -> bool) -> Option<EntryBatch> {
+        self.ahead.as_ref()?;
+        let mut entries = Vec::with_capacity(SEARCH_BATCH);
+        while entries.len() < SEARCH_BATCH && !(stopped() && !entries.is_empty()) {
+            let Some(entry) = self.step() else { break };
+            entries.push(entry);
+        }
+        self.batches += 1;
+        Some(EntryBatch {
+            number: self.batches - 1,
+            entries,
+            after: self.ahead.as_ref().map(|(_, held_back)| *held_back),
+        })
+    }
+}
+
+/// One thread's means of searching.
+#[cfg(feature = "tools")]
+struct BatchSearcher<'a> {
+    world: &'a LocalFs,
+    query: &'a SearchQuery,
+    matcher: grep::regex::RegexMatcher,
+    searcher: grep::searcher::Searcher,
+    deadline: std::time::Instant,
+}
+
+#[cfg(feature = "tools")]
+impl<'a> BatchSearcher<'a> {
+    fn new(
+        world: &'a LocalFs,
+        query: &'a SearchQuery,
+        matcher: &grep::regex::RegexMatcher,
+        deadline: std::time::Instant,
+    ) -> Self {
+        Self {
+            world,
+            query,
+            matcher: matcher.clone(),
+            searcher: build_searcher(query.context),
+            deadline,
+        }
+    }
+
+    /// Search `batch`, until `stopped` says nobody will look at the rest.
+    fn search(&mut self, batch: EntryBatch, stopped: &dyn Fn() -> bool) -> SearchedBatch {
+        let mut searched = SearchedBatch {
+            visits: Vec::with_capacity(batch.entries.len()),
+            found: SearchResult::default(),
+            after: batch.after,
+        };
+        for (entry, held_back) in batch.entries {
+            // The search ends no later than here; the entry only says where.
+            if stopped() || searched.found.is_full(self.query.max_matches) {
+                searched.visits.push((Visit::Passed, held_back));
+                break;
+            }
+            let visit = if std::time::Instant::now() >= self.deadline {
+                Visit::OutOfTime
+            } else {
+                self.visit(entry, &mut searched.found)
+            };
+            searched.visits.push((visit, held_back));
+        }
+        searched
+    }
+
+    fn visit(
+        &mut self,
+        entry: Result<ignore::DirEntry, ignore::Error>,
+        found: &mut SearchResult,
+    ) -> Visit {
+        let Ok(entry) = entry else {
+            return Visit::Skipped;
+        };
+        let path = entry.path();
+        // Recheck file containment even when an iterator reports a link as a file.
+        if self.world.resolve(path).is_err() {
+            return Visit::Skipped;
+        }
+        let skip_file = &self.query.skip_file;
+        if !path.is_file()
+            || skip_file(path)
+            || LocalFs::real_path(path)
+                .ok()
+                .is_some_and(|real| skip_file(&real))
+        {
+            return Visit::Passed;
+        }
+        let sink = CollectingSink {
+            path,
+            result: found,
+            max: self.query.max_matches,
+        };
+        // io / binary / decode errors ⇒ skip the file.
+        let failed = self
+            .searcher
+            .search_path(&self.matcher, path, sink)
+            .is_err();
+        Visit::Searched {
+            rows: found.lines.len(),
+            failed,
+            cut: found.scan.byte_limit_reached,
+        }
+    }
+}
+
+/// Batches put together in the order of the walk, to the limits of the search.
+#[cfg(feature = "tools")]
+struct SearchMerge<'a> {
+    query: &'a SearchQuery,
+    max_entries: usize,
+    result: SearchResult,
+}
+
+#[cfg(feature = "tools")]
+impl SearchMerge<'_> {
+    /// Whether the search goes on after `batch`.
+    fn add(&mut self, batch: SearchedBatch) -> bool {
+        let mut rows = batch.found.lines.into_iter();
+        let mut taken = 0;
+        for (visit, held_back) in batch.visits {
+            let result = &mut self.result;
+            let mut go_on =
+                !result.is_full(self.query.max_matches) && !self.query.cancel.is_cancelled();
+            if go_on && matches!(visit, Visit::OutOfTime) {
+                result.scan.timed_out = true;
+                go_on = false;
+            }
+            if go_on && result.scan.entries_scanned >= self.max_entries {
+                result.scan.entry_limit_reached = true;
+                go_on = false;
+            }
+            if !go_on {
+                result.scan.skipped_entries += held_back;
+                return false;
+            }
+            result.scan.entries_scanned += 1;
+            match visit {
+                Visit::Skipped => result.scan.skipped_entries += 1,
+                Visit::Passed | Visit::OutOfTime => {}
+                Visit::Searched {
+                    rows: end,
+                    failed,
+                    cut,
+                } => {
+                    result.files_searched += 1;
+                    let mut whole = true;
+                    for row in rows.by_ref().take(end - taken) {
+                        whole = whole && result.keep(row, self.query.max_matches);
                     }
-                };
-                let path = entry.path();
-                // Recheck file containment even when an iterator reports a link as a file.
-                if world.resolve(path).is_err() {
-                    budget.scan.skipped_entries += 1;
-                    continue;
-                }
-                if !path.is_file()
-                    || (query.skip_file)(path)
-                    || Self::real_path(path)
-                        .ok()
-                        .is_some_and(|real| (query.skip_file)(&real))
-                {
-                    continue;
-                }
-                result.files_searched += 1;
-                let sink = CollectingSink {
-                    path,
-                    result: &mut result,
-                    max: query.max_matches,
-                };
-                // io / binary / decode errors ⇒ skip the file, as before.
-                if searcher.search_path(&matcher, path, sink).is_err() {
-                    budget.scan.skipped_entries += 1;
+                    taken = end;
+                    if whole && cut {
+                        // The row that did not fit there does not fit here.
+                        result.scan.byte_limit_reached = true;
+                    } else if whole && failed {
+                        result.scan.skipped_entries += 1;
+                    }
                 }
             }
-            budget.scan.skipped_entries += skipped.load(std::sync::atomic::Ordering::Relaxed);
-            budget.scan.result_limit_reached = result.matches >= query.max_matches;
-            budget.scan.byte_limit_reached = result.scan.byte_limit_reached;
-            result.scan = budget.scan;
-            Ok(result)
-        })
-        .await
-        .map_err(FsError::io)?
+        }
+        if let Some(held_back) = batch.after {
+            if self.result.is_full(self.query.max_matches) || self.query.cancel.is_cancelled() {
+                self.result.scan.skipped_entries += held_back;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "tools")]
+fn search_tree(
+    world: &LocalFs,
+    root: &Path,
+    query: &SearchQuery,
+    matcher: &grep::regex::RegexMatcher,
+) -> SearchResult {
+    let options = query.walk.clone().bounded();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(options.timeout_secs);
+    let held_back = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = SearchSource::new(
+        option_walker(
+            root,
+            Arc::clone(&query.skip_dir),
+            world.clone(),
+            &query.walk,
+            held_back.clone(),
+        ),
+        held_back.clone(),
+    );
+    let mut merge = SearchMerge {
+        query,
+        max_entries: options.max_entries,
+        result: SearchResult::default(),
+    };
+    let mut own = BatchSearcher::new(world, query, matcher, deadline);
+    let stopped = || query.cancel.is_cancelled();
+    // The first batch is searched right here: a small tree, or a common word,
+    // is done with it, and is not worth starting threads for.
+    let to_the_end = loop {
+        if source.batches > 0 && source.ahead.is_some() {
+            if let Some(threads) = SearchThreads::take(options.threads) {
+                break search_in_parallel(
+                    threads.0,
+                    &mut source,
+                    || BatchSearcher::new(world, query, matcher, deadline),
+                    &mut merge,
+                );
+            }
+        }
+        let Some(batch) = source.next(&stopped) else {
+            break true;
+        };
+        if !merge.add(own.search(batch, &stopped)) {
+            break false;
+        }
+    };
+    let mut result = merge.result;
+    if to_the_end {
+        result.scan.skipped_entries += held_back.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    result.scan.result_limit_reached = result.matches >= query.max_matches;
+    result
+}
+
+/// Search what is left of `source` on `threads` threads. Whether the search got
+/// to the end of it.
+#[cfg(feature = "tools")]
+fn search_in_parallel<'a>(
+    threads: usize,
+    source: &mut SearchSource,
+    searcher: impl Fn() -> BatchSearcher<'a> + Sync,
+    merge: &mut SearchMerge<'_>,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex, PoisonError};
+
+    /// Tells the threads to finish, on a panic of the merging one too.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let first = source.batches;
+    let cancel = merge.query.cancel.clone();
+    let stop = AtomicBool::new(false);
+    // One batch is taken per ticket, and one ticket given back per batch put
+    // together: a slow file holds up a bounded number of results behind it.
+    let (give, tickets) = mpsc::channel::<()>();
+    for _ in 0..threads * 2 {
+        let _ = give.send(());
+    }
+    let queue = Mutex::new((source, tickets));
+    let (done, batches) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, searcher, stop, cancel) = (&queue, &searcher, &stop, &cancel);
+            let done = done.clone();
+            scope.spawn(move || {
+                let stopped = || stop.load(Ordering::Relaxed) || cancel.is_cancelled();
+                let mut searcher = searcher();
+                let mut work = || {
+                    let batch = {
+                        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        queue.1.recv().ok()?;
+                        if stopped() {
+                            return None;
+                        }
+                        queue.0.next(&stopped)?
+                    };
+                    Some((batch.number, searcher.search(batch, &stopped)))
+                };
+                // A panic is handed over: the merging thread would otherwise
+                // wait for a batch that never comes.
+                loop {
+                    let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut work));
+                    let failed = batch.is_err();
+                    let Some(batch) = batch.transpose() else {
+                        break;
+                    };
+                    if done.send(batch).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done);
+        let _stop = Stop(&stop);
+        let give = give;
+        let mut early = std::collections::BTreeMap::new();
+        let mut next = first;
+        for batch in batches {
+            let (number, batch) = batch.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            early.insert(number, batch);
+            while let Some(batch) = early.remove(&next) {
+                next += 1;
+                if !merge.add(batch) {
+                    return false;
+                }
+                let _ = give.send(());
+            }
+        }
+        true
+    })
+}
+
+/// Threads searching, over all searches of this process: several at once share
+/// them rather than each taking a machine's worth.
+#[cfg(feature = "tools")]
+struct SearchThreads(usize);
+
+#[cfg(feature = "tools")]
+static SEARCH_THREADS_TAKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "tools")]
+impl SearchThreads {
+    /// Up to `wanted` of those free; `None` when that would be no more than the
+    /// thread asking.
+    fn take(wanted: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if wanted < 2 {
+            return None;
+        }
+        let all = *ALL.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_SEARCH_THREADS)
+        });
+        let mut count = 0;
+        SEARCH_THREADS_TAKEN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                count = wanted.min(all.saturating_sub(taken));
+                (count > 1).then_some(taken + count)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+#[cfg(feature = "tools")]
+impl Drop for SearchThreads {
+    fn drop(&mut self) {
+        SEARCH_THREADS_TAKEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2234,28 +2618,53 @@ struct CollectingSink<'a> {
 }
 
 #[cfg(feature = "tools")]
-impl CollectingSink<'_> {
+impl SearchResult {
+    fn is_full(&self, max: usize) -> bool {
+        self.matches >= max || self.scan.byte_limit_reached
+    }
+
     /// Charge before allocating the path or preview. Empty lines and group
     /// separators still cost a record, so they cannot bypass the byte budget.
     fn reserve(&mut self, bytes: usize) -> bool {
-        if self.result.scan.byte_limit_reached
-            || bytes > MAX_SEARCH_RESULT_BYTES.saturating_sub(self.result.retained_bytes)
+        if self.scan.byte_limit_reached
+            || bytes > MAX_SEARCH_RESULT_BYTES.saturating_sub(self.retained_bytes)
         {
-            self.result.scan.byte_limit_reached = true;
+            self.scan.byte_limit_reached = true;
             return false;
         }
-        self.result.retained_bytes += bytes;
-        self.result.scan.byte_limit_reached = self.result.retained_bytes == MAX_SEARCH_RESULT_BYTES;
+        self.retained_bytes += bytes;
+        self.scan.byte_limit_reached = self.retained_bytes == MAX_SEARCH_RESULT_BYTES;
         true
     }
 
+    /// Take a row another result collected, as if it had been collected here.
+    /// Whether the next one is wanted.
+    fn keep(&mut self, row: SearchLine, max: usize) -> bool {
+        let bytes = std::mem::size_of::<SearchLine>()
+            + match &row {
+                SearchLine::Match { path, text, .. } | SearchLine::Context { path, text, .. } => {
+                    path.as_os_str().as_encoded_bytes().len() + text.len()
+                }
+                SearchLine::Break => 0,
+            };
+        if !self.reserve(bytes) {
+            return false;
+        }
+        self.matches += usize::from(matches!(row, SearchLine::Match { .. }));
+        self.lines.push(row);
+        !self.is_full(max)
+    }
+}
+
+#[cfg(feature = "tools")]
+impl CollectingSink<'_> {
     fn collect(&mut self, bytes: &[u8], line: u64, matched: bool) -> bool {
         let (preview, truncated) = search_line_preview(bytes);
         let text_len = preview.len() + if truncated { "…".len() } else { 0 };
         let retained = std::mem::size_of::<SearchLine>()
             .saturating_add(self.path.as_os_str().as_encoded_bytes().len())
             .saturating_add(text_len);
-        if !self.reserve(retained) {
+        if !self.result.reserve(retained) {
             return false;
         }
         let mut text = Vec::with_capacity(text_len);
@@ -2299,7 +2708,7 @@ impl grep::searcher::Sink for CollectingSink<'_> {
     }
 
     fn context_break(&mut self, _: &grep::searcher::Searcher) -> Result<bool, std::io::Error> {
-        if !self.reserve(std::mem::size_of::<SearchLine>()) {
+        if !self.result.reserve(std::mem::size_of::<SearchLine>()) {
             return Ok(false);
         }
         self.result.lines.push(SearchLine::Break);
@@ -2323,6 +2732,176 @@ mod search_memory_tests {
             cancel: CancellationToken::new(),
             walk: WalkOptions::default(),
         }
+    }
+
+    /// The threads are shared by the whole process: tests about them take turns,
+    /// or one finds none free and has nothing to show.
+    static THREADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Several hundred files over nested directories: ignored ones, binary ones,
+    /// links, and one much slower to search than the rest near the front.
+    fn a_large_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored*\n").unwrap();
+        for d in 0..12 {
+            let sub = dir.path().join(format!("d{d}/inner"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..40 {
+                let text = match f % 8 {
+                    0 => "a\nb\nNEEDLE one\nc\nNEEDLE two\nd\ne\nf\nNEEDLE three\n".to_string(),
+                    1 => format!("NEEDLE {}\n", "x".repeat(3_000)).repeat(3),
+                    2 => "NEEDLE\nbin\0ary NEEDLE\n".to_string(),
+                    _ => "nothing here\n".repeat(20),
+                };
+                let name = if f == 16 {
+                    "ignored".into()
+                } else {
+                    format!("f{f}")
+                };
+                let at = if f % 2 == 0 {
+                    &sub
+                } else {
+                    sub.parent().unwrap()
+                };
+                std::fs::write(at.join(format!("{name}.txt")), text).unwrap();
+            }
+        }
+        let slow = "nothing here at all\n".repeat(200_000);
+        std::fs::write(dir.path().join("d3/slow.txt"), slow + "NEEDLE late\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("d0/f1.txt"), dir.path().join("d5/link.txt"))
+            .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn several_threads_answer_exactly_as_one_does() {
+        let _turn = THREADS.lock().await;
+        let dir = a_large_tree();
+        let world = LocalFs::unfenced();
+        for context in [0, 2] {
+            for max_matches in [1, 7, 50, 200, 10_000] {
+                for max_entries in [1, 31, 32, 33, 300, 100_000] {
+                    let ask = |threads| SearchQuery {
+                        max_matches,
+                        walk: WalkOptions {
+                            max_entries,
+                            threads,
+                            ..Default::default()
+                        },
+                        ..query(context)
+                    };
+                    let one = world.search(dir.path(), &ask(1)).await.unwrap();
+                    let many = world.search(dir.path(), &ask(8)).await.unwrap();
+                    assert!(one.matches <= max_matches);
+                    assert_eq!(
+                        format!("{one:?}"),
+                        format!("{many:?}"),
+                        "context {context}, {max_matches} matches, {max_entries} entries"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_is_the_same_on_several_threads() {
+        let _turn = THREADS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        for f in 0..200 {
+            // The last ones alone hold more than a whole search may keep.
+            let rows = if f < 100 { 1 } else { 400 };
+            let text = format!("NEEDLE {}\n", "x".repeat(3_000)).repeat(rows);
+            std::fs::write(dir.path().join(format!("f{f:03}")), text).unwrap();
+        }
+        let ask = |threads| SearchQuery {
+            walk: WalkOptions {
+                threads,
+                ..Default::default()
+            },
+            ..query(1)
+        };
+        let world = LocalFs::unfenced();
+        let one = world.search(dir.path(), &ask(1)).await.unwrap();
+        let many = world.search(dir.path(), &ask(8)).await.unwrap();
+        assert!(many.scan.byte_limit_reached);
+        assert!(many.retained_bytes <= MAX_SEARCH_RESULT_BYTES);
+        assert_eq!(format!("{one:?}"), format!("{many:?}"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_every_thread_of_a_search() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let looked_at = Arc::new(AtomicUsize::new(0));
+        let mut query = query(0);
+        let (cancel, count) = (query.cancel.clone(), looked_at.clone());
+        query.skip_file = Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 150 {
+                cancel.cancel();
+            }
+            false
+        });
+        LocalFs::unfenced()
+            .search(dir.path(), &query)
+            .await
+            .unwrap();
+        let at_return = looked_at.load(Ordering::Relaxed);
+        // Each file is looked at twice; every thread may finish the one it has.
+        assert!(
+            at_return <= 151 + 2 * (MAX_SEARCH_THREADS + 1),
+            "{at_return}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(looked_at.load(Ordering::Relaxed), at_return);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_panics_fails_the_search_instead_of_hanging_it() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let count = AtomicUsize::new(0);
+        let mut query = query(0);
+        query.skip_file = Arc::new(move |_| {
+            assert!(count.fetch_add(1, Ordering::Relaxed) != 150, "on purpose");
+            false
+        });
+        let world = LocalFs::unfenced();
+        let search = world.search(dir.path(), &query);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), search).await;
+        assert!(answer.expect("the search hangs").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn searches_at_once_share_the_threads() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let searches: Vec<_> = (0..6)
+            .map(|_| {
+                let (now, most) = (now.clone(), most.clone());
+                let mut query = query(0);
+                query.skip_file = Arc::new(move |_| {
+                    let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(running, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    false
+                });
+                let root = dir.path().to_path_buf();
+                tokio::spawn(async move { LocalFs::unfenced().search(&root, &query).await })
+            })
+            .collect();
+        for search in searches {
+            assert!(search.await.unwrap().unwrap().matches > 0);
+        }
+        // The shared ones, and the one each search has of its own.
+        let most = most.load(Ordering::SeqCst);
+        assert!(most <= MAX_SEARCH_THREADS + 6, "{most} at once");
     }
 
     #[tokio::test]
