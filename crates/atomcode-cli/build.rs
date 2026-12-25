@@ -1,24 +1,5 @@
 fn main() {
-    // Re-run when the committed HEAD moves so the embedded short hash never goes
-    // stale. The old `.git/HEAD` + `.git/index` watches MISSED a plain commit to
-    // the current branch: `.git/HEAD` is a stable symref ("ref: refs/heads/<b>")
-    // and the index mtime didn't reliably trip cargo's fingerprint — so a fresh
-    // build re-baked a hash from an EARLIER build and `-V` lied about the commit
-    // (observed: builds stamping 867bc77 / b54d95bd / f055d29b while HEAD was
-    // elsewhere). The branch REF is what actually moves on commit — in
-    // `.git/refs/heads/<b>` or, once packed, `.git/packed-refs` — so watch the
-    // resolved ref + packed-refs too. HEAD still covers branch switches / detached
-    // HEAD; `.git/index` still covers staging for the dirty flag. In a git
-    // WORKTREE `.git` is a FILE so these paths don't exist → cargo treats them as
-    // "always re-run", which is also correct.
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/index");
-    println!("cargo:rerun-if-changed=../../.git/packed-refs");
-    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
-        if let Some(git_ref) = head.strip_prefix("ref:").map(str::trim) {
-            println!("cargo:rerun-if-changed=../../.git/{git_ref}");
-        }
-    }
+    watch_git_state();
 
     // Inject git short hash as ATOMCODE_BUILD_ID at compile time.
     let hash = std::process::Command::new("git")
@@ -91,4 +72,57 @@ fn main() {
             println!("cargo:warning=winresource compile failed: {}", e);
         }
     }
+}
+
+/// Re-run this script when the commit it stamps into `-V` moves, and only then:
+/// every re-run rebuilds this crate and links the binary again.
+///
+/// - Paths come from git, because in a worktree `.git` is a file and HEAD, the
+///   index and the refs live elsewhere.
+/// - Only existing paths are named. Cargo treats a missing one as always changed,
+///   which made every build in a worktree a rebuild.
+/// - The branch ref is what a plain commit moves; `HEAD` only names the branch.
+/// - The index changes on `git add` and even `git status`, and serves the dirty flag
+///   alone, so only release builds follow it. In a dev build that flag is as of the
+///   last re-run.
+fn watch_git_state() {
+    // With no git at all this keeps cargo from watching the whole package instead.
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let watch = |path: &std::path::Path| {
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    };
+    for name in ["HEAD", "packed-refs"] {
+        if let Some(path) = git_path(name) {
+            watch(&path);
+        }
+    }
+    // A packed branch has no file of its own until the next commit creates one:
+    // watch the nearest directory that exists, which that commit will change.
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|name| git_path(&name)) {
+        if let Some(existing) = branch.ancestors().find(|path| path.exists()) {
+            watch(existing);
+        }
+    }
+    // `PROFILE` is "release" for every profile that inherits from it.
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        if let Some(index) = git_path("index") {
+            watch(&index);
+        }
+    }
+}
+
+/// Where git keeps `name` for this checkout; relative answers are to this package,
+/// which is also what cargo resolves them against.
+fn git_path(name: &str) -> Option<std::path::PathBuf> {
+    git(&["rev-parse", "--git-path", name]).map(Into::into)
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim();
+    (out.status.success() && !text.is_empty()).then(|| text.to_owned())
 }
