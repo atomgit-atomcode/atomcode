@@ -231,6 +231,19 @@ impl std::fmt::Display for HttpRefusal {
 
 impl std::error::Error for HttpRefusal {}
 
+/// A remote server did not answer in time. Not used for a local process: one that
+/// never answers is usually not an MCP server at all.
+#[derive(Debug)]
+pub(super) struct HttpTimeout(pub(super) String);
+
+impl std::fmt::Display for HttpTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HttpTimeout {}
+
 /// How `npx`, `uvx` and the like report that they could not reach the network.
 const NETWORK_FAILURES: [&str; 6] = [
     "ECONNRESET",
@@ -247,6 +260,9 @@ pub(super) fn is_temporary(error: &anyhow::Error) -> bool {
     let remote = error.chain().any(|cause| {
         if let Some(refusal) = cause.downcast_ref::<HttpRefusal>() {
             return matches!(refusal.status.as_u16(), 408 | 429 | 502 | 503 | 504);
+        }
+        if cause.is::<HttpTimeout>() {
+            return true;
         }
         cause
             .downcast_ref::<reqwest::Error>()
@@ -327,6 +343,13 @@ mod tests {
         .map(|all| all.tools.into_iter().map(|tool| tool.name).collect());
         let asked = std::mem::take(&mut *asked.lock().unwrap());
         (result, asked)
+    }
+
+    #[test]
+    fn a_remote_server_that_answers_too_late_is_tried_again() {
+        let late = anyhow::Error::new(HttpTimeout("timed out after 5000ms".into()));
+        assert!(is_temporary(&late.context("initialize")));
+        assert!(!is_temporary(&anyhow::anyhow!("timed out after 5000ms")));
     }
 
     #[tokio::test]

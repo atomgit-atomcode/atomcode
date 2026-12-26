@@ -4130,6 +4130,15 @@ async fn a_tool_list_that_changes_while_running_reaches_the_model() {
         ));
     assert_eq!(changing.matches("list_changed").count(), 1, "{changing}");
     assert_eq!(changing.matches("echo fresh").count(), 1, "{changing}");
+    // Asked for the new list, it fails the first time.
+    let arm = "*'\"method\":\"tools/list\"'*)\n";
+    let failed = scratch.path().join("failed");
+    assert_eq!(changing.matches(arm).count(), 1, "{changing}");
+    let changing = changing.replace(arm, &format!(
+        "{arm}      if [ -e '{}' ] && [ ! -e '{1}' ]; then touch '{1}'; printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}\\n' \"$id\"; continue; fi\n",
+        changed.display(),
+        failed.display()
+    ));
     std::fs::write(&script, changing).unwrap();
     let recorder = Arc::new(Recorder::default());
     let start = start_with_mcp_server(env.project.path(), &recorder, &script, true);
@@ -4147,6 +4156,7 @@ async fn a_tool_list_that_changes_while_running_reaches_the_model() {
     assert!(offered.contains(&"mcp__t__fresh".into()), "{offered:?}");
     assert!(!offered.contains(&"mcp__t__echo".into()), "{offered:?}");
     assert_eq!(std::fs::read_to_string(&spawns).unwrap().lines().count(), 1);
+    assert!(failed.exists(), "the first listing after the change failed");
     runtime.handle.shutdown().await.unwrap();
 }
 

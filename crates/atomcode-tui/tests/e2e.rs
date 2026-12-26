@@ -9227,6 +9227,9 @@ async fn escape_stops_a_compaction_between_turns() {
         })
         .expect("the screen is listening");
     until(&s, "正在压缩").await;
+    // Work without a turn, which the terminal is told about too.
+    use atomcode_tui::program_status::ProgramStatus as Status;
+    assert_eq!(s.term.statuses().last(), Some(&Status::Working));
 
     s.term.press(KeyPress::plain(Key::Esc));
     for _ in 0..100 {
@@ -9235,6 +9238,8 @@ async fn escape_stops_a_compaction_between_turns() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    s.quiet().await;
+    assert_eq!(s.term.statuses().last(), Some(&Status::Idle));
     assert!(
         !part_text(&s, "live").contains("正在压缩"),
         "{}",

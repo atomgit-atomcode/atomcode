@@ -5236,7 +5236,8 @@ impl Tui {
         let goal_on = goal.is_some() && !goal_paused;
         let on_lead = m.viewing == m.lead;
         let busy = if on_lead {
-            m.turn_in_flight() || m.turn_open
+            // A `/compact` by hand is work without a turn.
+            m.turn_in_flight() || m.turn_open || m.compacting_since.is_some()
         } else {
             matches!(
                 self.client.status_of(&m.lead),

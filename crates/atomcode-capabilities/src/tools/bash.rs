@@ -44,6 +44,10 @@ const _: () = assert!(
 #[cfg(feature = "dsh")]
 pub mod batch;
 mod exit_diagnostic;
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+pub use live::{kill_commands_on, kill_running_commands};
 #[cfg(any(windows, test))]
 mod windows_diagnostics;
 #[cfg(all(windows, test))]
@@ -3486,6 +3490,9 @@ struct PgroupChild {
     child: tokio::process::Child,
     pgid: i32,
     terminated: bool,
+    /// While this process ending has to stop the group (see [`live`]).
+    #[cfg(unix)]
+    running: Option<live::Running>,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3501,6 +3508,8 @@ impl PgroupChild {
             child,
             pgid,
             terminated: false,
+            #[cfg(unix)]
+            running: live::Running::new(pgid),
         }
     }
 
@@ -3520,6 +3529,8 @@ impl PgroupChild {
     pub(crate) async fn wait_and_disarm(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait().await;
         self.terminated = true;
+        #[cfg(unix)]
+        drop(self.running.take());
         status
     }
 }
@@ -4003,12 +4014,15 @@ impl crate::world::Process for LocalProcess {
             return Ok(exit);
         }
         #[cfg(unix)]
-        {
-            state.background_leader_held = false;
-        }
+        let already_exited = std::mem::take(&mut state.background_leader_held);
         let Some(child) = state.child.as_mut() else {
             return Err("the process handle was already consumed".to_string());
         };
+        // The wait below only reaps, which frees the group's id for reuse.
+        #[cfg(unix)]
+        if already_exited {
+            drop(child.running.take());
+        }
         // Unix: `wait_and_disarm` reaps AND disarms the Drop killpg, closing the
         // PID-reuse window a bare `wait()` would leave open.
         #[cfg(not(target_os = "windows"))]

@@ -1731,6 +1731,14 @@ enum Publish<'a> {
     Server(&'a str),
 }
 
+/// Whether two tools of one server and name are the same to the model and to the
+/// approval gate.
+fn same_tool(a: &dyn atomcode_kernel::tool::Tool, b: &dyn atomcode_kernel::tool::Tool) -> bool {
+    a.description() == b.description()
+        && a.read_only_hint() == b.read_only_hint()
+        && a.parameters_schema() == b.parameters_schema()
+}
+
 /// Offer `infos` in this tree, under the publication lock.
 async fn publish_mcp(
     toolbox: &Arc<atomcode_harness::seams::ToolBox>,
@@ -1791,6 +1799,16 @@ async fn publish_mcp(
     }
     for adapter in adapters {
         let name = adapter.name().to_string();
+        // A call waiting for approval is refused once its tool object is replaced,
+        // so a tool the server did not change keeps the one it has.
+        if matches!(publish, Publish::Server(_))
+            && names.contains(&name)
+            && toolbox
+                .get(&name)
+                .is_some_and(|offered| same_tool(offered.as_ref(), adapter.as_ref()))
+        {
+            continue;
+        }
         toolbox.unregister(&name);
         // Under this row's name, so a host narrowing the catalog can write
         // either `mcp__github__*` or `mcp-host:mcp__github__*`
@@ -1830,6 +1848,9 @@ const MCP_NOTICES_EVERY: std::time::Duration = std::time::Duration::from_secs(3)
 const MCP_CHANGES_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 /// The longest a server that keeps announcing changes it did not make is put off.
 const MCP_CHANGES_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a changed list that could not be read is asked for again, 1s, 2s, 4s…
+/// apart. After that the server's next announcement starts over.
+const MCP_RELIST_RETRIES: u32 = 5;
 
 /// When a server is to be listed again, and what the last time found.
 #[derive(Default)]
@@ -1838,6 +1859,8 @@ struct McpRelist {
     /// Not before this, for a server that announces changes without any.
     not_before: Option<tokio::time::Instant>,
     wait: std::time::Duration,
+    /// Listings failed since the last that succeeded or was given up.
+    failures: u32,
     /// Only to tell whether there was a change: what is published can also come
     /// from elsewhere (a reconnect by hand).
     listed: Option<Vec<atomcode_capabilities::mcp::McpToolInfo>>,
@@ -1915,14 +1938,20 @@ async fn follow_mcp_servers(
                         }
                         relisted = tokio::time::timeout(budget, registry.relist_tools(name)) => relisted,
                     };
+                    let mut retry = false;
                     let news = match relisted {
                         Ok(Some(tools)) => {
+                            server.failures = 0;
                             let news = server.listed.as_ref() != Some(&tools);
                             server.listed = Some(tools.clone());
                             publish_mcp(toolbox, registry, tools, shared, Publish::Server(name)).await;
                             news
                         }
-                        _ => false,
+                        _ => {
+                            retry = server.failures < MCP_RELIST_RETRIES;
+                            server.failures = if retry { server.failures + 1 } else { 0 };
+                            false
+                        }
                     };
                     server.wait = match news {
                         true => std::time::Duration::ZERO,
@@ -1930,6 +1959,9 @@ async fn follow_mcp_servers(
                             .clamp(std::time::Duration::from_secs(1), MCP_CHANGES_MAX_WAIT),
                     };
                     server.not_before = Some(tokio::time::Instant::now() + server.wait);
+                    if retry {
+                        server.due = server.not_before;
+                    }
                 }
             }
         }
@@ -4167,6 +4199,52 @@ mod tests {
         );
         sent[0].text.push_str("different task");
         assert!(super::with_logged_meta(&sent, &logged)[1].meta.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relisting_a_server_replaces_only_the_tools_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(atomcode_capabilities::mcp::McpRegistry::new(dir.path()));
+        let toolbox = Arc::new(atomcode_harness::seams::ToolBox::new());
+        let shared = super::McpShared {
+            tool_names: Default::default(),
+            publish_lock: Default::default(),
+            publication_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prompts: None,
+        };
+        let info = |tool: &str, read_only| atomcode_capabilities::mcp::McpToolInfo {
+            server_name: "t".into(),
+            tool_name: tool.into(),
+            description: tool.into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        };
+        let first = vec![info("kept", false), info("changed", true)];
+        super::publish_mcp(&toolbox, &registry, first, &shared, super::Publish::All).await;
+        let (kept, changed) = (
+            toolbox.get("mcp__t__kept").unwrap(),
+            toolbox.get("mcp__t__changed").unwrap(),
+        );
+        // `changed` is no longer read-only, and there is one more.
+        let next = vec![
+            info("kept", false),
+            info("changed", false),
+            info("new", false),
+        ];
+        let publish = super::Publish::Server("t");
+        super::publish_mcp(&toolbox, &registry, next, &shared, publish).await;
+        assert!(
+            Arc::ptr_eq(&kept, &toolbox.get("mcp__t__kept").unwrap()),
+            "a call waiting for approval on an unchanged tool still runs"
+        );
+        assert!(!Arc::ptr_eq(
+            &changed,
+            &toolbox.get("mcp__t__changed").unwrap()
+        ));
+        assert_eq!(
+            *shared.tool_names.read().unwrap(),
+            ["mcp__t__changed", "mcp__t__kept", "mcp__t__new"]
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

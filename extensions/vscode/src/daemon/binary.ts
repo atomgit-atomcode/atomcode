@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import { createRequire } from 'module';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
@@ -39,6 +40,18 @@ async function firstExecutable(paths: string[]): Promise<string | undefined> {
   return undefined;
 }
 
+// npm puts a Node script on PATH that starts the program from a package beside it.
+// The daemon reports the hash of that program, so it is the one to check and start.
+async function npmProgram(file: string): Promise<string> {
+  try {
+    const script = await fs.promises.realpath(file);
+    if (path.basename(script) !== 'atomcode.js') return file;
+    const os = process.platform as string === 'openharmony' ? 'ohos' : process.platform;
+    const manifest = createRequire(script).resolve(`@atomgit.com/atomcode-${os}-${process.arch}/package.json`);
+    return await firstExecutable([path.join(path.dirname(manifest), 'bin', 'atomcode')]) ?? file;
+  } catch { return file; }
+}
+
 async function binaryHash(file: string): Promise<string> {
   // A configured path can point to a device or FIFO that never reaches EOF.
   if (!(await fs.promises.stat(file)).isFile()) throw new Error('Expected a regular executable file');
@@ -55,7 +68,8 @@ export async function* daemonBinaries(
     yield { source: 'configured', path: configured, cli: !path.basename(configured).includes('daemon'), expected: {} };
     return;
   }
-  const global = bundled && !version ? undefined : await firstExecutable(paths);
+  const found = bundled && !version ? undefined : await firstExecutable(paths);
+  const global = found && await npmProgram(found);
   if (global && !bundled) {
     yield { source: 'global', path: global, cli: true, expected: {} };
     return;

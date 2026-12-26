@@ -1748,6 +1748,9 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
             }
         }
     }
+    // The commands still running are in sessions of their own, so neither the
+    // terminal nor this process ending would stop them. Signal-safe as well.
+    atomcode_capabilities::tools::bash::kill_running_commands();
     // Then die of the signal that was sent, rather than of this handler: put
     // the default disposition back and raise it again. Whatever started this
     // process is owed the truth about how it ended — a `kill` that came back

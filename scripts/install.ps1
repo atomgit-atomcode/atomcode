@@ -131,29 +131,32 @@ attempted_at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 $Dest = Join-Path $Prefix "atomcode.exe"
 $TmpFile = Join-Path $env:TEMP "atomcode-download.exe"
 
+# The sha256 the release publishes for this asset, or $null when no manifest has one.
+function Get-PublishedDigest {
+    foreach ($ManifestUrl in @("$RepoBase/$Version/latest.json", $RepoLatestManifest)) {
+        try {
+            $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
+            if ($Published.version -eq $Version) {
+                $Digest = $Published.binaries."windows-$ArchTag".sha256
+                if ($Digest) { return $Digest }
+            }
+        } catch { }
+    }
+    return $null
+}
+
 # Try the release's "<asset>.tar.gz" (about a third of the size), leaving the
 # unpacked binary at $OutFile. Returns $false on any failure: the archive is only
 # a smaller way to the same bytes, and not every release publishes one. It is used
-# only when the unpacked binary matches the digest published for the asset.
-function Get-BinaryFromArchive($AssetUrl, $OutFile) {
+# only when the unpacked binary matches $Digest, the one published for the asset.
+function Get-BinaryFromArchive($AssetUrl, $OutFile, $Digest) {
+    if (-not $Digest) { return $false }
     # Windows 10 1803+ ships tar.exe. Named in full: a tar from Git or MSYS that
     # comes first on PATH reads "C:" as a remote host.
     $Tar = Join-Path $env:SystemRoot "System32\tar.exe"
     if (-not (Test-Path $Tar)) { return $false }
     $Work = Join-Path $env:TEMP ("atomcode-download-" + [guid]::NewGuid().ToString("N"))
     try {
-        $Digest = $null
-        foreach ($ManifestUrl in @("$RepoBase/$Version/latest.json", $RepoLatestManifest)) {
-            try {
-                $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
-                if ($Published.version -eq $Version) {
-                    $Digest = $Published.binaries."windows-$ArchTag".sha256
-                    if ($Digest) { break }
-                }
-            } catch { }
-        }
-        if (-not $Digest) { return $false }
-
         $Unpacked = Join-Path $Work "unpacked"
         New-Item -ItemType Directory -Path $Unpacked -Force | Out-Null
         $Archive = Join-Path $Work "archive.tar.gz"
@@ -178,7 +181,8 @@ Write-Host "    from $Url"
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $ProgressPreference = 'SilentlyContinue'
-    if (-not (Get-BinaryFromArchive $Url $TmpFile)) {
+    $PublishedDigest = Get-PublishedDigest
+    if (-not (Get-BinaryFromArchive $Url $TmpFile $PublishedDigest)) {
         Write-Host "==> No usable compressed download; fetching the uncompressed binary"
         Invoke-WebRequest -Uri $Url -OutFile $TmpFile -UseBasicParsing
     }
@@ -197,6 +201,21 @@ if ([char]$Header[0] -eq '<') {
     Write-Host "       URL: $Url" -ForegroundColor Red
     Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
     exit 1
+}
+
+# The archive was checked as it was unpacked; this covers the uncompressed binary.
+if ($PublishedDigest) {
+    $ActualDigest = (Get-FileHash -Path $TmpFile -Algorithm SHA256).Hash
+    if ($ActualDigest -ne $PublishedDigest) {
+        Write-Host "Error: $BinName does not match its published sha256." -ForegroundColor Red
+        Write-Host "       expected: $PublishedDigest" -ForegroundColor Red
+        Write-Host "       got:      $ActualDigest" -ForegroundColor Red
+        Write-Host "       The download is not the release; refusing to install." -ForegroundColor Red
+        Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
+} else {
+    Write-Warning "No published sha256 for $Version; the download could not be verified."
 }
 
 # --- install ---

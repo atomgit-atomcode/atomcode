@@ -1925,6 +1925,10 @@ fn set_env_command(env: &str) -> String {
 }
 
 async fn run(process_start: std::time::Instant) -> Result<i32> {
+    // Closing the terminal ends the process with no exit code running, a server
+    // included; what it had started must not outlive it.
+    #[cfg(unix)]
+    atomcode_capabilities::tools::bash::kill_commands_on(&[libc::SIGHUP]);
     let _webui_relay = atomcode::webui_relay::ShutdownGuard;
     let _phone_relay = atomcode::tui_share::PhoneRelayGuard;
     // All total_ms values share the native-entry clock, including local upgrade setup.
@@ -2801,6 +2805,11 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     if !is_headless {
         atomcode_tui::surface::validate_interactive_io()?;
     }
+    // The screen has a handler of its own.
+    #[cfg(unix)]
+    if is_headless {
+        atomcode_capabilities::tools::bash::kill_commands_on(&[libc::SIGINT, libc::SIGTERM]);
+    }
 
     // Continue the previous session only when the user explicitly opts
     // in via `-c` / `--continue`. Bare `atomcode` starts a fresh
@@ -3340,6 +3349,8 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                         }
                         std::env::remove_var(UPGRADED_FROM_ENV);
                         // Returns only when the start failed.
+                        #[cfg(unix)]
+                        atomcode_capabilities::tools::bash::kill_running_commands();
                         let Err(error) = atomcode_updater::restart_fresh(&restart.exe);
                         eprintln!(
                             "Rolled back, but the previous version could not be started ({error:#}). Run `atomcode` to start it."
@@ -3352,6 +3363,8 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                             format!("v{}", env!("CARGO_PKG_VERSION")),
                         );
                         // Returns only when the start failed.
+                        #[cfg(unix)]
+                        atomcode_capabilities::tools::bash::kill_running_commands();
                         let Err(e) = atomcode_updater::re_exec_self(Some(&restart.exe));
                         eprintln!(
                             "Upgrade applied but re-exec failed ({}). The new version will be used on the next launch.",

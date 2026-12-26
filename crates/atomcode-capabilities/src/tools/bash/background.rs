@@ -52,6 +52,10 @@ const MAX_BACKGROUND_JOBS: usize = 64;
 /// Output a single completion notice carries.
 const NOTICE_TAIL_CHARS: usize = 2000;
 
+/// How long a finished job keeps its slot when nobody collects it and another job
+/// needs one: long enough for its completion notice to have gone out.
+const UNCOLLECTED_KEEP: Duration = Duration::from_secs(10 * 60);
+
 /// How long a command moved here by a foreground timeout may go without writing
 /// anything before it is stopped. Silence, not total runtime: a long build that
 /// keeps printing is making progress. A job somebody asked for with `bash_start`
@@ -317,6 +321,8 @@ struct Shared {
     started_at: tokio::time::Instant,
     changed: tokio::sync::Notify,
     finished: std::sync::atomic::AtomicBool,
+    /// Set just before `finished`.
+    finished_at: OnceLock<tokio::time::Instant>,
     output: Mutex<Buf>,
     status: Mutex<Status>,
     /// Diagnostic facts survive incremental polling without retaining unbounded stderr.
@@ -349,6 +355,7 @@ impl Shared {
             started_at,
             changed: tokio::sync::Notify::new(),
             finished: std::sync::atomic::AtomicBool::new(false),
+            finished_at: OnceLock::new(),
             output: Mutex::new(output),
             status: Mutex::new(Status::Running),
             git_auth_failure: std::sync::atomic::AtomicBool::new(auth.found),
@@ -566,7 +573,7 @@ pub fn started_job(output: &str) -> Option<&str> {
     (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
 }
 
-/// Make room if stopped jobs hold it, then say whether another job fits.
+/// Make room if ended jobs hold it, then say whether another job fits.
 fn check_capacity() -> Result<(), String> {
     let mut jobs = store().lock().unwrap();
     if jobs.len() >= MAX_BACKGROUND_JOBS {
@@ -576,6 +583,20 @@ fn check_capacity() -> Result<(), String> {
             !(job.shared.finished.load(Ordering::Acquire)
                 && *job.shared.status.lock().unwrap() == Status::Killed)
         });
+    }
+    if jobs.len() >= MAX_BACKGROUND_JOBS {
+        // Nor may one that ended by itself. The one that has waited longest goes,
+        // its output with it; the rest can still be read.
+        let oldest = jobs
+            .iter()
+            .filter(|(_, job)| job.shared.finished.load(Ordering::Acquire))
+            .filter_map(|(id, job)| Some((*job.shared.finished_at.get()?, id)))
+            .min()
+            .filter(|(at, _)| at.elapsed() >= UNCOLLECTED_KEEP)
+            .map(|(_, id)| id.clone());
+        if let Some(id) = oldest {
+            jobs.remove(&id);
+        }
     }
     if jobs.len() >= MAX_BACKGROUND_JOBS {
         return Err(format!(
@@ -1177,6 +1198,7 @@ async fn reader_task(
     let _ = process.wait().await;
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);
+    let _ = shared.finished_at.set(tokio::time::Instant::now());
     shared.finished.store(true, Ordering::Release);
     shared.changed.notify_waiters();
     let finished_at = tokio::time::Instant::now();
@@ -1955,6 +1977,39 @@ mod tests {
                 !store.contains_key(gone),
                 "this test leaked job {gone} into the process-global store"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_full_store_gives_up_the_job_nobody_collected_the_longest() {
+        let exit = Exit {
+            code: Some(0),
+            signal: None,
+        };
+        let mut ids = Vec::new();
+        for i in 0..MAX_BACKGROUND_JOBS {
+            let (id, process) = auth_job(Vec::new(), exit).await;
+            // Two end by themselves, one after the other; the rest keep running.
+            if i < 2 {
+                process.finish.cancel();
+                while job_finished(&id) != Some(true) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            ids.push(id);
+        }
+        assert!(
+            check_capacity().is_err(),
+            "a result that has only just arrived is not thrown away"
+        );
+        tokio::time::sleep(UNCOLLECTED_KEEP).await;
+        check_capacity().expect("the one that waited longest gives up its slot");
+        assert_eq!(job_finished(&ids[0]), None);
+        assert_eq!(job_finished(&ids[1]), Some(true), "one slot was enough");
+        poll(&ids[1]).unwrap();
+        for id in &ids[2..] {
+            kill(id).unwrap();
+            drain(id).await;
         }
     }
 

@@ -12,8 +12,8 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use super::client::{
-    list_all_pages, HttpRefusal, McpClient, RequestDeadline, ToolRequestGuard, ToolsChanged,
-    CANCELLED_TOOL_REQUEST,
+    list_all_pages, HttpRefusal, HttpTimeout, McpClient, RequestDeadline, ToolRequestGuard,
+    ToolsChanged, CANCELLED_TOOL_REQUEST,
 };
 use super::config::McpHttpAuthConfig;
 use super::oauth::{refresh_mcp_oauth_token, token_is_expired, McpTokenStore};
@@ -529,11 +529,11 @@ impl HttpClient {
             cancel.answered();
         }
         let result = result
-            .with_context(|| {
-                format!(
+            .map_err(|_| {
+                anyhow::Error::new(HttpTimeout(format!(
                     "HTTP request to MCP server {} timed out after {}ms",
                     self.server_name, self.timeout_ms
-                )
+                )))
             })
             .and_then(|result| result);
         if let Some(guard) = &guard {

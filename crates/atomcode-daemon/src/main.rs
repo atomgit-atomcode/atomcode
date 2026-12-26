@@ -181,6 +181,11 @@ async fn main() {
         );
     }
 
+    // SIGTERM and Ctrl+C stop the server in order. Losing the terminal ends the
+    // process at once, and its commands with it.
+    #[cfg(unix)]
+    atomcode_capabilities::tools::bash::kill_commands_on(&[libc::SIGHUP]);
+
     if let Err(e) = run_standalone_server(ServerOpts {
         host,
         port,

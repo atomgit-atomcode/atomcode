@@ -56,6 +56,25 @@ async function main() {
     assert.equal(daemonIdentityMatches({ version, binary_hash: hash(bundled) }, candidates[0].expected), false);
     script("echo 'atomcode 5.3.2'");
     assert.equal((await select())[0].path, cli);
+
+    // Installed with npm: PATH has a link to a Node script, the program is in a package.
+    const scope = path.join(dir, 'lib', 'node_modules', '@atomgit.com');
+    const wrapper = path.join(scope, 'atomcode', 'bin', 'atomcode.js');
+    const pkg = path.join(scope, 'atomcode', 'node_modules', '@atomgit.com', `atomcode-${process.platform}-${process.arch}`);
+    const program = path.join(pkg, 'bin', 'atomcode');
+    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), '{}');
+    fs.copyFileSync(cli, program);
+    fs.writeFileSync(wrapper, "#!/bin/sh\necho 'atomcode 5.3.2'\n", { mode: 0o755 });
+    fs.rmSync(cli);
+    fs.symlinkSync(wrapper, cli);
+    const real = fs.realpathSync(program);
+    assert.deepEqual((await select())[0], {
+      source: 'global', path: real, cli: true, expected: { version, binaryHash: hash(program) },
+    });
+    fs.rmSync(pkg, { recursive: true });
+    assert.equal((await select())[0].path, cli, 'a wrapper with no program is tried as it is');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

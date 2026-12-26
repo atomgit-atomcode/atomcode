@@ -569,22 +569,32 @@ fn empty_exhaustion_message(
 /// the model's usable limit.
 pub fn effective_input_limit(window: u32, max_tokens: Option<u32>) -> u32 {
     let output_reserve = max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    let margin = estimate_margin(window);
-    let reserve = output_reserve.saturating_add(margin);
     // If the reserve can't fit inside the window (unrealistically small windows,
     // e.g. test fixtures), don't reserve — fall back to the raw window so the guard
     // keeps its old `est >= window` behavior. Real model windows (>= 128K) always
     // leave room, so this only affects tiny windows.
-    if reserve >= window {
+    let reserve = output_reserve.saturating_add(estimate_margin(window));
+    if output_reserve
+        .saturating_add(MIN_ESTIMATE_MARGIN)
+        .max(reserve)
+        >= window
+    {
         window
     } else {
         window - reserve
     }
 }
 
-/// What an estimate of a whole request may undercount by, for `window`.
+/// The estimate margin from a 64K window up; a smaller window gives less.
+const MIN_ESTIMATE_MARGIN: u32 = 16_000;
+
+/// What an estimate of a whole request may undercount by, for `window`: an eighth,
+/// and no less than [`MIN_ESTIMATE_MARGIN`] where there is room for it. Below 64K
+/// that floor shrinks with the window. In a 32K one it would take half of all
+/// there is, and leave less than the system prompt needs.
 fn estimate_margin(window: u32) -> u32 {
-    (window / 8).clamp(16_000, 128_000)
+    let floor = (window.saturating_sub(MIN_ESTIMATE_MARGIN) / 3).min(MIN_ESTIMATE_MARGIN);
+    (window / 8).max(floor).min(128_000)
 }
 
 /// [`effective_input_limit`] for a size the provider measured except for the
@@ -6568,6 +6578,11 @@ mod effective_input_limit_tests {
         // Small window: 64_000/8 = 8_000 → clamped UP to 16_000.
         // reserve = 16_384 + 16_000 = 32_384; effective = 31_616.
         assert_eq!(effective_input_limit(64_000, Some(16_384)), 31_616);
+        // Below 64K the margin shrinks with the window: a 32K model has room for
+        // the system prompt and a conversation beside its 8K reply.
+        assert_eq!(effective_input_limit(32_000, Some(8_000)), 18_667);
+        assert_eq!(effective_input_limit(32_768, Some(8_192)), 18_987);
+        assert_eq!(effective_input_limit(25_000, Some(8_000)), 13_875);
         // Large window: 2_000_000/8 = 250_000 → clamped DOWN to 128_000.
         // reserve = 16_384 + 128_000 = 144_384; effective = 1_855_616.
         assert_eq!(effective_input_limit(2_000_000, Some(16_384)), 1_855_616);
