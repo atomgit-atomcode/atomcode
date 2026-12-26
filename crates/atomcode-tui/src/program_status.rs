@@ -83,16 +83,22 @@ pub(crate) struct Now {
 #[derive(Debug, Default)]
 pub(crate) struct Tracker {
     lead: String,
+    /// A turn began and its end has not come. The agent says it is idle a moment
+    /// before the turn's end arrives, and a rest reported in between would be
+    /// taken for the outcome.
+    open: bool,
     ended: Option<StopReason>,
     sent: Option<ProgramStatus>,
 }
 
 impl Tracker {
     pub fn turn_started(&mut self) {
+        self.open = true;
         self.ended = None;
     }
 
     pub fn turn_ended(&mut self, reason: StopReason) {
+        self.open = false;
         self.ended = Some(reason);
     }
 
@@ -105,6 +111,7 @@ impl Tracker {
     pub fn update(&mut self, lead: &str, now: Now) -> Option<ProgramStatus> {
         if self.lead != lead {
             self.lead = lead.to_string();
+            self.open = false;
             self.ended = None;
         }
         // Something newer than the last turn: its end is old news, not to be
@@ -114,7 +121,7 @@ impl Tracker {
         }
         let status = match (now.waiting, self.ended) {
             (Some(need), _) => ProgramStatus::Blocked(need),
-            _ if now.working => ProgramStatus::Working,
+            _ if now.working || self.open => ProgramStatus::Working,
             (_, Some(StopReason::Stopped)) if now.queued => ProgramStatus::Working,
             // A stop the person asked for is not a result to come and look at.
             (_, None | Some(StopReason::Cancelled)) => ProgramStatus::Idle,
@@ -193,6 +200,17 @@ mod tests {
             assert_eq!(t.update("s", rest()), Some(status), "{reason:?}");
             assert_eq!(t.update("s", rest()), None);
         }
+    }
+
+    #[test]
+    fn an_idle_agent_whose_turn_has_not_ended_is_still_working() {
+        let mut t = Tracker::default();
+        t.update("s", rest());
+        t.turn_started();
+        assert_eq!(t.update("s", WORKING), Some(ProgramStatus::Working));
+        assert_eq!(t.update("s", rest()), None);
+        t.turn_ended(StopReason::Stopped);
+        assert_eq!(t.update("s", rest()), Some(ProgramStatus::Done));
     }
 
     #[test]

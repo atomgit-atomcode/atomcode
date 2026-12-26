@@ -5236,7 +5236,7 @@ impl Tui {
         let goal_on = goal.is_some() && !goal_paused;
         let on_lead = m.viewing == m.lead;
         let busy = if on_lead {
-            m.turn_in_flight()
+            m.turn_in_flight() || m.turn_open
         } else {
             matches!(
                 self.client.status_of(&m.lead),
