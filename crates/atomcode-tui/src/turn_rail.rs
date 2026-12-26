@@ -231,7 +231,9 @@ pub(crate) fn preview(
         .unwrap_or_default();
 
     let ground = bg(Role::PanelBg);
-    let edge = ground.under(fg(Role::Accent));
+    // Grey, like the resting ticks: the box only has to be told from the page, and
+    // the accent is left to the prompt it is about. `Role::Border` is a hue.
+    let edge = ground.under(fg(Role::Muted));
     let rule =
         |left: char, right: char| Line::styled(format!("{left}{}{right}", "─".repeat(inner)), edge);
     let boxed = |spans: Vec<Span>| {

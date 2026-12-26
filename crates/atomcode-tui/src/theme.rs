@@ -1484,6 +1484,31 @@ mod tests {
     }
 
     #[test]
+    fn a_grey_line_on_a_panel_still_shows() {
+        // The prompt preview is boxed in `Muted`, which is balanced against the
+        // screen and not the panel, so it loses some contrast there. 3:1 is what
+        // `floor` asks of a line.
+        for colors in [Colors::Ansi16, Colors::Ansi256, Colors::True] {
+            for bg in [
+                (0, 0, 0),
+                (0x1e, 0x1e, 0x1e),
+                (255, 255, 255),
+                (0xfd, 0xf6, 0xe3),
+            ] {
+                let caps = Caps {
+                    colors,
+                    ..caps_on(bg)
+                };
+                let line = seen(Role::Muted, caps).unwrap();
+                let panel = seen(Role::PanelBg, caps).unwrap();
+                let ratio = contrast(line, panel);
+                println!("{colors:?} {bg:?} {line:?} on {panel:?} {ratio:.2}");
+                assert!(ratio >= 3.0, "{colors:?} over {bg:?} is {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
     fn a_raised_panel_is_visible_without_truecolor_too() {
         // The Windows case, and every other terminal that will not report
         // itself: nothing measured and no truecolor, so `exact` has only the
