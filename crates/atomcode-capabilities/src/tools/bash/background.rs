@@ -1423,7 +1423,32 @@ impl Tool for BashStartTool {
 #[derive(Default)]
 pub struct BashPollTool;
 
+// Observation follows the execution future, never a process-wide job lookup.
+// Concurrent calls are correlated by the source id installed by the dispatcher.
+tokio::task_local! {
+    static LIVE_POLLS: std::cell::RefCell<std::collections::HashSet<String>>;
+}
+
 impl BashPollTool {
+    /// Observe live polls for one call or batch. Dropping the future also
+    /// drops its observations. Nested observers are independent.
+    pub async fn observe_pending<T>(
+        work: impl std::future::Future<Output = T>,
+    ) -> (T, std::collections::HashSet<String>) {
+        LIVE_POLLS
+            .scope(Default::default(), async {
+                let result = work.await;
+                (result, LIVE_POLLS.with(|ids| ids.take()))
+            })
+            .await
+    }
+
+    /// Report that a poll still had an active writer at the time of the read.
+    /// A single-call observer forwards this to its enclosing batch on success.
+    pub fn report_pending(call_id: &str) {
+        let _ = LIVE_POLLS.try_with(|ids| ids.borrow_mut().insert(call_id.to_owned()));
+    }
+
     /// Exact prefix for an over-limit wait, including its trailing newline.
     /// The TUI uses the same text to distinguish an idle poll from job output.
     pub fn wait_clamp_notice(requested_wait: u64) -> Option<String> {
@@ -1561,6 +1586,11 @@ async fn execute_poll(
             body.push_str(&r.text);
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
+            }
+            if r.left_running || matches!(r.status, Status::Running) {
+                if let Some(id) = ctx.progress.source_id() {
+                    BashPollTool::report_pending(id);
+                }
             }
             let status = poll_status_line(&r);
             body.push_str(&status);
@@ -1749,7 +1779,10 @@ mod tests {
         tx.send(Chunk::Stdout(bytes)).unwrap();
         tokio::task::yield_now().await;
         let args = json!({"job_id":id,"wait_ms":0,"output_tail_lines":2}).to_string();
-        let result = tool.execute(&args, &ctx(Path::new("."))).await;
+        let mut context = ctx(Path::new("."));
+        context.progress = context.progress.for_call("poll-1");
+        let (result, pending) = BashPollTool::observe_pending(tool.execute(&args, &context)).await;
+        assert!(pending.contains("poll-1"));
         assert!(
             result.content.starts_with("[earlier output dropped"),
             "{}",

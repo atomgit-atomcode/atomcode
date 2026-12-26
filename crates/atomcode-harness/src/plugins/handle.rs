@@ -1103,23 +1103,12 @@ impl UserQuestions for Asker {
         call_id: Option<&str>,
     ) -> crate::seams::QuestionReply {
         use crate::seams::QuestionReply;
-        let request = UserInputRequest {
-            // Who is asking belongs in the header, where a driver draws it
-            // without having to parse the sentence for a name.
-            header: match &question.asker {
-                Some(who) => format!("Question · {who}"),
-                None => "Question".into(),
-            },
-            question: question.prompt.clone(),
-            mode: if question.options.is_empty() {
-                UserInputMode::Text
-            } else {
-                UserInputMode::Single
-            },
-            // `label` carries the value, because that is what comes back and
-            // what the caller compares against; the wording rides along as the
-            // description, for a driver with nothing better to show.
-            options: question
+        // Drivers return the label, so put the stable value there and
+        // keep the human-readable wording in the description.
+        let mut payload = build_question_payload(
+            question.asker.as_deref(),
+            &question.prompt,
+            question
                 .options
                 .iter()
                 .map(|answer| UserInputOption {
@@ -1127,9 +1116,7 @@ impl UserQuestions for Asker {
                     description: Some(answer.label.clone()),
                 })
                 .collect(),
-            custom: true,
-        };
-        let mut payload = serde_json::to_value(&request).unwrap_or(Value::Null);
+        );
         if let Some(call_id) = call_id {
             if let Some(object) = payload.as_object_mut() {
                 object.insert("question_call_id".into(), Value::String(call_id.into()));
@@ -2620,16 +2607,67 @@ pub fn replay(events: &[SessionEvent], ctx_window: u32) -> Vec<AgentEvent> {
 /// Ask a driver a question through a handle's protocol, for a caller that has
 /// the handle rather than the context.
 pub fn question_payload(question: &str, options: &[String]) -> Value {
-    json!({
-        "header": "Question",
-        "question": question,
-        "mode": if options.is_empty() { "text" } else { "single" },
-        "options": options
+    build_question_payload(
+        None,
+        question,
+        options
             .iter()
-            .map(|label| json!({ "label": label }))
-            .collect::<Vec<_>>(),
-        "custom": true,
+            .map(|label| UserInputOption {
+                label: label.clone(),
+                description: None,
+            })
+            .collect(),
+    )
+}
+
+fn build_question_payload(
+    asker: Option<&str>,
+    question: &str,
+    options: Vec<UserInputOption>,
+) -> Value {
+    json!(UserInputRequest {
+        header: match asker {
+            Some(who) => format!("Question · {who}"),
+            None => "Question".into(),
+        },
+        question: question.into(),
+        mode: if options.is_empty() {
+            UserInputMode::Text
+        } else {
+            UserInputMode::Single
+        },
+        options,
+        custom: true,
     })
+}
+
+#[test]
+fn question_payload_keeps_wire_modes_and_return_values() {
+    assert_eq!(
+        question_payload("why?", &[]),
+        json!({
+            "header":"Question","question":"why?","mode":"text","options":[],"custom":true
+        })
+    );
+    assert_eq!(
+        question_payload("pick", &["yes".into()]),
+        json!({
+            "header":"Question","question":"pick","mode":"single","options":[{"label":"yes"}],"custom":true
+        })
+    );
+    let named = build_question_payload(
+        Some("reviewer"),
+        "pick",
+        vec![UserInputOption {
+            label: "yes".into(),
+            description: Some("Approve".into()),
+        }],
+    );
+    assert_eq!(named["header"], "Question · reviewer");
+    assert_eq!(
+        named["options"],
+        json!([{"label":"yes","description":"Approve"}])
+    );
 }
 
 #[cfg(test)]
