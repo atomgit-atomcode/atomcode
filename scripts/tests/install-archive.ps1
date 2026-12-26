@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $Source = Get-Content (Join-Path $Root 'scripts/install.ps1') -Raw
-$Start = $Source.IndexOf("# Try the release's ")
+$Start = $Source.IndexOf('# The sha256 the release publishes for this asset')
 $Download = [scriptblock]::Create($Source.Substring($Start, $Source.IndexOf('# Sanity check: must not be an HTML page') - $Start))
 $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 $OriginalTemp = $env:TEMP
@@ -23,6 +23,7 @@ function Invoke-WebRequest {
     if (-not $Served) { throw 'mock 404' }
     Copy-Item $Served $OutFile -Force
 }
+function Start-Sleep { }
 function New-Archive($Name, $Text) {
     $Dir = Join-Path $Sandbox ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $Dir | Out-Null
@@ -60,6 +61,8 @@ try {
         $TmpFile = Join-Path $env:TEMP 'atomcode-download.exe'
         & $Download
         if (($script:Requests -join ',') -ne $Case.Requests) { throw "$($Case.Name): requested $($script:Requests -join ',')" }
+        # A manifest nobody could read is not a release without one.
+        if ([bool]$script:DigestUnknown -ne (-not $Case.Digest)) { throw "$($Case.Name): unread manifest not reported" }
         if ([IO.File]::ReadAllText($TmpFile) -ne 'the binary') { throw "$($Case.Name): wrong file" }
         Remove-Item $TmpFile
         if (@(Get-ChildItem $env:TEMP).Count -ne 0) { throw "$($Case.Name): left files behind" }

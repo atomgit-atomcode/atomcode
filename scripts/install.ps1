@@ -132,15 +132,29 @@ $Dest = Join-Path $Prefix "atomcode.exe"
 $TmpFile = Join-Path $env:TEMP "atomcode-download.exe"
 
 # The sha256 the release publishes for this asset, or $null when no manifest has one.
+# A manifest that could not be fetched is not one without a digest: it is asked for
+# again, and what it would have said is reported in $script:DigestUnknown.
+$script:DigestUnknown = $null
 function Get-PublishedDigest {
     foreach ($ManifestUrl in @("$RepoBase/$Version/latest.json", $RepoLatestManifest)) {
-        try {
-            $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
-            if ($Published.version -eq $Version) {
-                $Digest = $Published.binaries."windows-$ArchTag".sha256
-                if ($Digest) { return $Digest }
+        foreach ($Attempt in 1..3) {
+            try {
+                $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
+                if ($Published.version -eq $Version) {
+                    $Digest = $Published.binaries."windows-$ArchTag".sha256
+                    if ($Digest) {
+                        $script:DigestUnknown = $null
+                        return $Digest
+                    }
+                }
+                break
+            } catch {
+                $Status = $_.Exception.Response.StatusCode
+                if ($Status -and [int]$Status -eq 404) { break }
+                if ($Attempt -eq 3) { $script:DigestUnknown = "$ManifestUrl ($($_.Exception.Message))" }
+                else { Start-Sleep -Seconds $Attempt }
             }
-        } catch { }
+        }
     }
     return $null
 }
@@ -214,6 +228,11 @@ if ($PublishedDigest) {
         Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
         exit 1
     }
+} elseif ($script:DigestUnknown) {
+    Write-Host "Error: could not fetch the published sha256 of ${Version}: $script:DigestUnknown" -ForegroundColor Red
+    Write-Host "       The download cannot be verified; refusing to install. Try again in a moment." -ForegroundColor Red
+    Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
+    exit 1
 } else {
     Write-Warning "No published sha256 for $Version; the download could not be verified."
 }
