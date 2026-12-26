@@ -156,9 +156,29 @@ impl Default for RetryPolicy {
 }
 
 /// Transient server-side statuses worth retrying. Includes `529 Overloaded`
-/// (Anthropic-style; some OpenAI-compatible gateways pass it through).
+/// (Anthropic-style; some OpenAI-compatible gateways pass it through), and `520–524`,
+/// Cloudflare's ways to say it could not reach the server behind it.
 pub(crate) fn is_retryable_status(code: u16) -> bool {
-    matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+    matches!(
+        code,
+        408 | 425 | 429 | 500 | 502 | 503 | 504 | 520..=524 | 529
+    )
+}
+
+/// A body that ended cleanly before the provider said the reply was finished: a proxy
+/// or a restarting server closed it. What arrived is real, and no more than a part;
+/// passed off as the whole, half an answer ends the turn as if it were done.
+pub(crate) fn ended_unfinished(missing: &str) -> atomcode_kernel::stream::ProviderError {
+    tracing::warn!(
+        error_origin = "missing_stream_terminal",
+        "provider stream diagnostic"
+    );
+    atomcode_kernel::stream::ProviderError {
+        message: format!("模型响应流在完成前结束（缺少 {missing}），已保留收到的内容。"),
+        code: Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE.into()),
+        retryable: false,
+        ..Default::default()
+    }
 }
 
 /// Whether a transient status should be retried inside the provider's OPEN loop.

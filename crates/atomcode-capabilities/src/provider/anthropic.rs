@@ -1195,6 +1195,19 @@ fn error_type(err: &serde_json::Value) -> Option<String> {
         .map(String::from)
 }
 
+/// The status the API answers with when the same error comes before the stream opens.
+/// Inside one there is only the name, and without its status an overload ended the
+/// turn that a moment earlier would have been retried.
+fn error_type_status(error_type: &str) -> Option<u16> {
+    Some(match error_type {
+        "rate_limit_error" => 429,
+        "api_error" => 500,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // SSE decoding (unit-testable, no network)
 // ---------------------------------------------------------------------------
@@ -1418,7 +1431,9 @@ impl AnthropicSseDecoder {
         self.seen_stop
     }
 
-    /// Stream ended WITHOUT a `message_stop`: flush a final usage (if any) + `Done`.
+    /// Stream ended WITHOUT a `message_stop`. After a `stop_reason` the reply is whole;
+    /// a stream that opened nothing is an empty reply, which has its own recovery.
+    /// Anything else was cut: a half-said answer, or a tool call without its end.
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if self.done {
@@ -1429,10 +1444,14 @@ impl AnthropicSseDecoder {
         if self.has_usage() {
             out.push(StreamEvent::Usage(self.usage()));
         }
-        out.push(StreamEvent::Done {
-            truncated: self.truncated,
-        });
         self.done = true;
+        out.push(if self.seen_stop || self.blocks.is_empty() {
+            StreamEvent::Done {
+                truncated: self.truncated,
+            }
+        } else {
+            StreamEvent::Error(retry::ended_unfinished("message_stop"))
+        });
         out
     }
 
@@ -1723,11 +1742,13 @@ impl AnthropicSseDecoder {
                 let detail = err
                     .map(parse_error_obj)
                     .unwrap_or_else(|| "unknown error".to_string());
+                let code = err.and_then(error_type);
+                let http_status = code.as_deref().and_then(error_type_status);
                 out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
+                    retryable: http_status.is_some_and(retry::is_retryable_status),
                     message: format!("provider error: {detail}"),
-                    http_status: None,
-                    code: err.and_then(error_type),
+                    http_status,
+                    code,
                     retry_after_secs: None, // mid-stream error: no response headers
                 }));
                 self.done = true;
@@ -3191,7 +3212,21 @@ mod tests {
         assert!(e.message.contains("overloaded_error"));
         assert!(e.message.contains("overloaded"));
         assert_eq!(e.code.as_deref(), Some("overloaded_error"));
-        assert!(!e.retryable, "mid-stream errors are non-retryable");
+        assert_eq!((e.http_status, e.retryable), (Some(529), true));
+
+        // What asking again cannot change stays as it is.
+        let mut d = AnthropicSseDecoder::new();
+        let ev = d.feed(
+            line(
+                "error",
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"no"}}),
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(
+            ev.last(),
+            Some(StreamEvent::Error(e)) if !e.retryable && e.http_status.is_none()
+        ));
     }
 
     #[test]
@@ -3280,13 +3315,35 @@ mod tests {
     }
 
     #[test]
-    fn sse_finish_without_message_stop_flushes_done() {
+    fn a_reply_cut_before_its_stop_reason_is_not_a_finished_one() {
         let mut d = AnthropicSseDecoder::new();
         let mut ev = d.feed(line("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})).as_bytes());
         ev.extend(d.feed(line("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}})).as_bytes()));
-        // stream EOF without message_stop → finish() flushes a Done.
         ev.extend(d.finish());
-        assert!(matches!(ev.last().unwrap(), StreamEvent::Done { .. }));
+        assert!(
+            matches!(
+                ev.last(),
+                Some(StreamEvent::Error(e))
+                    if e.code.as_deref()
+                        == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+            ),
+            "{ev:?}"
+        );
+        assert!(!ev.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+
+        // Said to be complete, or nothing at all: a missing `message_stop` is no loss.
+        let mut d = AnthropicSseDecoder::new();
+        d.feed(line("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})).as_bytes());
+        d.feed(
+            line(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(d.finish().last(), Some(StreamEvent::Done { .. })));
+        let mut d = AnthropicSseDecoder::new();
+        assert!(matches!(d.finish().last(), Some(StreamEvent::Done { .. })));
     }
 
     // ---- line cap (untrusted provider input) ----

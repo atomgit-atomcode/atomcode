@@ -237,6 +237,7 @@ impl LlmProvider for OllamaProvider {
             &session_id,
             &policy,
             rate_limit_retry_owner,
+            first_token,
         )
         .await?;
 
@@ -296,7 +297,7 @@ impl LlmProvider for OllamaProvider {
                                 // Brief, esc-interruptible backoff before reopening so an
                                 // immediate retry does not slam a gateway resetting under load.
                                 tokio::time::sleep(retry::compute_backoff(stream_attempt, &policy)).await;
-                                if let Ok(fresh) = open_stream(&client, &url, &body, &api_key, &headers, &session_id, &policy, rate_limit_retry_owner).await {
+                                if let Ok(fresh) = open_stream(&client, &url, &body, &api_key, &headers, &session_id, &policy, rate_limit_retry_owner, first_token).await {
                                     stream_attempt += 1;
                                     resp = fresh;
                                     continue 'reopen;
@@ -364,6 +365,7 @@ async fn open_stream(
     session_id: &str,
     policy: &RetryPolicy,
     rate_limit_retry_owner: atomcode_kernel::provider::RateLimitRetryOwner,
+    first_token: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
     loop {
@@ -377,7 +379,21 @@ async fn open_stream(
             req = req.header("x-atomcode-session-id", session_id);
         }
         req = super::apply_account_headers(req, headers)?;
-        match req.send().await {
+        // The headers come with the first token, so loading a model counts as prefill
+        // and has its time; a server that never answers was waited on for good. Not
+        // sent again from here: that would start the loading over.
+        let Ok(sent) = tokio::time::timeout(first_token, req.send()).await else {
+            return Err(ProviderError {
+                retryable: true,
+                message: format!(
+                    "open failed: 等待模型服务响应头超过 {}",
+                    retry::format_wait(first_token)
+                ),
+                code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
+                ..Default::default()
+            });
+        };
+        match sent {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if !resp.status().is_success() {
@@ -615,6 +631,8 @@ struct OllamaNdjsonDecoder {
     tool_index: u32,
     truncated: bool,
     done: bool,
+    /// Whether any line carried a `message`.
+    saw_reply: bool,
     /// A model served here without think-parsing writes its reasoning into
     /// `content` as `<think>…</think>` — Ollama's own `thinking` field below is
     /// the parsed path, and this is the unparsed one. Per decoder, so an
@@ -632,6 +650,7 @@ impl OllamaNdjsonDecoder {
             tool_index: 0,
             truncated: false,
             done: false,
+            saw_reply: false,
             think: super::reasoning::InlineThink::new(),
             max_line_bytes: MAX_LINE_BYTES,
         }
@@ -728,15 +747,20 @@ impl OllamaNdjsonDecoder {
         self
     }
 
-    /// Stream EOF: if a final `done:true` line was never seen, flush a `Done`.
+    /// Stream EOF. Without a final `done:true` line whatever came is a part of the
+    /// reply; a stream that carried nothing is an empty one, which has its own recovery.
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if !self.done {
             // `feed` keeps the tail at or below `max_line_bytes`, and a tail
             // above it was refused there, so there is nothing to reject here.
             out.extend(self.held_back());
-            out.push(StreamEvent::Done {
-                truncated: self.truncated,
+            out.push(if self.saw_reply {
+                StreamEvent::Error(retry::ended_unfinished("done"))
+            } else {
+                StreamEvent::Done {
+                    truncated: self.truncated,
+                }
             });
             self.done = true;
         }
@@ -778,6 +802,7 @@ impl OllamaNdjsonDecoder {
             return;
         }
         if let Some(msg) = v.get("message") {
+            self.saw_reply = true;
             if let Some(c) = msg.get("content").and_then(|c| c.as_str()) {
                 if !c.is_empty() {
                     let split = self.think.feed(c);
@@ -1356,13 +1381,24 @@ mod tests {
     }
 
     #[test]
-    fn ndjson_finish_without_done_flushes() {
+    fn a_reply_cut_before_done_is_not_a_finished_one() {
         let mut d = OllamaNdjsonDecoder::new();
         let mut ev = d.feed(
             nd(json!({"message":{"role":"assistant","content":"x"},"done":false})).as_bytes(),
         );
         ev.extend(d.finish());
-        assert!(matches!(ev.last().unwrap(), StreamEvent::Done { .. }));
+        // Text came and `done` did not: a part of the reply, not the whole.
+        assert!(
+            matches!(
+                ev.last(),
+                Some(StreamEvent::Error(e))
+                    if e.code.as_deref()
+                        == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+            ),
+            "{ev:?}"
+        );
+        let mut d = OllamaNdjsonDecoder::new();
+        assert!(matches!(d.finish().last(), Some(StreamEvent::Done { .. })));
     }
 
     // ---- mid-stream re-open (v1 parity) ----
@@ -1564,6 +1600,27 @@ mod tests {
             drop(s);
         });
         (captured, handle)
+    }
+
+    /// The server takes the request and says nothing, not even headers.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = OllamaConfig::new(format!("http://{}", listener.local_addr().unwrap()), "m");
+        cfg.first_token_timeout = Duration::from_millis(50);
+        let provider = OllamaProvider::new(cfg).unwrap();
+        let opened = tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.chat_stream(&[Message::user("hi")], &[], &ChatOptions::default()),
+        )
+        .await
+        .expect("the wait ends by itself");
+        let error = opened.err().expect("nothing was answered");
+        assert_eq!(
+            error.code.as_deref(),
+            Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE)
+        );
+        assert!(error.retryable);
     }
 
     #[tokio::test]

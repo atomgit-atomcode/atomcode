@@ -355,6 +355,8 @@ struct ResponsesSseDecoder {
     tool_calls: Vec<(String, String, String)>,
     truncated: bool,
     done: bool,
+    /// Whether the stream carried any event at all.
+    saw_event: bool,
     response_id_seen: bool,
     response_model_seen: bool,
     /// Largest one line (or its unterminated tail) may grow before the decoder
@@ -377,6 +379,7 @@ impl ResponsesSseDecoder {
             tool_calls: Vec::new(),
             truncated: false,
             done: false,
+            saw_event: false,
             response_id_seen: false,
             response_model_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
@@ -558,11 +561,16 @@ impl ResponsesSseDecoder {
         }
         // `feed` keeps the tail at or below `max_line_bytes`, and a tail above
         // it was refused there, so there is nothing left to reject here.
-        out.extend(self.flush_tool_calls());
-        out.push(StreamEvent::Done {
-            truncated: true, // never saw response.completed ⇒ cut short
-        });
         self.done = true;
+        out.push(if self.saw_event {
+            // The calls held back go with it: their arguments may be half of what
+            // the model was writing.
+            self.tool_calls.clear();
+            StreamEvent::Error(retry::ended_unfinished("response.completed"))
+        } else {
+            // Nothing at all is an empty reply, which has its own recovery.
+            StreamEvent::Done { truncated: false }
+        });
         out
     }
 
@@ -610,6 +618,7 @@ impl ResponsesSseDecoder {
                 return;
             }
         };
+        self.saw_event = true;
         self.process_event(&event, &payload, out);
     }
 
@@ -622,14 +631,16 @@ impl ResponsesSseDecoder {
             // an upstream 429 as `{"error":{"code":429}}`) so the kernel's rate-limit path
             // can act, and read the code from `code` OR `type`. `parse_error_obj` reads the
             // Value directly (no serialize→re-parse round-trip).
+            let http_status = super::openai_compat::inband_error_http_status(err)
+                .or_else(|| named_status(super::openai_compat::error_code(err).as_deref()));
             out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
+                retryable: http_status.is_some_and(retry::is_retryable_status),
                 message: {
                     let detail = super::openai_compat::parse_error_obj(err);
                     super::content_blocked(&detail)
                         .unwrap_or_else(|| format!("provider error: {detail}"))
                 },
-                http_status: super::openai_compat::inband_error_http_status(err),
+                http_status,
                 code: super::openai_compat::error_code(err),
                 retry_after_secs: None,
             }));
@@ -812,7 +823,16 @@ impl ResponsesSseDecoder {
                     }
                 }
             }
-            "response.completed" => {
+            // `incomplete` is a reply that ran into its length limit: the text and the
+            // usage are real, and the loop knows how to go on from there. Blocked
+            // content is the one kind that asking again does not change.
+            "response.completed" | "response.incomplete"
+                if payload
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(|v| v.as_str())
+                    != Some("content_filter") =>
+            {
+                self.truncated |= event == "response.incomplete";
                 // Usage arrives only on this terminal event, so it stays local:
                 // no other path can hold a usage value to report.
                 let mut usage = None;
@@ -835,17 +855,38 @@ impl ResponsesSseDecoder {
                 });
                 self.done = true;
             }
-            "response.failed" | "response.incomplete" => {
-                // Terminal but not `completed`: treat as a mid-stream failure with
-                // the response status as detail.
+            "response.failed" | "response.incomplete" | "response.completed" => {
+                // What went wrong is in `response.error`, or for a blocked reply in
+                // the reason; the status alone told the person nothing.
                 let status = payload
                     .pointer("/response/status")
                     .and_then(|v| v.as_str())
                     .unwrap_or(event);
+                let err = payload.pointer("/response/error").filter(|e| !e.is_null());
+                let reason = payload
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(|v| v.as_str());
+                let code = err
+                    .and_then(super::openai_compat::error_code)
+                    .or_else(|| reason.map(str::to_string));
+                let http_status = named_status(code.as_deref());
+                let detail = err
+                    .map(super::openai_compat::parse_error_obj)
+                    .or_else(|| reason.map(str::to_string));
+                let mut message = format!("responses stream ended with status `{status}`");
+                if let Some(detail) = detail {
+                    message = super::content_blocked(&detail)
+                        .unwrap_or_else(|| format!("{message}: {detail}"));
+                }
+                if let Some(usage) = payload.pointer("/response/usage").filter(|u| !u.is_null()) {
+                    out.push(StreamEvent::Usage(map_responses_usage(usage)));
+                }
                 out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
-                    message: format!("responses stream ended with status `{status}`"),
-                    ..Default::default()
+                    retryable: http_status.is_some_and(retry::is_retryable_status),
+                    message,
+                    http_status,
+                    code,
+                    retry_after_secs: None,
                 }));
                 self.done = true;
             }
@@ -855,6 +896,17 @@ impl ResponsesSseDecoder {
             _ => {}
         }
     }
+}
+
+/// The status that goes with an error the Responses API names inside a stream, for the
+/// ones that pass: without it an overload ended the turn.
+fn named_status(code: Option<&str>) -> Option<u16> {
+    Some(match code? {
+        "rate_limit_exceeded" => 429,
+        "server_error" => 500,
+        "server_is_overloaded" | "overloaded" | "slow_down" => 503,
+        _ => return None,
+    })
 }
 
 /// Map a Responses `usage` object onto the kernel `TokenUsage`.
@@ -1559,18 +1611,81 @@ mod tests {
     }
 
     #[test]
-    fn eof_without_completed_is_truncated() {
+    fn eof_without_completed_is_an_interrupted_reply() {
         let mut dec = ResponsesSseDecoder::new();
         let mut evs = feed_all(
             &mut dec,
             "event: response.output_text.delta\n\
-             data: {\"delta\":\"par\"}\n\n",
+             data: {\"delta\":\"par\"}\n\n\
+             event: response.output_item.added\n\
+             data: {\"item\":{\"id\":\"i\",\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\"}}\n\n\
+             event: response.function_call_arguments.delta\n\
+             data: {\"item_id\":\"i\",\"delta\":\"{\\\"command\\\":\\\"rm -rf bu\"}\n\n",
         );
         evs.extend(dec.finish());
+        assert!(
+            matches!(
+                evs.last(),
+                Some(StreamEvent::Error(e))
+                    if e.code.as_deref()
+                        == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+            ),
+            "{evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, StreamEvent::ToolCall(_))),
+            "half a command is no command: {evs:?}"
+        );
+        assert!(matches!(
+            ResponsesSseDecoder::new().finish().last(),
+            Some(StreamEvent::Done { truncated: false })
+        ));
+    }
+
+    /// The length limit is not a failure: what came is kept, the usage is counted, and
+    /// the loop goes on from there. A failure says why, and one that passes is retried.
+    #[test]
+    fn the_other_two_endings_say_what_they_are() {
+        let mut dec = ResponsesSseDecoder::new();
+        let evs = feed_all(
+            &mut dec,
+            "event: response.incomplete\n\
+             data: {\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":7}}}\n\n",
+        );
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Usage(u) if u.prompt == 5)));
         assert!(matches!(
             evs.last(),
             Some(StreamEvent::Done { truncated: true })
         ));
+
+        for (body, status, retryable, says) in [
+            (
+                r#"{"response":{"status":"failed","error":{"code":"server_error","message":"try later"}}}"#,
+                Some(500),
+                true,
+                "try later",
+            ),
+            (
+                r#"{"response":{"status":"failed","error":{"code":"invalid_prompt","message":"not this"}}}"#,
+                None,
+                false,
+                "not this",
+            ),
+        ] {
+            let mut dec = ResponsesSseDecoder::new();
+            let evs = feed_all(
+                &mut dec,
+                &format!("event: response.failed\ndata: {body}\n\n"),
+            );
+            assert!(
+                matches!(evs.last(), Some(StreamEvent::Error(e))
+                    if e.http_status == status && e.retryable == retryable
+                        && e.message.contains(says)),
+                "{evs:?}"
+            );
+        }
     }
 
     #[test]
@@ -1755,7 +1870,9 @@ mod tests {
             "event: response.function_call_arguments.delta\n\
              data: {\"output_index\":0,\"delta\":\"{\\\"a\\\":1}\"}\n\n\
              event: response.output_item.done\n\
-             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"f\"}}\n\n",
+             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"f\"}}\n\n\
+             event: response.completed\n\
+             data: {\"response\":{}}\n\n",
         );
         evs.extend(dec.finish());
         let tc = evs.iter().find_map(|e| match e {

@@ -116,7 +116,7 @@ pub struct ProviderError {
 /// request. Relayed inside an open stream, it interrupts the reply the way a
 /// dropped connection does: what already arrived is real and can be continued.
 pub fn is_server_failure_status(status: Option<u16>) -> bool {
-    matches!(status, Some(500 | 502 | 503 | 504 | 529))
+    matches!(status, Some(500 | 502 | 503 | 504 | 520..=524 | 529))
 }
 
 impl ProviderError {
@@ -144,23 +144,30 @@ impl ProviderError {
         // 1. Structured code (most reliable) — OpenAI + compatibles.
         if let Some(code) = &self.code {
             let c = code.to_ascii_lowercase();
-            if c == "context_length_exceeded" || c == "string_above_max_length" {
+            if matches!(
+                c.as_str(),
+                "context_length_exceeded" | "string_above_max_length" | "exceed_context_size_error" // llama.cpp
+            ) {
                 return true;
             }
         }
         // 2. HTTP 400 + message signature (Anthropic "prompt is too long", others).
         if self.http_status == Some(400) {
             let m = self.message.to_ascii_lowercase();
-            const NEEDLES: [&str; 9] = [
+            const NEEDLES: [&str; 13] = [
                 "context length",
                 "context window",
                 "maximum context",
                 "prompt is too long",
                 "reduce the length",
                 "too many tokens",
-                "range of input length",     // Bailian / Tencent gateway
-                "maximum prompt length",     // Anthropic-style variant
-                "too large for model with ", // trailing space: don't match "...without..."
+                "range of input length",      // Bailian / Tencent gateway
+                "maximum prompt length",      // Anthropic-style variant
+                "too large for model with ",  // trailing space: don't match "...without..."
+                "available context size",     // llama.cpp
+                "exceeded model token limit", // Kimi
+                "prompt exceeds max length",  // GLM
+                "exceeds the maximum number of tokens", // Gemini
             ];
             if NEEDLES.iter().any(|n| m.contains(n)) {
                 return true;
@@ -307,6 +314,14 @@ mod overflow_tests {
     #[test]
     fn openai_code_is_overflow() {
         assert!(err(Some(400), Some("context_length_exceeded"), "...").is_context_overflow());
+        for said in [
+            "the request exceeds the available context size, try increasing it",
+            "Invalid request: Your request exceeded model token limit: 262144",
+            "Prompt exceeds max length",
+            "The input token count (1048577) exceeds the maximum number of tokens allowed (1048576).",
+        ] {
+            assert!(err(Some(400), None, said).is_context_overflow(), "{said}");
+        }
     }
     #[test]
     fn anthropic_message_is_overflow() {

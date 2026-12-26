@@ -2366,7 +2366,10 @@ fn json_error_retry(body: &str) -> (bool, Option<u16>) {
 // SSE decoding (unit-testable, no network)
 // ---------------------------------------------------------------------------
 
-const MAX_TOOL_CALL_DELTAS: usize = 20000;
+/// Fragments one reply's tool calls may come in. A guard against a stream that never
+/// ends, above what a real one needs: a server that sends token by token passes 20,000
+/// with one long file. Its size is limited on its own.
+const MAX_TOOL_CALL_DELTAS: usize = 400_000;
 
 /// Upper bound on a streamed tool-call `index`. The index pads `tool_calls` up to
 /// its value, so an out-of-range one from a buggy/malicious server (e.g.
@@ -2653,20 +2656,12 @@ impl SseDecoder {
             return out;
         }
         self.done = true;
-        tracing::warn!(
-            error_origin = "missing_stream_terminal",
-            "provider stream diagnostic"
-        );
         if let Some(usage) = self.last_usage.take() {
             out.push(StreamEvent::Usage(usage));
         }
-        out.push(StreamEvent::Error(ProviderError {
-            message: "模型响应流在完成前结束（缺少 finish_reason 或 [DONE]），已保留收到的内容。"
-                .into(),
-            code: Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE.into()),
-            retryable: false,
-            ..Default::default()
-        }));
+        out.push(StreamEvent::Error(retry::ended_unfinished(
+            "finish_reason 或 [DONE]",
+        )));
         out
     }
 
@@ -7174,9 +7169,12 @@ mod tests {
     #[test]
     fn tool_fragment_limit_is_enforced_within_one_chunk() {
         let mut decoder = SseDecoder::new();
+        decoder.tool_call_delta_count = MAX_TOOL_CALL_DELTAS - 2;
         let fragment =
             json!({"index": 0, "id": "c1", "function": {"name": "bash", "arguments": " "}});
-        let events = decoder.feed(line(json!({"choices": [{"delta": {"tool_calls": vec![fragment; MAX_TOOL_CALL_DELTAS + 1]}}]})).as_bytes());
+        let events = decoder.feed(
+            line(json!({"choices": [{"delta": {"tool_calls": vec![fragment; 3]}}]})).as_bytes(),
+        );
         assert_eq!(decoder.tool_call_delta_count, MAX_TOOL_CALL_DELTAS);
         assert!(events
             .iter()
@@ -7222,22 +7220,15 @@ mod tests {
     fn sse_degenerate_stream_exceeding_hard_limit() {
         let mut d = SseDecoder::new();
         let mut ev = Vec::new();
-        // Send a tool call delta 20000 times.
-        // On the 20001-th time, it should terminate.
+        // The last fragment the limit allows, then one more.
         let delta_chunk = line(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"w","arguments":"x"}}]}}]}),
         );
         let delta_bytes = delta_chunk.as_bytes();
-        for _ in 0..20000 {
-            ev.extend(d.feed(delta_bytes));
-            if d.done {
-                break;
-            }
-        }
-        // At this point, tool_call_delta_count should be exactly 20000. It hasn't terminated yet.
+        d.tool_call_delta_count = MAX_TOOL_CALL_DELTAS - 1;
+        ev.extend(d.feed(delta_bytes));
         assert!(!d.done);
 
-        // The 20001-st chunk should trigger early termination.
         ev.extend(d.feed(delta_bytes));
         assert!(d.done);
         assert!(matches!(ev.last().unwrap(), StreamEvent::Error(_)));

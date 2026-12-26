@@ -125,7 +125,18 @@ pub(crate) fn transient_provider_failure(
     code: Option<&str>,
     retry_after_secs: Option<u64>,
 ) -> bool {
-    if retryable != Some(true)
+    // A reply that had started is not `retryable` — sending the same request again would
+    // repeat it — but what broke it is still the network, and a new round starts from
+    // what was kept.
+    let broken_off = matches!(
+        code,
+        Some(
+            atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE
+                | atomcode_kernel::stream::STREAM_IDLE_TIMEOUT_CODE
+                | atomcode_kernel::stream::OPEN_TIMEOUT_CODE
+        )
+    );
+    if (retryable != Some(true) && !broken_off)
         || status.is_some_and(|s| {
             !(s == 408 || (s == 429 && retry_after_secs.is_some()) || (500..=599).contains(&s))
         })
@@ -198,6 +209,18 @@ mod tests {
                 Some(true),
                 Some(status),
                 None,
+                None
+            ));
+        }
+        // A reply broken off after it had started.
+        for code in [
+            atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE,
+            atomcode_kernel::stream::STREAM_IDLE_TIMEOUT_CODE,
+        ] {
+            assert!(transient_provider_failure(
+                Some(false),
+                None,
+                Some(code),
                 None
             ));
         }

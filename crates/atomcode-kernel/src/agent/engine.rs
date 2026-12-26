@@ -364,7 +364,7 @@ fn strip_dsml_parameter_fragments(input: &str) -> String {
 fn retry_reason(e: &crate::stream::ProviderError) -> &'static str {
     match e.http_status {
         Some(429) => "请求过于频繁或额度已用尽",
-        Some(500 | 502 | 503 | 504 | 529) => "上游服务暂时不可用",
+        Some(500 | 502 | 503 | 504 | 520..=524 | 529) => "上游服务暂时不可用",
         _ => {
             let m = e.message.to_ascii_lowercase();
             if e.code.as_deref() == Some(crate::stream::OPEN_TIMEOUT_CODE)
