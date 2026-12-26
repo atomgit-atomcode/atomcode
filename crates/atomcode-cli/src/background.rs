@@ -820,6 +820,12 @@ fn review_title(scope: Option<&str>) -> String {
     format!("code-review · {scope}")
 }
 
+/// Why a stored session does not open here: a newer build wrote it.
+fn needs_newer_version(id: &str) -> String {
+    use atomcode_i18n::screen::{t as tr, Msg as SMsg};
+    tr(SMsg::SessionNeedsNewerVersion { id }).into_owned()
+}
+
 /// 一行里放得下的一句:第一行非空的,压掉首尾空白。
 fn one_line(text: &str) -> Option<String> {
     text.lines()
@@ -2014,10 +2020,7 @@ impl Background {
             }
         }
         let _ = self.screen.send(AgentEvent::Error {
-            message: match error {
-                HostError::Failed { message } => message,
-                other => format!("{other:?}"),
-            },
+            message: crate::tui_tools::said(error),
             http_status: None,
             code: None,
             retryable: None,
@@ -2084,7 +2087,7 @@ impl Background {
         let working_dir = match &entry {
             Some(entry) if entry.needs_newer_version => {
                 return Err(HostError::Failed {
-                    message: "Update AtomCode before opening this session.".into(),
+                    message: needs_newer_version(&entry.id),
                 });
             }
             Some(entry) => crate::host::resume_working_dir(entry, here, across_projects || same)?,
@@ -2261,7 +2264,7 @@ impl Background {
             };
             if entry.needs_newer_version {
                 return Err(HostError::Failed {
-                    message: "Update AtomCode before opening this session.".into(),
+                    message: needs_newer_version(&entry.id),
                 });
             }
             working_dir = crate::host::resume_working_dir(entry, working_dir, true)?;

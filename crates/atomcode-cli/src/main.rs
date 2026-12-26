@@ -3719,17 +3719,12 @@ fn acp_session_settings(
             .and_then(|sel| config.provider_config_for_selection(&sel))
             .and_then(|provider| provider.reasoning_effort.clone())
             .unwrap_or_else(|| "off".to_string());
-        let effort_tiers: [(&str, &str); 3] = [
-            ("off", "Off (API default)"),
-            ("high", "High"),
-            ("max", "Max"),
-        ];
         options.push(
             SessionConfigOption::select(
                 atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
                 "Reasoning effort",
                 current_effort,
-                effort_tiers
+                atomcode::acp::options::REASONING_EFFORT_TIERS
                     .into_iter()
                     .map(|(value, name)| {
                         SessionConfigSelectOption::new(value.to_string(), name.to_string())

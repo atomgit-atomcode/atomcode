@@ -1097,7 +1097,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                         .sessions
                         .into_iter()
                         .map(|s| {
-                            let mut info = SessionInfo::new(s.session_id.0.as_ref(), s.cwd);
+                            let mut info =
+                                SessionInfo::new(s.session_id.0.as_ref(), s.cwd).title(s.title);
                             if !s.additional_directories.is_empty() {
                                 info = info.additional_directories(s.additional_directories);
                             }

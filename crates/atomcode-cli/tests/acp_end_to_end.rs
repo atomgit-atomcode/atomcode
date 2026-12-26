@@ -1240,16 +1240,12 @@ async fn session_config_options_mode_and_effort() {
                 "reasoning_effort",
                 "Reasoning effort",
                 "off",
-                [
-                    ("off", "Off (API default)"),
-                    ("high", "High"),
-                    ("max", "Max"),
-                ]
-                .into_iter()
-                .map(|(value, name)| {
-                    SessionConfigSelectOption::new(value.to_string(), name.to_string())
-                })
-                .collect::<Vec<_>>(),
+                atomcode::acp::options::REASONING_EFFORT_TIERS
+                    .into_iter()
+                    .map(|(value, name)| {
+                        SessionConfigSelectOption::new(value.to_string(), name.to_string())
+                    })
+                    .collect::<Vec<_>>(),
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
         ],
@@ -1530,7 +1526,17 @@ async fn slash_commands_and_plan_updates() {
             .block_task()
             .await?;
 
-            // Turn 2: the model script is still intact after two slash turns.
+            // The person's own edits change the list, and are no model call either.
+            for edit in ["/todo add step c", "/todo", "/todo clear"] {
+                conn.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(edit))],
+                ))
+                .block_task()
+                .await?;
+            }
+
+            // Turn 2: the model script is still intact after the slash turns.
             let again = conn
                 .send_request(PromptRequest::new(
                     sid,
@@ -1581,6 +1587,27 @@ async fn slash_commands_and_plan_updates() {
     assert_eq!(entries[0]["status"], "pending");
     assert_eq!(entries[1]["content"], "step b");
     assert_eq!(entries[1]["status"], "in_progress");
+
+    // So did each edit by hand.
+    let plans: Vec<Vec<&str>> = got
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "plan")
+        .map(|u| {
+            let entries = u["entries"].as_array().unwrap();
+            entries
+                .iter()
+                .map(|e| e["content"].as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [
+            vec!["step a", "step b"],
+            vec!["step a", "step b", "step c"],
+            vec![]
+        ]
+    );
 
     // Slash command replies streamed as agent message chunks.
     let texts: Vec<String> = got

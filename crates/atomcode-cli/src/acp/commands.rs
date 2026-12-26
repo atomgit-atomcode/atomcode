@@ -100,7 +100,7 @@ const ACP_COMMANDS: &[AcpCommand] = &[
     },
     AcpCommand {
         name: "effort",
-        desc: "Model reasoning effort control (low / medium / high / xhigh / max / default)",
+        desc: "Model reasoning effort control (off / low / medium / high / xhigh / max)",
     },
     AcpCommand {
         name: "help",
@@ -272,9 +272,12 @@ pub fn parse_catalog_command<'a>(
         Some(i) => (&rest[..i], rest[i..].trim()),
         None => (rest, ""),
     };
-    if ACP_COMMANDS
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(name))
+    // All but `/todo <args>`: this channel shows the list, the session changes it.
+    let shared = name.eq_ignore_ascii_case("todo") && !arg.is_empty();
+    if !shared
+        && ACP_COMMANDS
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(name))
     {
         return None;
     }
@@ -299,7 +302,9 @@ pub async fn execute_slash_command(
         "status" => status_text(sessions, sid).await,
         "usage" | "cost" => usage_text(sessions, sid).await,
         "context" => context_text(sessions, sid).await,
-        "todo" => todo_text(sessions, sid).await,
+        // `add` and `clear` change the list, which is the session's own to do: they go
+        // on to its command of the same name.
+        "todo" if arg.trim().is_empty() => todo_text(sessions, sid).await,
         "undo" => undo_text(sessions, sid, arg).await,
         "compact" => compact_text(sessions, sid).await,
         "diff" => diff_text(sessions, sid, arg).await,
@@ -407,6 +412,22 @@ async fn usage_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
         usage.1,
         usage.0 + usage.1,
     ))
+}
+
+/// The `todowrite` call the session writes for `/todo <args>`, for keeping this
+/// channel's plan in step with it. `None` for what changes nothing.
+pub fn todo_edit(args: &str) -> Option<String> {
+    let args = args.trim();
+    let (verb, rest) = args
+        .split_once(char::is_whitespace)
+        .map_or((args, ""), |(verb, rest)| (verb, rest.trim()));
+    match verb.to_ascii_lowercase().as_str() {
+        "add" if !rest.is_empty() => {
+            Some(serde_json::json!({ "action": "add", "content": rest }).to_string())
+        }
+        "clear" => Some(r#"{"todos":[]}"#.to_string()),
+        _ => None,
+    }
 }
 
 async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {

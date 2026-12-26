@@ -460,6 +460,34 @@ pub mod tui_front {
     }
 
     impl ConfigFile {
+        /// Change the file in place: comments and order stay, the change is made to
+        /// what the file says under the store's lock, and the new text replaces the
+        /// old at once. Written over the old text, a full disk left an empty file
+        /// where the person's accounts had been.
+        fn edit(
+            &self,
+            change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+        ) -> Result<(), String> {
+            use atomcode_config::i18n::{t as pt, Msg as PMsg};
+            let mut refused = None;
+            atomcode_config::store::ConfigStore::new(&self.path)
+                .update_document(|document| {
+                    change(document).map_err(|error| {
+                        refused = Some(error.clone());
+                        anyhow::Error::msg(error)
+                    })
+                })
+                .map(|_| ())
+                .map_err(|error| {
+                    refused.unwrap_or_else(|| {
+                        pt(PMsg::ConfigFileUnreadable {
+                            error: &format!("{error:#}"),
+                        })
+                        .into_owned()
+                    })
+                })
+        }
+
         fn persist_reasoning(
             &self,
             selection: &str,
@@ -545,8 +573,7 @@ pub mod tui_front {
             );
             // As the interactive runtime's is built at start.
             let mut agent = crate::automation_agent_config(&runtime);
-            agent.round_cap_checkpoint = true;
-            agent.background_wakeups = true;
+            crate::interactive_agent(&mut agent);
             Ok(agent)
         }
     }
@@ -620,25 +647,15 @@ pub mod tui_front {
                 .iter()
                 .find(|spec| spec.id == id)
                 .ok_or_else(|| pt(PMsg::NoSuchSettingCli { id }).into_owned())?;
-            let text = std::fs::read_to_string(&self.path).unwrap_or_default();
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    pt(PMsg::ConfigFileUnreadable {
+            self.edit(|document| {
+                spec.patch(document, value).map_err(|e| {
+                    pt(PMsg::SettingValueRejected {
+                        value,
                         error: &e.to_string(),
                     })
                     .into_owned()
-                })?;
-            spec.patch(&mut document, value).map_err(|e| {
-                pt(PMsg::SettingValueRejected {
-                    value,
-                    error: &e.to_string(),
                 })
-                .into_owned()
             })?;
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
             crate::tui_settings::apply_network(&self.path, id)
         }
 
@@ -654,18 +671,13 @@ pub mod tui_front {
                 .iter()
                 .find(|spec| spec.id == id)
                 .ok_or_else(|| pt(PMsg::NoSuchSettingCli { id }).into_owned())?;
-            let Ok(text) = std::fs::read_to_string(&self.path) else {
+            if !self.path.exists() {
                 return Ok(());
-            };
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    pt(PMsg::ConfigFileUnreadable {
-                        error: &e.to_string(),
-                    })
-                    .into_owned()
-                })?;
-            spec.reset(&mut document);
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
+            }
+            self.edit(|document| {
+                spec.reset(document);
+                Ok(())
+            })?;
             crate::tui_settings::apply_network(&self.path, id)
         }
 
@@ -711,21 +723,10 @@ pub mod tui_front {
                 // Runtime-only selection — keep the switch live-only.
                 return Ok(());
             }
-            // Propagate a read error rather than `unwrap_or_default()`: the file
-            // was readable a line ago (the load above), so a failure here is a
-            // real one, and defaulting to "" would parse an empty document and
-            // write it back — wiping every provider, model and setting to leave
-            // a bare `default_model`.
-            let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ConfigFileUnreadable {
-                        error: &e.to_string(),
-                    })
-                    .into_owned()
-                })?;
-            atomcode_config::provider_edit::set_default_model(&mut document, Some(model));
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())
+            self.edit(|document| {
+                atomcode_config::provider_edit::set_default_model(document, Some(model));
+                Ok(())
+            })
         }
 
         /// The configured providers, as choices — id, kind, model.
@@ -1285,6 +1286,15 @@ mod exit_output_tests {
 }
 
 /// Host-owned automation is offered only where a person can approve changes.
+/// What a runtime with a person at its terminal does besides, whenever its
+/// configuration is built: at start, and again for `/model`, a reload or a login.
+/// Set in one place because the ones that were not came back switched off.
+pub fn interactive_agent(agent: &mut atomcode_coding::CodingAgentConfig) {
+    agent.round_cap_checkpoint = true;
+    agent.background_wakeups = true;
+    agent.next_prompt_suggestions = true;
+}
+
 pub fn automation_agent_config(
     cfg: &atomcode_coding::CodingRuntimeConfig,
 ) -> atomcode_coding::CodingAgentConfig {

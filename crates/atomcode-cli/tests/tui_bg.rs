@@ -1040,7 +1040,7 @@ async fn opening_bg_list_paints_the_latest_history_without_intermediate_replay()
     rig.term.type_line("/background");
     rig.until("fresh foreground", |rig| rig.client.root() != target)
         .await;
-    rig.term.type_line("/bg list");
+    // `/background` brings the list up by itself, on the session just moved.
     rig.until_screen(&t(Msg::BgPlaceholder)).await;
     let before = rig.term.frame_count();
     rig.term.press(KeyPress {

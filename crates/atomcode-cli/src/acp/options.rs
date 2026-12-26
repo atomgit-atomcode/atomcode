@@ -217,16 +217,23 @@ pub const MODEL_CONFIG_ID: &str = "model";
 pub const MODE_CONFIG_ID: &str = "mode";
 
 /// The config option id that sets the session's reasoning effort (a `select`
-/// over `off` / `high` / `max`, mirroring the TUI `/effort` command). Handled
+/// over [`REASONING_EFFORT_TIERS`], mirroring the TUI `/effort` command). Handled
 /// by re-resolving the kernel config and reloading the provider.
 pub const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 
-/// Reasoning effort tiers accepted for [`REASONING_EFFORT_CONFIG_ID`]. Values
-/// follow the TUI `/effort` ladder: `off` (no opinion, API default), `high`,
-/// `max`. Like qwen-code, only the value's legality is checked here — whether
+/// Reasoning effort tiers accepted for [`REASONING_EFFORT_CONFIG_ID`], with the name
+/// each is shown by: `off` (no opinion, API default), then every level the
+/// configuration file may already name. Like qwen-code, only the value's legality is checked here — whether
 /// the active provider/model honours it is the adapter's call (it may clamp or
 /// ignore; the kernel `ReasoningEffort` doc says an adapter MAY ignore it).
-pub const REASONING_EFFORT_TIERS: [&str; 3] = ["off", "high", "max"];
+pub const REASONING_EFFORT_TIERS: [(&str, &str); 6] = [
+    ("off", "Off (API default)"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
 
 /// Apply a `session/set_config_option` request to the session's catalog and
 /// kernel state, without touching the wire (the caller sends the
@@ -276,23 +283,19 @@ pub(super) async fn apply_session_config_option(
                     .data("`reasoning_effort` option requires a value id"));
             };
             let effort = value_id.0.as_ref();
-            if !REASONING_EFFORT_TIERS.contains(&effort) {
-                return Err(AcpError::invalid_params().data(format!(
-                    "unknown reasoning effort `{effort}`; choose one of: {}",
-                    REASONING_EFFORT_TIERS.join(", ")
-                )));
-            }
-            // The contract has a knob for exactly this, so the resolver that
-            // used to rebuild a whole configuration for it is not needed: the
-            // three tiers this channel offers are the contract's `None`, `High`
-            // and `Max`.
+            use atomcode_kernel::provider::ReasoningEffort;
             let level = match effort {
                 "off" => None,
-                "high" => Some(atomcode_kernel::provider::ReasoningEffort::High),
-                "max" => Some(atomcode_kernel::provider::ReasoningEffort::Max),
+                "low" => Some(ReasoningEffort::Low),
+                "medium" => Some(ReasoningEffort::Medium),
+                "high" => Some(ReasoningEffort::High),
+                "xhigh" => Some(ReasoningEffort::XHigh),
+                "max" => Some(ReasoningEffort::Max),
                 other => {
-                    return Err(AcpError::invalid_params()
-                        .data(format!("unknown reasoning effort `{other}`")))
+                    return Err(AcpError::invalid_params().data(format!(
+                        "unknown reasoning effort `{other}`; choose one of: {}",
+                        REASONING_EFFORT_TIERS.map(|(tier, _)| tier).join(", ")
+                    )))
                 }
             };
             control
@@ -1005,6 +1008,16 @@ mod tests {
             err_data(&bad_effort).contains("unknown reasoning effort"),
             "{bad_effort:?}"
         );
+    }
+
+    /// What the configuration file may say is what a client can be shown as chosen.
+    #[test]
+    fn every_level_the_configuration_names_can_be_chosen() {
+        for level in atomcode_config::config::REASONING_EFFORT_LEVELS {
+            assert!(REASONING_EFFORT_TIERS
+                .iter()
+                .any(|(tier, _)| *tier == level));
+        }
     }
 
     fn err_data(err: &agent_client_protocol::schema::v1::Error) -> String {
