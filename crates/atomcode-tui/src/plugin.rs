@@ -3267,9 +3267,12 @@ impl UserInterface for Tui {
                 Wake::Event(event) => stale |= self.on_event(event),
                 // The host put another session in place of this one: draw that
                 // one, from its first fact, in a stream of its own.
-                Wake::Host(HostEvent::SessionChanged { session, .. }) => {
+                Wake::Host(HostEvent::SessionChanged { session, previous }) => {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
-                    if session != client.root() {
+                    // The same session named twice was opened again from its
+                    // log: what is drawn may include what was never stored.
+                    let reopened = previous.as_ref() == Some(&session);
+                    if session != client.root() || reopened {
                         self.background_switching.store(0, Ordering::SeqCst);
                         let team_return = self
                             .pending_background_switch

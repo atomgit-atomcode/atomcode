@@ -1629,6 +1629,116 @@ async fn read_up_to(
     Ok(buf)
 }
 
+/// Run a write to its end on the blocking pool. A caller dropped halfway (Esc
+/// during an edit) must not leave the file between its old and new contents.
+async fn run_write<T: Send + 'static>(
+    write: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, FsError> {
+    tokio::task::spawn_blocking(write)
+        .await
+        .map_err(FsError::io)?
+        .map_err(FsError::io)
+}
+
+/// Write `bytes` as the whole contents of `path`, creating it if needed.
+fn write_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read};
+    let regular = match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => return fill_created(&mut file, path, bytes),
+                // Made by someone else since, or a link to a missing file.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => path.is_file(),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if !regular {
+        return std::fs::write(path, bytes);
+    }
+    let (mut file, readable) = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            (std::fs::OpenOptions::new().write(true).open(path)?, false)
+        }
+        Err(error) => return Err(error),
+    };
+    let old_len = file.metadata()?.len();
+    let mut head = Vec::new();
+    if readable {
+        // Only what is about to be overwritten: the file may be far larger.
+        (&mut file)
+            .take(old_len.min(bytes.len() as u64))
+            .read_to_end(&mut head)?;
+    }
+    overwrite(&mut file, old_len, &head, bytes)
+}
+
+/// Fill a file this call created; a partial one is removed again.
+fn fill_created(file: &mut std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Replace a file's contents through `file`, keeping its inode (links, owner,
+/// mode, bind mounts), without emptying it first: a full disk used to leave
+/// neither the old text nor the new. What makes the file longer is written
+/// first, while the old text is untouched; a later failure puts `head`, the old
+/// bytes from the start, back.
+fn overwrite(
+    file: &mut std::fs::File,
+    old_len: u64,
+    head: &[u8],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let common = usize::try_from(old_len).map_or(bytes.len(), |old| old.min(bytes.len()));
+    if common < bytes.len() {
+        let grown = file
+            .seek(SeekFrom::Start(old_len))
+            .and_then(|_| file.write_all(&bytes[common..]));
+        if let Err(error) = grown {
+            let _ = file.set_len(old_len);
+            return Err(error);
+        }
+    }
+    let replaced = file.seek(SeekFrom::Start(0)).and_then(|_| {
+        file.write_all(&bytes[..common])?;
+        if (bytes.len() as u64) < old_len {
+            file.set_len(bytes.len() as u64)?;
+        }
+        Ok(())
+    });
+    let Err(error) = replaced else {
+        return Ok(());
+    };
+    let restored = head.len() >= common
+        && file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&head[..common]))
+            .and_then(|_| file.set_len(old_len))
+            .is_ok();
+    if restored {
+        return Err(error);
+    }
+    Err(std::io::Error::new(
+        error.kind(),
+        format!("{error}; the original contents could not be put back, so the file is damaged"),
+    ))
+}
+
 #[async_trait]
 impl FileSystem for LocalFs {
     fn describe(&self) -> String {
@@ -1744,7 +1854,8 @@ impl FileSystem for LocalFs {
                 .await
                 .map_err(FsError::io)?;
         }
-        tokio::fs::write(&path, bytes).await.map_err(FsError::io)
+        let bytes = bytes.to_vec();
+        run_write(move || write_contents(&path, &bytes)).await
     }
 
     async fn write_text_with_previous(
@@ -1753,8 +1864,6 @@ impl FileSystem for LocalFs {
         content: &str,
         max_previous_bytes: usize,
     ) -> Result<PreviousText, FsError> {
-        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-
         let target = self.resolve_write(path)?;
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent)
@@ -1767,11 +1876,10 @@ impl FileSystem for LocalFs {
             .open(&target)
             .await
         {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())
-                    .await
-                    .map_err(FsError::io)?;
-                file.flush().await.map_err(FsError::io)?;
+            Ok(file) => {
+                let mut file = file.into_std().await;
+                let bytes = content.as_bytes().to_vec();
+                run_write(move || fill_created(&mut file, &target, &bytes)).await?;
                 return Ok(PreviousText::Created);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1798,16 +1906,15 @@ impl FileSystem for LocalFs {
             Some((file, String::from_utf8(before).ok()?))
         }
         .await;
-        if let Some((mut file, before)) = previous {
+        if let Some((file, before)) = previous {
             // Use the same descriptor for the captured bytes and the overwrite.
-            file.seek(std::io::SeekFrom::Start(0))
-                .await
-                .map_err(FsError::io)?;
-            file.set_len(0).await.map_err(FsError::io)?;
-            file.write_all(content.as_bytes())
-                .await
-                .map_err(FsError::io)?;
-            file.flush().await.map_err(FsError::io)?;
+            let mut file = file.into_std().await;
+            let bytes = content.as_bytes().to_vec();
+            let before = run_write(move || {
+                let old_len = before.len() as u64;
+                overwrite(&mut file, old_len, before.as_bytes(), &bytes).map(|()| before)
+            })
+            .await?;
             return Ok(PreviousText::Replaced(before));
         }
         self.write_text(path, content).await?;
@@ -3628,6 +3735,76 @@ mod tests {
         let fs = LocalFs::new(&dir);
         let info = fs.info(Path::new("nope.txt")).await.unwrap();
         assert!(!info.exists);
+    }
+
+    /// The size limit stands in for a full disk: the write fails partway.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_runs_out_of_room_leaves_the_old_contents() {
+        const DIR: &str = "ATOMCODE_TEST_NO_ROOM_DIR";
+        let old = "old\n".repeat(75);
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            let new = "new\n".repeat(5000);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let fs = LocalFs::unfenced();
+                let file = dir.join("f.txt");
+                assert!(fs.write_bytes(&file, new.as_bytes()).await.is_err());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+                assert!(fs
+                    .write_text_with_previous(&file, &new, 1 << 20)
+                    .await
+                    .is_err());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+                for made in ["one.txt", "two.txt"] {
+                    let made = dir.join(made);
+                    let failed = if made.ends_with("one.txt") {
+                        fs.write_bytes(&made, new.as_bytes()).await.is_err()
+                    } else {
+                        fs.write_text_with_previous(&made, &new, 1 << 20)
+                            .await
+                            .is_err()
+                    };
+                    assert!(failed && !made.exists(), "a partial new file stayed");
+                }
+            });
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), &old).unwrap();
+        // Output goes nowhere: the limit covers the harness's own files too.
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\" >/dev/null 2>&1",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "world::tests::a_write_that_runs_out_of_room_leaves_the_old_contents",
+            ])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_replaces_the_whole_contents_whatever_the_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::unfenced();
+        let file = dir.path().join("f.txt");
+        for contents in ["first", "a much longer second", "3rd", "", "again"] {
+            fs.write_bytes(&file, contents.as_bytes()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
+        for contents in ["first", "a much longer second", "3rd", "", "again"] {
+            fs.write_text_with_previous(&file, contents, 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
     }
 }
 

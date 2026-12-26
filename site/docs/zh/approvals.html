@@ -77,7 +77,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>权限与审批</b><em>9 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>权限与审批</b><em>10 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="权限与审批">权限与审批</h1>
       <p class="lede">AtomCode 会替你执行工具——改文件、跑 shell、联网抓取、调用 MCP 服务。它的安全模型可以一句话概括:<strong>每一次工具调用都会被归到四个「审批等级」之一</strong>,等级决定它是直接执行、还是先弹窗征求你确认、以及你选「总是允许」时能不能被记住。本页先讲这套<strong>整体模型</strong>,再逐一展开:哪些操作落到哪一级、弹窗里你的选择、以及如何在不丢掉安全闸的前提下少问几次。</p>
@@ -124,6 +124,8 @@
 }</code></pre>
       <p>已授权命令可与只读辅助命令及固定数字列表循环组合：<code>cd /project &amp;&amp; for i in 1 2 3; do cargo test --bin ponent defense_tests 2&gt;&amp;1 | tail -5; done</code>。每个命令分别检查，deny 规则优先。动态展开、循环内改目录、写文件重定向仍走原有审批流程。</p>
       <p>这是执行项目代码的授权，不表示测试被认定为只读，也不限制测试程序的实际文件写入或联网行为。凭据和敏感路径检查仍然生效。</p>
+      <p>拒绝规则按命令和路径的实际含义匹配：<code>Bash(rm *)</code> 也会拒绝 <code>/bin/rm</code>、<code>(rm …)</code>、<code>bash -c 'rm …'</code> 这类写法；<code>Read(secrets/**)</code> 和 <code>Edit(secrets/**)</code> 对相对路径、绝对路径和软链接都生效，前者管读文件和搜索内容的工具，后者管编辑和写入文件的工具。</p>
+      <p><strong>审批和拒绝规则不是沙箱。</strong>它们只检查工具调用里写明的命令和路径，看不到脚本文件、Python 等其他语言程序内部做的事，路径规则也不管 Bash 命令打开了哪些文件；列目录和代码索引查询仍可能显示这些文件的名字和其中的符号名。必须保护的内容，请用系统权限、容器或虚拟机隔离。</p>
       <h2 id="choices">弹窗里你的选择</h2>
       <p>当一个工具落到"询问 / 始终询问 / 按资源询问"任一级时,你会看到这几个选项:</p>
       <ul>

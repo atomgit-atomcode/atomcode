@@ -77,7 +77,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Permissions &amp; Approvals</b><em>6 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Permissions &amp; Approvals</b><em>7 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="permissions-approvals">Permissions &amp; Approvals</h1>
       <p class="lede">AtomCode runs tools on your behalf — editing files, running shell commands, fetching the web, calling MCP servers. Its safety model fits in one sentence: <strong>every tool call is sorted into one of four “approval levels,”</strong> and the level decides whether it runs straight away, pauses to ask you, and whether choosing “Always allow” can remember it. This page starts with that <strong>model</strong>, then unfolds it: which actions hit which level, the choices you get on a prompt, and how to make it ask less — without giving away the safety net.</p>
@@ -124,6 +124,8 @@
 }</code></pre>
       <p>A granted command can be combined with read-only helpers and fixed numeric loops: <code>cd /project &amp;&amp; for i in 1 2 3; do cargo test --bin ponent defense_tests 2&gt;&amp;1 | tail -5; done</code>. Each command is checked separately; deny rules win. Dynamic expansions, loops that change directories and file-writing redirects use the normal approval flow.</p>
       <p>This authorizes running project code; it does not classify tests as read-only or confine their filesystem/network effects. Credential and sensitive-path checks still apply.</p>
+      <p>Deny rules match what a command or path means, not how it is spelled: <code>Bash(rm *)</code> also refuses <code>/bin/rm</code>, <code>(rm …)</code> and <code>bash -c 'rm …'</code>. <code>Read(secrets/**)</code> and <code>Edit(secrets/**)</code> hold for relative paths, absolute paths and symlinks; the first covers the tools that read files or search their contents, the second the tools that edit or write them.</p>
+      <p><strong>Approvals and deny rules are not a sandbox.</strong> They check the commands and paths written in a tool call. They cannot see what a script file or a program in another language, such as Python, does when it runs, and path rules do not cover the files a Bash command opens. Directory listings and code-index queries may still show the names of such files and of symbols in them. Protect anything that must stay safe with system permissions, a container or a virtual machine.</p>
       <h2 id="choices">Your choices on a prompt</h2>
       <p>When a tool lands in Ask / Always-ask / Scoped-ask, you get these options:</p>
       <ul>

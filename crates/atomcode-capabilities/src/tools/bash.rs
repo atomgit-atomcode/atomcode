@@ -2478,6 +2478,17 @@ pub(super) fn normalize_invocation_for_grant(invocation: BashInvocation) -> Stri
 /// normalizes simple quoting, strips wrappers, and recurses into subshells / eval /
 /// compound parts / pipe-to-shell so a destructive command cannot hide one layer down.
 pub fn check_destructive_command(command: &str) -> Option<String> {
+    classify_command_text(command).or_else(|| {
+        // The text checks read a line from its first word on, so a command
+        // inside a group, a loop or another program's arguments is judged here.
+        super::shell_commands::shell_commands(command)
+            .commands
+            .iter()
+            .find_map(|nested| classify_command_text(nested))
+    })
+}
+
+fn classify_command_text(command: &str) -> Option<String> {
     if super::git_index::risky(command) {
         return Some("Git index mutation requires review of the staging/commit scope".into());
     }
@@ -2635,7 +2646,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     }
     let stripped = strip_wrappers(&cmd);
     if stripped != cmd && !stripped.is_empty() {
-        if let Some(r) = check_destructive_command(&stripped) {
+        if let Some(r) = classify_command_text(&stripped) {
             return Some(r);
         }
     }
@@ -2685,7 +2696,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     ] {
         if cmd.contains(&format!("{shell} -c")) || cmd.contains(&format!("{shell} -lc")) {
             if let Some(script) = extract_script(&cmd, shell) {
-                if let Some(r) = check_destructive_command(&script) {
+                if let Some(r) = classify_command_text(&script) {
                     return Some(format!("destructive in subshell ({shell} -c): {r}"));
                 }
             }
@@ -2693,7 +2704,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     }
     // eval recursion.
     if let Some(rest) = cmd.strip_prefix("eval ") {
-        if let Some(r) = check_destructive_command(rest.trim()) {
+        if let Some(r) = classify_command_text(rest.trim()) {
             return Some(format!("destructive via eval: {r}"));
         }
     }
@@ -2706,7 +2717,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
                 if t.is_empty() || t.split_whitespace().count() == 1 {
                     continue;
                 }
-                if let Some(r) = check_destructive_command(t) {
+                if let Some(r) = classify_command_text(t) {
                     return Some(r);
                 }
             }
@@ -2732,13 +2743,13 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
             if ["sh", "bash", "zsh", "dash", "ash", "ksh"].contains(&fb) {
                 for prev in &parts[..i] {
                     let p = prev.trim();
-                    if let Some(r) = check_destructive_command(p) {
+                    if let Some(r) = classify_command_text(p) {
                         return Some(format!("destructive command piped to shell: {r}"));
                     }
                     if p.starts_with("echo ") || p.starts_with("printf ") {
                         let payload = join_command_words(p.split_whitespace().skip(1), p.len());
                         let inner = payload.trim_matches(|c| c == '"' || c == '\'');
-                        if let Some(r) = check_destructive_command(inner) {
+                        if let Some(r) = classify_command_text(inner) {
                             return Some(format!(
                                 "destructive command piped to shell (via echo/printf): {r}"
                             ));
@@ -7227,5 +7238,38 @@ mod capture_cap_tests {
             "each flooded stream needs its own marker: {:?}",
             &result.content[..result.content.len().min(200)]
         );
+    }
+
+    #[test]
+    fn a_recursive_delete_is_risky_however_it_is_wrapped() {
+        for command in [
+            "(rm -rf src)",
+            "{ rm -rf src; }",
+            "for i in 1; do rm -rf src; done",
+            "if true; then rm -rf src; fi",
+            "exec rm -rf src",
+            "! rm -rf src",
+            "echo `rm -rf src`",
+            "f() { rm -rf src; }; f",
+            "trap 'rm -rf src' EXIT",
+            "git -C sub push --force",
+        ] {
+            assert!(
+                super::check_destructive_command(command).is_some(),
+                "{command}"
+            );
+        }
+        for command in [
+            "(cargo test)",
+            "for f in a b; do cat $f; done",
+            "(rm -rf target)",
+            "echo '(rm -rf src)'",
+            "git log --grep \"$(cat <<'EOF'\nfix (rm -rf src)\nEOF\n)\"",
+        ] {
+            assert!(
+                super::check_destructive_command(command).is_none(),
+                "{command}"
+            );
+        }
     }
 }

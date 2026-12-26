@@ -50,6 +50,7 @@ use super::approval::{
 };
 use super::resolve_path;
 use super::sensitive_path::SensitivePaths;
+use super::shell_commands::{shell_commands, ShellCommands};
 use super::write_approval::{canonical_dir_key, path_in_temp_dir, path_in_workspace};
 
 /// A token that contains an unexpanded shell expansion (`$var`, `$(...)`, backtick) whose value —
@@ -655,7 +656,7 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
 pub(crate) fn mv_moves(command: &str) -> Vec<(String, String)> {
     let joined = command.replace("\\\r\n", "").replace("\\\n", "");
     let mut out = Vec::new();
-    for seg in split_segments(joined.trim()) {
+    for seg in judged_segments(joined.trim(), &shell_commands(joined.trim())) {
         let toks = tokenize(seg.trim());
         let Some(ci) = effective_command_index(&toks) else {
             continue;
@@ -677,10 +678,29 @@ pub(crate) fn mv_moves(command: &str) -> Vec<(String, String)> {
             None => continue, // `mv` with < 2 operands and no `-t` does nothing well-formed
         };
         for src in sources {
-            out.push((src, dest.clone()));
+            let moved = (src, dest.clone());
+            if !out.contains(&moved) {
+                out.push(moved);
+            }
         }
     }
     out
+}
+
+/// The commands to judge in `cmd`: its list segments as text, then every command
+/// the parser finds inside groups, loops, substitutions and wrappers.
+fn judged_segments(cmd: &str, nested: &ShellCommands) -> Vec<String> {
+    let mut segments: Vec<String> = split_segments(cmd)
+        .into_iter()
+        .map(|segment| segment.trim().to_string())
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    for command in &nested.commands {
+        if !segments.contains(command) {
+            segments.push(command.clone());
+        }
+    }
+    segments
 }
 
 /// Statically scan a bash command line for filesystem-destructive operations. See [`BashScan`].
@@ -700,9 +720,23 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
         }
         Err(()) => (Vec::new(), true, true),
     };
+    let nested = shell_commands(cmd);
+    // A redirect inside `bash -c '…'` is quoted text to the scan above.
+    for script in &nested.scripts {
+        match scan_redirect_writes(script) {
+            Ok(mut written) => {
+                any_destructive |= !written.is_empty();
+                targets.append(&mut written);
+            }
+            Err(()) => {
+                any_destructive = true;
+                unresolvable = true;
+            }
+        }
+    }
     let mut saw_cd = false;
 
-    for seg in split_segments(cmd) {
+    for seg in judged_segments(cmd, &nested) {
         let toks = tokenize(seg.trim());
         if toks.is_empty() {
             continue;
@@ -716,7 +750,7 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
             // closed only if a cwd-DEPENDENT (relative) target is actually present (checked after
             // the scan) — an absolute / `~` target lands the same place regardless of the cd, so
             // it stays classifiable (e.g. `cd ws && cargo build > /tmp/log` is not ambiguous).
-            if effcmd == "cd" {
+            if matches!(effcmd, "cd" | "pushd" | "popd") {
                 saw_cd = true;
             } else if DESTRUCTIVE_CMDS.contains(&effcmd) {
                 match extract_targets(effcmd, &toks[ci + 1..]) {
@@ -746,6 +780,8 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
     if unresolvable || targets.is_empty() {
         return BashScan::Unresolvable;
     }
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|target| seen.insert(target.clone()));
     BashScan::Targets(targets)
 }
 
@@ -2431,5 +2467,43 @@ mod tests {
             !out.is_deny(),
             "a read whose paths are all in-workspace must proceed, got {out:?}"
         );
+    }
+
+    #[test]
+    fn a_delete_is_judged_inside_whatever_wraps_it() {
+        for command in [
+            "(rm -rf /outside/x)",
+            "{ rm -rf /outside/x; }",
+            "for i in 1; do rm -rf /outside/x; done",
+            "if true; then rm -rf /outside/x; fi",
+            "exec rm -rf /outside/x",
+            "echo $(rm -rf /outside/x)",
+            "bash -c 'rm -rf /outside/x'",
+            "bash -c 'echo hi > /outside/x'",
+            "find /outside/x -name a -exec unlink {} +",
+        ] {
+            let BashScan::Targets(targets) = scan_destructive_bash(command) else {
+                panic!("not judged: {command}");
+            };
+            assert!(
+                targets.iter().any(|t| t == "/outside/x"),
+                "{command}: {targets:?}"
+            );
+        }
+        assert_eq!(
+            scan_destructive_bash("ls | xargs rm"),
+            BashScan::Unresolvable
+        );
+        for command in [
+            "(cargo test)",
+            "for i in 1 2; do echo $i; done",
+            "echo '(rm -rf /x)'",
+        ] {
+            assert_eq!(
+                scan_destructive_bash(command),
+                BashScan::NotDestructive,
+                "{command}"
+            );
+        }
     }
 }

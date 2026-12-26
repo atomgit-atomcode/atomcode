@@ -69,6 +69,7 @@ pub mod report_finding;
 pub mod request_user_input;
 pub mod search_replace;
 pub mod sensitive_path;
+pub(crate) mod shell_commands;
 pub mod task;
 pub mod todo;
 pub mod todo_sources;

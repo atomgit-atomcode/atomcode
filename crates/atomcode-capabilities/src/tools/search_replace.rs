@@ -804,13 +804,13 @@ fn replace_in(
 /// A file-scope glob. A pattern with a `/` matches against the path RELATIVE to the
 /// search root (e.g. `src/**/*.ts`); a bare pattern matches the FILE NAME only (e.g.
 /// `*.rs`).
-struct FileGlob {
+pub(super) struct FileGlob {
     has_path: bool,
     matcher: GlobMatcher,
 }
 
 impl FileGlob {
-    fn new(pattern: &str) -> Result<Self, globset::Error> {
+    pub(super) fn new(pattern: &str) -> Result<Self, globset::Error> {
         let normalized = pattern.replace('\\', "/");
         Ok(Self {
             has_path: normalized.contains('/'),
@@ -818,7 +818,7 @@ impl FileGlob {
         })
     }
 
-    fn is_match(&self, file_path: &Path, root: &Path) -> bool {
+    pub(super) fn is_match(&self, file_path: &Path, root: &Path) -> bool {
         if self.has_path {
             let rel = file_path.strip_prefix(root).unwrap_or(file_path);
             self.matcher

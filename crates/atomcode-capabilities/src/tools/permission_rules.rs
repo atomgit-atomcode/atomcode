@@ -289,6 +289,12 @@ impl PermissionRules {
                 );
             }
         }
+        let denying = self.first_denying(tool, args, cwd);
+        let allowed = if command.is_some() {
+            targets.clone()
+        } else {
+            allow_targets(tool, args, cwd)
+        };
         let rules = self
             .deny
             .iter()
@@ -297,7 +303,15 @@ impl PermissionRules {
         let mut notes: Vec<String> = rules
             .filter(|(effect, r)| {
                 r.matches_exact(tool, command.as_deref())
-                    || r.matches(tool, &targets)
+                    || r.matches(
+                        tool,
+                        if *effect == "allow" {
+                            &allowed
+                        } else {
+                            &targets
+                        },
+                    )
+                    || (*effect == "deny" && denying.is_some_and(|denying| denying == *r))
                     || (*effect == "deny"
                         && super::powershell::is_powershell_tool(tool)
                         && (r.matches("bash", &targets)
@@ -390,6 +404,31 @@ impl PermissionRules {
         self.allow.is_empty() && self.deny.is_empty()
     }
 
+    /// The deny rule that forbids this call, if one does.
+    fn first_denying(&self, tool: &str, args: &str, cwd: &Path) -> Option<&PermissionRule> {
+        if self.deny.is_empty() {
+            return None;
+        }
+        let mut targets = match_targets(tool, args, cwd);
+        let command = serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(str::to_owned));
+        if matches!(canonical_tool(tool).as_str(), "bash" | "bashstart") {
+            if let Some(command) = command.as_deref() {
+                targets.extend(nested_command_targets(command));
+            }
+        }
+        let paths = PathCall::of(tool, args, cwd);
+        self.deny.iter().find(|r| {
+            r.matches_exact(tool, command.as_deref())
+                || r.matches(tool, &targets)
+                || (super::powershell::is_powershell_tool(tool)
+                    && (r.matches("bash", &targets)
+                        || (tool == "pwsh_start" && r.matches("bash_start", &targets))))
+                || paths.as_ref().is_some_and(|paths| paths.reached_by(r, cwd))
+        })
+    }
+
     /// Decide one call. `deny` wins; `allow` is suppressed for arguments `sensitive`
     /// recognises.
     pub fn decide(
@@ -407,23 +446,7 @@ impl PermissionRules {
         let command = serde_json::from_str::<serde_json::Value>(args)
             .ok()
             .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(str::to_owned));
-        let mut deny_targets = targets.clone();
-        if bash {
-            if let Some(invocations) = command.as_deref().and_then(super::bash::bash_invocations) {
-                deny_targets.extend(
-                    invocations
-                        .into_iter()
-                        .map(super::bash::normalize_invocation_for_grant),
-                );
-            }
-        }
-        if self.deny.iter().any(|r| {
-            r.matches_exact(tool, command.as_deref())
-                || r.matches(tool, &deny_targets)
-                || (super::powershell::is_powershell_tool(tool)
-                    && (r.matches("bash", &targets)
-                        || (tool == "pwsh_start" && r.matches("bash_start", &targets))))
-        }) {
+        if self.first_denying(tool, args, cwd).is_some() {
             return RuleDecision::Deny;
         }
         if bash {
@@ -474,7 +497,7 @@ impl PermissionRules {
             return if paths.iter().all(|path| {
                 path.as_str().is_some_and(|path| {
                     let one = serde_json::json!({"file_path": path}).to_string();
-                    let targets = match_targets(tool, &one, cwd);
+                    let targets = allow_targets(tool, &one, cwd);
                     self.allow.iter().any(|r| r.matches(tool, &targets))
                 })
             }) {
@@ -483,6 +506,7 @@ impl PermissionRules {
                 RuleDecision::NoMatch
             };
         }
+        let targets = allow_targets(tool, args, cwd);
         if self.allow.iter().any(|r| r.matches(tool, &targets)) {
             // HARD FLOOR: a user allow-rule pre-authorizes convenience, never a secret. A
             // sensitive target falls through so the normal gates still prompt.
@@ -532,6 +556,323 @@ fn match_targets(tool: &str, args: &str, cwd: &Path) -> Vec<String> {
         push_separator_variants(&mut targets, raw);
     }
     targets
+}
+
+/// [`match_targets`] for an allow rule. `src/../../etc/x` starts with `src/` and
+/// is not in it, so a file named with `..` counts only as the path it comes to.
+fn allow_targets(tool: &str, args: &str, cwd: &Path) -> Vec<String> {
+    let climbs = |raw: &str| {
+        Path::new(raw)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    };
+    let files = super::file_target_arg_values(args);
+    if !files.iter().any(|raw| climbs(raw)) {
+        return match_targets(tool, args, cwd);
+    }
+    files
+        .iter()
+        .flat_map(|raw| {
+            let path = resolve_path(raw, cwd);
+            path_spellings(&if climbs(raw) { real(&path) } else { path }, cwd)
+        })
+        .collect()
+}
+
+/// Every command a shell line runs, as a deny rule would spell it: as written,
+/// and with the quoting a shell removes gone.
+fn nested_command_targets(command: &str) -> Vec<String> {
+    let mut targets: Vec<String> = super::bash::bash_invocations(command)
+        .unwrap_or_default()
+        .into_iter()
+        .map(super::bash::normalize_invocation_for_grant)
+        .collect();
+    for nested in super::shell_commands::shell_commands(command).commands {
+        targets.push(super::shell_commands::unquote(&nested));
+        targets.push(normalize_command_for_grant(&nested));
+    }
+    targets
+}
+
+/// Tools that open files a `Read(…)` / `Edit(…)` deny is about. A rule that
+/// names one of them speaks for the others: refusing `edit_file` on a path and
+/// letting `write_file` replace it would protect nothing.
+const READING: &[&str] = &[
+    "readfile",
+    "readsymbol",
+    "listsymbols",
+    "openfile",
+    "grep",
+    "astgrep",
+];
+const EDITING: &[&str] = &[
+    "editfile",
+    "writefile",
+    "paralleleditfiles",
+    "searchreplace",
+    "applypatch",
+    "importpatch",
+];
+
+/// The files one call names, for the path deny rules.
+struct PathCall {
+    family: &'static [&'static str],
+    paths: Vec<PathBuf>,
+    /// A search over a directory: what it looks for, and where it looks.
+    search: Option<serde_json::Value>,
+}
+
+impl PathCall {
+    fn of(tool: &str, args: &str, cwd: &Path) -> Option<Self> {
+        let tool = canonical_tool(tool);
+        let family = [READING, EDITING]
+            .into_iter()
+            .find(|family| family.contains(&tool.as_str()))?;
+        let value = serde_json::from_str::<serde_json::Value>(args).ok()?;
+        let mut named = super::file_target_arg_values(args);
+        if let Some(files) = value.get("files").and_then(|v| v.as_array()) {
+            named.extend(files.iter().filter_map(|file| {
+                file.get("path")
+                    .or_else(|| file.get("file_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            }));
+        }
+        if let Some(paths) = value.get("paths").and_then(|v| v.as_array()) {
+            named.extend(paths.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+        named.retain(|path| !path.trim().is_empty());
+        let searches = matches!(tool.as_str(), "grep" | "searchreplace" | "astgrep");
+        if named.is_empty() && searches {
+            named.push(".".into());
+        }
+        Some(Self {
+            family,
+            paths: named.iter().map(|raw| resolve_path(raw, cwd)).collect(),
+            search: searches.then(|| match tool.as_str() {
+                "astgrep" => serde_json::json!({ "pattern": literal_word(&value) }),
+                _ => value,
+            }),
+        })
+    }
+
+    fn reached_by(&self, rule: &PermissionRule, cwd: &Path) -> bool {
+        let (Some(pattern), None) = (&rule.pattern, &rule.exact_command) else {
+            return false;
+        };
+        if rule.tool != "*" && !self.family.contains(&rule.tool.as_str()) {
+            return false;
+        }
+        let rule = PathPattern::of(pattern, cwd);
+        self.paths.iter().any(|path| {
+            rule.matches(&path_spellings(path, cwd))
+                || self
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| path.is_dir() && rule.found_by(search, path, cwd))
+        })
+    }
+}
+
+/// The longest word of a syntax pattern that has to be in a file for it to
+/// match: `$X.unwrap()` cannot be found where `unwrap` is not written.
+fn literal_word(search: &serde_json::Value) -> String {
+    let pattern = ["pattern", "pat"]
+        .iter()
+        .find_map(|key| search.get(*key).and_then(|v| v.as_str()))
+        .unwrap_or_default();
+    pattern
+        .split(|c: char| !(c == '_' || c == '$' || c.is_ascii_alphanumeric()))
+        .filter(|word| !word.contains('$'))
+        .max_by_key(|word| word.len())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A rule's path pattern, ready to be held against files.
+struct PathPattern {
+    /// As written without `./`, and with the directories before its first
+    /// wildcard resolved the way the path it is held to is.
+    spellings: Vec<String>,
+    /// Those directories: nothing outside them can match. Empty when the
+    /// pattern opens with a wildcard and applies anywhere.
+    within: Vec<PathBuf>,
+}
+
+impl PathPattern {
+    fn of(pattern: &str, cwd: &Path) -> Self {
+        let written = pattern.strip_prefix("./").unwrap_or(pattern);
+        let mut spellings = vec![written.to_string()];
+        let mut within = Vec::new();
+        let literal = &written[..written.find(['*', '?']).unwrap_or(written.len())];
+        if !literal.is_empty() {
+            let (named, rest) = match literal.rfind('/') {
+                Some(0) => (PathBuf::from("/"), &written[1..]),
+                Some(end) => (resolve_path(&written[..end], cwd), &written[end + 1..]),
+                None => (cwd.to_path_buf(), written),
+            };
+            for base in [lexical(&named), real(&named)] {
+                push_separator_variants(
+                    &mut spellings,
+                    format!("{}/{}", base.to_string_lossy().trim_end_matches('/'), rest),
+                );
+                within.push(base);
+            }
+        }
+        Self { spellings, within }
+    }
+
+    fn matches(&self, path: &[String]) -> bool {
+        path.iter()
+            .any(|path| self.spellings.iter().any(|rule| wildcard_match(rule, path)))
+    }
+
+    /// Whether a search or bulk replace over `root` would open a file this
+    /// pattern names and find its text there. A file it would pass over anyway
+    /// is no reason to refuse, so a rule about one directory leaves the rest of
+    /// the project searchable.
+    fn found_by(&self, search: &serde_json::Value, root: &Path, cwd: &Path) -> bool {
+        let flag =
+            |key: &str, default: bool| search.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
+        let text = |key: &str| search.get(key).and_then(|v| v.as_str());
+        let honor_ignores = flag("respect_gitignore", true);
+        let follow_links = flag("follow_symlinks", false);
+        let wanted = match (text("search"), text("pattern")) {
+            (Some(search), _) if !flag("regex", false) => regex::escape(search),
+            (Some(pattern), _) | (None, Some(pattern)) => pattern.to_string(),
+            (None, None) => String::new(),
+        };
+        // An unusable pattern is refused by the tool itself; treat it as found.
+        let wanted = regex::bytes::RegexBuilder::new(&wanted)
+            .case_insensitive(true)
+            .multi_line(true)
+            .build()
+            .ok();
+        let glob = text("glob").and_then(|glob| super::search_replace::FileGlob::new(glob).ok());
+        // Without links to follow, a file is spelled like the root it is under:
+        // resolving every file of a large project would cost more than the search.
+        let roots = path_spellings(root, cwd);
+        let spelled = |path: &Path| match path.strip_prefix(root) {
+            Ok(inside) if !follow_links => {
+                let inside = inside.to_string_lossy();
+                let mut spellings: Vec<String> = roots
+                    .iter()
+                    .filter(|root| root.ends_with(['/', '\\']))
+                    .map(|root| format!("{root}{inside}"))
+                    .collect();
+                if spelled_from_here(root, cwd) {
+                    push_separator_variants(&mut spellings, inside.into_owned());
+                }
+                spellings
+            }
+            _ => path_spellings(path, cwd),
+        };
+        let within = self.within.clone();
+        let places = [lexical(root), real(root)];
+        let top = root.to_path_buf();
+        ignore::WalkBuilder::new(root)
+            .hidden(!flag("include_hidden", false))
+            .git_ignore(honor_ignores)
+            .git_global(honor_ignores)
+            .git_exclude(honor_ignores)
+            .ignore(honor_ignores)
+            .parents(honor_ignores)
+            .follow_links(follow_links)
+            .filter_entry(move |entry| {
+                // Only the directories on the way to the pattern's own.
+                if within.is_empty() || follow_links {
+                    return true;
+                }
+                let Ok(inside) = entry.path().strip_prefix(&top) else {
+                    return true;
+                };
+                places.iter().map(|place| place.join(inside)).any(|at| {
+                    within
+                        .iter()
+                        .any(|base| base.starts_with(&at) || at.starts_with(base))
+                })
+            })
+            .build()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .map(ignore::DirEntry::into_path)
+            .filter(|path| glob.as_ref().is_none_or(|glob| glob.is_match(path, root)))
+            .filter(|path| self.matches(&spelled(path)))
+            .any(|path| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    std::fs::read(path).is_ok_and(|contents| wanted.is_match(&contents))
+                })
+            })
+    }
+}
+
+/// Whether `root` is the working directory, so what is in it is named bare.
+fn spelled_from_here(root: &Path, cwd: &Path) -> bool {
+    real(root) == real(cwd)
+}
+
+/// `path` without `.` and `..`, by name alone.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Where `path` really is, links followed; the part that does not exist yet is
+/// kept as named.
+fn real(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(found) = crate::pathnorm::canonicalize(existing) {
+            let mut found = found;
+            found.extend(rest.iter().rev());
+            return lexical(&found);
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return lexical(path);
+        };
+        rest.push(name);
+        existing = parent;
+    }
+}
+
+/// Every way a rule might name `path`: absolute and relative to the working
+/// directory, as named and with links followed. A directory also gets a
+/// trailing separator, so `secrets/**` covers `secrets` itself.
+fn path_spellings(path: &Path, cwd: &Path) -> Vec<String> {
+    let mut spellings = Vec::new();
+    for at in [lexical(path), real(path)] {
+        let directory = at.is_dir();
+        let mut add = |spelling: String| {
+            if spelling.is_empty() {
+                return;
+            }
+            if directory {
+                push_separator_variants(
+                    &mut spellings,
+                    format!("{}/", spelling.trim_end_matches(['/', '\\'])),
+                );
+            }
+            push_separator_variants(&mut spellings, spelling);
+        };
+        for base in [lexical(cwd), real(cwd)] {
+            if let Ok(relative) = at.strip_prefix(&base) {
+                add(relative.to_string_lossy().into_owned());
+            }
+        }
+        add(at.to_string_lossy().into_owned());
+    }
+    spellings
 }
 
 /// Add a path as written, plus — on Windows only — its other-separator twin.
@@ -1323,5 +1664,200 @@ mod tests {
             ),
             RuleDecision::Deny
         );
+    }
+
+    #[test]
+    fn a_command_deny_holds_however_the_command_is_run() {
+        let r = rules(&["Bash"], &["Bash(rm *)", "Bash(git push*)"]);
+        let sensitive = SensitivePaths::of(&crate::product_dirs::test_dirs());
+        for command in [
+            "/bin/rm x",
+            "\\rm x",
+            "r''m x",
+            "exec rm x",
+            "command rm x",
+            "env A=1 rm x",
+            "timeout 5 rm x",
+            "nohup rm x",
+            "bash -c 'rm x'",
+            "eval 'rm x'",
+            "ls | xargs rm",
+            "find . -name a -exec rm {} +",
+            "git -C . push origin",
+        ] {
+            assert_eq!(
+                r.decide(&sensitive, "bash", &bash_args(command), &cwd()),
+                RuleDecision::Deny,
+                "{command}"
+            );
+        }
+        for command in ["echo rm x", "git status", "grep 'rm x' notes"] {
+            assert_ne!(
+                r.decide(&sensitive, "bash", &bash_args(command), &cwd()),
+                RuleDecision::Deny,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_deny_holds_for_every_spelling_and_every_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("secrets")).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("secrets/k.txt"), "needle").unwrap();
+        std::fs::write(root.join("src/a.txt"), "needle other").unwrap();
+        let r = rules(&["*"], &["Read(secrets/**)", "Edit(./secrets/**)"]);
+        let sensitive = SensitivePaths::of(&crate::product_dirs::test_dirs());
+        let decide = |tool: &str, args: serde_json::Value| {
+            r.decide(&sensitive, tool, &args.to_string(), root)
+        };
+        let absolute = root.join("secrets/k.txt").to_string_lossy().into_owned();
+        #[allow(unused_mut)]
+        let mut spellings = vec![
+            "secrets/k.txt".to_string(),
+            "./secrets/../secrets/k.txt".into(),
+            "src/../secrets/k.txt".into(),
+            absolute,
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secrets"), root.join("link")).unwrap();
+            spellings.push("link/k.txt".into());
+        }
+        for path in &spellings {
+            for tool in ["read_file", "edit_file", "write_file"] {
+                assert_eq!(
+                    decide(tool, serde_json::json!({ "file_path": path })),
+                    RuleDecision::Deny,
+                    "{tool} {path}"
+                );
+            }
+        }
+        assert_eq!(
+            decide(
+                "write_file",
+                serde_json::json!({"file_path": "secrets/new.txt"})
+            ),
+            RuleDecision::Deny
+        );
+        assert_eq!(
+            decide(
+                "parallel_edit_files",
+                serde_json::json!({"files": [{"path": "src/a.txt"}, {"path": "secrets/k.txt"}]})
+            ),
+            RuleDecision::Deny
+        );
+        // A search is refused only when it would open a protected file.
+        for (tool, key) in [("search_replace", "search"), ("grep", "pattern")] {
+            for (text, path, denied) in [
+                ("needle", None, true),
+                ("needle", Some("secrets"), true),
+                ("needle", Some("src"), false),
+                ("other", None, false),
+            ] {
+                let mut args = serde_json::json!({ key: text });
+                if let Some(path) = path {
+                    args["path"] = path.into();
+                }
+                assert_eq!(
+                    decide(tool, args) == RuleDecision::Deny,
+                    denied,
+                    "{tool} {text} {path:?}"
+                );
+            }
+        }
+        assert_eq!(
+            decide("read_file", serde_json::json!({"file_path": "src/a.txt"})),
+            RuleDecision::Allow
+        );
+    }
+
+    #[test]
+    fn an_allowed_directory_does_not_cover_what_dots_lead_to() {
+        let r = rules(&["Edit(src/**)"], &[]);
+        let sensitive = SensitivePaths::of(&crate::product_dirs::test_dirs());
+        let decide = |path: &str| {
+            let args = serde_json::json!({ "file_path": path }).to_string();
+            r.decide(&sensitive, "edit_file", &args, &cwd())
+        };
+        assert_eq!(decide("src/../../other/x"), RuleDecision::NoMatch);
+        assert_eq!(decide("src/a/../b"), RuleDecision::Allow);
+        // Only a file path is read this way; an address keeps its spelling.
+        let r = rules(&[], &["WebFetch(https://blocked.test/*)"]);
+        let args = serde_json::json!({"url": "https://blocked.test/a/../b"}).to_string();
+        assert_eq!(
+            r.decide(&sensitive, "web_fetch", &args, &cwd()),
+            RuleDecision::Deny
+        );
+    }
+
+    #[test]
+    fn a_search_is_refused_only_for_a_protected_file_it_would_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for (path, text) in [
+            ("sub/keys/a.txt", "needle"),
+            ("sub/b.pem", "needle"),
+            ("sub/notes.txt", "needle"),
+            ("ignored/k.txt", "needle"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        let sensitive = SensitivePaths::of(&crate::product_dirs::test_dirs());
+        let denied = |rule: &str, cwd: &Path, args: serde_json::Value| {
+            rules(&[], &[rule]).decide(&sensitive, "grep", &args.to_string(), cwd)
+                == RuleDecision::Deny
+        };
+        let sub = root.join("sub");
+        let whole = serde_json::json!({"pattern": "needle"});
+        let above = serde_json::json!({"pattern": "needle", "path": ".."});
+        for (rule, cwd, args, expected) in [
+            ("Read(sub/keys/**)", &root, &whole, true),
+            ("Read(**/*.pem)", &root, &whole, true),
+            ("Read(*.key)", &root, &whole, false),
+            // What the search skips is not opened, so it does not count.
+            ("Read(ignored/**)", &root, &whole, false),
+            // Rules are read from the working directory, wherever the search is.
+            ("Read(keys/**)", &sub, &above, true),
+            ("Read(notes.txt)", &sub, &above, true),
+            ("Read(notes.txt)", &root, &whole, false),
+        ] {
+            assert_eq!(denied(rule, cwd, args.clone()), expected, "{rule} {args}");
+        }
+        assert!(denied(
+            "Read(ignored/**)",
+            &root,
+            serde_json::json!({"pattern": "needle", "respect_gitignore": false})
+        ));
+        for (args, expected) in [
+            (serde_json::json!({"pattern": "$X.needle()"}), true),
+            (serde_json::json!({"pattern": "$X.absent()"}), false),
+            (serde_json::json!({"pattern": "$$$"}), true),
+            (
+                serde_json::json!({"pattern": "needle", "paths": ["sub/keys/a.txt"]}),
+                true,
+            ),
+            (
+                serde_json::json!({"pattern": "needle", "paths": ["sub/notes.txt"]}),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                rules(&[], &["Read(sub/keys/**)"]).decide(
+                    &sensitive,
+                    "ast_grep",
+                    &args.to_string(),
+                    &root
+                ) == RuleDecision::Deny,
+                expected,
+                "{args}"
+            );
+        }
     }
 }

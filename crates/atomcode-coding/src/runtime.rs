@@ -6852,7 +6852,11 @@ fn spawn_runtime_owner_with_optional_agent(
                     }
                     Some(control)
                         if persistence_failure.is_some()
-                            && !matches!(&control, CodingRuntimeControl::Shutdown { .. }) =>
+                            // Where it worked and in which mode is still true, and
+                            // is what a replacement runtime has to be given.
+                            && !matches!(&control, CodingRuntimeControl::Shutdown { .. }
+                                | CodingRuntimeControl::ContextStats { .. }
+                                | CodingRuntimeControl::Mode { .. }) =>
                     {
                         reject_runtime_control(
                             control,

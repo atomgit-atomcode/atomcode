@@ -1420,6 +1420,194 @@ async fn a_question_arriving_during_resume_preparation_keeps_its_foreground() {
     rig.quit().await;
 }
 
+async fn a_session_whose_log_stopped_taking_writes() -> (Rig, String, std::path::PathBuf) {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    let log = stop_taking_writes(&rig, &session).await;
+    (rig, session, log)
+}
+
+/// Stop the front session the way a full disk does: its log takes no more.
+async fn stop_taking_writes(rig: &Rig, session: &str) -> std::path::PathBuf {
+    rig.term.type_line("kept words");
+    rig.until_screen("answer 1").await;
+    rig.until("the first turn settled", |rig| rig.client.root_settled())
+        .await;
+    let log = atomcode_capabilities::session::SessionManager::for_project(
+        rig.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .events_path(session)
+    .unwrap();
+    read_only(&log, true);
+    rig.term.type_line("lost words");
+    rig.until_screen("runtime stopped").await;
+    log
+}
+
+fn ctrl_u() -> KeyPress {
+    KeyPress {
+        key: Key::Char('u'),
+        mods: Mods::CTRL,
+    }
+}
+
+fn read_only(log: &std::path::Path, on: bool) {
+    let mut permissions = std::fs::metadata(log).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(on);
+    std::fs::set_permissions(log, permissions).unwrap();
+}
+
+/// The window is not finished with: once the log can be written, the next
+/// message opens the same session again and is answered in it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_message_after_the_log_recovers_reopens_the_same_session() {
+    let (rig, session, log) = a_session_whose_log_stopped_taking_writes().await;
+    // Still refused while the cause is there, and the window survives that too.
+    rig.term.type_line("too early");
+    rig.until("the retry was tried", |rig| {
+        rig.spawn_started.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    read_only(&log, false);
+    rig.term.press(ctrl_u());
+    rig.term.type_line("words after recovery");
+    rig.until("the message is in the same session's log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("words after recovery"))
+    })
+    .await;
+    rig.until("the turn finished", |rig| rig.client.root_settled())
+        .await;
+    assert_eq!(rig.client.root(), session);
+    rig.until_screen("kept words").await;
+    rig.until_screen("words after recovery").await;
+    let stored = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        stored.matches("words after recovery").count(),
+        1,
+        "sent once"
+    );
+    assert!(rig.background().await.is_empty());
+    rig.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_new_session_can_start_after_the_log_stopped_taking_writes() {
+    let (rig, session, log) = a_session_whose_log_stopped_taking_writes().await;
+    rig.term.press(ctrl_u());
+    rig.term.type_line("/new");
+    rig.until("another session is in front", |rig| {
+        rig.client.root() != session
+    })
+    .await;
+    rig.term.type_line("fresh words");
+    rig.until_screen("fresh words").await;
+    read_only(&log, false);
+    rig.term.type_line(&format!("/resume {session}"));
+    rig.until("the first session is back", |rig| {
+        rig.client.root() == session
+    })
+    .await;
+    rig.until_screen("kept words").await;
+    rig.quit().await;
+}
+
+/// A reopening that itself fails leaves the window able to try again, in the
+/// mode it was in: a retry must not turn plan mode into one that edits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_failed_reopening_can_be_tried_again_in_the_same_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |bits| std::fs::Permissions::from_mode(bits);
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.control()
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: atomcode_host_api::Mode::Plan,
+        })
+        .await
+        .unwrap();
+    let log = stop_taking_writes(&rig, &session).await;
+    std::fs::set_permissions(&log, mode(0o000)).unwrap();
+    if std::fs::read(&log).is_ok() {
+        return; // Running as root: nothing here can be made unreadable.
+    }
+    rig.term.press(ctrl_u());
+    rig.term.type_line("too early");
+    rig.until_screen("too early").await;
+    rig.until("the refused words are back in the line", |rig| {
+        rig.spawn_started.load(Ordering::SeqCst) == 1 && rig.term.text().contains("/session")
+    })
+    .await;
+    std::fs::set_permissions(&log, mode(0o600)).unwrap();
+    rig.term.press(ctrl_u());
+    // Both are typed before the screen can have moved to the reopened session.
+    rig.term.type_line("first after recovery");
+    rig.term.type_line("second after recovery");
+    rig.until("both messages are in the log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("second after recovery"))
+    })
+    .await;
+    rig.until("the turns finished", |rig| rig.client.root_settled())
+        .await;
+    let stored = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        stored.find("first after recovery").unwrap()
+            < stored.find("second after recovery").unwrap(),
+        "sent in the order they were typed"
+    );
+    assert_eq!(rig.client.root(), session);
+    let now = rig
+        .control()
+        .call(HostCommand::Mode {
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            now,
+            HostReply::Mode {
+                mode: Some(atomcode_host_api::Mode::Plan)
+            }
+        ),
+        "{now:?}"
+    );
+    rig.quit().await;
+}
+
+/// A browser following the terminal follows the reopened session too.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_shared_session_reopens_for_the_browser_as_well() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    share(&rig).await;
+    let log = stop_taking_writes(&rig, &session).await;
+    read_only(&log, false);
+    rig.term.press(ctrl_u());
+    rig.term.type_line("words after recovery");
+    rig.until("the message is in the same session's log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("words after recovery"))
+    })
+    .await;
+    rig.until("the turn finished", |rig| rig.client.root_settled())
+        .await;
+    assert_eq!(rig.client.root(), session);
+    assert_eq!(
+        atomcode_daemon::native_live::binding().unwrap().session_id,
+        session
+    );
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
 async fn a_restored_history() -> (Rig, String) {
     let rig = Rig::new().await;
     changed_repo(rig.project.path());

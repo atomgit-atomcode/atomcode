@@ -364,8 +364,14 @@ impl BeforeWaterfall<ToolsExecute> for PermissionGate {
             RuleDecision::Deny => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!(
-                    "Refused: `{}` is denied by a `[permissions] deny` rule",
-                    exec.call.name
+                    "Refused: `{}` is denied by a `[permissions] deny` rule\n{}",
+                    exec.call.name,
+                    self.rules.explanation(
+                        &self.sensitive,
+                        &exec.call.name,
+                        &exec.call.arguments,
+                        &self.root,
+                    )
                 ),
                 is_error: true,
                 images: vec![],

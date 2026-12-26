@@ -797,7 +797,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ModelNotKept { error } => format!("但没存下来,重启后还是旧的那个:{error}").into(),
         Msg::RefusedStaleQuestion => "那个问题已经不等回答了".into(),
         Msg::RefusedNotRunning => "没有正在跑的回合可停".into(),
-        Msg::RefusedUnavailable => "当前会话无法接收消息，请查看错误详情后重试".into(),
+        Msg::RefusedUnavailable => "当前会话无法接收消息。解决上面的问题后重新发送即可；也可以用 /session 新建会话".into(),
         Msg::RefusedUnsupported => "这个宿主答不了这条命令".into(),
         Msg::CostNothingYet => "这段对话还没花过 token".into(),
         Msg::CostTokens { prompt, completion, cached, rate, total } => format!(
