@@ -62,6 +62,58 @@ fn dummy_engine() -> EngineConfig {
     EngineConfig::from_coding_config(config)
 }
 
+// Clients use Method not found to fall back to session/set_config_option.
+// Bypass typed requests so the test can send methods absent from the schema.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unsupported_requests_return_method_not_found_in_both_protocols() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+
+    for initialize in [
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+        json!({"protocolVersion":2,"info":{"name":"fallback","version":"1"},"capabilities":{}}),
+    ] {
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, mut output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(AcpServeOptions::default(), transport));
+        for (id, method, params) in [
+            (1, "initialize", initialize.clone()),
+            (
+                2,
+                "session/set_model",
+                json!({"sessionId":"s","modelId":"m"}),
+            ),
+            (3, "test/unknown", json!({})),
+        ] {
+            input
+                .unbounded_send(
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+                )
+                .unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id, "{reply}");
+            if method == "initialize" {
+                assert_eq!(
+                    reply["result"]["protocolVersion"], initialize["protocolVersion"],
+                    "{reply}"
+                );
+            } else {
+                assert_eq!(reply["error"]["code"], -32601, "{reply}");
+            }
+        }
+        drop(input);
+        task.await.unwrap().unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]

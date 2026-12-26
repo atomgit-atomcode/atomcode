@@ -36,7 +36,7 @@ use agent_client_protocol::schema::v1::{
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, Stdio};
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Stdio};
 use atomcode_capabilities::session::SessionManager;
 use atomcode_coding::{CodingAgentConfig, CodingProviderFactory};
 
@@ -592,37 +592,6 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_dispatch(
-            async move |message: Dispatch, _cx: ConnectionTo<Client>| {
-                // Catch-all for messages no typed handler above claimed. CRITICAL: only
-                // claim unknown client→agent REQUESTS (reply with an error so the client
-                // gets a clean failure, not a hang). RESPONSES and NOTIFICATIONS MUST pass
-                // through (`Handled::No`) to the crate's built-in router.
-                //
-                // Why this matters: this handler receives `Dispatch<UntypedMessage>`, whose
-                // `matches_method()` is ALWAYS true, so it sees every message — including the
-                // `Dispatch::Response` carrying the client's reply to our outgoing
-                // `session/request_permission`. The old code called `respond_with_error` on
-                // it, which for a Response forwards the error to the task awaiting it — so
-                // `handle_approval`'s `block_task().await` got `Err("unhandled message")` for
-                // EVERY approval (even "Allow"), which (before the resilience fix) tore the
-                // whole ACP connection down and wiped the client's thread. Passing responses
-                // through lets the built-in forwarder deliver them to their awaiter.
-                match message {
-                    Dispatch::Request(_, responder) => {
-                        responder.respond_with_error(
-                            agent_client_protocol::util::internal_error("unhandled request"),
-                        )?;
-                        Ok(Handled::Yes)
-                    }
-                    _ => Ok(Handled::No {
-                        message,
-                        retry: false,
-                    }),
-                }
-            },
-            agent_client_protocol::on_receive_dispatch!(),
         )
 }
 

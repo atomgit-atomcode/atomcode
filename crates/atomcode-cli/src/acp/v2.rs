@@ -38,9 +38,7 @@ use agent_client_protocol::schema::v2::{
     StopReason, TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
     UpdateSessionNotification, UsageUpdate, UserMessage,
 };
-use agent_client_protocol::{
-    Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, RequestCancellation,
-};
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, RequestCancellation};
 use atomcode_capabilities::mcp::config::McpConfigSource;
 use atomcode_capabilities::mcp::{McpServerConfig, McpTransportConfig};
 use atomcode_capabilities::session::SessionManager;
@@ -1274,21 +1272,6 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                 }
             },
             agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_dispatch(
-            async move |message: Dispatch, _cx: ConnectionTo<Client>| match message {
-                Dispatch::Request(_, responder) => {
-                    responder.respond_with_error(agent_client_protocol::util::internal_error(
-                        "unhandled request",
-                    ))?;
-                    Ok(Handled::Yes)
-                }
-                _ => Ok(Handled::No {
-                    message,
-                    retry: false,
-                }),
-            },
-            agent_client_protocol::on_receive_dispatch!(),
         )
 }
 
