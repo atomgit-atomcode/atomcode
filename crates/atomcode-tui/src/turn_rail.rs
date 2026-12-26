@@ -77,6 +77,9 @@ pub(crate) fn prompts(slots: &[Slot], pres: &Presentation) -> Vec<usize> {
 #[derive(Clone, Debug)]
 pub(crate) struct Rail {
     track: Rect,
+    /// First row below the conversation. Panels are drawn there, so a tick
+    /// keeps to the edge however close the pointer is.
+    floor: u16,
     /// Screen row of the first tick; the rest follow one per row.
     top: u16,
     ticks: Vec<BlockId>,
@@ -90,6 +93,7 @@ impl Rail {
     /// could not be pressed apart.
     pub(crate) fn new(
         track: Rect,
+        floor: u16,
         prompts: &[BlockId],
         current: usize,
         pointer: Option<(u16, u16)>,
@@ -101,29 +105,47 @@ impl Rail {
         let from = current.saturating_sub(shown / 2).min(prompts.len() - shown);
         let mut rail = Self {
             track,
+            floor,
             top: track.y + (track.h - shown as u16) / 2,
             ticks: prompts[from..from + shown].to_vec(),
             current: current - from,
             hovered: None,
         };
-        rail.hovered = pointer.and_then(|(x, y)| rail.index_at(x, y, true));
+        rail.hovered = pointer.and_then(|(x, y)| {
+            let i = rail.row_of(y)?;
+            rail.reaches(x, rail.width(i, Some(i))).then_some(i)
+        });
         Some(rail)
     }
 
-    fn index_at(&self, x: u16, y: u16, raised: bool) -> Option<usize> {
-        let reach = if raised { REACH } else { GUTTER };
-        let left = self.track.right().saturating_sub(reach);
-        if !(left..self.track.right()).contains(&x) || y < self.top {
-            return None;
-        }
-        let at = (y - self.top) as usize;
+    fn row_of(&self, y: u16) -> Option<usize> {
+        let at = y.checked_sub(self.top)? as usize;
         (at < self.ticks.len()).then_some(at)
     }
 
-    /// The prompt under the pointer. The target is as wide as what is drawn.
+    /// How many cells tick `i` takes with the pointer on `hovered`. Drawing and
+    /// pressing both ask here, so text beside a short tick stays text.
+    fn width(&self, i: usize, hovered: Option<usize>) -> u16 {
+        if self.top + i as u16 >= self.floor {
+            return 1;
+        }
+        hovered.map_or(1, |h| {
+            (REACH as usize).saturating_sub(h.abs_diff(i)).max(1) as u16
+        })
+    }
+
+    /// Whether a column is on a tick this wide. The blank gutter column counts
+    /// too: it is never text, and one cell is a small thing to hit.
+    fn reaches(&self, x: u16, width: u16) -> bool {
+        let right = self.track.right();
+        (right.saturating_sub(width.max(GUTTER))..right).contains(&x)
+    }
+
+    /// The prompt whose tick is under the pointer.
     pub(crate) fn at(&self, x: u16, y: u16) -> Option<BlockId> {
-        self.index_at(x, y, self.hovered.is_some())
-            .map(|i| self.ticks[i])
+        let i = self.row_of(y)?;
+        self.reaches(x, self.width(i, self.hovered))
+            .then(|| self.ticks[i])
     }
 
     pub(crate) fn hovered(&self) -> Option<(BlockId, u16)> {
@@ -137,11 +159,7 @@ impl Rail {
             .iter()
             .enumerate()
             .map(|(i, _)| {
-                let len = self.hovered.map_or(1, |h| {
-                    REACH
-                        .saturating_sub(h.abs_diff(i).min(u16::MAX as usize) as u16)
-                        .max(1)
-                });
+                let len = self.width(i, self.hovered);
                 let role = if self.hovered == Some(i) || i == self.current {
                     Role::Accent
                 } else {
@@ -241,20 +259,20 @@ mod tests {
     #[test]
     fn more_prompts_than_rows_show_the_stretch_around_the_current_one() {
         let track = Rect::new(79, 0, 1, 10);
-        let rail = Rail::new(track, &ids(100), 50, None).unwrap();
+        let rail = Rail::new(track, 10, &ids(100), 50, None).unwrap();
         assert_eq!(rail.ticks.len(), 10);
         assert_eq!(rail.ticks[rail.current], BlockId(50));
         for (current, first) in [(0, 0), (99, 90)] {
-            let rail = Rail::new(track, &ids(100), current, None).unwrap();
+            let rail = Rail::new(track, 10, &ids(100), current, None).unwrap();
             assert_eq!(rail.at(79, 0), Some(BlockId(first)));
             assert_eq!(rail.ticks[rail.current], BlockId(current as u64));
         }
-        assert!(Rail::new(track, &ids(1), 0, None).is_none());
+        assert!(Rail::new(track, 10, &ids(1), 0, None).is_none());
     }
 
     #[test]
     fn ticks_are_ascii_and_grow_towards_the_pointer() {
-        let rail = Rail::new(Rect::new(79, 0, 1, 9), &ids(9), 0, Some((79, 4))).unwrap();
+        let rail = Rail::new(Rect::new(79, 0, 1, 9), 9, &ids(9), 0, Some((79, 4))).unwrap();
         let rows = rail.rows(&crate::caps::Caps::default());
         let widths: Vec<u16> = rows.iter().map(|(r, _)| r.w).collect();
         assert_eq!(widths, [1, 1, 2, 3, 4, 3, 2, 1, 1]);
@@ -263,9 +281,17 @@ mod tests {
             assert!(line.plain().is_ascii());
             assert_eq!(line.width(), rect.w as usize);
         }
-        // The target is as wide as the drawing, and only while it is raised.
-        assert!(rail.at(76, 4).is_some());
-        let idle = Rail::new(Rect::new(79, 0, 1, 9), &ids(9), 0, None).unwrap();
+        // Every cell left of the gutter is a target exactly when it is drawn on.
+        for (rect, _) in &rows {
+            for x in 70..78 {
+                assert_eq!(rail.at(x, rect.y).is_some(), rect.contains(x, rect.y));
+            }
+        }
+        // A tick beside a panel stays at the edge, drawn and pressed.
+        let low = Rail::new(Rect::new(79, 0, 1, 9), 4, &ids(9), 0, Some((79, 4))).unwrap();
+        assert_eq!(low.rows(&crate::caps::Caps::default())[4].0.w, 1);
+        assert!(low.at(77, 4).is_none());
+        let idle = Rail::new(Rect::new(79, 0, 1, 9), 9, &ids(9), 0, None).unwrap();
         assert!(idle.at(76, 4).is_none());
         assert!(idle.at(78, 4).is_some());
     }

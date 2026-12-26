@@ -7472,31 +7472,39 @@ impl Host {
         (ids, current)
     }
 
-    /// The prompt ticks, and the preview when the pointer rests on one.
-    fn place_turn_rail(&self, frame: &mut Frame, track: Rect, conversation: Rect, moment: &Moment) {
-        let stream = self.stream.read().expect("stream poisoned");
-        let slots = stream.slots();
-        let (ids, current) = self.prompts_and_reading(slots, moment);
-        // Nothing is raised over a question, a flow or a menu: those are what
-        // the person is working with, and an approval must stay readable.
-        let busy = moment.asking.is_some()
+    /// Whether the person is busy with something the ticks must not interrupt:
+    /// a question or approval, a password, a flow, a menu.
+    ///
+    /// The one answer for drawing, previewing and pressing, so a tick that is
+    /// on screen always works and one that would not is not there.
+    fn turn_rail_yields(&self, moment: &Moment) -> bool {
+        moment.asking.is_some()
             || moment.fallback_approval.is_some()
             || moment.secret.is_some()
             || self.asks.is_waiting()
             || self.overlays.current().is_some()
             || self.menu_open()
-            || self.context_menu_open();
-        let pointer = moment.rail_pointer.filter(|_| !busy);
-        let Some(rail) = crate::turn_rail::Rail::new(track, &ids, current, pointer) else {
+            || self.context_menu_open()
+    }
+
+    /// The prompt ticks, and the preview when the pointer rests on one.
+    fn place_turn_rail(&self, frame: &mut Frame, track: Rect, conversation: Rect, moment: &Moment) {
+        if self.turn_rail_yields(moment) {
+            return;
+        }
+        let stream = self.stream.read().expect("stream poisoned");
+        let slots = stream.slots();
+        let (ids, current) = self.prompts_and_reading(slots, moment);
+        let Some(rail) = crate::turn_rail::Rail::new(
+            track,
+            conversation.bottom(),
+            &ids,
+            current,
+            moment.rail_pointer,
+        ) else {
             return;
         };
         for (rect, line) in rail.rows(&moment.caps) {
-            // Below the conversation there are panels: only the edge is ours.
-            let (rect, line) = if rect.y >= conversation.bottom() {
-                (Rect::new(rect.right() - 1, rect.y, 1, 1), line.truncate(1))
-            } else {
-                (rect, line)
-            };
             frame.place("turn-rail", rect, vec![line]);
         }
         if let Some((prompt, y)) = rail.hovered() {
@@ -7515,14 +7523,13 @@ impl Host {
 
     /// The prompt whose painted tick is under a point.
     pub(crate) fn turn_rail_at(&self, x: u16, y: u16) -> Option<BlockId> {
-        if self.overlays.current().is_some() {
-            return None;
-        }
-        let hits = self.hits.lock().expect("hits poisoned");
-        if hits.menu.is_some_and(|r| r.contains(x, y)) {
-            return None;
-        }
-        hits.turn_rail.as_ref()?.at(x, y)
+        let id = {
+            let hits = self.hits.lock().expect("hits poisoned");
+            hits.turn_rail.as_ref()?.at(x, y)?
+        };
+        // Asked again: a question can arrive after the frame was painted.
+        let moment = self.moment.read().expect("moment poisoned");
+        (!self.turn_rail_yields(&moment)).then_some(id)
     }
 
     /// The scroll offset of the nearest prompt above (`back`) or below the

@@ -18495,12 +18495,41 @@ mod link_click_tests {
     }
 
     #[test]
-    fn a_question_on_screen_is_never_covered_by_a_preview() {
+    fn the_ticks_give_way_to_an_approval_and_a_password() {
+        use crate::surface::Click;
         let (host, tui) = with_turn_rail();
-        let rail = ticks(&host.compose(SIZE));
-        tui.turn_rail_hover(rail[1].x, rail[1].y);
+        let shown = host.compose(SIZE);
+        let (at, body) = (ticks(&shown)[1], shown.part("stream").unwrap().rect);
+        assert!(tui.turn_rail_hover(at.x, at.y));
+        assert!(host.compose(SIZE).part("turn-preview").is_some());
+
+        let refused = |why: &str| {
+            assert!(
+                !tui.turn_rail_input(Click::Press, at.x, at.y, &tui.client),
+                "{why}"
+            );
+            assert!(!tui.turn_rail_input(Click::Release, at.x, at.y, &tui.client));
+            assert_eq!(host.moment.read().unwrap().scroll.0, 0, "{why}");
+        };
+        let approval = crate::ask::question_for(
+            atomcode_capabilities::tools::approval::APPROVAL_KIND,
+            &serde_json::json!({"tool": "write_file", "args": r#"{"file_path":"note.txt"}"#}),
+            &[],
+        )
+        .expect("a tool approval");
+        let _answer = host.asks.push(approval);
+        refused("the approval arrived after the frame the ticks are on");
+        host.sync_asking();
+        let asking = host.compose(SIZE);
+        assert!(ticks(&asking).is_empty() && asking.part("turn-preview").is_none());
+        assert_eq!(asking.part("stream").unwrap().rect.w, body.w, "no rewrap");
+        refused("the approval is on screen");
+
+        let (host, tui) = with_turn_rail();
+        host.compose(SIZE);
         host.moment.write().unwrap().secret = Some(Default::default());
-        assert!(host.compose(SIZE).part("turn-preview").is_none());
+        assert!(!tui.turn_rail_input(Click::Press, at.x, at.y, &tui.client));
+        assert!(ticks(&host.compose(SIZE)).is_empty());
     }
 
     #[test]
