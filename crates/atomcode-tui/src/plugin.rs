@@ -2105,6 +2105,9 @@ impl SessionSuggestion {
         let mut candidates: Vec<_> = SessionManager::scan_catalog(root)
             .entries
             .into_iter()
+            // `reference::available` carries the `has_conversation` bar (issue
+            // #1832) so every front end's `@` candidate list asks the same
+            // question; reads still revalidate at submit.
             .filter(reference::available)
             .map(|entry| Self {
                 entry,
@@ -21969,6 +21972,56 @@ mod session_mention_tests {
         );
         *tui.mention_kind.lock().unwrap() = 3;
         assert_eq!(tui.mention_rows("/local", "same-id"), vec![rows[0].clone()]);
+    }
+
+    /// A session nothing was ever said in is not an `@` suggestion: with no
+    /// first prompt to name it, its row is a bare `session-<id>` (issue
+    /// #1832). The bar is `has_conversation` — the same one every list asks —
+    /// so the conversation the log holds but the index never counted (#1851)
+    /// is still offered.
+    #[test]
+    fn a_session_nothing_was_said_in_is_not_an_at_suggestion() {
+        use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let root = tempfile::tempdir().unwrap();
+        let bucket = "0123456789abcdef";
+        let manager = SessionManager::with_root(root.path().join(bucket));
+        for (id, said) in [("said", true), ("silent", false)] {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/local", 1);
+            meta.owner = StorageOwner::Native;
+            manager
+                .create_event_session(&lease, &SessionHeader::new(id), &meta)
+                .unwrap();
+            if said {
+                manager
+                    .append_events(
+                        &lease,
+                        &[LoggedEvent {
+                            seq: 1,
+                            at: 1,
+                            event: SessionEvent::UserMessage {
+                                turn: 1,
+                                text: "Local question".into(),
+                                images: Vec::new(),
+                            },
+                        }],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        {
+            let mut cache = tui.session_references.lock().unwrap();
+            cache.entries = super::SessionSuggestion::scan(root.path());
+            cache.checked = Some(std::time::Instant::now());
+        }
+        *tui.mention_kind.lock().unwrap() = 2;
+        let rows = tui.mention_rows("/local", "");
+        assert_eq!(rows.len(), 1, "the silent session stays out: {:?}", rows);
+        assert_eq!(rows[0].label, "Local question");
     }
 }
 
