@@ -3636,6 +3636,17 @@ async fn the_terminal_is_told_what_the_session_is_doing() {
         [Status::Working, Status::Idle]
     );
 
+    // Herdr hears the same, and from the first turn on what to resume.
+    let reports = s.term.agent_reports();
+    assert_eq!(
+        reports.iter().map(|r| r.status).collect::<Vec<_>>(),
+        s.term.statuses()
+    );
+    assert_eq!(reports[0].session, None);
+    let session = reports[1].session.clone();
+    assert!(session.is_some());
+    assert!(reports[1..].iter().all(|r| r.session == session));
+
     task.abort();
     let _ = task.await;
 }

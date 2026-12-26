@@ -350,6 +350,10 @@ pub trait Surface: Send + Sync {
     /// is taken back by [`Surface::suspend`] and [`Surface::restore`].
     fn report_status(&self, _status: crate::program_status::ProgramStatus) {}
 
+    /// Tell a surrounding Herdr the same, and which session to resume
+    /// ([`crate::herdr`]). Taken back by the same two.
+    fn report_agent(&self, _report: crate::herdr::Report) {}
+
     /// Put text on the system clipboard.
     ///
     /// The surface's job because it is the only layer that may talk to the
@@ -485,6 +489,7 @@ pub struct Headless {
     title: Mutex<Option<String>>,
     /// Every status reported, in order.
     statuses: Mutex<Vec<crate::program_status::ProgramStatus>>,
+    agent_reports: Mutex<Vec<crate::herdr::Report>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
     /// `Arc<dyn Surface>` can get the recorder back without downcasting.
     me: Mutex<Option<std::sync::Weak<Headless>>>,
@@ -529,6 +534,7 @@ impl Headless {
             mac_clipboard: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
             statuses: Mutex::default(),
+            agent_reports: Mutex::default(),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
             wanted: std::sync::atomic::AtomicBool::new(true),
@@ -550,6 +556,14 @@ impl Headless {
     /// Every status the terminal was told, oldest first.
     pub fn statuses(&self) -> Vec<crate::program_status::ProgramStatus> {
         self.statuses.lock().expect("headless poisoned").clone()
+    }
+
+    /// Every report meant for Herdr, oldest first.
+    pub fn agent_reports(&self) -> Vec<crate::herdr::Report> {
+        self.agent_reports
+            .lock()
+            .expect("headless poisoned")
+            .clone()
     }
 
     /// Model a Mac terminal that keeps Cmd+V for itself. Set before launch.
@@ -800,6 +814,12 @@ impl Surface for Headless {
             .expect("headless poisoned")
             .push(status);
     }
+    fn report_agent(&self, report: crate::herdr::Report) {
+        self.agent_reports
+            .lock()
+            .expect("headless poisoned")
+            .push(report);
+    }
     /// The scripted clipboard is one text buffer: a copy writes it and a paste
     /// reads it, so the round trip a person performs works with no clipboard,
     /// and a test can watch either end.
@@ -918,6 +938,8 @@ impl Surface for Headless {
 /// addressable — native scrollback is not. See `docs/adr/0006`.
 pub struct Terminal {
     raw: bool,
+    /// The Herdr pane this screen is in, if it is in one.
+    herdr: Option<crate::herdr::Herdr>,
     /// Which setting the terminal's mouse tracker is on, as this side believes.
     ///
     /// One enum rather than `mouse` and `motion` flags, because the terminal
@@ -1424,6 +1446,7 @@ impl Terminal {
         link_pointer::POINTER.configure(link_terminal);
         setup.armed = false;
         Ok(Self {
+            herdr: crate::herdr::Herdr::from_env(),
             raw: true,
             state: std::sync::atomic::AtomicU8::new(pointer_state(pointer)),
             grab: std::sync::atomic::AtomicBool::new(mouse),
@@ -3048,6 +3071,9 @@ impl Surface for Terminal {
         let Some(mut out) = screen_output() else {
             return false;
         };
+        if let Some(herdr) = &self.herdr {
+            herdr.release();
+        }
         self.link_hover.lock().expect("link hover poisoned").clear();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
@@ -3092,11 +3118,21 @@ impl Surface for Terminal {
         let _ = out.flush();
     }
     fn report_status(&self, status: crate::program_status::ProgramStatus) {
+        // Herdr is told by name instead. Told both ways, it keeps the name of
+        // whichever came first, and from the sequence that is only "agent".
+        if self.herdr.is_some() {
+            return;
+        }
         let Some(mut out) = screen_output() else {
             return;
         };
         let _ = out.write_all(status.sequence().as_bytes());
         let _ = out.flush();
+    }
+    fn report_agent(&self, report: crate::herdr::Report) {
+        if let Some(herdr) = &self.herdr {
+            herdr.report(report);
+        }
     }
     fn copy(&self, text: &str) -> Copied {
         if text.is_empty() {
@@ -3206,6 +3242,11 @@ impl Surface for Terminal {
         // give the screen back two different ways — and so the second caller
         // is a no-op rather than a double `dup2`.
         emergency_restore();
+        // The screen is already back, so the wait is not seen on it. A killed
+        // process skips this; Herdr finds the shell's prompt by itself.
+        if let Some(herdr) = &self.herdr {
+            herdr.release();
+        }
         // Last, so anything it has to report is printed to a terminal that is
         // back in its normal mode.
         if let Some(held) = &self.stderr {
@@ -3721,6 +3762,7 @@ mod tests {
     fn test_terminal(away: bool) -> Terminal {
         Terminal {
             raw: false,
+            herdr: None,
             state: std::sync::atomic::AtomicU8::new(pointer_state(ansi::Pointer::Terminal)),
             grab: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicBool::new(false),

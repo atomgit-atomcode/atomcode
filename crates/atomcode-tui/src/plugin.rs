@@ -5363,15 +5363,18 @@ impl Tui {
             between_turns: on_lead && !m.turn_open && !goal_on,
             queued: !m.runtime_queue.is_empty(),
             goal_paused,
+            on_record: on_lead && (m.turn_started.is_some() || m.last_turn_stop.is_some()),
         };
-        let changed = self
-            .status
-            .lock()
-            .expect("status poisoned")
-            .update(&m.lead, now);
+        let mut status = self.status.lock().expect("status poisoned");
+        let changed = status.update(&m.lead, now);
+        let agent = status.update_agent();
+        drop(status);
         drop(m);
         if let Some(status) = changed {
             self.surface.report_status(status);
+        }
+        if let Some(report) = agent {
+            self.surface.report_agent(report);
         }
     }
 

@@ -54,6 +54,7 @@ pub mod festive;
 pub mod footer;
 pub mod footer_editor;
 pub mod frame;
+pub mod herdr;
 pub mod history;
 pub mod host;
 pub mod image_cache;

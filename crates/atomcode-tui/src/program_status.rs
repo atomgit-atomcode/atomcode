@@ -15,7 +15,11 @@
 
 use atomcode_kernel::event::StopReason;
 
+use crate::herdr::Report;
 use crate::i18n::{t, Msg};
+
+/// The name reported, and the command it is started with.
+pub(crate) const APP: &str = "atomcode";
 
 /// Takes back everything reported, on the way out.
 pub(crate) const CLEAR: &str = "\x1b]7501;state=clear\x07";
@@ -29,6 +33,19 @@ pub enum Need {
     Auth,
 }
 
+impl Need {
+    /// Only the kind of wait: whoever is told may put it in a sidebar or a
+    /// desktop notification, where a command line, a path or a question's words
+    /// have no business.
+    pub(crate) fn said(self) -> Msg<'static> {
+        match self {
+            Self::Permission => Msg::StatusNeedsApproval,
+            Self::Question => Msg::StatusNeedsAnswer,
+            Self::Auth => Msg::StatusNeedsPassword,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramStatus {
     Idle,
@@ -40,24 +57,22 @@ pub enum ProgramStatus {
 }
 
 impl ProgramStatus {
-    /// The report. The message only names the kind of wait: a terminal may put
-    /// it in a sidebar or a desktop notification, where a command line, a path
-    /// or a question's words have no business.
+    /// The report.
     pub fn sequence(self) -> String {
-        let blocked = |kind: &str, why: Msg| {
-            let msg = crate::ansi::base64(t(why).as_bytes());
+        let blocked = |kind: &str, need: Need| {
+            let msg = crate::ansi::base64(t(need.said()).as_bytes());
             format!("blocked:kind={kind}:msg={msg}")
         };
         let state = match self {
             Self::Idle => "idle".to_string(),
             Self::Working => "working".to_string(),
-            Self::Blocked(Need::Permission) => blocked("permission", Msg::StatusNeedsApproval),
-            Self::Blocked(Need::Question) => blocked("question", Msg::StatusNeedsAnswer),
-            Self::Blocked(Need::Auth) => blocked("auth", Msg::StatusNeedsPassword),
+            Self::Blocked(need @ Need::Permission) => blocked("permission", need),
+            Self::Blocked(need @ Need::Question) => blocked("question", need),
+            Self::Blocked(need @ Need::Auth) => blocked("auth", need),
             Self::Done => "done".to_string(),
             Self::Error => "error".to_string(),
         };
-        format!("\x1b]7501;state={state}:app=atomcode\x07")
+        format!("\x1b]7501;state={state}:app={APP}\x07")
     }
 }
 
@@ -73,6 +88,8 @@ pub(crate) struct Now {
     /// Messages wait to run after this turn, so its end is not the end.
     pub queued: bool,
     pub goal_paused: bool,
+    /// A turn of the lead's is on record, so there is a session to resume.
+    pub on_record: bool,
 }
 
 /// Follows the lead conversation, whichever one is on screen.
@@ -89,6 +106,9 @@ pub(crate) struct Tracker {
     open: bool,
     ended: Option<StopReason>,
     sent: Option<ProgramStatus>,
+    /// Stays set while a member is on screen, whose turns say nothing about it.
+    on_record: bool,
+    sent_agent: Option<Report>,
 }
 
 impl Tracker {
@@ -105,6 +125,7 @@ impl Tracker {
     /// The terminal dropped what it was told; say it again.
     pub fn forget_sent(&mut self) {
         self.sent = None;
+        self.sent_agent = None;
     }
 
     /// The status to report, when it is not the one reported last.
@@ -113,7 +134,9 @@ impl Tracker {
             self.lead = lead.to_string();
             self.open = false;
             self.ended = None;
+            self.on_record = false;
         }
+        self.on_record |= now.on_record || self.open;
         // Something newer than the last turn: its end is old news, not to be
         // announced a second time when this is over.
         if now.working && now.between_turns {
@@ -130,6 +153,19 @@ impl Tracker {
         };
         (self.sent.replace(status) != Some(status)).then_some(status)
     }
+
+    /// The same for whoever also keeps the session: due when the status is
+    /// new, and when only the session is.
+    pub fn update_agent(&mut self) -> Option<Report> {
+        let report = Report {
+            status: self.sent?,
+            session: (self.on_record && !self.lead.is_empty()).then(|| self.lead.clone()),
+        };
+        (self.sent_agent.as_ref() != Some(&report)).then(|| {
+            self.sent_agent = Some(report.clone());
+            report
+        })
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +178,7 @@ mod tests {
         between_turns: false,
         queued: false,
         goal_paused: false,
+        on_record: false,
     };
 
     fn rest() -> Now {
@@ -282,6 +319,39 @@ mod tests {
         assert_eq!(t.update("s", paused), Some(ProgramStatus::Error));
         t.turn_ended(StopReason::Cancelled);
         assert_eq!(t.update("s", paused), Some(ProgramStatus::Idle));
+    }
+
+    #[test]
+    fn a_session_can_be_resumed_once_a_turn_is_on_record() {
+        let mut t = Tracker::default();
+        let report = |status, session: Option<&str>| {
+            Some(Report {
+                status,
+                session: session.map(String::from),
+            })
+        };
+        t.update("one", rest());
+        assert_eq!(t.update_agent(), report(ProgramStatus::Idle, None));
+        assert_eq!(t.update_agent(), None, "said once");
+        t.turn_started();
+        t.update("one", WORKING);
+        assert_eq!(
+            t.update_agent(),
+            report(ProgramStatus::Working, Some("one"))
+        );
+        t.turn_ended(StopReason::Cancelled);
+        t.update("one", rest());
+        assert_eq!(t.update_agent(), report(ProgramStatus::Idle, Some("one")));
+        // Another session at rest: nothing new for the terminal, all of it here.
+        let recorded = Now {
+            on_record: true,
+            ..rest()
+        };
+        assert_eq!(t.update("two", recorded), None);
+        assert_eq!(t.update_agent(), report(ProgramStatus::Idle, Some("two")));
+        // A new one has nothing to come back to yet.
+        t.update("three", rest());
+        assert_eq!(t.update_agent(), report(ProgramStatus::Idle, None));
     }
 
     #[test]
