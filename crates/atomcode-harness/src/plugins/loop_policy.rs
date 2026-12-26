@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atomcode_capabilities::tools::bash::BashPollTool;
 use atomcode_kernel::message::Message;
 use atomcode_kernel::tool::ToolResult;
 use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
@@ -1503,12 +1504,14 @@ struct ToolLoopGuard {
     stop_after: u32,
 }
 
-/// A bounded wait on a live background job can legitimately return the same
-/// status for many rounds. Its last line is the tool's status, after stdout.
-/// Sub-second checks, missing jobs, errors and terminal results keep the normal
-/// loop protection. No process state or lifecycle is owned by this policy.
-fn pending_background_wait(call: &atomcode_kernel::tool::ToolCall, result: &ToolResult) -> bool {
-    if call.name != "bash_poll" || result.is_error {
+/// A bounded wait on a live job is not a busy loop. The tool owns liveness;
+/// neither stdout nor a diagnostic appended after the status can change it.
+fn pending_background_wait(
+    call: &atomcode_kernel::tool::ToolCall,
+    result: &ToolResult,
+    live: bool,
+) -> bool {
+    if !live || call.name != "bash_poll" || result.is_error {
         return false;
     }
     let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
@@ -1521,12 +1524,7 @@ fn pending_background_wait(call: &atomcode_kernel::tool::ToolCall, result: &Tool
     {
         return false;
     }
-    let status = result.content.lines().last().unwrap_or_default();
-    status == "status: running"
-        || (status.starts_with("status: exited (code ")
-            && status.ends_with(
-                "; what it started is still running and writing here — keep polling, or stop it with bash_kill",
-            ))
+    true
 }
 
 /// The exact-repeat guard has stronger evidence than a generic "you repeated
@@ -1584,11 +1582,20 @@ fn exact_repeat_warning(exec: &ToolExec, result: &ToolResult, count: u32) -> Str
 impl Waterfall<ToolsExecute> for ToolLoopGuard {
     async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
         let signature = format!("{}::{}", exec.call.name, exec.call.arguments);
-        let mut result = next.run(exec).await;
+        let (mut result, live) = if exec.call.name == "bash_poll" {
+            let (result, pending) = BashPollTool::observe_pending(next.run(exec)).await;
+            let live = pending.contains(&exec.call.id);
+            if live && !result.is_error {
+                BashPollTool::report_pending(&exec.call.id);
+            }
+            (result, live)
+        } else {
+            (next.run(exec).await, false)
+        };
         let session = guarded_session(&self.ctx);
         let mut states = self.state.lock().expect("loop guard poisoned");
         let state = states.entry(session).or_default();
-        if pending_background_wait(&exec.call, &result) {
+        if pending_background_wait(&exec.call, &result, live) {
             state.count = 0;
             return result;
         }
@@ -1713,15 +1720,34 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
         };
 
         let started = tokio::time::Instant::now();
-        let mut results = next.run(batch).await;
+        let (mut results, pending, rejected) =
+            if batch.calls.iter().any(|call| call.name == "bash_poll") {
+                let (results, pending) = BashPollTool::observe_pending(next.run(batch)).await;
+                (results, pending, Default::default())
+            } else if batch
+                .calls
+                .iter()
+                .all(|call| crate::exec::malformed_tool_name(&call.name))
+            {
+                let (results, rejected) =
+                    crate::exec::observe_malformed_rejections(next.run(batch)).await;
+                (results, Default::default(), rejected)
+            } else {
+                (
+                    next.run(batch).await,
+                    Default::default(),
+                    Default::default(),
+                )
+            };
         if let Some(session) = crate::agent::scoped(&self.ctx).service::<SessionSvc>() {
             let mut malformed = self.malformed.lock().expect("repeat fuse poisoned");
             // A mixed batch can still make progress. Count only fully rejected
             // rounds, so a fresh id or a changing garbage suffix buys no retry.
             if results.len() == batch.calls.len()
-                && results.iter().all(|result| {
-                    result.is_error && result.content == crate::exec::MALFORMED_TOOL_NAME
-                })
+                && rejected.len() == batch.calls.len()
+                && results
+                    .iter()
+                    .all(|result| result.is_error && rejected.contains(&result.call_id))
             {
                 let repeated = malformed.get(session.id()).is_some_and(|previous| {
                     previous.turn == batch.turn && previous.step.checked_add(1) == Some(batch.step)
@@ -1752,7 +1778,8 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
             .is_some_and(|after| started.elapsed() >= after)
             || batch.calls.iter().any(|call| {
                 results.iter().any(|result| {
-                    result.call_id == call.id && pending_background_wait(call, result)
+                    result.call_id == call.id
+                        && pending_background_wait(call, result, pending.contains(&call.id))
                 })
             })
         {
@@ -2071,35 +2098,42 @@ mod focused_policy_tests {
 
     #[test]
     fn only_successful_bounded_waits_on_live_jobs_are_polling() {
-        let note =
-            atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(u64::MAX).unwrap();
-        let clamped = format!("{note}status: running");
-        for (name, args, content, is_error, pending) in [
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: running", false, true),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":null}"#, "status: running", false, true),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":18446744073709551615}"#, clamped.as_str(), false, true),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":60000}"#, "status: running", false, true),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":0}"#, "status: running", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":1}"#, "status: running", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":999}"#, "status: running", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":1000}"#, "status: running", false, true),
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "no background job", true, false),
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: running", true, false),
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: exited (code 0)", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: killed", false, false),
-            ("read_file", r#"{"file_path":"log"}"#, "status: running", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":-1}"#, "status: running", false, false),
-            ("bash_poll", "invalid", "status: running", false, false),
-            ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: exited (code 0); what it started is still running and writing here — keep polling, or stop it with bash_kill", false, true),
+        for (name, args, live, is_error, pending) in [
+            ("bash_poll", r#"{"job_id":"bg-1"}"#, true, false, true),
+            ("bash_poll", r#"{"wait_ms":null}"#, true, false, true),
+            (
+                "bash_poll",
+                r#"{"wait_ms":18446744073709551615}"#,
+                true,
+                false,
+                true,
+            ),
+            ("bash_poll", r#"{"wait_ms":0}"#, true, false, false),
+            ("bash_poll", r#"{"wait_ms":999}"#, true, false, false),
+            ("bash_poll", r#"{"wait_ms":1000}"#, true, false, true),
+            ("bash_poll", "{}", false, false, false),
+            ("bash_poll", "{}", true, true, false),
+            ("read_file", "{}", true, false, false),
+            ("bash_poll", r#"{"wait_ms":-1}"#, true, false, false),
+            ("bash_poll", "invalid", true, false, false),
         ] {
             let exec = exec(name, args);
             let result = ToolResult {
                 call_id: exec.call.id.clone(),
-                content: content.into(),
+                content: if live {
+                    "localized output"
+                } else {
+                    "status: running"
+                }
+                .into(),
                 is_error,
                 images: Vec::new(),
             };
-            assert_eq!(pending_background_wait(&exec.call, &result), pending, "{name} {args} {content}");
+            assert_eq!(
+                pending_background_wait(&exec.call, &result, live),
+                pending,
+                "{name} {args}"
+            );
         }
     }
 

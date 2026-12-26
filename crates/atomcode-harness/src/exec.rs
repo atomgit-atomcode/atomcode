@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::events::{ToolExec, ToolsExecute};
 use crate::seams::ToolsSvc;
 
-pub(crate) const MALFORMED_TOOL_NAME: &str = "Tool call not executed: the tool name contains an argument markup tag. Retry using an exact name from the available tool definitions and put parameters in the arguments field. If this tool is optional, continue without it.";
+const MALFORMED_TOOL_NAME: &str = "Tool call not executed: the tool name contains an argument markup tag. Retry using an exact name from the available tool definitions and put parameters in the arguments field. If this tool is optional, continue without it.";
 
 // Scope follows the actual execution future, including concurrent tools. Only
 // a real driver answer for this call and these exact bytes can satisfy its ask.
@@ -30,6 +30,23 @@ struct Review {
     answered: std::sync::atomic::AtomicBool,
 }
 tokio::task_local! { static REVIEW: Review; }
+
+// A policy can refuse a call before dispatch. Only an actual lookup failure
+// caused by markup in the name counts toward the malformed-round fuse.
+tokio::task_local! {
+    static MALFORMED_REJECTIONS: std::cell::RefCell<std::collections::HashSet<String>>;
+}
+
+pub(crate) async fn observe_malformed_rejections<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, std::collections::HashSet<String>) {
+    MALFORMED_REJECTIONS
+        .scope(Default::default(), async {
+            let result = work.await;
+            (result, MALFORMED_REJECTIONS.with(|ids| ids.take()))
+        })
+        .await
+}
 
 tokio::task_local! { static LIVE_OUTPUT_CALL: Option<(String, Context)>; }
 
@@ -352,6 +369,10 @@ async fn execute(
                     return error_result(&call.id, "no tool catalog is mounted");
                 };
                 let Some(tool) = toolbox.get(&call.name) else {
+                    if malformed_tool_name(&call.name) {
+                        let _ = MALFORMED_REJECTIONS
+                            .try_with(|ids| ids.borrow_mut().insert(call.id.clone()));
+                    }
                     return error_result(
                         &call.id,
                         &unknown_tool_message(&call.name, &toolbox.names()),
@@ -554,14 +575,17 @@ async fn execute(
     result
 }
 
-/// Suggestions describe only the live catalog. They never repair or dispatch a call.
-fn unknown_tool_message(name: &str, available: &[String]) -> String {
+pub(crate) fn malformed_tool_name(name: &str) -> bool {
     // The model's own argument markup (GLM) that the serving side failed to
     // split off the name. No tool name can contain it.
-    if ["arg_value>", "arg_key>"]
+    ["arg_value>", "arg_key>"]
         .iter()
         .any(|tag| name.contains(tag))
-    {
+}
+
+/// Suggestions describe only the live catalog. They never repair or dispatch a call.
+fn unknown_tool_message(name: &str, available: &[String]) -> String {
+    if malformed_tool_name(name) {
         return MALFORMED_TOOL_NAME.into();
     }
     let leaf = |name: &str| {
