@@ -380,6 +380,8 @@ struct CachedRender {
     /// nothing can change. See [`crate::markdown::render_settled`].
     settled: usize,
     settled_lines: usize,
+    /// The code block `settled` is inside of.
+    open: Option<crate::markdown::OpenFence>,
 }
 
 impl CachedRender {
@@ -391,6 +393,7 @@ impl CachedRender {
             lines: Arc::new(Vec::new()),
             settled: 0,
             settled_lines: 0,
+            open: None,
         };
         render.extend(text);
         render
@@ -412,12 +415,13 @@ impl CachedRender {
         let tail = shown
             .get(self.settled..)
             .expect("settled boundary remains in the growing display text");
-        let rendered = crate::markdown::render_settled(tail, self.key.0, Style::new());
+        let rendered = crate::markdown::render_on(tail, self.key.0, Style::new(), self.open.take());
         let lines = Arc::make_mut(&mut self.lines);
         lines.truncate(self.settled_lines);
         lines.extend(rendered.lines);
         self.settled += rendered.settled;
         self.settled_lines += rendered.settled_lines;
+        self.open = rendered.open;
     }
 }
 
@@ -514,11 +518,13 @@ impl GrowingTrim {
 #[derive(Debug)]
 pub struct Settled {
     block: Arc<Block>,
-    /// `(width, caps, rows)`. All three travel with the number, so a resize *and*
-    /// a different terminal are each a different question rather than a stale
-    /// answer.
-    rows: RwLock<Option<(u16, ShapeCaps, usize)>>,
+    /// What the block was measured under, and its rows. They travel with the number, so
+    /// a resize, a different terminal and a different language are each a different
+    /// question rather than a stale answer.
+    rows: RwLock<Option<(MeasuredUnder, usize)>>,
 }
+
+type MeasuredUnder = (u16, ShapeCaps, crate::i18n::Locale);
 
 impl Settled {
     fn new(block: Arc<Block>) -> Self {
@@ -530,6 +536,60 @@ impl Settled {
 
     pub fn block(&self) -> &Block {
         &self.block
+    }
+}
+
+/// The rows of the settled blocks on screen, kept from one frame to the next.
+///
+/// A settled block draws the same rows until the width, the terminal or the language
+/// changes, and a frame is drawn for every tick of a spinner: without this, all the
+/// Markdown, highlighting and wrapping in view was done again each time. Only what the
+/// last frame drew is kept, so the memory is that of a screen and not of a session.
+#[derive(Default)]
+pub(crate) struct DrawnRows {
+    last: Vec<Drawn>,
+    now: Vec<Drawn>,
+    language: Option<crate::i18n::Locale>,
+}
+
+struct Drawn {
+    /// Held, not only compared: an address let go of may be another block's next.
+    block: Arc<Block>,
+    ctx: RenderCtx,
+    rows: Arc<Vec<Line>>,
+}
+
+impl DrawnRows {
+    pub(crate) fn begin_frame(&mut self) {
+        self.last = std::mem::take(&mut self.now);
+        let language = crate::i18n::current_locale();
+        if self.language.replace(language) != Some(language) {
+            self.last.clear();
+        }
+    }
+
+    pub(crate) fn rows_of(&mut self, slot: &Slot, ctx: &RenderCtx) -> Arc<Vec<Line>> {
+        let Slot::Settled(settled) = slot else {
+            return match slot.rows_at(ctx).1 {
+                Some(rows) => rows,
+                None => Arc::new(slot.block().content.lines(ctx)),
+            };
+        };
+        let kept = self
+            .last
+            .iter()
+            .position(|drawn| Arc::ptr_eq(&drawn.block, &settled.block) && drawn.ctx == *ctx)
+            .map(|at| self.last.swap_remove(at).rows);
+        let rows = kept.unwrap_or_else(|| match slot.rows_at(ctx).1 {
+            Some(rows) => rows,
+            None => Arc::new(settled.block.content.lines(ctx)),
+        });
+        self.now.push(Drawn {
+            block: Arc::clone(&settled.block),
+            ctx: *ctx,
+            rows: Arc::clone(&rows),
+        });
+        rows
     }
 }
 
@@ -598,14 +658,13 @@ impl Slot {
             }
             Slot::Settled(s) => {
                 let mut measured = s.rows.write().expect("rows poisoned");
-                if let Some((w, caps, n)) = *measured {
-                    if w == ctx.width && caps == ctx.caps {
-                        return (n, None);
-                    }
+                let under = (ctx.width, ctx.caps, crate::i18n::current_locale());
+                if let Some((_, n)) = measured.filter(|(before, _)| *before == under) {
+                    return (n, None);
                 }
                 let lines = s.block.content.lines(ctx);
                 let rows = lines.len();
-                *measured = Some((ctx.width, ctx.caps, rows));
+                *measured = Some((under, rows));
                 (rows, Some(Arc::new(lines)))
             }
         }
@@ -1067,6 +1126,50 @@ mod tests {
             slot.rows_at(&RenderCtx { width: 41, ..ctx }).1.is_some(),
             "a resize is a different question and must render again"
         );
+    }
+
+    /// A frame draws what the one before it drew without rendering it again, and what
+    /// left the screen is let go.
+    #[test]
+    fn a_frame_keeps_the_rows_of_what_is_still_on_screen() {
+        #[derive(Debug)]
+        struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+        impl Content for Counted {
+            fn kind(&self) -> &'static str {
+                "counted"
+            }
+            fn content_hash(&self) -> ContentHash {
+                TwoRowsWhenUnicode.content_hash()
+            }
+            fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                TwoRowsWhenUnicode.lines(ctx)
+            }
+        }
+        let renders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = Stream::new();
+        let mut w = s.writer("test");
+        let id = w.emit(Coord::default(), Arc::new(Counted(renders.clone())));
+        w.settle_all();
+        let slot = s.get(id).expect("the block");
+        let ctx = RenderCtx {
+            width: 40,
+            caps: shape(true),
+        };
+        let mut drawn = DrawnRows::default();
+        let mut frame = |ctx: Option<RenderCtx>| {
+            drawn.begin_frame();
+            if let Some(ctx) = ctx {
+                assert_eq!(drawn.rows_of(slot, &ctx).len(), slot.rows_at(&ctx).0);
+            }
+            renders.load(Ordering::SeqCst)
+        };
+        assert_eq!(frame(Some(ctx)), 1);
+        assert_eq!(frame(Some(ctx)), 1);
+        assert_eq!(frame(Some(ctx)), 1, "still the same rows");
+        assert_eq!(frame(Some(RenderCtx { width: 41, ..ctx })), 2, "resized");
+        assert_eq!(frame(None), 2);
+        assert!(frame(Some(ctx)) > 2, "scrolled away and back");
     }
 
     #[test]

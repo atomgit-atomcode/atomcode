@@ -696,6 +696,7 @@ async fn a_native_mouse_launch_places_its_reminder_below_the_welcome() {
     let ctx = s.app.clone();
     let task = tokio::spawn(async move { ui.run(&ctx, None).await });
     until(&s, "鼠标已交还终端").await;
+    until(&s, "上手提示").await;
     let screen = s.screen();
     assert!(
         screen.find("上手提示").unwrap() < screen.find("鼠标已交还终端").unwrap(),
@@ -3616,14 +3617,19 @@ async fn the_terminal_is_told_what_the_session_is_doing() {
     allow_approval(&s).await;
     until(&s, "Written.").await;
     s.quiet().await;
-    let finished = [
-        Status::Idle,
-        Status::Working,
-        Status::Blocked(Need::Permission),
-        Status::Working,
-        Status::Done,
-    ];
-    assert_eq!(s.term.statuses(), finished);
+    let finished = s.term.statuses();
+    // This model answers at once: it may be asking within the frame that would have
+    // said the turn had started.
+    let started = usize::from(finished.get(1) == Some(&Status::Working));
+    assert_eq!(finished[0], Status::Idle);
+    assert_eq!(
+        finished[1 + started..],
+        [
+            Status::Blocked(Need::Permission),
+            Status::Working,
+            Status::Done,
+        ]
+    );
 
     // Stopped by the person: at rest, not a result to come and look at.
     s.term.type_line("again");
@@ -11185,6 +11191,7 @@ async fn the_status_row_shows_the_directory_the_host_says_the_session_is_in() {
     s.term.resize(160, 24);
     let task = s.open().await;
     until(&s, "dir-from-the-host").await;
+    until(&s, "上手提示").await;
     let status = s
         .term
         .last()

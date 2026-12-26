@@ -1496,8 +1496,8 @@ impl ToolCallBlock {
         let Outcome::Ok(text) = &self.outcome else {
             return None;
         };
-        let args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
         let prefix = text.strip_suffix("status: running")?;
+        let args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
         if !prefix.is_empty() {
             let wait = args.get("wait_ms")?.as_u64()?;
             let notice = atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(wait)?;

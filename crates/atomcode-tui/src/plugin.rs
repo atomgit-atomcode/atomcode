@@ -41,7 +41,7 @@ use crate::moment::Timestamp;
 use crate::surface::{Headless, Input, Surface, Terminal};
 
 plexus_service!(SurfaceSvc => dyn Surface, "surface", Seam, "Where a frame is painted");
-plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "tui-product-dirs", Seam, "Where the product keeps its data: the image cache and the askpass socket live under it");
+plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "tui-product-dirs", Seam, "Where the product keeps its data: the askpass socket and the sessions live under it");
 plexus_service!(ModulesSvc => Modules, "tui-modules", Core, "Mounted stream producers and view modules");
 // The region tree, as a service, because every panel that puts itself on screen
 // when it mounts needs it. Before it was a field on `Host` reachable only from
@@ -1309,6 +1309,30 @@ const OPENING_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 const RESUME_PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Ask the store for the selected session's preview, once the cursor has settled.
+fn show_resume_preview(
+    host: Arc<Host>,
+    port: Arc<dyn crate::resume::Resume>,
+    keys: Option<mpsc::UnboundedSender<Wake>>,
+) {
+    let Some((id, request)) = host.resume_preview_wanted() else {
+        return;
+    };
+    let ready = tokio::time::Instant::now() + RESUME_PREVIEW_DELAY;
+    tokio::spawn(async move {
+        tokio::time::sleep_until(ready).await;
+        if !host.resume_preview_is_current(&id, request) {
+            return;
+        }
+        let lines = port.preview(&id).await.unwrap_or_default();
+        if host.show_resume_preview(&id, request, lines) {
+            if let Some(keys) = keys {
+                let _ = keys.send(Wake::Fact);
+            }
+        }
+    });
+}
+
 /// The ways out of a policy intervention, as a person reads them.
 ///
 /// The intervention's own list, in its order: the kernel says which apply, and
@@ -1607,6 +1631,13 @@ pub const HISTORY_MOST: u32 = 200;
 /// a reason never to redraw.
 const COALESCE_LIMIT: usize = 256;
 
+/// The least time between two frames that only what the agent does asks for.
+///
+/// A reply arrives in more pieces a second than a person can see, each with the queue
+/// empty behind it, and each was a whole frame: composed, compared, written. What the
+/// person does — a key, a wheel, a resize — is drawn at once.
+const FRAME_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// How long the tip row holds "the connection check failed". Longer than an
 /// ordinary notice: it arrives seconds after the save, on its own, and is the one
 /// line that says a just-saved account will not work.
@@ -1768,6 +1799,8 @@ enum Wake {
         message: String,
     },
     Fact,
+    /// A frame held back by [`FRAME_EVERY`] may be drawn now.
+    Frame,
     ProviderModelsEnriched {
         original: crate::providers::Step,
         drafts: Vec<crate::providers::ModelDraft>,
@@ -2489,6 +2522,12 @@ impl UserInterface for Tui {
         let dirs = ctx.service::<ProductDirsSvc>();
         if let Some(dirs) = dirs.as_ref() {
             let _ = self.host.dirs.set((**dirs).clone());
+            // Every picture ever sent was also kept in here, up to 1.5 MB each, by
+            // versions that never read one back: a session keeps its own.
+            let unread = dirs.user().join("image-cache");
+            let _ = std::thread::Builder::new()
+                .name("image-cache-retention".into())
+                .spawn(move || std::fs::remove_dir_all(unread));
         }
         #[cfg(unix)]
         let _askpass = dirs.as_ref().and_then(|dirs| {
@@ -2793,6 +2832,13 @@ impl UserInterface for Tui {
         let mut replay: std::collections::VecDeque<Wake> = std::collections::VecDeque::new();
         // Wakes answered since that frame. See [`COALESCE_LIMIT`].
         let mut coalesced = 0usize;
+        // When the last frame was painted, and whether the next may not wait.
+        let mut painted_at: Option<tokio::time::Instant> = None;
+        let mut at_once = true;
+        // When the spinner last moved. The next beat is counted from here and not from
+        // the last wake: while a reply streams there is always a wake in between, and
+        // the spinner stood still for as long as text kept coming.
+        let mut last_beat = tokio::time::Instant::now();
         let mut painted_size = self.surface.size();
         let mut approval_on_screen = None;
         let mut frame = 0;
@@ -2974,7 +3020,15 @@ impl UserInterface for Tui {
                     stale |= self.on_event(event);
                 }
             }
-            if stale && !client.replaying() && (coalesced >= COALESCE_LIMIT || wake.is_empty()) {
+            let frame_wait = painted_at
+                .filter(|_| !at_once)
+                .map(|at| FRAME_EVERY.saturating_sub(at.elapsed()))
+                .filter(|left| !left.is_zero());
+            if stale
+                && !client.replaying()
+                && frame_wait.is_none()
+                && (coalesced >= COALESCE_LIMIT || wake.is_empty())
+            {
                 // The reading the frame about to be painted is drawn from. Facts
                 // absorb against whatever the last one was — a frame at most out
                 // of date, and the only reading available between commits.
@@ -3019,6 +3073,8 @@ impl UserInterface for Tui {
                 *presented_approval.lock().expect("approval poisoned") = approval_on_screen;
                 stale = false;
                 coalesced = 0;
+                at_once = false;
+                painted_at = Some(tokio::time::Instant::now());
                 // The prompt ticks exist once they are painted, and the loop
                 // may now sleep for a while.
                 self.ask_for_motion();
@@ -3035,7 +3091,12 @@ impl UserInterface for Tui {
                 .is_some();
             edge_due = held.then(|| edge_due.unwrap_or(now + EDGE_SCROLL_EVERY));
             let edge = edge_due.map(|due| due.saturating_duration_since(now));
-            let mut timer = self.next_look();
+            let beat = (last_beat + self.next_look()).saturating_duration_since(now);
+            let mut timer = beat;
+            let frame_wait = frame_wait.filter(|_| stale);
+            if let Some(left) = frame_wait {
+                timer = timer.min(left);
+            }
             if !opening_notices.is_empty() || !opening_events.is_empty() {
                 // Held back for up to `OPENING_NOTICE_WAIT`, which only a wake
                 // finds has passed.
@@ -3088,10 +3149,12 @@ impl UserInterface for Tui {
                 Some(again) => again,
                 // Due already: the queue kept the loop busy past the beat.
                 None if edge.is_some_and(|left| left.is_zero()) => Wake::EdgeScroll,
+                None if beat.is_zero() => Wake::Tick,
                 None => match tokio::time::timeout(timer, wake.recv()).await {
                     Ok(Some(w)) => w,
                     Ok(None) => Wake::Closed,
                     Err(_) if edge == Some(timer) => Wake::EdgeScroll,
+                    Err(_) if frame_wait == Some(timer) && timer < beat => Wake::Frame,
                     Err(_) => Wake::Tick,
                 },
             };
@@ -3178,7 +3241,9 @@ impl UserInterface for Tui {
                 _ => {}
             }
             let closed = matches!(woke, Wake::Closed | Wake::TerminalInputFailed(_));
+            at_once |= matches!(woke, Wake::Input(_) | Wake::EdgeScroll | Wake::Closed);
             match woke {
+                Wake::Frame => {}
                 Wake::InputOverApproval(..) => unreachable!("input was normalized"),
                 Wake::Closed => quit = true,
                 Wake::TerminalInputFailed(error) => {
@@ -3541,6 +3606,7 @@ impl UserInterface for Tui {
                     }
                 }
                 Wake::Tick => {
+                    last_beat = tokio::time::Instant::now();
                     {
                         let mut m = self.host.moment.write().expect("moment poisoned");
                         if m.scrollbar_until
@@ -6663,24 +6729,8 @@ impl Tui {
         let Some(port) = ctx.service::<crate::plugin::ResumeSvc>() else {
             return;
         };
-        let Some((id, request)) = self.host.resume_preview_wanted() else {
-            return;
-        };
-        let ready = tokio::time::Instant::now() + RESUME_PREVIEW_DELAY;
-        let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
-        tokio::spawn(async move {
-            tokio::time::sleep_until(ready).await;
-            if !host.resume_preview_is_current(&id, request) {
-                return;
-            }
-            let lines = port.preview(&id).await.unwrap_or_default();
-            if host.show_resume_preview(&id, request, lines) {
-                if let Some(keys) = keys {
-                    let _ = keys.send(Wake::Fact);
-                }
-            }
-        });
+        show_resume_preview(self.host.clone(), port, keys);
     }
 
     /// 把一个后台会话问询提到前台来：按需取回它的载荷与那个会话的日志尾巴，照屏幕上
@@ -7305,6 +7355,8 @@ impl Tui {
             let said = match port.delete(&id).await {
                 Ok(()) => {
                     host.forget_resume(&id);
+                    // The row under the cursor is another session now.
+                    show_resume_preview(host.clone(), port, keys.clone());
                     t(Msg::ResumeDeleted { id: &id }).into_owned()
                 }
                 Err(why) => t(Msg::ResumeDeleteFailed { why: &why }).into_owned(),
@@ -10634,15 +10686,6 @@ impl Tui {
                 // turn's first fact arrives, so the screen is not blank meanwhile.
                 let recognizing =
                     !images.is_empty() && client.described().is_some_and(|d| !d.supports_vision);
-                // Persist the sent images to the content-addressed cache so a
-                // later arrow-up (or a resumed session) can re-attach their bytes
-                // instead of a bare marker. Best-effort, off the moment lock; the
-                // bytes are already normalised, so nothing here re-inflates.
-                if let Some(dir) = self.host.image_cache() {
-                    for image in &images {
-                        crate::image_cache::write(&dir, image);
-                    }
-                }
                 // 人在本地跑过的那几条,跟这一句一起过去 —— 取走,不重发。
                 let context = std::mem::take(
                     &mut self
@@ -12987,11 +13030,6 @@ impl Tui {
             return false;
         }
         self.host.remember_command(line);
-        if let Some(dir) = self.host.image_cache() {
-            for image in images {
-                crate::image_cache::write(&dir, image);
-            }
-        }
         if self
             .client
             .described()

@@ -1749,6 +1749,13 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
     // The same one-shot the panic hook and `restore` race for: whoever gets
     // here first gives the screen back, and nobody does it twice.
     if SCREEN_HELD.swap(false, Ordering::SeqCst) {
+        let leave = if AWAY_FROM_SCREEN.swap(false, Ordering::SeqCst) {
+            ansi::LEAVE
+                .strip_suffix(ansi::ALT_SCREEN_OFF)
+                .unwrap_or(ansi::LEAVE)
+        } else {
+            ansi::LEAVE
+        };
         // SAFETY: writes of a fixed byte range to fd 1, and a termios round
         // trip on fd 0. All four calls are async-signal-safe; none of them
         // allocates, locks or unwinds.
@@ -1758,7 +1765,8 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
                 ansi::MOUSE_OFF.as_bytes(),
                 ansi::RESTORE_TITLE.as_bytes(),
                 crate::program_status::CLEAR.as_bytes(),
-                ansi::LEAVE.as_bytes(),
+                ansi::ALT_SCROLL_OFF.as_bytes(),
+                leave.as_bytes(),
             ] {
                 libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len());
             }

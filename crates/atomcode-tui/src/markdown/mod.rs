@@ -71,9 +71,18 @@ pub struct Rendered {
     pub settled: usize,
     /// How many of `lines` that prefix covers.
     pub settled_lines: usize,
+    /// The code block `settled` is inside of, for rendering on from there.
+    pub open: Option<OpenFence>,
 }
 
-#[derive(Clone, Copy)]
+/// A code block whose end has not arrived.
+#[derive(Clone, Debug)]
+pub struct OpenFence {
+    opener: CodeFence,
+    lang: String,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct CodeFence {
     marker: u8,
     length: usize,
@@ -106,34 +115,38 @@ impl CodeFence {
 /// The streaming answer is one block whose text only grows, and re-rendering
 /// all of it every frame is what makes a frame cost the length of the answer.
 /// Everything up to `settled` is fixed: it ends on a line boundary, outside any
-/// fence and outside any table block. A caller may keep `lines[..settled_lines]`
-/// and render only the rest next time, because appending source lines can change
-/// nothing before the last boundary that was outside both.
+/// table block. A caller may keep `lines[..settled_lines]` and render only the rest
+/// next time with [`render_on`], because appending source lines can change nothing
+/// before it.
 ///
-/// Two things are *not* settled, wherever they start:
+/// A **code block** settles line by line: each is drawn as itself, under a label
+/// that is there from the first line on. A long file written into one was rendered
+/// from its first line for every few characters that arrived.
 ///
-/// * an **open fence** — its body is emitted only when the fence closes, and the
-///   rule above it then gains the language label, both retroactively;
-/// * a **buffered table block** — a row is only known to be a table row once a
-///   delimiter row shows up, and every row's arrival can change every column's
-///   width, so the whole block is re-laid-out at once.
-///
-/// So `settled` stays before the opener, and before the first buffered row,
-/// until each is resolved.
+/// A **buffered table block** does not: a row is only known to be a table row once a
+/// delimiter row shows up, and every row's arrival can change every column's width,
+/// so the whole block is re-laid-out at once. `settled` stays before its first row
+/// until it ends.
 pub fn render_settled(text: &str, w: u16, base: Style) -> Rendered {
+    render_on(text, w, base, None)
+}
+
+/// [`render_settled`], from a point inside `open`.
+pub fn render_on(text: &str, w: u16, base: Style, open: Option<OpenFence>) -> Rendered {
     if w == 0 {
         return Rendered {
             lines: Vec::new(),
             settled: 0,
             settled_lines: 0,
+            open,
         };
     }
     let mut out = Vec::new();
-    let mut in_code: Option<(CodeFence, String)> = None;
-    let mut code_lines: Vec<String> = Vec::new();
+    let mut in_code = open.clone();
+    let mut settled_in = open;
     // Rows of a table block that has not ended yet. See `settled` above.
     let mut table_rows: Vec<String> = Vec::new();
-    // The offset of the last line boundary seen outside a fence, and how many
+    // The offset of the last line boundary seen outside a table, and how many
     // lines had been produced by then.
     let mut settled = 0usize;
     let mut settled_lines = 0usize;
@@ -148,22 +161,22 @@ pub fn render_settled(text: &str, w: u16, base: Style) -> Rendered {
         let body = trimmed.trim_start();
         let indent = trimmed.len() - body.len();
         // Fences first: inside a block, nothing else is markdown.
-        if let Some((opener, lang)) = in_code.as_ref() {
+        if let Some(OpenFence { opener, lang }) = in_code.as_ref() {
             if opener.closes(body) {
-                out.extend(code_block(&code_lines, lang, w, base));
-                code_lines.clear();
                 in_code = None;
             } else {
-                code_lines.push(trimmed.to_string());
+                out.extend(code_line(trimmed, lang, w, base));
             }
         } else if let Some((opener, rest)) = CodeFence::parse(body)
             .filter(|(fence, rest)| fence.marker != b'`' || !rest.contains('`'))
         {
             flush_table(&mut table_rows, &mut out, w, base);
-            in_code = Some((
-                opener,
-                rest.split_whitespace().next().unwrap_or("").to_string(),
-            ));
+            let lang = rest.split_whitespace().next().unwrap_or("").to_string();
+            // Not while its name is still arriving, a letter at a time.
+            if complete {
+                out.extend(code_label(&lang, w));
+            }
+            in_code = Some(OpenFence { opener, lang });
         } else {
             match table_row(body) {
                 Some(row) => table_rows.push(row),
@@ -174,27 +187,20 @@ pub fn render_settled(text: &str, w: u16, base: Style) -> Rendered {
             }
         }
         off = if complete { line_end + 1 } else { line_end };
-        if complete && in_code.is_none() && table_rows.is_empty() {
+        if complete && table_rows.is_empty() {
             settled = off;
             settled_lines = out.len();
+            settled_in = in_code.clone();
         }
     }
-    // An unterminated fence is common in a stream that is still arriving; show
-    // what there is rather than swallowing it. A table block that never got its
-    // closing blank line is the same case.
-    if let Some((_, lang)) = in_code.filter(|_| !code_lines.is_empty()) {
-        let visible_lang = if is_plaintext(&lang) {
-            lang.as_str()
-        } else {
-            ""
-        };
-        out.extend(code_block(&code_lines, visible_lang, w, base));
-    }
+    // A table block that never got its closing blank line is common in a stream that
+    // is still arriving; show what there is rather than swallowing it.
     flush_table(&mut table_rows, &mut out, w, base);
     Rendered {
         lines: out,
         settled,
         settled_lines,
+        open: settled_in,
     }
 }
 
@@ -808,9 +814,15 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                 ));
                 used = 0;
             }
-            for word in segment.split_inclusive(' ') {
+            // What has been placed on this row and not pushed yet: one span for a run
+            // of words, not one for each.
+            let mut run = String::new();
+            for word in width::words(segment) {
                 let ww = width::str_width(word);
                 if used > 0 && used + ww > body {
+                    if !run.is_empty() {
+                        current.push(span.recut(std::mem::take(&mut run)));
+                    }
                     out.push(std::mem::replace(
                         &mut current,
                         Line::from_spans(vec![Span::styled(" ".repeat(indent), prefix_style)]),
@@ -818,6 +830,9 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                     used = 0;
                 }
                 if ww > body {
+                    if !run.is_empty() {
+                        current.push(span.recut(std::mem::take(&mut run)));
+                    }
                     // A token longer than the line: hard-break it, never loop.
                     let mut rest = word;
                     while !rest.is_empty() {
@@ -848,9 +863,12 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                         current.push(span.recut(piece));
                     }
                 } else {
-                    current.push(span.recut(word.to_string()));
+                    run.push_str(word);
                     used += ww;
                 }
+            }
+            if !run.is_empty() {
+                current.push(span.recut(run));
             }
         }
     }
@@ -864,32 +882,25 @@ fn is_plaintext(lang: &str) -> bool {
         .any(|alias| lang.eq_ignore_ascii_case(alias))
 }
 
-/// Plaintext fences retain literal layout without code chrome; code fences
-/// keep a language label and highlighted source without copyable decoration.
-fn code_block(lines: &[String], lang: &str, w: u16, base: Style) -> Vec<Line> {
+/// The row above a code block that names its language, when it has one to name.
+fn code_label(lang: &str, w: u16) -> Option<Line> {
+    (!lang.is_empty() && !is_plaintext(lang)).then(|| {
+        Line::from_spans(vec![Span::styled(lang.to_string(), heading())])
+            .truncate(w as usize)
+            .with_background(Color::role(Role::PanelBg))
+    })
+}
+
+/// One line of a code block. Plaintext fences retain literal layout without code
+/// chrome; code fences are highlighted, without copyable decoration.
+fn code_line(line: &str, lang: &str, w: u16, base: Style) -> Vec<Line> {
     if is_plaintext(lang) {
-        return lines
-            .iter()
-            .flat_map(|line| wrap_spans(&[Span::styled(line.clone(), base)], w, "", base))
-            .collect();
+        return wrap_spans(&[Span::styled(line.to_string(), base)], w, "", base);
     }
-    let background = Color::role(Role::PanelBg);
-    let mut out = Vec::new();
-    if !lang.is_empty() {
-        out.push(
-            Line::from_spans(vec![Span::styled(lang.to_string(), heading())])
-                .truncate(w as usize)
-                .with_background(background),
-        );
-    }
-    for line in lines {
-        out.extend(
-            wrap_spans(&highlight(line, lang), w, "", fence())
-                .into_iter()
-                .map(|row| row.with_background(background)),
-        );
-    }
-    out
+    wrap_spans(&highlight(line, lang), w, "", fence())
+        .into_iter()
+        .map(|row| row.with_background(Color::role(Role::PanelBg)))
+        .collect()
 }
 
 const KEYWORDS: &[&str] = &[
@@ -1077,8 +1088,9 @@ mod tests {
         "> quoted\n> more\n",
         "before\n```rust\nfn main() {}\n```\nafter\n",
         "before\n```bash\npsql \"$DATABASE_URL\" -c \"SELECT asin, data->>'sameFamilySummary' AS family FROM listings;\"\n```\nafter\n",
-        // An open fence: the rule above it gains `rust` only when it closes.
+        // An open fence, cut at a line and inside one.
         "before\n```rust\nfn main() {\n",
+        "before\n```rust\nfn main() {\n    let x",
         // Streaming in: nothing is complete yet.
         "half a li",
         "中文段落也要能换行\n第二行\n",
@@ -1138,10 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_fence_is_never_settled_past_its_opening() {
-        // The block is emitted only when the fence closes, and the rule above it
-        // then gains the language label — so everything from the opener on is
-        // still in flux, and the settled prefix must stop before it.
+    fn a_code_block_settles_line_by_line_and_looks_the_same_before_it_ends() {
         let text = "intro\n\n```rust\nfn main() {\n    let x = 1;\n";
         let r = render_settled(text, 40, Style::new());
         #[allow(
@@ -1149,10 +1158,20 @@ mod tests {
             reason = "`r.settled` is an offset this renderer produced at a line boundary (the byte after a `\\n`), so it is a char boundary"
         )]
         let prefix = &text[..r.settled];
-        assert_eq!(
-            prefix, "intro\n\n",
-            "settled stops at the last boundary outside the fence"
+        assert_eq!(prefix, text, "every whole line of it");
+        // Drawn on from inside the block, one piece at a time, it is what it is drawn
+        // in one go, label and colours too.
+        let whole = render(
+            "```rust\nfn main() {\n    let x = 1;\n}\n```\ndone",
+            40,
+            Style::new(),
         );
+        let first = render_on("```rust\nfn main() {\n", 40, Style::new(), None);
+        let second = render_on("    let x = 1;\n}\n```\ndone", 40, Style::new(), first.open);
+        let mut pieces = first.lines[..first.settled_lines].to_vec();
+        assert_eq!(pieces[0].plain(), "rust");
+        pieces.extend(second.lines);
+        assert_eq!(pieces, whole);
         // Closing the fence settles the whole block — everything but the empty
         // line after the final newline, which more text could still extend.
         let closed = format!("{text}```\n");
@@ -1180,7 +1199,7 @@ mod tests {
                 )]
                 let tail = &doc[r.settled..];
                 assert_eq!(
-                    render(tail, w, Style::new()),
+                    render_on(tail, w, Style::new(), r.open).lines,
                     r.lines[r.settled_lines..].to_vec(),
                     "tail {tail:?} of {doc:?} at width {w}"
                 );
@@ -1705,16 +1724,46 @@ mod tests {
         );
     }
 
+    /// Chinese has no spaces, and a line may end between any two of its characters. As
+    /// one long word it went to a new row whole after a bold run, and left the rest of
+    /// the first one empty.
     #[test]
-    fn nested_fence_streaming_keeps_the_open_block_unsettled() {
+    fn chinese_after_a_bold_run_goes_on_in_the_same_row() {
+        let out = plain("**重点**：这是一段没有空格的中文，应该接着写下去。", 20);
+        assert_eq!(out[0], "重点：这是一段没有空");
+        assert_eq!(
+            out.concat(),
+            "重点：这是一段没有空格的中文，应该接着写下去。"
+        );
+        // No row starts with what ends a phrase, or ends with what opens one.
+        for w in 8..40 {
+            let out = plain("他说：“好的，（可以）。”然后用 Rust 写了《指南》！", w);
+            for row in &out {
+                let first = row.trim_start().chars().next();
+                let last = row.trim_end().chars().last();
+                assert!(
+                    !first.is_some_and(|c| "，。）》！：”".contains(c)),
+                    "{w}: {out:?}"
+                );
+                assert!(!last.is_some_and(|c| "“（《".contains(c)), "{w}: {out:?}");
+            }
+            assert!(out.iter().all(|row| width::str_width(row) <= w as usize));
+        }
+        // A word of another script is still kept whole.
+        assert_eq!(
+            plain("使用 atomcode 编写", 10),
+            ["使用 ", "atomcode ", "编写"]
+        );
+    }
+
+    #[test]
+    fn a_fence_inside_a_longer_one_does_not_end_it() {
         let text = "before\n````markdown\n# literal\n```bash\necho hello\n```\n~~~~\n";
         for width in [20, 80] {
             let r = render_settled(text, width, Style::new());
-            assert_eq!(r.settled, "before\n".len());
-            assert_eq!(
-                render(text.get(r.settled..).unwrap(), width, Style::new()),
-                r.lines[r.settled_lines..]
-            );
+            assert_eq!(r.settled, text.len());
+            let after = render_on("# still literal\n", width, Style::new(), r.open);
+            assert_eq!(after.lines[0].plain(), "# still literal");
             let closed = format!("{text}````\n");
             let r = render_settled(&closed, width, Style::new());
             assert_eq!(r.settled, closed.len());
@@ -1803,7 +1852,8 @@ mod tests {
             prose[0]
                 .spans
                 .iter()
-                .any(|s| s.text == "homework2" && s.style.fg == Some(Color::role(Role::Accent))),
+                .any(|s| s.text.contains("homework2")
+                    && s.style.fg == Some(Color::role(Role::Accent))),
             "inline code stays accent: {prose:?}"
         );
     }

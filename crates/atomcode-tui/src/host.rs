@@ -572,10 +572,12 @@ impl Presentation {
     ///
     /// [`tool_show`]: Self::tool_show
     /// [`is_block_folded`]: Self::is_block_folded
+    ///
+    /// Not a [`bump`](Self::bump): the call has only now opened, so nothing measured or
+    /// drawn is of it yet, and a bump would have every block of the conversation
+    /// measured again for each call the agent makes.
     pub fn fold_by_default(&mut self, id: BlockId) {
-        if self.auto_folded.insert(id) {
-            self.bump();
-        }
+        self.auto_folded.insert(id);
     }
 }
 
@@ -1620,6 +1622,7 @@ pub struct Host {
     /// instead of one somebody has to remember — and the two revisions are
     /// bumped by every writer, not by the call sites that happen to exist today.
     row_index: Mutex<RowIndex>,
+    drawn_rows: Mutex<crate::block::DrawnRows>,
     history_layout_rows: std::sync::atomic::AtomicUsize,
     /// The in-flow user bar shown while a picture is being recognised for a
     /// text-only model, before the message that carries it is logged.
@@ -1683,6 +1686,8 @@ struct RowIndex {
     /// match the picture, which is the "one number, two answers" failure this
     /// table exists to avoid. See [`crate::block::ShapeCaps`].
     caps: crate::block::ShapeCaps,
+    /// And the language: a sentence of ours wraps where its words end.
+    locale: crate::i18n::Locale,
     presentation: u64,
     /// Whether the turn was still running when this index was built. It is
     /// part of the key for the same reason the presentation revision is: a
@@ -1828,11 +1833,6 @@ impl RowIndex {
 }
 
 impl Host {
-    /// Where sent images are cached: `<user tree>/image-cache`.
-    pub fn image_cache(&self) -> Option<std::path::PathBuf> {
-        self.dirs.get().map(|dirs| dirs.user().join("image-cache"))
-    }
-
     /// Our own per-project dir's name, for the file index; empty when unset.
     pub fn project_dir_name(&self) -> &str {
         self.dirs
@@ -1872,12 +1872,14 @@ impl Host {
             last_room: Mutex::new(Rect::default()),
             pin_gate: Mutex::new(()),
             history_layout_rows: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            drawn_rows: Mutex::default(),
             row_index: Mutex::new(RowIndex {
                 #[cfg(test)]
                 measurements: 0,
                 loaded_start: usize::MAX,
                 width: 0,
                 caps: crate::block::ShapeCaps::of(&crate::caps::Caps::default()),
+                locale: crate::i18n::current_locale(),
                 presentation: 0,
                 activity: crate::moment::Activity::default(),
                 measured: Vec::new(),
@@ -1964,6 +1966,7 @@ impl Host {
             loaded_start: usize::MAX,
             width: 0,
             caps: crate::block::ShapeCaps::of(&crate::caps::Caps::default()),
+            locale: crate::i18n::current_locale(),
             presentation: 0,
             activity: crate::moment::Activity::default(),
             measured: Vec::new(),
@@ -5454,7 +5457,7 @@ impl Host {
         m.sheet = None;
         let mut panel = crate::bg::Panel::new(moved);
         let view = m.bg.clone();
-        panel.settle(&view);
+        panel.settle(&view, None);
         m.bg_panel = Some(panel);
         true
     }
@@ -5472,7 +5475,7 @@ impl Host {
         if let Some(panel) = m.bg_panel.as_mut() {
             panel.aim = Some(session.to_string());
             panel.return_to = return_to;
-            panel.settle(&view);
+            panel.settle(&view, None);
         }
         true
     }
@@ -5532,9 +5535,14 @@ impl Host {
         if m.bg == view {
             return false;
         }
+        let under = m
+            .bg_panel
+            .as_ref()
+            .and_then(|panel| m.bg.at(panel.cursor))
+            .map(|session| session.id.clone());
         m.bg = view.clone();
         if let Some(panel) = m.bg_panel.as_mut() {
-            panel.settle(&view);
+            panel.settle(&view, under.as_deref());
         }
         true
     }
@@ -7057,6 +7065,8 @@ impl Host {
         let stream = self.stream.read().expect("stream poisoned");
         let pres = self.presentation.read().expect("presentation poisoned");
         let calls_apart = pres.calls_apart();
+        let mut drawn = self.drawn_rows.lock().expect("drawn rows poisoned");
+        drawn.begin_frame();
         let mut out: Vec<Line> = Vec::new();
         // Grown in lockstep with `out`, so a row and its owner cannot get out
         // of step — the alternative is two loops that agree until one changes.
@@ -7236,10 +7246,7 @@ impl Host {
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let mut lines = match slot.rows_at(&ctx).1 {
-                    Some(lines) => lines,
-                    None => Arc::new(block.content.lines(&ctx)),
-                };
+                let mut lines = drawn.rows_of(slot, &ctx);
                 if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
                     let elapsed = moment.now.0.saturating_sub(since.0);
                     block.content.animate_opening(
@@ -7695,24 +7702,22 @@ impl Host {
                     };
                     *self.last_room.lock().expect("room poisoned") = pane_room;
                     frame.place("stream", pane.block_rect, lines);
-                    if let Some(bar) = crate::scrollbar::Bar::new(
-                        Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
-                        if rect.right() < w {
-                            self.scroll_limit(size, &moment)
-                        } else {
-                            0
-                        },
-                        moment.scroll.0,
-                        pane.scroll_rect.h,
-                    ) {
-                        if crate::scrollbar::visible(&moment, tokio::time::Instant::now()) {
-                            frame.place(
-                                "conversation-scrollbar",
-                                bar.track,
-                                bar.lines(&moment.caps),
-                            );
-                            self.hits.lock().expect("hits poisoned").scrollbar = Some(bar);
-                        }
+                    // Asked first: how far the conversation scrolls takes a walk
+                    // over the whole of it, and most screens have no bar.
+                    let bar = (rect.right() < w
+                        && crate::scrollbar::visible(&moment, tokio::time::Instant::now()))
+                    .then(|| {
+                        crate::scrollbar::Bar::new(
+                            Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
+                            self.scroll_limit(size, &moment),
+                            moment.scroll.0,
+                            pane.scroll_rect.h,
+                        )
+                    })
+                    .flatten();
+                    if let Some(bar) = bar {
+                        frame.place("conversation-scrollbar", bar.track, bar.lines(&moment.caps));
+                        self.hits.lock().expect("hits poisoned").scrollbar = Some(bar);
                     }
                     // A tail module is placed under **its own id**, not a
                     // path: `named_twice` already refuses a tree that names one
@@ -8330,8 +8335,10 @@ impl Host {
         retain_loaded: bool,
     ) -> std::sync::MutexGuard<'a, RowIndex> {
         let mut idx = self.row_index.lock().expect("row index poisoned");
+        let locale = crate::i18n::current_locale();
         if idx.width != ctx.width
             || idx.caps != ctx.caps
+            || idx.locale != locale
             || idx.presentation != pres.revision()
             || idx.activity != activity
         {
@@ -8340,6 +8347,7 @@ impl Host {
             idx.loaded_start = usize::MAX;
             idx.width = ctx.width;
             idx.caps = ctx.caps;
+            idx.locale = locale;
             idx.presentation = pres.revision();
             idx.activity = activity;
         }

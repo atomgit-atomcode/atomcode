@@ -321,6 +321,19 @@ fn word_wrap(plain: &str, max: usize) -> Vec<String> {
         if tw > max {
             // Cannot fit on any line: break it by grapheme, and keep the
             // trailing partial as the current line so following words pack on.
+            // Chinese goes on in the row it is in, where a long name starts its own.
+            let mut token = token;
+            if !cur.is_empty() && token.starts_with(width::is_cjk) {
+                let head = width::take_width(token, max.saturating_sub(cur_w + 1));
+                if let Some(rest) = token
+                    .strip_prefix(head.as_str())
+                    .filter(|_| !head.is_empty())
+                {
+                    cur.push(' ');
+                    cur.push_str(&head);
+                    token = rest;
+                }
+            }
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
                 cur_w = 0;

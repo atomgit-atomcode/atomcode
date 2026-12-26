@@ -130,7 +130,7 @@ fn preview_of<'a>(
 fn layout(
     view: &ResumeView,
     panel: &Panel,
-    preview: Option<Option<&Vec<String>>>,
+    mut preview: Option<Option<&Vec<String>>>,
     h: usize,
 ) -> Vec<Row> {
     let mut rows = vec![
@@ -149,7 +149,16 @@ fn layout(
     } else {
         // 上面 chrome、下面空行加提示各占了地方之后,列表还剩多少行。`h == usize::MAX`
         // 是 `height` 在问「要多少行」,答案是整张列表,仍夹在一块面板能占的上限里。
-        let cap = h.saturating_sub(rows.len() + 2).min(MOST);
+        // 预览的那几行先留出来:面板超高是从底下裁的,裁掉的会是按键提示。留完放不下
+        // 几个会话的矮窗口,让预览让位。
+        let room = h.saturating_sub(rows.len() + 2);
+        let previewed = preview.map_or(0, |_| 1 + PREVIEW_ROWS);
+        if room < previewed + listed.len().min(4) {
+            preview = None;
+        }
+        let cap = room
+            .saturating_sub(preview.map_or(0, |_| previewed))
+            .min(MOST);
         let (from, to) = if listed.len() > cap {
             // 那条「还有多少没画」自己也要占一行,从同一份预算里扣。
             let room = cap.saturating_sub(1).max(1);
@@ -537,6 +546,22 @@ mod tests {
         // 不在列表里的会话:一行都不标,而不是退回去标第一条。
         let none = text_as(&view, &panel, None, 60, "somewhere-else").join("\n");
         assert!(!none.contains("（当前）"), "{none}");
+    }
+
+    /// 24 行的终端、一长串会话:预览占的行从列表里出,按键提示一直在。
+    #[test]
+    fn the_key_legend_stays_when_the_sessions_and_the_preview_do_not_both_fit() {
+        let view = ResumeView::new((0..30).map(|at| session(&format!("s{at}"), None)).collect());
+        for h in [9, 12, 20, 24] {
+            for preview in [None, Some(None), Some(Some(&vec!["你: 一句".to_string()]))] {
+                let rows = layout(&view, &Panel::new(), preview, h);
+                assert!(rows.len() <= h, "{h}: {rows:?}");
+                assert_eq!(rows.last(), Some(&Row::Legend));
+                assert!(rows.contains(&Row::Session(0)));
+            }
+        }
+        let rows = layout(&view, &Panel::new(), Some(None), 24);
+        assert!(rows.contains(&Row::PreviewWaiting));
     }
 
     /// 预览长短不一,面板一样高。
