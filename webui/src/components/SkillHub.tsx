@@ -3,7 +3,7 @@ import { changeSkillHub, getSkillHub, type HubChange, type SkillHubCatalog } fro
 import { useSettings } from '../settings';
 import { refreshSkills } from '../skills';
 
-export function SkillHub({ query, create }: { query: string; create: () => void }) {
+export function SkillHub({ query, create }: { query: string; create?: () => void }) {
   const { lang, t } = useSettings();
   const [catalog, setCatalog] = useState<SkillHubCatalog>();
   const [category, setCategory] = useState('');
@@ -60,13 +60,13 @@ export function SkillHub({ query, create }: { query: string; create: () => void 
         {[...categories].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select>
       <span class="capability-desc">{t('hub.count', { n: rows.length })}</span>
-      <button class="btn" disabled={disabled} onClick={() => void change({ action: 'sync' })}>{busy === '@sync' ? '…' : t('hub.sync')}</button>
+      {catalog.writable && <button class="btn" disabled={disabled} onClick={() => void change({ action: 'sync' })}>{busy === '@sync' ? '…' : t('hub.sync')}</button>}
     </div>}
     {!catalog && !error && <p role="status" class="capability-empty">{t('sidebar.skillsLoading')}</p>}
     {catalog && !catalog.writable && <p class="capability-desc">{t('hub.readonly')}</p>}
     {error && <p role="alert" class="capability-error">{error} <button class="btn" disabled={!!busy} onClick={() => { setError(''); void load(); }}>{t('cards.retry')}</button></p>}
     {notice && <p role="status" class="capability-desc">{notice}</p>}
-    {catalog && !rows.length && <p class="capability-empty">{t('skills.noMatch')} <button class="btn" onClick={create}>{t('cap.addSkill')}</button></p>}
+    {catalog && !rows.length && <p class="capability-empty">{t('skills.noMatch')} {create && <button class="btn" onClick={create}>{t('cap.addSkill')}</button>}</p>}
     {rows.slice(0, limit).map(item => {
       const { name } = item;
       const description = (zh ? item.zh : item.description) || item.description || item.zh;
@@ -80,7 +80,7 @@ export function SkillHub({ query, create }: { query: string; create: () => void 
           </div>
         </details>
         <div class="cap-actions">
-          {busy === name ? <span role="status">{t('hub.working')}</span> : item.installed ? <>
+          {!catalog?.writable ? (item.installed && <span>{t('pkg.installedTitle')}</span>) : busy === name ? <span role="status">{t('hub.working')}</span> : item.installed ? <>
             <span class="capability-desc">{t('pkg.installedTitle')}</span>
             <button class="btn" disabled={disabled} onClick={() => void change({ action: 'update', name })}>{t('hub.update')}</button>
             <button class="cap-remove" disabled={disabled} onClick={() => void change({ action: 'uninstall', name })}>{t('hub.remove')}</button>

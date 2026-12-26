@@ -1281,6 +1281,15 @@ pub async fn mcp_session(session: String, paused: Option<bool>) -> Result<bool, 
     }
 }
 
+pub(crate) async fn mcp_server_action(
+    session: &str,
+    server: String,
+    action: atomcode_coding::parts::McpAction,
+) -> Result<(), HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.mcp_server_action(session, server, action).await
+}
+
 pub async fn mcp_servers() -> Result<(PathBuf, Vec<crate::live_hub::LiveMcpServer>), HubError> {
     hub().mcp_servers().await
 }

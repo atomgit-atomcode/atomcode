@@ -3389,6 +3389,16 @@ impl CodingRuntimeHandle {
         server: String,
         action: crate::parts::McpAction,
     ) -> Result<(), RuntimeError> {
+        self.mcp_act_with_change(server, action).await.map(|_| ())
+    }
+
+    /// Return the exact transition for drivers tracking a session binding.
+    /// In-place server operations leave the binding unchanged.
+    pub async fn mcp_act_with_change(
+        &self,
+        server: String,
+        action: crate::parts::McpAction,
+    ) -> Result<Option<SessionChanged>, RuntimeError> {
         if matches!(
             action,
             crate::parts::McpAction::PauseAll | crate::parts::McpAction::ResumeAll
@@ -3399,7 +3409,7 @@ impl CodingRuntimeHandle {
                     session: None,
                 })
                 .await
-                .map(|_| ());
+                .map(Some);
         }
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
@@ -3413,10 +3423,10 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let applied = result.await.map_err(|_| RuntimeError::Unavailable)??;
         if applied == McpActionApplied::InPlace {
-            return Ok(());
+            return Ok(None);
         }
         match self.reload_capabilities().await {
-            Ok(_) => Ok(()),
+            Ok(changed) => Ok(Some(changed)),
             Err(RuntimeError::Busy) => Err(RuntimeError::ReconfigureFailed(format!(
                 "the change to MCP server '{server}' is saved, but a turn started before it \
                  could be applied; run /mcp reload when the turn ends"

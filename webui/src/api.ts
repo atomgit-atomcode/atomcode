@@ -893,6 +893,9 @@ export interface McpServerInfo {
 }
 
 export interface McpStatusInfo {
+  writable?: boolean;
+  source?: 'live' | 'daemon';
+  transports?: Record<string, 'stdio' | 'http'>;
   user_servers?: string[];
   servers: McpServerInfo[];
   /** Whether the current project is trusted for MCP. Absent on older daemons — treat as untrusted. */
@@ -2851,7 +2854,20 @@ async function postDshChange(change: object): Promise<void> {
   window.dispatchEvent(new Event('dsh-packages-changed'));
 }
 
+export interface InstalledCapabilities {
+  writable: boolean;
+  plugins: string[];
+  commands: SkillInfo[];
+}
+export async function getInstalledCapabilities(): Promise<InstalledCapabilities> {
+  return readJson(await apiFetch('/skills/installed', { headers: authHeaders(), cache: 'no-store' }));
+}
+
 export type CapabilityChange =
+  | { action: 'import_mcp'; config: unknown }
+  | { action: 'edit_mcp'; name: string; entry: unknown }
+  | { action: 'toggle_mcp'; name: string; disabled: boolean; session?: string }
+  | { action: 'reconnect_mcp'; name: string; session: string }
   | { action: 'add_stdio'; name: string; command: string; args: string[] }
   | { action: 'add_http'; name: string; url: string }
   | { action: 'add_skill'; name: string; description: string; body: string }

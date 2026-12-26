@@ -473,11 +473,12 @@ async fn the_runtime_edits_the_host_kept_documents_through_update() {
         .await
         .expect("disable");
     assert_eq!(user_config.json()["mcpServers"]["u"]["disabled"], true);
-    runtime
+    assert!(runtime
         .handle
-        .mcp_act("u".into(), McpAction::Enable)
+        .mcp_act_with_change("u".into(), McpAction::Enable)
         .await
-        .expect("enable");
+        .expect("enable")
+        .is_none());
     assert_eq!(
         spawned(),
         before,
@@ -611,11 +612,12 @@ async fn enabling_a_server_disabled_at_start_still_prepares_it() {
         .await
         .unwrap();
     assert!(!env.spawns().exists());
-    runtime
+    assert!(runtime
         .handle
-        .mcp_act("u".into(), McpAction::Enable)
+        .mcp_act_with_change("u".into(), McpAction::Enable)
         .await
-        .unwrap();
+        .unwrap()
+        .is_some());
     runtime
         .handle
         .wait_mcp_ready(std::time::Duration::from_secs(10))

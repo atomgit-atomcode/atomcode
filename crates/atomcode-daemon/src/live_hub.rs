@@ -1523,6 +1523,44 @@ impl LiveViewHub {
         Ok(snapshot.paused)
     }
 
+    pub(crate) async fn mcp_server_action(
+        &self,
+        session: &str,
+        server: String,
+        action: atomcode_coding::parts::McpAction,
+    ) -> Result<(), HubError> {
+        let (binding, handle) = self.bound_handle()?;
+        if binding.session_id != session {
+            return Err(HubError::StaleBinding);
+        }
+        let snapshot = handle
+            .mcp_rows()
+            .await
+            .map_err(|e| HubError::RuntimeRejected(e.to_string()))?;
+        if snapshot.session_id.as_deref() != Some(session)
+            || !snapshot.rows.iter().any(|row| {
+                row.name == server
+                    && (action == atomcode_coding::parts::McpAction::Reconnect
+                        || row.source == atomcode_capabilities::mcp::McpConfigSource::User)
+            })
+        {
+            return Err(HubError::StaleBinding);
+        }
+        let handle = self.bound_handle_for(&binding)?;
+        let changed = handle
+            .mcp_act_with_change(server, action)
+            .await
+            .map_err(|e| HubError::RuntimeRejected(e.to_string()))?;
+        if let Some(changed) = changed {
+            self.commit_changed_snapshot(&binding, &handle, &changed)
+                .await?;
+            wait_mcp_ready_after_transition(&handle).await;
+            Ok(())
+        } else {
+            self.bound_handle_for(&binding).map(|_| ())
+        }
+    }
+
     pub async fn quality(&self, session: String, args: String) -> Result<String, HubError> {
         let (binding, handle) = self.bound_handle()?;
         if binding.session_id != session {
@@ -3578,6 +3616,15 @@ mod tests {
         for paused in [None, Some(true), Some(false)] {
             assert_eq!(
                 hub.mcp_session("session-b".into(), paused).await,
+                Err(HubError::StaleBinding)
+            );
+            assert_eq!(hub.binding().unwrap().id, before.id);
+        }
+        use atomcode_coding::parts::McpAction;
+        for action in [McpAction::Reconnect, McpAction::Enable, McpAction::Disable] {
+            assert_eq!(
+                hub.mcp_server_action("session-b", "docs".into(), action)
+                    .await,
                 Err(HubError::StaleBinding)
             );
             assert_eq!(hub.binding().unwrap().id, before.id);

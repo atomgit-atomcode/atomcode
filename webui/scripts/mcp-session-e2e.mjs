@@ -21,14 +21,17 @@ try {
   if(hold)await new Promise(resolve=>{release=resolve;});
   if(!hold)states[body.session]=body.paused;return route.fulfill({json:{paused:body.paused}});
  });
+ let writable = true;
  const changes = [];
  const servers = [{name:'fixture',status:'connected',tool_count:1}, {name:'fs',status:'error',error:'Cannot access directory /tmp/'+'a'.repeat(400)}];
  const skills = [{name:'plugin:fixed',description:'Plugin'}];
  await page.route('**/skills', r => r.fulfill({json:skills}));
- await page.route('**/mcp/status',r=>r.fulfill({json:{servers,user_servers:['fs'],trusted:true,blocked:[]}}));
+ await page.route('**/skills/installed', r => r.fulfill({json:{writable,plugins:['plugin','cmd-only'],commands:[{name:'cmd-only:worktree',description:'Manage worktrees'}]}}));
+ await page.route('**/mcp/status',r=>r.fulfill({json:{servers,writable,source:'live',user_servers:['fs'],trusted:true,blocked:[]}}));
  await page.route('**/capabilities/change', r => {
    const change = r.request().postDataJSON();
    changes.push(change);
+   if (change.action === 'toggle_mcp') servers[1].status=change.disabled ? 'disabled' : 'error';
    if (change.action === 'remove_mcp') servers.pop();
    if (change.action === 'add_skill') skills.push({...change, removable:true});
    if (change.action === 'remove_skill') skills.pop();
@@ -57,6 +60,31 @@ try {
  assert(await page.locator('.capability-page').evaluate(el=>el.scrollWidth<=el.clientWidth));
  assert.equal(await page.locator('.cap-remove').count(),1);
  page.on('dialog', dialog => dialog.accept());
+ const fsRow=page.locator('.capability-row').filter({hasText:'fs'});
+ await fsRow.getByText('重连',{exact:true}).click();
+ await fsRow.getByText('停用',{exact:true}).click();
+ await fsRow.getByText('启用',{exact:true}).click();
+ await fsRow.getByText('编辑',{exact:true}).click();
+ assert.deepEqual(changes.slice(-3),[
+   {action:'reconnect_mcp',name:'fs',session:'a'},
+   {action:'toggle_mcp',name:'fs',disabled:true,session:'a'},
+   {action:'toggle_mcp',name:'fs',disabled:false,session:'a'}
+ ]);
+ const jsonInput=page.locator('[name=config]');
+ assert.equal(await jsonInput.inputValue(),'');
+ await jsonInput.fill('{"command":"node"}');
+ await page.locator('.cap-editor button[type=submit]').click();
+ await jsonInput.waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'edit_mcp',name:'fs',entry:{command:'node'}});
+ await page.getByText('导入 JSON',{exact:true}).click();
+ await jsonInput.fill('{');
+ await page.locator('.cap-editor button[type=submit]').click();
+ await page.getByRole('alert').waitFor();
+ const batch={mcpServers:{docs:{url:'https://example.org/mcp'},two:{command:'node'}}};
+ await jsonInput.fill(JSON.stringify(batch));
+ await page.locator('.cap-editor button[type=submit]').click();
+ await jsonInput.waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'import_mcp',config:batch});
  await page.locator('.cap-remove').click();
  await details.waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'remove_mcp',name:'fs'});
@@ -78,13 +106,14 @@ try {
  assert.deepEqual(changes.at(-1),{action:'add_http',name:'docs',url:'https://example.org/mcp'});
  const hub = {name:'sample', author:'Jo', description:'Sample plugin', category:'testing', installed:false};
  await page.route('**/skills/market', r => {
-   if(r.request().method()==='GET') return r.fulfill({json:{items:[hub], categories:[{k:'testing',zh:'测试',en:'Testing'}],writable:true}});
+   if(r.request().method()==='GET') return r.fulfill({json:{items:[hub], categories:[{k:'testing',zh:'测试',en:'Testing'}],writable}});
    const op=r.request().postDataJSON();
    changes.push(op);
    if(op.action!=='sync') hub.installed=op.action!=='uninstall';
    return r.fulfill({json:{runtime_reloaded:true}});
  });
  await page.evaluate(()=>window.skills());
+ await page.locator('.skill-row').filter({hasText:'worktree'}).waitFor();
  await page.locator('.hub-tabs button').nth(1).click();
  await page.locator('.hub-tools select').selectOption('testing');
  await page.locator('.capability-search').fill('Jo');
@@ -110,6 +139,17 @@ try {
  await page.locator('.cap-remove').click();
  await page.locator('.cap-remove').waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'remove_skill',name:'demo'});
+ assert.deepEqual(errors,[]);
+ writable=false;
+ await page.evaluate(()=>window.selectSession('a'));
+ await page.locator('.capability-row').first().waitFor();
+ assert.equal(await page.locator('.capability-header .btn-primary, .mcp-row-actions, .mcp-session-control').count(),0);
+ await page.evaluate(()=>window.skills());
+ await page.locator('.skill-row').filter({hasText:'worktree'}).waitFor();
+ assert.equal(await page.locator('.capability-header .btn-primary').count(),0);
+ await page.locator('.hub-tabs button').nth(1).click();
+ await page.locator('.hub-row').waitFor();
+ assert.equal(await page.locator('.skill-hub button').count(),0);
  assert.deepEqual(errors,[]);
  console.log('MCP pause/resume, busy refusal and stale-session isolation passed');
 }finally{await browser.close();await server.close();}

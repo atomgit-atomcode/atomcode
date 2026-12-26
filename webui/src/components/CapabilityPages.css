@@ -85,3 +85,10 @@
   .hub-row { align-items: flex-start; flex-direction: column; gap: 8px; }
   .hub-row .cap-actions { align-self: flex-end; }
 }
+.mcp-row-actions .btn { padding: 4px 9px; font-size: .8125rem; }
+.cap-editor textarea[name=config] { font-size: .8125rem; line-height: 1.5; }
+.capability-row .mcp-status-dot.disabled { background: var(--app-caption-foreground); }
+@media (max-width: 680px) {
+  .mcp-row-actions { flex-basis: 100%; justify-content: flex-start; }
+  .cap-summary { flex-wrap: wrap; }
+}

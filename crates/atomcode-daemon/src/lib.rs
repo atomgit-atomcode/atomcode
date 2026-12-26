@@ -7513,6 +7513,8 @@ struct McpServerStatus {
 
 #[derive(Serialize)]
 struct McpStatusResponse {
+    writable: bool,
+    transports: HashMap<String, &'static str>,
     user_servers: Vec<String>,
     /// Who answered: `"live"` — the live session's runtime in this project, whose
     /// `tool_count` is the tools its model is offered right now (a connected
@@ -7552,11 +7554,22 @@ fn merge_configured_mcp_statuses(
 
 async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
     let working_dir = state.project.read().await.working_dir.clone();
-    let all_cfgs = atomcode_capabilities::mcp::load_mcp_config(
+    let mut all_cfgs = atomcode_capabilities::mcp::load_mcp_config_including_disabled(
         &working_dir,
         atomcode_coding::config::product_dirs_from_env().user(),
     )
     .unwrap_or_default();
+
+    let transports = all_cfgs
+        .iter()
+        .map(|c| (c.name.clone(), c.config.kind().as_str()))
+        .collect();
+    let disabled: Vec<_> = all_cfgs
+        .iter()
+        .filter(|c| c.disabled && c.source == atomcode_capabilities::mcp::McpConfigSource::User)
+        .map(|c| c.name.clone())
+        .collect();
+    all_cfgs.retain(|c| !c.disabled);
 
     // Trust / blocked enrichment: compute blocked FIRST so we can exclude them from the
     // server rows. Blocked (untrusted-project) servers are withheld — they never
@@ -7579,6 +7592,7 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
         .iter()
         .filter(|c| matches!(c.source, atomcode_capabilities::mcp::McpConfigSource::User))
         .map(|c| c.name.clone())
+        .chain(disabled.iter().cloned())
         .collect();
     let configured_names: Vec<String> = all_cfgs
         .iter()
@@ -7623,8 +7637,18 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
         }
     };
 
-    let servers = build_mcp_server_rows(statuses, |name| counts.get(name).copied().unwrap_or(0));
+    let mut servers =
+        build_mcp_server_rows(statuses, |name| counts.get(name).copied().unwrap_or(0));
+    servers.retain(|s| !disabled.contains(&s.name));
+    servers.extend(disabled.into_iter().map(|name| McpServerStatus {
+        name,
+        status: "disabled".into(),
+        tool_count: None,
+        error: None,
+    }));
     Json(McpStatusResponse {
+        writable: state.enforce_token,
+        transports,
         user_servers,
         source,
         servers,
@@ -10243,6 +10267,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         )
         // Skills API
         .route("/skills", get(get_skills))
+        .route("/skills/installed", get(capability_admin::installed))
         .route(
             "/skills/market",
             get(skillhub::list)
