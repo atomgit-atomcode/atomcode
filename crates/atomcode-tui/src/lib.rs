@@ -100,6 +100,7 @@ mod terminal_modes;
 pub mod text;
 pub mod theme;
 pub mod tools;
+mod turn_rail;
 pub mod update;
 pub mod widget;
 pub mod width;

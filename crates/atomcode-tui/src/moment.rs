@@ -537,6 +537,15 @@ pub struct Moment {
     pub clip_diff: bool,
     pub scrollbar_until: Option<tokio::time::Instant>,
     pub scrollbar_dragging: bool,
+    /// The setting: one tick per prompt at the conversation's right edge.
+    pub turn_rail: bool,
+    /// Whether the mouse is ours right now, copied from the surface.
+    pub pointer_owned: bool,
+    /// Whether the terminal has sent a mouse event since it became ours.
+    pub pointer_seen: bool,
+    /// Where the pointer rests on the prompt ticks, and until when that counts.
+    pub rail_pointer: Option<(u16, u16)>,
+    pub rail_until: Option<tokio::time::Instant>,
     /// What the pointer has selected, if anything. Screen state, not a fact —
     /// which is exactly what this struct is for.
     pub selection: Option<Selection>,

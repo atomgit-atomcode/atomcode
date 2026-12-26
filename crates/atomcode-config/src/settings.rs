@@ -438,6 +438,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         apply: ApplyPolicy::NextStartup,
     },
     SettingSpec {
+        id: "ui.turn_rail",
+        path: &["ui", "turn_rail"],
+        label_en: "Prompt navigation at the right edge",
+        label_zh: "右侧提问导航",
+        aliases: &["turn_rail", "navigation", "导航", "提问"],
+        kind: SettingKind::Boolean,
+        apply: ApplyPolicy::NextStartup,
+    },
+    SettingSpec {
         id: "ui.wrap_diff",
         path: &["ui", "wrap_diff"],
         label_en: "Wrap long diff lines",
@@ -800,6 +809,7 @@ impl SettingSpec {
             "subagent.codex" => config.subagent.codex.clone(),
             "subagent.claude" => config.subagent.claude.clone(),
             "ui.scrollbar" => format!("{:?}", config.ui.scrollbar).to_lowercase(),
+            "ui.turn_rail" => config.ui.turn_rail.to_string(),
             "ui.wrap_diff" => config.ui.wrap_diff.to_string(),
             "ui.mouse" => config.ui.mouse.to_string(),
             "ui.theme" => format!("{:?}", config.ui.theme).to_lowercase(),

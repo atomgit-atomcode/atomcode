@@ -129,6 +129,8 @@ Connect to any LLM that supports OpenAI's function-calling API:
 
 The conversation scrollbar is hidden by default; mouse-wheel and keyboard scrolling remain available. Set `ui.scrollbar` in `/config` to `hidden` (default), `auto`, or `always`.
 
+Each prompt has a tick at the right edge of the conversation: hover to preview the turn, click to jump to it. It appears only when the terminal reports the mouse to AtomCode, the window is at least 60 columns wide and `ui.scrollbar` is `hidden`; turn it off with `ui.turn_rail` in `/config`. Without a mouse, `Alt+Up` / `Alt+Down` step between prompts.
+
 ### Web UI
 
 - **`/webui`** (in the TUI) or **`atomcode webui`** (CLI) launches a local browser UI as an alternative to the terminal interface — same agent, same sessions, rendered in your browser

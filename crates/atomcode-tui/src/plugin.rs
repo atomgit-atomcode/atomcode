@@ -1715,6 +1715,8 @@ enum Wake {
 struct Row {
     #[serde(default)]
     scrollbar: crate::moment::ScrollbarMode,
+    #[serde(default)]
+    turn_rail: bool,
     #[serde(default = "default_diff_wrap")]
     wrap_diff: bool,
     /// A holiday decoration to show whatever the date, for looking at it.
@@ -1729,6 +1731,7 @@ impl Default for Row {
     fn default() -> Self {
         Self {
             scrollbar: Default::default(),
+            turn_rail: false,
             wrap_diff: true,
             festive: None,
         }
@@ -2133,6 +2136,9 @@ pub struct Tui {
     /// Where the button went down, so a release can tell a click from a drag.
     pressed_at: Mutex<Option<(u16, u16)>>,
     scroll_drag: Mutex<Option<crate::scrollbar::Drag>>,
+    /// A press went to a prompt tick; what follows until its release is not a
+    /// selection.
+    rail_press: std::sync::atomic::AtomicBool,
     copy_worker: Mutex<Option<std::sync::mpsc::SyncSender<(String, String, String)>>>,
     /// The newest turn a message this screen sent was taken by
     /// (`AgentEvent::Accepted`): a report folded into that turn is not what
@@ -2700,12 +2706,8 @@ impl UserInterface for Tui {
             // This is a request to the terminal, not a redraw: it changes what
             // the terminal *sends*, not what is on the screen, which is why it
             // is not folded into `stale`.
-            self.surface.set_motion(
-                self.host.context_menu_open()
-                    || self.host.menu_open()
-                    || self.host.asks.is_waiting()
-                    || self.team_on_screen(),
-            );
+            self.ask_for_motion();
+            stale |= self.sync_pointer();
             // The conversation's first word, asked for here and once.
             //
             // Ahead of the paint below rather than inside it: an opening is the
@@ -2896,6 +2898,9 @@ impl UserInterface for Tui {
                 *presented_approval.lock().expect("approval poisoned") = approval_on_screen;
                 stale = false;
                 coalesced = 0;
+                // The prompt ticks exist once they are painted, and the loop
+                // may now sleep for a while.
+                self.ask_for_motion();
             }
             // A drag held at the conversation's edge needs a beat of its own:
             // the terminal sends nothing while the pointer is still.
@@ -2927,6 +2932,9 @@ impl UserInterface for Tui {
             {
                 let left = until.saturating_duration_since(now);
                 timer = timer.min(left);
+            }
+            if let Some(until) = self.host.moment.read().expect("moment poisoned").rail_until {
+                timer = timer.min(until.saturating_duration_since(now));
             }
             let clipboard_due = {
                 let m = self.host.moment.read().expect("moment poisoned");
@@ -3014,6 +3022,7 @@ impl UserInterface for Tui {
                     Input::Resize(..) | Input::Key(_) | Input::Focus(false)
                 ) {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
+                    stale |= self.leave_turn_rail();
                 }
                 stale |= self.surface.observe_input_with_repaint(input);
             }
@@ -3413,6 +3422,12 @@ impl UserInterface for Tui {
                         {
                             m.scrollbar_until = None;
                         }
+                        if m.rail_until
+                            .is_some_and(|t| t <= tokio::time::Instant::now())
+                        {
+                            m.rail_until = None;
+                            m.rail_pointer = None;
+                        }
                         m.tick = m.tick.wrapping_add(1);
                     }
                     self.idle_beat();
@@ -3542,6 +3557,7 @@ impl UserInterface for Tui {
                         click
                     };
                     use crate::surface::Click;
+                    stale |= self.pointer_arrived();
                     // The middle button pastes into the composer, wherever it is
                     // pressed — a terminal's own gesture, which taking the mouse
                     // took from it. A menu that is up is put away first: the
@@ -3636,6 +3652,12 @@ impl UserInterface for Tui {
                             stale = true;
                             continue;
                         }
+                    }
+                    if matches!(click, Click::Hover) {
+                        stale |= self.turn_rail_hover(x, y);
+                    } else if self.turn_rail_input(click, x, y, &client) {
+                        stale = true;
+                        continue;
                     }
                     if self.scrollbar_input(click, x, y) {
                         stale = true;
@@ -4805,6 +4827,142 @@ impl Tui {
             .is_err()
         {
             self.host.say(t(Msg::CopyCouldNotStart).into_owned(), true);
+        }
+    }
+
+    /// Every cell the pointer crosses, for as long as something follows it.
+    fn ask_for_motion(&self) {
+        self.surface.set_motion(
+            self.host.context_menu_open()
+                || self.host.menu_open()
+                || self.host.asks.is_waiting()
+                || self.team_on_screen()
+                || self.host.turn_rail_shown(),
+        );
+    }
+
+    /// Keep the moment's idea of the mouse in step with the surface. Whether
+    /// anything on screen follows from the change.
+    fn sync_pointer(&self) -> bool {
+        let owned = self.surface.mouse();
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .pointer_owned
+            == owned
+        {
+            return false;
+        }
+        // The gutter comes and goes with the mouse, so the text rewraps: a
+        // reader in the history keeps their place.
+        let size = self.surface.size();
+        self.host.reanchor(size, size, |m| {
+            m.pointer_owned = owned;
+            m.pointer_seen = false;
+            m.rail_pointer = None;
+            m.rail_until = None;
+        });
+        self.host.moment.read().expect("moment poisoned").turn_rail
+    }
+
+    /// A mouse event arrived, so this terminal really sends them.
+    fn pointer_arrived(&self) -> bool {
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .pointer_seen
+        {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.pointer_seen = true;
+        m.turn_rail
+    }
+
+    /// Follow the pointer over the prompt ticks. A frame is owed only when it
+    /// reaches another tick or leaves them.
+    fn turn_rail_hover(&self, x: u16, y: u16) -> bool {
+        let over = self.host.turn_rail_at(x, y).is_some();
+        let was = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .rail_pointer;
+        if !over && was.is_none() {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.rail_pointer = over.then_some((x, y));
+        m.rail_until = over.then(|| tokio::time::Instant::now() + crate::turn_rail::PREVIEW_FOR);
+        was.map(|(_, y)| y) != m.rail_pointer.map(|(_, y)| y)
+    }
+
+    fn leave_turn_rail(&self) -> bool {
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .rail_pointer
+            .is_none()
+        {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.rail_pointer = None;
+        m.rail_until = None;
+        true
+    }
+
+    /// A press on a tick goes to its prompt, and the preview is put away.
+    fn turn_rail_input(
+        &self,
+        click: crate::surface::Click,
+        x: u16,
+        y: u16,
+        client: &AgentClient,
+    ) -> bool {
+        use crate::surface::Click;
+        match click {
+            Click::Press => {
+                self.rail_press.store(false, Ordering::SeqCst);
+                let Some(id) = self.host.turn_rail_at(x, y) else {
+                    return false;
+                };
+                self.rail_press.store(true, Ordering::SeqCst);
+                *self.pressed_at.lock().expect("press poisoned") = None;
+                *self.extend_on_release.lock().expect("extend poisoned") = None;
+                self.leave_turn_rail();
+                let mut m = self.host.moment.write().expect("moment poisoned");
+                m.selection = None;
+                m.stream_selection = None;
+                if let Some(scroll) = self.host.prompt_scroll(id, &m) {
+                    self.scroll_to(&mut m, scroll, client);
+                }
+                true
+            }
+            Click::Drag => self.rail_press.load(Ordering::SeqCst),
+            Click::Release => self.rail_press.swap(false, Ordering::SeqCst),
+            _ => false,
+        }
+    }
+
+    /// Go to a scroll offset, asking for older history near its start.
+    fn scroll_to(&self, m: &mut crate::moment::Moment, scroll: usize, client: &AgentClient) {
+        m.edge_scroll = None;
+        crate::scrollbar::touch(m);
+        // Moved first: how much history is measured follows the position, and a
+        // limit taken from the old one could fall short of where this goes.
+        m.scroll = crate::moment::ScrollPos(scroll);
+        let max = self.host.scroll_limit(self.surface.size(), m);
+        m.scroll.0 = scroll.min(max);
+        if m.scroll.0 > 0 && m.scroll.0.saturating_add(40) >= max {
+            client.request_older();
         }
     }
 
@@ -10013,7 +10171,10 @@ impl Tui {
         let kept_by_scroll = m.stream_selection.is_some()
             && matches!(
                 action,
-                Action::Scroll(_) | Action::PageScroll(_) | Action::ScrollToBottom
+                Action::Scroll(_)
+                    | Action::PageScroll(_)
+                    | Action::ScrollToBottom
+                    | Action::StepPrompt(_)
             );
         if !kept_by_scroll
             && !matches!(
@@ -10763,6 +10924,13 @@ impl Tui {
                 m.scroll = crate::moment::ScrollPos(next.clamp(0, max as i64) as usize);
                 if by < 0 && m.scroll.0.saturating_add(40) >= max {
                     client.request_older();
+                }
+            }
+            Action::StepPrompt(by) => {
+                match self.host.step_prompt(by < 0, &m) {
+                    Some(scroll) => self.scroll_to(&mut m, scroll, client),
+                    // Already at the oldest one loaded.
+                    None => client.request_older(),
                 }
             }
             Action::ScrollToBottom => {
@@ -13782,6 +13950,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             session_references: Arc::new(Mutex::new(SessionSuggestions::default())),
             pressed_at: Mutex::new(None),
             scroll_drag: Mutex::new(None),
+            rail_press: std::sync::atomic::AtomicBool::new(false),
             copy_worker: Mutex::new(None),
             person_turn: Mutex::new(None),
             turn_began: Mutex::new(None),
@@ -13855,6 +14024,7 @@ impl Plugin for TuiUiPlugin {
         let surface = ctx.require::<SurfaceSvc>().map_err(|e| e.to_string())?;
         let (host, tui) = assemble(surface);
         host.moment.write().expect("moment poisoned").scrollbar_mode = row.scrollbar;
+        host.moment.write().expect("moment poisoned").turn_rail = row.turn_rail;
         host.moment.write().expect("moment poisoned").clip_diff = !row.wrap_diff;
         host.moment
             .write()
@@ -18152,6 +18322,185 @@ mod link_click_tests {
             // A page up from the second prompt shows the end of the first answer.
             tui.act(Action::Scroll(-12), &tui.client);
         }
+    }
+
+    /// Six long turns, on a screen whose mouse is ours and has been heard from.
+    fn with_turn_rail() -> (Arc<Host>, Tui) {
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        {
+            let mut stream = host.stream.write().unwrap();
+            let mut writer = stream.writer("commands");
+            for turn in 0..6 {
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::UserSaid(format!("Question {turn}"))),
+                );
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::ModelSaid(format!(
+                        "**Reply** {turn}\n{}",
+                        (0..60).map(|n| format!("answer {n}\n")).collect::<String>()
+                    ))),
+                );
+            }
+        }
+        let mut m = host.moment.write().unwrap();
+        m.turn_rail = true;
+        m.pointer_owned = true;
+        m.pointer_seen = true;
+        drop(m);
+        (host, tui)
+    }
+
+    fn ticks(frame: &crate::frame::Frame) -> Vec<crate::Rect> {
+        frame
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .map(|p| p.rect)
+            .collect()
+    }
+
+    #[test]
+    fn a_tick_previews_its_turn_and_a_press_goes_there() {
+        use crate::surface::Click;
+        let (host, tui) = with_turn_rail();
+        let idle = host.compose(SIZE);
+        let rail = ticks(&idle);
+        assert_eq!(rail.len(), 6);
+        let body = idle.part("stream").unwrap().rect;
+        assert!(
+            rail.iter().all(|r| r.x > body.right()),
+            "a blank column stays between the text and the ticks"
+        );
+
+        let (x, y) = (rail[1].x, rail[1].y);
+        assert!(tui.turn_rail_hover(x, y));
+        assert!(!tui.turn_rail_hover(x, y), "the same tick owes no frame");
+        let raised = host.compose(SIZE);
+        assert_eq!(raised.part("stream").unwrap().rect, body, "nothing rewraps");
+        let preview = raised.part("turn-preview").expect("the preview");
+        assert!(preview.lines[0].plain().contains("Question 1"));
+        assert!(preview.lines[1].plain().contains("Reply 1"));
+        assert!(raised.containment_violations().is_empty());
+
+        assert!(tui.turn_rail_input(Click::Press, x, y, &tui.client));
+        assert!(tui.turn_rail_input(Click::Release, x, y, &tui.client));
+        assert!(!tui.turn_rail_input(Click::Release, x, y, &tui.client));
+        let there = host.compose(SIZE);
+        let accent = crate::theme::fg(crate::theme::Role::Accent);
+        let lit: Vec<usize> = there
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .enumerate()
+            .filter(|(_, p)| p.lines[0].spans[0].style == accent)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lit, [1], "the turn being read is the one marked");
+        assert!(there.part("turn-preview").is_none());
+        assert!(there.part("stream").unwrap().lines[0]
+            .plain()
+            .contains("Question 1"));
+    }
+
+    #[test]
+    fn a_screen_without_a_working_mouse_has_no_ticks_and_keeps_its_width() {
+        let (host, tui) = with_turn_rail();
+        host.moment.write().unwrap().turn_rail = false;
+        let full = host.compose(SIZE).part("stream").unwrap().rect;
+        host.moment.write().unwrap().turn_rail = true;
+
+        // Taken, but silent so far: the gutter is kept and nothing is drawn.
+        host.moment.write().unwrap().pointer_seen = false;
+        let silent = host.compose(SIZE);
+        assert!(ticks(&silent).is_empty());
+        assert!(silent.part("stream").unwrap().rect.w < full.w);
+        assert!(tui.pointer_arrived());
+        assert_eq!(ticks(&host.compose(SIZE)).len(), 6);
+
+        // Handed back to the terminal.
+        host.moment.write().unwrap().pointer_owned = false;
+        let without = host.compose(SIZE);
+        assert!(ticks(&without).is_empty());
+        assert_eq!(without.part("stream").unwrap().rect, full);
+        assert!(!host.turn_rail_shown());
+
+        // Too narrow for it.
+        host.moment.write().unwrap().pointer_owned = true;
+        assert!(ticks(&host.compose((50, 24))).is_empty());
+    }
+
+    #[test]
+    fn the_oldest_tick_is_reached_when_only_the_newest_rows_are_measured() {
+        use crate::surface::Click;
+        let (host, tui) = with_turn_rail();
+        host.set_history_layout_rows(Some(10));
+        let first = ticks(&host.compose(SIZE))[0];
+        assert!(tui.turn_rail_input(Click::Press, first.x, first.y, &tui.client));
+        let top = host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        assert!(top.contains("Question 0"), "{top}");
+    }
+
+    #[test]
+    fn handing_the_mouse_back_keeps_the_readers_place() {
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        {
+            let mut stream = host.stream.write().unwrap();
+            let mut writer = stream.writer("commands");
+            for turn in 0..8 {
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::UserSaid(format!("Question {turn}"))),
+                );
+                // Fits the full width and wraps beside the gutter.
+                let line = "x".repeat(usize::from(SIZE.0) - 3);
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::ModelSaid(
+                        (0..30).map(|_| format!("{line}\n\n")).collect::<String>(),
+                    )),
+                );
+            }
+        }
+        host.moment.write().unwrap().turn_rail = true;
+        tui.surface.set_mouse(true);
+        assert!(tui.sync_pointer());
+        host.compose(SIZE);
+        for _ in 0..5 {
+            tui.act(Action::StepPrompt(-1), &tui.client);
+        }
+        let top = |host: &Host| host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        assert!(top(&host).contains("Question 3"));
+        tui.surface.set_mouse(false);
+        assert!(tui.sync_pointer());
+        assert!(top(&host).contains("Question 3"), "{}", top(&host));
+    }
+
+    #[test]
+    fn alt_arrows_step_through_the_prompts_without_a_mouse() {
+        let (host, tui) = with_turn_rail();
+        host.moment.write().unwrap().pointer_owned = false;
+        host.compose(SIZE);
+        let top = |host: &Host| host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        for turn in [5, 4, 3] {
+            tui.act(Action::StepPrompt(-1), &tui.client);
+            assert!(top(&host).contains(&format!("Question {turn}")));
+        }
+        tui.act(Action::StepPrompt(1), &tui.client);
+        assert!(top(&host).contains("Question 4"));
+        tui.act(Action::StepPrompt(1), &tui.client);
+        tui.act(Action::StepPrompt(1), &tui.client);
+        assert_eq!(host.moment.read().unwrap().scroll.0, 0);
+    }
+
+    #[test]
+    fn a_question_on_screen_is_never_covered_by_a_preview() {
+        let (host, tui) = with_turn_rail();
+        let rail = ticks(&host.compose(SIZE));
+        tui.turn_rail_hover(rail[1].x, rail[1].y);
+        host.moment.write().unwrap().secret = Some(Default::default());
+        assert!(host.compose(SIZE).part("turn-preview").is_none());
     }
 
     #[test]

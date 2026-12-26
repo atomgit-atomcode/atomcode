@@ -1054,6 +1054,11 @@ pub struct UiConfig {
     /// Conversation scrollbar visibility in the full-screen UI; read at startup.
     #[serde(default)]
     pub scrollbar: ScrollbarMode,
+    /// One tick per prompt at the conversation's right edge: a click jumps to
+    /// it, the pointer over it previews the turn. Only where the terminal
+    /// reports the mouse and `scrollbar` is `hidden`; read at startup.
+    #[serde(default = "default_true")]
+    pub turn_rail: bool,
     /// Auto-copy a rendered code block's raw source to the clipboard when the
     /// AI finishes emitting it. OFF by default — it silently overwrote the
     /// user's clipboard on every code-block reply (issue #699 feedback). Env
@@ -1198,6 +1203,7 @@ impl Default for UiConfig {
             screen: Screen::default(),
             mouse: default_mouse(),
             scrollbar: ScrollbarMode::default(),
+            turn_rail: true,
             auto_copy_code_blocks: default_auto_copy_code_blocks(),
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),

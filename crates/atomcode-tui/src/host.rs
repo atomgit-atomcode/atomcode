@@ -1401,6 +1401,7 @@ pub struct Hits {
     /// Where the "back to the bottom" badge was, when it was up.
     jump: Option<Rect>,
     scrollbar: Option<crate::scrollbar::Bar>,
+    turn_rail: Option<crate::turn_rail::Rail>,
     /// Where the composer was drawn, so a click in it can find a caret.
     field: Option<Rect>,
     /// Where the question panel was drawn, so a click on it can find an answer.
@@ -7428,6 +7429,127 @@ impl Host {
         frame.place("attachment-preview", rect, lines);
     }
 
+    /// Every prompt, oldest first, and which one the reader is in: the one whose
+    /// turn the top row belongs to, or the newest when the view is at the bottom.
+    ///
+    /// Asked of the row index, like the pinned prompt: the rows remembered for
+    /// clicks name only the blocks a click acts on.
+    fn prompts_and_reading(
+        &self,
+        slots: &[crate::block::Slot],
+        moment: &Moment,
+    ) -> (Vec<BlockId>, usize) {
+        let pres = self.presentation.read().expect("presentation poisoned");
+        let prompts = crate::turn_rail::prompts(slots, &pres);
+        let ids = prompts.iter().map(|i| slots[*i].block().id).collect();
+        let newest = prompts.len().saturating_sub(1);
+        if moment.scroll.0 == 0 {
+            return (ids, newest);
+        }
+        let room = *self.last_room.lock().expect("room poisoned");
+        let pane = Self::pane_geometry(room, moment.scroll.0, &self.tail_heights(room.w, moment));
+        let ctx = crate::block::RenderCtx {
+            width: room.w,
+            caps: crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff),
+        };
+        let index = self.row_index_window(
+            &ctx,
+            slots,
+            &pres,
+            moment.activity,
+            self.history_layout_budget(moment.scroll.0, room.h as usize),
+            true,
+        );
+        let top = pane
+            .block_scroll
+            .saturating_add(pane.block_rect.h as usize)
+            .min(index.total);
+        let from = index.skip_from[1..].partition_point(|passed| *passed >= top);
+        let first = (from..index.rows.len())
+            .find(|i| index.rows[*i].is_some_and(|row| row.rows > 0))
+            .unwrap_or(slots.len());
+        let current = prompts.partition_point(|p| *p <= first).saturating_sub(1);
+        (ids, current)
+    }
+
+    /// The prompt ticks, and the preview when the pointer rests on one.
+    fn place_turn_rail(&self, frame: &mut Frame, track: Rect, conversation: Rect, moment: &Moment) {
+        let stream = self.stream.read().expect("stream poisoned");
+        let slots = stream.slots();
+        let (ids, current) = self.prompts_and_reading(slots, moment);
+        // Nothing is raised over a question, a flow or a menu: those are what
+        // the person is working with, and an approval must stay readable.
+        let busy = moment.asking.is_some()
+            || moment.fallback_approval.is_some()
+            || moment.secret.is_some()
+            || self.asks.is_waiting()
+            || self.overlays.current().is_some()
+            || self.menu_open()
+            || self.context_menu_open();
+        let pointer = moment.rail_pointer.filter(|_| !busy);
+        let Some(rail) = crate::turn_rail::Rail::new(track, &ids, current, pointer) else {
+            return;
+        };
+        for (rect, line) in rail.rows(&moment.caps) {
+            // Below the conversation there are panels: only the edge is ours.
+            let (rect, line) = if rect.y >= conversation.bottom() {
+                (Rect::new(rect.right() - 1, rect.y, 1, 1), line.truncate(1))
+            } else {
+                (rect, line)
+            };
+            frame.place("turn-rail", rect, vec![line]);
+        }
+        if let Some((prompt, y)) = rail.hovered() {
+            if let Some((rect, lines)) =
+                crate::turn_rail::preview(slots, prompt, y, conversation, track.right())
+            {
+                frame.place("turn-preview", rect, lines);
+            }
+        }
+        self.hits.lock().expect("hits poisoned").turn_rail = Some(rail);
+    }
+
+    pub(crate) fn turn_rail_shown(&self) -> bool {
+        self.hits.lock().expect("hits poisoned").turn_rail.is_some()
+    }
+
+    /// The prompt whose painted tick is under a point.
+    pub(crate) fn turn_rail_at(&self, x: u16, y: u16) -> Option<BlockId> {
+        if self.overlays.current().is_some() {
+            return None;
+        }
+        let hits = self.hits.lock().expect("hits poisoned");
+        if hits.menu.is_some_and(|r| r.contains(x, y)) {
+            return None;
+        }
+        hits.turn_rail.as_ref()?.at(x, y)
+    }
+
+    /// The scroll offset of the nearest prompt above (`back`) or below the
+    /// reading position. Past the newest one is the bottom.
+    pub(crate) fn step_prompt(&self, back: bool, moment: &Moment) -> Option<usize> {
+        let (ids, current) = {
+            let stream = self.stream.read().expect("stream poisoned");
+            self.prompts_and_reading(stream.slots(), moment)
+        };
+        let here = moment.scroll.0;
+        // Several short turns can share the last screenful and so an offset;
+        // a step has to move, so those are passed over.
+        if back {
+            ids.iter()
+                .take(current + 1)
+                .rev()
+                .filter_map(|id| self.prompt_scroll(*id, moment))
+                .find(|scroll| *scroll > here)
+        } else {
+            ids.iter()
+                .skip(current)
+                .filter_map(|id| self.prompt_scroll(*id, moment))
+                .find(|scroll| *scroll < here)
+                .or(Some(0))
+        }
+    }
+
     pub(crate) fn compose_with_approval(
         &self,
         size: (u16, u16),
@@ -7438,6 +7560,7 @@ impl Host {
         {
             let mut hits = self.hits.lock().expect("hits poisoned");
             hits.scrollbar = None;
+            hits.turn_rail = None;
             hits.prompt_header = None;
             hits.jump = None;
         }
@@ -7476,7 +7599,8 @@ impl Host {
             }
             match region {
                 Region::Stream { tail } => {
-                    let rect = crate::scrollbar::content_rect(rect);
+                    let region = rect;
+                    let rect = crate::turn_rail::content_rect(rect, &moment);
                     // The pane is split before anything is drawn: the modules
                     // riding the tail take their rows off the bottom, and what
                     // is left is the conversation's. With no tail declared this
@@ -7487,6 +7611,7 @@ impl Host {
                     let (pane_room, scroll) = self.browse_pane_room(rect, &heights, &moment);
                     moment.scroll.0 = scroll;
                     let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
+                    let conversation = pane.block_rect;
                     let header_rect =
                         Rect::new(pane.block_rect.x, pane.block_rect.y, pane.block_rect.w, 1);
                     let prompt_header =
@@ -7523,6 +7648,7 @@ impl Host {
                         reasoning_toggle: None,
                         jump: None,
                         scrollbar: None,
+                        turn_rail: None,
                         field: None,
                         ask: None,
                         team: None,
@@ -7641,6 +7767,9 @@ impl Host {
                             self.hits.lock().expect("hits poisoned").bg = Some(*tail_rect);
                         }
                         frame.place(id.clone(), *tail_rect, lines);
+                    }
+                    if let Some(track) = crate::turn_rail::track(region, pane_room, &moment) {
+                        self.place_turn_rail(&mut frame, track, conversation, &moment);
                     }
                 }
                 Region::Module(id) => {
@@ -7885,11 +8014,25 @@ impl Host {
     /// Keep the first visible block in view when wrapping or pane height changes.
     /// A zero offset follows incoming output and must stay at the bottom.
     pub(crate) fn reanchor_after_resize(&self, old: (u16, u16), new: (u16, u16)) {
+        self.reanchor(old, new, |_| {});
+    }
+
+    /// The same for a change to the moment that moves the conversation's edge,
+    /// such as the prompt ticks' gutter coming and going with the mouse.
+    pub(crate) fn reanchor(
+        &self,
+        old: (u16, u16),
+        new: (u16, u16),
+        change: impl FnOnce(&mut Moment),
+    ) {
         let mut m = self.moment.write().expect("moment poisoned");
-        if m.scroll.0 == 0 {
-            return;
-        }
-        let Some(before) = self.block_view(old, &m) else {
+        let before = if m.scroll.0 == 0 {
+            None
+        } else {
+            self.block_view(old, &m)
+        };
+        change(&mut m);
+        let Some(before) = before else {
             return;
         };
         let after = self.stream_room(new, &m);
@@ -7982,7 +8125,7 @@ impl Host {
             .into_iter()
             .find_map(|(region, rect)| {
                 matches!(region, Region::Stream { .. })
-                    .then_some(crate::scrollbar::content_rect(rect))
+                    .then(|| crate::turn_rail::content_rect(rect, moment))
             })
             .unwrap_or_else(|| Rect::sized(w, h))
     }
@@ -8317,7 +8460,9 @@ impl Host {
             .layout_with(Rect::sized(w, h), &asked)
             .into_iter()
             .find_map(|(region, rect)| match region {
-                Region::Stream { tail } => Some((crate::scrollbar::content_rect(rect), tail)),
+                Region::Stream { tail } => {
+                    Some((crate::turn_rail::content_rect(rect, moment), tail))
+                }
                 _ => None,
             })?;
         let heights = self.tail_heights_of(&tail, rect.w, moment);

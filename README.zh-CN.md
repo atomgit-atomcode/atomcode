@@ -124,6 +124,8 @@ AtomCode 是一款住在你终端里的 AI 编码助手。用自然语言给它�
 
 会话右侧滚动条默认不显示，滚轮和键盘翻页仍可正常使用。可在 `/config` 中设置 `ui.scrollbar` 为 `hidden`（默认）、`auto` 或 `always`。
 
+会话右侧每条提问对应一个刻度：鼠标移上去预览这一轮，点击跳转过去。只在终端把鼠标交给 AtomCode、窗口宽度不小于 60 列且 `ui.scrollbar` 为 `hidden` 时显示，可在 `/config` 中用 `ui.turn_rail` 关闭。没有鼠标时用 `Alt+↑` / `Alt+↓` 在提问之间跳转。
+
 ### Web UI
 
 - **`/webui`**（TUI 内）或 **`atomcode webui`**（命令行）会在浏览器里打开一个本地 Web 界面，作为终端界面之外的另一种选择——同一个 agent、同一份会话，渲染在浏览器中

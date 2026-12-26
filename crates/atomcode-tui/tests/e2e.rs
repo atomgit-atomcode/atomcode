@@ -12269,3 +12269,66 @@ async fn custom_newline_chords_are_loaded_and_shown_in_keys() {
     assert!(!help.contains("Shift+Enter / Ctrl+J"), "{help}");
     task.abort();
 }
+
+/// Through the real loop: the ticks wait for the terminal's first mouse event,
+/// follow the pointer, take a press, and go when the mouse is handed back.
+#[tokio::test]
+async fn the_prompt_ticks_live_and_die_with_the_mouse() {
+    use atomcode_tui::surface::Click;
+    let dir = scratch("turn-rail");
+    let long = (0..40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\\n\\n");
+    let steps = vec![format!("{{ text = \"{long}\" }}"); 3].join(", ");
+    let s = start(tree(
+        &dir,
+        &replay(&steps),
+        &["[[patch]]\nid = \"ui\"\nconfig = { turn_rail = true }\n"],
+    ))
+    .await;
+    let task = s.open().await;
+    for n in 0..3 {
+        s.term.type_line(&format!("prompt-{n}"));
+        s.quiet().await;
+    }
+    let rail = |s: &Session| {
+        s.term
+            .last()
+            .expect("a frame")
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .map(|p| p.rect)
+            .collect::<Vec<_>>()
+    };
+    let has = |s: &Session, part: &str| s.term.last().expect("a frame").part(part).is_some();
+    assert!(rail(&s).is_empty(), "no mouse event has arrived yet");
+    assert!(!s.term.motion());
+
+    s.term.pointer(Click::WheelUp, 5, 3);
+    s.quiet().await;
+    let ticks = rail(&s);
+    assert_eq!(ticks.len(), 3, "{}", s.screen());
+    assert!(s.term.motion(), "the ticks follow the pointer");
+
+    s.term.pointer(Click::Hover, ticks[0].x, ticks[0].y);
+    s.quiet().await;
+    assert!(has(&s, "turn-preview"), "{}", s.screen());
+    s.term.pointer(Click::Hover, 5, 3);
+    s.quiet().await;
+    assert!(!has(&s, "turn-preview"), "{}", s.screen());
+
+    s.term.pointer(Click::Press, ticks[0].x, ticks[0].y);
+    s.term.pointer(Click::Release, ticks[0].x, ticks[0].y);
+    s.quiet().await;
+    let top = s.term.last().unwrap().part("stream").unwrap().lines[0].plain();
+    assert!(top.contains("prompt-0"), "{}", s.screen());
+
+    s.term.press(KeyPress::ctrl('g'));
+    s.quiet().await;
+    assert!(rail(&s).is_empty(), "{}", s.screen());
+
+    task.abort();
+    let _ = task.await;
+}

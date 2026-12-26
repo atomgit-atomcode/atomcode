@@ -32,6 +32,8 @@ pub struct Screen {
     /// Take the pointer. Off leaves selection to the terminal.
     pub mouse: bool,
     pub scrollbar: String,
+    /// One tick per prompt at the conversation's right edge.
+    pub turn_rail: bool,
     pub wrap_diff: bool,
     /// Show this holiday decoration whatever the date: `newyear` or `spring`.
     pub festive: Option<String>,
@@ -45,6 +47,7 @@ impl Default for Screen {
             theme: None,
             mouse: true,
             scrollbar: "hidden".into(),
+            turn_rail: true,
             wrap_diff: true,
             festive: None,
         }
@@ -125,8 +128,8 @@ pub fn tree(screen: &Screen, extra: &[&str]) -> Result<ConfigTree, String> {
         )
     });
     layers.push(format!(
-        "[[patch]]\nid = \"ui\"\nconfig = {{ scrollbar = {:?}, wrap_diff = {}{festive} }}\n",
-        screen.scrollbar, screen.wrap_diff
+        "[[patch]]\nid = \"ui\"\nconfig = {{ scrollbar = {:?}, turn_rail = {}, wrap_diff = {}{festive} }}\n",
+        screen.scrollbar, screen.turn_rail, screen.wrap_diff
     ));
     layers.extend(extra.iter().map(|layer| layer.to_string()));
     let layers = layers

@@ -201,6 +201,8 @@ pub enum Action {
     Scroll(i32),
     PageScroll(i32),
     ScrollToBottom,
+    /// Put the previous (`-1`) or next (`1`) prompt at the top of the view.
+    StepPrompt(i32),
     /// A click landed on this cell. What it means is decided by what is drawn
     /// there — a caret in the composer, a fold on a tool call, the way back
     /// down on the badge — because the alternative is three actions that all
@@ -740,6 +742,9 @@ impl Keymap for Default_ {
             (KeyPress::plain(Key::End), Action::CaretEnd),
             (KeyPress::plain(Key::PageUp), Action::PageScroll(-1)),
             (KeyPress::plain(Key::PageDown), Action::PageScroll(1)),
+            // From prompt to prompt, for a terminal whose mouse is not ours.
+            (KeyPress::new(Key::Up, Mods::ALT), Action::StepPrompt(-1)),
+            (KeyPress::new(Key::Down, Mods::ALT), Action::StepPrompt(1)),
             // The arrows belong to the field, the way they do in every other
             // text input. Scrolling the conversation is pgup/pgdn and the
             // wheel — which now moves a line a notch, so nothing was lost.
