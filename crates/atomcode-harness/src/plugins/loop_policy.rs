@@ -99,6 +99,13 @@ impl RoundCap {
         }
     }
 
+    fn release_grant(&self, session: &str, turn: Option<u64>) {
+        let mut grants = self.granted.lock().expect("round grants poisoned");
+        if turn.is_none_or(|turn| grants.get(session).is_some_and(|(t, _)| *t == turn)) {
+            grants.remove(session);
+        }
+    }
+
     /// Put the budget to the person driving this agent. `Some` is the verdict;
     /// `None` means go on.
     async fn ask(&self, ctx: &Context, progress: &TurnProgress, cap: u32) -> Option<StopReason> {
@@ -222,7 +229,20 @@ impl Plugin for RoundCapPlugin {
         if row.checkpoint {
             cap.checkpoint = Some(ctx.clone());
         }
-        let _ = ctx.on_serial::<TurnStopping>(Arc::new(cap));
+        let cap = Arc::new(cap);
+        if row.checkpoint {
+            let ending = cap.clone();
+            let _ = ctx.on_emit::<crate::events::SessionEventCommitted>(move |fact| {
+                if let SessionEvent::TurnEnd { turn, .. } = fact.event {
+                    ending.release_grant(&fact.session, Some(turn));
+                }
+            });
+            let removed = cap.clone();
+            let _ = ctx.on_emit::<crate::events::AgentRemoved>(move |agent| {
+                removed.release_grant(&agent.session, None);
+            });
+        }
+        let _ = ctx.on_serial::<TurnStopping>(cap);
         Ok(())
     }
 }
@@ -2156,6 +2176,21 @@ mod round_budget_tests {
     use crate::seams::StopReason;
     use atomcode_plexus::Listener;
     use std::time::Duration;
+
+    #[test]
+    fn grants_expire_only_for_the_ending_turn_or_removed_agent() {
+        let cap = RoundCap::fuse(5, 0);
+        cap.granted
+            .lock()
+            .unwrap()
+            .extend([("a".into(), (2, 5)), ("b".into(), (1, 5))]);
+        cap.release_grant("a", Some(1));
+        assert_eq!(cap.granted.lock().unwrap().len(), 2);
+        cap.release_grant("a", Some(2));
+        assert!(cap.granted.lock().unwrap().contains_key("b"));
+        cap.release_grant("b", None);
+        assert!(cap.granted.lock().unwrap().is_empty());
+    }
 
     /// **`0` 是「不限」，不是「立刻停」。**
     ///
