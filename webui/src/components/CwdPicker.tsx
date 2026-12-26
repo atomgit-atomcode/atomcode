@@ -117,7 +117,8 @@ export function CwdPicker({ current, adding, onPick, onClose }: CwdPickerProps) 
         setConfirmError(res.message);
         return;
       }
-      if (res.project_hash) await updateProject(res.project_hash, { hidden: false });
+      // The daemon has moved: failing to list the project must not keep the page behind.
+      if (res.project_hash) await updateProject(res.project_hash, { hidden: false }).catch(() => {});
       onPick(res.current_dir || finalPath, res.session_id);
       onClose();
     } catch (error) {

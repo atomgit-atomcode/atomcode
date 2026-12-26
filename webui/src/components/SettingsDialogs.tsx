@@ -14,6 +14,7 @@ import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime,
 import { useSettings, BODY_SIZES, PROCESS_DETAILS, type Theme, type FontScale, type SettingsSection } from '../settings';
 import { Segmented, SettingRow, SettingsNav, Switch } from './SettingsShell';
 import { CloseIcon } from './icons';
+import { ask } from '../lib/ask';
 import { copyToClipboard } from '../lib/clipboard';
 import { showToast } from '../lib/toast';
 import { Lang } from '../i18n';
@@ -297,7 +298,7 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
             <span>{device.name === 'MicroMessenger' ? t('remote.wechat') : device.name} · {device.id.slice(-6)}
               <br />{t('remote.expires')} {new Date(device.expires * 1000).toLocaleString()}</span>
             <button class="btn" onClick={async () => {
-              if (!window.confirm(t('remote.confirmRevoke'))) return;
+              if (!(await ask({ title: t('remote.revoke'), body: t('remote.confirmRevoke'), confirmLabel: t('remote.revoke'), cancelLabel: t('common.cancel') }))) return;
               try {
                 await revokeRemoteDevice(device.id);
                 setDevices(current => current.filter(d => d.id !== device.id));

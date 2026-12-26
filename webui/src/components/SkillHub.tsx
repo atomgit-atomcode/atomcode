@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { changeSkillHub, getSkillHub, type HubChange, type SkillHubCatalog } from '../api';
+import { ask } from '../lib/ask';
 import { useSettings } from '../settings';
 import { refreshSkills } from '../skills';
 
@@ -25,9 +26,9 @@ export function SkillHub({ query, create }: { query: string; create?: () => void
 
   async function change(op: HubChange) {
     const name = 'name' in op ? op.name : '';
-    const prompt = op.action === 'sync' ? 'hub.confirmSync' : op.action === 'install' ? 'hub.confirmInstall'
-      : op.action === 'uninstall' ? 'hub.confirmRemove' : 'hub.confirmUpdate';
-    if (busy || !window.confirm(t(prompt, { name }))) return;
+    const [label, prompt] = op.action === 'sync' ? ['hub.sync', 'hub.confirmSync'] as const : op.action === 'install' ? ['market.install', 'hub.confirmInstall'] as const
+      : op.action === 'uninstall' ? ['hub.remove', 'hub.confirmRemove'] as const : ['hub.update', 'hub.confirmUpdate'] as const;
+    if (busy || !(await ask({ title: t(label), body: t(prompt, { name }), confirmLabel: t(label), cancelLabel: t('common.cancel') }))) return;
     setBusy(name || '@sync');
     setError('');
     setNotice('');

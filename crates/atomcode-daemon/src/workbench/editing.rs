@@ -156,6 +156,8 @@ const GIT_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_QUERY_TIMEOUT_MESSAGE: &str = "Git query failed or timed out";
 const GIT_ACTION_TIMEOUT_MESSAGE: &str =
     "Git action failed or timed out; a leftover .git/index.lock may need removing";
+/// How much of the end of Git's messages is kept to show.
+const GIT_MESSAGE_TAIL: usize = 8192;
 struct GitOutput {
     code: Option<i32>,
     stdout: Vec<u8>,
@@ -164,6 +166,24 @@ struct GitOutput {
 impl GitOutput {
     fn success(&self) -> bool {
         self.code == Some(0)
+    }
+}
+/// Read `pipe` to its end and keep the last `keep` bytes. Hooks write to Git's
+/// stderr, and a pipe closed early would break the hook and with it the commit.
+async fn read_tail(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    keep: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        let excess = bytes.len().saturating_sub(keep);
+        bytes.drain(..excess);
     }
 }
 async fn git_raw(
@@ -211,17 +231,12 @@ async fn git_raw(
             stdout.take(limit + 1).read_to_end(&mut bytes).await?;
             Ok::<_, std::io::Error>(bytes)
         };
-        let errors = async {
-            let mut bytes = Vec::new();
-            stderr.take(8193).read_to_end(&mut bytes).await?;
-            Ok::<_, std::io::Error>(bytes)
-        };
-        tokio::try_join!(collect, errors, child.wait())
+        tokio::try_join!(collect, read_tail(stderr, GIT_MESSAGE_TAIL), child.wait())
     })
     .await;
     match result {
         Ok(Ok((stdout, stderr, status))) => {
-            if stdout.len() as u64 > limit || stderr.len() > 8192 {
+            if stdout.len() as u64 > limit {
                 return Err(overflow_message.to_owned());
             }
             Ok(GitOutput {
@@ -293,11 +308,12 @@ async fn git_bounded(
     Ok((output.success(), output.stdout))
 }
 /// A Git action the user asked for: any non-zero exit is a failure and Git's
-/// own message is what the caller shows.
-async fn git_action(root: &Path, configs: &[String], args: &[&str]) -> Result<Vec<u8>, String> {
+/// own message is what the caller shows. It runs the user's own filters: without
+/// them `add` would store what git-crypt keeps secret, or a whole LFS file.
+async fn git_action(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = git_raw(
         root,
-        configs,
+        &[],
         args,
         GIT_ACTION_TIMEOUT,
         GIT_ACTION_TIMEOUT_MESSAGE,
@@ -319,6 +335,7 @@ async fn git_action(root: &Path, configs: &[String], args: &[&str]) -> Result<Ve
 struct GitWorkspace {
     root: PathBuf,
     repo: PathBuf,
+    /// Turns filters off for read-only queries, which must not run programs.
     configs: Vec<String>,
 }
 const NOT_GIT_REPOSITORY: &str = "workspace_not_git_repository";
@@ -736,9 +753,7 @@ async fn git_on_paths(
     for path in paths {
         args.push(path.as_str());
     }
-    git_action(&context.root, &context.configs, &args)
-        .await
-        .map(|_| ())
+    git_action(&context.root, &args).await.map(|_| ())
 }
 
 fn ok_json() -> Response {
@@ -951,12 +966,14 @@ async fn commit_staged(
             }
         }
     }
-    let mut args = vec!["commit"];
+    // Quiet: the list of new files alone can pass the output limit, and the
+    // commit would be reported as failed after it was made.
+    let mut args = vec!["commit", "-q"];
     if amend {
         args.push("--amend");
     }
     args.extend(["-m", message]);
-    git_action(&context.root, &context.configs, &args).await?;
+    git_action(&context.root, &args).await?;
     Ok(git(
         &context.root,
         &context.configs,
@@ -1158,7 +1175,7 @@ pub(super) async fn git_switch(
         }
         vec!["checkout", q.name.as_str(), "--"]
     };
-    match git_action(&context.root, &context.configs, &args).await {
+    match git_action(&context.root, &args).await {
         Ok(_) => ok_json(),
         Err(e) => git_bad(e),
     }
@@ -1905,7 +1922,7 @@ mod tests {
         git_on_paths(&context, &["add", "-A"], std::slice::from_ref(&path))
             .await
             .unwrap();
-        git_action(&context.root, &context.configs, &["commit", "-m", "first"])
+        git_action(&context.root, &["commit", "-m", "first"])
             .await
             .unwrap();
         assert!(git_has_head(&context).await.unwrap());
@@ -1942,9 +1959,7 @@ mod tests {
             repo: dir.path().canonicalize().unwrap(),
             configs: Vec::new(),
         };
-        let error = git_action(&context.root, &context.configs, &["status"])
-            .await
-            .unwrap_err();
+        let error = git_action(&context.root, &["status"]).await.unwrap_err();
         assert!(error.contains("not a git repository"), "{error}");
     }
 
@@ -2061,6 +2076,63 @@ mod tests {
             (rows[0].index.as_str(), rows[0].worktree.as_str()),
             ("A", " ")
         );
+    }
+
+    #[tokio::test]
+    async fn staging_stores_what_the_users_filter_makes_of_a_file() {
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        run_git(&root, &["config", "filter.vault.clean", "tr a-z A-Z"]);
+        run_git(&root, &["config", "filter.vault.required", "true"]);
+        std::fs::write(root.join(".gitattributes"), "*.key filter=vault\n").unwrap();
+        std::fs::write(root.join("a.key"), "secret\n").unwrap();
+        let context = git_workspace(root.clone()).await.unwrap();
+
+        stage_paths(&context, &[".".to_owned()]).await.unwrap();
+        assert_eq!(run_git(&root, &["show", ":a.key"]), "SECRET\n");
+        commit_staged(&context, "first", false).await.unwrap();
+        assert_eq!(run_git(&root, &["show", "HEAD:a.key"]), "SECRET\n");
+
+        // A filter that fails must fail the action, not let the file through.
+        run_git(&root, &["config", "filter.vault.clean", "false"]);
+        std::fs::write(root.join("b.key"), "secret\n").unwrap();
+        assert!(stage_paths(&context, &["b.key".to_owned()]).await.is_err());
+        assert_eq!(run_git(&root, &["ls-files", "b.key"]), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_talkative_hook_does_not_decide_whether_the_commit_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        run_git(
+            &root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let hook = |end: &str| {
+            let path = hooks.join("pre-commit");
+            let script = format!(
+                "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x >&2 || exit 1\necho >&2\n{end}\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let context = git_workspace(root.clone()).await.unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage_paths(&context, &["a.txt".to_owned()]).await.unwrap();
+
+        hook("echo refused by the linter >&2; exit 1");
+        let error = commit_staged(&context, "first", false).await.unwrap_err();
+        assert!(error.ends_with("refused by the linter"), "{error}");
+        assert!(error.len() <= GIT_MESSAGE_TAIL);
+        assert!(!git_has_head(&context).await.unwrap());
+
+        hook("exit 0");
+        commit_staged(&context, "first", false).await.unwrap();
+        assert!(git_has_head(&context).await.unwrap());
     }
 
     #[tokio::test]

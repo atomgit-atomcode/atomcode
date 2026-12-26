@@ -11,7 +11,7 @@ try {
   page.setDefaultTimeout(8000);
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript(() => { localStorage.setItem('atomcode.lang', 'en'); localStorage.setItem('atomcode.onboarding.done', '1'); });
-  const posts = []; let refuse = false;
+  const posts = []; let refuse = false, move = { success: false, message: 'Held by the test', current_dir: '/work/shop-web' };
   const change = (path, status, flags) => ({ path, status, staged: false, unstaged: false, untracked: false, conflicted: false, ...flags });
   const git = { repo: true, root: '/work/shop-web', branch: 'main', upstream: '', ahead: 0, behind: 0, has_commits: true, remotes: [],
     changes: [change('a.ts', ' M', { unstaged: true }), change('b.ts', '??', { unstaged: true, untracked: true })] };
@@ -19,7 +19,7 @@ try {
     const path = new URL(route.request().url()).searchParams.get('path');
     return path === '/gone' ? route.fulfill({ status: 404, body: '' }) : route.fulfill({ json: { path, parent: '/', dirs: ['src'], files: [], os: 'linux' } });
   });
-  await page.route('**/cd', route => { posts.push(['cd', route.request().postDataJSON().path]); return route.fulfill({ json: { success: false, message: 'Held by the test', current_dir: '/work/shop-web' } }); });
+  await page.route('**/cd', route => { posts.push(['cd', route.request().postDataJSON().path]); return route.fulfill({ json: move }); });
   await page.route('**/git/**', route => {
     const name = new URL(route.request().url()).pathname;
     if (name === '/git/status') return route.fulfill({ json: git });
@@ -79,6 +79,58 @@ try {
   await commit.click();
   await scm.getByText('Committed').waitFor();
   assert.deepEqual(posts, [['/git/stage', { paths: ['a.ts', 'b.ts'] }], ['/git/commit', { message: 'First' }]]);
+  posts.length = 0;
+
+  // Unstaging a rename puts both names back, or the old one stays deleted.
+  git.changes = [change('new.ts', 'R ', { staged: true, orig_path: 'old.ts' })];
+  await scm.getByRole('button', { name: 'Refresh' }).click();
+  await scm.getByRole('button', { name: 'Unstage', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('.scm-row-action')?.disabled);
+  assert.deepEqual(posts.splice(0), [['/git/unstage', { paths: ['old.ts', 'new.ts'] }]]);
+
+  // Two accounts on one host are two rows, and only the chosen one is removed.
+  const accounts = ['jo', 'ci'].map(username => ({ scheme: 'https', host: 'git.example', username }));
+  const removed = [];
+  await page.route('**/git/credentials*', route => route.fulfill({ json: { success: true, credentials: accounts } }));
+  await page.route('**/git/credentials/*', route => {
+    const url = new URL(route.request().url());
+    removed.push([route.request().method(), url.pathname, url.searchParams.get('username')]);
+    accounts.pop();
+    return route.fulfill({ json: { success: true, removed: true } });
+  });
+  const openScm = async () => { await page.getByRole('button', { name: 'Source control' }).first().click(); await scm.waitFor(); };
+  await scm.getByRole('button', { name: 'Close' }).click();
+  await openScm();
+  await scm.locator('summary').filter({ hasText: 'credentials' }).click();
+  const row = scm.locator('.scm-row').filter({ hasText: 'git.example' });
+  await row.filter({ hasText: 'ci' }).getByRole('button', { name: 'Remove' }).click();
+  await row.filter({ hasText: 'ci' }).waitFor({ state: 'detached' });
+  assert.deepEqual(removed, [['DELETE', '/git/credentials/git.example', 'ci']]);
+  assert.equal(await row.count(), 1);
+
+  // A clone that ends after its dialog was closed does not move the page.
+  let cloned;
+  git.repo = false;
+  await page.route('**/git/clone', async route => { await new Promise(resolve => { cloned = resolve; }); return route.fulfill({ json: { root: '/work/copy', output: '' } }); });
+  await scm.getByRole('button', { name: 'Close' }).click();
+  await openScm();
+  await scm.getByRole('textbox', { name: 'Repository URL' }).fill('https://git.example/copy.git');
+  await scm.getByRole('button', { name: 'Clone repository' }).click();
+  while (!cloned) await page.waitForTimeout(20);
+  await scm.getByRole('button', { name: 'Close' }).click();
+  await scm.waitFor({ state: 'detached' });
+  cloned();
+  await page.getByText('Cloned into /work/copy').waitFor();
+  assert.deepEqual(posts, [], 'the directory was not switched');
+
+  // The daemon has moved: the page follows, even if listing the workspace fails.
+  move = { success: true, message: '', current_dir: '/work/gateway', project_hash: 'gateway', session_id: 's4' };
+  await page.route('**/projects/gateway', route => route.request().method() === 'PATCH' ? route.fulfill({ status: 500, json: { error: 'disk full' } }) : route.fallback());
+  await page.getByRole('button', { name: 'Add workspace', exact: true }).click();
+  await path.fill('/work/gateway');
+  await cwd.getByRole('button', { name: 'Open this directory' }).click();
+  await cwd.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => new URL(location.href).searchParams.get('session') === 's4');
   assert.deepEqual(errors, []);
   console.log('Working directory, source control and refusal wording passed');
 } finally { await browser.close(); fixture.close(); }

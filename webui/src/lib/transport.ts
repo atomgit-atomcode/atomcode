@@ -87,10 +87,12 @@ const explicitPairing = relayPage && hasPairing(new URLSearchParams(location.has
 if (relayPage) {
   // A pasted URL differing only by its fragment does not restart the app.
   // Reload so the new transport and all subscriptions use the same pairing.
-  window.addEventListener('hashchange', () => {
-    if (!hasPairing(new URLSearchParams(location.hash.slice(1)))) return;
-    if (canReplacePairing()) location.reload();
-    else history.replaceState(null, '', location.pathname + location.search);
+  window.addEventListener('hashchange', async () => {
+    const { hash } = location;
+    if (!hasPairing(new URLSearchParams(hash.slice(1)))) return;
+    if (await canReplacePairing()) location.reload();
+    // A link pasted meanwhile asks its own question.
+    else if (location.hash === hash) history.replaceState(null, '', location.pathname + location.search);
   });
   let storage: Storage | undefined;
   try { storage = sessionStorage; } catch { /* memory-only */ }
@@ -204,7 +206,7 @@ export async function prepareRelayPairing() {
 }
 
 export async function forgetRelayPairing() {
-  if (!relay || !pairedDevice() || !canReplacePairing()) return;
+  if (!relay || !pairedDevice() || !(await canReplacePairing())) return;
   await forgetDevice(relay);
   try { sessionStorage.removeItem(STORAGE_KEY); } catch { /* memory-only */ }
   // Never auto-open another computer saved by a newer tab.

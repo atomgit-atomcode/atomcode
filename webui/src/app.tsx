@@ -502,7 +502,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   }, [sessionId]);
 
   // A delayed URL lookup (including a relay retry) must not undo explicit navigation.
+  // Nor may a conversation still being created replace the one chosen since.
+  const navigation = useRef(0);
   function supersedeRestore() {
+    navigation.current++;
     urlSessionRef.current = null;
     setRestoring(false);
   }
@@ -511,6 +514,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // 先重置画布回落地页给即时反馈，再异步建会话；失败则停在落地页。
   function openNewSession(targetCwd: string | undefined) {
     supersedeRestore();
+    const generation = navigation.current;
     setBrowseSession(null);
     setSessionId(null);
     setActiveSession(null);
@@ -519,8 +523,13 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     // 关闭同步时 webui 新建对话不应牵连 TUI 新建（issue #850）。
     let sync = false;
     try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* ignore */ }
+    // Slow over a relay: the person may have gone elsewhere, or sent a first
+    // message, which without sync opens a conversation of its own.
+    const waiting = () => generation === navigation.current
+      && (sync || (!sessionIdentityRef.current && !executionActiveRef.current));
     createSession(targetCwd || undefined, undefined, sync)
       .then((data) => {
+        if (!waiting()) return;
         if (data.project_hash) setProjectHash(data.project_hash);
         setSessionId(data.id);
         setActiveSession({
@@ -535,8 +544,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         setSessionListVersion((v) => v + 1);
       })
       .catch((err) => {
-        // 创建失败时已在前端落地页，仅打印日志
-        console.warn('[newSession] create session failed:', err);
+        if (waiting()) showToast(t('sidebar.newFailed', { error: err instanceof Error ? err.message : String(err) }), 'error');
       });
   }
 
@@ -859,8 +867,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
 
       {/* ===== Main column: sticky session-title header + chat (no top bar) ===== */}
       <div class={'main-column' + (page ? ' has-page' : '')}>
-        {page === 'skills' && <SkillsPage onClose={closePage}
-          onPick={(name) => { closePage(); setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }} />}
+        {page === 'skills' && <SkillsPage leaveGuard={leaveGuard} onClose={() => leavePage(closePage)}
+          onPick={(name) => leavePage(() => { closePage(); setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); })} />}
         {page === 'automation' && <Automation cwd={cwd} leaveGuard={leaveGuard} onCreateInChat={async () => {
           const generation = automationNavigation.current;
           let sync = false;
@@ -880,7 +888,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           if (!session) throw new Error('Execution session is unavailable');
           handleSelectSession(session); closePage();
         }} />}
-        {page === 'mcp' && <McpPage mcp={mcp} onClose={closePage} />}
+        {page === 'mcp' && <McpPage mcp={mcp} leaveGuard={leaveGuard} onClose={() => leavePage(closePage)} />}
         {browseSession
           // Browsing never activates the session: its workspace opens read-only.
           ? historyWorkbench !== browseSession.id && <button class="workbench-toggle" aria-expanded={false}

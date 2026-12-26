@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { saveRelayDraft, takeRelayDraft } from './relayDraft.ts';
+import { BEFORE_REPAIR, canReplacePairing, saveRelayDraft, takeRelayDraft } from './relayDraft.ts';
 
 test('pairing draft is single-use, expires and tolerates unavailable storage', (t) => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
@@ -26,4 +26,25 @@ test('pairing draft is single-use, expires and tolerates unavailable storage', (
   assert.equal(takeRelayDraft(), null);
   storage.setItem = () => { throw new Error('quota exceeded'); };
   assert.equal(saveRelayDraft(draft), false);
+});
+
+test('the page is only left once the composer has answered', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const window = new EventTarget();
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: window });
+  assert.equal(await canReplacePairing(), true, 'nothing to lose');
+  let answer!: (yes: boolean) => void;
+  window.addEventListener(BEFORE_REPAIR, event => {
+    (event as CustomEvent<Promise<boolean>[]>).detail.push(new Promise(resolve => { answer = resolve; }));
+  });
+  const refused = canReplacePairing();
+  answer(false);
+  assert.equal(await refused, false);
+  const accepted = canReplacePairing();
+  answer(true);
+  assert.equal(await accepted, true);
 });

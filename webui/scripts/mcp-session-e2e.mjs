@@ -3,7 +3,7 @@ import { createServer } from 'vite';
 import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-const fixture = `import {h,render} from 'preact'; import {McpPage,SkillsPage} from '/src/components/CapabilityPages.tsx'; import {useMcp} from '/src/mcp.ts'; import {SettingsProvider} from '/src/settings.tsx'; import '/src/styles/theme.css'; import '/src/styles/app.css'; function Page({session}){return h(McpPage,{mcp:useMcp(session,true),onClose(){}});} window.selectSession = session => render(h(SettingsProvider,null,h(Page,{session})),document.getElementById('root')); window.skills = () => render(h(SettingsProvider,null,h(SkillsPage,{onClose(){},onPick(){}})),document.getElementById('root')); window.selectSession('a');`;
+const fixture = `import {h,render} from 'preact'; import {McpPage,SkillsPage} from '/src/components/CapabilityPages.tsx'; import {useMcp} from '/src/mcp.ts'; import {Questions} from '/src/components/Questions.tsx'; import {SettingsProvider} from '/src/settings.tsx'; import '/src/styles/theme.css'; import '/src/styles/app.css'; const leaveGuard={current:null}; function Page({session}){return h(McpPage,{mcp:useMcp(session,true),leaveGuard,onClose(){}});} window.selectSession = session => render(h(SettingsProvider,null,h(Page,{session}),h(Questions)),document.getElementById('root')); window.skills = () => render(h(SettingsProvider,null,h(SkillsPage,{leaveGuard,onClose(){},onPick(){}}),h(Questions)),document.getElementById('root')); window.selectSession('a');`;
 const server = await createServer({root:resolve(import.meta.dirname,'..'),server:{host:'127.0.0.1',port:0},plugins:[{
   name:'mcp-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{if(req.url!='/__mcp_fixture')return next();res.setHeader('Content-Type','text/html');res.end('<html><body><div id="root"></div><script type="module" src="/__mcp_fixture.js"></script></body></html>');});},
   resolveId(id){if(id==='/__mcp_fixture.js')return '\0mcp-fixture.js';},load(id){if(id==='\0mcp-fixture.js')return fixture;},
@@ -59,11 +59,14 @@ try {
  await details.locator('pre').waitFor();
  assert(await page.locator('.capability-page').evaluate(el=>el.scrollWidth<=el.clientWidth));
  assert.equal(await page.locator('.cap-remove').count(),1);
- page.on('dialog', dialog => dialog.accept());
+ const question = page.locator('.question-seat');
+ const yes = async () => { await question.locator('.btn-primary').click(); await question.waitFor({state:'detached'}); };
  const fsRow=page.locator('.capability-row').filter({hasText:'fs'});
  await fsRow.getByText('重连',{exact:true}).click();
  await fsRow.getByText('停用',{exact:true}).click();
  await fsRow.getByText('启用',{exact:true}).click();
+ await question.getByText('来源可信').waitFor();
+ await yes();
  await fsRow.getByText('编辑',{exact:true}).click();
  assert.deepEqual(changes.slice(-3),[
    {action:'reconnect_mcp',name:'fs',session:'a'},
@@ -74,6 +77,7 @@ try {
  assert.equal(await jsonInput.inputValue(),'');
  await jsonInput.fill('{"command":"node"}');
  await page.locator('.cap-editor button[type=submit]').click();
+ await yes();
  await jsonInput.waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'edit_mcp',name:'fs',entry:{command:'node'}});
  await page.getByText('导入 JSON',{exact:true}).click();
@@ -86,6 +90,7 @@ try {
  await jsonInput.waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'import_mcp',config:batch});
  await page.locator('.cap-remove').click();
+ await yes();
  await details.waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'remove_mcp',name:'fs'});
  const add = page.locator('.capability-header .btn-primary');
@@ -119,13 +124,17 @@ try {
  await page.locator('.capability-search').fill('Jo');
  await page.locator('.hub-info summary').click();
  await page.locator('.hub-row .btn').click();
+ await yes();
  await page.locator('.hub-row .cap-remove').waitFor();
  assert.deepEqual(changes.at(-1),{action:'install',name:'sample'});
  await page.locator('.hub-row .btn').click();
+ await yes();
  await page.locator('.hub-row .cap-remove').click();
+ await yes();
  await page.locator('.hub-row .cap-remove').waitFor({state:'detached'});
  assert.deepEqual(changes.slice(-2).map(c=>c.action),['update','uninstall']);
  await page.locator('.hub-tools button').click();
+ await yes();
  await page.waitForFunction(()=>!document.querySelector('.hub-tools button').disabled);
  assert.equal(changes.at(-1).action,'sync');
  await page.locator('.capability-search').fill('demo');
@@ -137,6 +146,7 @@ try {
  await page.locator('.cap-remove').waitFor();
  assert.deepEqual(changes.at(-1),{action:'add_skill',name:'demo',description:'Review',body:'Check tests'});
  await page.locator('.cap-remove').click();
+ await yes();
  await page.locator('.cap-remove').waitFor({state:'detached'});
  assert.deepEqual(changes.at(-1),{action:'remove_skill',name:'demo'});
  assert.deepEqual(errors,[]);

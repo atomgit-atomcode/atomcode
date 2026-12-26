@@ -7,7 +7,8 @@ import { useT } from '../settings';
 import { groupSkills, matchSkills } from '../lib/skillSearch';
 import { ChevronDown, ChevronRight, CloseIcon } from './icons';
 import { Notice } from './Notice';
-import { useCapabilityEditor } from './CapabilityEditor';
+import { ask } from '../lib/ask';
+import { useCapabilityEditor, type LeaveGuard } from './CapabilityEditor';
 import { SkillHub } from './SkillHub';
 import './CapabilityPages.css';
 
@@ -33,7 +34,7 @@ export function CapabilityPage({ title, intro, actions, onClose, children }: {
   </section>;
 }
 
-export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void; onClose: () => void }) {
+export function SkillsPage({ onPick, onClose, leaveGuard }: { onPick: (name: string) => void; onClose: () => void; leaveGuard: LeaveGuard }) {
   const t = useT();
   const { items, loading, failed, error } = useSkills(true);
   const [tab, setTab] = useState<'installed' | 'market' | 'custom'>('installed');
@@ -52,7 +53,7 @@ export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void
   const admin = useCapabilityEditor(true, change => {
     setQuery(change.action === 'add_skill' ? change.name : '');
     void refreshSkills(true);
-  });
+  }, leaveGuard);
   const local = tab === 'custom' ? items?.filter(s => s.removable) : items;
   const entries: (SkillInfo & { command?: boolean })[] = [...(local ?? [])];
   if (tab === 'installed') {
@@ -123,10 +124,10 @@ export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void
 
 const STATUS = { disabled: 'manage.disabled', connected: 'sidebar.mcpConnected', connecting: 'sidebar.mcpConnecting', error: 'sidebar.mcpError' } as const;
 
-export function McpPage({ mcp, onClose }: { mcp: McpState; onClose: () => void }) {
+export function McpPage({ mcp, onClose, leaveGuard }: { mcp: McpState; onClose: () => void; leaveGuard: LeaveGuard }) {
   const t = useT();
   const servers = mcp.status?.servers ?? [];
-  const admin = useCapabilityEditor(false, mcp.refresh);
+  const admin = useCapabilityEditor(false, mcp.refresh, leaveGuard);
   const writable = mcp.status?.writable === true;
   const locked = admin.open || admin.busy || mcp.switching;
   const connected = servers.filter(s => s.status === 'connected').length;
@@ -175,8 +176,9 @@ export function McpPage({ mcp, onClose }: { mcp: McpState; onClose: () => void }
           {mcp.session && !mcp.session.paused && mcp.status?.source === 'live' && server.status !== 'disabled' &&
             <button class="btn" disabled={locked} onClick={() => void admin.save({ action: 'reconnect_mcp', name: server.name, session: mcp.session!.session })}>{t('manage.reconnect')}</button>}
           {mcp.status?.user_servers?.includes(server.name) && <>
-            <button class="btn" disabled={locked} onClick={() => {
-              if (server.status !== 'disabled' || window.confirm(t('manage.enableConfirm', { name: server.name }))) {
+            <button class="btn" disabled={locked} onClick={async () => {
+              if (server.status !== 'disabled' || await ask({ title: t('manage.enable'), body: t('manage.enableConfirm', { name: server.name }),
+                confirmLabel: t('manage.enable'), cancelLabel: t('common.cancel') })) {
                 void admin.save({ action: 'toggle_mcp', name: server.name, disabled: server.status !== 'disabled', session: mcp.session?.session });
               }
             }}>{t(server.status === 'disabled' ? 'manage.enable' : 'manage.disable')}</button>

@@ -32,6 +32,7 @@ import { WorkingMark } from './Loading';
 import { DiffLines } from './CodeLines';
 import { BranchIcon, CloseIcon, RefreshIcon } from './icons';
 import { needsCleartextWarning, schemeFor } from '../lib/gitCredentialScheme';
+import { showToast } from '../lib/toast';
 
 /** Turn anything thrown by the API client into one readable line. */
 function errText(error: unknown): string {
@@ -71,6 +72,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const diffRequest = useRef(0);
+  const closed = useRef(false);
 
   function clearDiff() {
     setDiffKey(null);
@@ -119,6 +121,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       });
     return () => {
       live = false;
+      closed.current = true;
       diffRequest.current += 1;
     };
   }, []);
@@ -220,6 +223,11 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     setOutput('');
     try {
       const cloned = await gitClone(url, cloneDir.trim() || undefined);
+      // Closed meanwhile: say where it is, and leave the person where they are.
+      if (closed.current) {
+        showToast(t('scm.clonedTo', { root: cloned.root }), 'success');
+        return;
+      }
       setOutput(cloned.output);
       let opened: CdResponse;
       try {
@@ -275,12 +283,12 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     }
   }
 
-  async function handleRemoveCredential(host: string) {
+  async function handleRemoveCredential({ host, username }: GitCredential) {
     setBusy(t('scm.removeCredential'));
     setCredentialError(null);
     setNotice(null);
     try {
-      await removeGitCredential(host);
+      await removeGitCredential(host, username);
       await reloadCredentials();
     } catch (failure) {
       setCredentialError(errText(failure));
@@ -316,7 +324,8 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               onClick={() =>
                 void run(
                   kind === 'staged' ? t('scm.unstage') : t('scm.stage'),
-                  () => (kind === 'staged' ? gitUnstage([path]) : gitStage([path])),
+                  // A staged rename is two entries: the old name leaves with the new one.
+                  () => (kind === 'staged' ? gitUnstage(orig ? [orig, path] : [path]) : gitStage([path])),
                 )
               }
             >
@@ -490,7 +499,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
             <summary>{t('scm.credentials')}<small>{credentials.length === 0 ? t('scm.noCredentials') : t('scm.savedCount', { n: credentials.length })}</small></summary>
             <p class="scm-hint">{t('scm.credentialsHint')}</p>
             {credentials.map((credential) => (
-              <div class="scm-row" key={credential.host}>
+              <div class="scm-row" key={`${credential.scheme}://${credential.username}@${credential.host}`}>
                 <span class="scm-remote-name">{credential.host}</span>
                 <span class="scm-row-path">{credential.username}</span>
                 {needsCleartextWarning(credential.scheme) && (
@@ -502,7 +511,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
                   type="button"
                   class="btn scm-row-action"
                   disabled={disabled}
-                  onClick={() => void handleRemoveCredential(credential.host)}
+                  onClick={() => void handleRemoveCredential(credential)}
                 >
                   {t('scm.removeCredential')}
                 </button>

@@ -1,4 +1,5 @@
 import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
+import { ask } from '../lib/ask';
 import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, conversationStopOwner, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
@@ -2994,7 +2995,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         text: input, images: pendingImages, routeTag, session: owned ? sessionId : null,
         uncertain: attachError === t('sync.deliveryUnknown'),
       } : previousDraft;
-      if (value && !saveRelayDraft(value) && !window.confirm(t('sync.discardConfirm'))) event.preventDefault();
+      if (value && !saveRelayDraft(value)) (event as CustomEvent<Promise<boolean>[]>).detail.push(ask({ title: t('auth.relay.pair'),
+        body: t('sync.discardConfirm'), confirmLabel: t('auth.relay.pair'), cancelLabel: t('common.cancel') }));
     };
     window.addEventListener(BEFORE_REPAIR, save);
     return () => window.removeEventListener(BEFORE_REPAIR, save);
@@ -3313,6 +3315,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       openPage: onOpenPage,
       notice: (text) => pushCommandNotice(text),
       submitPrompt: (text) => {
+        if (busyRef.current && syncRef.current) { void queueLive(text, []); return; }
         if (busyRef.current) {
           setQueued((q) => [
             ...q,
@@ -4055,8 +4058,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return false;
         }
         if (restoreRejectedImage(error, text, images)) return false;
-        if (steering) restoreDraft(text, images);
-        setQueued([]);
+        returnQueued();
+        // No longer pending means its echo came: it was taken, and handed back it
+        // would be sent twice.
+        if (steering || echoIndex >= 0) restoreDraft(text, images);
         reportFailure(t('chat.connError', { msg: String(error) }));
         return false;
       }
@@ -4173,7 +4178,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         transitionChatRecovery({ type: 'active_check_succeeded', active: true });
         setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
         setBusy(false);
-        setQueued([]);
+        returnQueued();
         notificationTurnActiveRef.current = false;
         turnStartedAtRef.current = null;
         restoreDraft(text, images);
@@ -4579,7 +4584,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
     } catch (error) {
       if (!stillCurrent()) return;
-      setQueued([]);
+      returnQueued();
       pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
       if (!sync) {
         // Keep an attached stream alive so a later authoritative terminal can

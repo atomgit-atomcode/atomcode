@@ -1,8 +1,14 @@
-import { useState } from 'preact/hooks';
+import type { MutableRef } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { changeCapability, type CapabilityChange } from '../api';
+import { ask } from '../lib/ask';
+import { hasTyped } from '../lib/typedForm';
 import { useT } from '../settings';
 
-export function useCapabilityEditor(skill: boolean, refresh: (change: CapabilityChange) => void) {
+/** Set by a page with a form: what leaving the page has to go through. */
+export type LeaveGuard = MutableRef<((leave: () => void) => void) | null>;
+
+export function useCapabilityEditor(skill: boolean, refresh: (change: CapabilityChange) => void, leaveGuard: LeaveGuard) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<'stdio' | 'http' | 'json'>('stdio');
@@ -31,6 +37,16 @@ export function useCapabilityEditor(skill: boolean, refresh: (change: Capability
     }
   }
 
+  const form = useRef<HTMLFormElement>(null);
+  /** What was typed is not dropped without asking. */
+  async function leave(proceed: () => void) {
+    if (hasTyped(form.current?.elements) && !(await ask({ title: t('settings.leaveTitle'), body: t('settings.leaveBody'),
+      confirmLabel: t('settings.leaveConfirm'), cancelLabel: t('settings.leaveCancel') }))) return;
+    proceed();
+  }
+  useLayoutEffect(() => { leaveGuard.current = leave; });
+  useLayoutEffect(() => () => { leaveGuard.current = null; }, []);
+
   const [initialName, setInitialName] = useState('');
   function start(name = '', json = false) {
     setMode(json ? 'json' : 'stdio');
@@ -42,17 +58,18 @@ export function useCapabilityEditor(skill: boolean, refresh: (change: Capability
   }
   const add = <button class="btn btn-primary" disabled={busy || open} onClick={() => start()}>{label}</button>;
   const remove = (name: string) => <button class="cap-remove" disabled={busy || open}
-    aria-label={t('sidebar.delete') + ' ' + name} onClick={() => {
-      if (window.confirm(t(skill ? 'cap.removeSkill' : 'cap.removeMcp', { name }))) {
+    aria-label={t('sidebar.delete') + ' ' + name} onClick={async () => {
+      if (await ask({ title: t('sidebar.delete'), body: t(skill ? 'cap.removeSkill' : 'cap.removeMcp', { name }),
+        confirmLabel: t('sidebar.delete'), cancelLabel: t('common.cancel') })) {
         void save({ action: skill ? 'remove_skill' : 'remove_mcp', name });
       }
     }}>{t('sidebar.delete')}</button>;
 
   const editor = <>
     {notice && <p role="status" class="capability-desc">{notice}</p>}
-    {open && <form class="cap-editor" onKeyDown={e => {
-      if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); if (!busy) setOpen(false); }
-    }} onSubmit={e => {
+    {open && <form class="cap-editor" ref={form} onKeyDown={e => {
+      if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); if (!busy) void leave(() => setOpen(false)); }
+    }} onSubmit={async e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
       const field = (key: string) => String(data.get(key) ?? '').trim();
@@ -61,7 +78,8 @@ export function useCapabilityEditor(skill: boolean, refresh: (change: Capability
         let value: unknown;
         try { value = JSON.parse(field('config')); }
         catch { setError(t('manage.invalid')); return; }
-        if (editing && !window.confirm(t('manage.replace', { name: editing }))) return;
+        if (editing && !(await ask({ title: t('manage.save'), body: t('manage.replace', { name: editing }),
+          confirmLabel: t('manage.save'), cancelLabel: t('common.cancel') }))) return;
         void save(editing ? { action: 'edit_mcp', name: editing, entry: value } : { action: 'import_mcp', config: value });
       } else if (skill) void save({ action: 'add_skill', name, description: field('description'), body: field('body') });
       else if (mode === 'http') void save({ action: 'add_http', name, url: field('url') });

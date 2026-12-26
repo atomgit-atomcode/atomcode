@@ -12,7 +12,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import "./Workbench.css";
 import { WorkbenchEditor } from "./WorkbenchEditor";
 import { WorkbenchFiles } from "./WorkbenchFiles";
-import { WorkbenchGit } from "./WorkbenchGit";
+import { WorkbenchGit, type CommitDraft } from "./WorkbenchGit";
 import { FileContent, FileGitDiff } from "./WorkbenchViewer";
 import { WorkbenchCache } from "../lib/workbenchCache";
 import { draftDirty, type WorkbenchDraft } from "../lib/workbenchDraft";
@@ -30,6 +30,8 @@ type Saved = {
   editing: string[];
   /** Open files showing their current Git diff instead of content. */
   diffing: string[];
+  /** The commit being written; other tabs unmount its form. */
+  commit: CommitDraft;
   positions: Record<string, number>;
   /** 0 until someone drags the edge: the stylesheet gives it a share of the page. */
   width: number;
@@ -45,6 +47,7 @@ const empty = (): Saved => ({
   drafts: {},
   editing: [],
   diffing: [],
+  commit: { message: "", amend: false },
   positions: {},
   width: 0,
 });
@@ -899,7 +902,7 @@ export function Workbench({
                   key={saved.selected}
                   session={session}
                   path={saved.selected}
-                  draftText={readOnly ? undefined : saved.drafts[saved.selected]?.text}
+                  draftText={!readOnly && draftDirty(saved.drafts[saved.selected]) ? saved.drafts[saved.selected].text : undefined}
                   position={saved.positions[saved.selected] || 0}
                   onPosition={(value) =>
                     setSaved((old) => ({
@@ -921,6 +924,7 @@ export function Workbench({
       ) : tab === "git" ? (
         <WorkbenchGit session={session} version={version} onOpen={(path) => openFile(path, "content")}
           readOnly={readOnly}
+          commit={saved.commit} onCommit={(commit) => update({ commit })}
           requested={gitRequest?.sessionId === session ? gitRequest : undefined}
           maximized={contentMaximized} onMaximize={() => setContentMaximized(v => !v)}
           onRestore={() => setContentMaximized(false)} />

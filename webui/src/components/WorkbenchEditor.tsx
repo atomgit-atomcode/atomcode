@@ -46,13 +46,15 @@ export function WorkbenchEditor({
     };
   }, []);
   useEffect(() => {
-    if (latest.current) return;
+    if (draftDirty(latest.current)) return;
     let cancelled = false;
     workbenchRequest<{ content: string; revision: string }>(
       "text?" + new URLSearchParams({ session_id: session, path }),
     )
       .then((file) => {
-        if (!cancelled) publish(draftFromFile(file.content, file.revision));
+        // An unchanged draft follows the file, keeping its place; typing has begun
+        // on a changed one, and saving it says if the file is no longer the same.
+        if (!cancelled && !draftDirty(latest.current)) publish({ ...latest.current, ...draftFromFile(file.content, file.revision) });
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));

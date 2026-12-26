@@ -233,7 +233,10 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     return false;
   };
 
-  const toggle = (next: Panel) => setPanel((cur) => (samePanel(cur, next) ? null : next));
+  const toggle = (next: Panel) => {
+    const go = () => setPanel((cur) => (samePanel(cur, next) ? null : next));
+    if (mayLeave(go)) go();
+  };
 
   const accounts = useMemo(() => {
     if (!config) return [];
@@ -258,7 +261,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
           <SettingsNav current="model" onClose={onClose} onLeave={mayLeave} />
           <div class="modal-body">
-            <div class="model-config-page" onInput={() => { edited.current = true; }}>
+            <div class="model-config-page" onInput={() => { edited.current = true; }}
+              // A change made with a button raises no input event.
+              onClick={(e) => { if ((e.target as Element).closest('.custom-select-option, [data-edits]')) edited.current = true; }}>
               {modeSettings && <ModeModelsDialog onClose={() => setModeSettings(false)} />}
               <p class="model-config-intro">{t('providers.intro')}{accounts.some((a) => a.managed) && ' ' + t('providers.managedHint')}</p>
               {loadError && (
@@ -322,7 +327,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                       }}
                     />
                   ) : (
-                    <button class="model-provider-add" type="button" onClick={() => setPanel({ kind: 'add' })}>
+                    <button class="model-provider-add" type="button" onClick={() => toggle({ kind: 'add' })}>
                       <span>＋</span>
                       <span>{t('providers.addProvider')}</span>
                     </button>
@@ -599,7 +604,7 @@ function HeaderRows({ rows, onChange }: { rows: HeaderRow[]; onChange: (rows: He
         aria-label={t('providers.headerValue')} placeholder={row.stored ? t('providers.apiKeyKeep') : t('providers.headerValue')}
         autocomplete="new-password" spellcheck={false}
         onInput={(e) => onChange(rows.map((r, n) => n === i ? { ...r, value: e.currentTarget.value } : r))} />
-      <button class="btn" type="button" aria-label={t('providers.removeHeader')} onClick={() => onChange(rows.filter((_, n) => n !== i))}>×</button>
+      <button class="btn" type="button" data-edits aria-label={t('providers.removeHeader')} onClick={() => onChange(rows.filter((_, n) => n !== i))}>×</button>
     </div>)}
     <button class="link-btn" type="button" onClick={() => onChange([...rows, { name: '', value: '' }])}>+ {t('providers.addHeader')}</button>
     {headerProblem(rows) && <span class="form-blocker" role="alert">{t('providers.headersInvalid')}</span>}
@@ -1000,6 +1005,7 @@ function ModelRowsEditor({
             <button
               class="provider-action-btn danger"
               type="button"
+              data-edits
               disabled={rows.length === 1}
               onClick={() => {
                 setRows(rows.filter((_, j) => j !== i));
@@ -1221,6 +1227,7 @@ function ModelPicker({
           <button
             class="btn btn-primary"
             type="button"
+            data-edits
             disabled={selected.length === 0}
             onClick={() => onAdd(models.filter((m) => selected.includes(m.id)))}
           >

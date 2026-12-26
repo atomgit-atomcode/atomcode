@@ -35,6 +35,8 @@ type Selection =
   | { kind: "file"; path: string; staged: boolean }
   | { kind: "commit"; hash: string };
 
+export interface CommitDraft { message: string; amend: boolean }
+
 /** VSCode-style source control: commit box, staged/changes sections, history and
  *  the diff of whatever is selected. Every write goes through the daemon's
  *  `/workbench/git/*` endpoints; nothing here touches the agent runtime. */
@@ -46,6 +48,8 @@ export function WorkbenchGit({
   onMaximize,
   onRestore,
   requested,
+  commit: { message, amend },
+  onCommit,
   readOnly = false,
 }: {
   session: string;
@@ -55,6 +59,8 @@ export function WorkbenchGit({
   onMaximize: () => void;
   onRestore: () => void;
   requested?: { path: string; seq: number };
+  commit: CommitDraft;
+  onCommit: (draft: CommitDraft) => void;
   /** A historical session's panel: diffs, history and branch state only. */
   readOnly?: boolean;
 }) {
@@ -83,8 +89,6 @@ export function WorkbenchGit({
   const [selection, setSelection] = useState<Selection | null>(null);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [detailError, setDetailError] = useState("");
-  const [message, setMessage] = useState("");
-  const [amend, setAmend] = useState(false);
   const [busy, setBusy] = useState(false);
   // `busy` covers every write; the commit button must only say "committing"
   // when a commit is actually in flight.
@@ -221,8 +225,7 @@ export function WorkbenchGit({
     setNotice("");
     commitGitStaged(session, message, amend)
       .then((result) => {
-        setMessage("");
-        setAmend(false);
+        onCommit({ message: "", amend: false });
         setNotice(
           result.hash
             ? text(`已提交 ${result.hash}`, `Committed ${result.hash}`)
@@ -387,7 +390,7 @@ export function WorkbenchGit({
                 disabled={busy}
                 placeholder={text("提交信息（Ctrl+Enter 提交）", "Commit message (Ctrl+Enter to commit)")}
                 aria-label={text("提交信息", "Commit message")}
-                onInput={(event) => setMessage((event.target as HTMLTextAreaElement).value)}
+                onInput={(event) => onCommit({ message: (event.target as HTMLTextAreaElement).value, amend })}
                 onKeyDown={(event) => {
                   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
                     event.preventDefault();
@@ -408,7 +411,7 @@ export function WorkbenchGit({
                     type="checkbox"
                     checked={amend}
                     disabled={busy || !history.length}
-                    onChange={(event) => setAmend((event.target as HTMLInputElement).checked)}
+                    onChange={(event) => onCommit({ message, amend: (event.target as HTMLInputElement).checked })}
                   />
                   {text("修补", "Amend")}
                 </label>

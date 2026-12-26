@@ -2090,8 +2090,8 @@ export function storeGitCredential(
   });
 }
 
-export async function removeGitCredential(host: string): Promise<boolean> {
-  const resp = await apiFetch(`/git/credentials/${encodeURIComponent(host)}`, {
+export async function removeGitCredential(host: string, username: string): Promise<boolean> {
+  const resp = await apiFetch(`/git/credentials/${encodeURIComponent(host)}?${new URLSearchParams({ username })}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });

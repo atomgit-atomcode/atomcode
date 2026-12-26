@@ -1345,3 +1345,21 @@ test('streamChat keeps its authoritative terminal if later SSE data exceeds the 
     assert.equal(cancelled, true);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('removing a Git credential names the account, not only the host', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return new Response('{"success":true,"removed":true}', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const { removeGitCredential } = await import('./api.ts');
+    assert.equal(await removeGitCredential('git.example:8443', 'jo+ci@example'), true);
+    assert.equal(calls[0].url, '/git/credentials/git.example%3A8443?username=jo%2Bci%40example');
+    assert.equal(calls[0].init?.method, 'DELETE');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -3,10 +3,13 @@ import type { ImageData } from '../api.ts';
 const KEY = 'atomcode.relayDraft.v1';
 export const BEFORE_REPAIR = 'atomcode:before-relay-pairing';
 
-// Only the composer can decide whether navigating away is safe. Never put
-// draft text, images or credentials in an event, URL or history entry.
-export function canReplacePairing(): boolean {
-  return window.dispatchEvent(new Event(BEFORE_REPAIR, { cancelable: true }));
+// Only the composer can decide whether navigating away is safe: it adds its
+// answer to the event's list. Never put draft text, images or credentials in
+// an event, URL or history entry.
+export async function canReplacePairing(): Promise<boolean> {
+  const answers: Promise<boolean>[] = [];
+  window.dispatchEvent(new CustomEvent(BEFORE_REPAIR, { detail: answers }));
+  return (await Promise.all(answers)).every(Boolean);
 }
 
 export interface RelayDraft {
