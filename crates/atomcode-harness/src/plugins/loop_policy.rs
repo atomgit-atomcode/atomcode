@@ -807,11 +807,20 @@ pub fn listed_summary(span: &CompactedSpan) -> String {
 /// there is nothing new under it, and folding it again only rewrites the same
 /// cut — or when nothing was asked or used since.
 pub fn settled_span(log: &crate::session::SessionLog, keep_turns: u64) -> Option<CompactedSpan> {
-    let events = log.events();
     let cutoff = log.current_turn().saturating_sub(keep_turns);
     if cutoff == 0 {
         return None;
     }
+    let mut span = log.read_events(|events| settled_span_from_events(events, cutoff))?;
+    span.tools.sort();
+    span.tools.dedup();
+    Some(span)
+}
+
+fn settled_span_from_events(
+    events: &[crate::session::LoggedEvent],
+    cutoff: u64,
+) -> Option<CompactedSpan> {
     let boundary = events
         .iter()
         .filter(|e| e.event.turn() <= cutoff)
@@ -863,8 +872,6 @@ pub fn settled_span(log: &crate::session::SessionLog, keep_turns: u64) -> Option
     if prompts.is_empty() && tools.is_empty() {
         return None;
     }
-    tools.sort();
-    tools.dedup();
     Some(CompactedSpan {
         through: boundary,
         prior,
@@ -1935,6 +1942,34 @@ mod focused_policy_tests {
     use crate::events::{Authorization, ToolExec};
     use atomcode_kernel::tool::{ToolCall, ToolResult};
     use std::time::Duration;
+
+    #[test]
+    fn settled_span_excludes_undone_and_recent_prompts() {
+        use crate::session::{SessionEvent, SessionLog};
+        let log = SessionLog::new("settled");
+        for prompt in ["kept", "undone"] {
+            let turn = log.next_turn();
+            log.append(SessionEvent::UserMessage {
+                turn,
+                text: prompt.into(),
+                images: vec![],
+            });
+        }
+        let boundary = log.append(SessionEvent::Interrupted {
+            turn: 2,
+            undone: true,
+        });
+        let turn = log.next_turn();
+        log.append(SessionEvent::UserMessage {
+            turn,
+            text: "recent".into(),
+            images: vec![],
+        });
+        assert!(super::settled_span(&log, 3).is_none());
+        let span = super::settled_span(&log, 1).unwrap();
+        assert_eq!(span.through, boundary);
+        assert_eq!(span.prompts, ["kept"]);
+    }
 
     const BASE: Duration = Duration::from_secs(3);
     const CAP: Duration = Duration::from_secs(30);

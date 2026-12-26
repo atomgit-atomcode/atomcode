@@ -29,11 +29,6 @@ use crate::seams::{LlmSvc, LlmUtilitySvc};
 /// happens to look configured are the same `u32`; only the row knows which one
 /// it handed over, and a reader who cannot tell them apart will trust a
 /// default as if it were a fact about the model.
-/// See [`OpenAiCompatRow::supports_reasoning_effort`] for why this is `true`.
-fn default_supports_effort() -> bool {
-    true
-}
-
 fn context_line(window: u32, origin: &str) -> String {
     format!(
         "Context window: {window} tokens ({origin}). Auto-compaction fires as a \
@@ -81,17 +76,16 @@ struct OpenAiCompatRow {
     /// `thinking.keep` — Kimi K2.6 preserved thinking. Omitted unless set.
     #[serde(default)]
     thinking_keep: Option<String>,
-    /// Does this route accept a top-level `reasoning_effort`? Endpoint
-    /// capability, not a level — and unlike [`AtomcodeConfigPlugin`], this row is
-    /// hand-written and names an arbitrary OpenAI-compatible gateway, so there
-    /// is no `[models.*]` entry to read it from. Default `true`: an endpoint a
-    /// person wired up by hand is assumed to take the field the reasoning-effort
-    /// row offers, and if it does not, the adapter remembers the rejection for
-    /// the session and stops sending it. Defaulting to `false` instead would
-    /// make a configured level silently do nothing, which is the one failure
-    /// this whole feature exists to avoid.
-    #[serde(default = "default_supports_effort")]
-    supports_reasoning_effort: bool,
+    /// An explicit gateway override wins in either direction. Environment
+    /// and explicit endpoints default to true in model_source.
+    #[serde(default)]
+    supports_reasoning_effort: Option<bool>,
+}
+
+impl OpenAiCompatRow {
+    fn accepts_effort(&self, resolved: bool) -> bool {
+        self.supports_reasoning_effort.unwrap_or(resolved)
+    }
 }
 
 pub struct OpenAiCompatPlugin;
@@ -157,7 +151,7 @@ impl Plugin for OpenAiCompatPlugin {
                 thinking_type: row.thinking_type.as_deref(),
                 thinking_keep: row.thinking_keep.as_deref(),
                 supports_reasoning_effort: Some(
-                    row.supports_reasoning_effort || resolved.supports_reasoning_effort,
+                    row.accepts_effort(resolved.supports_reasoning_effort),
                 ),
                 wire_dump_dir: Some(crate::product_dirs(ctx)?.user().join("wire-dump")),
             },
@@ -269,6 +263,10 @@ fn openai_compat(
         cfg.supports_reasoning_effort = accepts;
     }
     OpenAiCompatProvider::new(cfg).map_err(|e| format!("provider init failed: {}", e.message))
+}
+
+fn default_supports_effort() -> bool {
+    true
 }
 
 /// The utility model, as its own row.
@@ -881,6 +879,20 @@ mod tests {
         let unset =
             openai_compat("k", "https://gw/v1", "gpt-4o", AdapterKnobs::default()).expect("build");
         assert!(unset.supports_vision(), "unset is not the same as false");
+    }
+
+    #[test]
+    fn explicit_effort_capability_overrides_the_resolved_endpoint() {
+        for resolved in [true, false] {
+            for value in [None, Some(true), Some(false)] {
+                let config = value.map_or_else(
+                    || serde_json::json!({}),
+                    |v| serde_json::json!({"supports_reasoning_effort": v}),
+                );
+                let row: OpenAiCompatRow = serde_json::from_value(config).unwrap();
+                assert_eq!(row.accepts_effort(resolved), value.unwrap_or(resolved));
+            }
+        }
     }
 
     #[test]
