@@ -187,11 +187,13 @@ impl Plugin for BashWorldToolPlugin {
                 shell.clone(),
                 sensitive.clone(),
                 provider.clone(),
+                super::tools::shell_timeout_policy(ctx),
             )
             .await,
         )?;
         let bash = BashTool::with_world(shell.clone(), sensitive.clone())
             .with_execution_observer(super::tools::shell_execution_observer(ctx))
+            .with_timeout_policy(super::tools::shell_timeout_policy(ctx))
             .with_output_preview_provider(provider.clone());
         let poll = Arc::new(
             atomcode_capabilities::tools::bash::BashPollTool::with_output_preview_provider(

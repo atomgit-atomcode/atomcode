@@ -1666,3 +1666,4 @@ mod prompt_fragment_tests {
 }
 
 plexus_service!(ShellExecutionSvc => dyn atomcode_capabilities::tools::bash::ShellExecutionObserver, "shell-execution-observer", Seam, "Read-only foreground process completion receipts");
+plexus_service!(ShellTimeoutSvc => dyn atomcode_capabilities::tools::bash::TimeoutPolicy, "shell-timeout-policy", Seam, "Whether a command that outlives its timeout is kept as a background job");

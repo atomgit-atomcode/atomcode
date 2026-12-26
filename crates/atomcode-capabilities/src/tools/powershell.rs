@@ -200,6 +200,7 @@ impl PowerShellTool {
         world: Arc<dyn Shell>,
         sensitive: SensitivePaths,
         preview: super::output_artifact::ArtifactStoreProvider,
+        timeout_policy: Arc<dyn super::bash::TimeoutPolicy>,
     ) -> Vec<Arc<dyn Tool>> {
         let Some(shell) = world.powershell().await else {
             return Vec::new();
@@ -207,7 +208,7 @@ impl PowerShellTool {
         let shell_name = shell.describe();
         let description = format!("Execute a PowerShell command directly in {} (not Bash or cmd.exe). Each call starts a fresh noninteractive process with no profile. Use native Windows paths, single-quote literal paths/registry keys, and -LiteralPath for file cmdlets. Backslash is not PowerShell's escape character; backtick is. No automatic path rewriting. If the version is 5.1, do not use &&, ||, ?? or other PowerShell 7-only syntax. Prefer dedicated file tools for reading/editing files. Commands are transported with UTF-16LE -EncodedCommand. For non-ASCII scripts, prefer executing the command directly with this tool. Windows PowerShell 5.1 -File reads BOM-less scripts as legacy ANSI: explicitly save .ps1 as UTF-8 with BOM, or use PowerShell 7 if available. OutputEncoding and chcp do not fix 5.1 script-file decoding. UTF-8 stdout is requested; for file writes explicitly select encoding. Preserve native exit codes; do not mask failures with output-filtering wrappers. PowerShell is unavailable under shell_guard_policy=strict. Commands require conservative approval; Bash grants do not authorize PowerShell. Run `git commit` as its own call with nothing chained before or after it (refused before running); stage explicit paths first, then commit separately, using `git -C <dir>` instead of `cd`. Use pwsh_start for long jobs, then bash_poll/bash_kill for their job IDs.", shell_name);
         vec![
-            Arc::new(Self { inner: Arc::new(BashTool::with_world(shell.clone(), sensitive.clone()).with_label("pwsh").with_output_preview_provider(preview.clone())), name: "pwsh", description }),
+            Arc::new(Self { inner: Arc::new(BashTool::with_world(shell.clone(), sensitive.clone()).with_label("pwsh").with_output_preview_provider(preview.clone()).with_timeout_policy(timeout_policy)), name: "pwsh", description }),
             Arc::new(Self { inner: Arc::new(BashStartTool::with_world(shell, sensitive).with_label("pwsh_start").with_output_preview_provider(preview)), name: "pwsh_start", description: format!("Start a background PowerShell job in {}; use bash_poll/bash_kill for its job ID. Everything the `pwsh` description says about syntax, paths, encoding, exit codes, approval and strict policy applies here too: PowerShell, not Bash or cmd.exe, and on 5.1 no &&, ||, ?? or other PowerShell 7-only syntax.", shell_name) }),
         ]
     }
@@ -240,6 +241,12 @@ mod tests {
     struct TestWorld {
         offer: bool,
     }
+    struct Keep(bool);
+    impl super::super::bash::TimeoutPolicy for Keep {
+        fn keeps_running(&self) -> bool {
+            self.0
+        }
+    }
     #[async_trait]
     impl Shell for TestWorld {
         fn describe(&self) -> String {
@@ -260,16 +267,28 @@ mod tests {
         assert!(PowerShellTool::tools(
             Arc::new(TestWorld { offer: false }),
             guard.clone(),
-            preview.clone()
+            preview.clone(),
+            Arc::new(Keep(false)),
         )
         .await
         .is_empty());
-        let tools =
-            PowerShellTool::tools(Arc::new(TestWorld { offer: true }), guard.clone(), preview)
-                .await;
+        let tools = PowerShellTool::tools(
+            Arc::new(TestWorld { offer: true }),
+            guard.clone(),
+            preview,
+            Arc::new(Keep(true)),
+        )
+        .await;
         assert_eq!(
             tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
             ["pwsh", "pwsh_start"]
+        );
+        assert!(
+            tools[0].parameters_schema()["properties"]["timeout"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("background job"),
+            "pwsh asks the host's timeout policy like bash does"
         );
         for tool in tools {
             let args = r#"{"command":"Get-Content $env:USERPROFILE/.ssh/id_rsa"}"#;
@@ -312,6 +331,7 @@ mod tests {
             Arc::new(TestWorld { offer: true }),
             guard.clone(),
             Arc::new(|| None),
+            Arc::new(Keep(false)),
         )
         .await;
         let all = Arc::new(InMemoryPermissionStore::new());

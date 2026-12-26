@@ -106,9 +106,22 @@ pub struct CodingConfig {
     /// waited a minute or more is not counted either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_stop_rounds: Option<u32>,
+    /// What happens to a `bash` command still running at its timeout.
+    pub bash_timeout_action: BashTimeoutAction,
     /// Automatic retries after a reasoning-only response ends with a stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_reasoning_continuations: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BashTimeoutAction {
+    /// Stop it and report the timeout. Default.
+    #[default]
+    Kill,
+    /// Keep it as a background job, where the host reports a job's completion to
+    /// the model; elsewhere (`-p`, one-shot requests) it is stopped all the same.
+    Background,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +448,7 @@ impl Default for CodingConfig {
             max_rounds: 0,
             shell_guard_policy: ShellGuardPolicy::Prompt,
             repeat_stop_rounds: None,
+            bash_timeout_action: BashTimeoutAction::Kill,
             max_reasoning_continuations: None,
         }
     }

@@ -22,11 +22,23 @@ function safeJobId(value: unknown): string | undefined {
     ? value : undefined;
 }
 
+function startedJob(tool: ToolRow): string | undefined {
+  return /^Started background job ([a-zA-Z0-9._-]+)\. Collect output with bash_poll /.exec(tool.output ?? '')?.[1];
+}
+
 /** Presentation only: a successful status read is not a successful process exit.
  * Inspect the final status line only for our known poll tool, never arbitrary
  * output from file reads, shell commands or MCP tools. Unknown formats stay neutral. */
 export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | undefined {
   if (tool.status !== 'pending' && tool.status !== 'done') return undefined;
+  // A command that outlived its timeout and went on in the background: its card
+  // must not read as one that finished.
+  if (tool.name === 'bash' || tool.name === 'pwsh') {
+    const kept = tool.status === 'done' ? startedJob(tool) : undefined;
+    return kept ? { title: tool.name === 'pwsh' ? 'tool.backgroundPowerShell' : 'tool.backgroundBash',
+      detail: `${kept} · ${typeof argsOf(tool)?.command === 'string' ? argsOf(tool)!.command : ''}`.trim(),
+      cls: 'neutral', label: 'tool.jobStarted' } : undefined;
+  }
   if (!['bash_poll', 'bash_start', 'pwsh_start', 'bash_kill', 'team'].includes(tool.name)) return undefined;
   const args = argsOf(tool);
   if (tool.name === 'bash_poll') {
@@ -48,8 +60,8 @@ export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | 
     const common = { title: tool.name === 'pwsh_start' ? 'tool.backgroundPowerShell' as const : 'tool.backgroundBash' as const,
       detail: typeof args?.command === 'string' ? args.command : undefined };
     if (tool.status === 'pending') return { ...common, cls: 'pending', label: 'tool.jobStarting' };
-    const started = /^Started background job ([a-zA-Z0-9._-]+)\. Collect output with bash_poll /.exec(tool.output ?? '');
-    return { ...common, detail: started ? `${started[1]} · ${common.detail ?? ''}`.trim() : common.detail,
+    const started = startedJob(tool);
+    return { ...common, detail: started ? `${started} · ${common.detail ?? ''}`.trim() : common.detail,
       cls: 'neutral', label: started ? 'tool.jobStarted' : 'tool.requestProcessed' };
   }
   if (tool.name === 'bash_kill') {

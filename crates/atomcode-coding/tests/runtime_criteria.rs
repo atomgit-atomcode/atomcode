@@ -279,6 +279,14 @@ impl LlmProvider for RecordingProvider {
                     arguments: serde_json::json!({ "job_id": job, "wait_ms": 0 }).to_string(),
                 })
             }
+            Some(m) if m.role == Role::User && m.text.starts_with("outlive ") => {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("call-{n}"),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": &m.text[8..], "timeout": 1 })
+                        .to_string(),
+                })
+            }
             Some(_) if backgrounding => StreamEvent::TextDelta("polled".into()),
             Some(m) if m.role == Role::User && m.text == "launch debug fixture" => {
                 StreamEvent::ToolCall(ToolCall {
@@ -1752,6 +1760,61 @@ fn system_text(messages: &[Message]) -> String {
         .map(|m| m.text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+/// `bash_timeout_action = "background"` keeps the command where its end will be
+/// reported, and reports it; the default, and a host that cannot report, stop it.
+async fn a_command_that_outlives_its_timeout_is_kept_only_where_its_end_is_reported() {
+    use atomcode_config::config::BashTimeoutAction::{Background, Kill};
+    for (action, wakeups, kept) in [
+        (Background, true, true),
+        (Kill, true, false),
+        (Background, false, false),
+    ] {
+        let env = env();
+        let recorder = Arc::new(Recorder::default());
+        let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+        config.agent.background_wakeups = wakeups;
+        config.agent.bash_timeout_action = action;
+        let mut runtime = CodingRuntime::start(config).await.unwrap();
+        turn(&mut runtime, "outlive echo begun; sleep 2; echo ended").await;
+        let receipt = recorder
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .find(|m| m.role == Role::Tool)
+            .expect("the command answered")
+            .text
+            .clone();
+        assert_eq!(
+            receipt.starts_with("Started background job "),
+            kept,
+            "{action:?} wakeups={wakeups}: {receipt}"
+        );
+        assert_eq!(receipt.contains("timed out"), !kept, "{receipt}");
+        if kept {
+            assert!(receipt.contains("begun"), "{receipt}");
+            let told = |requests: &[Vec<Message>]| {
+                requests.iter().flatten().any(|m| {
+                    m.text.contains("has finished (exit code: Some(0)") && m.text.contains("ended")
+                })
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !told(&recorder.requests.lock().unwrap()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the model never heard that its command ended"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        runtime.handle.shutdown().await.unwrap();
+        let _ = runtime.task.await;
+    }
 }
 
 /// Completions are delivered after a response ends, so only a driver that shows

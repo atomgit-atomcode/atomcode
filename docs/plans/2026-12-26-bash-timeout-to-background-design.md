@@ -1,6 +1,6 @@
 # `bash` 超时转后台：设计
 
-状态：已定，未实施 · 2026-12-26 · 基线 `release/v5.3.2` @ 330f30832 · 目标版本：v5.3.2 之后的下一版
+状态：已实施，默认关闭 · 2026-12-26 · 目标版本：v5.3.2（第 0 步未做，第 5 步真实模型实测待做）
 
 相关：issue #1692、PR #1153（不合入，理由见第 8 节）
 
@@ -52,7 +52,7 @@
 - **顺序。** stdout 与 stderr 现在分开收集，后台任务的缓冲是混在一起的。应在读取时按到达顺序另存一份，不能超时后再把两段拼起来。这份缓冲沿用后台任务的 256 KB 上限，保留末尾。
 - **诊断状态。** `git_auth_failure` 由读取任务从 stderr 里识别，带过去的那段也要识别一遍。
 - **开始时间**用命令真正启动的时刻，不是转后台的时刻，否则 `/work` 显示的时长不对。
-- 超时与命令结束同时发生时，以结束为准，按普通前台结果返回。
+- 超时与命令结束几乎同时发生时，可能报成一个随即结束的后台任务；结果不丢，照常通知或由 `bash_poll` 取走。
 
 ### 4.2 什么时候允许转后台
 
@@ -80,14 +80,13 @@
 ```text
 Started background job bg-7. Collect output with bash_poll {"job_id":"bg-7"} once it has finished; …
 This is the same command, still running after 60s: do not run it again. …
-Output so far:
+Output so far (its end, if long):
 …
-status: running
 ```
 
 - **第一行沿用 `bash_start` 的固定前缀**（`Started background job … . Collect output with bash_poll `）。`discipline::started_job` 与 `controllers.rs` 都从开头解析它，沿用就不用新增第二种格式。
 - **必须说「不要重跑」。** 这是最主要的风险：模型以为命令死了又跑一遍，两个构建抢同一把锁。
-- 已有输出放在后面，取末尾若干行；完整内容仍可由 `bash_poll` 取到。带出的部分记为已交付，避免下一次 `bash_poll` 重复返回。
+- 已有输出放在后面，取末尾若干行；完整内容仍可由 `bash_poll` 取到。带出的若是全部输出就记为已交付，避免下一次 `bash_poll` 重复返回；只带出了末尾则不记，由 `bash_poll` 给全。
 - 命令输出是不可信内容，解析时只看第一行，不在输出里找编号。
 
 ### 4.4 把「返回成功」当「已跑完」的地方
@@ -101,6 +100,8 @@ status: running
 | 同文件的 `background_origin` | 之后 `bash_poll` 的结果对不上原命令 | 登记来源时接受 `bash` |
 | `coding/src/background_jobs.rs` `started` | 不登记，任务结束也不通知 | 接受 `bash` / `pwsh`；是否登记由 `result` 看回执决定 |
 | `ShellExecutionObserver::completed` | 收到一个没有退出码的「完成」 | 转后台时不调用 |
+| `capabilities/src/atomgit/push_label_mw.rs` | `git push` 还没推完就去给仓库打标签 | 结果带任务编号时跳过 |
+| 网页 `backgroundTools.ts` | 卡片显示成已跑完的命令 | 按后台任务显示 |
 | `exit_diagnostic` 对退出码的提醒 | 前台分支才会附加，转后台后丢失 | 登记任务时带上 `may_mask_status` 的结果，与 `start` 一致 |
 
 判断统一用一个函数（扩展 `started_job`），不要每处各写一次字符串匹配。
@@ -109,14 +110,14 @@ status: running
 
 ### 4.5 提醒模型还有任务在跑
 
-现有的 `BackgroundWaitHint` 只在模型刚轮询过、任务仍在运行时提醒。参考 Codex 增加一条：任务列表**发生变化**后的下一次请求，在末尾附一行：
+现有的 `BackgroundWaitHint` 只在模型刚轮询过、任务仍在运行时提醒。参考 Codex 增加一条：本会话的任务**结束**后的下一次请求，在末尾附一行（完成通知要等模型这一轮说完才送达，这条补上中间的空档）。「仍在运行」不必附：回执和现有提醒已经说过。
 
 ```text
-Background jobs: bg-7 running; bg-5 finished, collect it with bash_poll.
+Background job bg-5 finished while you were working. Collect the result with bash_poll …
 ```
 
 - 只放编号和状态，不放命令和输出，不引入不可信内容。
-- 没变化就不附，避免每次请求都多花 token；放在请求末尾，不影响前缀缓存。
+- 每个任务只附一次；放在请求末尾，不影响前缀缓存。只在本功能打开时才有。
 - 不写进会话日志，与现有提醒一致。
 
 ### 4.6 停不下来的命令

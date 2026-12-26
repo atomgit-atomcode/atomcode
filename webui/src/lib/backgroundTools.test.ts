@@ -120,3 +120,10 @@ test('a completed poll with output leaves the previous empty-wait group intact',
   assert.equal(grouped.hidden.has('c'), false);
   assert.deepEqual(grouped.byFirstId.get('a'), tools.slice(0, 2));
 });
+
+test('a command that outlived its timeout is shown as a background job, an ordinary one is not', () => {
+  const bash = (output: string) => poll('a', { name: 'bash', args: '{"command":"cargo test"}', output });
+  assert.deepEqual(backgroundPresentation(bash('Started background job bg-3. Collect output with bash_poll {"job_id":"bg-3"} once')),
+    { title: 'tool.backgroundBash', detail: 'bg-3 · cargo test', cls: 'neutral', label: 'tool.jobStarted' });
+  assert.equal(backgroundPresentation(bash('ok\nStarted background job bg-3. Collect output with bash_poll x')), undefined);
+});

@@ -1405,13 +1405,9 @@ pub(crate) fn goal_evidence_supplement(messages: &[Message]) -> String {
         let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
             continue;
         };
-        if call.name == "bash_start" && !message.is_error {
-            if let Some(job) = message
-                .text
-                .strip_prefix("Started background job ")
-                .and_then(|rest| rest.split_whitespace().next())
-                .map(|job| job.trim_end_matches('.'))
-            {
+        // A `bash` that outlived its timeout hands out a job too.
+        if matches!(call.name.as_str(), "bash" | "bash_start") && !message.is_error {
+            if let Some(job) = atomcode_capabilities::tools::bash::started_job(&message.text) {
                 jobs.entry(job.to_owned())
                     .and_modify(|entry| *entry = None)
                     .or_insert(Some((index, *call)));
@@ -1621,7 +1617,9 @@ fn goal_verification_candidate(call: &atomcode_kernel::tool::ToolCall, output: &
     // A start acknowledgment and intermediate output are never completion
     // receipts. A terminal poll can contain any custom program's output, without
     // requiring a test-like filename or conventional test-runner words.
-    if call.name == "bash_start" {
+    if call.name == "bash_start"
+        || atomcode_capabilities::tools::bash::started_job(output).is_some()
+    {
         return false;
     }
     if call.name == "bash_poll" {

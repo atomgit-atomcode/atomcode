@@ -157,6 +157,7 @@ pub use background::{
     drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
     BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
+pub use background::{job_finished, started_job};
 
 /// `bash`, run in whichever execution world it was handed.
 ///
@@ -180,7 +181,18 @@ pub trait ShellExecutionObserver: Send + Sync {
     fn completed(&self, ctx: &ToolContext, receipt: &ShellExecutionReceipt);
 }
 
+/// Whether a command still running at its `timeout` is kept as a background job
+/// instead of being stopped. Only the host can answer: somebody has to deliver the
+/// job's completion to the model, and the tools to follow it have to be there.
+pub trait TimeoutPolicy: Send + Sync {
+    fn keeps_running(&self) -> bool;
+}
+
+/// How much of what a command already wrote its background receipt shows.
+const TIMED_OUT_TAIL_CHARS: usize = 4000;
+
 pub struct BashTool {
+    timeout_policy: Option<Arc<dyn TimeoutPolicy>>,
     observer: Option<Arc<dyn ShellExecutionObserver>>,
     label: &'static str,
     world: Arc<dyn crate::world::Shell>,
@@ -210,6 +222,7 @@ impl BashTool {
             sensitive,
             output_preview: None,
             observer: None,
+            timeout_policy: None,
         }
     }
 
@@ -221,6 +234,18 @@ impl BashTool {
     pub(crate) fn with_label(mut self, label: &'static str) -> Self {
         self.label = label;
         self
+    }
+
+    /// Without one, a command is stopped at its `timeout`.
+    pub fn with_timeout_policy(mut self, policy: Arc<dyn TimeoutPolicy>) -> Self {
+        self.timeout_policy = Some(policy);
+        self
+    }
+
+    fn keeps_timed_out(&self) -> bool {
+        self.timeout_policy
+            .as_ref()
+            .is_some_and(|policy| policy.keeps_running())
     }
 
     /// Use the host's existing artifact store for optional per-call previews.
@@ -280,6 +305,12 @@ impl Tool for BashTool {
             },
             "required": ["command"]
         });
+        if self.keeps_timed_out() {
+            schema["properties"]["timeout"]["description"] = json!(
+                "Max seconds to wait here (default 60, max 300). A command still running then \
+                 is not stopped: it goes on as a background job and you get its job id."
+            );
+        }
         if self
             .output_preview
             .as_ref()
@@ -422,6 +453,13 @@ impl Tool for BashTool {
             }
         };
 
+        let started_at = tokio::time::Instant::now();
+        let started_at_ms = background::now_unix_millis();
+        // Asked once, up front: the answer decides what is kept while reading.
+        let mut early = self
+            .keeps_timed_out()
+            .then(background::EarlyOutput::default);
+
         let result = tokio::select! {
             biased;
             // Cooperative cancel. `kill()` is tree-wide and takes no borrow, so it
@@ -438,7 +476,7 @@ impl Tool for BashTool {
             // The limit is on the command running, not on reading what it left
             // behind: a timeout landing in the post-exit drain would kill what the
             // command had just started and call a finished command a timeout.
-            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress) => match res {
+            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress, early.as_mut().map(|early| (early, &*self.world))) => match res {
                 Ok(Some(collected)) => {
                     let stdout = self.world.decode_capture(collected.stdout);
                     let stderr = self.world.decode_capture(collected.stderr);
@@ -468,9 +506,25 @@ impl Tool for BashTool {
                 // retries it. At the ceiling `timeout_message` names the ceiling and points at
                 // `bash_start`, the background path every platform has.
                 Ok(None) => {
-                    process.kill().await;
-                    let msg = timeout_message(secs, &a.command);
-                    err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
+                    // Nothing awaits between here and the job being registered, so
+                    // a cancel either stopped the command above or finds a job.
+                    let kept = early.take().map(|early| {
+                        background::adopt(
+                            &process, &self.world, &a.command, early,
+                            started_at, started_at_ms, TIMED_OUT_TAIL_CHARS,
+                        )
+                    });
+                    match kept {
+                        Some(Ok((id, tail))) => ok(background::adopted_receipt(&id, secs, &tail)),
+                        refused => {
+                            process.kill().await;
+                            let mut msg = timeout_message(secs, &a.command);
+                            if let Some(Err(reason)) = refused {
+                                msg.push_str(&format!(" It could not go on in the background: {reason}"));
+                            }
+                            err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
+                        }
+                    }
                 }
             }
         };
@@ -492,10 +546,12 @@ async fn collect_with_live_output(
     process: &dyn crate::world::Process,
     limit: Duration,
     progress: &atomcode_kernel::tool::ProgressSink,
+    mut early: Option<(&mut background::EarlyOutput, &dyn crate::world::Shell)>,
 ) -> Result<Option<crate::world::CappedCollected>, String> {
     use crate::world::Chunk;
 
-    if !progress.is_active() {
+    let live = progress.is_active();
+    if !live && early.is_none() {
         return process
             .collect_within_capped(Some(limit), Some(MAX_CAPTURED_BYTES))
             .await;
@@ -505,7 +561,7 @@ async fn collect_with_live_output(
     let mut stderr = LivePipe::default();
     let mut remaining = 128;
     let mut emit = |mut text: String| {
-        if !text.is_empty() && remaining > 0 {
+        if live && !text.is_empty() && remaining > 0 {
             const MAX_CHUNK_BYTES: usize = 16 * 1024;
             if text.len() > MAX_CHUNK_BYTES {
                 text.truncate(text.floor_char_boundary(MAX_CHUNK_BYTES));
@@ -522,9 +578,17 @@ async fn collect_with_live_output(
         .collect_within_capped_observing(
             Some(limit),
             Some(MAX_CAPTURED_BYTES),
-            Some(&mut |chunk: &Chunk| match chunk {
-                Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
-                Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+            Some(&mut |chunk: &Chunk| {
+                if let Some((early, world)) = early.as_mut() {
+                    early.push(chunk, *world);
+                }
+                if !live {
+                    return;
+                }
+                match chunk {
+                    Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
+                    Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+                }
             }),
         )
         .await;

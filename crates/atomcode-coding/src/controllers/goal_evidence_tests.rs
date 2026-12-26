@@ -866,6 +866,13 @@ fn background_start_and_running_output_are_not_completion_evidence() {
         &call("bash_start"),
         "Started background job bg-1."
     ));
+    assert!(
+        !goal_verification_candidate(
+            &call("bash"),
+            "Started background job bg-1. Collect output with bash_poll ...\nRan 56 tests\nOK"
+        ),
+        "a bash that outlived its timeout has not finished"
+    );
     assert!(!goal_verification_candidate(
         &call("bash_poll"),
         "Ran 56 tests
@@ -912,7 +919,7 @@ fn duplicate_background_starts_do_not_invent_an_origin() {
         ));
         messages.push(Message::tool_result(
             id,
-            "Started background job bg-1. Collect output",
+            "Started background job bg-1. Collect output with bash_poll",
             false,
         ));
     }

@@ -126,6 +126,9 @@ pub struct CodingAgentConfig {
     /// `Some(0)` removes the fuse. Rounds that waited a minute or more are not
     /// counted whatever this says — that is a model watching a job.
     pub repeat_stop_rounds: Option<u32>,
+    /// `[coding] bash_timeout_action`. `Background` takes effect only together with
+    /// [`Self::background_wakeups`]: without it nobody reports the job's end.
+    pub bash_timeout_action: atomcode_config::config::BashTimeoutAction,
     /// `[coding].max_reasoning_continuations` for reasoning-only stops.
     pub max_reasoning_continuations: Option<u32>,
     /// Enables the kernel's fixed interactive safety checkpoints (round cap and
@@ -405,6 +408,8 @@ pub struct CodingRuntimeConfig {
     pub architecture_topology: bool,
     /// `[coding] repeat_stop_rounds`; see [`CodingAgentConfig::repeat_stop_rounds`].
     pub repeat_stop_rounds: Option<u32>,
+    /// See [`CodingAgentConfig::bash_timeout_action`].
+    pub bash_timeout_action: atomcode_config::config::BashTimeoutAction,
     pub max_reasoning_continuations: Option<u32>,
     pub subagent_config: Option<Arc<atomcode_config::config::Config>>,
     /// Enables TUI-owned interactive safety checkpoints. A `max_rounds` hit
@@ -619,7 +624,10 @@ pub fn describe_config_file_for(
          `max_rounds` (per turn; 0 = no cap; `ATOMCODE_TURN_MAX_ROUNDS` wins), \
          `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–{max_reasoning_stop_retries}, default {default_reasoning_stop_retries}; configure via /config), \
          `repeat_stop_rounds` (stop a turn after this many rounds of the very same tool \
-         calls; default 6, 0 = never; a round that waited a minute or more is not counted) \
+         calls; default 6, 0 = never; a round that waited a minute or more is not counted), \
+         `bash_timeout_action` (a command still running at its timeout: `kill`, the default, \
+         stops it; `background` keeps it as a background job whose end is reported, and stops \
+         it after 30 minutes without output; `-p` always stops it) \
          and `shell_guard_policy`: a shell command that reaches for credentials is asked \
          about (`prompt`, the default), refused and the turn ended (`strict`), or left to \
          the ordinary approval rules (`off`).\n\
@@ -836,6 +844,7 @@ impl CodingRuntimeConfig {
                 std::env::var("ATOMCODE_AUTO_REVIEW").ok().as_deref(),
             ),
             repeat_stop_rounds: config.coding.repeat_stop_rounds,
+            bash_timeout_action: config.coding.bash_timeout_action,
             max_reasoning_continuations: config.coding.max_reasoning_continuations,
             subagent_config: Some(Arc::new(config.clone())),
             // Default off; only the interactive TUI opts in (see the CLI's
@@ -918,6 +927,7 @@ impl CodingRuntimeConfig {
         config.auto_review = self.auto_review;
         config.architecture_topology = self.architecture_topology;
         config.repeat_stop_rounds = self.repeat_stop_rounds;
+        config.bash_timeout_action = self.bash_timeout_action;
         config.max_reasoning_continuations = self.max_reasoning_continuations;
         config.subagent_config = self.subagent_config.clone();
         config.interactive = self.interactive;
@@ -1395,6 +1405,7 @@ impl CodingAgentConfig {
             auto_review: true,
             architecture_topology: false,
             repeat_stop_rounds: None,
+            bash_timeout_action: Default::default(),
             max_reasoning_continuations: None,
             require_approval_hook: false,
             round_cap_checkpoint: false,

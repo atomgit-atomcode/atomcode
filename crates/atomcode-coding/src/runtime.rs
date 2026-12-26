@@ -13816,6 +13816,8 @@ fn harness_host_state(
         background_waits: config
             .background_wakeups
             .then(|| parts.background_waits.clone()),
+        keep_timed_out_commands: config.bash_timeout_action
+            == atomcode_config::config::BashTimeoutAction::Background,
         tool_switches: Some(parts.tool_switches()),
         permission_settings: None,
         tool_catalog_slot: parts.tool_catalog_slot(),

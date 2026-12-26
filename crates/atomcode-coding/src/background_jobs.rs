@@ -2,7 +2,8 @@
 //! No process ownership: a cancelled turn leaves the job running, so its
 //! completion still wakes the model; a generation change forgets notifications
 //! and leaves polling available.
-use atomcode_capabilities::tools::bash::{observe_completion, BackgroundCompletion};
+use crate::discipline::started_job;
+use atomcode_capabilities::tools::bash::{job_finished, observe_completion, BackgroundCompletion};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::tool::{ToolCall, ToolResult};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
@@ -16,7 +17,7 @@ const NOTICE_TAIL_CHARS: usize = 2000;
 pub(crate) fn completion_notice(batch: &[BackgroundCompletion], goal_waiting: bool) -> String {
     let shown: Vec<_> = batch
         .iter()
-        .filter(|completion| goal_waiting || !completion.killed)
+        .filter(|completion| goal_waiting || !completion.killed || completion.stopped_idle)
         .collect();
     // Only output still in the store takes a share: a job `bash_poll` already
     // collected adds no tail, and must not shrink the ones that do.
@@ -88,13 +89,53 @@ impl BackgroundWaits {
 /// A request tail, not an edit of the tool result: the result stays the tool's
 /// own for the front end that groups quiet polls and the loop guard that tells
 /// a background wait from a repeat, and the reminder is never logged.
+///
+/// With `announce`, it also says once when a job ended while the model was busy
+/// with something else: the completion notice itself waits for the response to end.
 pub(crate) struct BackgroundWaitHint {
     waits: BackgroundWaits,
+    announce: Option<Mutex<HashSet<String>>>,
 }
 
 impl BackgroundWaitHint {
     pub(crate) fn new(waits: BackgroundWaits) -> Self {
-        Self { waits }
+        Self {
+            waits,
+            announce: None,
+        }
+    }
+
+    pub(crate) fn announcing_finished(mut self, announce: bool) -> Self {
+        self.announce = announce.then(Mutex::default);
+        self
+    }
+
+    /// Ids and states only: a command or its output is not the host's to quote.
+    /// Only jobs this conversation started, so a delegated agent's request
+    /// neither hears of the lead's jobs nor uses up the announcement.
+    fn newly_finished(&self, messages: &[Message]) -> Option<Message> {
+        let mut told = self
+            .announce
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ended: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == Role::Tool && !m.is_error)
+            .filter_map(|m| started_job(&m.text))
+            .filter(|job| self.waits.wakes_on(job) && job_finished(job) == Some(true))
+            .filter(|job| told.insert((*job).to_owned()))
+            .collect();
+        if ended.is_empty() {
+            return None;
+        }
+        Some(atomcode_capabilities::reminder::synthetic_system_reminder(
+            &format!(
+                "Background job {} finished while you were working. Collect the result with \
+                 bash_poll and wait_ms 0 when you need it; do not run the command again.",
+                ended.join(", ")
+            ),
+        ))
     }
 
     fn reminder(&self, messages: &[Message]) -> Option<Message> {
@@ -179,10 +220,14 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Back
         next: atomcode_plexus::Next<'_, atomcode_harness::events::AgentRequest>,
     ) -> Result<atomcode_harness::events::ModelResponse, atomcode_harness::events::RequestError>
     {
-        match self.reminder(&req.messages) {
-            Some(reminder) => atomcode_harness::tail::with_tail(req, vec![reminder], next).await,
-            None => next.run(req).await,
-        }
+        let tail: Vec<Message> = [
+            self.reminder(&req.messages),
+            self.newly_finished(&req.messages),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        atomcode_harness::tail::with_tail(req, tail, next).await
     }
 }
 
@@ -233,12 +278,14 @@ impl BackgroundJobs {
         }
     }
     pub fn started(&mut self, call: &ToolCall) {
-        if matches!(call.name.as_str(), "bash_start" | "pwsh_start")
-            && serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .ok()
-                .is_some_and(|args| {
-                    args.get("notify_on_exit").and_then(|v| v.as_bool()) != Some(false)
-                })
+        // `bash` and `pwsh` hand out a job when they outlive their timeout; whether
+        // this call did is for `result` to read off its receipt.
+        if matches!(
+            call.name.as_str(),
+            "bash" | "pwsh" | "bash_start" | "pwsh_start"
+        ) && serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .is_some_and(|args| args.get("notify_on_exit").and_then(|v| v.as_bool()) != Some(false))
         {
             self.calls.insert(call.id.clone());
         }
@@ -247,7 +294,7 @@ impl BackgroundJobs {
         if !self.calls.remove(&result.call_id) || result.is_error {
             return;
         }
-        let Some(job) = crate::discipline::started_job(&result.content) else {
+        let Some(job) = started_job(&result.content) else {
             return;
         };
         if self.pending.contains(job) {
@@ -625,6 +672,7 @@ pub(crate) mod tests {
             job_id: "already-collected".into(),
             exit_code: None,
             killed: true,
+            stopped_idle: false,
         }];
         assert!(completion_notice(&batch, false).is_empty());
         let notice = completion_notice(&batch, true);
@@ -710,5 +758,50 @@ pub(crate) mod tests {
             Message::tool_result("c", "same", false),
         ]);
         assert!(made_progress(&messages));
+    }
+
+    /// The notice waits for the response to end; a model still at work hears of
+    /// the end once, on its next request, and only about its own jobs.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_job_that_ends_mid_turn_is_announced_once() {
+        let (mut call, result, finish) = job(true).await;
+        call.name = "bash".into();
+        call.arguments = serde_json::json!({"command":"controlled build"}).to_string();
+        let mut jobs = BackgroundJobs::default();
+        jobs.started(&call);
+        jobs.result(&result);
+        assert!(jobs.pending(), "a kept bash is followed like a bash_start");
+        let waits = BackgroundWaits::default();
+        jobs.publish(Some(&waits), true);
+        let hint = BackgroundWaitHint::new(waits.clone()).announcing_finished(true);
+        let messages = [Message::tool_result("start", result.content.clone(), false)];
+        assert!(hint.newly_finished(&messages).is_none(), "still running");
+        finish.cancel();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(
+            hint.newly_finished(&[]).is_none(),
+            "another agent's request"
+        );
+        let said = hint.newly_finished(&messages).expect("it ended");
+        let id = started_job(&result.content).unwrap();
+        assert!(said.text.contains(id) && !said.text.contains("controlled build"));
+        assert!(hint.newly_finished(&messages).is_none(), "once");
+        let quiet = BackgroundWaitHint::new(waits.clone());
+        assert!(quiet.newly_finished(&messages).is_none(), "off by default");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_job_stopped_for_silence_is_reported_but_an_asked_for_kill_is_not() {
+        let (_, result, finish) = job(true).await;
+        finish.cancel();
+        let mut batch = [BackgroundCompletion {
+            job_id: started_job(&result.content).unwrap().to_owned(),
+            exit_code: None,
+            killed: true,
+            stopped_idle: false,
+        }];
+        assert!(completion_notice(&batch, false).is_empty());
+        batch[0].stopped_idle = true;
+        assert!(completion_notice(&batch, false).contains("wrote nothing"));
     }
 }

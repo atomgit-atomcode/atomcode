@@ -272,12 +272,7 @@ pub(crate) fn background_exit_code(output: &str) -> Option<i32> {
         .ok()
 }
 
-pub(crate) fn started_job(output: &str) -> Option<&str> {
-    let (id, _) = output
-        .strip_prefix("Started background job ")?
-        .split_once(". Collect output with bash_poll ")?;
-    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
-}
+pub(crate) use atomcode_capabilities::tools::bash::started_job;
 
 fn poll_job(arguments: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(arguments)
@@ -363,13 +358,11 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                         last_edit_id = Some(id.to_string());
                         bash_after_edit = false;
                     }
-                    Some("bash")
-                        if bash_cmds.get(id).is_some_and(|c| bash_verifies(c))
-                            && invoked_after.get(id) == Some(&last_edit_id) =>
+                    // A `bash` that outlived its timeout answers like `bash_start`:
+                    // still running, so nothing is verified yet.
+                    Some("bash" | "bash_start")
+                        if !msg.is_error && started_job(&msg.text).is_some() =>
                     {
-                        bash_after_edit = !msg.is_error;
-                    }
-                    Some("bash_start") if !msg.is_error => {
                         if let (Some(job), Some(command), Some(edit)) = (
                             started_job(&msg.text),
                             bash_cmds.get(id),
@@ -381,6 +374,12 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                                 bash_after_edit = false;
                             }
                         }
+                    }
+                    Some("bash")
+                        if bash_cmds.get(id).is_some_and(|c| bash_verifies(c))
+                            && invoked_after.get(id) == Some(&last_edit_id) =>
+                    {
+                        bash_after_edit = !msg.is_error;
                     }
                     Some("bash_poll") => {
                         if let Some((true, edit)) = poll_jobs.get(id).and_then(|job| jobs.get(job))
@@ -1151,5 +1150,23 @@ mod tests {
             );
             assert_eq!(owed_anywhere(&[call.clone(), result]).is_some(), expected);
         }
+    }
+
+    #[test]
+    fn a_check_that_outlived_its_timeout_verifies_nothing_until_it_ends() {
+        let mut messages = vec![
+            assistant_call("edit", "edit_file"),
+            tool_result("edit", false),
+            bash_call("check", "npm test"),
+            start_receipt("check", "bg-1"),
+        ];
+        assert!(owed_anywhere(&messages).is_some(), "it is still running");
+        messages.push(background_call("poll", "bash_poll", "bg-1"));
+        messages.push(Message::tool_result(
+            "poll",
+            "status: exited (code 0)",
+            false,
+        ));
+        assert!(owed_anywhere(&messages).is_none(), "now it passed");
     }
 }

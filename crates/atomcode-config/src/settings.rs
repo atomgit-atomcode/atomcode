@@ -102,6 +102,7 @@ const TODO_EAGERNESS: &[&str] = &["auto", "preferred", "always"];
 const THEMES: &[&str] = &["auto", "dark", "light"];
 const LANGUAGES: &[&str] = &["auto", "en", "zh_CN"];
 const SHELL_GUARD_POLICIES: &[&str] = &["prompt", "strict", "off"];
+const BASH_TIMEOUT_ACTIONS: &[&str] = &["kill", "background"];
 const SUBAGENT_LEVELS: &[&str] = &["off", "read-only", "accept-edits", "auto"];
 const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
 const PROXY_MODES: &[&str] = &["follow_system", "no_proxy", "default_proxy"];
@@ -326,6 +327,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "Shell 安全策略",
         aliases: &["安全", "凭据", "credential", "shell"],
         kind: SettingKind::Choice(SHELL_GUARD_POLICIES),
+        apply: ApplyPolicy::CapabilityReprepare,
+    },
+    SettingSpec {
+        id: "coding.bash_timeout_action",
+        path: &["coding", "bash_timeout_action"],
+        label_en: "When a command times out (kill / keep in background)",
+        label_zh: "命令超时后（kill 停止 / background 转后台）",
+        aliases: &["timeout", "background", "bash", "超时", "后台"],
+        kind: SettingKind::Choice(BASH_TIMEOUT_ACTIONS),
         apply: ApplyPolicy::CapabilityReprepare,
     },
     SettingSpec {
@@ -774,6 +784,9 @@ impl SettingSpec {
                 .to_string(),
             "coding.shell_guard_policy" => {
                 format!("{:?}", config.coding.shell_guard_policy).to_lowercase()
+            }
+            "coding.bash_timeout_action" => {
+                format!("{:?}", config.coding.bash_timeout_action).to_lowercase()
             }
             "loop_config.max_rounds" => config.loop_config.max_rounds.to_string(),
             "network.upstream_retry_max_attempts" => config
@@ -2027,6 +2040,7 @@ model = "model-a"
             "coding.max_reasoning_continuations",
             "coding.architecture_topology",
             "coding.shell_guard_policy",
+            "coding.bash_timeout_action",
             "subagent.max_concurrent",
             "subagent.max_rounds",
             "team.max_members",
@@ -2046,6 +2060,7 @@ model = "model-a"
                 | "datalog.enabled"
                 | "lsp.enabled"
                 | "lsp.auto_detect"
+                | "coding.bash_timeout_action"
                 | "coding.shell_guard_policy" => ApplyPolicy::CapabilityReprepare,
                 _ => ApplyPolicy::AgentReassemble,
             };

@@ -150,6 +150,11 @@ impl ToolMiddleware for GitPushLabelMiddleware {
             tracing::debug!("atomcode-label: git push tool reported error; not labelling");
             return AfterOutcome::Proceed;
         }
+        // Outlived its timeout and went on as a background job: nothing is pushed yet.
+        if crate::tools::bash::started_job(&result.content).is_some() {
+            tracing::debug!("atomcode-label: git push still running in the background");
+            return AfterOutcome::Proceed;
+        }
         // Log the decision at INFO so a successful push always leaves a trace, whether or not it
         // ends up labelling — otherwise a non-atomgit remote (the common no-op) is invisible.
         match detect_push_target(&self.working_dir) {

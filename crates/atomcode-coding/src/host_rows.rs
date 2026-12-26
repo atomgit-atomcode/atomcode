@@ -2596,7 +2596,24 @@ pub(crate) struct CapabilityCommandsPlugin(
     /// `Some` when the driver shows the turn a background completion starts
     /// (`CodingAgentConfig::background_wakeups`): the jobs it will wake for.
     pub(crate) Option<crate::background_jobs::BackgroundWaits>,
+    /// `[coding] bash_timeout_action = "background"`. Means nothing without the
+    /// one above: a command is only kept where its end will be reported.
+    pub(crate) bool,
 );
+
+/// Whether a command that outlives its timeout goes on as a background job.
+/// Asked per call: quality mode, which takes foreground work only, can be
+/// switched on in the middle of a session.
+struct KeepTimedOutCommands(Context);
+
+impl atomcode_capabilities::tools::bash::TimeoutPolicy for KeepTimedOutCommands {
+    fn keeps_running(&self) -> bool {
+        !self
+            .0
+            .service::<crate::quality::QualitySvc>()
+            .is_some_and(|quality| quality.enabled())
+    }
+}
 
 #[async_trait]
 impl Plugin for CapabilityCommandsPlugin {
@@ -2616,15 +2633,22 @@ impl Plugin for CapabilityCommandsPlugin {
         // keeps its turn open to poll only delays them; but only a driver that
         // stays attached shows the turn a completion starts (`-p` exits at its
         // first turn terminal), so only there may the model end its response.
+        let keeps_timed_out = self.2.is_some() && self.3;
+        if keeps_timed_out {
+            let _ = ctx.provide::<atomcode_harness::seams::ShellTimeoutSvc>(Arc::new(
+                KeepTimedOutCommands(ctx.clone()),
+            ));
+        }
         let (policy, knowledge) = if let Some(waits) = &self.2 {
             // The policy said once, at mount, reaches a model that has read
             // many rounds since; the job it is polling right now is better
             // evidence. Only on the request, so the tool result the front end
             // groups and the loop guard counts stays the tool's own.
             let _ = ctx.on_waterfall::<AgentRequest>(
-                Arc::new(crate::background_jobs::BackgroundWaitHint::new(
-                    waits.clone(),
-                )),
+                Arc::new(
+                    crate::background_jobs::BackgroundWaitHint::new(waits.clone())
+                        .announcing_finished(keeps_timed_out),
+                ),
                 false,
             );
             (
@@ -2674,7 +2698,14 @@ impl Plugin for CapabilityCommandsPlugin {
                  with a known job ID, call bash_poll once with wait_ms=0 and report immediately. \
                  It returns only output since the last poll: combine it with what earlier polls \
                  returned, and do not report an empty result as a job without output. \
-                 Only wait for completion when the task requires it. {policy}"
+                 Only wait for completion when the task requires it. {policy}{}",
+                if keeps_timed_out {
+                    " A foreground command still running at its timeout is not stopped: its \
+                     result names a background job, and that job is the same command. It has \
+                     not finished or passed yet. Never start the command again; follow the job."
+                } else {
+                    ""
+                }
             ),
         );
         atomcode_harness::plugins::self_knowledge::describes(

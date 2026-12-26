@@ -1888,6 +1888,8 @@ pub struct HostState {
     /// will wake the model for. Decides what the `capability-commands` row
     /// tells the model about waiting, and lets it remind a model still polling.
     pub(crate) background_waits: Option<crate::background_jobs::BackgroundWaits>,
+    /// [`crate::CodingAgentConfig::bash_timeout_action`] is `background`.
+    pub(crate) keep_timed_out_commands: bool,
     /// Row edits the runtime's own options call for (a capability switched off,
     /// a directory to resolve against).
     pub rows: Layer,
@@ -2495,6 +2497,7 @@ fn compose_hosted(
             commands,
             working_dir.to_path_buf(),
             host.background_waits,
+            host.keep_timed_out_commands,
         )));
     }
     if let Some(file) = host.config_file {
