@@ -210,6 +210,12 @@ pub trait Content: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// When a person said this (ms since the epoch), `0` when it is unknown or
+    /// not something a person said.
+    fn said_at(&self) -> u64 {
+        0
+    }
+
     /// The text this block is growing, when it can only ever grow.
     ///
     /// A streaming answer is one block whose text is appended to and never

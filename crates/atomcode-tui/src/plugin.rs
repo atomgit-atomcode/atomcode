@@ -18287,7 +18287,7 @@ mod link_click_tests {
             ] {
                 writer.emit(
                     crate::block::Coord::default(),
-                    Arc::new(crate::content::UserSaid(format!("{title}\n{body}"))),
+                    Arc::new(crate::content::UserSaid::new(format!("{title}\n{body}"))),
                 );
                 writer.emit(
                     crate::block::Coord::default(),
@@ -18333,7 +18333,11 @@ mod link_click_tests {
             for turn in 0..6 {
                 writer.emit(
                     crate::block::Coord::default(),
-                    Arc::new(crate::content::UserSaid(format!("Question {turn}"))),
+                    Arc::new(crate::content::UserSaid::at(
+                        format!("Question {turn}"),
+                        // The first one is from before times were kept.
+                        turn * 1_758_000_000_000,
+                    )),
                 );
                 writer.emit(
                     crate::block::Coord::default(),
@@ -18380,9 +18384,25 @@ mod link_click_tests {
         let raised = host.compose(SIZE);
         assert_eq!(raised.part("stream").unwrap().rect, body, "nothing rewraps");
         let preview = raised.part("turn-preview").expect("the preview");
-        assert!(preview.lines[0].plain().contains("Question 1"));
-        assert!(preview.lines[1].plain().contains("Reply 1"));
+        let rows: Vec<String> = preview.lines.iter().map(|l| l.plain()).collect();
+        assert!(rows[0].starts_with('┌') && rows.last().unwrap().starts_with('└'));
+        assert!(rows[1].starts_with('│') && rows[1].contains("Question 1"));
+        let when = crate::content::clock_of_with_date(1_758_000_000_000).unwrap();
+        assert!(rows[0].ends_with(&format!(" {when} ─┐")), "{rows:?}");
+        assert!(rows[2].contains("Reply 1"));
+        assert!(
+            preview
+                .lines
+                .iter()
+                .all(|l| l.width() == preview.rect.w as usize),
+            "the right edge is straight: {rows:?}"
+        );
         assert!(raised.containment_violations().is_empty());
+        assert!(tui.turn_rail_hover(rail[0].x, rail[0].y));
+        let untimed = host.compose(SIZE);
+        let top = untimed.part("turn-preview").unwrap().lines[0].plain();
+        assert!(top.trim_matches(['┌', '┐', '─']).is_empty(), "{top}");
+        assert!(tui.turn_rail_hover(x, y));
 
         assert!(tui.turn_rail_input(Click::Press, x, y, &tui.client));
         assert!(tui.turn_rail_input(Click::Release, x, y, &tui.client));
@@ -18451,7 +18471,7 @@ mod link_click_tests {
             for turn in 0..8 {
                 writer.emit(
                     crate::block::Coord::default(),
-                    Arc::new(crate::content::UserSaid(format!("Question {turn}"))),
+                    Arc::new(crate::content::UserSaid::new(format!("Question {turn}"))),
                 );
                 // Fits the full width and wraps beside the gutter.
                 let line = "x".repeat(usize::from(SIZE.0) - 3);

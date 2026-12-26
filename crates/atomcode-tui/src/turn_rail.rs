@@ -5,9 +5,9 @@
 //! ticks never touch the text. What the pointer raises — the longer ticks and
 //! the preview — is drawn over the conversation and goes away with the pointer.
 //!
-//! Ticks are ASCII on purpose. A box-drawing dash is missing from some Windows
-//! console fonts and takes two cells in some CJK terminals, and this column is
-//! the last one on the screen.
+//! Ticks are box-drawing dashes, which join into one line where `-` leaves gaps.
+//! A terminal that cannot draw them gets ASCII from the same downgrade as every
+//! other rule on the screen.
 use crate::block::{BlockId, Slot};
 use crate::frame::{Line, Rect, Span};
 use crate::host::Presentation;
@@ -15,11 +15,16 @@ use crate::moment::{Moment, ScrollbarMode};
 use crate::theme::{bg, fg, Role};
 
 /// Columns the conversation gives up: a blank one, then the ticks.
-const GUTTER: u16 = 2;
+const GUTTER: u16 = REST + 1;
+/// A tick nobody points at.
+const REST: u16 = 2;
 /// Narrower than this, the columns are worth more to the text.
 const MIN_WIDTH: u16 = 60;
 /// How far the tick under the pointer reaches.
-const REACH: u16 = 4;
+const REACH: u16 = 6;
+/// A long session shows a stretch of its prompts, not a full column of them:
+/// half the rows, within these bounds.
+const TICKS: std::ops::RangeInclusive<usize> = 8..=20;
 const PREVIEW_WIDTH: u16 = 60;
 const REPLY_ROWS: usize = 3;
 /// A pointer that leaves the window through its right edge is never reported
@@ -85,11 +90,13 @@ pub(crate) struct Rail {
     ticks: Vec<BlockId>,
     current: usize,
     hovered: Option<usize>,
+    /// Whether there are prompts before the first tick, and after the last.
+    more: (bool, bool),
 }
 
 impl Rail {
     /// `prompts` are all of them, `current` the one being read. More prompts
-    /// than rows show the stretch around the current one: two sharing a row
+    /// than ticks show the stretch around the current one: two sharing a row
     /// could not be pressed apart.
     pub(crate) fn new(
         track: Rect,
@@ -101,7 +108,11 @@ impl Rail {
         if prompts.len() < 2 || track.h == 0 {
             return None;
         }
-        let shown = prompts.len().min(track.h as usize);
+        let rows = track.h as usize;
+        let shown = (rows / 2)
+            .clamp(*TICKS.start(), *TICKS.end())
+            .min(rows)
+            .min(prompts.len());
         let from = current.saturating_sub(shown / 2).min(prompts.len() - shown);
         let mut rail = Self {
             track,
@@ -110,6 +121,7 @@ impl Rail {
             ticks: prompts[from..from + shown].to_vec(),
             current: current - from,
             hovered: None,
+            more: (from > 0, from + shown < prompts.len()),
         };
         rail.hovered = pointer.and_then(|(x, y)| {
             let i = rail.row_of(y)?;
@@ -126,11 +138,16 @@ impl Rail {
     /// How many cells tick `i` takes with the pointer on `hovered`. Drawing and
     /// pressing both ask here, so text beside a short tick stays text.
     fn width(&self, i: usize, hovered: Option<usize>) -> u16 {
+        // The end the session goes on past is cut short.
+        let cut = (i == 0 && self.more.0) || (i + 1 == self.ticks.len() && self.more.1);
+        let rest = if cut { 1 } else { REST };
         if self.top + i as u16 >= self.floor {
-            return 1;
+            return rest;
         }
-        hovered.map_or(1, |h| {
-            (REACH as usize).saturating_sub(h.abs_diff(i)).max(1) as u16
+        hovered.map_or(rest, |h| {
+            (REACH as usize)
+                .saturating_sub(h.abs_diff(i))
+                .max(rest as usize) as u16
         })
     }
 
@@ -154,7 +171,6 @@ impl Rail {
 
     /// Every tick, one row each, right-aligned to the edge.
     pub(crate) fn rows(&self, caps: &crate::caps::Caps) -> Vec<(Rect, Line)> {
-        let plain = caps.colors == crate::caps::Colors::None;
         self.ticks
             .iter()
             .enumerate()
@@ -165,8 +181,14 @@ impl Rail {
                 } else {
                     Role::Muted
                 };
-                // Without colour the current one has to differ in shape.
-                let mark = if plain && i == self.current { "=" } else { "-" };
+                // The pointed-at tick has the same colour, and a terminal may
+                // have none, so the current one differs in shape. In ASCII both
+                // dashes would come out the same.
+                let mark = match (i == self.current, caps.unicode || caps.basic_glyphs) {
+                    (false, _) => "─",
+                    (true, true) => "━",
+                    (true, false) => "=",
+                };
                 (
                     Rect::new(self.track.right() - len, self.top + i as u16, len, 1),
                     Line::styled(mark.repeat(len as usize), fg(role)),
@@ -176,7 +198,11 @@ impl Rail {
     }
 }
 
-/// The preview of a turn: its prompt, then how its last reply opens.
+/// The preview of a turn: its prompt and when it was sent, then how its last
+/// reply opens.
+///
+/// Boxed in the accent. The ground alone does not set it apart: a prompt in the
+/// conversation it covers is a bar of that same ground.
 ///
 /// `area` is the conversation's own rows, so it never covers a panel below.
 pub(crate) fn preview(
@@ -188,11 +214,12 @@ pub(crate) fn preview(
 ) -> Option<(Rect, Vec<Line>)> {
     let right = edge.checked_sub(REACH + 1)?;
     let w = PREVIEW_WIDTH.min(right.checked_sub(area.x)?);
-    if w < 24 || area.h < 2 {
+    if w < 24 || area.h < 3 {
         return None;
     }
     let at = slots.iter().rposition(|s| s.block().id == prompt)?;
-    let title = slots[at].block().content.prompt_header(w)?;
+    let inner = w as usize - 2;
+    let title = slots[at].block().content.prompt_header(w - 2)?;
     let reply = slots[at + 1..]
         .iter()
         .map(Slot::block)
@@ -200,19 +227,48 @@ pub(crate) fn preview(
         .filter(|b| b.kind() == "assistant")
         .last()
         .and_then(|b| b.content.growing_text())
-        .map(|text| reply_rows(text, w as usize - 4))
+        .map(|text| reply_rows(text, inner - 4))
         .unwrap_or_default();
 
-    let ground = bg(Role::PanelBg).under(fg(Role::Muted));
-    let mut lines = vec![title];
-    for row in reply {
-        let pad = (w as usize).saturating_sub(crate::width::str_width(&row) + 2);
-        lines.push(Line::from_spans(vec![Span::styled(
-            format!("  {row}{}", " ".repeat(pad)),
-            ground,
-        )]));
+    let ground = bg(Role::PanelBg);
+    let edge = ground.under(fg(Role::Accent));
+    let rule =
+        |left: char, right: char| Line::styled(format!("{left}{}{right}", "─".repeat(inner)), edge);
+    let boxed = |spans: Vec<Span>| {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let mut row = vec![Span::styled("│", edge)];
+        row.extend(spans);
+        row.push(Span::styled(" ".repeat(inner.saturating_sub(used)), ground));
+        row.push(Span::styled("│", edge));
+        Line::from_spans(row)
+    };
+    // The time sits on the border, where it takes nothing from the text. The
+    // date joins it for a prompt from another day.
+    let top = match crate::content::clock_of_with_date(slots[at].block().content.said_at()) {
+        Some(when) => {
+            let when = format!(" {when} ");
+            let lead = inner.saturating_sub(crate::width::str_width(&when) + 1);
+            Line::from_spans(vec![
+                Span::styled(format!("┌{}", "─".repeat(lead)), edge),
+                Span::styled(when, ground.under(fg(Role::PanelFg))),
+                Span::styled("─┐", edge),
+            ])
+        }
+        None => rule('┌', '┐'),
+    };
+    let mut lines = vec![top];
+    lines.push(boxed(
+        title
+            .spans
+            .into_iter()
+            .map(|s| Span::styled(s.text, s.style.bold()))
+            .collect(),
+    ));
+    let text = ground.under(fg(Role::PanelFg));
+    for row in reply.into_iter().take(area.h as usize - 3) {
+        lines.push(boxed(vec![Span::styled(format!("  {row}"), text)]));
     }
-    lines.truncate(area.h as usize);
+    lines.push(rule('└', '┘'));
     let h = lines.len() as u16;
     let y = y.saturating_sub(1).clamp(area.y, area.bottom() - h);
     Some((Rect::new(right - w, y, w, h), lines))
@@ -257,43 +313,62 @@ mod tests {
     }
 
     #[test]
-    fn more_prompts_than_rows_show_the_stretch_around_the_current_one() {
-        let track = Rect::new(79, 0, 1, 10);
-        let rail = Rail::new(track, 10, &ids(100), 50, None).unwrap();
-        assert_eq!(rail.ticks.len(), 10);
-        assert_eq!(rail.ticks[rail.current], BlockId(50));
-        for (current, first) in [(0, 0), (99, 90)] {
-            let rail = Rail::new(track, 10, &ids(100), current, None).unwrap();
-            assert_eq!(rail.at(79, 0), Some(BlockId(first)));
+    fn a_long_session_shows_the_stretch_around_the_current_prompt() {
+        let track = Rect::new(79, 0, 1, 60);
+        let ends = |r: &Rail| {
+            let rows = r.rows(&crate::caps::Caps::default());
+            (rows[0].0.w, rows[rows.len() - 1].0.w)
+        };
+        for (current, first, cut) in [(500, 490, (1, 1)), (0, 0, (2, 1)), (999, 980, (1, 2))] {
+            let rail = Rail::new(track, 60, &ids(1000), current, None).unwrap();
+            assert_eq!(rail.ticks.len(), 20, "however tall the screen");
             assert_eq!(rail.ticks[rail.current], BlockId(current as u64));
+            assert_eq!(rail.at(79, 20), Some(BlockId(first)), "centred");
+            assert_eq!(ends(&rail), cut, "a short end says there is more");
         }
-        assert!(Rail::new(track, 10, &ids(1), 0, None).is_none());
+        let small = |h| Rail::new(Rect::new(79, 0, 1, h), h, &ids(1000), 0, None).unwrap();
+        assert_eq!(small(30).ticks.len(), 15, "half the rows");
+        assert_eq!(small(5).ticks.len(), 5, "never more than there are");
+        let all = Rail::new(track, 60, &ids(5), 0, None).unwrap();
+        assert_eq!(ends(&all), (REST, REST));
+        assert!(Rail::new(track, 60, &ids(1), 0, None).is_none());
     }
 
     #[test]
-    fn ticks_are_ascii_and_grow_towards_the_pointer() {
-        let rail = Rail::new(Rect::new(79, 0, 1, 9), 9, &ids(9), 0, Some((79, 4))).unwrap();
-        let rows = rail.rows(&crate::caps::Caps::default());
+    fn ticks_grow_towards_the_pointer() {
+        let caps = crate::caps::Caps::default();
+        let rail = Rail::new(Rect::new(79, 0, 1, 8), 8, &ids(8), 0, Some((79, 4))).unwrap();
+        let rows = rail.rows(&caps);
         let widths: Vec<u16> = rows.iter().map(|(r, _)| r.w).collect();
-        assert_eq!(widths, [1, 1, 2, 3, 4, 3, 2, 1, 1]);
+        assert_eq!(widths, [2, 3, 4, 5, 6, 5, 4, 3]);
         for (rect, line) in &rows {
             assert_eq!(rect.right(), 80);
-            assert!(line.plain().is_ascii());
             assert_eq!(line.width(), rect.w as usize);
         }
         // Every cell left of the gutter is a target exactly when it is drawn on.
         for (rect, _) in &rows {
-            for x in 70..78 {
+            for x in 70..77 {
                 assert_eq!(rail.at(x, rect.y).is_some(), rect.contains(x, rect.y));
             }
         }
         // A tick beside a panel stays at the edge, drawn and pressed.
-        let low = Rail::new(Rect::new(79, 0, 1, 9), 4, &ids(9), 0, Some((79, 4))).unwrap();
-        assert_eq!(low.rows(&crate::caps::Caps::default())[4].0.w, 1);
-        assert!(low.at(77, 4).is_none());
-        let idle = Rail::new(Rect::new(79, 0, 1, 9), 9, &ids(9), 0, None).unwrap();
+        let low = Rail::new(Rect::new(79, 0, 1, 8), 4, &ids(8), 0, Some((79, 4))).unwrap();
+        assert_eq!(low.rows(&caps)[4].0.w, REST);
+        assert!(low.at(76, 4).is_none());
+        let idle = Rail::new(Rect::new(79, 0, 1, 8), 8, &ids(8), 0, None).unwrap();
         assert!(idle.at(76, 4).is_none());
-        assert!(idle.at(78, 4).is_some());
+        assert!(idle.at(77, 4).is_some());
+        // The current tick differs in shape, also once it is downgraded.
+        let ascii = crate::caps::Caps {
+            unicode: false,
+            basic_glyphs: false,
+            ..caps
+        };
+        let marks: Vec<String> = idle.rows(&ascii)[..2]
+            .iter()
+            .map(|(_, l)| crate::caps::downgrade(&l.plain(), false).into_owned())
+            .collect();
+        assert_eq!(marks, ["==", "--"]);
     }
 
     #[test]

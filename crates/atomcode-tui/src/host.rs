@@ -2739,7 +2739,7 @@ impl Host {
             let mut stream = self.stream.write().expect("stream poisoned");
             stream.writer(ECHO).open(
                 crate::block::Coord::default(),
-                Arc::new(crate::content::UserSaid(text)),
+                Arc::new(crate::content::UserSaid::new(text)),
             )
         };
         *self.pending_echo.lock().expect("echo poisoned") = Some(id);
@@ -6594,10 +6594,13 @@ impl Host {
             }
             _ => line.to_string(),
         };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
         let mut stream = self.stream.write().expect("stream poisoned");
         stream.writer("commands").emit(
             crate::block::Coord::default(),
-            std::sync::Arc::new(crate::content::UserSaid(shown)),
+            std::sync::Arc::new(crate::content::UserSaid::at(shown, now)),
         );
     }
 
@@ -9727,7 +9730,7 @@ mod tests {
             .iter()
             .map(|slot| slot.block().content.content_hash())
             .collect();
-        let bar = |text: &str| crate::content::UserSaid(text.into()).content_hash();
+        let bar = |text: &str| crate::content::UserSaid::new(text.into()).content_hash();
         assert_eq!(
             echoed,
             vec![bar("/connect ******"), bar("/rename my session")]

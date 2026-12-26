@@ -382,7 +382,7 @@ impl Producer for Transcript {
                 } else if let Some((said, model, caption)) = crate::content::split_vl_caption(text)
                 {
                     if !said.is_empty() {
-                        out.emit(at, Arc::new(UserSaid(said)));
+                        out.emit(at, Arc::new(UserSaid::at(said, logged.at)));
                     }
                     out.emit(
                         at,
@@ -392,7 +392,7 @@ impl Producer for Transcript {
                         }),
                     );
                 } else {
-                    out.emit(at, Arc::new(UserSaid(text.clone())));
+                    out.emit(at, Arc::new(UserSaid::at(text.clone(), logged.at)));
                 }
                 let command = text.split_whitespace().next().unwrap_or("");
                 let acknowledgement = if command.eq_ignore_ascii_case("/init") {

@@ -125,7 +125,20 @@ fn wrapped(text: &str, w: u16, style: Style, prefix: &str) -> Vec<Line> {
 
 /// What the user said.
 #[derive(Debug)]
-pub struct UserSaid(pub String);
+pub struct UserSaid {
+    text: String,
+    /// When it was said (ms since the epoch); `0` when nobody recorded it.
+    at_ms: u64,
+}
+
+impl UserSaid {
+    pub fn new(text: String) -> Self {
+        Self::at(text, 0)
+    }
+    pub fn at(text: String, at_ms: u64) -> Self {
+        Self { text, at_ms }
+    }
+}
 
 /// The opening block of a new session: the brand, the mascot, where you are, and
 /// a few commands worth knowing.
@@ -1006,14 +1019,17 @@ impl Content for RecapBlock {
 
 impl Content for UserSaid {
     fn reading_text(&self, _ctx: &RenderCtx) -> String {
-        self.0.clone()
+        self.text.clone()
     }
 
     fn kind(&self) -> &'static str {
         "user"
     }
+    fn said_at(&self) -> u64 {
+        self.at_ms
+    }
     fn prompt_header(&self, width: u16) -> Option<Line> {
-        let (_, said) = crate::shell::split_context(&self.0);
+        let (_, said) = crate::shell::split_context(&self.text);
         let mut chars = said.chars();
         let prefix: String = chars.by_ref().take(512).collect();
         let omitted = chars.next().is_some();
@@ -1031,12 +1047,12 @@ impl Content for UserSaid {
     }
 
     fn content_hash(&self) -> ContentHash {
-        hash_of(&["user", &self.0])
+        hash_of(&["user", &self.text])
     }
     /// The pictures this message carries, so a click on it can reopen one. A
     /// user line is the only block a `[Image #N]` marker ever lands in.
     fn image_markers(&self) -> Vec<usize> {
-        crate::attach::markers_in(&self.0)
+        crate::attach::markers_in(&self.text)
     }
     /// A full-width bar, the way `atomcode-tuix` echoes what you typed.
     ///
@@ -1049,7 +1065,7 @@ impl Content for UserSaid {
     /// two blocks — see `host::blank_between`, which is the one place that
     /// decides it for both the painter and the scroll.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        let (ran, said) = crate::shell::split_context(&self.0);
+        let (ran, said) = crate::shell::split_context(&self.text);
         let mut rows = user_bar(said, ctx.width);
         if !ran.is_empty() && ctx.width > 0 {
             rows.push(Line::default());
@@ -6256,7 +6272,7 @@ mod tests {
     #[test]
     fn content_never_draws_wider_than_it_was_given() {
         let items: Vec<Box<dyn Content>> = vec![
-            Box::new(UserSaid(
+            Box::new(UserSaid::new(
                 "a fairly long user message with 中文 and 🙂".into(),
             )),
             Box::new(ModelSaid("answer ".repeat(20))),
@@ -7262,7 +7278,7 @@ mod tests {
             "{}\n\n分析下这个项目",
             crate::shell::as_context("rm -rf pelican-bike.html", "")
         );
-        let rows: Vec<String> = UserSaid(text)
+        let rows: Vec<String> = UserSaid::new(text)
             .lines(&crate::block::RenderCtx::bare(60))
             .iter()
             .map(Line::plain)
@@ -7866,7 +7882,7 @@ mod prompt_header_tests {
     use super::*;
     #[test]
     fn prompt_summary_is_one_sanitized_row_with_width_aware_elision() {
-        let prompt = UserSaid("\x1b[31m中文问题\r\n后续内容 ".repeat(100));
+        let prompt = UserSaid::new("\x1b[31m中文问题\r\n后续内容 ".repeat(100));
         let hash = prompt.content_hash();
         let header = prompt.prompt_header(20).unwrap();
         assert!(header.width() <= 20);
@@ -7885,7 +7901,7 @@ mod user_clipboard_tests {
     fn user_prompt_is_decoration_but_literal_chevrons_and_indents_are_text() {
         let ctx = RenderCtx::bare(40);
         for text in ["你好世界", "❯ literal", "  indented"] {
-            let user = UserSaid(text.into());
+            let user = UserSaid::new(text.into());
             let lines = user.lines(&ctx);
             assert_eq!(lines[0].selected_text(0, 40).trim_end(), text);
             assert_eq!(user.reading_text(&ctx), text);
@@ -7898,7 +7914,7 @@ mod user_clipboard_tests {
             let header = user.prompt_header(40).unwrap();
             assert_eq!(header.selected_text(0, 40).trim_end(), text.trim_start());
         }
-        let user = UserSaid("abcdefghij".into());
+        let user = UserSaid::new("abcdefghij".into());
         let lines = user.lines(&RenderCtx::bare(6));
         assert!(lines.len() > 1);
         let copied: String = lines
