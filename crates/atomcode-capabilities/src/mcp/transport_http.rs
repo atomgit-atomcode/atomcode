@@ -12,7 +12,8 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use super::client::{
-    list_all_pages, McpClient, RequestDeadline, ToolRequestGuard, CANCELLED_TOOL_REQUEST,
+    list_all_pages, HttpRefusal, McpClient, RequestDeadline, ToolRequestGuard, ToolsChanged,
+    CANCELLED_TOOL_REQUEST,
 };
 use super::config::McpHttpAuthConfig;
 use super::oauth::{refresh_mcp_oauth_token, token_is_expired, McpTokenStore};
@@ -22,6 +23,9 @@ use super::types::{
 
 /// Default timeout for HTTP operations (30 seconds).
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+/// The longest a cancellation notice may take to deliver.
+const CANCEL_NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum response body accepted from an HTTP MCP server.
 ///
@@ -76,6 +80,46 @@ impl Drop for UnfinishedHandshake<'_> {
     }
 }
 
+/// Tells the server a call is no longer waited for (`notifications/cancelled`)
+/// when it is dropped unanswered, so the server can stop working on it. Best
+/// effort: the server may ignore it, and nothing waits for it to be delivered.
+struct CancelNotice(Option<reqwest::RequestBuilder>);
+
+impl CancelNotice {
+    /// `request` is the call itself: the notice goes out as it did, under the
+    /// same session and credentials.
+    fn new(request: &reqwest::RequestBuilder, id: u64) -> Self {
+        let notice = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id, "reason": "The client stopped waiting for this call" }
+        });
+        Self(
+            request
+                .try_clone()
+                .map(|request| request.timeout(CANCEL_NOTICE_TIMEOUT).json(&notice)),
+        )
+    }
+
+    /// The call ended by itself: nothing to cancel.
+    fn answered(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelNotice {
+    fn drop(&mut self) {
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = request.send().await;
+            });
+        }
+    }
+}
+
 /// HTTP-based MCP client.
 pub struct HttpClient {
     server_name: String,
@@ -106,6 +150,7 @@ pub struct HttpClient {
     negotiated_version: Arc<Mutex<Option<String>>>,
     /// Where this server's OAuth token is kept (the user tree's `mcp_auth.toml`).
     token_store: McpTokenStore,
+    tools_changed: Option<ToolsChanged>,
 }
 
 impl HttpClient {
@@ -159,6 +204,7 @@ impl HttpClient {
             token_lock: Arc::new(Mutex::new(())),
             negotiated_version: Arc::new(Mutex::new(None)),
             token_store,
+            tools_changed: None,
         }
     }
 
@@ -329,7 +375,8 @@ impl HttpClient {
             "method".to_string(),
             serde_json::Value::String(method.to_string()),
         );
-        let deadline = RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms));
+        let deadline = RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms))
+            .reporting(self.tools_changed.clone());
         if let Some(mut p) = params {
             deadline.request_progress(&mut p);
             request.insert("params".to_string(), p);
@@ -396,10 +443,14 @@ impl HttpClient {
         }
         let guard =
             (method == "tools/call").then(|| ToolRequestGuard::new(self.abandoned_request.clone()));
+        // Armed only while the call is out: dropped then, by a caller that stopped
+        // or by the deadline, it tells the server.
+        let mut cancel = CancelNotice(None);
         let exchange = async {
             self.require_validated_session(method).await?;
             if let Some(guard) = &guard {
                 guard.dispatched(id);
+                cancel = CancelNotice::new(&req, id);
             }
             let response = req.send().await.with_context(|| {
                 format!("HTTP request to MCP server {} failed", self.server_name)
@@ -428,12 +479,13 @@ impl HttpClient {
                 );
                 }
                 let body = read_limited_response_text(response, &self.server_name).await?;
-                bail!(
-                    "MCP server {} returned HTTP {}: {}",
-                    self.server_name,
+                return Err(anyhow::Error::new(HttpRefusal {
+                    message: format!(
+                        "MCP server {} returned HTTP {status}: {body}",
+                        self.server_name
+                    ),
                     status,
-                    body
-                );
+                }));
             }
 
             // MCP "Streamable HTTP" servers (deepwiki, context7, etc.) may
@@ -472,9 +524,11 @@ impl HttpClient {
                 .result
                 .ok_or_else(|| anyhow::anyhow!("MCP response missing result"))
         };
-        let result = deadline
-            .within(exchange)
-            .await
+        let result = deadline.within(exchange).await;
+        if result.is_ok() {
+            cancel.answered();
+        }
+        let result = result
             .with_context(|| {
                 format!(
                     "HTTP request to MCP server {} timed out after {}ms",
@@ -706,6 +760,10 @@ impl McpClient for HttpClient {
             _ = self.closing.cancelled() => bail!("MCP transport is shut down"),
             result = self.negotiate() => result,
         }
+    }
+
+    fn on_tools_changed(&mut self, changed: ToolsChanged) {
+        self.tools_changed = Some(changed);
     }
 
     async fn list_tools(&self) -> Result<ListToolsResult> {

@@ -278,11 +278,11 @@ Open the local test page, fill the authorized form and verify the result.
 
       <h2 id="current-limits">Current limits</h2>
       <ul>
-        <li>Only MCP's <strong>tools</strong> capability is supported; resources / prompts / OAuth / roots / elicitation are not yet implemented</li>
-        <li>A failed first connection is not retried — use <code>/mcp reload</code> to reconnect manually. A connected server recovers by itself: a stdio process that exited is restarted on the next request, an expired HTTP session is replaced, and after a cancelled call the server reconnects when the turn ends. A tool call whose result is unknown is never sent again</li>
+        <li>Only MCP's <strong>tools</strong> capability is supported; resources / prompts / roots / elicitation are not yet implemented</li>
+        <li>If the network or the server is temporarily unavailable at the first connection, it is retried 3 times in the background (after 2, 10 and 30 seconds). Other failures (a mistyped command, a missing sign-in) are not retried; fix them, then use <code>/mcp reload</code>. A connected server recovers by itself: a stdio process that exited is restarted on the next request, an expired HTTP session is replaced, and after a cancelled call the server reconnects when the turn ends. A tool call whose result is unknown is never sent again</li>
         <li>A tool call that exceeds <code>timeout_ms</code> (30 seconds by default) times out; while the server keeps reporting progress the limit is extended, up to 10 minutes</li>
-        <li><code>tools/list</code> <code>list_changed</code> notifications don't trigger a dynamic refresh</li>
-        <li>Tool results only consume <strong>text</strong> content blocks; image / resource blocks are currently ignored</li>
+        <li>The tool list is updated when a server sends a <code>list_changed</code> notification. From an HTTP server it is received only when it arrives on the response stream of a request</li>
+        <li>Tool results support <strong>text</strong> and <a href="#image-results">image</a> content blocks; other types (such as resource) are currently ignored</li>
         <li><code>[A] Always</code> applies only within the current session; it is never written to a config file</li>
       </ul>
 
@@ -293,7 +293,7 @@ Open the local test page, fill the authorized form and verify the result.
         </thead>
         <tbody>
           <tr><td>AtomCode</td><td><code>mcpServers</code> block in <code>.mcp.json</code></td><td>Current implementation is tools-only</td></tr>
-          <tr><td>Claude Code</td><td><code>.mcp.json</code></td><td>More complete OAuth / resources / prompts support</td></tr>
+          <tr><td>Claude Code</td><td><code>.mcp.json</code></td><td>More complete resources / prompts support</td></tr>
           <tr><td>Cursor</td><td><code>.mcp.json</code></td><td>Common command / url configs usually reusable</td></tr>
           <tr><td>Codex</td><td>CLI add</td><td>OpenAI ecosystem</td></tr>
         </tbody>

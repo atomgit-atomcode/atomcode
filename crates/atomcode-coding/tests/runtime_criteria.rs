@@ -4094,6 +4094,137 @@ async fn an_mcp_servers_tools_are_offered_and_run() {
     );
 }
 
+/// Wait until server `t` offers exactly `wanted`, as the front ends are told.
+async fn wait_for_mcp_tools(runtime: &CodingRuntime, wanted: &[&str]) {
+    for _ in 0..1_500 {
+        let listed = runtime.handle.mcp_tools("t".into()).await.unwrap().tools;
+        if listed == wanted {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let listed = runtime.handle.mcp_tools("t".into()).await.unwrap().tools;
+    panic!("wanted {wanted:?}, offered {listed:?}");
+}
+
+/// Calling a tool changes what its server offers. The next request carries the
+/// new list and no longer the old one, on the same process.
+async fn a_tool_list_that_changes_while_running_reaches_the_model() {
+    let env = env();
+    let scratch = tempfile::tempdir().unwrap();
+    let spawns = scratch.path().join("spawns");
+    let changed = scratch.path().join("changed");
+    let script = write_mcp_server(scratch.path(), &spawns);
+    let original = std::fs::read_to_string(&script).unwrap();
+    // `fresh` stands in for `echo` once a call has been answered, and the change
+    // is announced after that answer.
+    let changing = original
+        .replace("\"name\":\"echo\"", "\"name\":\"%s\"")
+        .replace("]}}\\n' \"$id\" ;;\n    *'\"method\":\"tools/call\"'", &format!(
+            "]}}}}\\n' \"$id\" \"$([ -e '{0}' ] && echo fresh || echo echo)\" ;;\n    *'\"method\":\"tools/call\"'",
+            changed.display()
+        ))
+        .replace("echo:from-server\"}]}}\\n' \"$id\" ;;", &format!(
+            "echo:from-server\"}}]}}}}\\n' \"$id\"; touch '{}'; sleep 0.2; printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\\n' ;;",
+            changed.display()
+        ));
+    assert_eq!(changing.matches("list_changed").count(), 1, "{changing}");
+    assert_eq!(changing.matches("echo fresh").count(), 1, "{changing}");
+    std::fs::write(&script, changing).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let start = start_with_mcp_server(env.project.path(), &recorder, &script, true);
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime
+        .handle
+        .wait_mcp_ready(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    turn(&mut runtime, "mcp echo").await;
+    assert!(last_offered(&recorder).contains(&"mcp__t__echo".into()));
+    wait_for_mcp_tools(&runtime, &["mcp__t__fresh"]).await;
+    turn(&mut runtime, "hello after the change").await;
+    let offered = last_offered(&recorder);
+    assert!(offered.contains(&"mcp__t__fresh".into()), "{offered:?}");
+    assert!(!offered.contains(&"mcp__t__echo".into()), "{offered:?}");
+    assert_eq!(std::fs::read_to_string(&spawns).unwrap().lines().count(), 1);
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// The server is not listening yet when the session starts. It joins once it is,
+/// with nobody asking; readiness did not wait for that.
+async fn a_server_that_was_unreachable_at_start_joins_by_itself() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let env = env();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let recorder = Arc::new(Recorder::default());
+    let mut start = start_with_mcp_server(
+        env.project.path(),
+        &recorder,
+        std::path::Path::new("unused"),
+        true,
+    );
+    start.prepare.extra_mcp_servers[0].config =
+        atomcode_capabilities::mcp::McpTransportConfig::Http {
+            url: format!("http://{address}/mcp"),
+            headers: Default::default(),
+            auth: None,
+            timeout_ms: Some(5_000),
+        };
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime
+        .handle
+        .wait_mcp_ready(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    turn(&mut runtime, "hello").await;
+    let offered = last_offered(&recorder);
+    assert!(!offered.iter().any(|name| name.starts_with("mcp__t__")));
+
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let result = match request["method"].as_str() {
+                Some("initialize") => serde_json::json!({"protocolVersion":"2025-06-18",
+                    "capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"0"}}),
+                Some("tools/list") => serde_json::json!({"tools":[
+                    {"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}),
+                _ => serde_json::json!({}),
+            };
+            let body =
+                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.get_mut().write_all((head + &body).as_bytes()).await;
+        }
+    });
+    wait_for_mcp_tools(&runtime, &["mcp__t__echo"]).await;
+    turn(&mut runtime, "hello again").await;
+    assert!(last_offered(&recorder).contains(&"mcp__t__echo".into()));
+    runtime.handle.shutdown().await.unwrap();
+    server.abort();
+}
+
 /// A local reconnect updates one catalog without replacing the session or its
 /// other MCP connections. Failure removes its old tools; retry restores them.
 async fn reconnecting_one_mcp_keeps_its_neighbor_and_session() {
@@ -8349,6 +8480,8 @@ mod criteria {
         #[cfg(unix)]
         pausing_all_mcp_is_session_local_and_preserves_individual_switches,
         an_mcp_servers_tools_are_offered_and_run,
+        a_tool_list_that_changes_while_running_reaches_the_model,
+        a_server_that_was_unreachable_at_start_joins_by_itself,
         #[cfg(unix)]
         an_mcp_screenshot_reaches_the_next_model_request,
         reconnecting_one_mcp_keeps_its_neighbor_and_session,

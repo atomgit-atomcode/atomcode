@@ -132,7 +132,7 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 
 MCP 总开关：`CodingRuntimeConfig.mcp` 默认 `true`。**没有命令行全局开关**——`--no-mcp` 是随 `atomcode-clix` 一起删掉的（2026-09-19），按 server 用 `"disabled": true`。
 
-> **缓存红线**：MCP 工具定义属于 provider 请求的缓存前缀，所以连接在首轮之前发起、工具集不在会话中途原地变更；`/mcp reload` 是重建（新前缀世代），不是原地改。
+> **缓存红线**：MCP 工具定义属于 provider 请求的缓存前缀，所以连接在首轮之前发起、工具集不在会话中途由本端原地变更；`/mcp reload` 是重建（新前缀世代），不是原地改。例外只有两种，都由 server 引起、且是有意的新前缀：server 发来 `list_changed`，或首次连接失败的 server 重试成功。列表没有变化时不重新发布。
 
 ### 3.1 嵌入方自己保管用户级配置与令牌
 
@@ -264,6 +264,9 @@ schema，模型按原 `mcp__<server>__<tool>` 名称调用，审批、plan mode 
 - **MCP 指引预算顺序**：先为各已挂载 server 的名称和最小内容预留空间，再用剩余预算填充使用指引，避免长指引挤掉后续 server 的存在提示。名称本身超限时按稳定顺序保留，并提示省略；标题、占位、指引、截断提示和外层边界都计入总预算。
 - **stdio 帧**：标准 NDJSON（一行一条 JSON-RPC）；额外兼容读取旧式 `Content-Length:` + 正文；对启动期打到 stdout 的非协议日志行有容忍（上限 100 行）。
 - **stdio 断线重连**：进程退出 / EPIPE 等可恢复错误触发一次自动重连（generation 计数避免并发重复重启）。**已发出的 `tools/call` 不会自动重放**——副作用不明时宁可报错，不重复执行。
+- **首次连接重试**：网络不通、超时、HTTP 408 / 429 / 502 / 503 / 504，或本地命令的错误输出里有 `EAI_AGAIN` 等网络错误时，初始连接结束后在后台重试 3 次（2、10、30 秒），不推迟就绪；其他失败不重试。人对该 server 做了重连或停用后不再重试。
+- **工具列表变化**：收到 `notifications/tools/list_changed` 后只重列该 server 并更新已发布的工具；重列失败时保留原列表。stdio 在请求期间读取通知，空闲时每 3 秒读一次；HTTP 只能从请求的响应流里收到（没有单独的 GET 监听流）。反复通知却没有变化的 server 会被逐步放慢到每分钟一次；在 `/mcp` 停用的 server 等重新启用后再更新。
+- **HTTP 取消**：调用被停止或超时，尽力向 server 发送 `notifications/cancelled`；不等待送达，也不代表 server 已停下。stdio 直接结束进程。
 - **HTTP**：默认 `Accept: application/json, text/event-stream`（用户未自定义时），响应支持单 JSON 或 SSE 帧；捕获并回送 `Mcp-Session-Id`（Figma Dev Mode 等有状态服务器要求），析构时尽力发 DELETE 释放会话。
 - **`params` 省略**：不需要参数的方法不会发 `"params": null`（部分 JS SDK 服务端收到 `null` 会卡住，如 `tools/list`）。
 
@@ -272,9 +275,9 @@ schema，模型按原 `mcp__<server>__<tool>` 名称调用，审批、plan mode 
 ## 7. 未实现 / 已知限制
 
 - **Resources / Prompts**：无 `resources/*`、`prompts/*`，MCP prompt 不映射为斜杠命令。
-- **通知 / 订阅**：无 `list_changed` 动态刷新、无 `notifications/*` 消费、无 sampling、无 elicitation、无 roots。
-- **工具结果**：`call_tool` 只把 **text** 内容块拼成字符串，image / resource 块被丢弃（`registry.rs::call_tool`），`structuredContent` / `outputSchema` 未支持。
-- **HTTP 重连**：无指数退避（stdio 有一次性重连，HTTP 没有）。
+- **通知 / 订阅**：只处理 `notifications/tools/list_changed` 和 `notifications/progress`；HTTP 无 GET 监听流；无 sampling、无 elicitation、无 roots。
+- **工具结果**：支持 **text** 和 **image** 内容块；resource 等其他类型被忽略，`structuredContent` / `outputSchema` 未支持。
+- **HTTP 重连**：会话过期（404）时新建一次；已连接后的其他网络错误直接报给该次调用，不重试。
 - **OAuth**：仅覆盖 HTTP MCP；无 `iss` 校验（RFC 9207）、DCR 不带 `application_type`、凭证未按 issuer 绑定——均为 `2026-07-28` 修订新增的 SHOULD/MUST。
 - **`2026-07-28` 修订整体未支持**：该修订删除 `initialize` 握手改用 `server/discover`，本客户端不会说；同时新增的 Tasks / MRTR / `subscriptions/listen` / 缓存提示均未实现。
 - **插件捆绑 server**：未实现。

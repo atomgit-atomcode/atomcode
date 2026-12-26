@@ -1921,6 +1921,18 @@ impl CodingParts {
         })
     }
 
+    /// A server is being turned off in place: from here on it is neither retried
+    /// nor are its tools updated, until it is turned back on.
+    pub(crate) async fn hold_mcp_server(&self, server: &str) {
+        let Some(registry) = &self.mcp_registry else {
+            return;
+        };
+        registry.hold_tool_changes(server, true);
+        registry.stop_retrying(server).await;
+        // An update already being published finishes first, so the caller sees it.
+        drop(self.mcp_publish_lock.lock().await);
+    }
+
     pub(crate) async fn mcp_statuses(
         &self,
     ) -> Vec<(String, atomcode_capabilities::mcp::ServerStatus)> {

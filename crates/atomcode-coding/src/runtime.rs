@@ -2032,6 +2032,7 @@ async fn apply_mcp_action(
                 false,
             )
             .await?;
+            runtime.parts.hold_mcp_server(&server).await;
             if let Some(catalog) = runtime.parts.tool_catalog() {
                 let published = runtime.parts.mcp_tools_for_server(&server);
                 let mut held = crate::parts::hold_for_disable(&catalog, &published);
@@ -2104,6 +2105,9 @@ async fn apply_mcp_action(
                         catalog.as_ref().expect("registered catalog"),
                         &hold.held,
                     );
+                    if let Some(registry) = runtime.parts.mcp_registry.as_ref() {
+                        registry.hold_tool_changes(&server, false);
+                    }
                     runtime.parts.reproject_mcp_instructions();
                     return Ok(McpActionApplied::InPlace);
                 }

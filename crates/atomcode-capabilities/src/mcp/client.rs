@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::types::{CallToolResult, InitializeResult, ListToolsResult, ServerStatus};
 
 /// Information about an MCP tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McpToolInfo {
     pub server_name: String,
     pub tool_name: String,
@@ -22,6 +22,9 @@ pub struct McpToolInfo {
     /// declared read-only. Lets plan mode allow read-only external queries.
     pub read_only: bool,
 }
+
+/// Called when a server says the tools it offers changed.
+pub type ToolsChanged = Arc<dyn Fn() + Send + Sync>;
 
 /// MCP client trait for communicating with an MCP server.
 #[async_trait]
@@ -45,6 +48,13 @@ pub trait McpClient: Send + Sync {
     async fn finish_turn(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Where to report `notifications/tools/list_changed`. Set before `initialize`.
+    fn on_tools_changed(&mut self, _changed: ToolsChanged) {}
+
+    /// Take in what the server has sent since the last request, without waiting
+    /// for more. For a transport that otherwise reads only during a request.
+    async fn read_notices(&self) {}
 
     /// Await transport-owned cleanup. Stateless test/custom clients need none.
     /// Implementations must bound cleanup and must not invoke business tools.
@@ -114,6 +124,7 @@ pub(super) struct RequestDeadline {
     /// The `progressToken` this request was sent with, if it was.
     token: Option<u64>,
     at: Mutex<Instant>,
+    tools_changed: Option<ToolsChanged>,
 }
 
 impl RequestDeadline {
@@ -124,7 +135,14 @@ impl RequestDeadline {
             latest: now + timeout.max(MAX_PROGRESS_WAIT),
             token: (method == "tools/call").then_some(id),
             at: Mutex::new(now + timeout),
+            tools_changed: None,
         }
+    }
+
+    /// Report a tool-list change that arrives while this request waits.
+    pub(super) fn reporting(mut self, tools_changed: Option<ToolsChanged>) -> Self {
+        self.tools_changed = tools_changed;
+        self
     }
 
     /// Ask for progress reports on `params`, for a request that can use them.
@@ -145,8 +163,14 @@ impl RequestDeadline {
         }
     }
 
-    /// Give the request its full timeout again if `message` is its progress.
+    /// Give the request its full timeout again if `message` is its progress, and
+    /// pass on a tool-list change.
     pub(super) fn observe(&self, message: &serde_json::Value) {
+        if let Some(changed) = &self.tools_changed {
+            if is_tools_changed(message) {
+                changed();
+            }
+        }
         let Some(token) = self.token else { return };
         if message.get("method").and_then(|m| m.as_str()) != Some("notifications/progress") {
             return;
@@ -182,6 +206,56 @@ impl RequestDeadline {
                 done => return done,
             }
         }
+    }
+}
+
+/// Whether `message` says the server's tools changed.
+pub(super) fn is_tools_changed(message: &serde_json::Value) -> bool {
+    message.get("id").is_none()
+        && message.get("method").and_then(|method| method.as_str())
+            == Some("notifications/tools/list_changed")
+}
+
+/// An HTTP server's refusal of a request, by status.
+#[derive(Debug)]
+pub(super) struct HttpRefusal {
+    pub(super) status: reqwest::StatusCode,
+    pub(super) message: String,
+}
+
+impl std::fmt::Display for HttpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpRefusal {}
+
+/// How `npx`, `uvx` and the like report that they could not reach the network.
+const NETWORK_FAILURES: [&str; 6] = [
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "Temporary failure in name resolution",
+];
+
+/// Whether a failed connection may well succeed a little later with nothing
+/// changed: the network or the remote server, not the configuration.
+pub(super) fn is_temporary(error: &anyhow::Error) -> bool {
+    let remote = error.chain().any(|cause| {
+        if let Some(refusal) = cause.downcast_ref::<HttpRefusal>() {
+            return matches!(refusal.status.as_u16(), 408 | 429 | 502 | 503 | 504);
+        }
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout() || error.is_request())
+    });
+    remote || {
+        let text = format!("{error:#}");
+        text.split_once(SERVER_OUTPUT)
+            .is_some_and(|(_, output)| NETWORK_FAILURES.iter().any(|name| output.contains(name)))
     }
 }
 

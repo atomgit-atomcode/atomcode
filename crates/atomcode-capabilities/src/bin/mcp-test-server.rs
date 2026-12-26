@@ -265,6 +265,13 @@ fn main() -> io::Result<()> {
             write_frame(&mut writer, &response)?;
             if method == "tools/call" {
                 append_event_from_env("MCP_TEST_TOOL_FINISH_COUNTER", "finished")?;
+                // Announced after the reply, when no request is waiting to read it.
+                if std::env::var_os("MCP_TEST_NOTIFY_AFTER_RESPONSE").is_some() {
+                    write_frame(
+                        &mut writer,
+                        &serde_json::json!({"jsonrpc":"2.0", "method":"notifications/tools/list_changed"}),
+                    )?;
+                }
             }
         }
     }

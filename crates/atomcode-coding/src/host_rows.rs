@@ -1720,17 +1720,30 @@ impl McpHostPlugin {
     }
 }
 
-/// Replace the MCP tools this tree offers with `infos` (all of them) or add
-/// `infos` (one server's) to them, under the publication lock.
+/// What a publication does with the tools already offered.
+#[derive(Clone, Copy)]
+enum Publish<'a> {
+    /// The new ones are all there are.
+    All,
+    /// The new ones are added.
+    Add,
+    /// The new ones are all this server has.
+    Server(&'a str),
+}
+
+/// Offer `infos` in this tree, under the publication lock.
 async fn publish_mcp(
     toolbox: &Arc<atomcode_harness::seams::ToolBox>,
     registry: &Arc<atomcode_capabilities::mcp::McpRegistry>,
     infos: Vec<atomcode_capabilities::mcp::McpToolInfo>,
     publication: &McpShared,
-    replace: bool,
+    publish: Publish<'_>,
 ) {
     let _guard = publication.publish_lock.lock().await;
     if !publication.publication_enabled.load(Ordering::Acquire) {
+        return;
+    }
+    if matches!(publish, Publish::Server(server) if registry.tool_changes_held(server)) {
         return;
     }
     let adapters: Vec<Arc<dyn atomcode_kernel::tool::Tool>> = infos
@@ -1758,9 +1771,22 @@ async fn publish_mcp(
         .tool_names
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    if replace {
-        for name in names.drain(..) {
-            toolbox.unregister(&name);
+    match publish {
+        Publish::Add => {}
+        Publish::All => {
+            for name in names.drain(..) {
+                toolbox.unregister(&name);
+            }
+        }
+        Publish::Server(server) => {
+            let own = registry.tool_aliases_for_server(server);
+            names.retain(|name| {
+                let gone = own.contains(name) && !adapters.iter().any(|tool| tool.name() == name);
+                if gone {
+                    toolbox.unregister(name);
+                }
+                !gone
+            });
         }
     }
     for adapter in adapters {
@@ -1782,6 +1808,131 @@ async fn publish_mcp(
     // The servers' instructions follow the tools now in front of the model.
     if let Some(prompts) = &publication.prompts {
         crate::mcp_instructions::project(prompts, registry, &names);
+    }
+}
+
+/// Take everything published off the catalog, and the servers' instructions with it.
+async fn withdraw_mcp(toolbox: &atomcode_harness::seams::ToolBox, shared: &McpShared) {
+    let _guard = shared.publish_lock.lock().await;
+    let mut names = shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
+    for name in names.drain(..) {
+        toolbox.unregister(&name);
+    }
+    if let Some(prompts) = &shared.prompts {
+        prompts.remove(crate::mcp_instructions::FRAGMENT.0);
+        prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
+    }
+}
+
+/// How often to look for what a server said while no request was running.
+const MCP_NOTICES_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// Servers tend to announce several changes in a row; they are listed once.
+const MCP_CHANGES_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+/// The longest a server that keeps announcing changes it did not make is put off.
+const MCP_CHANGES_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When a server is to be listed again, and what the last time found.
+#[derive(Default)]
+struct McpRelist {
+    due: Option<tokio::time::Instant>,
+    /// Not before this, for a server that announces changes without any.
+    not_before: Option<tokio::time::Instant>,
+    wait: std::time::Duration,
+    /// Only to tell whether there was a change: what is published can also come
+    /// from elsewhere (a reconnect by hand).
+    listed: Option<Vec<atomcode_capabilities::mcp::McpToolInfo>>,
+}
+
+/// After the first catalog is out, keep it true: list a server again when it says
+/// its tools changed, or when it connected after all (`recover_failed_connections`
+/// announces that the same way). Runs until the registry is withdrawn or the row unmounts.
+async fn follow_mcp_servers(
+    toolbox: &Arc<atomcode_harness::seams::ToolBox>,
+    toolbox_slot: &RwLock<Option<Arc<atomcode_harness::seams::ToolBox>>>,
+    registry: &Arc<atomcode_capabilities::mcp::McpRegistry>,
+    shared: &McpShared,
+    discovery_jobs: Arc<std::sync::atomic::AtomicUsize>,
+    mut changes: tokio::sync::broadcast::Receiver<String>,
+    mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut servers: std::collections::BTreeMap<String, McpRelist> = Default::default();
+    let mut notices = tokio::time::interval(MCP_NOTICES_EVERY);
+    notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let next = servers.values().filter_map(|server| server.due).min();
+        let due = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = &mut cancelled => {
+                withdraw_mcp(toolbox, shared).await;
+                return;
+            }
+            _ = notices.tick() => registry.read_notices().await,
+            change = changes.recv() => {
+                let changed = match change {
+                    Ok(name) => vec![name],
+                    // Too many to have kept: any of them may have changed.
+                    Err(RecvError::Lagged(_)) => registry.connected_server_names().await,
+                    Err(RecvError::Closed) => return,
+                };
+                for name in changed {
+                    let server = servers.entry(name).or_default();
+                    let soon = tokio::time::Instant::now() + MCP_CHANGES_SETTLE;
+                    server.due.get_or_insert(server.not_before.map_or(soon, |at| at.max(soon)));
+                }
+            }
+            _ = due => {
+                // A newer tree over the same servers does this from here on.
+                let current = toolbox_slot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|mounted| Arc::ptr_eq(mounted, toolbox));
+                if !current {
+                    return;
+                }
+                let now = tokio::time::Instant::now();
+                for (name, server) in &mut servers {
+                    if server.due.is_none_or(|at| at > now) {
+                        continue;
+                    }
+                    server.due = None;
+                    if registry.tool_changes_held(name) {
+                        continue; // Announced again when it is turned back on.
+                    }
+                    // A reconnect by hand must not cross this listing.
+                    let _job = McpDiscoveryJob::new(discovery_jobs.clone());
+                    let budget = registry.list_tools_timeout(name).await;
+                    let relisted = tokio::select! {
+                        _ = &mut cancelled => {
+                            withdraw_mcp(toolbox, shared).await;
+                            return;
+                        }
+                        relisted = tokio::time::timeout(budget, registry.relist_tools(name)) => relisted,
+                    };
+                    let news = match relisted {
+                        Ok(Some(tools)) => {
+                            let news = server.listed.as_ref() != Some(&tools);
+                            server.listed = Some(tools.clone());
+                            publish_mcp(toolbox, registry, tools, shared, Publish::Server(name)).await;
+                            news
+                        }
+                        _ => false,
+                    };
+                    server.wait = match news {
+                        true => std::time::Duration::ZERO,
+                        false => (server.wait * 2)
+                            .clamp(std::time::Duration::from_secs(1), MCP_CHANGES_MAX_WAIT),
+                    };
+                    server.not_before = Some(tokio::time::Instant::now() + server.wait);
+                }
+            }
+        }
     }
 }
 
@@ -1852,7 +2003,7 @@ pub(crate) async fn reconnect_mcp_server(
     {
         return Err(format!("MCP server '{server}' reconnect failed: {error}"));
     }
-    publish_mcp(&toolbox, &registry, tools, &shared, false).await;
+    publish_mcp(&toolbox, &registry, tools, &shared, Publish::Add).await;
     Ok(())
 }
 
@@ -2011,19 +2162,29 @@ impl Plugin for McpHostPlugin {
         // before the row returns, from what the registry last listed. Left to the
         // task below, the first request after the remount could go out before it
         // ran, with no MCP tools at all. The task's live listing then reconciles.
-        publish_mcp(&toolbox, &registry, registry.listed_tools(), &shared, true).await;
+        publish_mcp(
+            &toolbox,
+            &registry,
+            registry.listed_tools(),
+            &shared,
+            Publish::All,
+        )
+        .await;
 
         let task = {
-            let discovery_job = McpDiscoveryJob::new(discovery_jobs);
+            let discovery_job = McpDiscoveryJob::new(discovery_jobs.clone());
+            // From before the first listing, so no change falls between the two.
+            let tool_changes = registry.subscribe_tool_changes();
+            let toolbox_slot = Arc::clone(&toolbox_slot);
             let toolbox = toolbox.clone();
             let registry = Arc::clone(&registry);
             let shared = shared.clone();
             tokio::spawn(async move {
-                let _discovery_job = discovery_job;
+                let first_discovery = discovery_job;
                 // A tree mounted after the servers came up (a rebuild) starts from
                 // what is already connected.
                 let now = registry.list_all_tools().await;
-                publish_mcp(&toolbox, &registry, now, &shared, true).await;
+                publish_mcp(&toolbox, &registry, now, &shared, Publish::All).await;
                 let mut connect_rx = connect_rx;
                 let initial = {
                     let registry = Arc::clone(&registry);
@@ -2046,31 +2207,39 @@ impl Plugin for McpHostPlugin {
                         _ = &mut cancelled => {
                             // Withdrawn: late connections must not republish, and
                             // what was published leaves the catalog.
-                            let _guard = shared.publish_lock.lock().await;
-                            let mut names =
-                                shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
-                            for name in names.drain(..) {
-                                toolbox.unregister(&name);
-                            }
-                            if let Some(prompts) = &shared.prompts {
-                                prompts.remove(crate::mcp_instructions::FRAGMENT.0);
-                                prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
-                            }
+                            withdraw_mcp(&toolbox, &shared).await;
                             break;
                         }
                         _ = &mut initial => {
                             let all = registry.list_all_tools().await;
-                            publish_mcp(&toolbox, &registry, all, &shared, true).await;
+                            publish_mcp(&toolbox, &registry, all, &shared, Publish::All).await;
                             if let Some(prompts) = &shared.prompts {
                                 prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
                             }
                             catalog_ready.send_replace(true);
+                            drop(first_discovery);
+                            drop(connect_rx);
+                            let follow = follow_mcp_servers(
+                                &toolbox, &toolbox_slot, &registry, &shared, discovery_jobs,
+                                tool_changes, cancelled.as_mut(),
+                            );
+                            // Beside the following, not inside it: turning a server
+                            // off waits for a try in progress, which must keep moving
+                            // while another server is being listed.
+                            let recover = async {
+                                registry.recover_failed_connections().await;
+                                std::future::pending::<()>().await;
+                            };
+                            tokio::select! {
+                                _ = follow => {}
+                                _ = recover => {}
+                            }
                             break;
                         }
                         event = event => match event {
                             Some(atomcode_capabilities::mcp::McpConnectEvent::Connected { name, .. }) => {
                                 let tools = registry.list_tools_for_server(&name).await;
-                                publish_mcp(&toolbox, &registry, tools, &shared, false).await;
+                                publish_mcp(&toolbox, &registry, tools, &shared, Publish::Add).await;
                             }
                             Some(_) => {}
                             None => connect_rx = None,

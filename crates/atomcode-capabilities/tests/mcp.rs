@@ -2194,3 +2194,246 @@ async fn stopping_during_a_session_renewal_does_not_disable_the_server() {
         registry.shutdown().await;
     }
 }
+
+/// A call given up on — by the person or by its deadline — is cancelled at the
+/// server, under the same session; one that was answered is not.
+#[tokio::test]
+async fn an_http_server_is_told_which_calls_are_no_longer_waited_for() {
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let url = raw_http_server(move |method, session, request| {
+        let _ = told.send((
+            method.to_string(),
+            session.map(str::to_string),
+            request.clone(),
+        ));
+        match method {
+            "initialize" => initialize_reply(&request["id"], "Mcp-Session-Id: s1\r\n"),
+            "tools/call" if request["params"]["name"] == "quick" => http_reply(
+                "200 OK",
+                "",
+                &serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                    "result":{"content":[{"type":"text","text":"ok"}]}})
+                .to_string(),
+            ),
+            // Never answered.
+            "tools/call" => String::new(),
+            _ => http_reply("202 Accepted", "", ""),
+        }
+    })
+    .await;
+    let registry = McpRegistry::new(NO_TREE).share();
+    let mut config = http_config(url, None);
+    if let McpTransportConfig::Http { timeout_ms, .. } = &mut config.config {
+        *timeout_ms = Some(1_500);
+    }
+    registry.add_server(config).await.unwrap();
+    let mut next = async |wanted: &str| loop {
+        let (method, session, request) =
+            tokio::time::timeout(Duration::from_secs(10), heard.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no {wanted}"))
+                .unwrap();
+        if method.starts_with("tools/") || method == "notifications/cancelled" {
+            assert_eq!(method, wanted);
+            assert_eq!(session.as_deref(), Some("s1"));
+            return request;
+        }
+    };
+
+    let args = || serde_json::json!({});
+    registry.call_tool("web", "quick", args()).await.unwrap();
+    next("tools/call").await;
+
+    let stopped = {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .call_tool("web", "slow", serde_json::json!({}))
+                .await
+        })
+    };
+    // The next thing heard is the slow call, not a notice about the quick one.
+    let call = next("tools/call").await;
+    stopped.abort();
+    let notice = next("notifications/cancelled").await;
+    assert_eq!(notice["params"]["requestId"], call["id"]);
+    assert!(notice.get("id").is_none(), "a notification has no id");
+    registry.finish_turn().await;
+
+    let error = registry.call_tool("web", "slow", args()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    let call = next("tools/call").await;
+    let notice = next("notifications/cancelled").await;
+    assert_eq!(notice["params"]["requestId"], call["id"]);
+    registry.shutdown().await;
+}
+
+/// A change announced after the reply is noticed without another request, and
+/// the reading leaves the next request's reply alone.
+#[tokio::test]
+async fn a_tool_change_announced_between_requests_is_noticed() {
+    let registry = McpRegistry::new(NO_TREE).share();
+    let env = BTreeMap::from([("MCP_TEST_NOTIFY_AFTER_RESPONSE".into(), "1".into())]);
+    registry
+        .add_server(test_server_config_with_env("changing", env))
+        .await
+        .unwrap();
+    let mut changes = registry.subscribe_tool_changes();
+    let call = |text: &'static str| {
+        registry.call_tool("changing", "echo", serde_json::json!({"message": text}))
+    };
+    call("one").await.unwrap();
+    let name = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            registry.read_notices().await;
+            if let Ok(name) = changes.try_recv() {
+                return name;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(name, "changing");
+    assert_eq!(result_text(call("two").await.unwrap()), "echo:two");
+    assert_eq!(registry.relist_tools("changing").await.unwrap().len(), 1);
+    assert!(registry.relist_tools("nobody").await.is_none());
+
+    // Turned off, and back on: what was missed meanwhile is announced then.
+    while changes.try_recv().is_ok() {}
+    registry.hold_tool_changes("changing", true);
+    assert!(registry.tool_changes_held("changing"));
+    registry.hold_tool_changes("changing", false);
+    assert!(!registry.tool_changes_held("changing"));
+    assert_eq!(changes.try_recv().unwrap(), "changing");
+    registry.shutdown().await;
+}
+
+/// A change can also be announced on the stream that carries a reply.
+#[tokio::test]
+async fn a_tool_change_announced_on_an_http_reply_stream_is_noticed() {
+    let url = raw_http_server(|method, _, request| match method {
+        "initialize" => initialize_reply(&request["id"], ""),
+        "tools/call" => {
+            let changed = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+            let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {changed}\n\ndata: {reply}\n\n")
+        }
+        _ => http_reply("202 Accepted", "", ""),
+    })
+    .await;
+    let registry = McpRegistry::new(NO_TREE);
+    registry.add_server(http_config(url, None)).await.unwrap();
+    let mut changes = registry.subscribe_tool_changes();
+    registry
+        .call_tool("web", "t", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(changes.try_recv().unwrap(), "web");
+    registry.shutdown().await;
+}
+
+/// Three servers fail to connect: one is busy for a moment, one refuses the
+/// credentials, one is reconnected by hand meanwhile. Only the first is retried.
+#[tokio::test]
+async fn only_a_first_connection_that_may_recover_is_tried_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let server = |refusal: &'static str, refusals: usize| {
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let url = raw_http_server(move |method, _, request| match method {
+            "initialize" if counted.fetch_add(1, Ordering::SeqCst) < refusals => {
+                http_reply(refusal, "", "not now")
+            }
+            "initialize" => initialize_reply(&request["id"], ""),
+            _ => http_reply("202 Accepted", "", ""),
+        });
+        async move { (url.await, tries) }
+    };
+    let (busy, busy_tries) = server("503 Service Unavailable", 1).await;
+    let (denied, denied_tries) = server("401 Unauthorized", usize::MAX).await;
+    let (settled, settled_tries) = server("503 Service Unavailable", usize::MAX).await;
+    let named = |name: &str, url| McpServerConfig {
+        name: name.into(),
+        source: McpConfigSource::Driver,
+        ..http_config(url, None)
+    };
+    let tree = tempfile::tempdir().unwrap();
+    let registry = McpRegistry::from_config_background_with_extra(
+        tree.path(),
+        tree.path(),
+        None,
+        vec![
+            named("busy", busy),
+            named("denied", denied),
+            named("settled", settled),
+        ],
+    );
+    let mut changes = registry.subscribe_tool_changes();
+    assert!(registry.wait_for_initial_connections(CONNECT_TIMEOUT).await);
+    assert!(registry.connected_server_names().await.is_empty());
+    registry.stop_retrying("settled").await;
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        registry.recover_failed_connections(),
+    )
+    .await
+    .expect("it ends once nothing is left to retry");
+    assert_eq!(changes.try_recv().unwrap(), "busy");
+    assert_eq!(registry.connected_server_names().await, ["busy"]);
+    assert!(registry
+        .server_statuses()
+        .await
+        .contains(&("busy".into(), ServerStatus::Connected)));
+    let tries = [busy_tries, denied_tries, settled_tries].map(|n| n.load(Ordering::SeqCst));
+    assert_eq!(tries, [2, 1, 1]);
+    registry.shutdown().await;
+}
+
+/// Only what a package runner says about the network counts as passing trouble
+/// for a local command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_server_is_retried_only_for_a_network_failure() {
+    let tree = tempfile::tempdir().unwrap();
+    let failing = |name: &str, says: &str| {
+        let spawns = tree.path().join(name);
+        McpServerConfig {
+            name: name.into(),
+            config: McpTransportConfig::Stdio {
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "echo started >> '{}'; echo '{says}' >&2; exit 1",
+                        spawns.display()
+                    ),
+                ],
+                env: BTreeMap::new(),
+                timeout_ms: Some(5_000),
+            },
+            source: McpConfigSource::Driver,
+            ..test_server_config(name)
+        }
+    };
+    let registry = McpRegistry::from_config_background_with_extra(
+        tree.path(),
+        tree.path(),
+        None,
+        vec![
+            failing("offline", "npm error code EAI_AGAIN"),
+            failing("broken", "Error: Cannot find module x"),
+        ],
+    );
+    assert!(registry.wait_for_initial_connections(CONNECT_TIMEOUT).await);
+    // Past the first retry, short of the second.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(6),
+        registry.recover_failed_connections(),
+    )
+    .await;
+    assert_eq!(spawn_count(&tree.path().join("offline")), 2);
+    assert_eq!(spawn_count(&tree.path().join("broken")), 1);
+    registry.shutdown().await;
+}

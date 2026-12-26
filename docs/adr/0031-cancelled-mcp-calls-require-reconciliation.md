@@ -39,3 +39,5 @@ Requiring a manual reconnect meant that stopping a turn during any MCP call left
 - HTTP: a late reply has no request to reach, so only the fence is lifted. The session is kept, since the server may hold state in it (an open browser, for example).
 
 Unchanged: calls are refused from the cancellation until the turn ends; the interrupted call is never sent again; its result still tells the model that the effect is unknown and must be re-observed. `/mcp` Reconnect remains for servers that fail to come back. Explicit-reconnect statements in the sections above describe the behavior before this amendment.
+
+An HTTP server is also told: when a dispatched call is dropped or reaches its deadline, the client sends `notifications/cancelled` for it, under the same session and credentials. This is advisory. Nothing waits for it, and it does not make the result known, so the fence and the unknown-result diagnostic apply exactly as before.

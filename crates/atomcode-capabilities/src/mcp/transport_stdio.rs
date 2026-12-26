@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -17,8 +18,8 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::client::{
-    list_all_pages, with_server_output, McpClient, RequestDeadline, ToolRequestGuard,
-    CANCELLED_TOOL_REQUEST,
+    is_tools_changed, list_all_pages, with_server_output, McpClient, RequestDeadline,
+    ToolRequestGuard, ToolsChanged, CANCELLED_TOOL_REQUEST,
 };
 use super::types::{CallToolResult, InitializeResult, ListToolsResult, ServerStatus};
 
@@ -117,6 +118,7 @@ pub struct StdioClient {
     stderr: Arc<Mutex<Option<(ServerStderr, tokio::task::JoinHandle<()>)>>>,
     /// First response line peeked during startup drain (NDJSON or `Content-Length:`), not yet consumed.
     preread_line: Arc<Mutex<Option<String>>>,
+    tools_changed: Option<ToolsChanged>,
     /// Serialize request/response round-trips.
     ///
     /// MCP over stdio is a single ordered byte stream. Allowing concurrent
@@ -219,6 +221,7 @@ impl StdioClient {
             reader: Arc::new(Mutex::new(None)),
             stderr: Arc::new(Mutex::new(None)),
             preread_line: Arc::new(Mutex::new(None)),
+            tools_changed: None,
             request_lock: Arc::new(Mutex::new(())),
             operation_lock: Arc::new(Mutex::new(())),
             reconnect_lock: Arc::new(Mutex::new(())),
@@ -338,7 +341,8 @@ impl StdioClient {
             serde_json::Value::String(method.to_string()),
         );
         let response_deadline =
-            RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms));
+            RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms))
+                .reporting(self.tools_changed.clone());
         if let Some(mut p) = params {
             response_deadline.request_progress(&mut p);
             request.insert("params".to_string(), p);
@@ -630,6 +634,7 @@ impl StdioClient {
             reader: self.reader.clone(),
             stderr: self.stderr.clone(),
             preread_line: self.preread_line.clone(),
+            tools_changed: self.tools_changed.clone(),
             request_lock: self.request_lock.clone(),
             operation_lock: self.operation_lock.clone(),
             reconnect_lock: self.reconnect_lock.clone(),
@@ -769,6 +774,57 @@ impl McpClient for StdioClient {
             result = self.call_tool_open(tool_name, arguments) => result,
         }
     }
+
+    fn on_tools_changed(&mut self, changed: ToolsChanged) {
+        self.tools_changed = Some(changed);
+    }
+
+    /// Between requests nobody reads stdout. Take the notifications already
+    /// waiting there; anything else is left for the next request.
+    async fn read_notices(&self) {
+        // A request in progress reads them itself.
+        let Ok(_operation) = self.operation_lock.try_lock() else {
+            return;
+        };
+        let (Ok(mut reader), Ok(mut preread)) =
+            (self.reader.try_lock(), self.preread_line.try_lock())
+        else {
+            return;
+        };
+        let Some(reader) = reader.as_mut() else {
+            return;
+        };
+        for _ in 0..MAX_SKIP_LINES {
+            if preread.is_some() {
+                return;
+            }
+            // Only a line that is complete already: one cut short here would be
+            // lost to the request that needs it.
+            match reader.fill_buf().now_or_never() {
+                Some(Ok(waiting)) if waiting.contains(&b'\n') => {}
+                _ => return,
+            }
+            let mut line = String::new();
+            if read_bounded_line(reader, &mut line, MAX_MCP_MESSAGE_BYTES + 2)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(frame) if frame.get("method").is_some() && frame.get("id").is_none() => {
+                    if let Some(changed) = &self.tools_changed {
+                        if is_tools_changed(&frame) {
+                            changed();
+                        }
+                    }
+                }
+                _ if line.trim().is_empty() => {}
+                _ => *preread = Some(line),
+            }
+        }
+    }
+
     async fn finish_turn(&self) -> Result<()> {
         if self.abandoned_generation.load(Ordering::SeqCst) == 0 {
             return Ok(());
