@@ -781,9 +781,10 @@ pub fn install(
     }
 }
 
-/// Refresh a user plugin at its registered location. Inline plugins already
-/// follow the marketplace checkout. External downloads must finish before the
-/// old tree is moved. Never uninstall or change scope on a failed refresh.
+/// Refresh a user plugin, following it when the marketplace has moved it.
+/// Inline plugins already follow the marketplace checkout. External downloads
+/// must finish before the old tree is moved. A failed refresh leaves the old
+/// installation as it was, and never uninstalls or changes scope.
 pub fn refresh_user_plugin(
     dirs: &ProductDirs,
     plugin: &str,
@@ -819,25 +820,57 @@ pub fn refresh_user_plugin(
                 .context("plugin missing from marketplace")?
                 .source
         }
-        None => PluginSource::Inline("./".into()),
+        // Without a manifest the whole checkout is one plugin: not this one,
+        // unless the marketplace says so.
+        None if market.plugins.iter().any(|p| p == plugin) => PluginSource::Inline("./".into()),
+        None => bail!("plugin missing from marketplace"),
     };
-    let expected = match source {
-        PluginSource::Inline(path) => resolve_inline_dir(&path, &base)?,
-        PluginSource::External(ext) if external_matches_marketplace(&ext, &market.source) => base,
+    // Point the record at where the plugin is now, unless somebody else
+    // changed the installation meanwhile.
+    let record = |dir: &str| -> Result<()> {
+        let mut current = load_installed_plugins_file(&state_path)?;
+        let entry = current
+            .plugins
+            .get_mut(&id)
+            .filter(|p| p.installed_at == old.installed_at && p.plugin_dir == old.plugin_dir)
+            .context("installation changed during refresh")?;
+        if entry.plugin_dir != dir {
+            entry.plugin_dir = dir.to_string();
+            save_installed_plugins_file(&state_path, &current)?;
+        }
+        Ok(())
+    };
+    let own_tree = format!("installed/{marketplace}/{plugin}");
+    let in_checkout = |dir: String| -> Result<String> {
+        if !root.join(&dir).is_dir() {
+            bail!("plugin files missing from the marketplace");
+        }
+        record(&dir)?;
+        // It used to have a download of its own; nothing points there now.
+        if old.plugin_dir.starts_with("installed/") {
+            std::fs::remove_dir_all(root.join(&own_tree)).ok();
+        }
+        Ok(dir)
+    };
+    let plugin_dir = match source {
+        PluginSource::Inline(path) => in_checkout(resolve_inline_dir(&path, &base)?)?,
+        PluginSource::External(ext) if external_matches_marketplace(&ext, &market.source) => {
+            in_checkout(base)?
+        }
         PluginSource::External(ext) => {
-            let rel = format!("installed/{marketplace}/{plugin}");
-            let target = root.join(&rel);
+            let target = root.join(&own_tree);
             let parent = target.parent().context("missing plugin parent")?;
             std::fs::create_dir_all(parent)?;
             let stage = tempfile::Builder::new()
                 .prefix(".update-")
                 .tempdir_in(parent)?;
             let next = stage.path().join("new");
-            let new_dir = materialize_external(dirs, &ext, rel.clone(), &next)?;
-            if new_dir != old.plugin_dir
-                || !next.join(Path::new(&new_dir).strip_prefix(&rel)?).is_dir()
+            let new_dir = materialize_external(dirs, &ext, own_tree.clone(), &next)?;
+            if !next
+                .join(Path::new(&new_dir).strip_prefix(&own_tree)?)
+                .is_dir()
             {
-                bail!("plugin location changed or missing; reinstall explicitly");
+                bail!("plugin files missing from the download");
             }
             let current = load_installed_plugins_file(&state_path)?;
             if !current.plugins.get(&id).is_some_and(|p| {
@@ -850,7 +883,13 @@ pub fn refresh_user_plugin(
             if had_old {
                 std::fs::rename(&target, &backup)?;
             }
-            if let Err(error) = std::fs::rename(&next, &target) {
+            let placed = match std::fs::rename(&next, &target) {
+                Ok(()) => record(&new_dir).inspect_err(|_| {
+                    let _ = std::fs::rename(&target, &next);
+                }),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = placed {
                 if had_old && std::fs::rename(&backup, &target).is_err() {
                     let saved = stage.keep();
                     bail!(
@@ -858,19 +897,16 @@ pub fn refresh_user_plugin(
                         saved.display()
                     );
                 }
-                return Err(error.into());
+                return Err(error);
             }
             new_dir
         }
         PluginSource::Unknown(_) => bail!("unsupported plugin source"),
     };
-    if expected != old.plugin_dir || !root.join(&expected).is_dir() {
-        bail!("plugin location changed or missing; reinstall explicitly");
-    }
     Ok(InstalledPluginInfo {
         plugin: plugin.into(),
         marketplace: marketplace.into(),
-        plugin_dir: expected,
+        plugin_dir,
         scope: InstallScope::User,
     })
 }
@@ -1239,6 +1275,59 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.plugin == "loc"));
+    }
+
+    /// The marketplace moves a plugin between its own checkout and a source
+    /// elsewhere: an update follows it, and one that fails changes nothing.
+    #[test]
+    #[serial_test::serial]
+    fn an_update_follows_a_plugin_the_marketplace_moved() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("MARK"), "elsewhere").unwrap();
+        let manifest = |source: serde_json::Value| {
+            serde_json::json!({"name": "mp_move", "plugins": [{"name": "mv", "source": source}]})
+                .to_string()
+        };
+        let mp_repo = make_repo("mp_move", Some(&manifest("./a".into())));
+        add_marketplace(&dirs, &format!("file://{}", mp_repo.display())).unwrap();
+        let root = paths::plugins_root(dirs.user()).unwrap();
+        let checkout = root.join("marketplaces/mp_move");
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(checkout.join(dir)).unwrap();
+            std::fs::write(checkout.join(dir).join("MARK"), dir).unwrap();
+        }
+        install(&dirs, "mv", "mp_move", InstallScope::User).unwrap();
+        let mark = || {
+            let dir = list_installed(&dirs).unwrap().remove(0).plugin_dir;
+            std::fs::read_to_string(root.join(dir).join("MARK")).unwrap()
+        };
+        let own = root.join("installed/mp_move/mv");
+        let local = |path: &Path| serde_json::json!({"source": "local", "path": path});
+        for (source, expected) in [
+            ("./b".into(), "b"),
+            (local(elsewhere.path()), "elsewhere"),
+            ("./a".into(), "a"),
+        ] {
+            std::fs::write(
+                checkout.join(".atomcode-plugin/marketplace.json"),
+                manifest(source),
+            )
+            .unwrap();
+            refresh_user_plugin(&dirs, "mv", "mp_move").unwrap();
+            assert_eq!(mark(), expected);
+            assert_eq!(own.exists(), expected == "elsewhere", "{expected}");
+        }
+        for source in ["./gone".into(), local(Path::new("/no/such/plugin"))] {
+            std::fs::write(
+                checkout.join(".atomcode-plugin/marketplace.json"),
+                manifest(source),
+            )
+            .unwrap();
+            assert!(refresh_user_plugin(&dirs, "mv", "mp_move").is_err());
+            assert_eq!(mark(), "a");
+        }
     }
 
     /// Real-world ascend pattern: the marketplace.json's plugin source URL

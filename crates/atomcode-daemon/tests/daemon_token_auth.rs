@@ -1,7 +1,12 @@
 use std::time::Duration;
 
+/// `ATOMCODE_HOME` is one per process, so these tests take turns. It is never
+/// unset: whatever still runs then would use the developer's real `~/.atomcode`.
+static HOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn chat_requires_token_health_is_public() {
+    let _home = HOME.lock().await;
     let tmp = std::env::temp_dir().join(format!("atomcode_it_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     std::env::set_var("ATOMCODE_HOME", &tmp);
@@ -65,7 +70,6 @@ async fn chat_requires_token_health_is_public() {
     assert!(tf.exists(), "daemon token file must exist");
 
     handle.abort();
-    std::env::remove_var("ATOMCODE_HOME");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -164,6 +168,7 @@ async fn check_capability_management(base: &str) {
 /// whatever origin the page references.
 #[tokio::test]
 async fn every_response_says_not_to_send_the_url_anywhere_else() {
+    let _home = HOME.lock().await;
     let tmp = std::env::temp_dir().join(format!("atomcode_it_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     std::env::set_var("ATOMCODE_HOME", &tmp);
@@ -211,7 +216,6 @@ async fn every_response_says_not_to_send_the_url_anywhere_else() {
     }
 
     handle.abort();
-    std::env::remove_var("ATOMCODE_HOME");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -221,6 +225,7 @@ async fn every_response_says_not_to_send_the_url_anywhere_else() {
 /// app that can reach the port must not read what the person's sessions said.
 #[tokio::test]
 async fn health_turn_summaries_require_the_callers_token() {
+    let _home = HOME.lock().await;
     let tmp = std::env::temp_dir().join(format!("atomcode_health_turns_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     std::env::set_var("ATOMCODE_HOME", &tmp);
@@ -301,6 +306,5 @@ async fn health_turn_summaries_require_the_callers_token() {
 
     atomcode_daemon::turn_outcome::reset();
     handle.abort();
-    std::env::remove_var("ATOMCODE_HOME");
     let _ = std::fs::remove_dir_all(&tmp);
 }

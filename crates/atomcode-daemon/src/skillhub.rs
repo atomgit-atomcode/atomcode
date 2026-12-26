@@ -192,7 +192,11 @@ pub(crate) async fn apply(State(state): State<AppState>, Json(action): Json<Acti
         let result = tokio::task::spawn_blocking(move || run(&dirs, action)).await;
         match result {
             Ok(Ok(())) => Ok(super::mcp_reload().await),
-            _ => Err(failure(message)),
+            Ok(Err(error)) => {
+                tracing::warn!("SkillHub change failed: {error:#}");
+                Err(failure(message))
+            }
+            Err(_) => Err(failure(message)),
         }
     })
     .await
