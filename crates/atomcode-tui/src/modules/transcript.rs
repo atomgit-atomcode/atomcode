@@ -679,6 +679,15 @@ impl Producer for Transcript {
                 // said the same way. Older retries without structured counters
                 // keep their raw text in details without inventing retry numbers.
                 let raw_detail = detail.clone();
+                // Already a finished sentence about what happens next, not an
+                // error to sum up.
+                if matches!(notice, atomcode_harness::session::NoticeKind::ProviderRetry)
+                    && retry.is_none()
+                    && crate::provider_notice::continues_by_itself(detail)
+                {
+                    out.emit(at, Arc::new(NoticeBlock { detail: raw_detail }));
+                    return;
+                }
                 let detail = match (notice, retry) {
                     (atomcode_harness::session::NoticeKind::RateLimited, _) => {
                         rate_limit_wait(detail).unwrap_or_else(|| detail.clone())

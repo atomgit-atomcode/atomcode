@@ -102,8 +102,7 @@ fn headless_completion_exit_code(
         atomcode_coding::TurnCompletion::SnapshotUnavailable { .. } => current.max(1),
         atomcode_coding::TurnCompletion::Completed { reason, .. } => match reason {
             atomcode_kernel::event::StopReason::Cancelled => 130,
-            atomcode_kernel::event::StopReason::Stopped
-            | atomcode_kernel::event::StopReason::RateLimited => current,
+            atomcode_kernel::event::StopReason::Stopped => current,
             _ => current.max(1),
         },
     }
@@ -6959,6 +6958,19 @@ mod tests {
             headless_completion_notify_reason(&completion),
             atomcode_capabilities::notify::NotifyStopReason::Error
         );
+    }
+
+    #[test]
+    fn a_turn_paused_by_a_rate_limit_is_a_headless_failure() {
+        let completion = atomcode_coding::TurnCompletion::Completed {
+            turn_id: 1,
+            reason: atomcode_kernel::event::StopReason::RateLimited,
+            snapshot: std::sync::Arc::new(atomcode_kernel::message::SessionSnapshot::new(
+                Vec::new(),
+            )),
+            stats: Default::default(),
+        };
+        assert_eq!(headless_completion_exit_code(&completion, 0), 1);
     }
 
     #[test]

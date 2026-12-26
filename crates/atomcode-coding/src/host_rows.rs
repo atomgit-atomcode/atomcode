@@ -2312,7 +2312,7 @@ struct RateLimitCoding {
 }
 
 impl RateLimitCoding {
-    fn notice(&self, detail: String) {
+    fn waiting(&self, attempt: u32, secs: u64) {
         let scoped = atomcode_harness::agent::scoped(&self.ctx);
         if let Some(log) = scoped.service::<SessionSvc>() {
             atomcode_harness::session::commit(
@@ -2321,8 +2321,12 @@ impl RateLimitCoding {
                 SessionEvent::Notice {
                     turn: log.current_turn(),
                     notice: atomcode_harness::session::NoticeKind::RateLimited,
-                    detail,
-                    retry: None,
+                    detail: format!("rate limited; retrying in {secs}s"),
+                    retry: Some(atomcode_harness::session::RetryAttempt {
+                        attempt,
+                        max_attempts: MAX_RATE_LIMIT_WAITS,
+                        backoff_secs: secs,
+                    }),
                 },
             );
         }
@@ -2404,7 +2408,7 @@ impl Waterfall<AgentRequest> for RateLimitCoding {
                         });
                     }
                     if !(quiet_first && waits == 1) {
-                        self.notice(format!("rate limited; retrying in {secs}s"));
+                        self.waiting(waits, secs);
                     }
                     // The loop races this request against the stop button, so a
                     // cancel drops the sleep with it.

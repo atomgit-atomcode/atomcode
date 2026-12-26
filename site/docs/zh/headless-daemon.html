@@ -122,7 +122,7 @@ atomcode -p "解释这段代码" --provider local --model qwen2.5:14b</code></pr
       <h3>退出码</h3>
       <ul>
         <li><code>0</code> —— 正常结束</li>
-        <li>非 0 —— 出现错误。错误信息写到 stderr,具体含义参见 <code>-v</code> 日志</li>
+        <li>非 0 —— 出现错误,或因限流、额度用完而没有完成。错误信息写到 stderr,具体含义参见 <code>-v</code> 日志</li>
       </ul>
 
       <div class="callout callout-warn">

@@ -100,6 +100,34 @@ pub(crate) fn advises_context_full(text: &str) -> bool {
         .any(|locale| text.starts_with(&*t_with(locale, Msg::ContextFull)))
 }
 
+/// Whether `detail` is the harness saying that it goes on by itself: continuing
+/// a broken reply, or resending after a reasoning loop. In whichever language it
+/// was written.
+pub(crate) fn continues_by_itself(detail: &str) -> bool {
+    use atomcode_i18n::product::{t_with, Locale, Msg};
+    detail == atomcode_kernel::reasoning_loop::RETRY_NOTICE
+        || [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
+            let said = t_with(
+                locale,
+                Msg::StreamRecoveryRetry {
+                    attempt: 1,
+                    max_recoveries: 1,
+                    delay_secs: 1,
+                },
+            );
+            said.split('1')
+                .next()
+                .is_some_and(|lead| detail.starts_with(lead))
+        })
+}
+
+/// The wait the service asked for and automatic retries would not sit out, as
+/// `llm-retry` appends it.
+fn asked_to_wait(error: &str) -> Option<u64> {
+    let (_, wait) = error.trim_end().rsplit_once("(Retry-After: ")?;
+    wait.strip_suffix("s)")?.parse().ok()
+}
+
 pub(crate) fn reason(error: &str) -> String {
     if context_full(error) {
         return t(Msg::ContextFull).into_owned();
@@ -130,7 +158,9 @@ pub(crate) fn reason(error: &str) -> String {
         None if model_proxy_failed(error) => Msg::ProviderModelProxyFailed,
         None if lower.contains("without sending tls close_notify") => Msg::ProviderTlsInterrupted,
         // i18n-exempt: protocol marker, classified not shown
-        None if error.contains("等待模型服务响应头") => Msg::ProviderResponseTimeout,
+        None if error.contains("等待模型服务响应头") || lower.contains("stream idle timeout") => {
+            Msg::ProviderResponseTimeout
+        }
         // i18n-exempt: protocol marker, classified not shown
         None if lower.contains("connection timed out") || error.contains("等待首字节超过") => {
             Msg::ProviderConnectionTimeout
@@ -199,6 +229,10 @@ pub(crate) fn advice(error: &str) -> String {
     if lower.contains("no fallback model group found") {
         text.push(' ');
         text.push_str(&t(Msg::ProviderNoFallback));
+    }
+    if let Some(secs) = asked_to_wait(error) {
+        text.push(' ');
+        text.push_str(&t(Msg::ProviderRetryAfter { secs }));
     }
     text
 }
@@ -328,6 +362,34 @@ mod tests {
         assert!(plain(block.summary_lines(&RenderCtx::bare(100)))
             .contains(&*t(Msg::ProviderContinueReply)));
         assert_eq!(block.detail, partial);
+    }
+
+    #[test]
+    fn a_continuing_reply_is_not_summed_up_as_a_failure() {
+        use atomcode_i18n::product::{t_with, Locale, Msg as ProductMsg};
+        for locale in [Locale::En, Locale::ZhCn] {
+            let said = t_with(
+                locale,
+                ProductMsg::StreamRecoveryRetry {
+                    attempt: 2,
+                    max_recoveries: 3,
+                    delay_secs: 4,
+                },
+            );
+            assert!(continues_by_itself(&said), "{said}");
+        }
+        assert!(!continues_by_itself("HTTP 503: down"));
+    }
+
+    #[test]
+    fn the_wait_a_service_asked_for_and_its_silence_are_said() {
+        let shown = advice("HTTP 503: busy (Retry-After: 90s)");
+        assert!(shown.contains("90"), "{shown}");
+        assert!(!advice("HTTP 503: busy").contains("90"));
+        assert_eq!(
+            reason("stream idle timeout (first_content): no content for 600000ms"),
+            t(Msg::ProviderResponseTimeout)
+        );
     }
 
     #[test]

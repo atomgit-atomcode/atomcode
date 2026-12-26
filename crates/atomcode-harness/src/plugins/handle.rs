@@ -415,7 +415,7 @@ impl Projector {
                     crate::session::NoticeKind::RateLimited => AgentEvent::RateLimited {
                         reset_at_display: detail.clone(),
                         reset_label: detail.clone(),
-                        secs_until_reset: None,
+                        secs_until_reset: retry.as_ref().map(|retry| retry.backoff_secs),
                         auto_resuming: true,
                         server_message: Some(detail.clone()),
                     },

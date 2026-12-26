@@ -855,6 +855,10 @@ async fn a_bare_400_that_never_clears_still_ends_the_turn() {
         "resending and compacting are both bounded: {} attempts",
         run.attempts
     );
+    // Nowhere near the window: not reported as a full context.
+    let error = run.error.unwrap_or_default();
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(!error.contains("/compact"), "{error}");
 }
 
 #[tokio::test]
@@ -3057,7 +3061,9 @@ async fn mixed_failures_share_six_attempts_and_keep_partial_progress() {
         .into_iter()
         .filter_map(|e| match e.event {
             SessionEvent::Notice {
-                retry: Some(retry), ..
+                notice: atomcode_harness::session::NoticeKind::ProviderRetry,
+                retry: Some(retry),
+                ..
             } => Some((retry.attempt, retry.max_attempts)),
             _ => None,
         })

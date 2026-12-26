@@ -2442,7 +2442,8 @@ impl Host {
                 // nothing, so the silence keeps counting and the live row's
                 // `Esc 停止` stays up across it.
                 let mut m = self.moment.write().expect("moment poisoned");
-                m.provider_retry_started = Some(m.now);
+                let now = m.now;
+                m.provider_retry_started.get_or_insert(now);
             }
             // The newest wins, which is the whole rule the fact carries. The window
             // title takes any name; the composer pill reads `user_set` to show only
@@ -2486,6 +2487,7 @@ impl Host {
             | SessionEvent::Answered { .. }
             | SessionEvent::Compacted { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
+                m.provider_retry_started = None;
                 if m.turn_started.is_some() {
                     m.quiet_since = Some(m.now);
                 }
@@ -17297,6 +17299,27 @@ mod tests {
             h.moment.read().unwrap().provider_retry_started,
             Some(crate::moment::Timestamp::millis(1000))
         );
+        // A later retry does not restart the clock; output ends it.
+        let retry = SessionEvent::Notice {
+            turn: 1,
+            notice: NoticeKind::ProviderRetry,
+            detail: "timeout".into(),
+            retry: None,
+        };
+        h.moment.write().unwrap().now = crate::moment::Timestamp::millis(9000);
+        h.absorb(&retry);
+        assert_eq!(
+            h.moment.read().unwrap().provider_retry_started,
+            Some(crate::moment::Timestamp::millis(1000))
+        );
+        h.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "hi".into(),
+            reasoning: false,
+        });
+        assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
+        h.absorb(&retry);
         h.absorb(&SessionEvent::TurnStart { turn: 2 });
         assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
     }

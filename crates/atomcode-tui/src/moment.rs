@@ -637,7 +637,8 @@ pub struct Moment {
     /// minutes long and a stalled stream is recovered from silently, so without
     /// this the screen has nothing to distinguish the two.
     pub quiet_since: Option<Timestamp>,
-    /// UI clock reading when the latest provider retry was announced.
+    /// UI clock reading when the retries in progress began: the first one
+    /// announced since the turn last showed a sign of life.
     pub provider_retry_started: Option<Timestamp>,
     /// The lead session's working directory.
     pub cwd: String,

@@ -200,7 +200,7 @@ impl Waterfall<AgentRequest> for RateLimit {
                         });
                     }
                     waits += 1;
-                    notice(
+                    notice_with(
                         &self.ctx,
                         NoticeKind::RateLimited,
                         format!(
@@ -208,6 +208,11 @@ impl Waterfall<AgentRequest> for RateLimit {
                             wait.as_secs(),
                             self.max_waits
                         ),
+                        Some(crate::session::RetryAttempt {
+                            attempt: waits,
+                            max_attempts: self.max_waits,
+                            backoff_secs: wait.as_secs(),
+                        }),
                     );
                     tokio::time::sleep(wait).await;
                 }
@@ -535,6 +540,14 @@ impl OverflowLadder {
             .map_or(Sized::Estimated(estimated), Sized::Measured)
     }
 
+    /// Whether `req` is large enough for an unexplained refusal to be about its
+    /// size. Half, because the configured window may be more than the service
+    /// really has.
+    fn plausibly_full(&self, req: &ModelRequest, window: u32) -> bool {
+        let limit = atomcode_kernel::agent::effective_input_limit(window, self.output_reserve(req));
+        window == 0 || self.projected(&req.messages).saturating_mul(2) >= u64::from(limit)
+    }
+
     /// Whether `req` is past what the model can take beside its completion.
     /// The estimate's margin covers what was estimated: all of a whole
     /// estimate ([`effective_input_limit`]), only the part appended since a
@@ -661,6 +674,9 @@ impl Waterfall<AgentRequest> for OverflowLadder {
         }
 
         let mut attempt = 0;
+        // Whether a bare 400 may be blamed on the window, judged on the request
+        // as it was first refused, before anything was folded.
+        let mut plausibly_full = None;
         loop {
             let through = self.position();
             match next.run(req).await {
@@ -674,7 +690,10 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                     if error.context_overflow
                         || (error.is_empty_bad_request() && req.empty_bad_requests > 0) =>
                 {
-                    if !error.context_overflow {
+                    let bare = !error.context_overflow;
+                    let blame_window = !bare
+                        || *plausibly_full.get_or_insert_with(|| self.plausibly_full(req, window));
+                    if bare {
                         tracing::info!(
                             turn = req.turn,
                             round = req.round,
@@ -703,6 +722,13 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                         )
                         .await
                     {
+                        // Nothing left to fold, and the request was far from
+                        // the window: the refusal stands as the service gave
+                        // it, not as a full context.
+                        if !blame_window {
+                            error.context_overflow = false;
+                            return Err(error);
+                        }
                         return Err(RequestError {
                             message: format!("{} ({why})", error.message),
                             ..error
@@ -1054,7 +1080,14 @@ impl Waterfall<AgentRequest> for StreamRecovery {
                         tool_dispatch = ?error.tool_dispatch,
                         "stream continuation stopped"
                     );
-                    error.message = format!("{}\n{}", t(why), error.message);
+                    // An attempt that showed nothing is still resent whole by
+                    // `llm-retry`; "nothing was attempted" would be untrue.
+                    if !(matches!(why, Msg::StreamRecoveryNoProgress)
+                        && error.retryable
+                        && error.partial.is_none())
+                    {
+                        error.message = format!("{}\n{}", t(why), error.message);
+                    }
                 }
                 return Err(error);
             };

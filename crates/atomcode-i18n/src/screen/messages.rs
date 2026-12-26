@@ -1988,6 +1988,9 @@ pub enum Msg<'a> {
     ProviderErrorDetails,
     ProviderRetryDetailsHint,
     ProviderRetryProlonged,
+    ProviderRetryAfter {
+        secs: u64,
+    },
     TeamPanelEmpty,
     TeamPanelExpanded,
     TeamPanelCollapsed,

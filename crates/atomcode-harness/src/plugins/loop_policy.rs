@@ -459,7 +459,13 @@ impl Waterfall<AgentRequest> for Retry {
                             retry_after_secs = error.retry_after.unwrap().as_secs(),
                             "provider retry stopped: server wait exceeds automatic recovery allowance"
                         );
-                        return Err(error);
+                        // Said the way the server said it; a screen reads it
+                        // back to tell the person when to try again.
+                        let secs = error.retry_after.unwrap().as_secs();
+                        return Err(RequestError {
+                            message: format!("{} (Retry-After: {secs}s)", error.message),
+                            ..error
+                        });
                     }
                     let baseline = retry_backoff(attempt, self.base, self.cap, error.retry_after);
                     // RandomState supplies process-seeded randomness without a new

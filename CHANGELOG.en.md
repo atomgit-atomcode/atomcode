@@ -82,6 +82,10 @@ For whoever edits this file; this block is never shown.
 - **A failed context summary is no longer waited for again and again**: when the summary times out, is rate limited or the service is down, it is not resent in another form, nor retried before every request of the same turn; a timeout is waited out once. It is tried again after 5 minutes or on the next turn, and `/compact` by hand always tries.
 - **Long tasks on small-window models no longer stop early**: with a small context window (such as 48K), earlier content is summarized and the task goes on instead of failing; when it truly cannot fit, the message says the context is full rather than pointing at the service provider.
 - **Compaction notices follow the interface language**: automatic compaction and failed summaries no longer mix Chinese and English.
+- **A model service that never answers is given up on sooner**: when a service accepted a request and then sent nothing, it used to be retried for up to about an hour; now the request stops after about 20 minutes in total and says why. Long replies that are still coming are not affected.
+- **Automatic retries are visible**: when the model service keeps failing and retries have gone on for 10 seconds, the terminal says that the service is unstable and is being retried, instead of only "waiting for the model".
+- **`-p` exits non-zero when a rate limit stops it**: a task left unfinished by a rate limit or a used-up quota used to exit with 0, which scripts took for success; it now exits with 1. The real number of seconds is shown while a rate limit is waited out. Scripts that relied on the old exit code need adjusting.
+- **More accurate model request errors**: an empty 400 from the service is no longer reported as a full context when the conversation is far from the limit; a reply that is being continued after a dropped connection is no longer shown as a failed request; when the service asks for a wait, its length is shown.
 
 ## v5.3.1 (2026-12-24)
 

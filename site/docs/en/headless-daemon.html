@@ -122,7 +122,7 @@ atomcode -p "explain this code" --provider local --model qwen2.5:14b</code></pre
       <h3>Exit codes</h3>
       <ul>
         <li><code>0</code> — normal completion</li>
-        <li>Non-zero — an error occurred. The error message goes to stderr; details are in the <code>-v</code> log</li>
+        <li>Non-zero — an error occurred, or a rate limit or used-up quota stopped the task. The error message goes to stderr; details are in the <code>-v</code> log</li>
       </ul>
 
       <div class="callout callout-warn">

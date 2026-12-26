@@ -414,6 +414,7 @@ async fn stream_once(
 ) -> Result<ModelResponse, RequestError> {
     use atomcode_kernel::reasoning_loop::{REASONING_LOOP_CODE, RETRY_NOTICE, STOP_NOTICE};
     loop {
+        let started = tokio::time::Instant::now();
         let result = stream_attempt(
             provider,
             ctx,
@@ -429,7 +430,20 @@ async fn stream_once(
         .await;
         let discarded = match result {
             Ok(response) => return Ok(response),
-            Err(StreamAttemptError::Request(error)) => return Err(error),
+            Err(StreamAttemptError::Request(error)) => {
+                // Every reissue waits out the whole first-content deadline
+                // again, so what silence costs is bounded across attempts.
+                let silent = error.code.as_deref() == Some(STREAM_IDLE_CODE)
+                    && error.partial.is_none()
+                    && !error.unexecuted_tool_output;
+                if let Some(budget) = options.request_recovery.as_ref().filter(|_| silent) {
+                    let limit = first_content.map_or(SILENT_WAIT_LIMIT, |first| {
+                        SILENT_WAIT_LIMIT.max(first.saturating_mul(2))
+                    });
+                    budget.record_silent_wait(started.elapsed(), limit);
+                }
+                return Err(error);
+            }
             Err(StreamAttemptError::ReasoningLoop(partial)) => partial,
         };
         // Typed detector output, never a provider-supplied code or a generic
@@ -476,6 +490,10 @@ async fn stream_once(
         tokio::task::yield_now().await;
     }
 }
+
+/// How long one request may go without any content, over all its attempts: two
+/// default first-content deadlines, or two of the configured one when longer.
+const SILENT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// Said when a reply is stopped for repeating itself. The turn ends there: a
 /// background job's completion still starts the next one.
@@ -2029,6 +2047,66 @@ mod content_deadline_tests {
         assert_eq!(response.text, "abcd");
         assert_eq!(began.elapsed(), Duration::from_secs(780));
         assert_eq!(budget.snapshot().attempts, 2);
+    }
+    /// Two whole first-content deadlines are the most a request waits for a
+    /// service that accepts it and then says nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repeated_silence_spends_the_request_allowance() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let attempt = |budget: &atomcode_kernel::provider::RequestRecoveryBudget,
+                       first: u64,
+                       events: Vec<(u64, StreamEvent)>| {
+            let options = ChatOptions {
+                request_recovery: Some(budget.clone()),
+                ..Default::default()
+            };
+            let context = app.context();
+            async move {
+                stream_once(
+                    &TimedProvider(events),
+                    &context,
+                    &SessionLog::new("silent"),
+                    1,
+                    1,
+                    &[],
+                    &[],
+                    options,
+                    Some(Duration::from_secs(300)),
+                    Some(Duration::from_secs(first)),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+        let late = || vec![(7200, StreamEvent::TextDelta("late".into()))];
+        let new =
+            || atomcode_kernel::provider::RequestRecoveryBudget::new(6, Duration::from_secs(300));
+        // The default deadline, then a longer configured one: one resend each.
+        for first in [600, 1800] {
+            let budget = new();
+            attempt(&budget, first, late()).await;
+            budget.reserve_wait(Duration::from_secs(3)).unwrap();
+            attempt(&budget, first, late()).await;
+            assert!(budget.reserve_wait(Duration::from_secs(6)).is_err());
+        }
+        // A short deadline keeps every attempt it had.
+        let budget = new();
+        for _ in 0..5 {
+            attempt(&budget, 30, late()).await;
+            budget.reserve_wait(Duration::from_secs(3)).unwrap();
+        }
+        // A reply that broke off partway is not silence.
+        let budget = new();
+        let broken = vec![
+            (1, StreamEvent::TextDelta("a".into())),
+            (7200, StreamEvent::TextDelta("b".into())),
+        ];
+        attempt(&budget, 600, broken).await;
+        assert_eq!(budget.snapshot().silent_wait, Duration::ZERO);
     }
     fn repeating_reasoning() -> Vec<StreamEvent> {
         (0..100)

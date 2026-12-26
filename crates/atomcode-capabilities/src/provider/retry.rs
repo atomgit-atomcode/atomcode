@@ -365,6 +365,10 @@ pub(crate) fn stream_read_error_message(
         // case is NOT a bare connection drop (we kept output), so it must not be
         // wrapped in the "网络连接中断" framing that fits RetryExhausted.
         let lead = match recovery {
+            // The caller owns the retries and has made none yet.
+            StreamReadRecovery::RetryExhausted { attempts: 0 } => {
+                "网络连接中断:远端关闭或重置了连接。".to_string()
+            }
             StreamReadRecovery::RetryExhausted { attempts } => {
                 format!("网络连接中断:远端关闭或重置了连接,自动重连 {attempts} 次后仍失败,可重试。")
             }

@@ -17,7 +17,11 @@ response headers, not overall model reasoning or response-body streaming.
 - Response-body streaming and inference after headers do not consume the OPEN
   allowance. Existing first-content and idle-progress protections still apply.
 - Exhaustion is terminal; cancellation still drops the active operation. Retry
-  presentation remains quiet, with diagnostics available on demand.
+  presentation remains quiet, with diagnostics available on demand. Update
+  (2026-12-26): once retries have gone on for 10 seconds, the terminal's waiting
+  line says so; an outage otherwise read as a slow model.
+- Silence after the headers has its own cumulative allowance across attempts:
+  20 minutes, or twice the first-content deadline when that is longer.
 
 ## Ownership
 
