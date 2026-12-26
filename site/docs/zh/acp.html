@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>编辑器接入（ACP）</b><em>4 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>编辑器接入（ACP）</b><em>5 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1>编辑器接入（ACP）</h1>
 <p class="lede"><code>atomcode acp</code> 让支持 <a href="https://agentclientprotocol.com">Agent Client Protocol（ACP）</a>的编辑器和工具直接使用 AtomCode，例如 Zed 和 cc-connect。</p>
@@ -113,7 +113,13 @@ type = "acp"
 work_dir = "/path/to/project"
 cmd = "atomcode"
 args = ["acp"]</code></pre>
-<p>聊天平台部分按 cc-connect 自己的文档配置。目前有用户反馈飞书文字对话可用，图片和审批还没有经过验证。</p>
+<p>聊天平台部分按 cc-connect 自己的文档配置。</p>
+<ul>
+<li><strong>图片</strong>：需要使用支持图片输入的模型。cc-connect 会把图片存到项目的 <code>.cc-connect/attachments/</code>，再把路径发给 AtomCode，由模型打开查看。</li>
+<li><strong>审批</strong>：在聊天里回复“允许”或“拒绝”，或点对应的按钮。等待审批时发 <code>/stop</code> 会停止任务，操作不会执行。</li>
+</ul>
+<div class="callout callout-warn"><strong>谨慎使用“允许所有”</strong><p>选择后，cc-connect 会在本次会话里自动批准之后的所有请求，包括 <code>rm -rf</code> 这类删除文件的命令，AtomCode 不会再有机会让你确认。</p></div>
+<p>验证情况：图片和审批用 cc-connect 1.5.5 在本地模拟的聊天平台上测试通过，还没有在真实的飞书环境里测过；飞书文字对话有用户反馈可用。</p>
 
 <h2 id="other">其他客户端</h2>
 <p>客户端需要能启动一个子进程，并通过标准输入输出收发 JSON-RPC 消息。命令填 <code>atomcode</code>，参数填 <code>acp</code>。<code>session/new</code> 必须带上绝对路径的 <code>cwd</code> 和 <code>mcpServers</code>，没有 MCP 服务时传空数组。</p>

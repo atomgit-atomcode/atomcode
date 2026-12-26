@@ -113,7 +113,13 @@ type = "acp"
 work_dir = "/path/to/project"
 cmd = "atomcode"
 args = ["acp"]</code></pre>
-<p>Set up the chat platform by following cc-connect's own documentation. A user has reported that text chat through Feishu works; images and approvals have not been verified.</p>
+<p>Set up the chat platform by following cc-connect's own documentation.</p>
+<ul>
+<li><strong>Images</strong>: use a model that accepts image input. cc-connect saves each image under <code>.cc-connect/attachments/</code> in the project and sends AtomCode its path, which the model then opens.</li>
+<li><strong>Approvals</strong>: reply “allow” or “deny” in the chat, or press the matching button. Sending <code>/stop</code> while an approval is pending stops the task, and the action does not run.</li>
+</ul>
+<div class="callout callout-warn"><strong>Be careful with “allow all”</strong><p>cc-connect then approves every later request in that session by itself, including commands that delete files such as <code>rm -rf</code>. AtomCode gets no further chance to ask you.</p></div>
+<p>What has been checked: images and approvals passed with cc-connect 1.5.5 on a simulated chat platform, not yet on a real Feishu account. A user has reported that text chat through Feishu works.</p>
 
 <h2 id="other">Other clients</h2>
 <p>The client must be able to start a child process and exchange JSON-RPC messages over standard input and output. The command is <code>atomcode</code> and the argument is <code>acp</code>. <code>session/new</code> must include an absolute <code>cwd</code> and <code>mcpServers</code>; pass an empty array if there are no MCP servers.</p>
