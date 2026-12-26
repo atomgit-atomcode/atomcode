@@ -41,7 +41,8 @@ function isConversationStop(row: Binding): boolean {
   return row.id === 'response.stop' && row.code === 'Escape' && !row.modifiers.length && !row.regions.length;
 }
 
-function conversationStopOwner(session: string): MessagePort | undefined {
+/** The plugin that defined its own way to stop this conversation, if one did. */
+export function conversationStopOwner(session: string): MessagePort | undefined {
   let owner: MessagePort | undefined;
   for (const [port, entry] of owners) {
     if (entry.session !== session || !entry.rows.some(isConversationStop)) continue;

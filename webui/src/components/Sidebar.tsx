@@ -1,3 +1,4 @@
+import { sessionLabel } from '../lib/sessionLabel';
 import { SkeletonRows } from './Loading';
 import { showToast } from '../lib/toast';
 import { relayPage } from '../lib/transport';
@@ -342,7 +343,8 @@ export function Sidebar({
     { top?: number; bottom?: number; right: number } | null
   >(null);
   // Session search: a centered modal dialog (same .modal-overlay/.modal-card
-  // family as the rename/delete dialogs), closed through its explicit button.
+  // family as the rename/delete dialogs), closed by its button or Escape: a search
+  // holds nothing to lose, unlike the dialogs `ModalOverlay` protects.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   // Cross-project search results (the sidebar list itself is per-project, so the
@@ -991,7 +993,7 @@ export function Sidebar({
 
   const renderItem = (s: SessionMetaWithProject) => {
     const active = s.id === activeSessionId;
-    const label = s.name || s.id.slice(0, 8);
+    const label = sessionLabel(s, t('mention.unnamedSession'));
     const activity = sessionActivityBadge(s.activity, s.id === runningSessionId, active);
     return (
       <div
@@ -1361,6 +1363,7 @@ export function Sidebar({
                 placeholder={t('sidebar.searchPlaceholder')}
                 value={searchQuery}
                 onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => { if (e.key === 'Escape' && !e.isComposing) setSearchOpen(false); }}
                 autofocus
               />
               <button type="button" class="ghost-btn modal-close" onClick={() => setSearchOpen(false)} aria-label={t('settings.close')}>×</button>
@@ -1411,7 +1414,7 @@ export function Sidebar({
                   <div key={g.key} class="search-date-group">
                     <div class="search-date-label">{friendlyDateLabel(g.key, t)}</div>
                     {g.items.map((s) => {
-                      const label = s.name || s.id.slice(0, 8);
+                      const label = sessionLabel(s, t('mention.unnamedSession'));
                       const dir = shortDir(s.working_dir);
                       return (
                         <button

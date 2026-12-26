@@ -1379,6 +1379,8 @@ export interface LiveGoalProgress {
   control_id?: string;
   active: boolean;
   phase: string;
+  terminal?: 'met' | 'stopped' | 'failed' | 'cancelled' | null;
+  round?: number;
   condition?: string;
   elapsed_secs?: number;
   last_reason: string | null;

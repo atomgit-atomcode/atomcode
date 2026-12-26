@@ -182,6 +182,30 @@ try {
       await input.fill('/goal check the release');
       await input.press('Enter');
       await bar.getByText('check the release', { exact: true }).waitFor();
+
+      // Nobody typed a goal's rounds, so nothing but the running state opens them.
+      const round = { ...running, control_id: 'a5b0c5b2-3f0e-4c3e-9d65-0a4c2f6c8d11', condition: 'check the release', round: 0 };
+      publishGoal(round);
+      publish({ type: 'state', running: true });
+      publish({ type: 'text', content: 'First round' });
+      await page.getByText('First round', { exact: true }).waitFor();
+      publishGoal({ ...round, round: 1, recovery: { kind: 'evaluator', attempt: 0, max_attempts: 3, retry_in_secs: 0 } });
+      publish({ type: 'state', running: true });
+      publish({ type: 'text', content: 'Second round' });
+      await page.getByText('Second round', { exact: true }).waitFor();
+      assert.equal(await page.locator('.goal-recovery-status').count(), 0, 'an ordinary check is no warning');
+      await input.press('Escape');
+      await bar.getByRole('status').filter({ hasText: 'Goal paused' }).waitFor();
+      assert.deepEqual(requests.at(-1), { session_id: second.id, control_id: round.control_id, action: 'pause' }, 'Escape keeps the goal');
+      publishGoal({ ...round, round: 1 });
+      publishGoal({ ...round, round: 1, active: false, phase: 'satisfied', terminal: 'met', last_reason: 'All tests pass' });
+      const met = page.getByText('Goal achieved: All tests pass', { exact: true });
+      await met.waitFor();
+      assert.ok((await met.boundingBox()).y > (await page.getByText('Second round', { exact: true }).boundingBox()).y, 'said after the reply');
+      publish({ type: 'state', running: false });
+      await page.locator('.btn-stop').waitFor({ state: 'detached' });
+      publishGoal({ ...running, condition: 'check the release' });
+      await bar.waitFor();
       await input.fill('/goal clear');
       await input.press('Enter');
       await bar.waitFor({ state: 'hidden' });

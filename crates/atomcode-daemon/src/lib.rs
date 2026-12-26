@@ -5364,6 +5364,19 @@ impl From<atomcode_coding::RuntimeTurnStats> for TurnStatsWire {
     }
 }
 
+/// The turn's number in its session, which is what the transcript, the turn
+/// navigation and `/chat/recap` go by. The runtime's own `turn_id` restarts at 1
+/// with every runtime, and `/chat` opens a runtime per request.
+pub(crate) fn session_turn_id(
+    snapshot: &atomcode_kernel::message::SessionSnapshot,
+    runtime_turn_id: u64,
+) -> u64 {
+    match snapshot.turn_counter {
+        0 => runtime_turn_id,
+        turn => turn,
+    }
+}
+
 pub(crate) fn stop_reason_wire(reason: atomcode_kernel::event::StopReason) -> &'static str {
     use atomcode_kernel::event::StopReason;
 
@@ -5786,6 +5799,14 @@ struct ArtifactDetector {
     artifact_counter: usize,
     /// Current state
     state: ArtifactDetectorState,
+    /// A trailing partial line that may still turn out to be a code fence.
+    /// Models split "```python\n" at any byte, so it is held until the line ends.
+    held: String,
+    /// Whether the next byte starts a line; a fence can only open or close there.
+    at_line_start: bool,
+    /// A closing fence ended its block before its line break arrived; that
+    /// break belongs to the fence, not to the text after it.
+    drop_line_break: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -5805,6 +5826,9 @@ impl ArtifactDetector {
         Self {
             artifact_counter: 0,
             state: ArtifactDetectorState::Normal,
+            held: String::new(),
+            at_line_start: true,
+            drop_line_break: false,
         }
     }
 
@@ -5838,15 +5862,61 @@ impl ArtifactDetector {
 
     /// Process incoming text delta and return events to emit
     fn process(&mut self, text: &str) -> Vec<ChatEvent> {
+        let text = if self.drop_line_break && !text.is_empty() {
+            self.drop_line_break = false;
+            text.strip_prefix('\n').unwrap_or(text)
+        } else {
+            text
+        };
+        let mut ready = std::mem::take(&mut self.held);
+        ready.push_str(text);
+        // A whole marker closes a block at once; only an opening one still has
+        // its language to come.
+        let in_code = matches!(self.state, ArtifactDetectorState::InCodeBlock { .. });
+        let line_start = match ready.rfind('\n') {
+            Some(index) => Some(index + 1),
+            None => self.at_line_start.then_some(0),
+        };
+        if let Some(line_start) = line_start {
+            let partial_line = &ready[line_start..];
+            if Self::may_become_fence(partial_line)
+                && !(in_code && partial_line.trim_start_matches(' ').starts_with("```"))
+            {
+                self.held = ready.split_off(line_start);
+            }
+        }
+        self.process_ready(&ready)
+    }
+
+    /// Whether a line that has not ended yet could still be a code fence.
+    fn may_become_fence(partial_line: &str) -> bool {
+        let marker = partial_line.trim_start_matches(' ');
+        partial_line.len() - marker.len() <= 3
+            && !partial_line.is_empty()
+            && (marker.starts_with("```") || "```".starts_with(marker))
+    }
+
+    /// Release a held partial line: nothing more of it is coming before the
+    /// next event, so it is whatever it looks like now.
+    fn flush(&mut self) -> Vec<ChatEvent> {
+        let held = std::mem::take(&mut self.held);
+        self.process_ready(&held)
+    }
+
+    fn process_ready(&mut self, text: &str) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         let mut remaining = text;
+        let mut at_line_start = self.at_line_start;
+        if !text.is_empty() {
+            self.at_line_start = text.ends_with('\n');
+        }
 
         while !remaining.is_empty() {
             match self.state.clone() {
                 ArtifactDetectorState::Normal => {
                     // Check for code block start
                     if let Some((fence_start, content_start, language)) =
-                        Self::find_code_fence_start(remaining)
+                        Self::find_code_fence_start(remaining, at_line_start)
                     {
                         if fence_start > 0 {
                             events.push(ChatEvent::TextDelta {
@@ -5865,6 +5935,7 @@ impl ArtifactDetector {
 
                         self.state = ArtifactDetectorState::InCodeBlock { id };
                         remaining = &remaining[content_start..];
+                        at_line_start = true;
                     }
                     // Check for SVG block start (standalone <svg> tag)
                     else if self.is_svg_start(remaining) {
@@ -5916,7 +5987,7 @@ impl ArtifactDetector {
                 ArtifactDetectorState::InCodeBlock { id } => {
                     // Check for code block end
                     if let Some((fence_start, after_fence_line)) =
-                        Self::find_code_fence_end(remaining)
+                        Self::find_code_fence_end(remaining, at_line_start)
                     {
                         if fence_start > 0 {
                             events.push(ChatEvent::ArtifactContent {
@@ -5926,7 +5997,10 @@ impl ArtifactDetector {
                         }
                         events.push(ChatEvent::ArtifactEnd { id });
                         self.state = ArtifactDetectorState::Normal;
+                        self.drop_line_break = !remaining[..after_fence_line].ends_with('\n');
                         remaining = &remaining[after_fence_line..];
+                        at_line_start = true;
+                        self.at_line_start |= remaining.is_empty();
                     } else {
                         events.push(ChatEvent::ArtifactContent {
                             id: id.clone(),
@@ -5987,7 +6061,7 @@ impl ArtifactDetector {
         events
     }
 
-    fn find_code_fence_start(text: &str) -> Option<(usize, usize, String)> {
+    fn find_code_fence_start(text: &str, at_line_start: bool) -> Option<(usize, usize, String)> {
         let mut search_start = 0;
         while let Some(relative_marker_start) = text[search_start..].find("```") {
             let marker_start = search_start + relative_marker_start;
@@ -5996,7 +6070,10 @@ impl ArtifactDetector {
                 .map_or(0, |index| index + 1);
             let indentation = &text[line_start..marker_start];
 
-            if indentation.len() <= 3 && indentation.chars().all(|ch| ch == ' ') {
+            if (line_start > 0 || at_line_start)
+                && indentation.len() <= 3
+                && indentation.chars().all(|ch| ch == ' ')
+            {
                 let language_start = marker_start + 3;
                 let line_end = text[language_start..]
                     .find('\n')
@@ -6015,7 +6092,7 @@ impl ArtifactDetector {
         None
     }
 
-    fn find_code_fence_end(text: &str) -> Option<(usize, usize)> {
+    fn find_code_fence_end(text: &str, at_line_start: bool) -> Option<(usize, usize)> {
         let mut search_start = 0;
         while let Some(relative_marker_start) = text[search_start..].find("```") {
             let marker_start = search_start + relative_marker_start;
@@ -6024,7 +6101,10 @@ impl ArtifactDetector {
                 .map_or(0, |index| index + 1);
             let indentation = &text[line_start..marker_start];
 
-            if indentation.len() <= 3 && indentation.chars().all(|ch| ch == ' ') {
+            if (line_start > 0 || at_line_start)
+                && indentation.len() <= 3
+                && indentation.chars().all(|ch| ch == ' ')
+            {
                 let after_marker = marker_start + 3;
                 let line_end = text[after_marker..]
                     .find('\n')
@@ -6284,11 +6364,12 @@ impl ChatRuntimeProjector {
                 }
                 self.tool_call_count = self.tool_call_count.max(stats.tool_call_count);
                 let stats = TurnStatsWire {
-                    turn_id: Some(turn_id),
+                    turn_id: Some(session_turn_id(&snapshot, turn_id)),
                     ..stats.into()
                 };
 
                 let mut events = Vec::new();
+                events.extend(self.artifacts.flush());
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
@@ -6327,6 +6408,7 @@ impl ChatRuntimeProjector {
                     stats.duration,
                 );
                 let mut events = Vec::new();
+                events.extend(self.artifacts.flush());
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
@@ -6372,6 +6454,18 @@ impl ChatRuntimeProjector {
 
         match event {
             Agent::TextDelta(text) => self.artifacts.process(&text),
+            event => {
+                let mut events = self.artifacts.flush();
+                events.extend(self.project_agent_event(event));
+                events
+            }
+        }
+    }
+
+    fn project_agent_event(&mut self, event: atomcode_kernel::event::AgentEvent) -> Vec<ChatEvent> {
+        use atomcode_kernel::event::AgentEvent as Agent;
+
+        match event {
             Agent::Reasoning(content) => vec![ChatEvent::ReasoningDelta { content }],
             Agent::ToolBatchStarted { calls, .. } => {
                 vec![ChatEvent::ToolBatchStarted { calls }]
@@ -14886,6 +14980,56 @@ done
             close_events.as_slice(),
             [ChatEvent::ArtifactEnd { .. }]
         ));
+    }
+
+    /// Text and code as a client puts them back together, however it was cut.
+    fn detected(chunks: &[&str]) -> String {
+        let mut detector = ArtifactDetector::new();
+        let mut events: Vec<_> = chunks.iter().flat_map(|c| detector.process(c)).collect();
+        events.extend(detector.flush());
+        events.extend(detector.finish());
+        events
+            .into_iter()
+            .map(|event| match event {
+                ChatEvent::TextDelta { content } | ChatEvent::ArtifactContent { content, .. } => {
+                    content
+                }
+                ChatEvent::ArtifactStart { language, .. } => {
+                    format!("<{}>", language.unwrap_or_default())
+                }
+                ChatEvent::ArtifactEnd { .. } => "</>".into(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn artifact_detector_reads_a_fence_the_model_split_anywhere() {
+        let whole = "前文 `x`\n```python\nprint(1)\n```\n后文";
+        let expected = "前文 `x`\n<python>print(1)\n</>后文";
+        assert_eq!(detected(&[whole]), expected);
+        for (cut, _) in whole.char_indices() {
+            let (head, tail) = whole.split_at(cut);
+            assert_eq!(detected(&[head, tail]), expected, "cut at {cut}");
+        }
+        let single: Vec<String> = whole.chars().map(String::from).collect();
+        let single: Vec<&str> = single.iter().map(String::as_str).collect();
+        assert_eq!(detected(&single), expected);
+    }
+
+    #[test]
+    fn artifact_detector_keeps_backticks_inside_a_line_as_text() {
+        assert_eq!(detected(&["use ", "```", " here"]), "use ``` here");
+        assert_eq!(detected(&["`", "code", "` ends"]), "`code` ends");
+        assert_eq!(detected(&["  ", "indented"]), "  indented");
+    }
+
+    #[test]
+    fn a_finished_turn_reports_its_number_in_the_session() {
+        let mut snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
+        assert_eq!(session_turn_id(&snapshot, 7), 7);
+        snapshot.turn_counter = 3;
+        assert_eq!(session_turn_id(&snapshot, 1), 3);
     }
 
     #[test]

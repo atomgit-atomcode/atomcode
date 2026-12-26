@@ -1,6 +1,6 @@
 import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
 import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
-import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
+import {connectConversationStop, conversationStopOwner, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
@@ -87,6 +87,8 @@ import { CompactionHistory } from './CompactionHistory';
 import { historyMessages } from '../lib/inlineHistory';
 import { TurnNavRail } from './TurnNavRail';
 import { getSessionTranscript, type TranscriptTurn } from '../api';
+import { goalRoundKey, goalRoundOpening } from '../lib/goalRound';
+import { connectEscapeStop } from '../lib/escapeStop';
 import { deriveTurnNavigation, createTurnNavigationIntent, turnAtReadingSpan } from '../lib/turnNavigation';
 import { ModelSelector } from './ModelSelector';
 import { mayFollowModelDefault, type RuntimeModelIdentity } from '../lib/modelIdentity';
@@ -618,6 +620,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const composingRef = useRef(false);
   const [busy, setBusyState] = useState(false);
   const [goalProgress, setGoalProgress] = useState<LiveGoalProgress | null>(null);
+  const goalRef = useRef<LiveGoalProgress | null>(null);
+  const goalRoundRef = useRef<string | null>(null);
   const [goalSampledAt, setGoalSampledAt] = useState(0);
   const [loopProgress, setLoopProgress] = useState<LiveLoopProgress | null>(null);
   const [loopSampledAt, setLoopSampledAt] = useState(0);
@@ -1158,10 +1162,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const pendingSelfEchoRef = useRef<Array<{ id: string; text: string; dropped?: boolean }>>([]);
   // Artifact (code block) streaming: the daemon's ArtifactDetector strips fenced
   // code blocks from TextDelta and emits them as artifact_start / content / end.
-  // These refs accumulate the language tag and code body for each artifact so
-  // artifact_end can reconstruct the original markdown code block.
-  const artifactLangRef = useRef('');
-  const artifactBufRef = useRef('');
+  // Whether the code so far stops mid-line, so the closing fence needs its own.
+  const artifactLineOpenRef = useRef(false);
   const todoTitlesRef = useRef<TodoTitles>(new Map());
   const pendingTodoCallsRef = useRef<Map<string, { name: string; args: string }>>(new Map());
 
@@ -2272,6 +2274,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       recapAutonomy.current.goal = e.active;
       setGoalSampledAt(Date.now());
       setGoalProgress(e);
+      // The bar leaves with the goal, so say how it ended. A cancel was asked for here.
+      if (goalRef.current?.active && !e.active && e.terminal && e.terminal !== 'cancelled') {
+        pushNoticeToLastAssistant(t(e.terminal === 'met' ? 'goal.met' : 'goal.ended', { reason: e.last_reason || e.condition || '' }));
+      }
+      goalRef.current = e;
       return;
     }
     // snapshot：确立实时会话 id 并把视图切到它（连上即对齐）。
@@ -2298,6 +2305,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setLoading(false);
       setGoalSampledAt(Date.now());
       setGoalProgress(e.goal ?? null);
+      goalRef.current = e.goal ?? null;
+      // The snapshot already holds the round under way, unless it came first.
+      if (e.goal && e.messages.length) goalRoundRef.current = goalRoundKey(e.goal);
       setLoopSampledAt(Date.now());
       setLoopProgress(e.loop_progress ?? null);
       liveSessionIdRef.current = e.session_id || null;
@@ -2577,6 +2587,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           setSessionSwitchNotice(current => current === t('browse.switchBusy') ? null : current);
           setSwitchRetryTarget(null);
         }
+        if (e.running) {
+          // Text still buffered belongs to the round before.
+          streamTextRef.current?.flush();
+          const goal = goalRef.current;
+          const opened = goalRoundRef.current;
+          if (goal?.active && goal.control_id) goalRoundRef.current = goalRoundKey(goal);
+          setMessages(prev => {
+            const opening = goalRoundOpening(goal, opened, prev);
+            if (!opening) return prev;
+            return [...prev,
+              ...(opening.prompt ? [{ role: 'user' as const, parts: [{ kind: 'text' as const, text: opening.prompt }], ts: Date.now() }] : []),
+              { role: 'assistant' as const, parts: [] }];
+          });
+        }
         if (e.running) setTurnStats(null);
         else if (terminal) setTurnStats(completedTurnStats(e.stats, e.stop_reason));
         if (terminal) {
@@ -2590,7 +2614,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // optimistic bubble with no re-run to fill it.
             restorePendingSteers(false);
             setQueued([]);
-            pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
+            pushIncompleteNotice(e.stop_reason, terminal.detail);
           } else {
             // Normal completion: the kernel re-runs any steer that did not fold
             // as the next turn (agent.rs leftover-steer drain), so drop the
@@ -3501,12 +3525,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     });
   }
 
+  /** Why the turn ended early, said once: stopping it is not a failure, and an
+   * error already shown as a warning is completed rather than repeated. */
+  function pushIncompleteNotice(stopReason: string | undefined, detail: string) {
+    const text = stopReason === 'cancelled' ? t('chat.stoppedByUser') : t('chat.incomplete', { msg: detail });
+    const shown = t('chat.warning', { msg: detail });
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last?.role !== 'assistant') return prev;
+      const tail = last.parts[last.parts.length - 1];
+      const kept = tail?.kind === 'notice' && tail.text === shown ? last.parts.slice(0, -1) : last.parts;
+      return [...prev.slice(0, -1), { ...last, parts: [...kept, { kind: 'notice', text }] }];
+    });
+  }
+
   function pushRateLimitedToLastAssistant(text: string) {
     setMessages((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
       if (last.role !== 'assistant') return prev;
-      const parts: MsgPart[] = [...last.parts, { kind: 'rate_limited', text }];
+      // Each retry reports again; the newest one is the state worth showing.
+      const kept = last.parts[last.parts.length - 1]?.kind === 'rate_limited' ? last.parts.slice(0, -1) : last.parts;
+      const parts: MsgPart[] = [...kept, { kind: 'rate_limited', text }];
       return [...prev.slice(0, -1), { ...last, parts }];
     });
   }
@@ -3567,7 +3607,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function handleEvent(event: SSEEvent) {
     // Buffered reply text must land on screen before whatever follows it: tool
     // rows, approval cards, artifacts and terminals all keep their order.
-    if (event.type !== 'text') streamTextRef.current?.flush();
+    if (event.type !== 'text' && event.type !== 'artifact_content') streamTextRef.current?.flush();
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active, event.elapsed_ms, event.utilization);
@@ -3714,7 +3754,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // input was composed under the assumption that this turn succeeded.
           // Never execute it automatically after an incomplete turn.
           returnQueued();
-          pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
+          pushIncompleteNotice(event.stop_reason, terminal.detail);
         }
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
@@ -3815,7 +3855,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const dur = durRaw ? t('chat.rateLimited.remaining', { dur: durRaw }) : '';
         let text: string;
         if (event.auto_resuming) {
-          text = t('chat.rateLimited.waiting', { secs: String(event.secs_until_reset ?? 0) });
+          text = event.secs_until_reset ? t('chat.rateLimited.waiting', { secs: String(event.secs_until_reset) }) : t('chat.rateLimited.retrying');
         } else if (!isCodingPlan) {
           // Generic 429 (external model / no CodingPlan window data): must NOT be
           // dressed up as a CodingPlan quota exhaustion. Surface the provider's OWN
@@ -3835,31 +3875,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // Artifact events: the daemon's ArtifactDetector strips fenced code blocks
       // (and HTML/SVG) from TextDelta and emits them as separate artifact_* events.
       // Without handling these, the code content is silently lost in the WebUI.
-      case 'artifact_start': {
-        artifactLangRef.current = event.language ?? '';
-        artifactBufRef.current = '';
+      // The fences the daemon stripped are put back as the block streams, so a
+      // long file is on screen while it is written and survives a stop halfway.
+      case 'artifact_start':
+        setModelPhase('replying');
+        artifactLineOpenRef.current = false;
+        appendToLastAssistant('\n```' + (event.language ?? '') + '\n');
         break;
-      }
-      case 'artifact_content': {
-        artifactBufRef.current += event.content;
+      case 'artifact_content':
+        if (!event.content) break;
+        artifactLineOpenRef.current = !event.content.endsWith('\n');
+        streamTextRef.current?.push(event.content);
         break;
-      }
-      case 'artifact_end': {
-        const lang = artifactLangRef.current;
-        const code = artifactBufRef.current;
-        artifactLangRef.current = '';
-        artifactBufRef.current = '';
-        // Reconstruct the fenced code block so the Markdown renderer can process it.
-        // The daemon stripped the ``` fences; we put them back here.
-        const fence = '```';
-        const tag = lang ? fence + lang : fence;
-        // The detector's body already ends with the newline before the closing
-        // fence (find_code_fence_end returns line_start), so only add one if it's
-        // missing — otherwise the block renders with a spurious trailing blank line.
-        const body = code.endsWith('\n') ? code : code + '\n';
-        appendToLastAssistant('\n' + tag + '\n' + body + fence + '\n');
+      case 'artifact_end':
+        // The body already ends its own last line, except where the reply was cut.
+        appendToLastAssistant((artifactLineOpenRef.current ? '\n' : '') + '```\n');
         break;
-      }
 
       default:
         // Ignore tool_batch, etc.
@@ -5666,7 +5697,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                   // Keep a compact Stop from moving under the pointer when
                   // :focus-within would otherwise expand the whole toolbar.
                   onPointerDown={(e) => e.preventDefault()}
-                  onClick={handleStop} title={t('chat.stop')} aria-label={t('chat.stop')}>
+                  onClick={handleStop} title={t(goalProgress?.active ? 'chat.stop' : 'chat.stopKey')} aria-label={t('chat.stop')}>
                   <span class="stop-square" />
                 </button>
               </>
@@ -5715,7 +5746,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         <span class="input-cwd-chevron"><ChevronDown /></span>
       </button>
   );
-  const keyboardHint = <span class="input-hint">{t(coarsePointer ? 'chat.kbdHintMobile' : 'chat.kbdHint')}</span>;
+  const keyboardHint = <span class="input-hint">{t(coarsePointer ? 'chat.kbdHintMobile' : (busy && canStop) || canStopCompaction ? 'chat.kbdHintRunning' : 'chat.kbdHint')}</span>;
   const inputSubbar = <div class="input-subbar">{cwdChip}{keyboardHint}</div>;
 
   const cacheHit = turnStats ? turnCacheHit(turnStats) : null;
@@ -5840,6 +5871,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     : modelPhase === 'retrying' ? t('chat.retrying')
     : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
   const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
+  // Stopping drops the goal; one key should not, so Escape pauses it instead.
+  const pausesGoal = Boolean(showGoalBar && goalProgress?.active);
+  const escapeStops = ((busy && canStop) || canStopCompaction || pausesGoal) && !blockingInteraction && !browseSession && !searchOpen;
+  const escapeStopRef = useRef(handleStop);
+  escapeStopRef.current = pausesGoal && goalBarSession && goalControlId ? async () => {
+    try { await postLiveGoalAction(goalBarSession, goalControlId, 'pause'); }
+    catch (error) { pushCommandNotice(t('goal.bar.actionFailed', { message: error instanceof Error ? error.message : String(error) })); }
+  } : handleStop;
+  useEffect(() => {
+    if (!escapeStops) return;
+    // Once is enough: a second press while the stop is under way adds nothing.
+    let stopped = false;
+    return connectEscapeStop(() => {
+      if (stopped || conversationStopOwner(sessionId ?? '')) return;
+      stopped = true;
+      void escapeStopRef.current().finally(() => { stopped = false; });
+    });
+  }, [escapeStops, sessionId, liveTurnRevision]);
   const stopShortcutEligible = sync && busy && !blockingInteraction && !browseSession && !searchOpen && !slashOpen && !atOpen;
   useEffect(() => {
     if (!stopShortcutEligible || !sessionId) return;
@@ -6295,7 +6344,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             sessionId={goalBarSession}
           />
         )}
-        {goalProgress?.recovery && (
+        {/* Attempt 0 is the ordinary check after a round, not something going wrong. */}
+        {goalProgress?.recovery && (goalProgress.recovery.attempt > 0 || goalProgress.recovery.retry_in_secs > 0 || goalProgress.recovery.waiting_for_quota) && (
           <GoalRecoveryStatus recovery={goalProgress.recovery} sampledAt={goalSampledAt} />
         )}
         {loopProgress?.recovery && (

@@ -40,7 +40,7 @@ try {
   assert.equal(await cwd.locator('.btn-primary').count(), 1, 'one main action');
   // A path typed but not gone to is the one that is switched to.
   await path.fill('/work/gateway');
-  await cwd.getByRole('button', { name: 'Switch here' }).click();
+  await cwd.getByRole('button', { name: 'Open this directory' }).click();
   await cwd.getByRole('alert').filter({ hasText: 'Held by the test' }).waitFor();
   assert.deepEqual(posts.pop(), ['cd', '/work/gateway']);
   // Going into a folder afterwards replaces it.

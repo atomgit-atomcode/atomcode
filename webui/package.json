@@ -42,6 +42,7 @@
     "test:quota": "node scripts/quota-e2e.mjs",
     "test:session-info": "node scripts/session-info-e2e.mjs",
     "test:mcp-session": "node scripts/mcp-session-e2e.mjs",
+    "test:escape-stop": "node scripts/escape-stop-e2e.mjs",
     "test:live-goal": "node scripts/live-goal-e2e.mjs"
   },
   "engines": {

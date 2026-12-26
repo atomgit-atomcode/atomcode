@@ -1675,14 +1675,14 @@ impl NativeLiveWireProjector {
                     atomcode_coding::TurnCompletion::Completed {
                         turn_id,
                         reason,
+                        snapshot,
                         stats,
-                        ..
                     } => LiveWireEvent::State {
                         running: false,
                         stop_reason: Some(crate::stop_reason_wire(reason).to_string()),
                         message: None,
                         stats: Some(crate::TurnStatsWire {
-                            turn_id: Some(turn_id),
+                            turn_id: Some(crate::session_turn_id(&snapshot, turn_id)),
                             ..stats.into()
                         }),
                     },

@@ -1,3 +1,4 @@
+import { sessionLabel } from './lib/sessionLabel';
 import type { DshCardAssets, PanelPlacement } from './components/DshToolCard';
 import { DshCardCatalog } from './components/DshCardCatalog';
 // Two-column layout: sidebar + chat, header with cwd breadcrumb + config.
@@ -166,7 +167,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // working_dir can't leak into the wrong project. Tracked alongside `cwd`.
   const [projectHash, setProjectHash] = useState(initialProject?.project_hash ?? '');
   const [pending, setPending] = useState<any | null>(null);
-  const [showCwd, setShowCwd] = useState(false);
+  const [showCwd, setShowCwd] = useState<'switch' | 'add' | false>(false);
   // Skills and MCP are pages of the main column. The chat stays mounted behind.
   const [page, setPage] = useState<'automation' | 'skills' | 'mcp' | null>(null);
   const closePage = useCallback(() => setPage(null), []);
@@ -332,11 +333,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         setHeaderMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', close, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', close, true);
     };
@@ -825,7 +829,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         page={page}
         onOpenPage={(next) => { setSidebarOpen(false); if (next !== page) leavePage(() => setPage(next)); }}
         mcpCount={mcp.status?.servers?.length ?? 0}
-        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
+        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd('add'); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
       />
       {/* Resize handle: invisible drag strip on the sidebar's right edge.
@@ -897,7 +901,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           <header class={"session-header" + (activeSession.id === sessionId ? " has-info" : "")} ref={headerMenuRef}>
             <button
               class="session-title-btn"
-              title={activeSession.name}
+              title={sessionLabel(activeSession, t('mention.unnamedSession'))}
               onClick={(e) => {
                 if (headerMenuOpen) {
                   setHeaderMenuOpen(false);
@@ -908,7 +912,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
                 setHeaderMenuOpen(true);
               }}
             >
-              <span class="session-title-text">{activeSession.name}</span>
+              <span class="session-title-text">{sessionLabel(activeSession, t('mention.unnamedSession'))}</span>
               <svg
                 class="session-title-chevron"
                 width="11"
@@ -1012,7 +1016,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             restoring={restoring}
             onLiveTurnDone={() => setSessionListVersion((v) => v + 1)}
             onOptimisticSession={handleOptimisticSession}
-            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
+            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd('switch'); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
             onConversationInfo={setConversationInfo}
@@ -1051,6 +1055,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       {showCwd && (
         <CwdPicker
           current={cwd}
+          adding={showCwd === 'add'}
           onPick={handlePickCwd}
           onClose={() => setShowCwd(false)}
         />

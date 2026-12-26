@@ -10,11 +10,13 @@ import { parseBreadcrumb, joinPath } from '../lib/parseBreadcrumb';
 
 interface CwdPickerProps {
   current: string;
+  /** Opened to add a workspace, rather than to move the current conversation. */
+  adding?: boolean;
   onPick: (path: string, sessionId?: string) => void;
   onClose: () => void;
 }
 
-export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
+export function CwdPicker({ current, adding, onPick, onClose }: CwdPickerProps) {
   const t = useT();
   const [inputPath, setInputPath] = useState(current || '~');
   const [browsePath, setBrowsePath] = useState(current || '~');
@@ -131,8 +133,8 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
     <ModalOverlay>
       <div class="modal-card cwd-picker">
         <div class="modal-header">
-          <h3>{t('cwd.title')}</h3>
-          <span class="modal-sub">{t('cwd.affectsSession')}</span>
+          <h3>{t(adding ? 'sidebar.addWorkspace' : 'cwd.title')}</h3>
+          {!adding && <span class="modal-sub">{t('cwd.affectsSession')}</span>}
           <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}><CloseIcon size={16} /></button>
         </div>
 
@@ -243,7 +245,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
             {t('cwd.cancel')}
           </button>
           <button class="btn btn-primary" onClick={handleConfirm} disabled={confirming}>
-            {t('cwd.confirm')}
+            {t(adding ? 'cwd.confirmAdd' : 'cwd.confirm')}
           </button>
         </div>
       </div>
