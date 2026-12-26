@@ -1764,10 +1764,14 @@ fn system_text(messages: &[Message]) -> String {
 
 #[tokio::test]
 #[serial_test::serial(engine)]
-/// `bash_timeout_action = "background"` keeps the command where its end will be
-/// reported, and reports it; the default, and a host that cannot report, stop it.
+/// The default keeps the command where its end will be reported, and reports it;
+/// `bash_timeout_action = "kill"`, and a host that cannot report, stop it.
 async fn a_command_that_outlives_its_timeout_is_kept_only_where_its_end_is_reported() {
     use atomcode_config::config::BashTimeoutAction::{Background, Kill};
+    assert_eq!(
+        atomcode_config::config::BashTimeoutAction::default(),
+        Background
+    );
     for (action, wakeups, kept) in [
         (Background, true, true),
         (Kill, true, false),

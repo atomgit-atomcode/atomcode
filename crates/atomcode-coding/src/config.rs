@@ -625,9 +625,9 @@ pub fn describe_config_file_for(
          `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–{max_reasoning_stop_retries}, default {default_reasoning_stop_retries}; configure via /config), \
          `repeat_stop_rounds` (stop a turn after this many rounds of the very same tool \
          calls; default 6, 0 = never; a round that waited a minute or more is not counted), \
-         `bash_timeout_action` (a command still running at its timeout: `kill`, the default, \
-         stops it; `background` keeps it as a background job whose end is reported, and stops \
-         it after 30 minutes without output; `-p` always stops it) \
+         `bash_timeout_action` (a command still running at its timeout: `background`, the \
+         default, keeps it as a background job whose end is reported, and stops it after 30 \
+         minutes without output; `kill` stops it at the timeout; `-p` always stops it) \
          and `shell_guard_policy`: a shell command that reaches for credentials is asked \
          about (`prompt`, the default), refused and the turn ended (`strict`), or left to \
          the ordinary approval rules (`off`).\n\

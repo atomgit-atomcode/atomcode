@@ -692,9 +692,11 @@ pub(super) fn adopted_receipt(id: &str, secs: u64, tail: &str) -> String {
     let mut text = format!(
         "{}{{\"job_id\":\"{id}\"}} once it has finished; wait for it the way this host's \
          background completion policy says. This is the command you just ran: it was still \
-         running after {secs}s, so it was moved to the background, not stopped. It has not \
-         finished or succeeded yet. Do NOT run it again. Stop it with bash_kill \
-         {{\"job_id\":\"{id}\"}} if it is no longer wanted.",
+         running after {secs}s, so it was moved to the background, not stopped. Reaching the \
+         timeout does not mean it hung: it goes on undisturbed, and has not finished or \
+         succeeded yet. Do NOT run it again. If it is a server or watcher that never ends by \
+         itself, use it and do not wait for it to finish. Stop it with bash_kill \
+         {{\"job_id\":\"{id}\"}} only if it is no longer wanted, or polls show no progress.",
         receipt_head(id)
     );
     if tail.trim().is_empty() {
@@ -2073,7 +2075,10 @@ mod tests {
                 "the model is told only what will happen"
             );
             if let Some(id) = started_job(&result.content) {
-                assert!(result.content.contains("Do NOT run it again"));
+                assert!(
+                    result.content.contains("Do NOT run it again")
+                        && result.content.contains("does not mean it hung")
+                );
                 drop_job(id).await.unwrap();
             }
         }

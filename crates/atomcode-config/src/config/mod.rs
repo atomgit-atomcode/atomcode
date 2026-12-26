@@ -116,11 +116,12 @@ pub struct CodingConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BashTimeoutAction {
-    /// Stop it and report the timeout. Default.
-    #[default]
+    /// Stop it and report the timeout.
     Kill,
     /// Keep it as a background job, where the host reports a job's completion to
     /// the model; elsewhere (`-p`, one-shot requests) it is stopped all the same.
+    /// Default: stopping made models run the same command again from the start.
+    #[default]
     Background,
 }
 
@@ -448,7 +449,7 @@ impl Default for CodingConfig {
             max_rounds: 0,
             shell_guard_policy: ShellGuardPolicy::Prompt,
             repeat_stop_rounds: None,
-            bash_timeout_action: BashTimeoutAction::Kill,
+            bash_timeout_action: BashTimeoutAction::Background,
             max_reasoning_continuations: None,
         }
     }

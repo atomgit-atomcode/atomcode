@@ -102,7 +102,7 @@ const TODO_EAGERNESS: &[&str] = &["auto", "preferred", "always"];
 const THEMES: &[&str] = &["auto", "dark", "light"];
 const LANGUAGES: &[&str] = &["auto", "en", "zh_CN"];
 const SHELL_GUARD_POLICIES: &[&str] = &["prompt", "strict", "off"];
-const BASH_TIMEOUT_ACTIONS: &[&str] = &["kill", "background"];
+const BASH_TIMEOUT_ACTIONS: &[&str] = &["background", "kill"];
 const SUBAGENT_LEVELS: &[&str] = &["off", "read-only", "accept-edits", "auto"];
 const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
 const PROXY_MODES: &[&str] = &["follow_system", "no_proxy", "default_proxy"];
@@ -332,8 +332,8 @@ pub static SETTINGS: &[SettingSpec] = &[
     SettingSpec {
         id: "coding.bash_timeout_action",
         path: &["coding", "bash_timeout_action"],
-        label_en: "When a command times out (kill / keep in background)",
-        label_zh: "命令超时后（kill 停止 / background 转后台）",
+        label_en: "When a command times out (keep in background / kill)",
+        label_zh: "命令超时后（background 转后台 / kill 停止）",
         aliases: &["timeout", "background", "bash", "超时", "后台"],
         kind: SettingKind::Choice(BASH_TIMEOUT_ACTIONS),
         apply: ApplyPolicy::CapabilityReprepare,

@@ -1,6 +1,6 @@
 # `bash` 超时转后台：设计
 
-状态：已实施，默认关闭 · 2026-12-26 · 目标版本：v5.3.2（第 0 步未做，第 5 步真实模型实测待做）
+状态：已实施，默认转后台 · 2026-12-26 · 目标版本：v5.3.2（第 0 步未做；实测结果见第 10 节）
 
 相关：issue #1692、PR #1153（不合入，理由见第 8 节）
 
@@ -56,11 +56,11 @@
 
 ### 4.2 什么时候允许转后台
 
-`BashTool` 默认**不**转（保持今天的行为），由宿主显式打开。同时满足才转：
+`BashTool` 自己默认**不**转，由宿主接上。同时满足才转：
 
 | 条件 | 不满足的例子 |
 |---|---|
-| 配置为 `background`（4.8） | 默认配置 |
+| 配置为 `background`（4.8，默认） | 配置为 `kill` |
 | 宿主会把后台完成通知交给模型（`background_wakeups`） | `-p` 无头模式、`/chat` |
 | `bash_poll` 与 `bash_kill` 都在当前工具表里 | 裁剪过工具的装配 |
 | 没有开启 quality | quality 已明确拒绝 `bash_start`，这里不能成为绕过它的路 |
@@ -79,7 +79,7 @@
 
 ```text
 Started background job bg-7. Collect output with bash_poll {"job_id":"bg-7"} once it has finished; …
-This is the same command, still running after 60s: do not run it again. …
+This is the command you just ran: it was still running after 60s … Reaching the timeout does not mean it hung … Do NOT run it again. …
 Output so far (its end, if long):
 …
 ```
@@ -140,7 +140,7 @@ Background job bg-5 finished while you were working. Collect the result with bas
 
 ```toml
 [coding]
-bash_timeout_action = "kill"   # 默认：超时就杀；"background"：超时转后台
+bash_timeout_action = "background"   # 默认：超时转后台；"kill"：超时就杀
 ```
 
 说明写在 `coding/src/config.rs::describe_config_file` 旁边。不新增「默认等待秒数」：先看第 0 步的数据再决定是否需要。
@@ -196,6 +196,23 @@ bash_timeout_action = "kill"   # 默认：超时就杀；"background"：超时�
 
 ## 9. 已定的取舍
 
-1. **先作为可选项，默认仍是「超时就杀」。** 第 5 步实测确认重跑次数下降后，再改为默认转后台。
+1. **默认转后台。** 原定先作为可选项；第 5 步实测确认重跑次数下降后，在同一版改为默认（见第 10 节）。
 2. **自动转后台的任务连续 30 分钟没有输出就停止。** 这是估的初值，按第 0 步和实测的数据调整。
 3. **模型显式传了 `timeout` 时同样转后台**，与默认值保持同一种行为。
+
+## 10. 实测（2026-12-26）
+
+智速模式、deepseek-v4.1-flash、glm5.3-flash 三个模型，在终端界面里跑约 90 秒的构建、测试、改代码后测试，每种组合 2 遍，提示词不说明命令很慢：
+
+| | `kill` | `background` |
+|---|---|---|
+| 答案正确 | 18/18 | 18/18 |
+| 慢命令启动次数 | 39 | 20 |
+| 被超时停掉 | 18 | 0 |
+| 平均耗时 | 239 秒 | 161 秒 |
+| 平均模型请求数 | 9.1 | 6.9 |
+
+- 没有出现同一命令两份同时跑。有 1 次模型把转后台当成「卡住」而停掉重跑，因此回执补上「到时限不代表卡住」；改后复查 8 次没有再出现。
+- 打印完结果却不退出的命令：`background` 4 次有效，都只启动一次、看到结果后主动停掉；`kill` 3 次有效，都启动两次。另有 5 次因额度用完作废。
+- 真的卡死的命令：模型可能直接结束回答去等通知，此时靠 4.6 的 30 分钟规则收尾。这条规则只有单元测试，没有用真实模型等满过。
+- 未覆盖：Windows、macOS，以及几分钟以上的真实项目构建。
