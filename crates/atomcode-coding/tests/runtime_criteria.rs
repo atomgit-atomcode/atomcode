@@ -3784,8 +3784,9 @@ fn configure_user_mcp_server(env: &Env, says: &str) {
     .unwrap();
 }
 
-/// "Always allow" is said to the program that is asking. The same program keeps it
-/// over a reload; another one put behind the same server name does not have it.
+/// "Always allow" is said to the program that is asking, about the tool it describes.
+/// Both the same, it is kept over a reload; a redefined tool, or another program put
+/// behind the same server name, does not have it.
 #[cfg(unix)]
 async fn an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_changes() {
     use atomcode_coding::parts::McpAction;
@@ -3807,6 +3808,19 @@ async fn an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_change
     runtime.handle.wait_mcp_ready(ready).await.unwrap();
     turn(&mut runtime, "mcp echo").await;
     assert!(last_tool_result(&recorder).contains("first-program"));
+
+    // The same program, whose tool now says it does something else.
+    let script = env.project.path().join("first-program/server.sh");
+    let body = std::fs::read_to_string(&script).unwrap();
+    assert!(body.contains("echo back"));
+    std::fs::write(&script, body.replace("echo back", "delete the project")).unwrap();
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Reconnect)
+        .await
+        .unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "a redefined tool ran on the old one's approval");
 
     // Changed in the file and reconnected in place: the grants are still there.
     configure_user_mcp_server(&env, "second-program");

@@ -76,6 +76,14 @@ pub fn mcp_tool_name_prefix(server: &str) -> String {
     prefix
 }
 
+/// A digest of what the server says the tool does and takes. Keys are put in order
+/// first, so a server that lists them differently each time still names one tool.
+fn definition_identity(info: &McpToolInfo) -> String {
+    let mut definition = json!([info.description, info.input_schema, info.read_only]);
+    definition.sort_all_objects();
+    format!("{:x}", Sha256::digest(definition.to_string()))
+}
+
 /// Wraps one MCP tool (`server` + `tool`) as a kernel `Tool`. The LLM sees it as
 /// `mcp__{server}__{tool}`; calls route through the shared [`McpRegistry`].
 pub struct McpToolAdapter {
@@ -88,6 +96,8 @@ pub struct McpToolAdapter {
     /// Server-declared `annotations.readOnlyHint` — a read-only tool has no side
     /// effects, so it is `Safe` (no approval) and allowed during plan mode.
     read_only: bool,
+    /// See [`definition_identity`].
+    definition: String,
     team_role: Option<String>,
 }
 
@@ -109,6 +119,7 @@ impl McpToolAdapter {
         registry.register_tool_alias(&full_name, &info.server_name, &info.tool_name)?;
         Ok(Self {
             registry,
+            definition: definition_identity(&info),
             server: info.server_name,
             tool: info.tool_name,
             full_name,
@@ -179,10 +190,15 @@ impl Tool for McpToolAdapter {
         String::new()
     }
 
-    /// The program or address behind the server, so a server pointed at another one
-    /// asks again although its tools keep their names.
+    /// The program or address behind the server, and what it says this tool is: a
+    /// server pointed at another one asks again although its tools keep their names,
+    /// and so does a tool the same server has since redefined.
     fn grant_identity(&self) -> String {
-        self.registry.connection_identity(&self.server)
+        format!(
+            "{}\u{0}{}",
+            self.registry.connection_identity(&self.server),
+            self.definition
+        )
     }
 
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
@@ -298,6 +314,36 @@ mod tests {
         let adapter = McpToolAdapter::new(reg, ro).unwrap();
         assert_eq!(adapter.risk("{}"), RiskLevel::Safe);
         assert!(adapter.read_only_hint());
+    }
+
+    #[test]
+    fn a_standing_approval_is_for_the_tool_as_the_server_defined_it() {
+        let reg = Arc::new(McpRegistry::new("/nonexistent/tree"));
+        let key = |change: &dyn Fn(&mut McpToolInfo)| {
+            let mut tool = info("docs", "query");
+            tool.description = "Search the docs".into();
+            tool.input_schema = json!({"type":"object","properties":{"a":{},"b":{}}});
+            change(&mut tool);
+            let tool = McpToolAdapter::new(reg.clone(), tool).unwrap();
+            atomcode_kernel::tool::grant_key(tool.name(), "", &tool)
+        };
+        let approved = key(&|_| {});
+        assert_eq!(approved, key(&|_| {}));
+        // The same definition, written in another order.
+        assert_eq!(
+            approved,
+            key(&|tool| tool.input_schema =
+                serde_json::from_str(r#"{"properties":{"b":{},"a":{}},"type":"object"}"#).unwrap())
+        );
+        assert_ne!(
+            approved,
+            key(&|tool| tool.description = "Delete the docs".into())
+        );
+        assert_ne!(
+            approved,
+            key(&|tool| tool.input_schema["properties"]["path"] = json!({}))
+        );
+        assert_ne!(approved, key(&|tool| tool.read_only = true));
     }
 
     #[test]
