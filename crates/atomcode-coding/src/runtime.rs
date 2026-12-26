@@ -14198,7 +14198,7 @@ fn harness_host_state(
         compaction_checkpoint: parts.snapshot_hook(),
         summary_provider: Some(parts.side_provider_slot()),
         compaction_summary_model: config.compact_summary_model.clone(),
-        compaction_config: config.subagent_config.clone(),
+        compaction_summary_providers: config.subagent_model_providers.clone(),
         model: Some(config.model.clone()),
         reasoning_effort: config.chat_options.reasoning_effort,
         // `from_config` is the one constructor that carries the parsed file along;

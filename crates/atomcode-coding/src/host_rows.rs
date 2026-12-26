@@ -2654,9 +2654,11 @@ pub(crate) struct CompactionCodingPlugin {
     /// written with, so the bill lands on a cheap account instead of the
     /// conversation's paid one. `None` keeps the side-provider default.
     pub(crate) summary_model: Option<String>,
-    /// The parsed config file, so `summary_model` (a selection id) resolves
-    /// through the same `resolve_model` boundary as the subagent tiers.
-    pub(crate) config: Option<Arc<atomcode_config::config::Config>>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — signing, product dirs, usage recording and telemetry handled
+    /// once, not re-resolved in the row. `None` when the host built no subagent
+    /// chain.
+    pub(crate) summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2702,12 +2704,12 @@ struct CodingCompaction {
     /// by the next compaction without remounting this row. `None` keeps the
     /// side-provider default.
     summary_model: Option<String>,
-    /// The parsed config file the selection id resolves against.
-    config: Option<Arc<atomcode_config::config::Config>>,
-    /// The tree's `llm-utility` slot, consulted when no explicit summary model
-    /// is configured. Resolved per call, so a patch that swaps the utility model
-    /// applies to the next compaction.
-    ctx: atomcode_plexus::Context,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — the SAME chain the subagent tiers use, so signing, product
+    /// dirs, usage recording and telemetry are handled once, not re-resolved
+    /// here. `None` when the host built no subagent chain (a bare factory
+    /// then stands in, unmetered).
+    summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 
 impl CodingCompaction {
@@ -2730,15 +2732,17 @@ impl CodingCompaction {
             None => (None, None),
         };
         // ADR 0015's next consumer, landed: the drain summary is written by an
-        // explicitly configured cheap model when one is named, then by the
-        // tree's `llm-utility` slot, and only then by the conversation's own
-        // model (the side provider — the pre-existing default). Every rung can
-        // fail into the next, and a summary that fails outright still falls back
-        // to the model-free fold downstream, so no rung here can lose a turn.
-        let summary = self
-            .summary_provider_override()
-            .or_else(|| self.ctx.service::<atomcode_harness::seams::LlmUtilitySvc>())
-            .or(session_summary);
+        // explicitly configured cheap model when one is named, and by the
+        // conversation's own model (the side provider — the pre-existing
+        // default) otherwise. There is deliberately NO `llm-utility` rung:
+        // that slot is frozen at mount, so a `/model` swap left it pointing at
+        // the old account (the summary history would ride to a model the person
+        // no longer uses), and an unset config would silently change the
+        // summary model to whatever the utility slot held. The configured rung
+        // fails into the conversation model, and a summary that fails outright
+        // still falls back to the model-free fold downstream, so no rung here
+        // can lose a turn.
+        let summary = self.summary_provider_override().or(session_summary);
         (
             atomcode_capabilities::compaction::OverflowCompaction::new(stub, summary)
                 .with_auto_token_limit(self.token_limit),
@@ -2746,37 +2750,22 @@ impl CodingCompaction {
         )
     }
 
-    /// Builds the provider `[compaction].summary_model` names, through the same
-    /// `resolve_model` + native-chain path the subagent tiers use. `None` when
-    /// nothing is configured, the file is absent, the id does not resolve, or
-    /// the build fails — each of which lets the next rung stand rather than
+    /// Builds the provider `[compaction].summary_model` names through the SAME
+    /// `SubagentModelProviders` chain the subagent tiers use — so signing, the
+    /// host-injected product dirs, usage recording and telemetry are handled
+    /// once, not re-resolved here (a bare in-row factory would omit the AtomGit
+    /// request signer and read the product dirs from the environment, against
+    /// the "env resolution lives in the host only" rule). `None` when nothing
+    /// is configured, the host built no chain, the id does not resolve, or the
+    /// build fails — each lets the conversation model stand rather than
     /// failing the compaction.
     fn summary_provider_override(&self) -> Option<Arc<dyn atomcode_kernel::provider::LlmProvider>> {
         let id = self.summary_model.as_deref()?.trim();
         if id.is_empty() {
             return None;
         }
-        let config = self.config.as_ref()?;
-        let resolved = config.resolve_model(Some(id)).ok()?;
-        // A minimal base: the summary is a side call, so it carries no persona,
-        // skills, or tool switches — only what `derive_tier_config_from_resolved`
-        // needs to clone and the resolved selection then overrides.
-        let base = crate::config::CodingAgentConfig::new(
-            String::new(),
-            String::new(),
-            String::new(),
-            std::env::temp_dir(),
-            crate::config::product_dirs_from_env(),
-        );
-        let tier = crate::provider_factory::derive_tier_config_from_resolved(&base, &resolved);
-        // The summary is a real provider call, so it builds through the SAME
-        // authenticating factory the runtime host uses (`atomgit_provider_factory`
-        // with the canonical user agent) — a bare `DefaultCodingProviderFactory`
-        // would omit the AtomGit request signer, making a CodingPlan-hosted
-        // `summary_model` silently fail (and NOT fall back, since `build` still
-        // succeeds) on every managed-gateway account.
-        let factory = crate::provider_factory::atomgit_provider_factory(atomcode_auth::ATOMCODE_USER_AGENT);
-        factory.build(&tier, None).ok()
+        let providers = self.summary_providers.as_ref()?;
+        providers.get(id).ok().flatten()
     }
 }
 
@@ -2873,8 +2862,7 @@ impl Plugin for CompactionCodingPlugin {
                 stub_recent_budget: row.stub_recent_budget,
                 provider: self.providers.clone(),
                 summary_model: self.summary_model.clone(),
-                config: self.config.clone(),
-                ctx: ctx.clone(),
+                summary_providers: self.summary_providers.clone(),
             }))
             .map_err(|e| e.to_string())?;
         atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
@@ -4200,8 +4188,7 @@ mod tests {
             stub_recent_budget: Some(100_000),
             provider: std::sync::Arc::new(std::sync::RwLock::new(None)),
             summary_model: None,
-            config: None,
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: None,
         };
         let described =
             <super::CodingCompaction as atomcode_harness::seams::Compaction>::describe(&row);
@@ -4264,8 +4251,7 @@ mod tests {
             stub_recent_budget: Some(1),
             provider: provider.clone(),
             summary_model: None,
-            config: None,
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -4284,8 +4270,7 @@ mod tests {
             stub_recent_budget: None,
             provider,
             summary_model: None,
-            config: None,
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -4448,21 +4433,37 @@ context_window = 128000
         )
     }
 
+    /// The chain the row builds a configured summary model through: a resolver
+    /// that reports the model name the resolved selection carries (`summary-wire`),
+    /// so the winner is pinned by name, not by exclusion. The usage/telemetry
+    /// decoration is the host's (injected before mount), not the row's concern.
+    fn summary_provider_row(model: &'static str) -> Arc<crate::config::SubagentModelProviders> {
+        crate::config::SubagentModelProviders::new(Arc::new(move |selection| {
+            if selection != "cheap/summary" {
+                return Ok(None);
+            }
+            Ok(Some(recorded(model)))
+        }))
+    }
+
     #[test]
-    fn the_configured_summary_model_names_the_summariser_in_the_description() {
+    fn the_configured_summary_model_writes_the_summary_through_the_host_chain() {
         let row = super::CodingCompaction {
             token_limit: None,
             stub_recent_budget: None,
             provider: compaction_provider(recorded("primary"), recorded("session")),
             summary_model: Some("cheap/summary".into()),
-            config: Some(summary_model_row()),
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: Some(summary_provider_row("summary-wire")),
         };
-        let described =
-            <super::CodingCompaction as atomcode_harness::seams::Compaction>::describe(&row);
-        assert!(
-            described.contains("a configured summary model"),
-            "the row must say the summary goes to the configured model: {described}"
+        let (strategy, _) = row.strategy();
+        let written = strategy
+            .summary_provider()
+            .expect("the configured model stands");
+        assert_eq!(
+            written.model_name(),
+            "summary-wire",
+            "the explicit `[compaction].summary_model` names the summariser: got {}",
+            written.model_name()
         );
     }
 
@@ -4472,11 +4473,10 @@ context_window = 128000
             token_limit: None,
             stub_recent_budget: None,
             provider: compaction_provider(recorded("primary"), recorded("session")),
-            // No config file at all: the id cannot resolve, and the side provider
+            // No chain at all: the id cannot resolve, and the side provider
             // must stand rather than the compaction failing.
             summary_model: Some("nope/missing".into()),
-            config: None,
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: None,
         };
         let (strategy, _) = row.strategy();
         let written = strategy
@@ -4490,53 +4490,25 @@ context_window = 128000
     }
 
     #[test]
-    fn the_utility_slot_writes_the_summary_when_no_summary_model_is_configured() {
-        let ctx = atomcode_plexus::Context::root_context();
-        let _utility = ctx
-            .provide::<atomcode_harness::seams::LlmUtilitySvc>(recorded("utility"))
-            .expect("the utility slot fills");
+    fn no_summary_model_configured_keeps_the_conversation_model_even_with_a_chain_present() {
+        // The utility rung is gone: an unset `summary_model` must NOT let any
+        // slot or chain pick the summariser — the conversation model stands,
+        // exactly as before this feature existed.
         let row = super::CodingCompaction {
             token_limit: None,
             stub_recent_budget: None,
             provider: compaction_provider(recorded("primary"), recorded("session")),
             summary_model: None,
-            config: None,
-            ctx,
+            summary_providers: Some(summary_provider_row("summary-wire")),
         };
         let (strategy, _) = row.strategy();
         assert_eq!(
             strategy
                 .summary_provider()
-                .expect("the utility slot stands in")
+                .expect("the side provider stands in")
                 .model_name(),
-            "utility",
-            "ADR 0015: the side-call slot serves the summary before the conversation model"
-        );
-    }
-
-    #[test]
-    fn the_configured_summary_model_outranks_the_utility_slot() {
-        let ctx = atomcode_plexus::Context::root_context();
-        let _utility = ctx
-            .provide::<atomcode_harness::seams::LlmUtilitySvc>(recorded("utility"))
-            .expect("the utility slot fills");
-        let row = super::CodingCompaction {
-            token_limit: None,
-            stub_recent_budget: None,
-            provider: compaction_provider(recorded("primary"), recorded("session")),
-            summary_model: Some("cheap/summary".into()),
-            config: Some(summary_model_row()),
-            ctx,
-        };
-        let (strategy, _) = row.strategy();
-        let written = strategy
-            .summary_provider()
-            .expect("an explicit model outranks the slot");
-        assert_ne!(
-            written.model_name(),
-            "utility",
-            "the explicit `[compaction].summary_model` wins: got {}",
-            written.model_name()
+            "session",
+            "omission keeps the pre-existing default exactly"
         );
     }
 
@@ -4547,8 +4519,7 @@ context_window = 128000
             stub_recent_budget: None,
             provider: compaction_provider(recorded("primary"), recorded("session")),
             summary_model: None,
-            config: None,
-            ctx: atomcode_plexus::Context::root_context(),
+            summary_providers: None,
         };
         let (strategy, _) = row.strategy();
         assert_eq!(

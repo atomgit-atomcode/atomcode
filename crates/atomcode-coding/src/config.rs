@@ -621,7 +621,11 @@ pub fn describe_config_file_for(
          history - \"off\", \"prompt\" (default, says once that the context came back heavy), \
          or \"auto\" (also folds old tool output first, model-free so no summary bill). \
          A resumed session's first request rides the whole stored history at the cold rate; \
-         this is the one moment to say so, or act on it, before that request goes out.\n\
+         this is the one moment to say so, or act on it, before that request goes out. \
+         `summary_model`: optional model-selection id whose account writes the compaction \
+         summaries, so the drain bill lands there instead of the conversation's paid model. \
+         Omit to keep the conversation model; a bad id or build failure falls back to it \
+         rather than losing the summary.\n\
          - `[webui]` `host` (default `127.0.0.1`) and `port` (omit to scan from 13457, `0` for an OS-assigned port, or a nonzero fixed port). Configure via `/config`; changes apply on the next WebUI start. Explicit WebUI command options override the file.\n\
          - `[modes.plan]` and `[modes.build]` optionally bind a `model` selection id and `reasoning_effort` (unset inherits the model profile; `default` uses the API default). Cross-mode transitions apply them for this session without writing `default_model`; `/model` temporarily overrides until the next mode transition. Configure via `/config` or WebUI mode settings.\n\
          - `[permissions]` `automation_approval`: `always` (default, consent for each schedule change) or `inherit` (preauthorize schedule changes only in current Auto mode; does not elevate scheduled task execution). Apply via capability reprepare. `default_mode`: startup mode (`build`, `plan`, `accept-edits`, `auto`); explicit -y overrides it; terminal mode switches are temporary, while the WebUI records its non-Auto selection here. `allow` / `deny`: rules such as `Bash(git *)`, `Read(<path>)` or \
