@@ -384,8 +384,6 @@ interface ChatProps {
   onLanding?: (landing: boolean) => void;
   /** What the session panel shows but only the conversation knows. */
   onConversationInfo?: (info: ConversationInfo) => void;
-  /** The session panel is showing the tasks, so the composer need not. */
-  tasksShownElsewhere?: boolean;
   /** 侧栏「技能」菜单选中的技能：变化时把 `/name ` 插入输入框。 */
   skillInsert?: { name: string; seq: number } | null;
   onOpenPage: (page: 'skills' | 'mcp') => void;
@@ -572,7 +570,7 @@ const SLASH_ICONS: Record<string, typeof ReviewIcon> = {
   undo: UndoIcon, fork: CopyIcon, context: InfoIcon, memory: ChatIcon, skills: SparklesIcon, mcp: PuzzleIcon,
 };
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, tasksShownElsewhere, skillInsert, onOpenPage, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -943,8 +941,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [todoPanelVisible, setTodoPanelVisibleState] = useState(false);
   const todoPanelVisibleRef = useRef(false);
   useEffect(() => {
-    onConversationInfo?.({ sessionId, provider, todoRevision: todoSourceRevision, todos: todoPanelVisible ? todoPreview ?? todoItems : [] });
-  }, [sessionId, provider, todoSourceRevision, todoPanelVisible, todoPreview, todoItems]);
+    onConversationInfo?.({ sessionId, provider, todos: todoPanelVisible ? todoPreview ?? todoItems : [] });
+  }, [sessionId, provider, todoPanelVisible, todoPreview, todoItems]);
   const todoVisibilityCacheRef = useRef<Map<string, boolean>>(new Map());
   const todoItemsRef = useRef<TodoItem[]>([]);
   const todoCacheRef = useRef<Map<string, TodoItem[]>>(new Map());
@@ -2276,7 +2274,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setGoalProgress(e);
       // The bar leaves with the goal, so say how it ended. A cancel was asked for here.
       if (goalRef.current?.active && !e.active && e.terminal && e.terminal !== 'cancelled') {
-        pushNoticeToLastAssistant(t(e.terminal === 'met' ? 'goal.met' : 'goal.ended', { reason: e.last_reason || e.condition || '' }));
+        const text = t(e.terminal === 'met' ? 'goal.met' : 'goal.ended', { reason: e.last_reason || e.condition || '' });
+        // After the reply, or after whatever command notice followed it.
+        setMessages(prev => {
+          const last = prev[prev.length - 1];
+          const part = { kind: 'notice' as const, text };
+          return last?.role === 'assistant'
+            ? [...prev.slice(0, -1), { ...last, parts: [...last.parts, part] }]
+            : [...prev, { role: 'system', parts: [part], ts: Date.now() }];
+        });
       }
       goalRef.current = e;
       return;
@@ -5871,6 +5877,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     : modelPhase === 'retrying' ? t('chat.retrying')
     : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
   const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
+  // Any message takes a paused goal up again; this sends one, leaving the draft alone.
+  const canResumeGoal = !busy && !canStop && !compacting && sendReady && !blockingInteraction && !modeState.pendingMode;
+  function resumeGoal() {
+    if (!canResumeGoal || busyRef.current || !syncRef.current || goalRef.current?.active
+      || goalRef.current?.control_id !== goalControlId || liveSessionIdRef.current !== sessionId) return;
+    void deliver(t('goal.bar.resumePrompt'), []);
+  }
   // Stopping drops the goal; one key should not, so Escape pauses it instead.
   const pausesGoal = Boolean(showGoalBar && goalProgress?.active);
   const escapeStops = ((busy && canStop) || canStopCompaction || pausesGoal) && !blockingInteraction && !browseSession && !searchOpen;
@@ -6340,6 +6353,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             key={`${goalBarSession}:${goalControlId}`}
             goal={goalProgress}
             controlId={goalControlId}
+            onResume={canResumeGoal ? resumeGoal : undefined}
             sampledAt={goalSampledAt}
             sessionId={goalBarSession}
           />
@@ -6354,7 +6368,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         {goalProgress?.phase === 'paused_at_cap' && !goalProgress.recovery && (
           <Notice tone="warning" class="goal-recovery-status">{t('goal.recovery.paused')} {goalProgress.last_reason}</Notice>
         )}
-        {!tasksShownElsewhere && todoPanelVisible && (todoPreview ?? todoItems).length > 0 && (
+        {todoPanelVisible && (todoPreview ?? todoItems).length > 0 && (
           <TodoProgressPanel items={todoPreview ?? todoItems} projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined} sessionId={sessionId ?? undefined} sourceRevision={todoSourceRevision} />
         )}
         <div class="input-wrap">
@@ -6380,6 +6394,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { items: TodoItem[]; projectHash?: string; sessionId?: string; sourceRevision: number }) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
+  const current = items.find((item) => item.status === 'in_progress')?.content;
   const inProgress = items.filter((item) => item.status === 'in_progress').length;
   const pending = items.filter((item) => item.status === 'pending').length;
   const completed = items.filter((item) => item.status === 'completed').length;
@@ -6395,6 +6410,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
         type="button"
         class="todo-progress-head"
         aria-expanded={expanded}
+        // Keep a focused composer from collapsing under the click on narrow screens.
+        onMouseDown={(event) => event.preventDefault()}
         aria-label={expanded ? t('todo.panel.collapse') : t('todo.panel.expand')}
         onClick={() => setExpanded((value) => !value)}
       >
@@ -6402,8 +6419,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
           <circle cx="4" cy="4" r="1.5" stroke="currentColor" stroke-width="1.4" />
           <path d="m3.2 4 0.6.7L5 3.2M8 4h7M3 9h2M8 9h7M3 14h2M8 14h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        <span class="todo-progress-title">{t('todo.panel.title')}</span>
-        <span class="todo-progress-summary">{summary}</span>
+        <span class="todo-progress-title">{t('todo.panel.title')} <small>{completed}/{items.length}</small></span>
+        <span class="todo-progress-summary" title={summary}>{!expanded && current || summary}</span>
         <svg class="todo-progress-chevron" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>

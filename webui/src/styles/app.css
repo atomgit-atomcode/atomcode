@@ -1058,7 +1058,7 @@ body {
   align-items: center;
   gap: 10px;
   width: 100%;
-  min-height: 54px;
+  min-height: 42px;
   padding: 0 16px;
   border: 0;
   color: var(--app-primary-foreground);
@@ -1083,8 +1083,16 @@ body {
 }
 
 .todo-progress-title {
-  font-size: 1rem;
-  font-weight: 650;
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.todo-progress-title small {
+  color: var(--app-tertiary-foreground);
+  font-size: inherit;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .todo-progress-summary {

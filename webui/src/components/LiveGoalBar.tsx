@@ -9,11 +9,13 @@ function duration(seconds: number) {
   return hours ? `${hours}h ${remainder}` : remainder;
 }
 
-export function LiveGoalBar({ goal, sampledAt, sessionId, controlId }: {
+export function LiveGoalBar({ goal, sampledAt, sessionId, controlId, onResume }: {
   goal: LiveGoalProgress;
   controlId: string;
   sampledAt: number;
   sessionId: string;
+  /** Absent while nothing can be sent. */
+  onResume?: () => void;
 }) {
   const t = useT();
   const [now, setNow] = useState(Date.now());
@@ -53,9 +55,9 @@ export function LiveGoalBar({ goal, sampledAt, sessionId, controlId }: {
         {elapsed !== null && <span class="live-goal-elapsed">{duration(elapsed)}</span>}
         {/* Keep a focused composer from collapsing under a mouse click on narrow screens. */}
         <div class="live-goal-actions" aria-busy={pending} onMouseDown={event => event.preventDefault()}>
-          <button type="button" disabled={pending || !goal.active} onClick={() => void act('pause')}>
-            {t('goal.bar.pause')}
-          </button>
+          {goal.active
+            ? <button type="button" disabled={pending} onClick={() => void act('pause')}>{t('goal.bar.pause')}</button>
+            : <button type="button" disabled={pending || !onResume} title={t('goal.bar.resumeHint')} onClick={onResume}>{t('goal.bar.resume')}</button>}
           <button class="live-goal-remove" type="button" disabled={pending} onClick={() => void act('remove')}>
             {t('goal.bar.remove')}
           </button>

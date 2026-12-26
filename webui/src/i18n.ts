@@ -211,8 +211,10 @@ const zh = {
   'goal.bar.running': '目标进行中',
   'goal.bar.paused': '目标已暂停',
   'goal.bar.pause': '暂停',
+  'goal.bar.resume': '继续',
+  'goal.bar.resumePrompt': '继续完成目标',
   'goal.bar.remove': '删除',
-  'goal.bar.resumeHint': '发送消息可继续目标',
+  'goal.bar.resumeHint': '继续目标，直接发消息也可以',
   'goal.bar.actionFailed': '目标操作失败：{message}',
 
   // Header
@@ -1540,8 +1542,10 @@ const en: Record<MsgKey, string> = {
   'goal.bar.running': 'Goal active',
   'goal.bar.paused': 'Goal paused',
   'goal.bar.pause': 'Pause',
+  'goal.bar.resume': 'Resume',
+  'goal.bar.resumePrompt': 'Continue with the goal',
   'goal.bar.remove': 'Delete',
-  'goal.bar.resumeHint': 'Send a message to resume the goal',
+  'goal.bar.resumeHint': 'Resume the goal; sending a message does too',
   'goal.bar.actionFailed': 'Goal action failed: {message}',
 
   'compat.oldBrowser': 'This browser engine is older than this page was built for, so parts of it may look wrong. Chrome / Edge {version} or newer is recommended.',

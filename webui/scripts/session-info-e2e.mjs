@@ -113,7 +113,14 @@ try {
   fixture.emit({ type: 'tool_start', id: 'todo2', name: 'todowrite', arguments: plan });
   fixture.emit({ type: 'tool_result', id: 'todo2', name: 'todowrite', success: true, output: 'ok' });
   await panel.getByText('1/2').waitFor();
-  assert.equal(await page.locator('.todo-progress-panel').count(), 0, 'tasks are shown once');
+  const tasks = page.locator('.todo-progress-panel');
+  await tasks.getByText('跑完整测试').waitFor();
+  assert.equal(await panel.getByText('跑完整测试').count(), 0, 'the list is shown once, above the composer');
+  assert((await box(tasks)).y + (await box(tasks)).height <= (await box(page.locator('.input-box'))).y, 'tasks stay above the composer');
+  await toggle.click();
+  await panel.waitFor({ state: 'detached' });
+  assert(await tasks.isVisible(), 'closing the panel leaves the tasks where they were');
+  await toggle.click();
   await page.reload();
   await panel.waitFor();
   // Opening the workspace takes the room: it steps aside and comes back.

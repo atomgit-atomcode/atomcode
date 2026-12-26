@@ -4,16 +4,13 @@ import { getGitBranch, postCommand, type GitBranchState } from '../api';
 import { useT } from '../settings';
 import { compactTokens, type InfoPlacement } from '../lib/sessionInfo';
 import type { TodoItem } from '../lib/todoState';
-import type { MsgKey } from '../i18n';
 import { ChevronDown, CloseIcon, FolderIcon } from './icons';
-import { TodoGuidanceSources } from './TodoGuidanceSources';
 import './SessionInfo.css';
 
 /** What only the conversation knows about itself. */
 export interface ConversationInfo {
   sessionId: string | null;
   todos: TodoItem[];
-  todoRevision: number;
   provider: string | null;
 }
 
@@ -101,15 +98,10 @@ export function SessionInfo({ sessionId, projectHash, cwd, info, running, teamCo
       <div class="session-info-row" title={cwd}><FolderIcon size={14} /><span class="session-info-path"><bdi>{cwd || '—'}</bdi></span></div>
       {branchName && <div class="session-info-row" title={branchName}><BranchIcon /><span class="session-info-text">{branchName}</span></div>}
     </Section>
-    {todos.length > 0 && <Section title={t('todo.panel.title')} count={`${done}/${todos.length}`}>
-      <ol class="session-info-todos">
-        {todos.map((item, index) => <li key={`${index}-${item.content}`} class={item.status}>
-          <span class="session-info-mark" role="img" aria-label={t(`todo.panel.status.${item.status}` as MsgKey)} />
-          <span>{item.content}</span>
-        </li>)}
-      </ol>
-      {projectHash && <TodoGuidanceSources projectHash={projectHash} sessionId={sessionId} items={todos} revision={mine?.todoRevision ?? 0} />}
-    </Section>}
+    {/* The list itself is above the composer, whatever the width. */}
+    {todos.length > 0 && <div class="session-info-section"><div class="session-info-row session-info-tasks">
+      <span>{t('todo.panel.title')}</span><span class="session-info-count">{done}/{todos.length}</span>
+    </div></div>}
     {teamCount > 0 && <Section title={t('team.title')} count={String(teamCount)}><div ref={onTeamHost} /></Section>}
     <Section title={t('info.context')} count={usage?.used && percent !== null ? `${percent}%` : undefined}>
       {usage?.used ? <>

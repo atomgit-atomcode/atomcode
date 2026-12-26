@@ -67,7 +67,7 @@ const server = createServer(async (req, res) => {
   }
   if (path === '/live/message' || path === '/chat') {
     chatSubmissions.push(path);
-    return json({ accepted: false });
+    return json({ accepted: true });
   }
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
@@ -145,7 +145,7 @@ try {
     assert.equal(await elapsed.textContent(), '1h 1m 35s');
     await page.clock.runFor(2200);
     assert.equal(await elapsed.textContent(), '1h 1m 35s');
-    assert.equal(await pause.isDisabled(), true);
+    assert.deepEqual(await bar.getByRole('button').allTextContents(), ['Resume', 'Delete']);
     assert.deepEqual(requests.at(-1), { session_id: first.id, control_id: goalId, action: 'pause' });
 
     rejectAction = true;
@@ -197,6 +197,15 @@ try {
       await input.press('Escape');
       await bar.getByRole('status').filter({ hasText: 'Goal paused' }).waitFor();
       assert.deepEqual(requests.at(-1), { session_id: second.id, control_id: round.control_id, action: 'pause' }, 'Escape keeps the goal');
+      const resume = bar.getByRole('button', { name: 'Resume', exact: true });
+      assert.equal(await resume.isDisabled(), true, 'the round is still stopping');
+      publish({ type: 'state', running: false, stop_reason: 'cancelled' });
+      await input.fill('Half a thought');
+      await resume.click();
+      await page.waitForFunction(() => document.querySelector('.message-input')?.value === 'Half a thought');
+      assert.deepEqual(chatSubmissions.splice(0), ['/live/message'], 'Resume sends one message');
+      await input.fill('');
+      publish({ type: 'state', running: true });
       publishGoal({ ...round, round: 1 });
       publishGoal({ ...round, round: 1, active: false, phase: 'satisfied', terminal: 'met', last_reason: 'All tests pass' });
       const met = page.getByText('Goal achieved: All tests pass', { exact: true });

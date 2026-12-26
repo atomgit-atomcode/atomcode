@@ -22,16 +22,10 @@
 .session-info-count { color: var(--app-caption-foreground); font-weight: 400; }
 .session-info-row { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 8px; }
 .session-info-row svg { flex: none; color: var(--app-caption-foreground); }
+.session-info-tasks { font-weight: 500; }
 .session-info-text, .session-info-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A long path loses its start: the end is what tells directories apart. */
 .session-info-path { direction: rtl; text-align: left; }
-.session-info-todos { list-style: none; margin: 0; padding: 0; }
-.session-info-todos li { display: flex; gap: 8px; padding: 4px 8px; overflow-wrap: anywhere; }
-.session-info-todos li > span:last-child { min-width: 0; }
-.session-info-todos .completed { color: var(--app-caption-foreground); }
-.session-info-mark { flex: none; width: 12px; height: 12px; margin-top: 3px; box-sizing: border-box; border: 1.5px solid var(--app-border-strong); border-radius: 50%; }
-.completed .session-info-mark { border-color: var(--app-success-foreground); background: var(--app-success-foreground); }
-.in_progress .session-info-mark { border: 1.5px dashed var(--app-brand); }
 .session-info-meter { height: 6px; margin: 4px 8px 6px; border-radius: 999px; background: var(--app-list-active-background); overflow: hidden; }
 .session-info-meter i { display: block; height: 100%; border-radius: inherit; background: var(--app-caption-foreground); }
 .session-info-meter i.is-high { background: var(--app-warning-accent); }

@@ -1020,7 +1020,6 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
             onConversationInfo={setConversationInfo}
-            tasksShownElsewhere={!!infoSession}
             skillInsert={skillInsert}
             onOpenPage={setPage}
             composerInsert={composerInsert}
