@@ -671,6 +671,47 @@ fn bare_name(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
+/// The custom or plugin command a message is, when the person typed one:
+/// `/name args`, or `/plugin:name args`. For a front end that sends what was typed
+/// as a message and keeps no catalog of its own; without this the model gets the
+/// name of the command instead of what it says. `None` is an ordinary message.
+///
+/// Commands only: a skill the model can load for itself. The bare name goes to
+/// whoever holds it in the catalog, so typing it means the same everywhere; the
+/// qualified one also reaches a command whose bare name something else has.
+pub fn typed_command(
+    ctx: &Context,
+    registry: &Arc<SkillRegistry>,
+    text: &str,
+) -> Option<(Arc<dyn crate::commands::CatalogCommand>, String)> {
+    let typed = text.trim().strip_prefix('/')?;
+    let (name, args) = match typed.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (typed, ""),
+    };
+    let run = |skill: Arc<atomcode_capabilities::skills::Skill>| {
+        let command: Arc<dyn crate::commands::CatalogCommand> = Arc::new(RunSkill {
+            skill,
+            name: name.to_string(),
+            command: true,
+            registry: registry.clone(),
+        });
+        (command, args.to_string())
+    };
+    let mut commands = registry.slash_commands();
+    commands.retain(|command| command.user_invocable);
+    if name.contains(':') {
+        return commands.into_iter().find(|c| c.name == name).map(run);
+    }
+    let held = ctx
+        .service::<crate::seams::CommandsSvc>()?
+        .prompt_file(name)?;
+    commands
+        .into_iter()
+        .find(|command| command.source_path == held)
+        .map(run)
+}
+
 /// Whether the catalog already offers this name.
 fn catalog_has(ctx: &Context, name: &str) -> bool {
     ctx.service::<crate::seams::CommandsSvc>()
@@ -766,6 +807,10 @@ impl crate::commands::CatalogCommand for RunSkill {
 
     fn skill_registry(&self) -> Option<&Arc<SkillRegistry>> {
         Some(&self.registry)
+    }
+
+    fn prompt_file(&self) -> Option<&std::path::Path> {
+        Some(&self.skill.source_path)
     }
 }
 

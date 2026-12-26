@@ -2873,6 +2873,11 @@ pub(crate) async fn live_message(
             "provider": provider_name,
             "provider_change_applied": provider_change_applied,
         })),
+        // The runtime's own words, for the person: a command that needs an
+        // argument, a session reference that cannot be read.
+        Err(crate::live_hub::HubError::RuntimeRejected(message)) => {
+            Json(serde_json::json!({ "accepted": false, "error": message }))
+        }
         Err(error) => Json(serde_json::json!({
             "accepted": false,
             "error": format!("live submit rejected: {error:?}"),

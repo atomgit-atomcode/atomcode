@@ -413,18 +413,47 @@ pub(crate) async fn apply(
     if let Some((session, name, action)) = live {
         crate::native_live::mcp_server_action(session, name.clone(), action)
             .await
-            .map_err(|_| {
-                (StatusCode::CONFLICT, Json(json!({
-                    "error":"Could not apply action. Refresh and check the active session. / 操作未完成，请刷新并检查当前会话。"
-                })))
-            })?;
+            .map_err(|error| (StatusCode::CONFLICT, Json(json!({"error":refusal(&error)}))))?;
         return Ok(Json(json!({"runtime_reloaded":true})));
     }
     let cwd = state.project.read().await.working_dir.clone();
     let dirs = atomcode_coding::config::product_dirs_from_env();
+    // A changed or removed server is taken out of every session that connected it,
+    // now: a reload waits for the turn, and until then the old program would go on
+    // answering under a name the page shows as off. What is saved in its place is
+    // off as well, so there is nothing to connect and no reload to do.
+    let replaced = match &op {
+        Change::EditMcp { name, .. } | Change::RemoveMcp { name } => Some(name.clone()),
+        _ => None,
+    };
+    let connected = match &replaced {
+        Some(name) => crate::native_live::sessions_with_user_mcp_server(name).await,
+        None => Vec::new(),
+    };
     change(&dirs, &cwd, op)
         .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error":e.to_string()}))))?;
-    Ok(super::mcp_reload().await)
+    let Some(name) = replaced else {
+        return Ok(super::mcp_reload().await);
+    };
+    let mut everywhere = true;
+    for session in connected {
+        everywhere &= session.retire_mcp_server(name.clone()).await.is_ok();
+    }
+    Ok(Json(json!({"ok":everywhere,"runtime_reloaded":everywhere})))
+}
+
+/// Why a live action was not done, for the page to show. The runtime's own words
+/// stay out of it: they can quote a command, a header or an address.
+fn refusal(error: &crate::live_hub::HubError) -> &'static str {
+    use crate::live_hub::HubError;
+    match error {
+        HubError::ActiveTurn => "A task is running. Try again when it has finished. / 任务正在进行，请等任务结束后再试。",
+        HubError::McpPaused => "MCP is paused in this session. Resume it first. / 本会话已暂停 MCP，请先恢复。",
+        HubError::Unbound | HubError::StaleBinding | HubError::RuntimeGenerationChanged { .. } => {
+            "The session has changed. Refresh and check the active session. / 会话已变化，请刷新并检查当前会话。"
+        }
+        _ => "The server did not start or could not be changed. Its status in the list says why. / 服务没有启动或修改成功，原因见列表中该服务的状态。",
+    }
 }
 
 #[cfg(test)]

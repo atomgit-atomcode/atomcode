@@ -66,6 +66,16 @@ pub fn mcp_tool_full_name(server: &str, tool: &str) -> String {
     format!("{}{}", &readable[..readable.len().min(prefix_len)], suffix)
 }
 
+/// What the name of every tool of `server` starts with, whichever form
+/// [`mcp_tool_full_name`] gave it. Can also match another server whose name goes
+/// on from this one's.
+pub fn mcp_tool_name_prefix(server: &str) -> String {
+    let mut prefix = format!("mcp__{}__", sanitize_name_segment(server));
+    // A long name keeps this many readable characters before its hash.
+    prefix.truncate(MAX_MCP_TOOL_NAME_LEN - "__".len() - 32);
+    prefix
+}
+
 /// Wraps one MCP tool (`server` + `tool`) as a kernel `Tool`. The LLM sees it as
 /// `mcp__{server}__{tool}`; calls route through the shared [`McpRegistry`].
 pub struct McpToolAdapter {
@@ -167,6 +177,12 @@ impl Tool for McpToolAdapter {
     /// the default per-args grant means a differing query re-prompts every time.
     fn always_grant_scope(&self, _args: &str) -> String {
         String::new()
+    }
+
+    /// The program or address behind the server, so a server pointed at another one
+    /// asks again although its tools keep their names.
+    fn grant_identity(&self) -> String {
+        self.registry.connection_identity(&self.server)
     }
 
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
@@ -316,6 +332,24 @@ mod tests {
             adapter.always_grant_scope(r#"{"q":"b"}"#)
         );
         assert_eq!(adapter.always_grant_scope("{}"), "");
+    }
+
+    /// The prefix names every tool of a server, in both forms a name can take.
+    #[test]
+    fn the_name_prefix_covers_plain_and_hashed_names() {
+        let long = "a-server-with-a-very-long-name-that-has-to-be-shortened";
+        for (server, tool) in [
+            ("docs", "query"),
+            ("docs", &"t".repeat(80)),
+            ("文档 server.v2", "读取"),
+            (long, "q"),
+            (long, &"t".repeat(80)),
+        ] {
+            let name = mcp_tool_full_name(server, tool);
+            let prefix = mcp_tool_name_prefix(server);
+            assert!(name.starts_with(&prefix), "{name} / {prefix}");
+        }
+        assert!(!mcp_tool_full_name("docs2", "query").starts_with(&mcp_tool_name_prefix("docs")));
     }
 
     /// The mounted full name must be a valid OpenAI function name, i.e. only

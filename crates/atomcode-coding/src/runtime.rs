@@ -2122,6 +2122,19 @@ async fn apply_mcp_action(
             }
             Ok(McpActionApplied::Reload)
         }
+        McpAction::Retire => {
+            runtime.parts.retire_mcp_server(&server).await;
+            // What an earlier `Disable` held back is gone from the catalog now. Its
+            // switch marks go too, or a server added under this name later would
+            // start with its tools hidden.
+            if let Some(hold) = holds.remove(&server) {
+                let switches = runtime.parts.tool_switches();
+                for name in &hold.held {
+                    switches.turn_on(name, std::slice::from_ref(name));
+                }
+            }
+            Ok(McpActionApplied::InPlace)
+        }
     }
 }
 
@@ -7091,7 +7104,23 @@ fn spawn_runtime_owner_with_optional_agent(
                                 continue;
                             }
                         }
-                        let prepared_command = if let Some((session, name)) = invocation {
+                        // A person's own words, never a peer's report. A front end with
+                        // a catalog of its own runs the command itself and names it
+                        // above; the others (the pages, `-p`, a schedule) send the words.
+                        let typed_command = (invocation.is_none() && from.is_none() && followup_terminal.is_none())
+                            .then(|| resources.as_ref()
+                                .and_then(|runtime| typed_command(runtime, &input.text)))
+                            .flatten();
+                        let typed = typed_command.is_some();
+                        let prepared_command = if let Some((target, command, args)) = typed_command {
+                            match command.prepare_input(&target, &args) {
+                                Ok(prepared) => prepared.map(|prepared| (target, prepared)),
+                                Err(message) => {
+                                    let _ = done.send(Err(RuntimeError::CommandRefused(message)));
+                                    continue;
+                                }
+                            }
+                        } else if let Some((session, name)) = invocation {
                             let prepared = resources.as_ref().and_then(|r| r.harness_app.as_ref())
                                 .ok_or_else(|| "catalog unavailable".to_string())
                                 .and_then(|app| atomcode_harness::plugins::handle::catalog_command(&app.context(), &session, &name)
@@ -7456,9 +7485,23 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some((target, prepared)) = prepared_command {
                             let (mut context, origin) = prepared.context;
                             if let Some(extra) = recovery_context { context.push_str("\n\n"); context.push_str(&extra); }
+                            let forwarded = input.clone();
                             target.send_contextual(input.text, atomcode_harness::agent::MessageOrigin::User,
-                                input.images, driver_receipt, (context, origin));
-                            if let Some(display) = opening_input {
+                                input.images, driver_receipt.clone(), (context, origin));
+                            // Sent as a message, so its sender is told what a message's is.
+                            if typed {
+                                if let Some(display) = opening_input {
+                                    runtime_event_tx.seed_turn_input(generation, display);
+                                }
+                                if let Some(id) = driver_receipt.filter(|_| !internal_display_receipt) {
+                                    runtime_event_tx.receipt_sent(id);
+                                }
+                                if let Some(original) = original_steer_input {
+                                    pending_steer_acknowledgements.push_back(
+                                        PendingSteerAcknowledgement { generation, original, forwarded },
+                                    );
+                                }
+                            } else if let Some(display) = opening_input {
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(display));
                             }
                             kernel_turn_open = true;
@@ -8979,7 +9022,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
-                        if runtime.prepare.mcp_paused && action != crate::parts::McpAction::Disable {
+                        if runtime.prepare.mcp_paused
+                            && !matches!(action, crate::parts::McpAction::Disable | crate::parts::McpAction::Retire)
+                        {
                             let _ = done.send(Err(RuntimeError::ReconfigureFailed("MCP is paused for this session; resume MCP first".into())));
                             continue;
                         }
@@ -14769,6 +14814,28 @@ fn root_agent_in(app: &atomcode_plexus::App) -> Option<Arc<atomcode_harness::age
         .list()
         .into_iter()
         .find(|agent| agent.parent().is_none())
+}
+
+/// The custom or plugin command a typed message is, for the conversation's agent
+/// (see [`atomcode_harness::plugins::capabilities::typed_command`]).
+#[allow(clippy::type_complexity)]
+fn typed_command(
+    runtime: &RuntimeResources,
+    text: &str,
+) -> Option<(
+    Arc<atomcode_harness::agent::Agent>,
+    Arc<dyn atomcode_harness::commands::CatalogCommand>,
+    String,
+)> {
+    if !text.trim_start().starts_with('/') {
+        return None;
+    }
+    let (command, args) = atomcode_harness::plugins::capabilities::typed_command(
+        &runtime.harness_app.as_ref()?.context(),
+        &runtime.parts.skill_registry()?.registry,
+        text,
+    )?;
+    Some((live_root_agent(runtime)?, command, args))
 }
 
 /// Tell the conversation's agent what the person just did (see [`crate::told`]).

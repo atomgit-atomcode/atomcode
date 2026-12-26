@@ -951,6 +951,9 @@ impl atomcode_kernel::tool::Tool for McpInPlanMode {
         // The whole tool, for the session: the chain grants by tool name.
         self.0.name().to_string()
     }
+    fn grant_identity(&self) -> String {
+        self.0.grant_identity()
+    }
     async fn execute(
         &self,
         args: &str,
@@ -1620,37 +1623,52 @@ impl McpPublication {
 
 pub(crate) async fn cancel_mcp_reconnect(publication: &McpPublication, server: &str) {
     let _guard = publication.publish_lock.lock().await;
+    unpublish_mcp_server(publication, server);
+    publication.registry.cancel_reconnect(server).await;
+}
+
+/// Take `server`'s tools off the catalog and close its connection, in that order:
+/// a call made in between finds no tool. `true` when there was anything to take.
+pub(crate) async fn retire_mcp_server(publication: &McpPublication, server: &str) -> bool {
+    let _guard = publication.publish_lock.lock().await;
+    let offered = unpublish_mcp_server(publication, server);
+    let known = publication.registry.retire_server(server).await;
+    offered || known
+}
+
+/// Take one server's tools, and its instructions with them, off the catalog. Under
+/// the publication lock. `true` when any were on it.
+fn unpublish_mcp_server(publication: &McpPublication, server: &str) -> bool {
     let toolbox = publication
         .toolbox_slot
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    {
-        let aliases = publication.registry.tool_aliases_for_server(server);
-        let mut names = publication
-            .tool_names
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        names.retain(|name| {
-            if aliases.contains(name) {
-                if let Some(toolbox) = &toolbox {
-                    toolbox.unregister(name);
-                }
-                false
-            } else {
-                true
+    let aliases = publication.registry.tool_aliases_for_server(server);
+    let mut names = publication
+        .tool_names
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = names.len();
+    names.retain(|name| {
+        if aliases.contains(name) {
+            if let Some(toolbox) = &toolbox {
+                toolbox.unregister(name);
             }
-        });
-        if let Some(prompts) = publication
-            .prompts_slot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            crate::mcp_instructions::project(prompts, &publication.registry, &names);
+            false
+        } else {
+            true
         }
+    });
+    if let Some(prompts) = publication
+        .prompts_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        crate::mcp_instructions::project(prompts, &publication.registry, &names);
     }
-    publication.registry.cancel_reconnect(server).await;
+    names.len() != before
 }
 
 /// What `mcp-telemetry` needs: the second stream of connection events, and the
@@ -1756,6 +1774,8 @@ async fn publish_mcp(
     }
     let adapters: Vec<Arc<dyn atomcode_kernel::tool::Tool>> = infos
         .into_iter()
+        // Listed before the server was changed or removed.
+        .filter(|info| !registry.is_retired(&info.server_name))
         .filter_map(|info| {
             let server = info.server_name.clone();
             match atomcode_capabilities::mcp::McpToolAdapter::new(Arc::clone(registry), info) {

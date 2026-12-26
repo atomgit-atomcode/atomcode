@@ -168,6 +168,8 @@ pub trait PermissionStore: Send + Sync {
     fn is_granted(&self, key: &str) -> bool;
     /// Record an "always" grant for this key.
     fn grant(&self, key: &str);
+    /// Forget every grant whose key starts with `prefix`; those calls ask again.
+    fn revoke(&self, prefix: &str);
 }
 
 /// Default in-memory grant cache — one session's "remember" set.
@@ -197,6 +199,12 @@ impl PermissionStore for InMemoryPermissionStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string());
+    }
+    fn revoke(&self, prefix: &str) {
+        self.granted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key| !key.starts_with(prefix));
     }
 }
 
@@ -268,10 +276,10 @@ impl ApprovalMiddleware {
     /// edit this session (v1 parity), while `bash` keeps the default per-command
     /// scope so approving one destructive command never blanket-approves others.
     fn grant_key(call: &ToolCall, tool: &dyn Tool) -> String {
-        format!(
-            "{}::{}",
-            call.name,
-            tool.always_grant_scope(&call.arguments)
+        atomcode_kernel::tool::grant_key(
+            &call.name,
+            &tool.always_grant_scope(&call.arguments),
+            tool,
         )
     }
 }

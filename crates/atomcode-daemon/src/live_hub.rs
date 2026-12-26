@@ -151,10 +151,15 @@ pub enum HubError {
     StaleBinding,
     StaleEvent,
     RuntimeUnavailable,
-    RuntimeGenerationChanged { expected: u64, actual: u64 },
+    RuntimeGenerationChanged {
+        expected: u64,
+        actual: u64,
+    },
     UnknownRequest(RequestId),
     ActiveTurn,
     NoActiveTurn,
+    /// The session's MCP is paused, so none of its servers can be started.
+    McpPaused,
     SnapshotUnavailable(String),
     RuntimeRejected(String),
 }
@@ -1546,11 +1551,14 @@ impl LiveViewHub {
         {
             return Err(HubError::StaleBinding);
         }
+        if snapshot.paused && action != atomcode_coding::parts::McpAction::Disable {
+            return Err(HubError::McpPaused);
+        }
         let handle = self.bound_handle_for(&binding)?;
         let changed = handle
             .mcp_act_with_change(server, action)
             .await
-            .map_err(|e| HubError::RuntimeRejected(e.to_string()))?;
+            .map_err(map_session_transition_error)?;
         if let Some(changed) = changed {
             self.commit_changed_snapshot(&binding, &handle, &changed)
                 .await?;
@@ -1559,6 +1567,31 @@ impl LiveViewHub {
         } else {
             self.bound_handle_for(&binding).map(|_| ())
         }
+    }
+
+    /// Whether this session's `server` is the one the user's own file defines,
+    /// rather than a project's or a client's of the same name. A session with no
+    /// live runtime has none.
+    pub(crate) async fn has_user_mcp_server(&self, server: &str) -> bool {
+        let Ok((_, handle)) = self.bound_handle() else {
+            return false;
+        };
+        handle.mcp_rows().await.is_ok_and(|snapshot| {
+            snapshot.rows.iter().any(|row| {
+                row.name == server
+                    && row.source == atomcode_capabilities::mcp::McpConfigSource::User
+            })
+        })
+    }
+
+    /// The user's file no longer defines `server` the way this session connected
+    /// it: take it away here, a running turn included.
+    pub(crate) async fn retire_mcp_server(&self, server: String) -> Result<(), HubError> {
+        let (_, handle) = self.bound_handle()?;
+        handle
+            .mcp_act(server, atomcode_coding::parts::McpAction::Retire)
+            .await
+            .map_err(map_session_transition_error)
     }
 
     pub async fn quality(&self, session: String, args: String) -> Result<String, HubError> {

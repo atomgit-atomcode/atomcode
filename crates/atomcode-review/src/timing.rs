@@ -284,6 +284,10 @@ impl Tool for TimedTool {
         self.inner.always_grant_scope(args)
     }
 
+    fn grant_identity(&self) -> String {
+        self.inner.grant_identity()
+    }
+
     fn allow_all_group(&self, args: &str) -> Option<String> {
         self.inner.allow_all_group(args)
     }

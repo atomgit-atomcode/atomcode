@@ -66,7 +66,7 @@ pub use oauth::{
     McpOAuthStep, McpOAuthToken, McpTokenStore,
 };
 pub use registry::{project_trust_key, ConnectAttempt, McpConnectEvent, McpRegistry};
-pub use tool::{mcp_tool_full_name, sanitize_name_segment, McpToolAdapter};
+pub use tool::{mcp_tool_full_name, mcp_tool_name_prefix, sanitize_name_segment, McpToolAdapter};
 pub use types::*;
 
 /// Default bound used by callers that explicitly require initial MCP readiness.

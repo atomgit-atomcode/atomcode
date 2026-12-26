@@ -182,6 +182,11 @@ pub trait CatalogCommand: Send + Sync {
     fn skill_registry(&self) -> Option<&Arc<atomcode_capabilities::skills::SkillRegistry>> {
         None
     }
+
+    /// The template file this command was generated from, when it was.
+    fn prompt_file(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// A live source of commands whose definitions depend on the receiving agent.
@@ -283,6 +288,18 @@ impl CommandCatalog {
     /// Whether a command of this name is registered — for a row that generates
     /// commands from what it finds on disk and must not take a name that is
     /// already somebody's.
+    /// The template file behind `name`, or `None` when nothing or a built-in
+    /// holds that name.
+    pub fn prompt_file(&self, name: &str) -> Option<std::path::PathBuf> {
+        self.commands
+            .read()
+            .expect("commands poisoned")
+            .iter()
+            .find(|c| c.describe().name == name)?
+            .prompt_file()
+            .map(Into::into)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.commands
             .read()

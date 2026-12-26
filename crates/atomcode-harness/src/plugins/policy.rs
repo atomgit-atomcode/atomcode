@@ -341,6 +341,9 @@ impl Tool for AsRisky {
             .clone()
             .unwrap_or_else(|| self.inner.always_grant_scope(args))
     }
+    fn grant_identity(&self) -> String {
+        self.inner.grant_identity()
+    }
     /// Forwarded from the real tool, NOT re-derived from this wrapper's renamed
     /// name — the session-wide blanket (and its sensitive-target floor) is the
     /// inner tool's property, so a gate that presents `bash` as "bash (writes

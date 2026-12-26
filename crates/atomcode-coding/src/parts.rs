@@ -1907,8 +1907,14 @@ impl CodingParts {
                 "MCP tool discovery is still running; try reconnect after it finishes".into(),
             );
         }
-        let registry = self.mcp_registry.clone().ok_or("MCP is not enabled")?;
-        Ok(crate::host_rows::McpPublication {
+        self.mcp_republication()
+            .ok_or_else(|| "MCP is not enabled".into())
+    }
+
+    /// Where this session's MCP tools are published, whatever stage they are at.
+    fn mcp_republication(&self) -> Option<crate::host_rows::McpPublication> {
+        let registry = self.mcp_registry.clone()?;
+        Some(crate::host_rows::McpPublication {
             registry,
             connect_rx: None,
             tool_names: self.mcp_tool_names.clone(),
@@ -1919,6 +1925,20 @@ impl CodingParts {
             toolbox_slot: self.mcp_toolbox.clone(),
             prompts_slot: self.mcp_prompts.clone(),
         })
+    }
+
+    /// Take one server away for good (`McpAction::Retire`): its tools, its
+    /// connection, and every "always allow" given to them in this session, so the
+    /// next program under that name is asked about. `true` when it was connected or
+    /// had tools here.
+    pub(crate) async fn retire_mcp_server(&self, server: &str) -> bool {
+        let prefix = atomcode_capabilities::mcp::mcp_tool_name_prefix(server);
+        self.approval.store().revoke(&prefix);
+        self.mcp_plan_grants.revoke(&prefix);
+        match self.mcp_republication() {
+            Some(publication) => crate::host_rows::retire_mcp_server(&publication, server).await,
+            None => false,
+        }
     }
 
     /// A server is being turned off in place: from here on it is neither retried
@@ -2138,6 +2158,10 @@ pub enum McpAction {
     Enable,
     /// Write `disabled: true` into that file.
     Disable,
+    /// The file no longer defines this server the way this session connected it:
+    /// it was edited or removed there. Take its tools and its connection away and
+    /// forget what was allowed to it, without writing anything.
+    Retire,
 }
 
 impl McpAction {
@@ -2153,7 +2177,7 @@ impl McpAction {
     pub fn rebuilds(self) -> bool {
         !matches!(
             self,
-            Self::Disable | Self::Reconnect | Self::CancelReconnect
+            Self::Disable | Self::Retire | Self::Reconnect | Self::CancelReconnect
         )
     }
 }

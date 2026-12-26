@@ -890,7 +890,7 @@ impl ApprovalPolicy for Asker {
         let scope = tool.always_grant_scope(&call.arguments);
         let one_call = crate::exec::requires_one_call_review(call);
         let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
-        let key = format!("{}::{scope}", tool.name());
+        let key = atomcode_kernel::tool::grant_key(tool.name(), &scope, tool.as_ref());
         // A host that keeps the session's grants past this tree (the coding
         // runtime rebuilds it on undo) provides them; otherwise they live here.
         let kept = self.ctx.service::<crate::seams::GrantsSvc>();

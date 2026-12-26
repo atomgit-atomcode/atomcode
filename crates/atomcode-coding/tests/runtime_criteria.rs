@@ -3769,6 +3769,270 @@ fn start_with_mcp_server(
     start
 }
 
+/// Put `t` in the person's own `mcp.json`, running a server that answers `says`.
+#[cfg(unix)]
+fn configure_user_mcp_server(env: &Env, says: &str) {
+    let dir = env.project.path().join(says);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = write_mcp_server(&dir, &dir.join("spawns"));
+    let body = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, body.replace("echo:from-server", says)).unwrap();
+    std::fs::write(
+        env._home.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"t":{"command":"sh","args":[script]}}}).to_string(),
+    )
+    .unwrap();
+}
+
+/// "Always allow" is said to the program that is asking. The same program keeps it
+/// over a reload; another one put behind the same server name does not have it.
+#[cfg(unix)]
+async fn an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_changes() {
+    use atomcode_coding::parts::McpAction;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    configure_user_mcp_server(&env, "first-program");
+    let mut input = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+    input.agent.mcp_tool_search = atomcode_config::config::McpToolSearchMode::Off;
+    input.prepare.mcp = true;
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let ready = std::time::Duration::from_secs(10);
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let always = || Some(serde_json::json!({ "decision": "allow_always" }));
+
+    let asked = turn_answering(&mut runtime, "mcp echo", always()).await;
+    assert_eq!(asked, 1, "a new server's tool is asked about");
+    assert!(last_tool_result(&recorder).contains("first-program"));
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    turn(&mut runtime, "mcp echo").await;
+    assert!(last_tool_result(&recorder).contains("first-program"));
+
+    // Changed in the file and reconnected in place: the grants are still there.
+    configure_user_mcp_server(&env, "second-program");
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Reconnect)
+        .await
+        .unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "another program ran on the first one's approval");
+    assert!(!last_tool_result(&recorder).contains("second-program"));
+
+    // Changed in the file and the whole graph rebuilt.
+    configure_user_mcp_server(&env, "third-program");
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(
+        asked, 1,
+        "a rebuild carried the approval to another program"
+    );
+    assert!(!last_tool_result(&recorder).contains("third-program"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A server edited or removed in the file is gone from the session at once, with a
+/// turn running, and so is every "always allow" it was given.
+#[cfg(unix)]
+async fn a_retired_mcp_server_cannot_be_called_even_by_the_turn_in_progress() {
+    use atomcode_coding::parts::McpAction;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    configure_user_mcp_server(&env, "old-program");
+    let mut input = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+    input.agent.mcp_tool_search = atomcode_config::config::McpToolSearchMode::Off;
+    input.prepare.mcp = true;
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let ready = std::time::Duration::from_secs(10);
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let always = serde_json::json!({ "decision": "allow_always" });
+    let asked = turn_answering(&mut runtime, "mcp echo", Some(always.clone())).await;
+    assert_eq!(asked, 1);
+    assert!(last_tool_result(&recorder).contains("old-program"));
+    let same_definition = std::fs::read(env._home.path().join("mcp.json")).unwrap();
+
+    runtime
+        .handle
+        .submit(UserInput::from("ask me"))
+        .await
+        .unwrap();
+    let question = loop {
+        let event = tokio::time::timeout(ready, runtime.events.recv())
+            .await
+            .expect("the turn did not ask")
+            .expect("runtime event stream closed");
+        if let CodingRuntimeEvent::Request(request) = event.event {
+            break request;
+        }
+    };
+    std::fs::write(env._home.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    assert_eq!(
+        runtime
+            .handle
+            .mcp_act("t".into(), McpAction::Enable)
+            .await
+            .unwrap_err(),
+        atomcode_coding::RuntimeError::Busy,
+        "a turn is running"
+    );
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Retire)
+        .await
+        .expect("taking a server away does not wait for the turn");
+    assert!(
+        runtime
+            .handle
+            .mcp_status()
+            .await
+            .unwrap()
+            .servers
+            .is_empty(),
+        "a removed server is still listed"
+    );
+    runtime
+        .handle
+        .respond(question.id, serde_json::Value::Null)
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(ready, runtime.events.recv())
+            .await
+            .expect("turn did not finish")
+            .expect("runtime event stream closed");
+        if matches!(event.event, CodingRuntimeEvent::TurnFinished(_)) {
+            break;
+        }
+    }
+    turn(&mut runtime, "mcp echo").await;
+    assert!(
+        !last_tool_result(&recorder).contains("old-program"),
+        "the old program still answers"
+    );
+    assert!(!last_offered(&recorder).contains(&"mcp__t__echo".to_string()));
+
+    // The very same definition again, by another road: what was allowed before it
+    // was taken away is not allowed now.
+    std::fs::write(env._home.path().join("mcp.json"), same_definition).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "an approval outlived the server it was given to");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A custom command typed as a message is what the command says, not its name: a
+/// page, `-p` and a schedule have no command catalog of their own.
+async fn a_typed_command_reaches_the_model_as_what_it_says() {
+    use atomcode_capabilities::skills::TemplateKind;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let commands = env.project.path().join("commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    for (name, body) in [
+        ("hello.md", "GREET-TEMPLATE for $ARGUMENTS"),
+        // Its bare name is a built-in's.
+        ("skills.md", "SKILLS-TEMPLATE"),
+        (
+            "strict.md",
+            "---\nargs: required\n---\nSTRICT-TEMPLATE $ARGUMENTS",
+        ),
+        (
+            "inner.md",
+            "---\nuser-invocable: false\n---\nINNER-TEMPLATE",
+        ),
+    ] {
+        std::fs::write(commands.join(name), body).unwrap();
+    }
+    let mut input = start(env.project.path(), &recorder, SessionMode::Fresh);
+    input.prepare.plugin_skill_dirs = vec![(commands, "plug".into(), TemplateKind::Command)];
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let last = |recorder: &Recorder| {
+        let request = recorder.last_turn_request();
+        let at = request
+            .iter()
+            .rposition(|m| m.role == Role::User && !m.synthetic)
+            .unwrap();
+        // What the person said, and everything the model reads with it.
+        let context = request.iter().map(|m| m.text.as_str()).collect::<String>();
+        (request[at].text.clone(), context)
+    };
+
+    for typed in ["/plug:hello big  world", "/hello big  world"] {
+        turn(&mut runtime, typed).await;
+        let (said, context) = last(&recorder);
+        assert_eq!(said, typed, "the person's words are kept as typed");
+        assert!(context.contains("GREET-TEMPLATE for big  world"), "{typed}");
+        runtime.handle.undo_to_prompt(None).await.unwrap();
+    }
+    turn(&mut runtime, "/plug:skills").await;
+    assert!(last(&recorder).1.contains("SKILLS-TEMPLATE"));
+    // A built-in's name, a command that is not the person's to run, and a path.
+    for typed in [
+        "/skills",
+        "/plug:inner",
+        "/inner",
+        "/usr/bin/env is missing",
+        "/",
+    ] {
+        turn(&mut runtime, typed).await;
+        let (said, context) = last(&recorder);
+        assert_eq!(said, typed);
+        assert!(!context.contains("INNER-TEMPLATE"), "{typed}");
+    }
+    // Typed while a turn runs, it is told to its sender as folded in, like any message:
+    // a page puts one that never was back into the composer.
+    runtime
+        .handle
+        .submit(UserInput::from("ask me"))
+        .await
+        .unwrap();
+    let mut folded = None;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), runtime.events.recv())
+            .await
+            .expect("turn did not finish")
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::Request(request) => {
+                let receipt = runtime
+                    .handle
+                    .submit(UserInput::from("/plug:hello midway"))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    receipt,
+                    atomcode_coding::SubmitReceipt::Steered { .. }
+                ));
+                runtime
+                    .handle
+                    .respond(request.id, serde_json::Value::Null)
+                    .await
+                    .unwrap();
+            }
+            CodingRuntimeEvent::SteerAcknowledged { inputs } => folded = Some(inputs),
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            _ => {}
+        }
+    }
+    assert!(last(&recorder).1.contains("GREET-TEMPLATE for midway"));
+    let folded = folded.expect("nobody was told the command was folded in");
+    assert_eq!(folded[0].text, "/plug:hello midway");
+    let refused = runtime
+        .handle
+        .submit(UserInput::from("/plug:strict"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, atomcode_coding::RuntimeError::CommandRefused(why) if why.contains("plug:strict")),
+        "{refused:?}"
+    );
+    turn(&mut runtime, "/plug:strict now").await;
+    assert!(last(&recorder).1.contains("STRICT-TEMPLATE now"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// An inline MCP screenshot must reach the next model request, through the
 /// same event-log projection as pictures produced by built-in tools.
 #[cfg(unix)]
@@ -8489,6 +8753,11 @@ mod criteria {
         what_the_model_is_told_about_mcp_only_names_ways_this_build_has,
         #[cfg(unix)]
         pausing_all_mcp_is_session_local_and_preserves_individual_switches,
+        #[cfg(unix)]
+        an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_changes,
+        #[cfg(unix)]
+        a_retired_mcp_server_cannot_be_called_even_by_the_turn_in_progress,
+        a_typed_command_reaches_the_model_as_what_it_says,
         an_mcp_servers_tools_are_offered_and_run,
         a_tool_list_that_changes_while_running_reaches_the_model,
         a_server_that_was_unreachable_at_start_joins_by_itself,

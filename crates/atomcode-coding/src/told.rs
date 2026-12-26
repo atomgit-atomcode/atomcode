@@ -219,6 +219,10 @@ pub(crate) fn mcp_acted(server: &str, action: McpAction) -> String {
         McpAction::Disable => format!(
             "The person disabled the MCP server `{server}`; its tools are no longer available."
         ),
+        McpAction::Retire => format!(
+            "The person changed or removed the MCP server `{server}`; its tools are no longer \
+             available."
+        ),
     })
 }
 

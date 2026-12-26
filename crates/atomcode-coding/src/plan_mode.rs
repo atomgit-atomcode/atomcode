@@ -61,6 +61,11 @@ pub enum PlanVerdict {
     Blocked(String),
 }
 
+/// Plan mode grants an MCP tool as a whole, whatever its arguments.
+fn plan_grant_key(name: &str, tool: &dyn Tool) -> String {
+    atomcode_kernel::tool::grant_key(name, "", tool)
+}
+
 /// Plan mode's verdict on `call`.
 ///
 /// Policy while active (mirrors codex `readOnlyHint` + Claude Code's prompt):
@@ -84,7 +89,7 @@ pub fn plan_verdict(
         if tool.read_only_hint() {
             return PlanVerdict::Proceed;
         }
-        if mcp_grants.is_granted(&call.name) {
+        if mcp_grants.is_granted(&plan_grant_key(&call.name, tool.as_ref())) {
             return PlanVerdict::Granted;
         }
         return PlanVerdict::AskMcp;
@@ -164,7 +169,8 @@ impl ToolMiddleware for PlanModeGate {
                     reason: Some("approved once (plan mode)".into()),
                 },
                 PermissionDecision::AllowAlways | PermissionDecision::AllowAlwaysAll => {
-                    self.mcp_grants.grant(&call.name);
+                    self.mcp_grants
+                        .grant(&plan_grant_key(&call.name, tool.as_ref()));
                     BeforeOutcome::Allow {
                         reason: Some("approved always (plan mode)".into()),
                     }
@@ -378,7 +384,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(true));
         let store = grants();
         // First gate records an "always" grant (as the AllowAlways arm would).
-        store.grant("mcp__docs__delete");
+        store.grant(&plan_grant_key("mcp__docs__delete", &EchoTool));
         // A freshly-built gate (post-respawn) sharing the SAME store honors it — and
         // short-circuits BEFORE rt.request, so the no-timeout rt() can't hang.
         let gate = PlanModeGate::new(flag, store);

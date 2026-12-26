@@ -1290,6 +1290,20 @@ pub(crate) async fn mcp_server_action(
     hub.mcp_server_action(session, server, action).await
 }
 
+/// The live sessions whose `server` comes from the user's own file. Asked before
+/// that file changes: afterwards a removed server is in nobody's list.
+pub(crate) async fn sessions_with_user_mcp_server(
+    server: &str,
+) -> Vec<Arc<crate::live_hub::LiveViewHub>> {
+    let mut found = Vec::new();
+    for hub in hubs().distinct() {
+        if hub.has_user_mcp_server(server).await {
+            found.push(hub);
+        }
+    }
+    found
+}
+
 pub async fn mcp_servers() -> Result<(PathBuf, Vec<crate::live_hub::LiveMcpServer>), HubError> {
     hub().mcp_servers().await
 }

@@ -603,7 +603,7 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // opposite: a TOOL-WIDE grant.
         let one_call = crate::exec::requires_one_call_review(call);
         let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
-        let grant = format!("{}::{scope}", tool.name());
+        let grant = atomcode_kernel::tool::grant_key(tool.name(), &scope, tool.as_ref());
         // The session-wide blanket comes first: a call whose group the person has
         // said "allow all" to runs without asking. `allow_all_group` is `None` for a
         // sensitive target, so the blanket can never cover the floor — those still

@@ -35,6 +35,54 @@ pub enum McpTransportConfig {
     },
 }
 
+impl McpTransportConfig {
+    /// A digest of what this reaches and with which credentials, for telling one
+    /// program or address from another without keeping either. How long to wait for
+    /// it is not part of that. Every field is written with its length, so moving a
+    /// character from one to the next gives another digest.
+    pub(crate) fn identity(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let mut put = |part: &str| {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        };
+        let pairs = |put: &mut dyn FnMut(&str), pairs: &BTreeMap<String, String>| {
+            put(&pairs.len().to_string());
+            for (key, value) in pairs {
+                put(key);
+                put(value);
+            }
+        };
+        match self {
+            Self::Stdio {
+                command,
+                args,
+                env,
+                timeout_ms: _,
+            } => {
+                put("stdio");
+                put(command);
+                put(&args.len().to_string());
+                args.iter().for_each(|arg| put(arg));
+                pairs(&mut put, env);
+            }
+            Self::Http {
+                url,
+                headers,
+                auth,
+                timeout_ms: _,
+            } => {
+                put("http");
+                put(url);
+                pairs(&mut put, headers);
+                put(&format!("{auth:?}"));
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+}
+
 /// How a server is reached, without how to reach it.
 ///
 /// [`McpTransportConfig`]'s payload carries headers and OAuth material, so a
@@ -2311,6 +2359,39 @@ mod required_capabilities_tests {
         ] {
             let value = json!({"mcpServers":{"strict":{"command":"test", "requiredExperimentalCapabilities":bad}}});
             assert!(parse_mcp_servers(&value.to_string(), McpConfigSource::User).is_err());
+        }
+    }
+
+    /// One definition has one identity, and every part of it counts except how long
+    /// to wait. No credential can be read back from it.
+    #[test]
+    fn a_connection_is_told_from_another_by_everything_but_its_timeout() {
+        let parse = |entry: serde_json::Value| {
+            let text = serde_json::json!({"mcpServers":{"t":entry}}).to_string();
+            let mut servers = parse_mcp_servers(&text, McpConfigSource::User).unwrap();
+            servers.remove(0).config.identity()
+        };
+        let stdio = parse(serde_json::json!({"command":"x","args":["a","b"],"env":{"K":"secret"}}));
+        assert_eq!(
+            stdio,
+            parse(
+                serde_json::json!({"command":"x","args":["a","b"],"env":{"K":"secret"},"timeout_ms":9})
+            )
+        );
+        assert!(!stdio.contains("secret"));
+        let mut seen = vec![stdio];
+        for other in [
+            serde_json::json!({"command":"y","args":["a","b"],"env":{"K":"secret"}}),
+            serde_json::json!({"command":"x","args":["ab"],"env":{"K":"secret"}}),
+            serde_json::json!({"command":"x","args":["a","b"],"env":{"K":"other"}}),
+            serde_json::json!({"command":"x","args":["a","b","K","secret"]}),
+            serde_json::json!({"url":"https://example.org/mcp"}),
+            serde_json::json!({"url":"https://example.org/mcp","headers":{"X":"1"}}),
+            serde_json::json!({"url":"https://example.net/mcp"}),
+        ] {
+            let identity = parse(other.clone());
+            assert!(!seen.contains(&identity), "{other}");
+            seen.push(identity);
         }
     }
 }

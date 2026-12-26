@@ -198,6 +198,8 @@ pub struct McpRegistry {
     tool_changes: broadcast::Sender<String>,
     /// Servers the person turned off in place: their tools stay as they are.
     held_servers: Arc<std::sync::RwLock<HashSet<String>>>,
+    /// Servers this registry has let go of ([`Self::retire_server`]).
+    retired_servers: Arc<std::sync::RwLock<HashSet<String>>>,
     retries: PendingRetries,
     /// How many of [`RETRY_DELAYS`] are used up.
     retry_round: Arc<std::sync::atomic::AtomicUsize>,
@@ -309,6 +311,7 @@ impl McpRegistry {
             initial_ready: watch::channel(false).0,
             tool_changes: broadcast::channel(TOOL_CHANGES_KEPT).0,
             held_servers: Default::default(),
+            retired_servers: Default::default(),
             retries: Default::default(),
             retry_round: Default::default(),
             cancelled: watch::channel(false).0,
@@ -353,6 +356,20 @@ impl McpRegistry {
                 })
             })
         })
+    }
+
+    /// What `server` is connected to: a digest of the program or address behind
+    /// it, with its arguments, environment and headers. The same definition gives
+    /// the same answer after a reconnect or a rebuild, so an "always" grant given
+    /// to it still counts there, and a different one does not inherit it. A digest,
+    /// because those fields hold credentials. Empty while nothing is connected.
+    pub fn connection_identity(&self, server: &str) -> String {
+        self.connected_configs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server)
+            .map(|config| config.config.identity())
+            .unwrap_or_default()
     }
 
     /// Get a clone of the event sender, if configured.
@@ -791,6 +808,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
             let initial_ready = registry.initial_ready.clone();
             let tool_changes = registry.tool_changes.clone();
             let retries = registry.retries.clone();
+            let retired_servers = registry.retired_servers.clone();
             let cancelled = registry.cancelled.clone();
             let token_store = registry.token_store();
             tokio::spawn(async move {
@@ -810,6 +828,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
                         let cancelled = cancelled.clone();
                         let tool_changes = tool_changes.clone();
                         let retries = retries.clone();
+                        let retired_servers = retired_servers.clone();
                         let token_store = token_store.clone();
                         let tx = combined_tx.clone();
                         async move {
@@ -896,6 +915,15 @@ It cannot override system, user, project, safety, permission, or approval rules.
                                         }
                                     }
                                     let mut servers = servers.write().await;
+                                    if retired_servers
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .contains(&name)
+                                    {
+                                        // Changed or removed while it was connecting:
+                                        // dropping the client closes it.
+                                        return;
+                                    }
                                     let (client, connection) = match client.publish() {
                                         Ok(published) => published,
                                         Err(error) => {
@@ -1045,6 +1073,15 @@ It cannot override system, user, project, safety, permission, or approval rules.
             Err(poisoned) => {
                 poisoned.into_inner().insert(config.name.clone());
             }
+        }
+        self.retired_servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&config.name);
+        // "Always allow" was said about the program that was behind this name.
+        let connected = self.connection_identity(&config.name);
+        if !connected.is_empty() && connected != config.config.identity() {
+            self.forget_approvals(&config.name);
         }
         // Trust is config-based, not connection-based: record it up front so a tool's
         // risk() can consult it (and so a reconnect after a transient failure is still
@@ -1317,6 +1354,65 @@ It cannot override system, user, project, safety, permission, or approval rules.
         }
         .finish()
         .await;
+    }
+
+    /// Every tool of `server` asks again unless its config says otherwise.
+    fn forget_approvals(&self, server: &str) {
+        let aliases = self.tool_aliases_for_server(server);
+        self.auto_approved_tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name| !aliases.contains(name));
+    }
+
+    /// Let go of `server` for good: its definition was changed or removed, so what
+    /// is connected is no longer what is configured. Its connection is closed (a
+    /// call in progress ends with an error), its approvals are dropped and nothing
+    /// brings it back but a new [`Self::add_server`]. Does not wait for the old
+    /// process to exit. `false` when this registry did not know the server.
+    pub async fn retire_server(&self, server: &str) -> bool {
+        self.retired_servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(server.to_string());
+        self.stop_retrying(server).await;
+        let connection = self.connection_barrier.clone().read_owned().await;
+        drop(RetiringClient {
+            client: self.servers.write().await.remove(server),
+            connection: Some(connection),
+        });
+        self.record_listed(server, None);
+        self.record_server_instructions(server, None);
+        self.forget_approvals(server);
+        self.trusted_servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server);
+        self.config_auto_approvals
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server);
+        self.connected_configs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server);
+        self.status_overrides
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server);
+        self.failed_servers.write().await.remove(server);
+        self.configured_servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server)
+    }
+
+    /// Whether `server` was let go of: nothing of it may be offered again.
+    pub fn is_retired(&self, server: &str) -> bool {
+        self.retired_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(server)
     }
 
     /// Discard only the interrupted replacement; the owning runtime joins its
@@ -1827,6 +1923,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
             initial_ready: self.initial_ready.clone(),
             tool_changes: self.tool_changes.clone(),
             held_servers: self.held_servers.clone(),
+            retired_servers: self.retired_servers.clone(),
             retries: self.retries.clone(),
             retry_round: self.retry_round.clone(),
             cancelled: self.cancelled.clone(),
