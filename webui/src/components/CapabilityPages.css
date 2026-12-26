@@ -46,3 +46,42 @@
   .skill-row { grid-template-columns: minmax(0, 1fr); gap: 2px; padding-block: 10px; }
   .skill-desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
 }
+
+.cap-actions, .cap-summary, .skill-list > li { display: flex; align-items: center; gap: 8px; }
+.cap-actions { flex-wrap: wrap; justify-content: flex-end; }
+.cap-summary { gap: 16px; margin: 12px 0; color: var(--app-secondary-foreground); font-size: .8125rem; }
+.cap-editor fieldset { display: grid; gap: 12px; min-width: 0; margin: 0 0 16px; padding: 16px; border: 1px solid var(--app-border-subtle); border-radius: var(--corner-radius-medium); font-size: .875rem; }
+.cap-editor label { display: grid; gap: 6px; min-width: 0; }
+.cap-editor .menu-input { width: 100%; box-sizing: border-box; }
+.cap-editor textarea.menu-input { height: auto; resize: vertical; font-family: var(--app-monospace-font-family); }
+.skill-list .skill-row { min-width: 0; flex: 1; }
+.cap-remove { flex: none; background: transparent; border: 0; color: var(--app-secondary-foreground); padding: 6px; font-size: .8125rem; cursor: pointer; }
+.cap-remove:hover { color: var(--app-error-foreground); }
+.capability-row { flex-wrap: wrap; row-gap: 6px; }
+.cap-details { flex-basis: 100%; min-width: 0; color: var(--app-secondary-foreground); font-size: .8125rem; }
+.cap-details summary { cursor: pointer; width: fit-content; }
+.cap-details pre { margin: 8px 0 0; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--app-layer-1-background); border-radius: var(--corner-radius-small); max-height: 14rem; overflow: auto; }
+@media (max-width: 560px) {
+  .capability-header { flex-wrap: wrap; gap: 10px; }
+  .capability-row .capability-main { flex-basis: 100%; }
+  .capability-row .capability-state { flex: 1; flex-wrap: wrap; }
+}
+
+.hub-tabs, .hub-tools, .hub-row { display: flex; align-items: center; gap: 12px; }
+.hub-tabs { border-bottom: 1px solid var(--app-hairline); margin-bottom: 16px; gap: 20px; }
+.hub-tabs button { border: 0; background: transparent; border-bottom: 2px solid transparent; padding: 8px 0; font: inherit; font-size: .875rem; color: var(--app-secondary-foreground); cursor: pointer; }
+.hub-tabs button[aria-pressed=true] { color: var(--app-primary-foreground); font-weight: 600; border-color: currentColor; }
+.hub-tools { flex-wrap: wrap; margin-bottom: 12px; }
+.hub-tools select.menu-input { width: auto; max-width: 100%; }
+.hub-tools .btn { margin-left: auto; }
+.hub-row { padding: 14px 2px; border-top: 1px solid var(--app-hairline); font-size: .875rem; }
+.hub-info { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.hub-info summary { cursor: pointer; }
+.hub-info strong { font-weight: 500; margin-right: 8px; }
+.hub-description { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--app-secondary-foreground); font-size: .8125rem; line-height: 1.55; margin-top: 4px; }
+.hub-info[open] .hub-description { display: block; margin-bottom: 8px; }
+.hub-info a { color: inherit; }
+@media (max-width: 560px) {
+  .hub-row { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .hub-row .cap-actions { align-self: flex-end; }
+}

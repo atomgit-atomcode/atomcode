@@ -15,6 +15,7 @@ export function useMcp(sessionId: string | null, open: boolean) {
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const reading = useRef(false);
+  const queued = useRef(false);
   const polls = useRef(0);
 
   const [session, setSession] = useState<{ session: string; paused: boolean } | null>(null);
@@ -28,14 +29,22 @@ export function useMcp(sessionId: string | null, open: boolean) {
   const [trustError, setTrustError] = useState('');
 
   function read() {
-    if (reading.current) return;
+    if (reading.current) { queued.current = true; return; }
     reading.current = true;
     setLoading(true);
     getMcpStatus()
       .then(next => { setStatus(next); setFailed(false); })
       // What was known stays on screen; the failure is said beside it.
       .catch(() => setFailed(true))
-      .finally(() => { reading.current = false; setLoading(false); });
+      .finally(() => {
+        reading.current = false;
+        if (queued.current) {
+          queued.current = false;
+          read();
+        } else {
+          setLoading(false);
+        }
+      });
   }
   function refresh() {
     polls.current = 0;

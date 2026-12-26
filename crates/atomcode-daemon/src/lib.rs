@@ -37,6 +37,7 @@ mod api_recap;
 mod api_schedule;
 mod api_voice;
 pub mod approval_mode;
+mod capability_admin;
 mod commands;
 mod display_history;
 mod git_branch;
@@ -54,6 +55,7 @@ mod mention_search;
 pub mod native_live;
 mod package_discovery;
 mod packages;
+mod skillhub;
 
 /// Reserve command names that an installed package may not take over.
 ///
@@ -7511,6 +7513,7 @@ struct McpServerStatus {
 
 #[derive(Serialize)]
 struct McpStatusResponse {
+    user_servers: Vec<String>,
     /// Who answered: `"live"` — the live session's runtime in this project, whose
     /// `tool_count` is the tools its model is offered right now (a connected
     /// server showing 0 has not had its tools published yet) — or `"daemon"`
@@ -7572,6 +7575,11 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
     .into_iter()
     .map(|c| c.name)
     .collect();
+    let user_servers = all_cfgs
+        .iter()
+        .filter(|c| matches!(c.source, atomcode_capabilities::mcp::McpConfigSource::User))
+        .map(|c| c.name.clone())
+        .collect();
     let configured_names: Vec<String> = all_cfgs
         .iter()
         .map(|c| c.name.clone())
@@ -7617,6 +7625,7 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
 
     let servers = build_mcp_server_rows(statuses, |name| counts.get(name).copied().unwrap_or(0));
     Json(McpStatusResponse {
+        user_servers,
         source,
         servers,
         trusted,
@@ -9194,19 +9203,25 @@ async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
     // Standard home/project skill dirs, then installed-plugin skill dirs.
     // Keep this composition in the plugin integration layer so the shared
     // SkillRegistry remains independent of plugin storage.
-    let mut registry = atomcode_capabilities::skills::SkillRegistry::new();
-    atomcode_capabilities::plugin::loader::reload_skill_registry(
-        &mut registry,
-        &atomcode_coding::config::product_dirs_from_env(),
-        &working_dir,
-    );
-    let skills: Vec<SkillInfo> = registry
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let registry = capability_admin::skill_registry(&dirs, &working_dir);
+    #[derive(Serialize)]
+    struct SkillRow {
+        #[serde(flatten)]
+        info: SkillInfo,
+        removable: bool,
+    }
+    let skills: Vec<SkillRow> = registry
         .user_invocable()
         .into_iter()
-        .map(|s| SkillInfo {
-            name: s.name.clone(),
-            display_name: s.display_name.clone(),
-            description: s.description.clone(),
+        .map(|s| SkillRow {
+            removable: state.enforce_token
+                && capability_admin::owned_skill(dirs.user(), &s.source_path),
+            info: SkillInfo {
+                name: s.name.clone(),
+                display_name: s.display_name.clone(),
+                description: s.description.clone(),
+            },
         })
         .collect();
     Json(skills)
@@ -10228,6 +10243,16 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         )
         // Skills API
         .route("/skills", get(get_skills))
+        .route(
+            "/skills/market",
+            get(skillhub::list)
+                .post(skillhub::apply)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/capabilities/change",
+            post(capability_admin::apply).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route(
             "/plugins/dsh",
             get(api_dsh::list)

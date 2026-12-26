@@ -6,6 +6,8 @@ import { useT } from '../settings';
 import { groupSkills, matchSkills } from '../lib/skillSearch';
 import { ChevronDown, ChevronRight, CloseIcon } from './icons';
 import { Notice } from './Notice';
+import { useCapabilityEditor } from './CapabilityEditor';
+import { SkillHub } from './SkillHub';
 import './CapabilityPages.css';
 
 /** A page in the main column. The conversation stays mounted behind it, so a
@@ -33,22 +35,42 @@ export function CapabilityPage({ title, intro, actions, onClose, children }: {
 export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void; onClose: () => void }) {
   const t = useT();
   const { items, loading, failed, error } = useSkills(true);
+  const [tab, setTab] = useState<'installed' | 'market' | 'custom'>('installed');
   const [query, setQuery] = useState('');
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const shown = matchSkills(items ?? [], query);
+  const admin = useCapabilityEditor(true, change => {
+    setQuery(change.action === 'add_skill' ? change.name : '');
+    void refreshSkills(true);
+  });
+  const local = tab === 'custom' ? items?.filter(s => s.removable) : items;
+  const shown = matchSkills(local ?? [], query);
+  const create = () => {
+    setTab('custom');
+    admin.start(/^[\p{L}\p{N}_-]{1,64}$/u.test(query.trim()) ? query.trim() : '');
+    setQuery('');
+  };
   const searching = query.trim() !== '';
   const groups = groupSkills(shown);
   // In a long list plugins start closed; a short one is simply shown.
-  const long = (items?.length ?? 0) > 30;
-  return <CapabilityPage title={t('sidebar.skills')} intro={t('skills.intro')} onClose={onClose}>
-    {(items?.length ?? 0) > 0 && <input class="menu-input capability-search" type="search" value={query}
-      placeholder={t('skills.search')} aria-label={t('skills.search')} onInput={event => setQuery(event.currentTarget.value)} />}
+  const long = tab !== 'custom' && (items?.length ?? 0) > 30;
+  return <CapabilityPage title={t('sidebar.skills')} intro={t(tab === 'market' ? 'hub.intro' : 'skills.intro')} onClose={onClose}
+    actions={<button class="btn btn-primary" disabled={admin.busy || admin.open} onClick={create}>{t('cap.addSkill')}</button>}>
+    <div class="hub-tabs">
+      {(['installed', 'market', 'custom'] as const).map(key => <button key={key} type="button"
+        aria-pressed={tab === key} disabled={admin.open} onClick={() => { setTab(key); setQuery(''); }}>
+        {t(key === 'installed' ? 'pkg.installedTitle' : key === 'market' ? 'hub.title' : 'hub.custom')}
+      </button>)}
+    </div>
+    {admin.editor}
+    {!admin.open && <input class="menu-input capability-search" type="search" value={query}
+      placeholder={t(tab === 'market' ? 'hub.search' : 'skills.search')} aria-label={t('skills.search')} onInput={event => setQuery(event.currentTarget.value)} />}
+    {tab === 'market' ? <SkillHub query={query} create={create} /> : <>
     {failed && <Notice tone="warning" actions={<button type="button" class="btn" onClick={() => void refreshSkills()}>{t('cards.retry')}</button>}>
       {t(items?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{error && ` ${error}`}
     </Notice>}
     {loading && !items && <p class="capability-empty" role="status">{t('sidebar.skillsLoading')}</p>}
-    {!loading && !failed && items?.length === 0 && <p class="capability-empty">{t('sidebar.skillsEmpty')}</p>}
-    {(items?.length ?? 0) > 0 && shown.length === 0 && <p class="capability-empty">{t('skills.noMatch')}</p>}
+    {!loading && !failed && !admin.open && local?.length === 0 && <p class="capability-empty">{t('sidebar.skillsEmpty')}</p>}
+    {!admin.open && searching && (local?.length ?? 0) > 0 && shown.length === 0 && <p class="capability-empty">{t('skills.noMatch')} <button class="btn" onClick={create}>{t('cap.addSkill')}</button></p>}
     {groups.map(group => {
       const label = group.plugin || t('skills.standalone');
       const open = searching || groups.length === 1 || (toggled[group.plugin] ?? (!long || !group.plugin));
@@ -65,10 +87,12 @@ export function SkillsPage({ onPick, onClose }: { onPick: (name: string) => void
               <span class="skill-name">{skill.display_name || short}</span>
               <span class="skill-desc">{skill.description}</span>
             </button>
+            {skill.removable && admin.remove(skill.name)}
           </li>)}
         </ul>}
       </section>;
     })}
+    </>}
   </CapabilityPage>;
 }
 
@@ -77,9 +101,18 @@ const STATUS = { connected: 'sidebar.mcpConnected', connecting: 'sidebar.mcpConn
 export function McpPage({ mcp, onClose }: { mcp: McpState; onClose: () => void }) {
   const t = useT();
   const servers = mcp.status?.servers ?? [];
+  const admin = useCapabilityEditor(false, mcp.refresh);
+  const connected = servers.filter(s => s.status === 'connected').length;
+  const failed = servers.filter(s => s.status === 'error').length;
   const blocked = mcp.status?.blocked ?? [];
   return <CapabilityPage title={t('sidebar.mcp')} intro={t('mcp.intro')} onClose={onClose}
-    actions={<button type="button" class="btn" disabled={mcp.loading} onClick={mcp.refresh}>{t('mcp.refresh')}</button>}>
+    actions={<div class="cap-actions">{admin.add}<button type="button" class="btn" disabled={mcp.loading} onClick={mcp.refresh}>{t('mcp.refresh')}</button></div>}>
+    {admin.editor}
+    {servers.length > 0 && <div class="cap-summary">
+      <span>{t('cap.total', { n: servers.length })}</span>
+      <span>{t('cap.connected', { n: connected })}</span>
+      {failed > 0 && <span class="capability-error">{t('cap.failed', { n: failed })}</span>}
+    </div>}
     {mcp.session && <div class="mcp-session-control">
       <span>{t(mcp.session.paused ? 'mcp.sessionPaused' : 'mcp.sessionEnabled')}</span>
       <button type="button" class="btn" disabled={mcp.switching} onClick={() => void mcp.toggleSession()}>
@@ -102,13 +135,19 @@ export function McpPage({ mcp, onClose }: { mcp: McpState; onClose: () => void }
       {servers.map(server => <li key={server.name} class="capability-row">
         <span class="capability-main">
           <span class="capability-name">{server.name}</span>
-          {server.error && <span class="capability-error">{server.error}</span>}
+          {mcp.status?.user_servers && <span class="capability-desc">{t(mcp.status.user_servers.includes(server.name) ? 'cap.user' : 'cap.project')}</span>}
         </span>
         <span class="capability-state">
           <span class={`mcp-status-dot ${server.status}`} />
           {t(STATUS[server.status as keyof typeof STATUS] ?? 'sidebar.mcpDisconnected')}
           {server.tool_count != null && <span class="capability-count">{t('sidebar.mcpTools', { n: server.tool_count })}</span>}
         </span>
+        {mcp.status?.user_servers?.includes(server.name) && admin.remove(server.name)}
+        {server.error && <details class="cap-details">
+          <summary>{t(server.error.includes('Cannot access directory') ? 'cap.directory'
+            : server.error.includes('context not found') ? 'cap.docker' : 'cap.details')}</summary>
+          <pre>{server.error}</pre>
+        </details>}
       </li>)}
     </ul>
   </CapabilityPage>;

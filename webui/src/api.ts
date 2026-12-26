@@ -893,6 +893,7 @@ export interface McpServerInfo {
 }
 
 export interface McpStatusInfo {
+  user_servers?: string[];
   servers: McpServerInfo[];
   /** Whether the current project is trusted for MCP. Absent on older daemons — treat as untrusted. */
   trusted?: boolean;
@@ -928,6 +929,7 @@ export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string 
 // --- User-invocable skills (for the input "+" attach menu) ---
 
 export interface SkillInfo {
+  removable?: boolean;
   name: string;
   display_name?: string;
   description: string;
@@ -2847,4 +2849,46 @@ async function postDshChange(change: object): Promise<void> {
   });
   if (!response.ok) throw await failure(response);
   window.dispatchEvent(new Event('dsh-packages-changed'));
+}
+
+export type CapabilityChange =
+  | { action: 'add_stdio'; name: string; command: string; args: string[] }
+  | { action: 'add_http'; name: string; url: string }
+  | { action: 'add_skill'; name: string; description: string; body: string }
+  | { action: 'remove_mcp' | 'remove_skill'; name: string };
+
+export async function changeCapability(change: CapabilityChange): Promise<{ runtime_reloaded: boolean }> {
+  return readJson(await apiFetch('/capabilities/change', {
+    method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+  }));
+}
+
+export interface HubItem {
+  name: string;
+  installed: boolean;
+  category?: string;
+  author?: string;
+  version?: string;
+  description?: string;
+  zh?: string;
+  verified?: boolean;
+  link?: string;
+}
+export interface SkillHubCatalog {
+  items: HubItem[];
+  categories: { k: string; zh: string; en: string }[];
+  writable: boolean;
+}
+export type HubChange = { action: 'sync' } | { action: 'install' | 'uninstall' | 'update'; name: string };
+
+export async function getSkillHub(): Promise<SkillHubCatalog> {
+  return readJson(await apiFetch('/skills/market', { headers: authHeaders(), cache: 'no-store' }));
+}
+
+export async function changeSkillHub(change: HubChange): Promise<{ runtime_reloaded: boolean }> {
+  return readJson(await apiFetch('/skills/market', {
+    method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+  }));
 }

@@ -103,28 +103,37 @@ fn install_external(
         std::fs::create_dir_all(parent).ok();
     }
 
+    materialize_external(dirs, ext, target_rel, &target_abs)
+}
+
+fn materialize_external(
+    dirs: &ProductDirs,
+    ext: &ExternalSource,
+    target_rel: String,
+    target_abs: &Path,
+) -> Result<String> {
     let git = super::marketplace::find_git()?;
     match ext {
         ExternalSource::Url { url, pin } | ExternalSource::Git { url, pin } => {
             validate_git_url(url)?;
-            git_clone_with_pin(&git, url, &target_abs, pin, dirs.user())
+            git_clone_with_pin(&git, url, target_abs, pin, dirs.user())
                 .with_context(|| format!("clone {}", url))?;
         }
         ExternalSource::Github { repo, pin } => {
             let url = expand_github_repo(repo)?;
-            git_clone_with_pin(&git, &url, &target_abs, pin, dirs.user())
+            git_clone_with_pin(&git, &url, target_abs, pin, dirs.user())
                 .with_context(|| format!("clone {}", url))?;
         }
         ExternalSource::GitSubdir { url, path, pin } => {
             // The recorded plugin_dir points INTO the subtree, so return early
             // with the subdir-qualified path rather than the clone root.
-            return git_subdir_clone(&git, url, path, pin, &target_abs, dirs.user())
+            return git_subdir_clone(&git, url, path, pin, target_abs, dirs.user())
                 .map(|_| format!("{}/{}", target_rel, normalize_rel_subdir(path)))
                 .with_context(|| format!("git-subdir clone {} ({})", url, path));
         }
         ExternalSource::Local { path } => {
             let src = expand_local_path(path)?;
-            copy_plugin_tree(&src, &target_abs)
+            copy_plugin_tree(&src, target_abs)
                 .with_context(|| format!("copy {}", src.display()))?;
         }
     }
@@ -772,6 +781,100 @@ pub fn install(
     }
 }
 
+/// Refresh a user plugin at its registered location. Inline plugins already
+/// follow the marketplace checkout. External downloads must finish before the
+/// old tree is moved. Never uninstall or change scope on a failed refresh.
+pub fn refresh_user_plugin(
+    dirs: &ProductDirs,
+    plugin: &str,
+    marketplace: &str,
+) -> Result<InstalledPluginInfo> {
+    if plugin.is_empty()
+        || marketplace.is_empty()
+        || sanitize_name(plugin) != plugin
+        || sanitize_name(marketplace) != marketplace
+    {
+        bail!("invalid plugin or marketplace key");
+    }
+    let root = paths::plugins_root(dirs.user()).context("no plugin home")?;
+    let state_path = paths::installed_plugins_file(dirs.user()).context("no plugin state")?;
+    let id = plugin_id(plugin, marketplace);
+    let installed = load_installed_plugins_file(&state_path)?;
+    let old = installed
+        .plugins
+        .get(&id)
+        .context("plugin is not installed")?;
+    let markets = load_marketplaces_file(&paths::marketplaces_file(dirs.user()).unwrap())?;
+    let market = markets
+        .marketplaces
+        .get(marketplace)
+        .context("unknown marketplace")?;
+    let base = format!("marketplaces/{marketplace}");
+    let manifest = super::manifest::load_marketplace_manifest(&root.join(&base))?;
+    let source = match manifest {
+        Some(m) => {
+            m.plugins
+                .into_iter()
+                .find(|p| sanitize_name(&p.name) == plugin)
+                .context("plugin missing from marketplace")?
+                .source
+        }
+        None => PluginSource::Inline("./".into()),
+    };
+    let expected = match source {
+        PluginSource::Inline(path) => resolve_inline_dir(&path, &base)?,
+        PluginSource::External(ext) if external_matches_marketplace(&ext, &market.source) => base,
+        PluginSource::External(ext) => {
+            let rel = format!("installed/{marketplace}/{plugin}");
+            let target = root.join(&rel);
+            let parent = target.parent().context("missing plugin parent")?;
+            std::fs::create_dir_all(parent)?;
+            let stage = tempfile::Builder::new()
+                .prefix(".update-")
+                .tempdir_in(parent)?;
+            let next = stage.path().join("new");
+            let new_dir = materialize_external(dirs, &ext, rel.clone(), &next)?;
+            if new_dir != old.plugin_dir
+                || !next.join(Path::new(&new_dir).strip_prefix(&rel)?).is_dir()
+            {
+                bail!("plugin location changed or missing; reinstall explicitly");
+            }
+            let current = load_installed_plugins_file(&state_path)?;
+            if !current.plugins.get(&id).is_some_and(|p| {
+                p.installed_at == old.installed_at && p.plugin_dir == old.plugin_dir
+            }) {
+                bail!("installation changed during refresh");
+            }
+            let backup = stage.path().join("previous");
+            let had_old = target.try_exists()?;
+            if had_old {
+                std::fs::rename(&target, &backup)?;
+            }
+            if let Err(error) = std::fs::rename(&next, &target) {
+                if had_old && std::fs::rename(&backup, &target).is_err() {
+                    let saved = stage.keep();
+                    bail!(
+                        "could not restore previous plugin from {}: {error}",
+                        saved.display()
+                    );
+                }
+                return Err(error.into());
+            }
+            new_dir
+        }
+        PluginSource::Unknown(_) => bail!("unsupported plugin source"),
+    };
+    if expected != old.plugin_dir || !root.join(&expected).is_dir() {
+        bail!("plugin location changed or missing; reinstall explicitly");
+    }
+    Ok(InstalledPluginInfo {
+        plugin: plugin.into(),
+        marketplace: marketplace.into(),
+        plugin_dir: expected,
+        scope: InstallScope::User,
+    })
+}
+
 /// Ensure a plugin from a marketplace is fully installed (user scope),
 /// automatically recovering from missing marketplace registrations or
 /// deleted clones. This is the single entry-point for `/guide` auto-install
@@ -1124,7 +1227,18 @@ mod tests {
         let abs = paths::plugins_root(dirs.user())
             .unwrap()
             .join(&info.plugin_dir);
-        assert!(abs.join("skills/x/SKILL.md").exists(), "local copy missing");
+        let skill = abs.join("skills/x/SKILL.md");
+        assert!(skill.exists(), "local copy missing");
+        std::fs::write(local_src.join("skills/x/SKILL.md"), "updated").unwrap();
+        refresh_user_plugin(&dirs, "loc", "mp_local").unwrap();
+        assert_eq!(std::fs::read_to_string(&skill).unwrap(), "updated");
+        std::fs::remove_dir_all(local_src).unwrap();
+        assert!(refresh_user_plugin(&dirs, "loc", "mp_local").is_err());
+        assert_eq!(std::fs::read_to_string(skill).unwrap(), "updated");
+        assert!(list_installed(&dirs)
+            .unwrap()
+            .iter()
+            .any(|p| p.plugin == "loc"));
     }
 
     /// Real-world ascend pattern: the marketplace.json's plugin source URL

@@ -437,7 +437,7 @@ impl Plugins for DiskPlugins {
             )
         })
         .await?;
-        self.settle(job, done, &tr(SMsg::PluginInstalledVerb))
+        self.settle(job, done, &tr(SMsg::PluginInstalledVerb), true)
     }
 
     async fn update(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
@@ -447,8 +447,16 @@ impl Plugins for DiskPlugins {
         let job = format!("{plugin}@{market}");
         let (plugin, market) = (plugin.to_string(), market.to_string());
         let scope = scope_in(scope);
+        let refresh_user = matches!(scope, InstallScope::User);
         let done = spawn(move || {
-            // 先卸后装,两步当一件事:中途断了该说的是「更新没成」,而不是「卸好了」
+            if refresh_user {
+                return installer::refresh_user_plugin(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    &plugin,
+                    &market,
+                );
+            }
+            // 项目和本地范围先卸后装,两步当一件事:中途断了该说的是「更新没成」,而不是「卸好了」
             // 再加一句「装不上」。卸不掉不当失败——它可能本来就没装干净,而这一步
             // 的目的是让下面那一步能装。
             let _ = installer::uninstall(
@@ -465,7 +473,7 @@ impl Plugins for DiskPlugins {
             )
         })
         .await?;
-        self.settle(job, done, &tr(SMsg::PluginUpdatedVerb))
+        self.settle(job, done, &tr(SMsg::PluginUpdatedVerb), !refresh_user)
     }
 
     async fn uninstall(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
@@ -758,6 +766,7 @@ impl DiskPlugins {
         job: String,
         done: Result<InstalledPluginInfo, anyhow::Error>,
         verb: &str,
+        remove_on_cancel: bool,
     ) -> Result<String, String> {
         let info = match done {
             Ok(info) => info,
@@ -773,7 +782,9 @@ impl DiskPlugins {
             }
         };
         let id = format!("{}@{}", info.plugin, info.marketplace);
-        if !self.wanted(&job) {
+        // A refresh replaces files of a previously installed plugin. Cancelling
+        // the wait must never remove that existing installation.
+        if !self.wanted(&job) && remove_on_cancel {
             let (p, m, s) = (info.plugin, info.marketplace, info.scope);
             let _ =
                 installer::uninstall(&atomcode_coding::config::product_dirs_from_env(), &p, &m, s);

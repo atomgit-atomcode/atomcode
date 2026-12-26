@@ -3,7 +3,7 @@ import { createServer } from 'vite';
 import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-const fixture = `import {h,render} from 'preact'; import {McpPage} from '/src/components/CapabilityPages.tsx'; import {useMcp} from '/src/mcp.ts'; import {SettingsProvider} from '/src/settings.tsx'; import '/src/styles/theme.css'; import '/src/styles/app.css'; function Page({session}){return h(McpPage,{mcp:useMcp(session,true),onClose(){}});} window.selectSession = session => render(h(SettingsProvider,null,h(Page,{session})),document.getElementById('root')); window.selectSession('a');`;
+const fixture = `import {h,render} from 'preact'; import {McpPage,SkillsPage} from '/src/components/CapabilityPages.tsx'; import {useMcp} from '/src/mcp.ts'; import {SettingsProvider} from '/src/settings.tsx'; import '/src/styles/theme.css'; import '/src/styles/app.css'; function Page({session}){return h(McpPage,{mcp:useMcp(session,true),onClose(){}});} window.selectSession = session => render(h(SettingsProvider,null,h(Page,{session})),document.getElementById('root')); window.skills = () => render(h(SettingsProvider,null,h(SkillsPage,{onClose(){},onPick(){}})),document.getElementById('root')); window.selectSession('a');`;
 const server = await createServer({root:resolve(import.meta.dirname,'..'),server:{host:'127.0.0.1',port:0},plugins:[{
   name:'mcp-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{if(req.url!='/__mcp_fixture')return next();res.setHeader('Content-Type','text/html');res.end('<html><body><div id="root"></div><script type="module" src="/__mcp_fixture.js"></script></body></html>');});},
   resolveId(id){if(id==='/__mcp_fixture.js')return '\0mcp-fixture.js';},load(id){if(id==='\0mcp-fixture.js')return fixture;},
@@ -21,7 +21,19 @@ try {
   if(hold)await new Promise(resolve=>{release=resolve;});
   if(!hold)states[body.session]=body.paused;return route.fulfill({json:{paused:body.paused}});
  });
- await page.route('**/mcp/status',r=>r.fulfill({json:{servers:[{name:'fixture',status:'connected',tool_count:1}],trusted:true,blocked:[]}}));
+ const changes = [];
+ const servers = [{name:'fixture',status:'connected',tool_count:1}, {name:'fs',status:'error',error:'Cannot access directory /tmp/'+'a'.repeat(400)}];
+ const skills = [{name:'plugin:fixed',description:'Plugin'}];
+ await page.route('**/skills', r => r.fulfill({json:skills}));
+ await page.route('**/mcp/status',r=>r.fulfill({json:{servers,user_servers:['fs'],trusted:true,blocked:[]}}));
+ await page.route('**/capabilities/change', r => {
+   const change = r.request().postDataJSON();
+   changes.push(change);
+   if (change.action === 'remove_mcp') servers.pop();
+   if (change.action === 'add_skill') skills.push({...change, removable:true});
+   if (change.action === 'remove_skill') skills.pop();
+   return r.fulfill({json:{runtime_reloaded:true}});
+ });
  await page.goto(server.resolvedUrls.local[0]+'__mcp_fixture');
 
  const pause=()=>page.locator('.mcp-session-control button').filter({hasText:/暂停全部|Pause all/});
@@ -37,5 +49,67 @@ try {
  while(!release)await new Promise(resolve=>setTimeout(resolve,5));release();await page.waitForFunction(()=>!document.querySelector('.mcp-session-control button')?.disabled);await pause().waitFor();
  assert.equal(states.b,false);assert.deepEqual(writes.at(-1),{session:'a',paused:true});
  await page.screenshot({path:'/tmp/atomcode-mcp-session.png'});assert.deepEqual(errors,[]);
+ await page.setViewportSize({width:375,height:740});
+ const details = page.locator('.cap-details');
+ assert.equal(await details.locator('pre').isVisible(),false);
+ await details.locator('summary').click();
+ await details.locator('pre').waitFor();
+ assert(await page.locator('.capability-page').evaluate(el=>el.scrollWidth<=el.clientWidth));
+ assert.equal(await page.locator('.cap-remove').count(),1);
+ page.on('dialog', dialog => dialog.accept());
+ await page.locator('.cap-remove').click();
+ await details.waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'remove_mcp',name:'fs'});
+ const add = page.locator('.capability-header .btn-primary');
+ const submit = page.locator('.cap-editor button[type=submit]');
+ await add.click();
+ await page.fill('[name=name]','test');
+ await page.fill('[name=command]','node');
+ await page.fill('[name=args]','one two\nthree');
+ await submit.click();
+ await submit.waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'add_stdio',name:'test',command:'node',args:['one two','three']});
+ await add.click();
+ await page.selectOption('.cap-editor select','http');
+ await page.fill('[name=name]','docs');
+ await page.fill('[name=url]','https://example.org/mcp');
+ await submit.click();
+ await submit.waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'add_http',name:'docs',url:'https://example.org/mcp'});
+ const hub = {name:'sample', author:'Jo', description:'Sample plugin', category:'testing', installed:false};
+ await page.route('**/skills/market', r => {
+   if(r.request().method()==='GET') return r.fulfill({json:{items:[hub], categories:[{k:'testing',zh:'测试',en:'Testing'}],writable:true}});
+   const op=r.request().postDataJSON();
+   changes.push(op);
+   if(op.action!=='sync') hub.installed=op.action!=='uninstall';
+   return r.fulfill({json:{runtime_reloaded:true}});
+ });
+ await page.evaluate(()=>window.skills());
+ await page.locator('.hub-tabs button').nth(1).click();
+ await page.locator('.hub-tools select').selectOption('testing');
+ await page.locator('.capability-search').fill('Jo');
+ await page.locator('.hub-info summary').click();
+ await page.locator('.hub-row .btn').click();
+ await page.locator('.hub-row .cap-remove').waitFor();
+ assert.deepEqual(changes.at(-1),{action:'install',name:'sample'});
+ await page.locator('.hub-row .btn').click();
+ await page.locator('.hub-row .cap-remove').click();
+ await page.locator('.hub-row .cap-remove').waitFor({state:'detached'});
+ assert.deepEqual(changes.slice(-2).map(c=>c.action),['update','uninstall']);
+ await page.locator('.hub-tools button').click();
+ await page.waitForFunction(()=>!document.querySelector('.hub-tools button').disabled);
+ assert.equal(changes.at(-1).action,'sync');
+ await page.locator('.capability-search').fill('demo');
+ await page.locator('.skill-hub .capability-empty button').click();
+ assert.equal(await page.inputValue('[name=name]'),'demo');
+ await page.fill('[name=description]','Review');
+ await page.fill('[name=body]','Check tests');
+ await submit.click();
+ await page.locator('.cap-remove').waitFor();
+ assert.deepEqual(changes.at(-1),{action:'add_skill',name:'demo',description:'Review',body:'Check tests'});
+ await page.locator('.cap-remove').click();
+ await page.locator('.cap-remove').waitFor({state:'detached'});
+ assert.deepEqual(changes.at(-1),{action:'remove_skill',name:'demo'});
+ assert.deepEqual(errors,[]);
  console.log('MCP pause/resume, busy refusal and stale-session isolation passed');
 }finally{await browser.close();await server.close();}
