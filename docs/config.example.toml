@@ -473,6 +473,8 @@ theme = "auto"
 
 # Autonomous goals: bounded recovery while this runtime remains alive.
 # /loop quota waits share these provider-recovery limits (not the evaluator tier).
+# A /loop round the provider failed is tried again with the same delays, never sooner
+# than the cadence; max_attempts failures in a row end the loop.
 # Known quota resets are verified before resuming the interrupted iteration;
 # refreshing the plan can bring that verification forward without resetting limits.
 # Existing goal round/time caps still apply. 0 attempts disables that retry tier.

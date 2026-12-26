@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 mod goal_evidence_tests;
 
 mod recovery;
-pub(crate) use recovery::transient_provider_failure;
 use recovery::RetryBudget;
+pub(crate) use recovery::{passing_failure, transient_provider_failure};
 pub use recovery::{GoalRecoveryKind, GoalRecoveryProgress};
 
 /// Stop the loop after this many CONSECUTIVE "not met" rounds that made no forward
@@ -644,10 +644,32 @@ pub fn goal_cap_stop_note(why: &str, max_rounds: Option<u32>) -> String {
     }
 }
 
+/// What a loop says about a round the provider failed: when it tries again (seconds,
+/// failures in a row, how many it takes), or that it has stopped.
+fn loop_failure_note(again: Option<(u32, u32, u32)>) -> String {
+    let zh = atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn;
+    match (again, zh) {
+        (Some((secs, failed, limit)), true) => {
+            format!("这一轮因模型服务出错没有跑完，{secs} 秒后再试（{failed}/{limit}）")
+        }
+        (Some((secs, failed, limit)), false) => {
+            format!("the model service failed this round; trying again in {secs}s ({failed}/{limit})")
+        }
+        (None, true) => "循环已停止：模型服务出错，这一轮没有跑完。处理后用 /loop 重新开始。".into(),
+        (None, false) => {
+            "The loop stopped: the model service failed this round. Start it again with /loop once that is put right.".into()
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LoopState {
     pub id: u64,
     pub label: String,
+    /// What the round now running was asked, to ask again if it fails.
+    pub prompt: String,
+    /// Rounds in a row the provider failed.
+    failed_rounds: u32,
     pub active: bool,
     pub round: u32,
     pub max_rounds: u32,
@@ -676,7 +698,9 @@ impl LoopState {
         let cancel = CancellationToken::new();
         Self {
             id,
+            prompt: label.clone(),
             label,
+            failed_rounds: 0,
             active: true,
             round: 0,
             max_rounds,
@@ -793,6 +817,43 @@ impl LoopState {
     pub fn completed_round(&mut self) {
         self.invalidate_quota();
         self.quota_budget.reset();
+        self.failed_rounds = 0;
+    }
+
+    /// The loop does not outlive the failure of this round.
+    pub fn stopped_by_failure(&self) -> String {
+        loop_failure_note(None)
+    }
+
+    /// What starts the next round after the provider failed this one for the moment:
+    /// the same thing said again, unless the model had already asked for another.
+    /// The wait grows with every failure in a row and is never shorter than the
+    /// cadence, and `[goal.recovery] max_attempts` failures in a row end the loop.
+    pub fn round_after_failure(
+        &mut self,
+        asked: Option<WakeupRequest>,
+        retry_after: Option<u64>,
+    ) -> Option<WakeupRequest> {
+        let attempts = self.recovery_policy.max_attempts.min(100);
+        if self.failed_rounds >= attempts {
+            return None;
+        }
+        self.failed_rounds += 1;
+        let last = WakeupRequest {
+            delay_seconds: 0,
+            prompt: self.prompt.clone(),
+            reason: String::new(),
+        };
+        let next = self.next_round(asked).unwrap_or(last);
+        let delay = recovery::backoff_secs(&self.recovery_policy, self.failed_rounds)
+            .max(retry_after.unwrap_or(0))
+            .max(u64::from(next.delay_seconds));
+        let delay_seconds = u32::try_from(delay).unwrap_or(u32::MAX);
+        Some(WakeupRequest {
+            delay_seconds,
+            reason: loop_failure_note(Some((delay_seconds, self.failed_rounds, attempts))),
+            ..next
+        })
     }
 
     /// `0` deliberately opts out of the coarse iteration cap. Exact no-progress

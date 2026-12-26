@@ -3,7 +3,9 @@
 //! completion still wakes the model; a generation change forgets notifications
 //! and leaves polling available.
 use crate::discipline::started_job;
-use atomcode_capabilities::tools::bash::{job_finished, observe_completion, BackgroundCompletion};
+use atomcode_capabilities::tools::bash::{
+    job_finished, list_jobs, observe_completion, BackgroundCompletion,
+};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::tool::{ToolCall, ToolResult};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
@@ -235,6 +237,9 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Back
 /// would end: it may be the server the next step needs.
 const TIMED_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// How much of a command [`BackgroundJobs::named`] shows.
+const NAMED_COMMAND_CHARS: usize = 60;
+
 #[derive(Default)]
 pub(crate) struct BackgroundJobs {
     generation: u64,
@@ -351,6 +356,38 @@ impl BackgroundJobs {
     }
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+    /// The jobs still being waited for, for a person to read: `bash-2 (npm run dev)`.
+    /// `None` when there are none.
+    pub fn named(&self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let known = list_jobs();
+        let mut ids: Vec<_> = self.pending.iter().collect();
+        ids.sort_unstable();
+        let names: Vec<String> = ids
+            .into_iter()
+            .map(|id| {
+                let command = known
+                    .iter()
+                    .find(|job| job.job_id == *id)
+                    .and_then(|job| job.command.trim().lines().next());
+                match command {
+                    Some(command) => {
+                        let short: String = command.chars().take(NAMED_COMMAND_CHARS).collect();
+                        let more = if short.len() < command.len() {
+                            "…"
+                        } else {
+                            ""
+                        };
+                        format!("{id} ({short}{more})")
+                    }
+                    None => id.clone(),
+                }
+            })
+            .collect();
+        Some(names.join(", "))
     }
     pub async fn next(&mut self) -> BackgroundCompletion {
         // Called only when pending; a generation reset drops all outstanding waits.

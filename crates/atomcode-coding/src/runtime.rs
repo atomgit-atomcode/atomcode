@@ -48,9 +48,9 @@ use atomcode_kernel::provider::LlmProvider;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controllers::{
-    goal_cap_stop_note, goal_continuation_message, summarize_for_goal, transient_provider_failure,
-    EvalOutcome, GoalPhase, GoalProgress, GoalRecoveryKind, GoalResult, GoalState, GoalTerminal,
-    LoopProgress, LoopState, ScheduleWakeupTool, WakeupRequest,
+    goal_cap_stop_note, goal_continuation_message, passing_failure, summarize_for_goal,
+    transient_provider_failure, EvalOutcome, GoalPhase, GoalProgress, GoalRecoveryKind, GoalResult,
+    GoalState, GoalTerminal, LoopProgress, LoopState, ScheduleWakeupTool, WakeupRequest,
 };
 use crate::parts::{
     prepare_with_plugin_hook_source_reusing_lease, SessionBinding, SessionLeaseSource,
@@ -1193,10 +1193,19 @@ pub enum SubmitReceipt {
 pub enum RuntimeError {
     GoalUnavailable(String),
     Busy,
+    /// Only commands this session left running in the background are in the way;
+    /// they are named, since nothing else on the screen says so.
+    BackgroundJobsRunning {
+        jobs: String,
+    },
     CancellationPending,
     Cancelled,
-    SessionInUse { id: String },
-    StaleRequest { id: RequestId },
+    SessionInUse {
+        id: String,
+    },
+    StaleRequest {
+        id: RequestId,
+    },
     NoPendingPolicyIntervention,
     InvalidPolicyRecoveryAction,
     DeliveryFailed,
@@ -1207,8 +1216,13 @@ pub enum RuntimeError {
     SessionReferenceUnavailable(String),
     ReconfigureFailed(String),
     InvalidWorkingDirectory(String),
-    UndoOutOfRange { requested: usize, available: usize },
-    RewindPointUnavailable { turn_id: u64 },
+    UndoOutOfRange {
+        requested: usize,
+        available: usize,
+    },
+    RewindPointUnavailable {
+        turn_id: u64,
+    },
     CodeRewindUnavailable(String),
 }
 
@@ -1217,6 +1231,7 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::GoalUnavailable(message) | Self::CommandRefused(message) => f.write_str(message),
             Self::Busy => f.write_str("coding runtime is busy"),
+            Self::BackgroundJobsRunning { jobs } => f.write_str(&jobs_in_the_way(jobs)),
             Self::CancellationPending => f.write_str("the previous turn is still stopping"),
             Self::Cancelled => f.write_str("coding runtime operation was cancelled"),
             Self::SessionInUse { id } => {
@@ -1254,6 +1269,14 @@ impl fmt::Display for RuntimeError {
                 write!(f, "code rewind is unavailable: {reason}")
             }
         }
+    }
+}
+
+fn jobs_in_the_way(jobs: &str) -> String {
+    if atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn {
+        format!("后台命令还没结束：{jobs}。等它结束，或让 AtomCode 停掉它，然后再试。")
+    } else {
+        format!("A background command has not finished: {jobs}. Wait for it to end, or have AtomCode stop it, then try again.")
     }
 }
 
@@ -6891,6 +6914,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(state) = loop_state.as_mut() {
                             state.round = state.round.saturating_add(1);
                             state.last_reason = Some(wakeup.reason);
+                            state.prompt.clone_from(&wakeup.prompt);
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
                         let command = if pending_local_context.is_empty() {
@@ -8705,8 +8729,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Busy)); continue;
                         }
                         let mutation = matches!(args.trim(), "on" | "off") || args.trim().starts_with("waive ");
-                        if args.trim() == "on" && (background_jobs.pending() || background_jobs.uncollected()) {
-                            let _ = done.send(Err(RuntimeError::CommandRefused("Collect or stop background jobs before enabling quality.".into()))); continue;
+                        if args.trim() == "on" {
+                            if let Some(jobs) = background_jobs.named() {
+                                let _ = done.send(Err(RuntimeError::BackgroundJobsRunning { jobs })); continue;
+                            }
                         }
                         if mutation && (active_turn.is_some() || held_turn.is_some() || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
                             let _ = done.send(Err(RuntimeError::CommandRefused("Change quality policy only while idle, with goal/loop stopped.".into()))); continue;
@@ -10191,16 +10217,21 @@ fn spawn_runtime_owner_with_optional_agent(
                         done,
                     }) => {
                         if request_generation != generation || compaction_suspended
-                            || (matches!(&target, ReprepareTarget::McpSessionPaused { .. }) && (active_turn.is_some() || pending_mcp_reconnect.is_some() || held_turn.is_some() || background_jobs.pending() || background_jobs.uncollected() || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active))) {
+                            || (matches!(&target, ReprepareTarget::McpSessionPaused { .. }) && (active_turn.is_some() || pending_mcp_reconnect.is_some() || held_turn.is_some() || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active))) {
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
                         }
                         let forking = matches!(&target, ReprepareTarget::Fork { .. });
                         if forking && (active_turn.is_some() || compactions.is_active() || !pending_requests.is_empty() || held_turn.is_some()
-                            || pending_mcp_reconnect.is_some() || background_jobs.pending() || background_jobs.uncollected()
-                            || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
+                            || pending_mcp_reconnect.is_some() || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
+                        }
+                        if forking || matches!(&target, ReprepareTarget::McpSessionPaused { .. }) {
+                            if let Some(jobs) = background_jobs.named() {
+                                let _ = done.send(Err(RuntimeError::BackgroundJobsRunning { jobs }));
+                                continue;
+                            }
                         }
                         let Some(mut runtime) = resources.take() else {
                             let _ = done.send(Err(RuntimeError::Unavailable));
@@ -12155,12 +12186,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         let quota_source = (reason == StopReason::RateLimited)
                                             .then_some(main_quota_reset_secs).flatten()
                                             .and_then(|secs| resources.as_ref().and_then(|runtime| runtime.parts.rate_limit_source(&runtime.config.base_url)).cloned().and_then(|source| source.account_id().filter(|id| !id.is_empty()).map(|account| (secs, source, account))));
-                                        let recoverable = match reason {
-                                            StopReason::Timeout => main_failure_retryable != Some(false),
-                                            StopReason::ProviderError => main_failure_retryable == Some(true),
-                                            StopReason::RateLimited => main_failure_retryable == Some(true) && main_quota_reset_secs.is_none(),
-                                            _ => false,
-                                        };
+                                        let recoverable = passing_failure(reason, main_failure_retryable, main_quota_reset_secs.is_some());
                                         let mut keep_goal_registered = false;
                                         if goal_questions.continued.values().any(|(_, queued)| !queued) && !goal_questions::GoalQuestions::has_independent_work(&snapshot.messages) && evaluate {
                                             state.pause_for_recovery("等待用户回答待答问题；本轮没有独立工具工作，自动续跑已暂停。用 /goal questions 查看并回复。");
@@ -12269,6 +12295,21 @@ fn spawn_runtime_owner_with_optional_agent(
                                             held_turn = Some((turn_id, reason, snapshot, stats));
                                             continue;
                                         }
+                                        let passing = agent_available
+                                            && persistence_failure.is_none()
+                                            && pending_policy_intervention.is_none()
+                                            && passing_failure(reason, main_failure_retryable, main_quota_reset_secs.is_some());
+                                        let again = passing
+                                            .then(|| state.round_after_failure(pending_wakeup.take(), main_retry_after_secs))
+                                            .flatten();
+                                        if let Some(wakeup) = again {
+                                            tracing::info!(generation, loop_id = state.id, delay_secs = wakeup.delay_seconds, "loop round failed; next one scheduled");
+                                            state.last_reason = Some(wakeup.reason.clone());
+                                            arm_loop_round(&loop_fire_tx, generation, state, wakeup);
+                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
+                                            held_turn = Some((turn_id, reason, snapshot, stats));
+                                            continue;
+                                        }
                                         if reason == StopReason::Stopped {
                                             state.completed_round();
                                             // The person's cadence, or failing
@@ -12277,17 +12318,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             // that choice so there is one
                                             // answer to "when is the next one".
                                             if let Some(wakeup) = state.next_round(pending_wakeup.take()) {
-                                                let cancel = state.cancel.clone();
-                                                let controller_id = state.id;
-                                                let epoch = state.quota_epoch;
-                                                let tx = loop_fire_tx.clone();
-                                                let delay = std::time::Duration::from_secs(wakeup.delay_seconds as u64);
-                                                tokio::spawn(async move {
-                                                    tokio::select! {
-                                                        _ = tokio::time::sleep(delay) => { let _ = tx.send((generation, controller_id, epoch, wakeup)); }
-                                                        _ = cancel.cancelled() => {}
-                                                    }
-                                                });
+                                                arm_loop_round(&loop_fire_tx, generation, state, wakeup);
                                                 held_turn = Some((turn_id, reason, snapshot, stats));
                                                 continue;
                                             }
@@ -12301,6 +12332,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                             } else { format!("ended: {reason:?}") });
                                             if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(state.last_reason.clone().unwrap_or_default()));
+                                            } else if matches!(reason, StopReason::ProviderError | StopReason::Timeout | StopReason::RateLimited) {
+                                                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(state.stopped_by_failure()));
                                             }
                                         }
                                         state.cancel.cancel();
@@ -13691,6 +13724,25 @@ async fn checked_quota(
     } else {
         QuotaCheck::Windows { account, windows }
     }
+}
+
+/// Start the loop's next round once its wait is over, unless the loop ends first.
+fn arm_loop_round(
+    tx: &mpsc::UnboundedSender<(u64, u64, u64, WakeupRequest)>,
+    generation: u64,
+    state: &LoopState,
+    wakeup: WakeupRequest,
+) {
+    let tx = tx.clone();
+    let cancel = state.cancel.clone();
+    let (controller_id, epoch) = (state.id, state.quota_epoch);
+    let delay = std::time::Duration::from_secs(u64::from(wakeup.delay_seconds));
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => { let _ = tx.send((generation, controller_id, epoch, wakeup)); }
+            _ = cancel.cancelled() => {}
+        }
+    });
 }
 
 fn arm_loop_quota_retry(

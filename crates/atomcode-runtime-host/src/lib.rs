@@ -1621,6 +1621,9 @@ fn command_error(error: RuntimeError) -> CommandError {
         RuntimeError::Busy => CommandError::Busy {
             reason: tr(SMsg::RuntimeBusy).into_owned(),
         },
+        RuntimeError::BackgroundJobsRunning { .. } => CommandError::Busy {
+            reason: error.to_string(),
+        },
         RuntimeError::StaleRequest { .. } => CommandError::StaleQuestion,
         _ => CommandError::Unavailable,
     }
@@ -3806,6 +3809,9 @@ pub fn refused(error: RuntimeError) -> HostError {
             },
             RuntimeError::Busy => HostError::Busy {
                 reason: tr(SMsg::RuntimeBusy).into_owned(),
+            },
+            RuntimeError::BackgroundJobsRunning { .. } => HostError::Busy {
+                reason: error.to_string(),
             },
             RuntimeError::Cancelled => HostError::Cancelled,
             RuntimeError::SessionInUse { id } => HostError::SessionInUse { id },
