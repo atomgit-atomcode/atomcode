@@ -71,7 +71,9 @@ impl std::error::Error for CatalogSessionPreviewError {}
 #[derive(Clone, Debug)]
 pub struct PreparedCatalogSessionResume {
     pub project_bucket: String,
-    pub view: CatalogSessionView,
+    /// The index of the session to resume. Its conversation is not here: opening
+    /// the session under `lease` reads it, and nothing before that needs it.
+    pub meta: SessionMeta,
     pub lease: SessionLease,
     /// Set to the original session id when the selection was leased by another
     /// live runtime and we forked a copy instead (see
@@ -1577,14 +1579,10 @@ pub(crate) fn prepare_catalog_session_resume_in_project_root(
     let manager = SessionManager::with_root(sessions_root.join(project_bucket));
     match manager.acquire_lease(id) {
         Ok(lease) => {
-            let outcome = converge_session(&manager, &lease)?;
+            ensure_native(&manager, &lease)?;
             Ok(Some(PreparedCatalogSessionResume {
                 project_bucket: entry.project_bucket.clone(),
-                view: CatalogSessionView {
-                    snapshot: outcome.snapshot,
-                    meta: outcome.meta,
-                    presentation: outcome.presentation,
-                },
+                meta: manager.read_meta(id)?,
                 lease,
                 forked_from: None,
             }))
@@ -1606,7 +1604,7 @@ pub(crate) fn prepare_catalog_session_resume_in_project_root(
             ) {
                 Ok((forked, lease)) => Ok(Some(PreparedCatalogSessionResume {
                     project_bucket: entry.project_bucket.clone(),
-                    view: forked.into(),
+                    meta: forked.meta,
                     lease,
                     forked_from: Some(id.to_string()),
                 })),
@@ -2343,7 +2341,10 @@ mod tests {
                 .unwrap();
 
         assert_eq!(prepared.project_bucket, first_bucket);
-        assert_eq!(prepared.view.snapshot.messages[0].text, "first");
+        assert_eq!(
+            stored_snapshot(root.path(), &prepared).messages[0].text,
+            "first"
+        );
         let first = SessionManager::with_root(root.path().join(first_bucket));
         let second = SessionManager::with_root(root.path().join(second_bucket));
         assert!(matches!(
@@ -2396,8 +2397,11 @@ mod tests {
                 .unwrap();
 
         assert_eq!(prepared.forked_from.as_deref(), Some(id));
-        assert_ne!(prepared.view.meta.id, id);
-        assert_eq!(prepared.view.snapshot.messages[0].text, "original");
+        assert_ne!(prepared.meta.id, id);
+        assert_eq!(
+            stored_snapshot(root.path(), &prepared).messages[0].text,
+            "original"
+        );
         // The original session stays owned by its runtime; only the fork moved.
         assert!(matches!(
             manager.acquire_lease(id),
@@ -2413,8 +2417,11 @@ mod tests {
                 .unwrap();
         assert_eq!(cross_project.forked_from.as_deref(), Some(id));
         assert_eq!(cross_project.project_bucket, bucket);
-        assert_ne!(cross_project.view.meta.id, id);
-        assert_eq!(cross_project.view.snapshot.messages[0].text, "original");
+        assert_ne!(cross_project.meta.id, id);
+        assert_eq!(
+            stored_snapshot(root.path(), &cross_project).messages[0].text,
+            "original"
+        );
         drop(held_lease);
     }
 
@@ -2448,7 +2455,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(prepared.forked_from, None);
-        assert_eq!(prepared.view.meta.id, id);
+        assert_eq!(prepared.meta.id, id);
     }
 
     /// A session that is leased but not yet native (owner mid-convergence) cannot
@@ -2499,13 +2506,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        assert_eq!(prepared.view.meta.owner, StorageOwner::Native);
-        assert!(prepared
-            .view
-            .meta
-            .turn_stats
-            .iter()
-            .all(|stat| stat.after_message <= prepared.view.snapshot.messages.len()));
+        assert_eq!(prepared.meta.owner, StorageOwner::Native);
+        assert!(prepared.meta.turn_stats.iter().all(
+            |stat| stat.after_message <= stored_snapshot(root.path(), &prepared).messages.len()
+        ));
         assert!(matches!(
             manager.acquire_lease(&legacy.id),
             Err(atomcode_capabilities::session::SessionStoreError::SessionInUse { .. })
@@ -2531,10 +2535,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        assert_eq!(prepared.view.meta.owner, StorageOwner::Native);
-        assert!(!prepared.view.snapshot.messages.is_empty());
-        assert_eq!(prepared.view.meta.turn_stats.len(), 2);
-        assert_eq!(prepared.view.meta.turn_stats[1].round_count, 0);
+        assert_eq!(prepared.meta.owner, StorageOwner::Native);
+        assert!(!stored_snapshot(root.path(), &prepared).messages.is_empty());
+        assert_eq!(prepared.meta.turn_stats.len(), 2);
+        assert_eq!(prepared.meta.turn_stats[1].round_count, 0);
     }
 
     #[test]
@@ -2683,6 +2687,50 @@ mod tests {
 
         let error = convert_legacy_session(&session).unwrap_err();
         assert!(error.to_string().contains("tool pairing"), "{error:#}");
+    }
+
+    /// Preparing a picked session reads its index only. Its log is read once, by
+    /// whoever opens it: a long one read here as well doubled the wait.
+    #[test]
+    fn preparing_a_resume_does_not_read_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = "5555555555555555";
+        let manager = SessionManager::with_root(root.path().join(bucket));
+        let lease = manager.acquire_lease("long").unwrap();
+        let mut meta = SessionMeta::new("long", "/project", 1);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 1;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new("long"),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+        let path = manager.events_path("long").unwrap();
+        let mut log = std::fs::read(&path).unwrap();
+        log.extend_from_slice(b"not a fact\n");
+        std::fs::write(&path, log).unwrap();
+
+        let prepared =
+            prepare_catalog_session_resume_in_project_root(root.path(), bucket, "long", true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(prepared.meta.id, "long");
+        // A bad log is still refused, where it is read.
+        assert!(manager.open_for_resume(&prepared.lease).is_err());
+    }
+
+    /// What a resume of `prepared` would open.
+    fn stored_snapshot(
+        sessions_root: &std::path::Path,
+        prepared: &PreparedCatalogSessionResume,
+    ) -> atomcode_kernel::message::SessionSnapshot {
+        SessionManager::with_root(sessions_root.join(&prepared.project_bucket))
+            .load_native_session(&prepared.meta.id)
+            .unwrap()
+            .snapshot
     }
 
     #[test]

@@ -1563,7 +1563,7 @@ impl RuntimeEventEmitter {
     fn session_changed(&self, changed: SessionChanged, resources: Option<&RuntimeResources>) {
         let seed = resources.and_then(|runtime| {
             if runtime.parts.session.is_some() {
-                current_runtime_snapshot(runtime)
+                mounted_session_snapshot(runtime)
             } else {
                 runtime.parts.runtime_resume_snapshot()
             }
@@ -15091,6 +15091,24 @@ fn current_runtime_snapshot(runtime: &RuntimeResources) -> Option<SessionSnapsho
     binding.manager.load_snapshot(&binding.id).ok()
 }
 
+/// The conversation of the session just mounted. Its agent has replayed the log,
+/// so what it holds is what the log says; a long one is read again only when no
+/// agent was mounted to hold it.
+fn mounted_session_snapshot(runtime: &RuntimeResources) -> Option<SessionSnapshot> {
+    let id = &runtime.parts.session.as_ref()?.id;
+    runtime
+        .harness_app
+        .as_ref()
+        .and_then(root_agent_in)
+        .filter(|agent| agent.session_id() == id.as_str())
+        .map(|agent| {
+            agent
+                .session()
+                .read_events(atomcode_capabilities::session::events::snapshot_of)
+        })
+        .or_else(|| current_runtime_snapshot(runtime))
+}
+
 async fn native_session_health_error(runtime: &RuntimeResources) -> Option<String> {
     // Extract cheap owned handles (Arc + String) and END the borrow before awaiting.
     let (manager, id) = {
@@ -15783,6 +15801,12 @@ fn finish_stopped_native_turn(
                 },
             ));
         }
+        *terminal_reason = None;
+        return;
+    }
+    // Stopping an idle agent answers nobody, and the conversation is read from
+    // its log: a long one is a wait before every switch away from it.
+    if snapshot_waiters.is_empty() && active_turn.is_none() {
         *terminal_reason = None;
         return;
     }

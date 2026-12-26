@@ -2407,6 +2407,31 @@ fn source_groups(
     groups
 }
 
+/// One page of `events` for a screen, and what the facts before it amount to.
+fn display_history(
+    id: &str,
+    events: &[atomcode_kernel::session::LoggedEvent],
+    cursor: Option<&atomcode_kernel::session::history::Cursor>,
+    turns: usize,
+) -> Result<
+    (
+        atomcode_kernel::session::history::Page,
+        Vec<atomcode_kernel::session::Committed>,
+    ),
+    String,
+> {
+    use atomcode_kernel::session::history;
+    let source = if cursor.is_none() {
+        history::bootstrap_events(events)
+    } else {
+        events
+    };
+    let (range, page) = history::range(id, source, cursor, turns)
+        .map_err(|e| format!("History cursor refused: {e:?}"))?;
+    let seed = atomcode_capabilities::session::history_seed::state_seed(id, &events[..range.start]);
+    Ok((page, seed))
+}
+
 async fn session_disk<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, HostError> + Send + 'static,
 ) -> Result<T, HostError> {
@@ -2529,10 +2554,21 @@ impl HostControl for RuntimeControl {
                     .await
                     .map_err(refused)?
                     .working_dir;
-                // Disk reads see committed native facts under the runtime's lease;
+                // The live agent holds the facts its log does, and is what the
+                // subscription after this page replays from. Without one, disk
+                // reads see committed native facts under the runtime's lease;
                 // the runtime remains the only writer and lifecycle owner.
+                let live = self
+                    .front_end
+                    .app()
+                    .and_then(|app| Feed::find(&app, &session));
                 let id = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
+                    if let Some(agent) = live {
+                        return agent.session().read_events(|events| {
+                            display_history(&id, events, cursor.as_ref(), turns)
+                        });
+                    }
                     let dirs = atomcode_coding::config::product_dirs_from_env();
                     let manager =
                         atomcode_capabilities::session::SessionManager::for_project(&here, &dirs);
@@ -2543,25 +2579,10 @@ impl HostControl for RuntimeControl {
                     } else {
                         Vec::new()
                     };
-                    let source = if cursor.is_none() {
-                        atomcode_kernel::session::history::bootstrap_events(&events)
-                    } else {
-                        &events
-                    };
-                    let (range, page) = atomcode_kernel::session::history::range(
-                        &id,
-                        source,
-                        cursor.as_ref(),
-                        turns,
-                    )
-                    .map_err(|e| format!("History cursor refused: {e:?}"))?;
-                    let seed = atomcode_capabilities::session::history_seed::state_seed(
-                        &id,
-                        &events[..range.start],
-                    );
+                    let shown = display_history(&id, &events, cursor.as_ref(), turns);
                     drop(events);
                     atomcode_capabilities::process_utils::return_freed_memory();
-                    Ok::<_, String>((page, seed))
+                    shown
                 })
                 .await
                 .map_err(|e| HostError::Failed {

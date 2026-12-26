@@ -5534,7 +5534,7 @@ mod tests {
         assert!(res2.is_some());
         let prepared = res2.unwrap();
         assert_eq!(prepared.project_bucket, bucket2);
-        assert_eq!(prepared.view.meta.working_dir, proj2_dir.to_string_lossy());
+        assert_eq!(prepared.meta.working_dir, proj2_dir.to_string_lossy());
     }
 }
 

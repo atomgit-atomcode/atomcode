@@ -1091,9 +1091,9 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
                 HubError::RuntimeRejected(format!("session {session_id:?} not found in catalog"))
             })?,
     };
-    let target_dir = PathBuf::from(&prepared.view.meta.working_dir);
+    let target_dir = PathBuf::from(&prepared.meta.working_dir);
     // A copy is resumed under its own id; the original stays where it is.
-    let resumed_id = prepared.view.meta.id.clone();
+    let resumed_id = prepared.meta.id.clone();
     let changed = current
         .resume_session_with_lease(resumed_id, target_dir, prepared.lease)
         .await?;
@@ -1186,10 +1186,10 @@ pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside
         }
     };
     let opened = OpenBeside {
-        id: prepared.view.meta.id.clone(),
+        id: prepared.meta.id.clone(),
         pending_lease: prepared.forked_from.as_ref().map(|_| prepared.lease),
         forked_from: prepared.forked_from,
-        working_dir: PathBuf::from(&prepared.view.meta.working_dir),
+        working_dir: PathBuf::from(&prepared.meta.working_dir),
     };
     Ok(opened)
 }
