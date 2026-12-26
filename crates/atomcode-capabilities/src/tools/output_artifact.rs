@@ -3,8 +3,9 @@
 //! full outputs live on disk, deduplicated by content.
 
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// 16 lowercase hex chars of sha256 — deterministic content id (dedup + cache-safe).
 pub fn artifact_id(bytes: &[u8]) -> String {
@@ -53,7 +54,13 @@ impl ArtifactStore {
         let id = artifact_id(bytes);
         let path = self.dir.join(&id);
         self.prepare_dir()?;
-        if !path.exists() {
+        if path.exists() {
+            // Named again now, so it is kept for as long as one written now.
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        } else {
             // Write to a temp sibling then rename → readers never see a partial file.
             let tmp = self.dir.join(format!("{id}.tmp"));
             std::fs::write(&tmp, bytes)?;
@@ -179,6 +186,115 @@ impl ArtifactStore {
                 Err(_) if primary.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(_) => Err(primary),
             },
+        }
+    }
+}
+
+/// What [`ArtifactStore::prune`] leaves. The store is the project's, not a
+/// session's, so deleting sessions never emptied it: a project worked in every day
+/// grew by gigabytes a month.
+#[derive(Clone, Copy, Debug)]
+pub struct ArtifactRetention {
+    /// Older ones go, whatever the total.
+    pub max_age: Duration,
+    /// Oldest first until the store is under this.
+    pub max_total_bytes: u64,
+    /// Never younger than this: a session running now may name them again.
+    pub min_age: Duration,
+}
+
+impl Default for ArtifactRetention {
+    fn default() -> Self {
+        Self {
+            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+            max_total_bytes: 512 * 1024 * 1024,
+            min_age: Duration::from_secs(24 * 60 * 60),
+        }
+    }
+}
+
+impl ArtifactStore {
+    /// Remove what is older than the retention allows, then the oldest until the
+    /// store is small enough; returns the bytes removed. An output that is gone reads
+    /// as not found, which `fetch_output` already says.
+    pub fn prune(&self, keep: &ArtifactRetention) -> u64 {
+        let mut files = Vec::new();
+        collect(&self.dir, 0, &mut files);
+        files.sort_by_key(|(age, ..)| std::cmp::Reverse(*age));
+        let mut total: u64 = files.iter().map(|(_, bytes, _)| bytes).sum();
+        let mut removed = 0;
+        for (age, bytes, path) in files {
+            if age < keep.min_age || (age <= keep.max_age && total <= keep.max_total_bytes) {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(bytes);
+                removed += bytes;
+            }
+        }
+        removed
+    }
+
+    /// [`prune`](Self::prune) this store and the shared fallback, off the caller's
+    /// thread and once a day for each directory: a daemon opens sessions for weeks.
+    pub fn prune_in_background(&self) {
+        type Pruned = Vec<(PathBuf, std::time::Instant)>;
+        const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+        static PRUNED: std::sync::Mutex<Pruned> = std::sync::Mutex::new(Vec::new());
+        for dir in [self.dir.clone(), fallback_dir()] {
+            {
+                let mut pruned = PRUNED.lock().unwrap_or_else(|error| error.into_inner());
+                if pruned
+                    .iter()
+                    .any(|(done, at)| *done == dir && at.elapsed() < EVERY)
+                {
+                    continue;
+                }
+                pruned.retain(|(done, _)| *done != dir);
+                pruned.push((dir.clone(), std::time::Instant::now()));
+            }
+            let _ = std::thread::Builder::new()
+                .name("artifact-retention".into())
+                .spawn(move || {
+                    let removed = Self::new(&dir).prune(&ArtifactRetention::default());
+                    if removed > 0 {
+                        tracing::info!(dir = %dir.display(), removed_bytes = removed, "pruned stored tool outputs");
+                    }
+                });
+        }
+    }
+}
+
+/// The store's own files, with their age and size: names made of a hash (one being
+/// written ends in `.tmp`), here and in the directories the store makes. Anything else
+/// in there is not ours.
+fn collect(dir: &Path, depth: usize, files: &mut Vec<(Duration, u64, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let hash = |name: &str| {
+            matches!(name.len(), 16 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if kind.is_dir() {
+            let ours = matches!(&*name, "inputs" | "input-sessions" | "team-evidence");
+            if depth < 4 && (ours || hash(&name)) {
+                collect(&entry.path(), depth + 1, files);
+            }
+        } else if kind.is_file() && hash(name.strip_suffix(".tmp").unwrap_or(&name)) {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .unwrap_or_default();
+            files.push((age, metadata.len(), entry.path()));
         }
     }
 }
@@ -491,6 +607,61 @@ impl atomcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
 
 #[cfg(test)]
 mod tests {
+    /// Old outputs go, then the oldest until the store is small enough; never one of
+    /// today, and never a file the store did not make.
+    #[test]
+    fn stored_outputs_are_pruned_by_age_and_then_by_size() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path().join("artifacts"));
+        let day = Duration::from_secs(24 * 60 * 60);
+        let aged = |path: &Path, days: u32| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - day * days)
+                .unwrap();
+        };
+        let mut paths = Vec::new();
+        for (index, days) in [40u32, 20, 10, 5, 0].into_iter().enumerate() {
+            let id = store.put(&vec![index as u8; 1000]).unwrap();
+            aged(&store.dir.join(&id), days);
+            paths.push((id, days));
+        }
+        let input = store.scoped_inputs("s").put_input(&[7; 1000]).unwrap();
+        let inputs = store.scoped_inputs("s").dir.join("inputs").join(&input);
+        aged(&inputs, 40);
+        let foreign = store.dir.join("notes.txt");
+        std::fs::write(&foreign, "a person's").unwrap();
+        aged(&foreign, 400);
+
+        let removed = store.prune(&ArtifactRetention {
+            max_age: day * 30,
+            max_total_bytes: 3000,
+            min_age: day,
+        });
+        assert_eq!(removed, 3000, "the two old ones, then the oldest left");
+        let left: Vec<u32> = paths
+            .iter()
+            .filter(|(id, _)| store.size(id).unwrap().is_some())
+            .map(|(_, days)| *days)
+            .collect();
+        assert_eq!(left, [10, 5, 0]);
+        assert!(!inputs.exists());
+        assert!(foreign.exists() && store.dir.join(".gitignore").exists());
+
+        // Said again, one is as good as new; and today's stay over any limit.
+        store.put(&vec![2; 1000]).unwrap();
+        let removed = store.prune(&ArtifactRetention {
+            max_age: day * 30,
+            max_total_bytes: 0,
+            min_age: day,
+        });
+        assert_eq!(removed, 1000, "only the one five days old");
+        assert!(store.size(&paths[2].0).unwrap().is_some());
+    }
+
     /// The same defect lived in `spill`: a failed store write inlined the missing
     /// range away with "(could not be saved)" — no id, no reason, no fallback.
     #[tokio::test]

@@ -490,9 +490,15 @@ async fn ensure_sessions_excluded(root: &Path, sessions: &Path) {
     };
     let pattern = format!("/{}/", relative.to_string_lossy().replace('\\', "/"));
     let exclude = root.join(".git/info/exclude");
-    let current = tokio::fs::read_to_string(&exclude)
-        .await
-        .unwrap_or_default();
+    let current = match tokio::fs::read_to_string(&exclude).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            // It has something in it that a rewrite would lose.
+            tracing::debug!(%error, "cannot read .git/info/exclude for the session exclusion");
+            return;
+        }
+    };
     if current.lines().any(|line| line.trim() == pattern) {
         return;
     }

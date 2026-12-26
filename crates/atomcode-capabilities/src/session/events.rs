@@ -2325,7 +2325,7 @@ fn validate_header_version(header: &SessionHeader) -> SessionResult<()> {
 
 /// Every file a snapshot-format session keeps that a build from before the
 /// event format reads.
-const SNAPSHOT_FILES: [&str; 8] = [
+pub(super) const SNAPSHOT_FILES: [&str; 8] = [
     "snapshot",
     "snapshot.inflight",
     "meta",
@@ -5855,6 +5855,15 @@ mod tests {
         assert!(!manager.open_as_events(&lease).unwrap(), "only once");
         fs::remove_file(manager.path_for("s1", "snapshot.migrated").unwrap()).unwrap();
         assert_eq!(manager.load_events("s1").unwrap(), events);
+
+        // Deleting the session deletes those too: they hold the conversation.
+        fs::write(manager.path_for("s1", "images.json").unwrap(), "{}").unwrap();
+        manager.delete(&lease).unwrap();
+        let left: Vec<_> = names(&manager)
+            .into_iter()
+            .filter(|name| name.starts_with("s1."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     fn titles(manager: &SessionManager, id: &str) -> Vec<(String, bool)> {

@@ -4846,6 +4846,7 @@ impl SessionManager {
                 self.delete(&child_lease)?;
             }
         }
+        self.delete_migrated_copies(id)?;
         self.delete_session_files(lease)?;
         if let Some(rewind) = super::rewind_retention::rewind_root_for(&self.root) {
             super::rewind_retention::remove_session_stores(&rewind, id);
@@ -4888,6 +4889,23 @@ impl SessionManager {
         })
     }
 
+    /// The copies kept from before the conversion to the event format hold the whole
+    /// conversation, and half a gigabyte of it at most: gone with the session a person
+    /// deletes. A collection of old sessions ([`Self::apply_gc`]) leaves them. Removed
+    /// before the session is, so that one that cannot be leaves it still listed.
+    fn delete_migrated_copies(&self, id: &str) -> SessionResult<()> {
+        for extension in super::events::SNAPSHOT_FILES {
+            let path = self.path_for(id, &format!("{extension}.migrated"))?;
+            validate_delete_target(&path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_at(&path, e)),
+            }
+        }
+        Ok(())
+    }
+
     fn delete_contents(&self, id: &str) -> SessionResult<()> {
         let targets = self.delete_file_targets(id)?;
         for path in &targets {
@@ -4896,7 +4914,14 @@ impl SessionManager {
         // A failed delete may leave the meta in place; invalidating first makes
         // the next list re-read it instead of trusting a cached parse.
         self.invalidate_meta_cache_for_id(id);
-        for p in targets {
+        let leftovers = [
+            self.path_for(id, "images.json")?,
+            self.path_for(id, "todos.json")?,
+        ];
+        for path in &leftovers {
+            validate_delete_target(path)?;
+        }
+        for p in leftovers.into_iter().chain(targets) {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

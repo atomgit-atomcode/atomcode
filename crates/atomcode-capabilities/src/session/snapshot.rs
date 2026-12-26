@@ -1353,6 +1353,13 @@ impl LifecycleHooks for SnapshotHook {
         let turn_id = ctx.turn_id;
         // The after-tree must stay pinned until retention and ledger persistence
         // finish, including error paths. The baseline pin lives in RewindState.
+        if let Some(why) = checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.take_skip_notice())
+        {
+            self.persistence_status
+                .report_auxiliary_warning(why.to_string());
+        }
         let after_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());

@@ -3293,10 +3293,36 @@ fn worktree(
     }
     // Left over from a checkout git no longer has: `add` would refuse the path
     // and the person would be told "already exists" about something they
-    // cannot see. Only a directory git has forgotten is cleared.
+    // cannot see. Git is asked about the *path* as well as the branch: a checkout
+    // is still one after `git switch` there, or in the middle of a rebase, with
+    // everything not committed in it. One git has forgotten makes way, but is only
+    // moved aside unless it is empty — what is in it is not ours to throw away.
     if at.is_dir() {
-        std::fs::remove_dir_all(&at)
-            .map_err(|e| format!("{} 是上次剩下的目录,但清不掉:{e}", at.display()))?;
+        let here = std::fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
+        if let Some(checkout) = git_worktrees(&root)?.into_iter().find(|checkout| {
+            std::fs::canonicalize(&checkout.path).unwrap_or_else(|_| checkout.path.clone()) == here
+        }) {
+            return Err(match checkout.branch {
+                Some(branch) => format!(
+                    "{} 里现在检出的是分支 `{branch}`,不是 `{name}`。用 `/worktree {branch}` 进去,\
+                     或者换个名字新建",
+                    at.display()
+                ),
+                None => format!(
+                    "{} 正处在没有分支的状态(可能在 rebase 或 bisect 途中)。\
+                     先在那里处理完,或者换个名字新建",
+                    at.display()
+                ),
+            });
+        }
+        if std::fs::remove_dir(&at).is_err() {
+            let aside = (1..)
+                .map(|n| at.with_file_name(format!("{name}.old-{n}")))
+                .find(|path| std::fs::symlink_metadata(path).is_err())
+                .expect("some number is free");
+            std::fs::rename(&at, &aside)
+                .map_err(|e| format!("{} 是上次剩下的目录,但挪不开:{e}", at.display()))?;
+        }
     }
 
     // Two shapes, because `-b` takes the branch name as its own argument:
@@ -3417,7 +3443,13 @@ fn exclude_worktrees_dir(root: &std::path::Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    let mut existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // Anything but "there is none yet" is a file with something in it that could not
+    // be read, and what is written below would replace it.
+    let mut existing = match std::fs::read_to_string(&exclude) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("读不了 {}:{error}", exclude.display())),
+    };
     if existing
         .lines()
         .any(|line| matches!(line.trim(), ".worktrees/" | ".worktrees" | "/.worktrees/"))
@@ -4482,12 +4514,48 @@ mod tests {
         assert!(at.join("a.txt").is_file(), "git checked the tree out");
         assert!(
             !at.join("junk").exists(),
-            "the leftover was cleared rather than adopted"
+            "the leftover made way rather than being adopted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".worktrees/ghost.old-1/junk/x")).expect("kept"),
+            "x",
+            "what was in it was thrown away"
         );
         assert!(
             git(&root, &["worktree", "list", "--porcelain"]).contains("branch refs/heads/ghost"),
             "and git knows about it"
         );
+    }
+
+    /// `git switch -c other` inside a checkout, or a rebase under way there, leaves it
+    /// registered under another branch or none. Looked up by branch it seemed gone, and
+    /// was deleted with everything not committed in it.
+    #[test]
+    fn a_checkout_on_another_branch_is_not_taken_for_a_leftover() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "foo", None).expect("a worktree");
+        std::fs::write(at.join("work.txt"), "not committed").expect("write");
+        let switch = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&at)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "{args:?}");
+        };
+        for (args, says) in [
+            (["switch", "-q", "-c", "bar"], "bar"),
+            (["switch", "-q", "--detach", "HEAD"], "rebase"),
+        ] {
+            switch(&args);
+            let refused = worktree(&root, "foo", None).expect_err("it is in use");
+            assert!(refused.contains(says), "{refused}");
+            assert_eq!(
+                std::fs::read_to_string(at.join("work.txt")).expect("still there"),
+                "not committed"
+            );
+        }
     }
 
     /// `/worktree x` must not show up in the person's own `git status` — the

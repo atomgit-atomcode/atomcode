@@ -444,6 +444,55 @@ pub struct WorkspaceCheckpoint {
     git_dir: PathBuf,
     lock: Mutex<()>,
     process_lock: fs::File,
+    /// Why captures have stopped while this store is open: it is over its budget and
+    /// collecting did not help or did not finish. Trying again every turn would hold
+    /// each one up for the whole time limit.
+    full: AtomicBool,
+    /// Said once per open store; see [`WorkspaceCheckpoint::take_skip_notice`].
+    skip_notice: Mutex<Option<CaptureSkipped>>,
+    skip_told: AtomicBool,
+}
+
+/// Why a turn has no code to rewind to, for the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureSkipped {
+    /// The store is full, and stays so for this session.
+    StoreFull,
+    /// This many new bytes in one turn's snapshot, more than a whole store may hold.
+    TooMuchNew(u64),
+}
+
+impl fmt::Display for CaptureSkipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        let chinese =
+            atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn;
+        let limit = STORE_BUDGET_BYTES / MIB;
+        match self {
+            Self::StoreFull if chinese => write!(
+                f,
+                "本会话的代码快照已达到 {limit} MB 上限，之后 `/rewind` 只恢复对话，不恢复代码"
+            ),
+            Self::StoreFull => write!(
+                f,
+                "code snapshots for this session reached their {limit} MB limit; from here on \
+                 `/rewind` restores only the conversation, not the code"
+            ),
+            Self::TooMuchNew(bytes) if chinese => write!(
+                f,
+                "项目里有 {} MB 未提交到 Git 的文件，超过单次代码快照的 {limit} MB 上限，\
+                 `/rewind` 只恢复对话；把生成的文件和数据写进 `.gitignore` 后会自动恢复代码快照",
+                bytes / MIB
+            ),
+            Self::TooMuchNew(bytes) => write!(
+                f,
+                "this project has {} MB of files Git does not have, over the {limit} MB a code \
+                 snapshot may take, so `/rewind` restores only the conversation; list generated \
+                 files and data in `.gitignore` to get code snapshots back",
+                bytes / MIB
+            ),
+        }
+    }
 }
 
 /// Owns a temporary reachability root until the consumer has finished using it.
@@ -611,6 +660,9 @@ impl WorkspaceCheckpoint {
             git_dir,
             lock: Mutex::new(()),
             process_lock,
+            full: AtomicBool::new(false),
+            skip_notice: Mutex::new(None),
+            skip_told: AtomicBool::new(false),
         })
     }
 
@@ -655,6 +707,9 @@ impl WorkspaceCheckpoint {
             git_dir,
             lock: Mutex::new(()),
             process_lock,
+            full: AtomicBool::new(false),
+            skip_notice: Mutex::new(None),
+            skip_told: AtomicBool::new(false),
         };
         checkpoint.with_process_lock(|| checkpoint.initialize())?;
         Ok(checkpoint)
@@ -770,24 +825,37 @@ impl WorkspaceCheckpoint {
                     "workspace checkpoint phase finished"
                 );
             }
+            if self.full.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            // Before measuring: what a stopped Git left behind would count towards the
+            // budget, start another collection and be left behind again.
+            self.sweep_interrupted_writes();
             let store_bytes =
                 checkpoint_phase("store_size", || dir_size_with_budget(&self.git_dir, limit))?;
             if store_bytes > budget {
-                let _ = checkpoint_phase("gc", || {
+                let collected = checkpoint_phase("gc", || {
                     self.run_git(["gc", "--prune=now", "--quiet"], None, limit)
                 });
+                if collected.is_err() {
+                    self.sweep_interrupted_writes();
+                }
+                // A person's stop says nothing about the store: the next turn tries.
+                if matches!(collected, Err(WorkspaceCheckpointError::CaptureTimedOut)) {
+                    self.stop_capturing(CaptureSkipped::StoreFull);
+                    return Ok(None);
+                }
                 if checkpoint_phase("store_size_after_gc", || {
                     dir_size_with_budget(&self.git_dir, limit)
                 })? > budget
                 {
-                    tracing::warn!(
-                        git_dir = %self.git_dir.display(),
-                        "code rewind capture skipped: store still over budget after gc"
-                    );
+                    self.stop_capturing(CaptureSkipped::StoreFull);
                     return Ok(None);
                 }
             }
-            let tree = self.capture_locked_with_budget(limit)?;
+            let Some(tree) = self.capture_locked_with_budget(limit, Some(budget))? else {
+                return Ok(None);
+            };
             if let Some(pin) = pin {
                 self.run_git(["update-ref", &pin.reference, &tree], None, limit)?;
                 pin.published.store(true, Ordering::Release);
@@ -795,6 +863,71 @@ impl WorkspaceCheckpoint {
             Ok(Some(tree))
         })?;
         Ok(tree)
+    }
+
+    fn stop_capturing(&self, why: CaptureSkipped) {
+        tracing::warn!(
+            git_dir = %self.git_dir.display(),
+            ?why,
+            "code rewind capture skipped"
+        );
+        if why == CaptureSkipped::StoreFull {
+            self.full.store(true, Ordering::Release);
+        }
+        *self
+            .skip_notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(why);
+    }
+
+    /// Why captures are being skipped, the first time it is asked after one was.
+    pub(super) fn take_skip_notice(&self) -> Option<CaptureSkipped> {
+        let why = self
+            .skip_notice
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()?;
+        (!self.skip_told.swap(true, Ordering::AcqRel)).then_some(why)
+    }
+
+    /// Remove what a stopped Git command left half-written. A pack being written by
+    /// `gc` is a `tmp_pack_*` file as large as the store itself, and Git only cleans
+    /// it up in a later `gc` that finishes. The caller holds the store's lock, so no
+    /// Git of ours is writing here.
+    fn sweep_interrupted_writes(&self) {
+        let objects = self.git_dir.join("objects");
+        let mut removed = 0u64;
+        let mut sweep = |dir: &Path| {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with("tmp_") || name.starts_with(".tmp-")) {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_file() && fs::remove_file(entry.path()).is_ok() {
+                    removed = removed.saturating_add(metadata.len());
+                }
+            }
+        };
+        sweep(&objects);
+        sweep(&objects.join("pack"));
+        for first in 0..=u8::MAX {
+            sweep(&objects.join(format!("{first:02x}")));
+        }
+        let _ = fs::remove_file(self.git_dir.join("gc.pid"));
+        if removed > 0 {
+            tracing::info!(
+                git_dir = %self.git_dir.display(),
+                removed_bytes = removed,
+                "removed what an interrupted git left in the rewind store"
+            );
+        }
     }
 
     /// Returns the total number of bytes consumed by the shadow Git store on disk.
@@ -841,7 +974,10 @@ impl WorkspaceCheckpoint {
 
     fn gc_prune_now(&self) -> Result<(), WorkspaceCheckpointError> {
         // Best-effort: reclaim unreferenced objects immediately (not on a timer).
-        let _ = self.run(["gc", "--prune=now", "--quiet"]);
+        if self.run(["gc", "--prune=now", "--quiet"]).is_ok() {
+            // Points were dropped and their objects are gone: there may be room again.
+            self.full.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1330,15 +1466,36 @@ impl WorkspaceCheckpoint {
         Ok(())
     }
 
+    /// Where the person's repository keeps `name` (`objects`, `index`). In a linked
+    /// worktree or a submodule `.git` is a file naming a directory elsewhere, and
+    /// without this every tracked file was copied into the store of every session.
+    fn repository_path(&self, name: &str) -> Option<PathBuf> {
+        let git = self.worktree.join(".git");
+        if git.is_dir() {
+            return Some(git.join(name));
+        }
+        if !git.is_file() {
+            return None;
+        }
+        let output = git_command()
+            .arg("-C")
+            .arg(&self.worktree)
+            .args(["rev-parse", "--git-path", name])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let path = String::from_utf8(output.stdout).ok()?;
+        let path = path.trim_end_matches(['\n', '\r']);
+        // Relative to where it was asked, when it is not absolute.
+        (!path.is_empty()).then(|| self.worktree.join(path))
+    }
+
     fn write_alternates(&self) -> Result<(), WorkspaceCheckpointError> {
         // Point the shadow store at the real repo's object database so capture
         // stores only NEW blobs instead of duplicating the entire working tree.
         // Skip silently for non-git worktrees (no baseline to share).
-        let real_git = self.worktree.join(".git");
-        let objects = if real_git.is_dir() {
-            real_git.join("objects")
-        } else {
-            return Ok(()); // worktree file (submodule/worktree) or non-repo: no alternates
+        let Some(objects) = self.repository_path("objects") else {
+            return Ok(());
         };
         let objects = match fs::canonicalize(&objects) {
             Ok(p) => p,
@@ -1365,11 +1522,13 @@ impl WorkspaceCheckpoint {
         limit: Option<&CaptureBudget<'_>>,
     ) -> Result<(), WorkspaceCheckpointError> {
         let target = self.git_dir.join("index");
-        let source = self.worktree.join(".git/index");
-        if target.exists()
-            || !self.worktree.join(".git").is_dir()
-            || !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_file())
-        {
+        if target.exists() {
+            return Ok(());
+        }
+        let Some(source) = self.repository_path("index") else {
+            return Ok(());
+        };
+        if !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.file_type().is_file()) {
             return Ok(());
         }
         let query = |args: &[&str]| {
@@ -1467,13 +1626,20 @@ impl WorkspaceCheckpoint {
     }
 
     fn capture_locked(&self) -> Result<String, WorkspaceCheckpointError> {
-        self.capture_locked_with_budget(None)
+        Ok(self
+            .capture_locked_with_budget(None, None)?
+            .expect("a capture without a size limit is not skipped"))
     }
 
+    /// `max_new`: skip (`None`) a capture that would write more new content than this.
+    /// The store's budget is otherwise looked at only before a capture, and one that
+    /// takes in a directory of images or data can write a gigabyte. All of it or none:
+    /// leaving files out would make them look created or deleted by the turn.
     fn capture_locked_with_budget(
         &self,
         limit: Option<&CaptureBudget<'_>>,
-    ) -> Result<String, WorkspaceCheckpointError> {
+        max_new: Option<u64>,
+    ) -> Result<Option<String>, WorkspaceCheckpointError> {
         checkpoint_phase("seed_index", || self.seed_index(limit))?;
         let tracked = checkpoint_phase("list_tracked", || {
             self.list_user_files(["ls-files", "--cached", "-z"], limit)
@@ -1485,6 +1651,7 @@ impl WorkspaceCheckpoint {
         let tracked_count = tracked.len();
         let untracked_count = untracked.len();
         let mut paths = Vec::new();
+        let mut unshared = BTreeSet::new();
         // Tracked files: keep ALL of them (minus sensitive paths). Their blobs
         // are shared with the real repo via alternates, so retaining them costs
         // ~no disk; excluding a committed dist/ or build/ file would silently
@@ -1509,6 +1676,7 @@ impl WorkspaceCheckpoint {
                 if std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0) > MAX_SNAPSHOT_FILE_BYTES {
                     continue;
                 }
+                unshared.insert(path.clone());
                 paths.push(path);
             }
         }
@@ -1550,6 +1718,27 @@ impl WorkspaceCheckpoint {
             removed_count = removed.len(),
             "workspace checkpoint index changes"
         );
+        if let Some(max_new) = max_new {
+            // An unmodified tracked file is in the repository's own object store,
+            // when that is shared.
+            let shares = self.git_dir.join("objects/info/alternates").is_file();
+            let mut new_bytes = 0u64;
+            for path in updated
+                .iter()
+                .filter(|path| !shares || unshared.contains(*path) || changed.contains(*path))
+            {
+                if let Some(limit) = limit {
+                    limit.check()?;
+                }
+                new_bytes = new_bytes.saturating_add(
+                    fs::symlink_metadata(self.worktree.join(path)).map_or(0, |m| m.len()),
+                );
+            }
+            if new_bytes > max_new {
+                self.stop_capturing(CaptureSkipped::TooMuchNew(new_bytes));
+                return Ok(None);
+            }
+        }
         if !removed.is_empty() {
             checkpoint_phase("remove_index_paths", || {
                 self.run_index_update(
@@ -1578,7 +1767,7 @@ impl WorkspaceCheckpoint {
                 stderr: "git returned an empty tree id".into(),
             });
         }
-        Ok(tree)
+        Ok(Some(tree))
     }
 
     fn diff_locked(
@@ -2136,7 +2325,7 @@ fn validate_relative_path(path: &str) -> Result<(), WorkspaceCheckpointError> {
 mod tests {
     use super::*;
 
-    fn git(dir: &Path, args: &[&str]) {
+    pub(super) fn git(dir: &Path, args: &[&str]) {
         let output = git_command()
             .arg("-C")
             .arg(dir)
@@ -2992,6 +3181,7 @@ mod filter_tests {
 
 #[cfg(test)]
 mod bounded_capture_tests {
+    use super::tests::git;
     use super::*;
 
     /// Build a minimal git worktree + separate store directory; return both as
@@ -3210,5 +3400,161 @@ mod bounded_capture_tests {
             after.stdout.is_empty(),
             "all rewind refs deleted after purge"
         );
+    }
+
+    /// A repository with one committed 1 MiB file no compression makes smaller.
+    fn repository_with_a_large_file(dir: &Path) {
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        fs::write(dir.join("large.bin"), noise(1, 1024 * 1024)).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "--quiet", "-m", "one"]);
+    }
+
+    fn noise(mut state: u64, bytes: usize) -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as u8
+        })
+        .take(bytes)
+        .collect()
+    }
+
+    /// A pack a killed `gc` was writing is as large as the store. Counted, it put the
+    /// store over its budget again, which started the next `gc`, which was killed: each
+    /// turn left one more, until the disk was full.
+    #[test]
+    fn what_a_stopped_gc_left_behind_is_removed_before_the_store_is_measured() {
+        let repo = tempfile::tempdir().unwrap();
+        repository_with_a_large_file(repo.path());
+        let store = tempfile::tempdir().unwrap();
+        let checkpoint =
+            WorkspaceCheckpoint::with_store_root(repo.path().to_path_buf(), store.path().join("s"))
+                .unwrap();
+        let objects = checkpoint.git_dir.join("objects");
+        fs::create_dir_all(objects.join("ab")).unwrap();
+        let left = [
+            objects.join("pack/tmp_pack_x1"),
+            objects.join("pack/.tmp-12-pack-34.pack"),
+            objects.join("ab/tmp_obj_x2"),
+            checkpoint.git_dir.join("gc.pid"),
+        ];
+        for path in &left {
+            fs::write(path, vec![0; 2 * 1024 * 1024]).unwrap();
+        }
+        let tree = checkpoint.capture_bounded(0, 1024 * 1024).unwrap();
+        assert!(tree.is_some(), "leftovers were counted as the store");
+        for path in &left {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert_eq!(checkpoint.take_skip_notice(), None);
+    }
+
+    /// Full means full: the collection is not repeated every turn, and the person is
+    /// told once. Dropping points makes room and captures go on.
+    #[test]
+    fn a_store_over_its_budget_stops_capturing_until_points_are_dropped() {
+        let repo = tempfile::tempdir().unwrap();
+        repository_with_a_large_file(repo.path());
+        let store = tempfile::tempdir().unwrap();
+        let checkpoint =
+            WorkspaceCheckpoint::with_store_root(repo.path().to_path_buf(), store.path().join("s"))
+                .unwrap();
+        assert_eq!(checkpoint.capture_bounded(0, 1).unwrap(), None);
+        assert_eq!(
+            checkpoint.take_skip_notice(),
+            Some(CaptureSkipped::StoreFull)
+        );
+        // Even with room enough now, it is not measured again.
+        assert_eq!(checkpoint.capture_bounded(0, u64::MAX).unwrap(), None);
+        assert_eq!(checkpoint.take_skip_notice(), None);
+        checkpoint.purge().unwrap();
+        assert!(checkpoint.capture_bounded(0, u64::MAX).unwrap().is_some());
+    }
+
+    /// Untracked data over the budget is not taken in: neither all of it, nor a part,
+    /// which would show the rest as deleted. What Git already has costs nothing.
+    #[test]
+    fn a_snapshot_with_too_much_new_data_is_skipped_as_a_whole() {
+        let repo = tempfile::tempdir().unwrap();
+        repository_with_a_large_file(repo.path());
+        let store = tempfile::tempdir().unwrap();
+        let checkpoint =
+            WorkspaceCheckpoint::with_store_root(repo.path().to_path_buf(), store.path().join("s"))
+                .unwrap();
+        let budget = 1024 * 1024;
+        fs::create_dir(repo.path().join("data")).unwrap();
+        for index in 0..4 {
+            let path = repo.path().join(format!("data/{index}.bin"));
+            fs::write(path, noise(index + 2, 400 * 1024)).unwrap();
+        }
+        let before = checkpoint.store_size_bytes();
+        assert_eq!(checkpoint.capture_bounded(0, budget).unwrap(), None);
+        assert_eq!(
+            checkpoint.take_skip_notice(),
+            Some(CaptureSkipped::TooMuchNew(4 * 400 * 1024))
+        );
+        assert!(checkpoint.store_size_bytes() < before + 100 * 1024);
+        fs::write(repo.path().join(".gitignore"), "data/\n").unwrap();
+        assert!(checkpoint.capture_bounded(0, budget).unwrap().is_some());
+
+        // A change to a large tracked file is new content as well.
+        fs::write(repo.path().join("large.bin"), noise(9, 1500 * 1024)).unwrap();
+        assert_eq!(checkpoint.capture_bounded(0, budget).unwrap(), None);
+        fs::write(repo.path().join("large.bin"), "small").unwrap();
+        assert!(checkpoint.capture_bounded(0, budget).unwrap().is_some());
+    }
+
+    /// `.git` is a file in a linked worktree and in a submodule. Their tracked files
+    /// were copied into the store of every session.
+    #[test]
+    fn a_worktree_whose_git_directory_is_elsewhere_shares_its_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        repository_with_a_large_file(&repo);
+        let linked = root.path().join("linked");
+        git(
+            &repo,
+            &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+        );
+        let separate = root.path().join("separate");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--separate-git-dir",
+                root.path().join("elsewhere").to_str().unwrap(),
+                repo.to_str().unwrap(),
+                separate.to_str().unwrap(),
+            ],
+        );
+        for (index, worktree) in [linked, separate].into_iter().enumerate() {
+            assert!(worktree.join(".git").is_file());
+            let checkpoint = WorkspaceCheckpoint::with_store_root(
+                worktree.clone(),
+                root.path().join(format!("store-{index}")),
+            )
+            .unwrap();
+            let before = checkpoint.capture_bounded(0, 900 * 1024).unwrap().unwrap();
+            assert!(
+                checkpoint.store_size_bytes() < 512 * 1024,
+                "{}: {} bytes",
+                worktree.display(),
+                checkpoint.store_size_bytes()
+            );
+            fs::write(worktree.join("large.bin"), "changed").unwrap();
+            let after = checkpoint.capture_bounded(0, u64::MAX).unwrap().unwrap();
+            let files = checkpoint.diff(&before, &after).unwrap();
+            assert_eq!(files.len(), 1);
+            let shown = checkpoint
+                .run(["cat-file", "-s", &format!("{before}:large.bin")])
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "1048576");
+        }
     }
 }
