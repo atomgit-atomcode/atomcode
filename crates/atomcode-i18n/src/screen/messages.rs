@@ -580,6 +580,11 @@ pub enum Msg<'a> {
     /// Ctrl+Z where it cannot stop: no job control (Windows), or started with
     /// suspending switched off.
     SuspendUnsupported,
+    /// What the terminal is told a wait is for (OSC 7501's `msg`). One line, and
+    /// never what the approval, the question or the prompt says.
+    StatusNeedsApproval,
+    StatusNeedsAnswer,
+    StatusNeedsPassword,
     CmdAboutRaw,
     CmdAboutRead,
     ReadLegend,

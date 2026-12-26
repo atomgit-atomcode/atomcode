@@ -2175,6 +2175,8 @@ pub struct Tui {
     /// What this screen last told the terminal the window is called, so a
     /// frame that changes nothing writes nothing.
     named: Mutex<Option<String>>,
+    /// What it last told the terminal this program is doing.
+    status: Mutex<crate::program_status::Tracker>,
     /// Private previews keyed by exact content, independent of attachment numbers.
     /// Retained files are removed when the TUI drops them.
     image_files: Mutex<
@@ -5130,6 +5132,7 @@ impl Tui {
 
     fn paint(&self, size: (u16, u16)) -> (Option<crate::ask::PresentedApproval>, bool) {
         self.name_the_window();
+        self.report_status();
         // Where the pointer is, for the status row's marker: the surface is the
         // one that knows, and every way it changes (ctrl+g, `[ui] mouse`, the
         // terminal taking it back and it being taken again) ends in a paint.
@@ -5202,6 +5205,60 @@ impl Tui {
         }
         self.surface.set_title(&wanted);
         *said = Some(wanted);
+    }
+
+    /// Tell the terminal what the lead conversation is doing, when that changed.
+    ///
+    /// Beside [`Self::name_the_window`] and not read off its light: the light can
+    /// be turned off, follows whichever conversation is on screen, and has no
+    /// word for work that has just finished.
+    fn report_status(&self) {
+        use crate::program_status::{Need, Now};
+        // Taken before the moment, for the reason `name_the_window` gives.
+        let waiting = if self.host.secret_waiting() {
+            Some(Need::Auth)
+        } else {
+            self.host.asks.current().map(|asked| {
+                if asked.is_tool_approval() {
+                    Need::Permission
+                } else {
+                    Need::Question
+                }
+            })
+        };
+        let m = self.host.moment.read().expect("moment poisoned");
+        let goal = m
+            .autonomy_samples
+            .get(&m.lead)
+            .map(|(running, _)| running)
+            .filter(|running| running.kind == "goal");
+        let goal_paused = goal.is_some_and(|g| g.paused.is_some() && !g.recovering);
+        let goal_on = goal.is_some() && !goal_paused;
+        let on_lead = m.viewing == m.lead;
+        let busy = if on_lead {
+            m.turn_in_flight()
+        } else {
+            matches!(
+                self.client.status_of(&m.lead),
+                Some(AgentStatus::Working | AgentStatus::Stopping)
+            )
+        };
+        let now = Now {
+            waiting,
+            working: busy || goal_on,
+            between_turns: on_lead && !m.turn_open && !goal_on,
+            queued: !m.runtime_queue.is_empty(),
+            goal_paused,
+        };
+        let changed = self
+            .status
+            .lock()
+            .expect("status poisoned")
+            .update(&m.lead, now);
+        drop(m);
+        if let Some(status) = changed {
+            self.surface.report_status(status);
+        }
     }
 
     /// The session's members, as their events have told them, onto the moment.
@@ -8949,7 +9006,24 @@ impl Tui {
             _ => false,
         };
         let settled = self.settle_asks(&event);
+        let turn_moved = {
+            let mut status = self.status.lock().expect("status poisoned");
+            match &event {
+                AgentEvent::TurnStarted { .. } => status.turn_started(),
+                AgentEvent::TurnComplete { reason, .. } => status.turn_ended(*reason),
+                _ => {}
+            }
+            matches!(
+                event,
+                AgentEvent::TurnComplete { .. } | AgentEvent::StatusChanged { .. }
+            )
+        };
         let changed = self.on_event_drawn(event);
+        // Not left to the next frame: while a member is on screen the lead's
+        // turn can end without drawing one.
+        if turn_moved {
+            self.report_status();
+        }
         if replay_ended {
             self.host.moment.write().expect("moment poisoned").scroll =
                 crate::moment::ScrollPos::BOTTOM;
@@ -11119,6 +11193,7 @@ impl Tui {
                 if self.surface.suspend() {
                     // The shell named the window while it had it; say ours again.
                     *self.named.lock().expect("named poisoned") = None;
+                    self.status.lock().expect("status poisoned").forget_sent();
                 } else {
                     self.host
                         .say(t(Msg::SuspendUnsupported).into_owned(), false);
@@ -13963,6 +14038,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             click_streak: Mutex::new(None),
             members: Arc::new(Roster::default()),
             named: Mutex::new(None),
+            status: Mutex::default(),
             image_files: Mutex::new(Vec::new()),
             opener: Arc::new(atomcode_capabilities::tools::LocalOpener),
             presses: Arc::default(),

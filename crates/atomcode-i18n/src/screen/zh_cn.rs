@@ -391,6 +391,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderDiscoverFailed { why } => {
             format!("没拉到模型列表:{why}。可以手动输入模型 ID。").into()
         }
+        Msg::StatusNeedsApproval => "等待审批".into(),
+        Msg::StatusNeedsAnswer => "等待回答".into(),
+        Msg::StatusNeedsPassword => "等待输入密码".into(),
         Msg::SuspendUnsupported => {
             "这里没法挂起(Ctrl+Z):Windows 没有,或启动方设成了不许挂起。单条命令可以用 !命令,或另开一个终端。".into()
         }

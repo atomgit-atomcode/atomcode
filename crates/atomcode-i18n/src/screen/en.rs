@@ -424,6 +424,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderDiscoverFailed { why } => {
             format!("Could not fetch the model list: {why}. Type the model id by hand.").into()
         }
+        Msg::StatusNeedsApproval => "Waiting for your approval".into(),
+        Msg::StatusNeedsAnswer => "Waiting for your answer".into(),
+        Msg::StatusNeedsPassword => "Waiting for a password".into(),
         Msg::SuspendUnsupported => {
             "Suspending (Ctrl+Z) is not available here — not on Windows, or whatever started this switched it off. Run one command with !cmd, or open another terminal.".into()
         }

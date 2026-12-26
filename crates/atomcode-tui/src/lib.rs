@@ -77,6 +77,8 @@ pub mod overlay;
 pub mod places;
 pub mod plugin;
 pub mod plugins;
+/// 告诉终端这个程序在做什么（OSC 7501）。
+pub mod program_status;
 mod provider_notice;
 pub mod providers;
 pub mod qr;

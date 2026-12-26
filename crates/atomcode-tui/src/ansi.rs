@@ -414,7 +414,7 @@ pub fn set_clipboard(text: &str) -> String {
 
 /// Just enough base64 for OSC 52 — a dependency for sixty characters of table
 /// lookup would be a dependency to audit, update and explain.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

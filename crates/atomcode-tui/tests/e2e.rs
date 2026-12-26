@@ -3584,6 +3584,62 @@ async fn the_window_can_be_named_without_the_light() {
     task.abort();
 }
 
+/// The terminal is told the same story in its own protocol (OSC 7501), and with
+/// the title's light turned off too: that switch is about the title.
+#[tokio::test]
+async fn the_terminal_is_told_what_the_session_is_doing() {
+    use atomcode_tui::program_status::{Need, ProgramStatus as Status};
+    let dir = scratch("program-status");
+    let script = replay(
+        r#"{ text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Written." },
+           { text = "Reading.", calls = [ { name = "bash", args = { command = "sleep 30" } } ] }"#,
+    );
+    let s = start_with_connection_and_settings(
+        asking(&dir, &script),
+        Some(Arc::new(OneSetting(
+            atomcode_tui::settings::STATUS_DOT,
+            "false",
+        ))),
+    )
+    .await;
+    let task = s.open().await;
+    s.quiet().await;
+    assert_eq!(
+        s.term.statuses(),
+        [Status::Idle],
+        "opened, nothing done yet"
+    );
+
+    s.term.type_line("go");
+    until(&s, "esc 拒绝").await;
+    allow_approval(&s).await;
+    until(&s, "Written.").await;
+    s.quiet().await;
+    let finished = [
+        Status::Idle,
+        Status::Working,
+        Status::Blocked(Need::Permission),
+        Status::Working,
+        Status::Done,
+    ];
+    assert_eq!(s.term.statuses(), finished);
+
+    // Stopped by the person: at rest, not a result to come and look at.
+    s.term.type_line("again");
+    until(&s, "待完成 1 个工具").await;
+    s.term.press(KeyPress::plain(Key::Esc));
+    until(&s, "已中断").await;
+    s.quiet().await;
+    assert_eq!(
+        s.term.statuses()[finished.len()..],
+        [Status::Working, Status::Idle]
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
 /// And the light follows what the session is doing, which is the only reason it
 /// exists: a tab strip that says "busy" and "wants you" without being read.
 #[tokio::test]
@@ -7957,6 +8013,11 @@ async fn a_resumed_session_redraws_the_conversation_it_left_behind() {
     assert!(
         screen.contains("It is 42."),
         "…and what was answered:\n{screen}"
+    );
+    assert_eq!(
+        s.term.statuses(),
+        [atomcode_tui::program_status::ProgramStatus::Idle],
+        "yesterday's turn is not a result that has just come in"
     );
     task.abort();
     let _ = task.await;

@@ -346,6 +346,10 @@ pub trait Surface: Send + Sync {
     /// A surface that has no window ignores it.
     fn set_title(&self, _title: &str) {}
 
+    /// Tell the terminal what this program is doing (OSC 7501). What was said
+    /// is taken back by [`Surface::suspend`] and [`Surface::restore`].
+    fn report_status(&self, _status: crate::program_status::ProgramStatus) {}
+
     /// Put text on the system clipboard.
     ///
     /// The surface's job because it is the only layer that may talk to the
@@ -479,6 +483,8 @@ pub struct Headless {
     mac_clipboard: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
+    /// Every status reported, in order.
+    statuses: Mutex<Vec<crate::program_status::ProgramStatus>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
     /// `Arc<dyn Surface>` can get the recorder back without downcasting.
     me: Mutex<Option<std::sync::Weak<Headless>>>,
@@ -522,6 +528,7 @@ impl Headless {
             clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
             mac_clipboard: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
+            statuses: Mutex::default(),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
             wanted: std::sync::atomic::AtomicBool::new(true),
@@ -538,6 +545,11 @@ impl Headless {
     /// What the window is called, for a criterion about the title.
     pub fn title(&self) -> Option<String> {
         self.title.lock().expect("headless poisoned").clone()
+    }
+
+    /// Every status the terminal was told, oldest first.
+    pub fn statuses(&self) -> Vec<crate::program_status::ProgramStatus> {
+        self.statuses.lock().expect("headless poisoned").clone()
     }
 
     /// Model a Mac terminal that keeps Cmd+V for itself. Set before launch.
@@ -781,6 +793,12 @@ impl Surface for Headless {
     }
     fn set_title(&self, title: &str) {
         *self.title.lock().expect("headless poisoned") = Some(title.to_string());
+    }
+    fn report_status(&self, status: crate::program_status::ProgramStatus) {
+        self.statuses
+            .lock()
+            .expect("headless poisoned")
+            .push(status);
     }
     /// The scripted clipboard is one text buffer: a copy writes it and a paste
     /// reads it, so the round trip a person performs works with no clipboard,
@@ -1626,6 +1644,7 @@ pub fn emergency_restore() {
     let _ = link_pointer::POINTER.restore(&mut out);
     let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
     let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
+    let _ = out.write_all(crate::program_status::CLEAR.as_bytes());
     // In `/raw` the conversation is on the terminal's own screen and stays
     // there; otherwise the way out the launch's screen needs.
     let leave = if AWAY_FROM_SCREEN.swap(false, Ordering::SeqCst) {
@@ -1715,6 +1734,7 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
                 link_pointer::POINTER.restore_bytes(),
                 ansi::MOUSE_OFF.as_bytes(),
                 ansi::RESTORE_TITLE.as_bytes(),
+                crate::program_status::CLEAR.as_bytes(),
                 ansi::LEAVE.as_bytes(),
             ] {
                 libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len());
@@ -3029,6 +3049,7 @@ impl Surface for Terminal {
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
         let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
+        let _ = out.write_all(crate::program_status::CLEAR.as_bytes());
         let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
         let _ = out.write_all(ansi::leave().as_bytes());
         let _ = out.flush();
@@ -3065,6 +3086,13 @@ impl Surface for Terminal {
             return;
         };
         let _ = out.write_all(crate::ansi::set_title(title).as_bytes());
+        let _ = out.flush();
+    }
+    fn report_status(&self, status: crate::program_status::ProgramStatus) {
+        let Some(mut out) = screen_output() else {
+            return;
+        };
+        let _ = out.write_all(status.sequence().as_bytes());
         let _ = out.flush();
     }
     fn copy(&self, text: &str) -> Copied {
