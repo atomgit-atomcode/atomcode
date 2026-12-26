@@ -2612,6 +2612,7 @@ mod tests {
             plan: None,
             windows: vec![window("5 小时", Some(42))],
             stats: None,
+            fetched_at: None,
         });
         let shown = drawn(&counted, 80, 20).join("\n");
         assert!(shown.contains("5 小时"), "{shown}");
@@ -2635,6 +2636,7 @@ mod tests {
             plan: None,
             windows: vec![window("5 小时", Some(90)), window("每周", Some(10))],
             stats: None,
+            fetched_at: None,
         });
         let shown = drawn(&pair, 80, 24).join("\n");
         let bars: Vec<usize> = shown
@@ -2655,6 +2657,7 @@ mod tests {
             plan: None,
             windows: vec![window("每周", None)],
             stats: None,
+            fetched_at: None,
         });
         let shown = drawn(&uncounted, 80, 20).join("\n");
         assert!(shown.contains("没报用量"), "says nobody said: {shown}");
@@ -2678,6 +2681,7 @@ mod tests {
             plan: None,
             windows: Vec::new(),
             stats: None,
+            fetched_at: None,
         });
         let no_answer = usage_page(crate::settings::UsagePage {
             stats_unavailable: None,
@@ -2686,6 +2690,7 @@ mod tests {
             plan: None,
             windows: Vec::new(),
             stats: None,
+            fetched_at: None,
         });
         let no_meter = drawn(&no_meter, 80, 20).join("\n");
         let no_answer = drawn(&no_answer, 80, 20).join("\n");
@@ -2710,6 +2715,7 @@ mod tests {
         let not_kept = stats_page(crate::settings::UsagePage::default());
         let not_answered = stats_page(crate::settings::UsagePage {
             stats_unavailable: Some("deadline has elapsed".into()),
+            fetched_at: None,
             ..crate::settings::UsagePage::default()
         });
         let not_kept = drawn(&not_kept, 80, 20).join("\n");
@@ -2780,6 +2786,7 @@ mod tests {
                 total_tokens: 280_800_000,
                 total_requests: 2450,
             }),
+            fetched_at: None,
         });
         let shown = drawn(&page, 96, 60).join("\n");
         assert!(shown.contains("deepseek-flash"), "{shown}");
@@ -2903,6 +2910,7 @@ mod tests {
                 total_tokens: 300,
                 total_requests: 3,
             }),
+            fetched_at: None,
         });
         let rows = lines(&page, 96, 60);
         let ink_of = |needle: &str| -> crate::frame::Style {
@@ -2981,6 +2989,7 @@ mod tests {
                 total_tokens: 27_000_000,
                 total_requests: 90,
             }),
+            fetched_at: None,
         });
         let shown = drawn(&page, 96, 60).join("\n");
         assert!(
@@ -3027,6 +3036,7 @@ mod tests {
                 }),
                 windows: Vec::new(),
                 stats: None,
+                fetched_at: None,
             })
         };
         let live = drawn(&page(true, 3601), 80, 24).join("\n");
@@ -3089,6 +3099,7 @@ mod tests {
                 total_tokens: 1_000_001,
                 total_requests: 2,
             }),
+            fetched_at: None,
         });
         let rows = lines(&page, 92, 60);
         let row = |name: &str| -> &crate::frame::Line {
@@ -3195,6 +3206,7 @@ mod tests {
                 total_tokens: 1300,
                 total_requests: 5,
             }),
+            fetched_at: None,
         });
         let shown = drawn(&page, 92, 60).join("\n");
         for wanted in [
@@ -3274,6 +3286,7 @@ mod tests {
             plan: None,
             windows: vec![spent],
             stats: None,
+            fetched_at: None,
         });
         let rows = lines(&page, 80, 24);
         let shown: Vec<String> = rows.iter().map(|row| row.plain()).collect();
@@ -3348,6 +3361,7 @@ mod tests {
                 total_tokens: 120_000,
                 total_requests: 60,
             }),
+            fetched_at: None,
         };
         // The models page: the chart and the table are the long part, and its
         // last row is the last row of the whole page.
@@ -3477,6 +3491,7 @@ mod tests {
                 total_tokens: 100,
                 total_requests: 1,
             }),
+            fetched_at: None,
         };
         let allowance = drawn(&usage_page(page.clone()), 92, 40).join("\n");
         assert!(
@@ -3578,6 +3593,7 @@ mod tests {
                         total_tokens: 1200,
                         total_requests: 12,
                     }),
+                    fetched_at: None,
                 }),
                 ..Moment::default()
             },

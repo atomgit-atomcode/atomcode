@@ -1934,6 +1934,8 @@ impl Host {
         m.title = None;
         // The replacement session's mode is read from its host after switching.
         m.mode = None;
+        // (`m.usage` is cleared by `switch_view`, which this calls — the one
+        // view-switch choke point, also reached by `look_at`.)
     }
 
     /// Where the session on screen works, as its host answered: what the status
@@ -2034,6 +2036,15 @@ impl Host {
         // left. Carried across `/resume`, `/clear` or a member switch it sat in the
         // arriving session's empty composer, one Tab or → from being sent there.
         m.suggestion = None;
+        // The Usage page's figures belong to the session that left: a stale
+        // `fetched_at` inside the TTL would let the arriving view's reopen RIDE
+        // them (the freshness contract re-asks only a stale/absent/failed page),
+        // drawing the previous conversation's allowance over the new one's. This
+        // is the ONE view-switch choke point — `switch_session` (`/cd`) calls it,
+        // and `look_at` (member/background switch) calls it directly — so clearing
+        // here covers both; a `switch_session`-only clear would leave the member
+        // path riding the old figures.
+        m.usage = None;
     }
 
     /// Which team panel row a screen point is on, when it is a row that switches
@@ -15523,6 +15534,29 @@ mod tests {
         assert_eq!(
             h.moment.read().unwrap().history.last().map(String::as_str),
             Some("看看")
+        );
+    }
+
+    /// The Usage page's figures belong to the session that collected them: a
+    /// `/cd` or resume takes a new session in, and the previous conversation's
+    /// allowance must not ride into it. A stale `fetched_at` inside the TTL would
+    /// let the next session's reopen RIDE the old figures (the freshness contract
+    /// re-asks only a stale/absent/failed page), drawing one conversation's
+    /// usage over another's — so `switch_session` clears the page outright.
+    #[test]
+    fn switching_session_clears_the_usage_page_so_another_session_does_not_ride_it() {
+        let h = host();
+        // A collected page with a fresh stamp — the exact shape the reopen
+        // contract would otherwise ride.
+        h.moment.write().unwrap().usage = Some(crate::settings::UsagePage {
+            fetched_at: Some(tokio::time::Instant::now()),
+            ..Default::default()
+        });
+        assert!(h.moment.read().unwrap().usage.is_some());
+        h.switch_session();
+        assert!(
+            h.moment.read().unwrap().usage.is_none(),
+            "a session switch must clear the Usage page, not carry it over"
         );
     }
 
