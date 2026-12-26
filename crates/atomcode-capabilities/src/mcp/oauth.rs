@@ -224,11 +224,9 @@ impl McpTokenStore {
 
     pub fn save_token(&self, server_name: &str, token: McpOAuthToken) -> Result<()> {
         match &self.backing {
-            TokenBacking::File(path) => {
-                let mut file = load_auth_file(path)?;
+            TokenBacking::File(path) => update_auth_file(path, |file| {
                 file.servers.insert(server_name.to_string(), token);
-                save_auth_file(path, &file)
-            }
+            }),
             TokenBacking::Hosted(store) => {
                 let mut token = Some(token);
                 store.update(&mut |text| {
@@ -245,10 +243,7 @@ impl McpTokenStore {
     pub fn delete_token(&self, server_name: &str) -> Result<bool> {
         match &self.backing {
             TokenBacking::File(path) => {
-                let mut file = load_auth_file(path)?;
-                let removed = file.servers.remove(server_name).is_some();
-                save_auth_file(path, &file)?;
-                Ok(removed)
+                update_auth_file(path, |file| file.servers.remove(server_name).is_some())
             }
             TokenBacking::Hosted(store) => {
                 let mut removed = false;
@@ -270,6 +265,33 @@ fn load_auth_file(path: &Path) -> Result<McpAuthFile> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))
+}
+
+/// Read, change and write under one lock: two servers refreshing at once would
+/// otherwise each write the file without the other's new token.
+fn update_auth_file<T>(path: &Path, change: impl FnOnce(&mut McpAuthFile) -> T) -> Result<T> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open the lock of {}", path.display()))?;
+    match lock.lock() {
+        // Some network file systems have no locks; the write is still atomic.
+        Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
+            return Err(error).with_context(|| format!("Failed to lock {}", path.display()));
+        }
+        _ => {}
+    }
+    let mut file = load_auth_file(path)?;
+    let changed = change(&mut file);
+    save_auth_file(path, &file)?;
+    Ok(changed)
 }
 
 fn save_auth_file(path: &Path, file: &McpAuthFile) -> Result<()> {
@@ -1445,6 +1467,44 @@ mod tests {
             parse_www_authenticate_resource_metadata(header).as_deref(),
             Some("https://mcp.example.com/.well-known/oauth-protected-resource")
         );
+    }
+
+    /// Servers that refresh at the same moment each keep the other's new token.
+    #[test]
+    fn tokens_saved_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_auth.toml");
+        let token = |access: String| McpOAuthToken {
+            provider: "p".into(),
+            issuer: None,
+            token_type: "Bearer".into(),
+            access_token: access,
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+            resource: None,
+            client_id: None,
+            client_secret_env: None,
+            token_endpoint: None,
+        };
+        std::thread::scope(|scope| {
+            for server in 0..8 {
+                let (path, token) = (path.clone(), &token);
+                scope.spawn(move || {
+                    let store = McpTokenStore::new(path);
+                    for round in 0..10 {
+                        store
+                            .save_token(&format!("s{server}"), token(format!("{round}")))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let store = McpTokenStore::new(path);
+        for server in 0..8 {
+            let saved = store.load_token(&format!("s{server}")).unwrap().unwrap();
+            assert_eq!(saved.access_token, "9");
+        }
     }
 
     #[test]

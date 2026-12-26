@@ -561,13 +561,25 @@ impl HttpClient {
             if !token_is_expired(&token) {
                 return Ok(Some(token.access_token));
             }
-            refresh_mcp_oauth_token(&server, &token, &store)
-                .map(|refreshed| Some(refreshed.access_token))
-                .with_context(|| {
-                    format!(
-                        "MCP server {server} OAuth token is expired; run `atomcode mcp login {server}`"
-                    )
-                })
+            let error = match refresh_mcp_oauth_token(&server, &token, &store) {
+                Ok(refreshed) => return Ok(Some(refreshed.access_token)),
+                Err(error) => error,
+            };
+            if error.is::<reqwest::Error>() {
+                bail!("could not refresh the login of MCP server {server}: {error:#}");
+            }
+            // Another process may have refreshed first, which uses this refresh token
+            // up. Its new token is in the store, or about to be.
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(newer) = store.load_token(&server)?.filter(|newer| {
+                newer.access_token != token.access_token && !token_is_expired(newer)
+            }) {
+                return Ok(Some(newer.access_token));
+            }
+            bail!(
+                "MCP server {server} OAuth token is expired; run `atomcode mcp login {server}` \
+                 ({error:#})"
+            )
         })
         .await
         .context("MCP OAuth token task failed")?

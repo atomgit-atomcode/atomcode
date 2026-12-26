@@ -379,7 +379,7 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
     Ok(())
 }
 
-pub(super) static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn apply(
     State(state): State<AppState>,

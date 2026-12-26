@@ -1136,7 +1136,7 @@ fn set_path(document: &mut DocumentMut, path: &[&str], item: Item) {
             .and_then(Item::as_table_like_mut)
             .expect("inserted table");
     }
-    table.insert(leaf, item);
+    crate::provider_edit::set_key(table, leaf, item);
 }
 
 fn remove_path(document: &mut DocumentMut, path: &[&str]) {
@@ -1217,6 +1217,16 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    /// Changing a value leaves the note somebody wrote above it.
+    #[test]
+    fn a_changed_setting_keeps_the_comment_above_it() {
+        use super::*;
+        let source = "[ui]\n# trackpad needs this\nmouse = true\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        set_path(&mut document, &["ui", "mouse"], value(false));
+        assert_eq!(document.to_string(), source.replace("true", "false"));
+    }
+
     /// Setting one key of an inline table keeps its others.
     #[test]
     fn an_inline_section_is_patched_in_place() {

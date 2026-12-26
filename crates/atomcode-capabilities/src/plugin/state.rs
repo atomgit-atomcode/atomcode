@@ -102,7 +102,9 @@ pub fn save_marketplaces_file(path: &Path, file: &MarketplacesFile) -> Result<()
         std::fs::create_dir_all(parent).ok();
     }
     let raw = serde_json::to_string_pretty(file)?;
-    std::fs::write(path, raw)?;
+    // Replaced as a whole: a list cut short by a full disk is one the next start
+    // cannot read, and every installed plugin with it.
+    crate::fs::atomic_write(path, raw.as_bytes(), 0o644)?;
     Ok(())
 }
 
@@ -121,7 +123,7 @@ pub fn save_installed_plugins_file(path: &Path, file: &InstalledPluginsFile) -> 
         std::fs::create_dir_all(parent).ok();
     }
     let raw = serde_json::to_string_pretty(file)?;
-    std::fs::write(path, raw)?;
+    crate::fs::atomic_write(path, raw.as_bytes(), 0o644)?;
     Ok(())
 }
 

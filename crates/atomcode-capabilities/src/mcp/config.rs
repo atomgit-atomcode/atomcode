@@ -550,8 +550,24 @@ fn write_mcp_config(path: &Path, content: String) -> Result<()> {
     if path.file_name().is_some_and(|name| name == "mcp.json") {
         return crate::fs::atomic_write(path, content.as_bytes(), 0o600);
     }
-    std::fs::write(path, content)?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Replaced at once, so a full disk cannot leave half a file — through a link
+        // to where the person keeps it, and with the permissions they gave it.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mode = match std::fs::metadata(&target) {
+            Ok(metadata) => metadata.permissions().mode() & 0o777,
+            Err(_) if path.file_name().is_some_and(|name| name == "mcp.json") => 0o600,
+            Err(_) => 0o644,
+        };
+        crate::fs::atomic_write(&target, content.as_bytes(), mode)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+        Ok(())
+    }
 }
 
 /// Turn one configured server off or back on, in the file that defines it.

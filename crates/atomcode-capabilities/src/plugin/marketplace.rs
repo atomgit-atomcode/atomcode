@@ -319,7 +319,14 @@ pub(super) fn git_command(git: &Path) -> Command {
     let mut cmd = Command::new(git);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        // A connection that says nothing for a minute has failed: nobody is there
+        // to interrupt it, and whatever waits for this git waits with it.
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "60")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -oBatchMode=yes -oConnectTimeout=30 -oServerAliveInterval=20",
+        )
         .stdin(Stdio::null());
     cmd
 }
@@ -717,6 +724,7 @@ pub fn update_marketplace(dirs: &ProductDirs, name: &str) -> Result<MarketplaceI
         },
     );
     save_marketplaces_file(&mp_file, &state)?;
+    super::installer::follow_moved(dirs, name);
     Ok(MarketplaceInfo {
         name: name.to_string(),
         source: entry.source,

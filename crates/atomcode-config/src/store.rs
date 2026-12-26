@@ -353,8 +353,8 @@ impl ConfigStore {
 /// not model had the same fate.
 ///
 /// Only *whole tables* are carried over, and only when the new document does not
-/// mention them: a section the current build does write stays exactly as written,
-/// so this cannot resurrect a value the config layer deliberately removed.
+/// mention them and [`Config`] would not have written them: an emptied `[models]`
+/// is left out of the new document too, and copying it back undid the deletion.
 fn preserve_unmodelled_sections(path: &Path, rendered: String) -> String {
     let Ok(existing) = std::fs::read_to_string(path) else {
         return rendered;
@@ -367,9 +367,13 @@ fn preserve_unmodelled_sections(path: &Path, rendered: String) -> String {
         // the caller already validated what it is about to write.
         return rendered;
     };
+    let modelled = Config::parse_disk_content(&existing, path)
+        .ok()
+        .and_then(|config| toml::Table::try_from(config).ok())
+        .unwrap_or_default();
     let mut carried = false;
     for (key, item) in old.iter() {
-        if item.is_table_like() && !new.contains_key(key) {
+        if item.is_table_like() && !new.contains_key(key) && !modelled.contains_key(key) {
             new.insert(key, item.clone());
             carried = true;
         }
@@ -434,6 +438,9 @@ fn read_snapshot_tolerant(path: &Path) -> Result<ConfigSnapshot> {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Through a link to where the person keeps the file, rather than over the link.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = resolved.as_path();
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -618,6 +625,31 @@ model = "demo"
         );
         assert!(written.contains("media_base"), "{written}");
         assert!(written.contains("[providers.new]"), "{written}");
+    }
+
+    /// A section this build does write is left out because it is empty now, not
+    /// because it is unknown: bringing it back would undo the deletion.
+    #[test]
+    fn deleting_the_last_model_or_account_deletes_it() {
+        for old in [
+            "[models.\"x/a\"]\naccount = \"x\"\nmodel = \"a\"\n\n[provider_accounts.x]\nprovider = \"openai\"\n",
+            "models = { \"x/a\" = { account = \"x\", model = \"a\" } }\nprovider_accounts = { x = { provider = \"openai\" } }\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, format!("market = {{ base = \"kept\" }}\n{old}")).unwrap();
+            ConfigStore::new(&path)
+                .update(|config| {
+                    assert_eq!((config.models.len(), config.provider_accounts.len()), (1, 1));
+                    config.models.clear();
+                    config.provider_accounts.clear();
+                    Ok(())
+                })
+                .unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(!written.contains("x/a") && !written.contains("[provider_accounts"), "{written}");
+            assert!(written.contains("kept"), "{written}");
+        }
     }
 
     /// The same section written inline is the same section.

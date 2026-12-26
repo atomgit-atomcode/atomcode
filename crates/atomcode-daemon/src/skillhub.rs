@@ -188,7 +188,10 @@ pub(crate) async fn apply(State(state): State<AppState>, Json(action): Json<Acti
     };
     // Keep the write serialized even if the browser disconnects during Git.
     tokio::spawn(async move {
-        let _guard = super::capability_admin::LOCK.lock().await;
+        // Its own lock: Git may take minutes, and an MCP or skill change writes none
+        // of the same files.
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = LOCK.lock().await;
         let result = tokio::task::spawn_blocking(move || run(&dirs, action)).await;
         match result {
             Ok(Ok(())) => Ok(super::mcp_reload().await),

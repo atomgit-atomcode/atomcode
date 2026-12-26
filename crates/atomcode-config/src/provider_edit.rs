@@ -23,7 +23,7 @@ use toml_edit::{value, DocumentMut, Item, Table, TableLike, Value};
 /// existing key silently eats the comment above it. Assigning to the item
 /// leaves the key, its comment and its spacing where they are. The first real
 /// run of the providers panel lost the first line of a config file this way.
-fn set_key(table: &mut dyn TableLike, key: &str, item: Item) {
+pub(crate) fn set_key(table: &mut dyn TableLike, key: &str, item: Item) {
     match table.get_mut(key) {
         Some(existing) => *existing = item,
         None => {
@@ -323,12 +323,11 @@ fn sub_table<'a>(
 ) -> Result<&'a mut dyn TableLike> {
     let root = document.as_table_mut();
     if !root.contains_key(parent) {
-        root.insert(parent, Item::Table(Table::new()));
+        let mut table = Table::new();
+        table.set_implicit(true);
+        root.insert(parent, Item::Table(table));
     }
     let parent_item = &mut root[parent];
-    if let Some(table) = parent_item.as_table_mut() {
-        table.set_implicit(true);
-    }
     let Some(parent_table) = parent_item.as_table_like_mut() else {
         anyhow::bail!("`{parent}` in the config file is not a table");
     };
@@ -406,6 +405,28 @@ note = "hand-written"
             assert!(put_account(&mut document, "mine", &AccountPatch::default()).is_err());
             assert_eq!(document.to_string(), source);
         }
+    }
+
+    /// A header somebody wrote stays, with its comment; one this module needs is
+    /// never written on its own.
+    #[test]
+    fn a_written_parent_header_keeps_its_comment() {
+        let source = "# my accounts\n[provider_accounts]\n\n[provider_accounts.mine]\nprovider = \"openai\"\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        let patch = AccountPatch {
+            provider: "openai",
+            ..Default::default()
+        };
+        put_account(&mut document, "mine", &patch).unwrap();
+        assert!(document
+            .to_string()
+            .starts_with("# my accounts\n[provider_accounts]\n"));
+        let mut empty = DocumentMut::new();
+        put_account(&mut empty, "mine", &patch).unwrap();
+        assert!(
+            !empty.to_string().contains("[provider_accounts]"),
+            "{empty}"
+        );
     }
 
     /// The property the whole module exists for: a write touches its own keys

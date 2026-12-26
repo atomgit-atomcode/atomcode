@@ -781,6 +781,30 @@ pub fn install(
     }
 }
 
+/// The pull that just updated a marketplace may have moved an inline plugin inside
+/// it, and the loader passes over a directory that is not there. One that cannot be
+/// followed stays recorded as it was.
+pub(super) fn follow_moved(dirs: &ProductDirs, marketplace: &str) {
+    let (Some(root), Ok(installed)) = (paths::plugins_root(dirs.user()), list_installed(dirs))
+    else {
+        return;
+    };
+    let checkout = format!("marketplaces/{marketplace}");
+    for plugin in installed {
+        if plugin.marketplace == marketplace
+            && Path::new(&plugin.plugin_dir).starts_with(&checkout)
+            && !root.join(&plugin.plugin_dir).is_dir()
+        {
+            if let Err(error) = refresh_user_plugin(dirs, &plugin.plugin, marketplace) {
+                tracing::warn!(
+                    plugin = plugin.plugin,
+                    "moved plugin not found again: {error:#}"
+                );
+            }
+        }
+    }
+}
+
 /// Refresh a user plugin, following it when the marketplace has moved it.
 /// Inline plugins already follow the marketplace checkout. External downloads
 /// must finish before the old tree is moved. A failed refresh leaves the old
@@ -1328,6 +1352,47 @@ mod tests {
             assert!(refresh_user_plugin(&dirs, "mv", "mp_move").is_err());
             assert_eq!(mark(), "a");
         }
+    }
+
+    /// Updating the marketplace is enough for an inline plugin that moved in it.
+    #[test]
+    #[serial_test::serial]
+    fn a_marketplace_update_follows_a_plugin_moved_inside_it() {
+        let home = isolated_home();
+        let dirs = home.dirs();
+        let manifest = |source: &str| {
+            serde_json::json!({"name": "mp_sync", "plugins": [{"name": "mv", "source": source}]})
+                .to_string()
+        };
+        let repo = make_repo("mp_sync", Some(&manifest("./a")));
+        let commit = |from: Option<&str>, to: &str| {
+            if let Some(from) = from {
+                std::fs::remove_dir_all(repo.join(from)).unwrap();
+            }
+            std::fs::create_dir_all(repo.join(to)).unwrap();
+            std::fs::write(repo.join(to).join("MARK"), to).unwrap();
+            std::fs::write(
+                repo.join(".atomcode-plugin/marketplace.json"),
+                manifest(&format!("./{to}")),
+            )
+            .unwrap();
+            for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", to]] {
+                let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+                let done = Command::new("git")
+                    .args(identity)
+                    .args(args)
+                    .current_dir(&repo)
+                    .status();
+                assert!(done.unwrap().success());
+            }
+        };
+        commit(None, "a");
+        add_marketplace(&dirs, &format!("file://{}", repo.display())).unwrap();
+        install(&dirs, "mv", "mp_sync", InstallScope::User).unwrap();
+        commit(Some("a"), "b");
+        super::super::marketplace::update_marketplace(&dirs, "mp_sync").unwrap();
+        let dir = list_installed(&dirs).unwrap().remove(0).plugin_dir;
+        assert_eq!(dir, "marketplaces/mp_sync/b");
     }
 
     /// Real-world ascend pattern: the marketplace.json's plugin source URL
