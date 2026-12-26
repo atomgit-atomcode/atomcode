@@ -679,9 +679,8 @@ struct Member {
     /// The files it may write, for a writing member sharing the lead's
     /// workspace. Empty for a reader or a member with a checkout of its own.
     scope: Vec<String>,
-    /// The lead's turn that delegated it. A turn the person interrupts and
-    /// has undone takes its members with it; a member brought back by a resume
-    /// has none.
+    /// The lead's turn that delegated it. A turn the person takes back takes its
+    /// members with it.
     delegated_in: Option<u64>,
     /// When it ended a turn on a final report and went idle; cleared when the
     /// lead tells it more. A full team makes room by stopping the member that
@@ -988,6 +987,8 @@ struct MemberSpec {
     lane: Vec<String>,
     worktree: Option<(PathBuf, String)>,
     peer_target: Option<(String, AgentId)>,
+    /// The lead's turn that delegated it, when the lead's log says.
+    delegated_in: Option<u64>,
 }
 
 impl TeamTool {
@@ -1277,6 +1278,7 @@ impl TeamTool {
                 lane,
                 worktree,
                 peer_target,
+                delegated_in: Some(lead.session().current_turn()),
             },
             false,
         )
@@ -1292,6 +1294,7 @@ impl TeamTool {
         &self,
         lead: &Arc<Agent>,
         member: crate::session::MemberHeader,
+        delegated_in: Option<u64>,
     ) -> Result<(), String> {
         let role = self
             .roles
@@ -1327,6 +1330,7 @@ impl TeamTool {
                 lane,
                 worktree,
                 peer_target: None,
+                delegated_in,
             },
             true,
         )
@@ -1341,7 +1345,22 @@ impl TeamTool {
         let Ok(children) = store.children(lead.session_id()).await else {
             return;
         };
+        let events = lead.session().events();
+        let kept: std::collections::HashSet<_> =
+            atomcode_kernel::session::events_after_rewinds(&events)
+                .map(|event| event.seq)
+                .collect();
         for header in children {
+            // Delegated in a turn an undo or a rewind took back: the lead does not know
+            // it exists, and nobody asked for its work.
+            let delegating = events.iter().rfind(|event| {
+                matches!(event.event, SessionEvent::TurnStart { .. })
+                    && event.at <= header.created_at
+            });
+            if delegating.is_some_and(|turn| !kept.contains(&turn.seq)) {
+                continue;
+            }
+            let delegated_in = delegating.map(|turn| turn.event.turn());
             // A task child has a parent too; only a member has a header saying
             // what it was delegated with.
             let Some(member) = header.member.clone() else {
@@ -1363,7 +1382,7 @@ impl TeamTool {
                 continue;
             }
             let name = member.name.clone();
-            if let Err(e) = self.restore(lead, member).await {
+            if let Err(e) = self.restore(lead, member, delegated_in).await {
                 // Straight into the lead's log: only a resumed lead restores,
                 // and a resumed session's file is already there to be written
                 // (a fresh one's is not — see the skipped-roles notice). Not
@@ -1402,6 +1421,7 @@ impl TeamTool {
             lane,
             worktree,
             peer_target,
+            delegated_in,
         } = spec;
         let lead_session = lead.session_id().to_string();
         {
@@ -1707,7 +1727,7 @@ impl TeamTool {
                     told,
                     last_write_refusal_turn: None,
                     scope,
-                    delegated_in: (!resuming).then(|| lead.session().current_turn()),
+                    delegated_in,
                     done_since: Mutex::new(None),
                     _driven: driven,
                 },
@@ -2498,8 +2518,34 @@ impl Plugin for TeamPlugin {
         let finish_ctx = ctx.clone();
         let finish_members = members.clone();
         let _ = ctx.on_emit::<SessionEventCommitted>(move |committed: &Committed| {
-            if let SessionEvent::Interrupted { turn, undone: true } = &committed.event {
-                // A lead's turn taken back takes back the members it delegated.
+            // A lead's turns taken back — one stopped and undone, or all from the one an
+            // `/undo` or a rewind goes to — take back the members they delegated.
+            let first_undone = match &committed.event {
+                SessionEvent::Interrupted { undone: true, .. } => Some(None),
+                SessionEvent::Rewound { to, scope, .. } if scope.takes_back_conversation() => {
+                    Some(Some(*to))
+                }
+                _ => None,
+            };
+            if let Some(first_undone) = first_undone {
+                let Some(lead) = finish_ctx
+                    .service::<AgentsSvc>()
+                    .and_then(|agents| agents.by_session(&committed.session))
+                else {
+                    return;
+                };
+                let undone: std::collections::HashSet<u64> = match first_undone {
+                    None => [committed.event.turn()].into(),
+                    Some(to) => lead
+                        .session()
+                        .events()
+                        .iter()
+                        .filter(|e| {
+                            e.seq >= to && matches!(e.event, SessionEvent::TurnStart { .. })
+                        })
+                        .map(|e| e.event.turn())
+                        .collect(),
+                };
                 let delegated: Vec<String> = finish_members
                     .by_lead
                     .lock()
@@ -2507,17 +2553,13 @@ impl Plugin for TeamPlugin {
                     .get(&committed.session)
                     .map(|mine| {
                         mine.iter()
-                            .filter(|(_, m)| m.delegated_in == Some(*turn))
+                            .filter(|(_, m)| {
+                                m.delegated_in.is_some_and(|turn| undone.contains(&turn))
+                            })
                             .map(|(name, _)| name.clone())
                             .collect()
                     })
                     .unwrap_or_default();
-                let Some(lead) = finish_ctx
-                    .service::<AgentsSvc>()
-                    .and_then(|agents| agents.by_session(&committed.session))
-                else {
-                    return;
-                };
                 for name in delegated {
                     let team = finish_team.clone();
                     let lead = lead.clone();

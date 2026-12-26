@@ -6497,6 +6497,44 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
     resumed.handle.shutdown().await.unwrap();
 }
 
+/// Taking back the turn that delegated a member takes back the member: the lead that is
+/// rebuilt has never heard of it, and nobody asked for its work.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn an_undone_delegation_does_not_come_back_with_its_lead() {
+    let env = env();
+    let project = env.project.path();
+    let recorder = Arc::new(Recorder::default());
+    let store =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env());
+    let mut runtime = CodingRuntime::start(production_start(project, &recorder, |_| {}))
+        .await
+        .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    let scout = storage_id(&format!("{id}/scout"));
+    turn(&mut runtime, "delegate a team").await;
+    stored_until(&store, &scout, "ended a turn", |e| turns_ended(e) >= 1).await;
+    assert!(in_use(&store, &scout));
+    // Its report may still be waking the lead, and a running turn is not undone.
+    let mut undone = Err(atomcode_coding::RuntimeError::Unavailable);
+    for _ in 0..500 {
+        undone = runtime.handle.undo_to_prompt(None).await;
+        if undone.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    undone.unwrap();
+    for _ in 0..500 {
+        if !in_use(&store, &scout) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!in_use(&store, &scout), "the member is running on");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A team outlives the process (`docs/adr/0024` §11–§13). Each member's log is
 /// a session of its own under the lead, written under a lease of its own and
 /// never listed beside the lead; resuming the lead brings back the members it

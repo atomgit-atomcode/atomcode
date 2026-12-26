@@ -46,7 +46,9 @@ pub fn due_occurrence(entry: &Entry, now: i64) -> Option<i64> {
     if !task.enabled || entry.running {
         return None;
     }
-    let occurrence = crate::timing::previous(task, now)?;
+    // Not one from before the task was there to run: made at ten, "every day at nine"
+    // is first due tomorrow.
+    let occurrence = crate::timing::previous(task, now).filter(|at| *at > task.created_at)?;
     let covered = entry.last_run.as_ref().and_then(last_run_at);
     match covered {
         Some(last) if last >= occurrence => None,
@@ -184,11 +186,9 @@ impl Service {
                 // Preserve an equivalent legacy clock spelling and its revision.
                 normalized.schedule = previous.task.schedule.clone();
             }
-            if matches!(
-                normalized.schedule,
-                atomcode_config::schedule::Schedule::Interval { .. }
-            ) && (!same_rule || (!previous.task.enabled && normalized.enabled))
-            {
+            // The time it counts from: a new rule, and a task switched on again, owe
+            // nothing for what passed before (see `due_occurrence`).
+            if !same_rule || (!previous.task.enabled && normalized.enabled) {
                 normalized.created_at = crate::now();
             }
         } else {
@@ -381,6 +381,24 @@ mod tests {
         );
 
         assert_eq!(next_occurrence(&[], now), None);
+    }
+
+    #[test]
+    fn a_task_owes_nothing_for_a_time_before_it_was_made() {
+        let now = 1_800_000_000;
+        let mut daily = entry(true, false, 0, None);
+        daily.definition.task.schedule = atomcode_config::schedule::Schedule::Daily {
+            time: "09:00".into(),
+        };
+        let last = crate::timing::previous(&daily.definition.task, now).expect("a day ago at most");
+        daily.definition.task.created_at = last + 60;
+        assert_eq!(due_occurrence(&daily, now), None);
+        assert_eq!(
+            due_occurrence(&daily, last + 24 * 60 * 60 + 60 * 60),
+            Some(last + 24 * 60 * 60)
+        );
+        daily.definition.task.created_at = last - 60;
+        assert_eq!(due_occurrence(&daily, now), Some(last));
     }
 
     #[test]

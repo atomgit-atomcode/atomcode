@@ -673,6 +673,73 @@ async fn stopping_the_parent_stops_its_delegated_child() {
     );
 }
 
+/// Stopped with the first of two tasks running and the second waiting for its slot, the
+/// second never starts. It used to: the first one's end gave it the slot, and it ran to
+/// its own end while the screen said "stopping".
+#[tokio::test]
+async fn stopping_the_parent_stops_the_task_still_waiting_for_a_slot() {
+    use atomcode_harness::seams::AgentsSvc;
+    use atomcode_harness::session::SessionEvent;
+
+    let dir = scratch("queued-cascade");
+    let script = r#"
+[[patch]]
+id = "llm"
+name = "llm-replay"
+config = { script = [
+  { text = "Both.", calls = [ { name = "task", args = { task = "one" } }, { name = "task", args = { task = "two" } } ] },
+  { text = "Waiting.", calls = [ { name = "wait_a_while", args = {} } ] },
+  { text = "Late.", calls = [ { name = "wait_a_while", args = {} } ] },
+  { text = "Later." },
+] }
+"#;
+    let slow = "[[insert]]\nname = \"test-wait-a-while\"\n\n\
+                [[patch]]\nid = \"subagent-in-process\"\ndisabled = false\n\
+                config = { allowed_tools = [\"wait_a_while\"], max_concurrent = 1 }";
+    let mut registry = plugins::catalog();
+    registry.register(Arc::new(WaitAWhileRow));
+    let mut app = App::new(registry, tree(&dir, script, &[YOLO, slow]));
+    app.start().await.expect("must mount");
+    let agents = app.context().service::<AgentsSvc>().unwrap();
+    let results = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = results.clone();
+    let _listening = app
+        .context()
+        .on_emit::<atomcode_harness::events::ToolResultEvent>(
+            move |result: &atomcode_kernel::tool::ToolResult| {
+                seen.lock().unwrap().push(result.content.clone());
+            },
+        );
+    let started = std::time::Instant::now();
+    let stop_the_parent = async {
+        while !agents.list().into_iter().any(|agent| {
+            agent.parent().is_some()
+                && agent
+                    .session()
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e.event, SessionEvent::ToolStarted { .. }))
+        }) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for agent in agents.list() {
+            if agent.parent().is_none() {
+                agent.cancel();
+            }
+        }
+    };
+    let (outcome, ()) = tokio::join!(run_turn(&app, "delegate both"), stop_the_parent);
+    assert_eq!(outcome.unwrap().stop, StopReason::Cancelled);
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    let results = results.lock().unwrap();
+    assert!(
+        !results.iter().any(|said| said.contains("Late")),
+        "{results:?}"
+    );
+    assert!(agents.list().iter().all(|agent| agent.parent().is_none()));
+}
+
 /// A delegated child never reads a sensitive path, whatever the approval mode:
 /// nobody is watching it, and an automatic yes is not the person's
 /// (`docs/adr/0023`, addendum).

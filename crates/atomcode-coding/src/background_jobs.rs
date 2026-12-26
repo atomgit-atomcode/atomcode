@@ -231,10 +231,17 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Back
     }
 }
 
+/// How long a goal waits for a command that only outlived its timeout. Nobody said it
+/// would end: it may be the server the next step needs.
+const TIMED_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 #[derive(Default)]
 pub(crate) struct BackgroundJobs {
     generation: u64,
-    calls: HashSet<String>,
+    /// Calls that may hand out a job, and whether that is only by outliving a timeout.
+    calls: HashMap<String, bool>,
+    /// The jobs that came about that way, and when.
+    timed_out: HashMap<String, tokio::time::Instant>,
     pending: HashSet<String>,
     waits: FuturesUnordered<BoxFuture<'static, BackgroundCompletion>>,
     /// Where [`Self::publish`] last wrote the pending jobs.
@@ -272,6 +279,11 @@ impl BackgroundJobs {
         }
         waits.set(&self.pending, wakes);
     }
+    /// The same agent goes on under `generation` (a change of model): the jobs it
+    /// started are still its own.
+    pub fn keep_for(&mut self, generation: u64) {
+        self.generation = generation;
+    }
     pub fn retain_generation(&mut self, generation: u64) {
         if generation != self.generation {
             self.reset(generation);
@@ -287,11 +299,15 @@ impl BackgroundJobs {
             .ok()
             .is_some_and(|args| args.get("notify_on_exit").and_then(|v| v.as_bool()) != Some(false))
         {
-            self.calls.insert(call.id.clone());
+            let timed_out = matches!(call.name.as_str(), "bash" | "pwsh");
+            self.calls.insert(call.id.clone(), timed_out);
         }
     }
     pub fn result(&mut self, result: &ToolResult) {
-        if !self.calls.remove(&result.call_id) || result.is_error {
+        let Some(timed_out) = self.calls.remove(&result.call_id) else {
+            return;
+        };
+        if result.is_error {
             return;
         }
         let Some(job) = started_job(&result.content) else {
@@ -302,6 +318,10 @@ impl BackgroundJobs {
         }
         if let Some(wait) = observe_completion(job) {
             self.pending.insert(job.to_string());
+            if timed_out {
+                self.timed_out
+                    .insert(job.to_string(), tokio::time::Instant::now());
+            }
             self.waits.push(wait);
         }
     }
@@ -310,6 +330,24 @@ impl BackgroundJobs {
         self.pending
             .iter()
             .any(|id| observe_completion(id).is_some())
+    }
+    /// What a goal does about them: `None` goes on, `Some(None)` waits for a completion
+    /// that was asked for, `Some(Some(at))` waits until `at` at the latest.
+    pub fn goal_waits_until(&self) -> Option<Option<tokio::time::Instant>> {
+        let mut until = None;
+        for id in &self.pending {
+            if observe_completion(id).is_none() {
+                continue;
+            }
+            let Some(at) = self.timed_out.get(id) else {
+                return Some(None);
+            };
+            let end = *at + TIMED_OUT_WAIT;
+            if end > tokio::time::Instant::now() {
+                until = until.max(Some(end));
+            }
+        }
+        until.map(Some)
     }
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
@@ -322,6 +360,7 @@ impl BackgroundJobs {
             .await
             .expect("pending job has a completion observer");
         self.pending.remove(&completion.job_id);
+        self.timed_out.remove(&completion.job_id);
         completion
     }
     /// Completions that have already happened, taken without waiting, so the
@@ -330,6 +369,7 @@ impl BackgroundJobs {
         let mut ready = Vec::new();
         while let Some(Some(completion)) = self.waits.next().now_or_never() {
             self.pending.remove(&completion.job_id);
+            self.timed_out.remove(&completion.job_id);
             ready.push(completion);
         }
         ready

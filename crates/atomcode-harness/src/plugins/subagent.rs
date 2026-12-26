@@ -235,11 +235,26 @@ impl Subagents for InProcessSubagents {
     }
 
     async fn spawn(&self, work: crate::seams::Delegation<'_>) -> SubagentOutcome {
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .expect("subagent concurrency semaphore stays open");
+        // The parent whose tool call this is. Its turn being stopped stops the
+        // child's: the delegation is part of that turn (`docs/adr/0023` §9). Taken
+        // before the wait for a slot, which the stop ends too: a person who stopped
+        // ten tasks watched the ones still queued start, each after the last.
+        let parent_turn = crate::agent::current()
+            .and_then(|ctx| ctx.service::<SessionSvc>())
+            .and_then(|log| self.ctx.service::<AgentsSvc>()?.by_session(log.id()))
+            .map(|parent| parent.cancel_token())
+            .unwrap_or_default();
+        let _permit = tokio::select! {
+            biased;
+            _ = parent_turn.cancelled() => return SubagentOutcome {
+                stop: StopReason::Cancelled,
+                error: None,
+                ..SubagentOutcome::failed("")
+            },
+            permit = self.permits.acquire() => {
+                permit.expect("subagent concurrency semaphore stays open")
+            }
+        };
         // Both resolved before the child exists: a bad id, or a level this model
         // will not honour, must fail the tool call — not leave a half-created
         // agent behind, and certainly not run anyway at a level nobody asked for.
@@ -362,13 +377,6 @@ impl Subagents for InProcessSubagents {
                 max_steps: self.max_rounds,
             }));
 
-        // The parent whose tool call this is. Its turn being stopped stops the
-        // child's: the delegation is part of that turn (`docs/adr/0023` §9).
-        let parent_turn = crate::agent::current()
-            .and_then(|ctx| ctx.service::<SessionSvc>())
-            .and_then(|log| agents.by_session(log.id()))
-            .map(|parent| parent.cancel_token());
-
         // Driven like every other agent: the task goes in as a message, and the
         // delegation lasts until the turn it starts has ended.
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
@@ -402,13 +410,9 @@ impl Subagents for InProcessSubagents {
         let mut ended_rx = ended_rx;
         tokio::select! {
             _ = &mut ended_rx => {}
-            _ = async {
-                match &parent_turn {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                child.cancel();
+            _ = parent_turn.cancelled() => {
+                // Held for the turn just asked for: the child may not have opened it.
+                child.interrupt_started();
                 let _ = ended_rx.await;
             }
         }

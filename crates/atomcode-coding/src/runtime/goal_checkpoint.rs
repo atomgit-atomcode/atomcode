@@ -120,6 +120,8 @@ impl GoalCheckpoints {
             path: path.clone().expect("bound path"),
             working_dir: runtime.expect("bound runtime").config.working_dir.clone(),
         });
+        // Another session's from here on. The one left has its own, just saved.
+        *goal = None;
         *emitter
             .latest_goal
             .lock()
@@ -468,6 +470,66 @@ mod tests {
             .contains("Satisfied"));
         assert_eq!(counts.main.load(Ordering::SeqCst), 1);
         assert_eq!(counts.evaluations.load(Ordering::SeqCst), 1);
+        runtime.handle.shutdown().await.unwrap();
+        runtime.task.await.unwrap();
+    }
+
+    /// A paused goal belongs to its session: a change of settings, a `/new`, and coming
+    /// back leave it as it was. All three used to end it as failed.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_paused_goal_outlives_a_rebuild_and_waits_in_its_session() {
+        let root = tempfile::tempdir().unwrap();
+        let counts = Arc::new(Counts::default());
+        let (id, manager) = existing(root.path(), &counts).await;
+        seed(&manager, &id, root.path(), 1, false);
+        let start = input(root.path(), &counts, crate::SessionMode::Resume(id.clone()));
+        let config = start.agent.clone();
+        let mut runtime = CodingRuntime::start(start).await.unwrap();
+        let report = |text: String| {
+            assert!(
+                text.contains("tests pass") && text.contains("Paused"),
+                "{text}"
+            );
+        };
+        report(runtime.handle.goal_report().await.unwrap());
+
+        runtime
+            .handle
+            .reprepare_target(ReprepareTarget::ReloadConfig(config))
+            .await
+            .unwrap();
+        report(runtime.handle.goal_report().await.unwrap());
+
+        runtime
+            .handle
+            .reprepare_target(ReprepareTarget::Fresh)
+            .await
+            .unwrap();
+        assert!(
+            runtime.handle.goal_report().await.is_err(),
+            "the new session has none"
+        );
+        runtime
+            .handle
+            .reprepare_target(ReprepareTarget::Resume(id))
+            .await
+            .unwrap();
+        report(runtime.handle.goal_report().await.unwrap());
+
+        // And it is still one that goes on when the person says so.
+        counts.met.store(true, Ordering::SeqCst);
+        runtime
+            .handle
+            .submit(UserInput::from("go on"))
+            .await
+            .unwrap();
+        finished(&mut runtime).await;
+        assert!(runtime
+            .handle
+            .goal_report()
+            .await
+            .unwrap()
+            .contains("Satisfied"));
         runtime.handle.shutdown().await.unwrap();
         runtime.task.await.unwrap();
     }

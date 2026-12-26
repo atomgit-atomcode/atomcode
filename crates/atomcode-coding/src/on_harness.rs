@@ -915,13 +915,19 @@ pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Laye
     config_rows_for(cfg, true)
 }
 
+/// `[tools.search]` as this project's own file leaves it.
+pub(crate) fn search_defaults(
+    cfg: &crate::CodingAgentConfig,
+) -> Result<atomcode_config::config::SearchToolConfig, String> {
+    cfg.tool_search
+        .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
+        .map_err(|e| e.to_string())
+}
+
 fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
-    let search = cfg
-        .tool_search
-        .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
-        .map_err(|e| e.to_string())?;
+    let search = search_defaults(cfg)?;
     let mut out = model_rows(cfg, runtime)?
         .patch(
             "tool-code-review",
@@ -2036,6 +2042,11 @@ pub async fn mount_hosted(
         extra_layers,
     )?;
     crate::runtime::record_startup_phase("compose", compose_started.elapsed(), None);
+    atomcode_capabilities::tools::output_artifact::ArtifactStore::new(artifacts_dir(
+        working_dir,
+        dirs,
+    ))
+    .prune_in_background();
     let mut app = App::new(registry, tree);
     let mount_started = std::time::Instant::now();
     let mounted = app.start().await;

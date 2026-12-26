@@ -337,6 +337,7 @@ mod tests {
             | C::RestoreSnapshot { .. }
             | C::StartGoal { .. }
             | C::AdjustGoalRounds { .. }
+            | C::FirstRoundRefused { .. }
             | C::StopGoal { .. }
             | C::PauseGoal { .. }
             | C::StartLoop { .. }
