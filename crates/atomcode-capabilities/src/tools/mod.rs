@@ -917,7 +917,7 @@ mod tests {
             requester: None,
         };
 
-        // First mount: text-only model → read of an image stays the binary-text dead-end.
+        // First mount: text-only model → a read of an image says it cannot be seen.
         let mut reg = ToolRegistry::new();
         register_coding_tools_with_vision(&mut reg, false, &test_dirs());
         let r = reg
@@ -927,7 +927,7 @@ mod tests {
             .execute(r#"{"file_path":"c.jpg"}"#, &ctx)
             .await;
         assert!(
-            r.images.is_empty() && r.content.starts_with("Binary file"),
+            r.images.is_empty() && r.content.contains("cannot view images"),
             "{}",
             r.content
         );

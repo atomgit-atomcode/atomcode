@@ -612,6 +612,34 @@ macro_rules! read_file_description {
     };
 }
 
+impl ReadFileTool {
+    /// What the model is told about a file with nothing to show as text. A
+    /// picture is named as one: called an unknown binary, the model could only
+    /// guess, and the person never learned that another model would have seen it.
+    fn undisplayable(&self, path: &std::path::Path, shown: &str, len: u64) -> String {
+        if image_media_type(path).is_none() {
+            return format!(
+                "Binary file ({len} bytes), cannot display as text.{}",
+                binary_recovery_hint(path, shown)
+            );
+        }
+        if self.vision {
+            return format!(
+                "Image file ({len} bytes), too large to view: the limit is {} MiB. Nothing of \
+                 the picture was read, so do not guess what it shows. Make a smaller copy and \
+                 read that, or ask the user for one.",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
+        format!(
+            "Image file ({len} bytes), not shown: the current model cannot view images. Nothing \
+             of the picture was read, so do not guess what it shows. Unless another available \
+             tool can read images, tell the user that this model cannot see the picture and that \
+             switching to one that accepts image input will let you look at it."
+        )
+    }
+}
+
 #[async_trait]
 impl Tool for ReadFileTool {
     fn name(&self) -> &str {
@@ -807,11 +835,7 @@ impl Tool for ReadFileTool {
                         && meta.len <= MAX_IMAGE_BYTES
                         && image_media_type(&path).is_some();
                     if !image {
-                        return ok(format!(
-                            "Binary file ({} bytes), cannot display as text.{}",
-                            meta.len,
-                            binary_recovery_hint(&path, &a.file_path),
-                        ));
+                        return ok(self.undisplayable(&path, &a.file_path, meta.len));
                     }
                 }
                 // Legacy encodings still need the whole file: fall through.
@@ -900,11 +924,7 @@ impl Tool for ReadFileTool {
                     );
                 }
             }
-            return ok(format!(
-                "Binary file ({} bytes), cannot display as text.{}",
-                bytes.len(),
-                binary_recovery_hint(&path, &a.file_path),
-            ));
+            return ok(self.undisplayable(&path, &a.file_path, bytes.len() as u64));
         }
 
         // Decode: prefer UTF-8; fall back to GB18030 (GBK/GB2312 superset) for text-ish
@@ -922,13 +942,7 @@ impl Tool for ReadFileTool {
                 Ok(s) => (None, std::borrow::Cow::Borrowed(s)),
                 Err(_) => match crate::tools::encoding::decode_non_utf8_text(&path, &bytes) {
                     Some(s) => (None, std::borrow::Cow::Owned(s)),
-                    None => {
-                        return ok(format!(
-                            "Binary file ({} bytes), cannot display as text.{}",
-                            bytes.len(),
-                            binary_recovery_hint(&path, &a.file_path),
-                        ))
-                    }
+                    None => return ok(self.undisplayable(&path, &a.file_path, bytes.len() as u64)),
                 },
             },
         };
@@ -1776,22 +1790,49 @@ mod tests {
         );
     }
 
+    /// A text-only model gets no image, and is told it is one it cannot see —
+    /// not that the file is some unknown binary.
     #[tokio::test]
-    async fn image_file_stays_binary_text_for_text_only_model() {
-        // A text-only model would reject a base64 image / waste tokens → keep the
-        // existing "Binary file" text and attach NO image.
+    async fn a_text_only_model_is_told_it_cannot_see_the_picture() {
         let d = tempfile::tempdir().unwrap();
         let bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         std::fs::write(d.path().join("cover.jpg"), bytes).unwrap();
-        let r = ReadFileTool::new(false)
-            .execute(r#"{"file_path":"cover.jpg"}"#, &ctx(d.path()))
+        // Paged and whole reads take different paths to the same answer.
+        for args in [
+            r#"{"file_path":"cover.jpg"}"#,
+            r#"{"file_path":"cover.jpg","offset":1,"limit":5}"#,
+            r#"{"file_path":"cover.jpg","ranges":[{"offset":1,"limit":5}]}"#,
+        ] {
+            let r = ReadFileTool::new(false).execute(args, &ctx(d.path())).await;
+            assert!(!r.is_error);
+            assert!(
+                r.images.is_empty(),
+                "text-only model must NOT receive an image"
+            );
+            assert!(
+                r.content.starts_with("Image file (6 bytes)"),
+                "{}",
+                r.content
+            );
+            assert!(r.content.contains("cannot view images"), "{}", r.content);
+            assert!(!r.content.contains("Binary file"), "{}", r.content);
+        }
+    }
+
+    /// Over the size cap a vision model is told the size is the problem, not to
+    /// change models.
+    #[tokio::test]
+    async fn a_picture_over_the_cap_says_so_to_a_vision_model() {
+        let d = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0u8; MAX_IMAGE_BYTES as usize + 1];
+        bytes[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        std::fs::write(d.path().join("huge.jpg"), bytes).unwrap();
+        let r = ReadFileTool::new(true)
+            .execute(r#"{"file_path":"huge.jpg"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error);
-        assert!(
-            r.images.is_empty(),
-            "text-only model must NOT receive an image"
-        );
-        assert!(r.content.starts_with("Binary file"), "{}", r.content);
+        assert!(r.images.is_empty());
+        assert!(r.content.contains("limit is 4 MiB"), "{}", r.content);
+        assert!(!r.content.contains("cannot view images"), "{}", r.content);
     }
 
     #[tokio::test]
