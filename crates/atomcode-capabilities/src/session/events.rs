@@ -3764,7 +3764,7 @@ pub fn snapshot_of(events: &[LoggedEvent]) -> SessionSnapshot {
     snapshot
 }
 
-fn header_line(header: &SessionHeader) -> SessionResult<Vec<u8>> {
+pub(super) fn header_line(header: &SessionHeader) -> SessionResult<Vec<u8>> {
     let mut line =
         serde_json::to_vec(&serde_json::json!({ "header": header })).map_err(|error| {
             SessionStoreError::Corrupt {

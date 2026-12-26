@@ -1733,7 +1733,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplyHint => "Run /gc --apply to permanently delete these sessions and their attachments.".into(),
         Msg::GcLowSpace { free } => format!("The session disk has {free} free. Run /gc to preview cleanup.").into(),
         Msg::GcFailed { error } => format!("Session cleanup failed ({error}).").into(),
-        Msg::GcPreview { used, count, estimated, skipped } => format!("Session history size {used}. Eligible old sessions: {count}. Estimated reclaimable file size: {estimated}. Skipped during inspection: {skipped}. Migration backups and separate Code Rewind stores are kept.").into(),
+        Msg::GcPreview { used, count, empty, estimated, skipped } => format!("Session history size {used}. Eligible old sessions: {count}, including {empty} empty sessions. Estimated reclaimable file size: {estimated}. Skipped during inspection: {skipped}. Migration backups and separate Code Rewind stores are kept.").into(),
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("Deleted {deleted} old sessions, skipped {skipped}, and could not finish {failed}. Removed {removed} of session files.").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("Outbound proxy (now: {current})").into(),

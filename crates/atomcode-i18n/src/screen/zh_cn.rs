@@ -1644,7 +1644,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplyHint => "输入 /gc --apply 将永久删除这些会话及其附件。".into(),
         Msg::GcLowSpace { free } => format!("会话目录所在磁盘仅剩 {free}。输入 /gc 预览清理范围。").into(),
         Msg::GcFailed { error } => format!("会话清理失败（{error}）。").into(),
-        Msg::GcPreview { used, count, estimated, skipped } => format!("会话目录文件大小 {used}。{count} 个旧会话符合清理条件，预计可清理 {estimated}，检查时跳过 {skipped} 个。迁移备份和独立的代码回退仓库会保留。").into(),
+        Msg::GcPreview { used, count, empty, estimated, skipped } => format!("会话目录文件大小 {used}。{count} 个旧会话符合清理条件（含 {empty} 个空会话），预计可清理 {estimated}，检查时跳过 {skipped} 个。迁移备份和独立的代码回退仓库会保留。").into(),
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("已删除 {deleted} 个旧会话，跳过 {skipped} 个，{failed} 个未能完成。移除了 {removed} 的会话文件。").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("出站代理（现在：{current}）").into(),

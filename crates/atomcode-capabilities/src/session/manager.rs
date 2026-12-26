@@ -351,6 +351,7 @@ pub struct SessionGcCandidate {
     root: PathBuf,
     members: Vec<GcMember>,
     delegated_root: bool,
+    empty_only: bool,
     pub bytes: u64,
 }
 
@@ -361,6 +362,12 @@ struct GcMember {
     updated_at: i64,
     log_bytes: u64,
     log_modified: Option<std::time::SystemTime>,
+}
+
+impl SessionGcCandidate {
+    pub fn is_empty_session(&self) -> bool {
+        self.empty_only
+    }
 }
 
 impl CatalogEntry {
@@ -4854,8 +4861,11 @@ impl SessionManager {
         Ok(())
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 16]> {
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 18]> {
         Ok([
+            // Include snapshot-era sidecars in both GC inspection and deletion.
+            self.path_for(id, "images.json")?,
+            self.path_for(id, "todos.json")?,
             self.path_for(id, "snapshot")?,
             self.inflight_path(id)?,
             self.path_for(id, "rewind.json")?,
@@ -4914,14 +4924,7 @@ impl SessionManager {
         // A failed delete may leave the meta in place; invalidating first makes
         // the next list re-read it instead of trusting a cached parse.
         self.invalidate_meta_cache_for_id(id);
-        let leftovers = [
-            self.path_for(id, "images.json")?,
-            self.path_for(id, "todos.json")?,
-        ];
-        for path in &leftovers {
-            validate_delete_target(path)?;
-        }
-        for p in leftovers.into_iter().chain(targets) {
+        for p in targets {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -5051,6 +5054,17 @@ impl SessionManager {
         sessions: &[(String, i64)],
         cutoff: std::time::SystemTime,
     ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
+        self.preview_history_gc(sessions, &[], cutoff)
+    }
+
+    /// Empty catalog entries bypass the recent-conversation quota, so they
+    /// require a stronger proof than ordinary age-based history cleanup.
+    pub fn preview_history_gc(
+        &self,
+        sessions: &[(String, i64)],
+        empty: &[(String, i64)],
+        cutoff: std::time::SystemTime,
+    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
         // Build the index once even when the bucket has many historical tasks.
         let metas = self.every_meta();
         let children = Self::gc_children(&metas);
@@ -5058,6 +5072,19 @@ impl SessionManager {
             .iter()
             .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
             .collect();
+        let empty_ids: BTreeSet<_> = empty.iter().map(|(id, _)| id.as_str()).collect();
+        for (id, updated_at) in empty {
+            plans.push((|| {
+                if children.contains_key(id) || !self.pristine_session(id)? {
+                    return Ok(None);
+                }
+                let mut plan = self.preview_gc_tree(id, *updated_at, cutoff, &children, false)?;
+                if let Some(candidate) = &mut plan {
+                    candidate.empty_only = true;
+                }
+                Ok(plan)
+            })());
+        }
         let covered: BTreeSet<_> = plans
             .iter()
             .filter_map(|p| p.as_ref().ok()?.as_ref())
@@ -5070,7 +5097,8 @@ impl SessionManager {
             .collect();
         for meta in &metas {
             let Some(parent) = &meta.parent else { continue };
-            if covered.contains(&meta.id)
+            if empty_ids.contains(parent.as_str())
+                || covered.contains(&meta.id)
                 || delegated.contains(super::events::storage_id(parent).as_str())
                 || (parent.contains('/') && delegated.contains(parent.replace('/', "~").as_str()))
             {
@@ -5143,18 +5171,81 @@ impl SessionManager {
         Ok(Some(SessionGcCandidate {
             root: self.root.clone(),
             delegated_root: allow_delegated_root,
+            empty_only: false,
             members,
             bytes,
         }))
     }
 
-    fn gc_size(&self, id: &str) -> SessionResult<u64> {
-        let paths = self.delete_file_targets(id)?.into_iter().chain([
+    // A zero counter can also mean an interrupted first turn. Accept only a
+    // complete, untouched header and no user state outside the log. Recheck
+    // under the lease at apply, including sidecars not tracked by GcMember.
+    fn pristine_session(&self, id: &str) -> SessionResult<bool> {
+        if !self.is_event_session(id) {
+            return Ok(false);
+        }
+        let meta = self.read_meta(id)?;
+        if meta.message_count != 0
+            || meta.turn_count != 0
+            || meta.user_renamed
+            || meta.ai_named
+            || meta.import_info.is_some()
+            || meta.fork_info.is_some()
+            || meta.parent.is_some()
+            || !meta.turn_stats.is_empty()
+            || !meta.detached_model_usage.is_empty()
+            || meta.detached_unattributed_tokens != 0
+            || meta.name != format!("session-{id}")
+        {
+            return Ok(false);
+        }
+        let header = self.read_event_header(id)?;
+        if header.id != id
+            || header.parent.is_some()
+            || header.inherited != 0
+            || header.member.is_some()
+            || header.label.is_some()
+        {
+            return Ok(false);
+        }
+        let events = self.events_path(id)?;
+        let index = self.index_path(id)?;
+        let expected = super::events::header_line(&header)?;
+        let (mut file, stat) = open_read_file_with_metadata(&events)?;
+        if stat.len() != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut actual = vec![0; expected.len()];
+        file.read_exact(&mut actual)
+            .map_err(|error| io_at(&events, error))?;
+        if actual != expected {
+            return Ok(false);
+        }
+        for path in self.gc_targets(id)? {
+            if path != events && path != index {
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&path, error)),
+                    Ok(_) => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn gc_targets(&self, id: &str) -> SessionResult<impl Iterator<Item = PathBuf>> {
+        Ok(self.delete_file_targets(id)?.into_iter().chain([
             self.path_for(id, "display-images")?,
             self.path_for(id, "tool-images")?,
             self.artifacts_dir(id)?,
-        ]);
-        Ok(paths.map(directory_bytes).fold(0, u64::saturating_add))
+        ]))
+    }
+
+    fn gc_size(&self, id: &str) -> SessionResult<u64> {
+        Ok(self
+            .gc_targets(id)?
+            .map(directory_bytes)
+            .fold(0, u64::saturating_add))
     }
 
     /// Apply an exact preview. Hold every lease before deleting anything so
@@ -5183,6 +5274,9 @@ impl SessionManager {
             }
         }
         let id = leases[0].id();
+        if candidate.empty_only && (leases.len() != 1 || !self.pristine_session(id)?) {
+            return Ok(None);
+        }
         if self
             .gc_tree(
                 id,

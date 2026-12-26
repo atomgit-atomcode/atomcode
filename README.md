@@ -108,7 +108,7 @@ Connect to any LLM that supports OpenAI's function-calling API:
 ### Sessions & Login
 
 - **Persistent sessions** — every conversation is saved; continue the last session with `atomcode --continue` / `-c`, or resume/switch inside the TUI with `/resume`
-- **Session storage cleanup** — AtomCode stores sessions under `~/.atomcode/sessions/<project>/`. Completed `task` children are removed when their agents exit. Run `/gc` to preview sessions idle for over 30 days, including hidden tasks from older versions. Review the estimate before running `/gc --apply`. Active leases protect open sessions, and team logs stay with their lead for resume.
+- **Session storage cleanup** — AtomCode stores sessions under `~/.atomcode/sessions/<project>/`. Completed `task` children are removed when their agents exit. Run `/gc` to preview sessions idle for over 30 days, including hidden tasks from older versions. Empty sessions with only a log header and no attachments are counted separately in the preview. They do not use the 20 recent conversation slots across projects or the 10 per project. Review the estimate before running `/gc --apply`. Active leases protect open sessions, and team logs stay with their lead for resume.
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied

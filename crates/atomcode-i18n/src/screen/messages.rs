@@ -2596,6 +2596,7 @@ pub enum Msg<'a> {
     GcPreview {
         used: &'a str,
         count: usize,
+        empty: usize,
         estimated: &'a str,
         skipped: usize,
     },
