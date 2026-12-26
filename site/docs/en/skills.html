@@ -58,6 +58,7 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
 <a class="sl on" href="./skills.html" aria-current="page"><i>Sk</i><span>Skills</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugins</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>Memory</span></a>
@@ -156,12 +157,12 @@ allowed-tools:
       <p><strong>Bash preauthorization is not a sandbox.</strong> Shell commands may read/write files and access the network. Plugin hooks and shell snippets executed while expanding a skill are separate execution paths, outside this model-tool preauthorization.</p>
 
       <h2 id="skill-directories">Skill directories</h2>
-      <p>AtomCode loads skills from a few well-known locations:</p>
+      <p>For skills with the same name, later directories take precedence. Project skills override user skills.</p>
       <ul>
-        <li><strong>Global</strong>: <code>~/.atomcode/skills/</code></li>
-        <li><strong>Project-level</strong>: <code>.atomcode/skills/</code> at the current working directory or any ancestor (if present)</li>
+        <li><strong>User</strong> <code>~/.claude/skills/</code> → <code>~/.agents/skills/</code> → <code>~/.atomcode/skills/</code></li>
+        <li><strong>Project</strong> <code>.claude/skills/</code> → <code>.agents/skills/</code> → <code>.atomcode/skills/</code></li>
       </ul>
-      <p>Project-level skills override same-named globals, so you can define the same name with different flows per project.</p>
+      <p>For example, AtomCode can use <code>~/.agents/skills/review/SKILL.md</code> without a copy. Shell snippets in project skills require authorization. See <a href="./hooks.html#trust">project trust</a>.</p>
 
       <h2 id="invocation">Invocation</h2>
 
@@ -205,7 +206,7 @@ allowed-tools:
         <li><a href="./faq.html">FAQ</a> — why isn't my skill showing up in the menu?</li>
       </ul>
     </article>
-    <nav class="pager"><a class="pg prev" href="./approvals.html"><small>← Previous</small><b><i>Ap</i>Approvals</b></a><a class="pg next" href="./mcp.html"><small>Next →</small><b><i>Mc</i>MCP</b></a></nav>
+    <nav class="pager"><a class="pg prev" href="./approvals.html"><small>← Previous</small><b><i>Ap</i>Approvals</b></a><a class="pg next" href="./hooks.html"><small>Next →</small><b><i>Hk</i>Hooks</b></a></nav>
     <footer class="df"><span>© 2026 AtomCode · MIT</span><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues">Report an issue ↗</a></footer>
   </main>
 

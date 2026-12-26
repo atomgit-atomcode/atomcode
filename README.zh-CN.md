@@ -107,7 +107,7 @@ AtomCode 是一款住在你终端里的 AI 编码助手。用自然语言给它�
 - **AtomGit OAuth 登录** —— `/login`（或 `atomcode login`）将 CLI 与你的 AtomGit 账号绑定
 - **SSO 登录** —— `/login-with-sso`，GitCode 内部用户使用
 - **Headless 模式** —— `atomcode -p "..."` 非交互式跑一条 prompt，结果直接输出到 stdout（类似 Claude Code 的 `-p`）；需要确认的 `bash` 会自动批准，其他需要确认的工具会被拒绝
-- **ACP 模式**（实验性）—— `atomcode acp` 供 Zed 等支持 [Agent Client Protocol](https://agentclientprotocol.com) 的客户端接入，见[接入说明](https://atomcode.atomgit.com/docs/zh/acp.html)
+- **ACP 模式**（实验性）—— `atomcode acp` 供 Zed 等支持 [Agent Client Protocol](https://agentclientprotocol.com) 的客户端接入，见[接入说明](#acp)
 - **Daemon 模式** —— `atomcode-daemon` 提供 HTTP API，用于查询会话历史和 SSE 流式对话
 
 ### 终端 UI
@@ -413,6 +413,18 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 > 把数据库模块重构为使用连接池
 
 > 给支付处理模块写单元测试
+```
+
+### ACP
+
+先在终端运行 `atomcode` 并确认能正常对话。将 ACP 客户端的启动命令设为 `atomcode`，参数设为 `["acp"]`。例如，在 Zed 的 `settings.json` 中加入以下配置，然后在 Agent 面板选择 AtomCode。
+
+```json
+{
+  "agent_servers": {
+    "AtomCode": { "type": "custom", "command": "atomcode", "args": ["acp"] }
+  }
+}
 ```
 
 ## 快捷键

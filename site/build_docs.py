@@ -62,6 +62,7 @@ GROUPS = [
         ('subagents', '子代理', 'Subagents', 'Sa'),
         ('approvals', '权限审批', 'Approvals', 'Ap'),
         ('skills', 'Skills 扩展', 'Skills', 'Sk'),
+        ('hooks', 'Hooks 钩子', 'Hooks', 'Hk'),
         ('mcp', 'MCP 集成', 'MCP', 'Mc'),
         ('plugins', 'Plugin 系统', 'Plugins', 'Pl'),
         ('memory', '永久记忆', 'Memory', 'Me'),
@@ -369,6 +370,8 @@ def build(raw_dir=None):
             else:
                 src = load_raw(lang, slug, raw_dir)
                 if src is None:
+                    if raw_dir is None:
+                        raise FileNotFoundError(f'Missing documentation page: {lang}/{slug}.html')
                     print(f'  跳过缺失页面 {lang}/{slug}.html')
                     continue
                 title, body, desc = extract(src)

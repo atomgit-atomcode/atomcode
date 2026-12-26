@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hooks · AtomCode Docs</title>
+<meta name="description" content="Run a local command before or after a tool call. For example, use PreToolUse to log each Bash invocation.">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="Hooks · AtomCode Docs">
+<meta property="og:description" content="Run a local command before or after a tool call. For example, use PreToolUse to log each Bash invocation.">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../docs.css">
+<script>try{if(localStorage.getItem('atomcode_theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
+</head>
+<body data-page="hooks" data-lang="en">
+<div class="prog" id="prog"></div>
+
+<!-- ==================== 头部 ==================== -->
+<header class="dh">
+  <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
+  <nav class="dh-r">
+    <a class="ib txt" href="../../index.html">Home</a>
+    <a class="ib" href="../zh/hooks.html" id="langBtn" hreflang="zh" aria-label="中文">中</a>
+    <button class="ib" id="themeBtn" aria-label="Toggle theme"><span class="i-moon">◐</span></button>
+    <a class="ib txt" href="https://atomgit.com/atomgit_atomcode/atomcode">Repository ↗</a>
+  </nav>
+</header>
+
+<div class="dl">
+  <!-- ==================== 侧栏 ==================== -->
+  <aside class="ds" id="ds" aria-label="Menu">
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Overview</div>
+<a class="sl" href="./index.html"><i>Ac</i><span>Docs home</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Start</div>
+<a class="sl" href="./getting-started.html"><i>Qs</i><span>Quickstart</span></a>
+<a class="sl" href="./login.html"><i>Lg</i><span>Login methods</span></a>
+<a class="sl" href="./configuration.html"><i>Cf</i><span>Configuration</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">Usage</div>
+<a class="sl" href="./basic-usage.html"><i>Bu</i><span>Basic usage</span></a>
+<a class="sl" href="./slash-commands.html"><i>Sc</i><span>Slash commands</span></a>
+<a class="sl" href="./keybindings.html"><i>Kb</i><span>Keybindings</span></a>
+<a class="sl" href="./sessions.html"><i>Ud</i><span>Sessions & undo</span></a>
+<a class="sl" href="./interactive-questions.html"><i>Iq</i><span>Interactive questions</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">Advanced</div>
+<a class="sl" href="./tools.html"><i>Tl</i><span>Built-in tools</span></a>
+<a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
+<a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
+<a class="sl" href="./skills.html"><i>Sk</i><span>Skills</span></a>
+<a class="sl on" href="./hooks.html" aria-current="page"><i>Hk</i><span>Hooks</span></a>
+<a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
+<a class="sl" href="./plugins.html"><i>Pl</i><span>Plugins</span></a>
+<a class="sl" href="./memory.html"><i>Me</i><span>Memory</span></a>
+<a class="sl" href="./project-instructions.html"><i>Pi</i><span>Project instructions</span></a>
+<a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
+<a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>Editors (ACP)</span></a>
+</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
+<a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
+</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Releases</div>
+<a class="sl" href="./changelog.html"><i>Cl</i><span>Changelog</span></a>
+</div>
+  </aside>
+  <div class="ds-bg" id="dsBg"></div>
+
+  <!-- ==================== 正文 ==================== -->
+  <main class="dm">
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Hooks</b><em>1 min read</em></div>
+    <article class="prose" id="prose">
+<h1>Hooks</h1>
+<p>Run a local command before or after a tool call. For example, use PreToolUse to log each Bash invocation.</p>
+<h2 id="config">Configuration</h2>
+<p>Save this JSON as <code>.hooks.json</code> in the project root. Global hooks live in <code>$ATOMCODE_HOME/hooks.json</code>, which defaults to <code>~/.atomcode/hooks.json</code>. Legacy <code>hooks.toml</code> files are ignored.</p>
+<pre><code>{
+  "hooks": {
+    "audit-bash": {
+      "event": "PreToolUse",
+      "matcher": "bash",
+      "command": "echo \"Bash tool requested\" &gt;&amp;2",
+      "timeout_ms": 10000
+    }
+  }
+}</code></pre>
+<p>Commands receive the event as JSON on standard input. This example only logs to standard error. To block a tool call, a PreToolUse command can print a reason and exit with code 2.</p>
+<h2 id="trust">Project trust</h2>
+<p>Project hooks run local commands. Review the configuration and referenced scripts, then run <code>atomcode trust</code> in the project directory. Project hooks stay inactive until authorized. Editing the configuration requires fresh authorization. The check does not cover changes to external scripts. Revoke authorization with <code>atomcode trust --revoke</code>.</p>
+<h2 id="check">Verify the hook</h2>
+<p>Check the paths and loaded hooks first. The last command executes matching hooks with a synthetic event.</p>
+<pre><code>atomcode hooks paths
+atomcode hooks list
+atomcode hooks test PreToolUse</code></pre>
+    </article>
+    <nav class="pager"><a class="pg prev" href="./skills.html"><small>← Previous</small><b><i>Sk</i>Skills</b></a><a class="pg next" href="./mcp.html"><small>Next →</small><b><i>Mc</i>MCP</b></a></nav>
+    <footer class="df"><span>© 2026 AtomCode · MIT</span><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues">Report an issue ↗</a></footer>
+  </main>
+
+  <!-- ==================== 本页目录 ==================== -->
+  <aside class="toc" id="toc" aria-label="On this page"><p>On this page</p><nav id="tocList"></nav><button id="toTop">↑ Back to top</button></aside>
+</div>
+
+<!-- ==================== 搜索 ==================== -->
+<div class="sm" id="sm" role="dialog" aria-modal="true" aria-label="Search docs…">
+  <div class="sm-box">
+    <div class="sm-in"><b>/</b><input id="sIn" type="search" autocomplete="off" spellcheck="false" placeholder="Search docs…"><kbd>ESC</kbd></div>
+    <ul class="sm-list" id="sList" role="listbox"></ul>
+    <div class="sm-ft">↑↓ select · ↵ open · esc close</div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<script>window.DOCS_UI={"copy": "Copy", "copied": "Copied", "noRes": "No results"};</script>
+<script src="../search-index.en.js"></script>
+<script src="../docs.js"></script>
+</body>
+</html>

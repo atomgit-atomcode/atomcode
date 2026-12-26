@@ -112,7 +112,7 @@ Connect to any LLM that supports OpenAI's function-calling API:
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied
-- **ACP mode** (experimental) — `atomcode acp` connects editors and other [Agent Client Protocol](https://agentclientprotocol.com) clients such as Zed; see the [setup guide](https://atomcode.atomgit.com/docs/en/acp.html)
+- **ACP mode** (experimental) — `atomcode acp` connects editors and other [Agent Client Protocol](https://agentclientprotocol.com) clients such as Zed; see the [setup guide](#acp)
 - **Daemon mode** — `atomcode-daemon` exposes an HTTP API for session history and SSE streaming chat
 
 ### Terminal UI
@@ -448,6 +448,18 @@ Then just type what you want:
 > Refactor the database module to use connection pooling
 
 > Write tests for the payment processing module
+```
+
+### ACP
+
+Run `atomcode` in a terminal and verify that you can start a conversation. Set your ACP client’s command to `atomcode` and arguments to `["acp"]`. In Zed, add the following to `settings.json` and select AtomCode in the Agent panel.
+
+```json
+{
+  "agent_servers": {
+    "AtomCode": { "type": "custom", "command": "atomcode", "args": ["acp"] }
+  }
+}
 ```
 
 ## Keybindings
