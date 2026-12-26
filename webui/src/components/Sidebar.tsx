@@ -906,6 +906,11 @@ export function Sidebar({
     };
   }, [searchQuery, searchOpen, includeUnavailable]);
 
+  function openGeneralSettings() {
+    setAccountMenuOpen(false);
+    onOpenSettings('general');
+  }
+
   // The account popup. Portaled to <body>: on mobile the sidebar is a
   // `transform`ed drawer, which would otherwise position and clip it.
   const renderAccountMenu = () => accountMenuOpen && accountMenuPos && createPortal(
@@ -919,6 +924,10 @@ export function Sidebar({
         </div>
       </div>
       <div class="settings-menu-divider" />
+      <button type="button" class="item-menu-row" onClick={openGeneralSettings}>
+        <GearIcon />
+        <span>{t('sidebar.settings')}</span>
+      </button>
       <button class="item-menu-row" onClick={() => { setAccountMenuOpen(false); auth.doLogout(); }}>
         <AccountGlyph />
         <span>{auth.labels.signOut}</span>
@@ -1042,7 +1051,7 @@ export function Sidebar({
   );
   const settingsButton = (
     <button type="button" class={collapsed ? 'rail-btn rail-btn-settings' : 'sidebar-icon-btn sidebar-settings-btn'}
-      onClick={() => onOpenSettings('general')} title={t('sidebar.settings')} aria-label={t('sidebar.settings')}>
+      onClick={openGeneralSettings} title={t('sidebar.settings')} aria-label={t('sidebar.settings')}>
       <GearIcon />
     </button>
   );

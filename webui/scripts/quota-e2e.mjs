@@ -81,6 +81,10 @@ try {
     await page.locator('.account-menu').getByText(mobile ? 'Sign out' : '退出登录').waitFor();
     await account.click();
     await page.locator('.account-menu').waitFor({ state: 'detached' });
+    await account.click();
+    await page.locator('.account-menu').getByRole('button', { name: mobile ? 'Settings' : '设置' }).click();
+    assert.deepEqual(await page.evaluate(() => window.settingsOpened), ['general', 'general']);
+    await page.locator('.account-menu').waitFor({ state: 'detached' });
     if (!mobile) {
       await ring.hover();
       assert.match(await page.locator('.quota-hint').innerText(), /5 小时限额 · 剩余 66%/);
