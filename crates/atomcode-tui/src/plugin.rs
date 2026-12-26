@@ -3284,6 +3284,7 @@ impl UserInterface for Tui {
                         self.away_this_turn.store(false, Ordering::SeqCst);
                         self.last_reply.lock().expect("reply poisoned").clear();
                         self.members.clear();
+                        self.retire_usage_requests();
                         self.host.switch_session();
                         // `/cd` is a new session somewhere else: the status row,
                         // the welcome and the shell rows follow it there — asked
@@ -3292,6 +3293,7 @@ impl UserInterface for Tui {
                             self.host.set_session_dir(&dir);
                         }
                         client.follow_switched(&session);
+                        self.refresh_usage_page_if_stale();
                         {
                             let mut m = self.host.moment.write().expect("moment poisoned");
                             m.lead = session.clone();
@@ -8153,42 +8155,45 @@ impl Tui {
             else {
                 return;
             };
-            if usage_generation.load(Ordering::SeqCst) != generation
-                || client.session() != addressed
-            {
+            if client.session() != addressed {
                 return;
             }
-            // The fetch moment rides with the figures: the reopen freshness
-            // contract ([`reopen_usage_plan`]) reads this stamp to decide whether
-            // re-opening the page re-fires the full ask or rides the figures
-            // already on it. Stamped here — the one point a full answer lands —
-            // so a reply that was superseded never stamps.
-            host.moment.write().expect("moment poisoned").usage =
-                Some(crate::settings::UsagePage {
-                    context,
-                    windows,
-                    plan,
-                    stats,
-                    unavailable,
-                    stats_unavailable,
-                    fetched_at: Some(tokio::time::Instant::now()),
-                });
+            // Serialize the generation check and write with cache invalidation.
+            let mut moment = host.moment.write().expect("moment poisoned");
+            if usage_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            moment.usage = Some(crate::settings::UsagePage {
+                context,
+                windows,
+                plan,
+                stats,
+                unavailable,
+                stats_unavailable,
+                fetched_at: Some(tokio::time::Instant::now()),
+            });
+            drop(moment);
             if let Some(repaint) = repaint {
                 repaint.now();
             }
         });
     }
 
-    /// Is somebody looking at the page whose figures come from the host?
-    ///
-    /// The same visibility the draw uses, for the same reason the badge's idle
-    /// beat reads it: the panel is up **and** it is on the Usage tab. A figure
-    /// nobody is on costs a round trip for nothing.
+    /// Invalidate pending replies before clearing the page, even if it is hidden.
+    fn retire_usage_requests(&self) {
+        self.usage_generation.fetch_add(1, Ordering::SeqCst);
+        *self.usage_checked.lock().expect("usage poisoned") = None;
+    }
+
+    /// Usage and Stats draw from the same full host reply.
     fn usage_page_visible(&self) -> bool {
         let m = self.host.moment.read().expect("moment poisoned");
-        m.settings_panel
-            .as_ref()
-            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage)
+        m.settings_panel.as_ref().is_some_and(|panel| {
+            matches!(
+                panel.tab,
+                crate::settings::Tab::Usage | crate::settings::Tab::Stats
+            )
+        })
     }
 
     /// Re-ask what the Usage page shows, while somebody is on that page.
@@ -8291,25 +8296,10 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
-        // The tab BEFORE the key had its way: a key that moves onto the Usage
-        // tab owes it the freshness judgment (the same arrival a click or
-        // `/usage` is). A key pressed WHILE already on the Usage tab does not
-        // re-ask — a scroll (`panel.scroll` moves, so `changed` is true) is
-        // reading what is on screen, not a request for new figures; while the
-        // page is stale or its first answer has not landed, every scroll key
-        // would otherwise fire a full ask that supersedes the one in flight.
-        let was_on_usage = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .settings_panel
-            .as_ref()
-            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage);
+        // Entering either tab checks freshness. Scrolling or moving between
+        // the two consumers must leave a slow request in flight.
+        let was_on_usage = self.usage_page_visible();
         let (changed, asked) = self.host.settings_key(press);
-        // Usage owed the judgment exactly when the key arrived it: not on the
-        // tab before (a scroll there changes nothing it needs) and not on it
-        // after (that is reading, not asking).
         if changed && !was_on_usage && self.usage_page_visible() {
             self.refresh_usage_page_if_stale();
         }
@@ -8531,7 +8521,9 @@ impl Tui {
         // that would settle it belongs to the view being left, and this screen
         // will not see it.
         let stopped = self.host.take_stopped();
+        self.retire_usage_requests();
         self.host.switch_view();
+        self.refresh_usage_page_if_stale();
         self.hand_back(stopped);
         let seed = self
             .client
@@ -9352,6 +9344,11 @@ impl Tui {
                         || moment.model != model
                         || moment.effort != effort
                         || moment.member_cwd != member_cwd;
+                    // A login may change accounts without changing the model name.
+                    let cleared_usage = refresh_allowance && moment.usage.take().is_some();
+                    if refresh_allowance {
+                        self.retire_usage_requests();
+                    }
                     let cleared_allowance = refresh_allowance
                         && (moment.allowance.take().is_some()
                             | !std::mem::take(&mut moment.quota).is_empty());
@@ -9373,9 +9370,10 @@ impl Tui {
                     moment.model = model;
                     moment.effort = effort;
                     moment.member_cwd = member_cwd;
-                    changed || cleared_allowance
+                    changed || cleared_allowance || cleared_usage
                 };
                 if refresh_allowance {
+                    self.refresh_usage_page_if_stale();
                     *self.allowance_checked.lock().expect("allowance poisoned") = None;
                     self.allowance_nudged.store(false, Ordering::SeqCst);
                     self.check_allowance(false, false);
@@ -22844,6 +22842,61 @@ mod usage_page_tests {
 
     fn page_asks(asked: &Mutex<Vec<bool>>) -> usize {
         asked.lock().unwrap().iter().filter(|w| !**w).count()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn usage_is_invalidated_even_when_the_account_keeps_the_model_name() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let old = pending.recv().await.unwrap();
+        host.moment.write().unwrap().usage = Some(page(vec![window(12)]));
+        tui.on_event(AgentEvent::Described {
+            description: Box::new(AgentDescription {
+                session: "lead".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(host.moment.read().unwrap().usage.is_none());
+        old.send(usage_reply(vec![window(99)])).unwrap();
+        settled().await;
+        assert!(host.moment.read().unwrap().usage.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn visible_stats_refresh_on_description_and_heartbeat() {
+        let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
+        host.open_settings_on(crate::settings::Tab::Stats);
+        tui.fetch_usage();
+        settled().await;
+        *answered.lock().unwrap() = vec![window(37)];
+        tui.on_event(AgentEvent::Described {
+            description: Box::new(AgentDescription {
+                session: "lead".into(),
+                ..Default::default()
+            }),
+        });
+        settled().await;
+        assert_eq!(shown(&host), Some(37));
+        tokio::time::advance(ALLOWANCE_EVERY).await;
+        tui.idle_beat();
+        settled().await;
+        assert_eq!(page_asks(&asked), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn switching_views_refreshes_usage_and_stats_inside_the_throttle() {
+        for tab in [crate::settings::Tab::Usage, crate::settings::Tab::Stats] {
+            let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
+            host.open_settings_on(tab);
+            tui.fetch_usage();
+            settled().await;
+            *answered.lock().unwrap() = vec![window(37)];
+            assert!(tui.look_at("member"));
+            settled().await;
+            assert_eq!(shown(&host), Some(37));
+            assert_eq!(page_asks(&asked), 2);
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
