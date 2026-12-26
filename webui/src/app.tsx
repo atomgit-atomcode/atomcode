@@ -523,6 +523,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     // 关闭同步时 webui 新建对话不应牵连 TUI 新建（issue #850）。
     let sync = false;
     try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* ignore */ }
+    // The turn of the conversation left is not one sent from the new page. That page
+    // reports for itself, but on this machine the answer can come before it does.
+    if (!sync) executionActiveRef.current = false;
     // Slow over a relay: the person may have gone elsewhere, or sent a first
     // message, which without sync opens a conversation of its own.
     const waiting = () => generation === navigation.current

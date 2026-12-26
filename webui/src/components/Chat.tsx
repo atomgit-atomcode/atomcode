@@ -1356,7 +1356,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       turnStartedAtRef.current = null;
       disposeNotifications();
       setBusy(false);
-      setQueued([]);
+      // Only this page has them, and the session left cannot take them now.
+      const queueLeft = returnQueued();
       setLiveApprovals([]);
       setUserInputReq(null);
       setPolicyIntervention(null);
@@ -1378,7 +1379,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const carried = noticeAfterSwitchRef.current?.sessionId === sessionId
         ? noticeAfterSwitchRef.current.text : null;
       noticeAfterSwitchRef.current = null;
-      setSessionSwitchNotice(carried);
+      // A new chat is blank first and has its id a moment later: still the same move.
+      setSessionSwitchNotice(current => carried ?? (queueLeft ? t('chat.queueLeft')
+        : prevId === null && current === t('chat.queueLeft') ? current : null));
       if (carried !== t('browse.switchBusy')) setSwitchRetryTarget(null);
 
       // bot review P2: 切换会话时重置搜索状态,避免残留关键词过滤新会话、matchIdx 超界致计数错乱。
@@ -1998,7 +2001,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setSync(false);
         setCompacting(false);
         setBusy(false);
-        setQueued([]);
+        returnQueued();
         setLiveApprovals([]);
         setUserInputReq(null);
         const message = t('sync.reconnectFailed');
@@ -2370,7 +2373,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setCancelledTurn(null);
       setBusy(restored.running);
       if (queueDisposition.discardQueued) {
-        setQueued([]);
+        returnQueued();
         pushCommandNotice(t('sync.reconnectTerminalUnknown'));
       }
       setLiveApprovals([]);
@@ -2620,7 +2623,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // re-run. Recover its text to the composer instead of stranding the
             // optimistic bubble with no re-run to fill it.
             restorePendingSteers(false);
-            setQueued([]);
+            returnQueued();
             pushIncompleteNotice(e.stop_reason, terminal.detail);
           } else {
             // Normal completion: the kernel re-runs any steer that did not fold
@@ -2892,15 +2895,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   /** `/chat` queue after a turn that did not finish by itself: the words go
-   *  back to the composer (issue #1909), never run and never dropped. */
-  function returnQueued() {
+   *  back to the composer (issue #1909), never run and never dropped. Whether
+   *  there were any. */
+  function returnQueued(): boolean {
     const pending = queuedRef.current;
-    if (pending.length === 0) return;
+    if (pending.length === 0) return false;
     setQueued([]);
     restoreDraft(
       pending.map((item) => item.text).join('\n'),
       pending.flatMap((item) => item.images ?? []),
     );
+    return true;
   }
 
   /** Put the queued messages the runtime handed back into the composer at

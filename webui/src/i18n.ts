@@ -679,6 +679,7 @@ const zh = {
   'chat.queueSteerTitle': '提交到当前回合，不中断模型运行',
   'chat.queuedImages': ' · {count} 张图片',
   'chat.queueReturned': '当前回合没有正常结束，排队的消息已退回输入框。',
+  'chat.queueLeft': '上一个会话里排队的消息还没发送，已放回输入框。',
   'chat.queueActionFailed': '排队消息操作失败：{msg}',
   'chat.jumpToBottom': '回到底部',
   'chat.artifacts': '产物',
@@ -1066,7 +1067,7 @@ const zh = {
   'chat.statusUnknown': '状态待确认',
   'sync.relayNotSent': '中继未连接，消息未送达。已保留草稿，请在连接恢复后手动发送。',
   'sync.reconnectFailed': '实时连接无法恢复。已停止自动发送并丢弃排队消息，请重新开启同步。',
-  'sync.reconnectTerminalUnknown': '实时连接恢复时已无法取得上一回合终态；为避免误执行，已丢弃排队消息。',
+  'sync.reconnectTerminalUnknown': '实时连接恢复时已无法确认上一回合是否正常结束；排队的消息没有自动发送，已退回输入框。',
   'sync.stopBeforeDetach': '当前实时回合仍在执行，请先停止回合再关闭同步。',
   'sync.stopBeforeAttach': '当前独立回合仍在执行或终态未确认，请先停止回合再开启同步。',
 
@@ -1969,6 +1970,7 @@ const en: Record<MsgKey, string> = {
   'chat.queueSteerTitle': 'Send into the running turn without stopping it',
   'chat.queuedImages': ' · {count} image(s)',
   'chat.queueReturned': 'The turn did not finish normally; your queued messages are back in the composer.',
+  'chat.queueLeft': 'Messages queued in the last conversation were not sent; they are back in the composer.',
   'chat.queueActionFailed': 'Could not update the queued message: {msg}',
   'chat.jumpToBottom': 'Jump to bottom',
   'chat.artifacts': 'Files',
@@ -2349,7 +2351,7 @@ const en: Record<MsgKey, string> = {
   'chat.statusUnknown': 'Status unknown',
   'sync.relayNotSent': 'Relay offline. Message not delivered. Your draft is saved here. Send it again after reconnecting.',
   'sync.reconnectFailed': 'Live connection could not be restored. Automatic sending stopped and queued messages were discarded; enable sync again to retry.',
-  'sync.reconnectTerminalUnknown': 'The previous turn terminal was unavailable after reconnect; queued messages were discarded to prevent unintended execution.',
+  'sync.reconnectTerminalUnknown': 'After reconnecting, it is not known whether the last turn finished normally; your queued messages were not sent and are back in the composer.',
   'sync.stopBeforeDetach': 'The live turn is still running. Stop it before disabling sync.',
   'sync.stopBeforeAttach': 'The independent turn is still running or unresolved. Stop it before enabling sync.',
 

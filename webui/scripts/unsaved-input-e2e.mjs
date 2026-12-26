@@ -46,6 +46,26 @@ try {
     await page.locator('.queued-card').first().waitFor();
     await page.close();
   }
+  { // Messages queued behind a running turn are not lost with the conversation left.
+    const { page, input } = await open('/?session=s1', async page => {
+      await page.route('**/chat/active', route => route.fulfill({ json: [] }));
+      await page.route('**/chat', () => { /* the turn goes on */ });
+      await page.route('**/sessions', route => route.request().method() === 'POST'
+        ? route.fulfill({ status: 201, json: { id: 'next', name: 'next', working_dir: '/work/shop-web', project_hash: 'shop-web', created_at: 1 } })
+        : route.fallback());
+    });
+    await page.locator('.turn-process-toggle').first().waitFor();
+    await input.fill('Start the long task'); await input.press('Enter');
+    await page.locator('.btn-stop').waitFor();
+    for (const text of ['then run the tests', 'then update the changelog']) { await input.fill(text); await input.press('Enter'); }
+    await until(async () => await page.locator('.queued-card').count() === 2, 'both messages queued');
+    await page.getByRole('button', { name: 'New chat', exact: true }).first().click();
+    await until(async () => new URL(page.url()).searchParams.get('session') === 'next', 'the new chat');
+    assert.equal(await input.inputValue(), 'then run the tests\nthen update the changelog');
+    await page.getByText('Messages queued in the last conversation were not sent').waitFor();
+    assert.equal(await page.locator('.queued-card').count(), 0);
+    await page.close();
+  }
   { // A new chat still being created does not replace the one chosen since.
     const waiting = [];
     let refuse = false;
