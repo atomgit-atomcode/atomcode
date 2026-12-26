@@ -7511,9 +7511,14 @@ impl Host {
             frame.place("turn-rail", rect, vec![line]);
         }
         if let Some((prompt, y)) = rail.hovered() {
-            if let Some((rect, lines)) =
-                crate::turn_rail::preview(slots, prompt, y, conversation, track.right())
-            {
+            if let Some((rect, lines)) = crate::turn_rail::preview(
+                slots,
+                prompt,
+                y,
+                conversation,
+                track.right(),
+                &moment.caps,
+            ) {
                 frame.place("turn-preview", rect, lines);
             }
         }

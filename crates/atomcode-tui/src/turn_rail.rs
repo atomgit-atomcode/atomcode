@@ -9,6 +9,7 @@
 //! A terminal that cannot draw them gets ASCII from the same downgrade as every
 //! other rule on the screen.
 use crate::block::{BlockId, Slot};
+use crate::caps::{Caps, Glyph};
 use crate::frame::{Line, Rect, Span};
 use crate::host::Presentation;
 use crate::moment::{Moment, ScrollbarMode};
@@ -170,7 +171,7 @@ impl Rail {
     }
 
     /// Every tick, one row each, right-aligned to the edge.
-    pub(crate) fn rows(&self, caps: &crate::caps::Caps) -> Vec<(Rect, Line)> {
+    pub(crate) fn rows(&self, caps: &Caps) -> Vec<(Rect, Line)> {
         self.ticks
             .iter()
             .enumerate()
@@ -185,7 +186,7 @@ impl Rail {
                 // have none, so the current one differs in shape. In ASCII both
                 // dashes would come out the same.
                 let mark = match (i == self.current, caps.unicode || caps.basic_glyphs) {
-                    (false, _) => "─",
+                    (false, _) => caps.g(Glyph::Horizontal),
                     (true, true) => "━",
                     (true, false) => "=",
                 };
@@ -211,6 +212,7 @@ pub(crate) fn preview(
     y: u16,
     area: Rect,
     edge: u16,
+    caps: &Caps,
 ) -> Option<(Rect, Vec<Line>)> {
     let right = edge.checked_sub(REACH + 1)?;
     let w = PREVIEW_WIDTH.min(right.checked_sub(area.x)?);
@@ -234,14 +236,17 @@ pub(crate) fn preview(
     // Grey, like the resting ticks: the box only has to be told from the page, and
     // the accent is left to the prompt it is about. `Role::Border` is a hue.
     let edge = ground.under(fg(Role::Muted));
-    let rule =
-        |left: char, right: char| Line::styled(format!("{left}{}{right}", "─".repeat(inner)), edge);
+    let dash = caps.g(Glyph::Horizontal);
+    let rule = |left, right| {
+        let (left, right) = (caps.g(left), caps.g(right));
+        Line::styled(format!("{left}{}{right}", dash.repeat(inner)), edge)
+    };
     let boxed = |spans: Vec<Span>| {
         let used: usize = spans.iter().map(Span::width).sum();
-        let mut row = vec![Span::styled("│", edge)];
+        let mut row = vec![Span::styled(caps.g(Glyph::Vertical), edge)];
         row.extend(spans);
         row.push(Span::styled(" ".repeat(inner.saturating_sub(used)), ground));
-        row.push(Span::styled("│", edge));
+        row.push(Span::styled(caps.g(Glyph::Vertical), edge));
         Line::from_spans(row)
     };
     // The time sits on the border, where it takes nothing from the text. The
@@ -251,12 +256,15 @@ pub(crate) fn preview(
             let when = format!(" {when} ");
             let lead = inner.saturating_sub(crate::width::str_width(&when) + 1);
             Line::from_spans(vec![
-                Span::styled(format!("┌{}", "─".repeat(lead)), edge),
+                Span::styled(
+                    format!("{}{}", caps.g(Glyph::TopLeft), dash.repeat(lead)),
+                    edge,
+                ),
                 Span::styled(when, ground.under(fg(Role::PanelFg))),
-                Span::styled("─┐", edge),
+                Span::styled(format!("{dash}{}", caps.g(Glyph::TopRight)), edge),
             ])
         }
-        None => rule('┌', '┐'),
+        None => rule(Glyph::TopLeft, Glyph::TopRight),
     };
     let mut lines = vec![top];
     lines.push(boxed(
@@ -270,7 +278,7 @@ pub(crate) fn preview(
     for row in reply.into_iter().take(area.h as usize - 3) {
         lines.push(boxed(vec![Span::styled(format!("  {row}"), text)]));
     }
-    lines.push(rule('└', '┘'));
+    lines.push(rule(Glyph::BottomLeft, Glyph::BottomRight));
     let h = lines.len() as u16;
     let y = y.saturating_sub(1).clamp(area.y, area.bottom() - h);
     Some((Rect::new(right - w, y, w, h), lines))
