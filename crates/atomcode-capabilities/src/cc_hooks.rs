@@ -883,12 +883,22 @@ fn deliberate_block_reason(stdout: &str, stderr: &str) -> Option<String> {
     Some(reason.to_string())
 }
 
-/// The block an exit 2 means when stdout carried JSON that decides nothing (a
-/// `systemMessage`, say). The reason is stderr's: stdout was not written as one.
-fn exit_block_beside_json(exit_code: Option<i32>, stderr: &str) -> Option<String> {
-    exit_requests_block(exit_code)
-        .then(|| deliberate_block_reason("", stderr))
-        .flatten()
+/// The block an exit 2 means when stdout carried JSON that decides nothing. The reason
+/// is stderr's, or what the JSON itself says to a person.
+fn exit_block_beside_json(
+    exit_code: Option<i32>,
+    decided: &Decision,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    if !exit_requests_block(exit_code) {
+        return None;
+    }
+    if !stderr.trim().is_empty() {
+        return deliberate_block_reason("", stderr);
+    }
+    let said = decided.reason.clone().or_else(|| system_message(stdout))?;
+    deliberate_block_reason("", &said)
 }
 
 /// The JSON decision a hook printed: the whole of stdout when it is one JSON object
@@ -1213,13 +1223,15 @@ impl LifecycleHooks for CCExternalHooks {
             // SessionStart: plain stdout is injected as context; a JSON object is
             // the protocol, so only its additionalContext is — `{"suppressOutput":
             // true}` is not something to tell the model. CC cannot block here.
-            let ctx = match stdout_json(&stdout) {
-                Some(value @ Value::Object(_)) => serde_json::from_value::<Decision>(value)
-                    .ok()
-                    .and_then(|d| d.additional_context().map(|c| c.trim().to_string()))
-                    .unwrap_or_default(),
-                _ => stdout.trim().to_string(),
-            };
+            // Text that only ends in an object (a log, a JSONL file) is still text.
+            let whole = serde_json::from_str::<Value>(stdout.trim()).is_ok_and(|v| v.is_object());
+            let ctx = stdout_json(&stdout)
+                .and_then(|value| serde_json::from_value::<Decision>(value).ok())
+                .and_then(|d| d.additional_context().map(|c| c.trim().to_string()))
+                .unwrap_or_else(|| match whole {
+                    true => String::new(),
+                    false => stdout.trim().to_string(),
+                });
             if !ctx.is_empty() {
                 // Hook stdout is runtime-owned ambient context, not text authored by the
                 // human.  Keep it as a user-role message for provider/cache compatibility,
@@ -1262,7 +1274,7 @@ impl LifecycleHooks for CCExternalHooks {
                         .clone()
                         .unwrap_or_else(|| "prompt blocked by hook".to_string()));
                 }
-                if let Some(reason) = exit_block_beside_json(exit_code, &stderr) {
+                if let Some(reason) = exit_block_beside_json(exit_code, d, &stdout, &stderr) {
                     return Err(reason);
                 }
                 if let Some(c) = d.additional_context() {
@@ -1515,7 +1527,7 @@ impl CCExternalHooks {
                     (Some("allow"), _, _) | (_, _, Some("allow")) => {
                         BeforeOutcome::Allow { reason: None }
                     }
-                    _ => match exit_block_beside_json(exit_code, &stderr) {
+                    _ => match exit_block_beside_json(exit_code, d, &stdout, &stderr) {
                         Some(reason) => BeforeOutcome::Deny { reason },
                         None => BeforeOutcome::Proceed,
                     },
@@ -2937,6 +2949,14 @@ mod tests {
         let mut convo = Conversation::new();
         cc.session_start(&mut convo, false).await;
         assert!(convo.messages[0].text.contains("plain context"));
+        // Text whose last line happens to be an object is still text.
+        let cc = printing(
+            HookEvent::SessionStart,
+            r#"echo recent events; echo '{"event":"build"}'"#,
+        );
+        let mut convo = Conversation::new();
+        cc.session_start(&mut convo, false).await;
+        assert!(convo.messages[0].text.contains("recent events"));
     }
 
     /// Neither field weakens a refusal: not `suppressOutput`, not a malformed
@@ -2948,6 +2968,8 @@ mod tests {
             r#"echo '{"suppressOutput":true,"hookSpecificOutput":{"permissionDecision":"deny"}}'"#,
             r#"echo '{"systemMessage":42,"decision":"block","reason":"no"}'"#,
             r#"echo '{"systemMessage":"heads up"}'; echo no >&2; exit 2"#,
+            r#"echo '{"reason":"no prod"}'; exit 2"#,
+            r#"echo '{"systemMessage":"not on Fridays"}'; exit 2"#,
         ] {
             let out = run_before(command).await;
             assert!(out.is_deny(), "{command}: {out:?}");

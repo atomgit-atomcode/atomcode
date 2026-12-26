@@ -265,6 +265,12 @@ pub fn run_worker_if_requested() -> bool {
     let Some(version) = std::env::var_os(WORKER_ENV) else {
         return false;
     };
+    // Whoever started this one stops it at `DEADLINE`, unless it is gone itself: then
+    // a file that never finishes parsing would keep a core busy for good.
+    std::thread::spawn(|| {
+        std::thread::sleep(DEADLINE + Duration::from_secs(30));
+        std::process::exit(1);
+    });
     let reply = if version != PROTOCOL {
         Reply::Failed("the PDF reader is a different version; restart to use the new one".into())
     } else {

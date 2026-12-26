@@ -338,7 +338,7 @@ impl Tool for SearchReplaceTool {
         };
 
         // Phase 1: walk + read + compute replacements, all through the world.
-        let (modified, scanned) = match sr_scan(
+        let (modified, scanned, too_large) = match sr_scan(
             self.world.as_ref(),
             crate::pathutil::skip_dir_for(&self.dirs),
             &root,
@@ -353,6 +353,8 @@ impl Tool for SearchReplaceTool {
             Ok(_) => return err("search_replace: cancelled. No files written."),
             Err(e) => return err(format!("search_replace: {e}")),
         };
+
+        let too_large = not_searched(&too_large);
 
         let total: usize = modified.iter().map(|edit| edit.count).sum();
         // Conservative bulk-operation heuristics, not syntax validation. Small
@@ -382,7 +384,8 @@ impl Tool for SearchReplaceTool {
         if let Some(token) = token {
             if !modified.is_empty() && (a.dry_run || a.preview_token.is_none()) {
                 self.remember_preview(IssuedPreview::new(&token, &a, &root, &modified));
-                return ok(preview_report(&a, &root, &modified, total, &token));
+                let report = preview_report(&a, &root, &modified, total, &token);
+                return ok(format!("{report}{too_large}"));
             }
         }
 
@@ -392,7 +395,7 @@ impl Tool for SearchReplaceTool {
 
         if modified.is_empty() {
             return ok(format!(
-                "No matches for '{}' in {} ({scanned} files scanned).",
+                "No matches for '{}' in {} ({scanned} files scanned).{too_large}",
                 a.search,
                 crate::pathnorm::to_display(&root)
             ));
@@ -431,13 +434,36 @@ impl Tool for SearchReplaceTool {
             Err(error) => return err(format!("search_replace: commit task failed ({error}); file states are unknown. Inspect the workspace before retrying.")),
         };
         ok(format!(
-            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}",
+            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}{too_large}",
             a.search,
             a.replace,
             report.len(),
             report.join("\n")
         ))
     }
+}
+
+/// What to say of the files left out for their size, nothing when there are none.
+fn not_searched(too_large: &[PathBuf]) -> String {
+    if too_large.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = too_large
+        .iter()
+        .take(5)
+        .map(|path| crate::pathnorm::to_display(path).to_string())
+        .collect();
+    format!(
+        "\nNot searched, larger than {} MB: {} files ({}{}).",
+        super::read::MAX_IN_MEMORY_BYTES / (1024 * 1024),
+        too_large.len(),
+        named.join(", "),
+        if too_large.len() > named.len() {
+            ", …"
+        } else {
+            ""
+        },
+    )
 }
 
 struct PlannedEdit {
@@ -645,8 +671,8 @@ fn preview_report(
 }
 
 /// Walk + read + replace computation, through the world. Does NOT write — returns
-/// the original, replacement and match count per changed file plus the count of files
-/// scanned. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
+/// the original, replacement and match count per changed file, the count of files
+/// scanned, and those too large to read into memory. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
 /// (verbatim `search`/`replace`, with per-file CRLF/LF tolerance).
 async fn sr_scan(
     world: &dyn FileSystem,
@@ -656,8 +682,9 @@ async fn sr_scan(
     args: &Args,
     glob_filter: Option<&FileGlob>,
     cancel: &CancellationToken,
-) -> Result<(Vec<PlannedEdit>, usize), crate::world::FsError> {
+) -> Result<(Vec<PlannedEdit>, usize, Vec<PathBuf>), crate::world::FsError> {
     let mut modified = Vec::new();
+    let mut too_large = Vec::new();
     let mut scanned = 0usize;
     // The caller discards the plan on cancellation, including a partial walk.
     for path in world.walk(root, &skip, cancel).await? {
@@ -668,6 +695,12 @@ async fn sr_scan(
             if !g.is_match(&path, root) {
                 continue;
             }
+        }
+        // A log or a dump of gigabytes in the tree would be read whole, and kept twice.
+        if matches!(world.info(&path).await, Ok(info) if info.len > super::read::MAX_IN_MEMORY_BYTES)
+        {
+            too_large.push(path);
+            continue;
         }
         let content = match world.read_text(&path).await {
             Ok(c) => c,
@@ -684,7 +717,7 @@ async fn sr_scan(
         }
     }
     modified.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((modified, scanned))
+    Ok((modified, scanned, too_large))
 }
 
 /// Capture-group references a replacement string makes, following the `regex`
@@ -781,7 +814,12 @@ fn replace_in(
             // Plain string replace keeps `$1` etc. verbatim (no capture-group expansion).
             let literal = content.matches(search).count();
             let (needle, repl, count) = if literal > 0 {
-                (search.to_string(), replace.to_string(), literal)
+                let replace = if super::edit::crlf_only(content) {
+                    coerce_eol(replace, "\r\n")
+                } else {
+                    replace.to_string()
+                };
+                (search.to_string(), replace, literal)
             } else {
                 let file_eol = if content.contains("\r\n") {
                     "\r\n"

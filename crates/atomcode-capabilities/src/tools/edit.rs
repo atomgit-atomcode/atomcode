@@ -187,7 +187,14 @@ impl Tool for EditFileTool {
         // (unlike coercing unconditionally) leaves verbatim edits of LF files untouched.
         let literal = content.matches(&a.old_string).count();
         let (old_match, new_match, count) = if literal > 0 {
-            (a.old_string.clone(), a.new_string.clone(), literal)
+            // One line of a file that ends every line with CRLF matches as it is, and
+            // the lines the edit adds must end the same way.
+            let new = if crlf_only(&content) {
+                coerce_eol(&a.new_string, "\r\n")
+            } else {
+                a.new_string.clone()
+            };
+            (a.old_string.clone(), new, literal)
         } else {
             let file_eol = if content.contains("\r\n") {
                 "\r\n"
@@ -631,6 +638,12 @@ pub fn unified_diff(old_file: &str, new_file: &str, paths: Option<(&str, &str)>)
     unified.to_string()
 }
 
+/// Whether every line of `content` ends with CRLF, so that a line added to it must too.
+pub(super) fn crlf_only(content: &str) -> bool {
+    let crlf = content.matches("\r\n").count();
+    crlf > 0 && content.matches('\n').count() == crlf
+}
+
 /// Number of leading whitespace **characters** in `s`. Counts Unicode
 /// whitespace consistently with `chars().take(n)` — both operate on
 /// characters, not bytes. This is the correct unit for indent arithmetic:
@@ -878,7 +891,33 @@ fn try_block_anchor_replace(
 
     let start = matches[0];
     let new_lines: Vec<&str> = new_string.lines().collect();
-    let replacement = reanchored_replacement(&new_lines, content_lines[start]);
+    let mut replacement = reanchored_replacement(&new_lines, content_lines[start]);
+    // The line that differs may be one the edit is not about: the file moved on (the
+    // person changed it) and the model repeats the old text on both sides. Writing
+    // that back would undo the change without a word, so the file's line stays.
+    let drifted = (0..n).find(|&k| content_lines[start + k].trim() != old_lines[k].trim());
+    if let Some(k) = drifted {
+        let same = |line: &&&str| line.trim() == old_lines[k].trim();
+        let kept = new_lines.iter().filter(same).count();
+        if kept > 0 {
+            // Which of several the file's line belongs to would be a guess.
+            if kept > 1 || old_lines.iter().filter(same).count() > 1 {
+                return None;
+            }
+            let at = new_lines.iter().position(|line| same(&line))?;
+            let own = content_lines[start + k];
+            let depth = |lines: &[&str], line: usize| {
+                leading_ws_chars(lines[line]) as isize - leading_ws_chars(lines[0]) as isize
+            };
+            replacement[at] = if depth(&new_lines, at) == depth(&old_lines, k) {
+                own.to_string()
+            } else {
+                let indent = leading_ws_chars(&replacement[at]);
+                let indent: String = replacement[at].chars().take(indent).collect();
+                format!("{indent}{}", own.trim())
+            };
+        }
+    }
     let mut result_lines: Vec<String> = content_lines.iter().map(|l| l.to_string()).collect();
     result_lines.splice(start..start + n, replacement);
 
@@ -1792,6 +1831,77 @@ mod tests {
             "fn f() {\n\tlet a = 1;\n\tlet b = 99;\n\tlet c = 3;\n}\n",
             "the intended edit applies with the file's tab indentation preserved"
         );
+    }
+
+    /// An edit of one line of a CRLF file that puts in several.
+    #[tokio::test]
+    async fn lines_added_to_a_crlf_file_end_the_way_its_lines_do() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.cs");
+        for (file, expected) in [
+            ("one\r\ntwo\r\n", "one\r\n2\r\n3\r\n"),
+            ("one\ntwo\n", "one\n2\n3\n"),
+            // Mixed already: nothing says which it should be.
+            ("one\r\ntwo\n", "one\r\n2\n3\n"),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let r = EditFileTool::default()
+                .execute(
+                    r#"{"file_path":"a.cs","old_string":"two","new_string":"2\n3"}"#,
+                    &ctx(d.path()),
+                )
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+
+    /// The one line that differs was changed in the file, and the edit is about another
+    /// one: the change stays. Written back from the model's copy, it was undone and the
+    /// edit reported as done.
+    #[tokio::test]
+    async fn an_anchored_edit_keeps_a_line_the_file_changed_and_the_edit_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("f.py");
+        let file = "def f():\n\tretries = 3\n\ttimeout = 60\n\tverbose = False\n";
+        for (new_string, expected) in [
+            (
+                "    retries = 5\n    timeout = 30\n    verbose = False",
+                Some("def f():\n\tretries = 5\n\ttimeout = 60\n\tverbose = False\n"),
+            ),
+            // Moved under a condition: the file's line, at the new place.
+            (
+                "    retries = 3\n    if slow:\n        timeout = 30\n    verbose = False",
+                Some(
+                    "def f():\n\tretries = 3\n\tif slow:\n\t    timeout = 60\n\tverbose = False\n",
+                ),
+            ),
+            // The edit is about that very line.
+            (
+                "    retries = 3\n    timeout = 90\n    verbose = False",
+                Some("def f():\n\tretries = 3\n\ttimeout = 90\n\tverbose = False\n"),
+            ),
+            // Twice in the new text: not a guess to make.
+            (
+                "    timeout = 30\n    retries = 3\n    timeout = 30\n    verbose = False",
+                None,
+            ),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let args = serde_json::json!({
+                "file_path": "f.py",
+                "old_string": "    retries = 3\n    timeout = 30\n    verbose = False",
+                "new_string": new_string,
+            });
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(r.is_error, expected.is_none(), "{}", r.content);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                expected.unwrap_or(file)
+            );
+        }
     }
 
     // Guard: a block that merely SHARES its first/last line with an unrelated region (all

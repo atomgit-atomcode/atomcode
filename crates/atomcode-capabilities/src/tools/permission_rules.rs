@@ -106,6 +106,17 @@ fn canonical_tool(name: &str) -> String {
     }
 }
 
+/// The tool that runs the same command in the foreground. A deny written for that one is
+/// about the command, not about who waits for it: `Bash(git push*)` left `bash_start`
+/// free to push. An allow stays with the tool it names.
+fn foreground_twin(tool: &str) -> Option<&'static str> {
+    match canonical_tool(tool).as_str() {
+        "bashstart" => Some("bash"),
+        "pwshstart" => Some("pwsh"),
+        _ => None,
+    }
+}
+
 /// Glob-ish match where `*` spans ANY characters (`/` included) and `?` is exactly one.
 /// `**` is accepted and behaves as `*`. Everything else is literal.
 ///
@@ -245,9 +256,41 @@ impl PermissionRule {
 pub struct PermissionRules {
     allow: Vec<PermissionRule>,
     deny: Vec<PermissionRule>,
+    searched: Searched,
+}
+
+/// Which files a search opens when its call does not say.
+#[derive(Clone, Copy, Debug)]
+struct Searched {
+    respect_gitignore: bool,
+    include_hidden: bool,
+    follow_symlinks: bool,
+}
+
+impl From<&crate::world::WalkOptions> for Searched {
+    fn from(options: &crate::world::WalkOptions) -> Self {
+        Self {
+            respect_gitignore: options.respect_gitignore,
+            include_hidden: options.include_hidden,
+            follow_symlinks: options.follow_symlinks,
+        }
+    }
+}
+
+impl Default for Searched {
+    fn default() -> Self {
+        (&crate::world::WalkOptions::default()).into()
+    }
 }
 
 impl PermissionRules {
+    /// The search tools' configured defaults: a `Read(...)` deny refuses a search
+    /// that would open the file, and what it opens depends on them.
+    pub fn with_search_defaults(mut self, options: &crate::world::WalkOptions) -> Self {
+        self.searched = options.into();
+        self
+    }
+
     /// Attach the actual configuration source before merging a scope.
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         let source = source.into();
@@ -370,7 +413,11 @@ impl PermissionRules {
     pub fn denies_tool(&self, tool: &str) -> bool {
         self.deny
             .iter()
-            .any(|rule| rule.pattern.is_none() && rule.matches(tool, &[]))
+            .filter(|rule| rule.pattern.is_none())
+            .any(|rule| {
+                rule.matches(tool, &[])
+                    || foreground_twin(tool).is_some_and(|twin| rule.matches(twin, &[]))
+            })
     }
 
     /// Whether this set can exclude any tool from a catalog. Allows and
@@ -396,7 +443,12 @@ impl PermissionRules {
         };
         let deny = parse_list(deny);
         let allow = parse_list(allow);
-        (Self { allow, deny }, invalid)
+        let rules = Self {
+            allow,
+            deny,
+            ..Self::default()
+        };
+        (rules, invalid)
     }
 
     /// No rules at all — the gate can be left unregistered.
@@ -419,13 +471,19 @@ impl PermissionRules {
             }
         }
         let paths = PathCall::of(tool, args, cwd);
+        let twin = foreground_twin(tool);
         self.deny.iter().find(|r| {
             r.matches_exact(tool, command.as_deref())
                 || r.matches(tool, &targets)
+                || twin.is_some_and(|twin| {
+                    r.matches_exact(twin, command.as_deref()) || r.matches(twin, &targets)
+                })
                 || (super::powershell::is_powershell_tool(tool)
                     && (r.matches("bash", &targets)
                         || (tool == "pwsh_start" && r.matches("bash_start", &targets))))
-                || paths.as_ref().is_some_and(|paths| paths.reached_by(r, cwd))
+                || paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.reached_by(r, cwd, self.searched))
         })
     }
 
@@ -656,7 +714,7 @@ impl PathCall {
         })
     }
 
-    fn reached_by(&self, rule: &PermissionRule, cwd: &Path) -> bool {
+    fn reached_by(&self, rule: &PermissionRule, cwd: &Path, searched: Searched) -> bool {
         let (Some(pattern), None) = (&rule.pattern, &rule.exact_command) else {
             return false;
         };
@@ -666,10 +724,9 @@ impl PathCall {
         let rule = PathPattern::of(pattern, cwd);
         self.paths.iter().any(|path| {
             rule.matches(&path_spellings(path, cwd))
-                || self
-                    .search
-                    .as_ref()
-                    .is_some_and(|search| path.is_dir() && rule.found_by(search, path, cwd))
+                || self.search.as_ref().is_some_and(|search| {
+                    path.is_dir() && rule.found_by(search, path, cwd, searched)
+                })
         })
     }
 }
@@ -731,12 +788,18 @@ impl PathPattern {
     /// pattern names and find its text there. A file it would pass over anyway
     /// is no reason to refuse, so a rule about one directory leaves the rest of
     /// the project searchable.
-    fn found_by(&self, search: &serde_json::Value, root: &Path, cwd: &Path) -> bool {
+    fn found_by(
+        &self,
+        search: &serde_json::Value,
+        root: &Path,
+        cwd: &Path,
+        searched: Searched,
+    ) -> bool {
         let flag =
             |key: &str, default: bool| search.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
         let text = |key: &str| search.get(key).and_then(|v| v.as_str());
-        let honor_ignores = flag("respect_gitignore", true);
-        let follow_links = flag("follow_symlinks", false);
+        let honor_ignores = flag("respect_gitignore", searched.respect_gitignore);
+        let follow_links = flag("follow_symlinks", searched.follow_symlinks);
         let wanted = match (text("search"), text("pattern")) {
             (Some(search), _) if !flag("regex", false) => regex::escape(search),
             (Some(pattern), _) | (None, Some(pattern)) => pattern.to_string(),
@@ -771,7 +834,7 @@ impl PathPattern {
         let places = [lexical(root), real(root)];
         let top = root.to_path_buf();
         ignore::WalkBuilder::new(root)
-            .hidden(!flag("include_hidden", false))
+            .hidden(!flag("include_hidden", searched.include_hidden))
             .git_ignore(honor_ignores)
             .git_global(honor_ignores)
             .git_exclude(honor_ignores)
@@ -1593,6 +1656,31 @@ mod tests {
         );
     }
 
+    /// What a deny forbids is the command. Started in the background it is the same one.
+    #[test]
+    fn a_deny_for_the_shell_covers_starting_the_command_in_the_background() {
+        let decide = |rules: &PermissionRules, tool: &str, command: &str| {
+            let sensitive = crate::tools::sensitive_path::test_guard();
+            rules.decide(&sensitive, tool, &bash_args(command), &cwd())
+        };
+        let push = rules(&[], &["Bash(git push*)", "Pwsh(Remove-Item*)"]);
+        for command in ["git push origin main", "cd x && git push"] {
+            assert_eq!(decide(&push, "bash_start", command), RuleDecision::Deny);
+        }
+        assert_eq!(
+            decide(&push, "bash_start", "git status"),
+            RuleDecision::NoMatch
+        );
+        assert_eq!(
+            decide(&push, "pwsh_start", "Remove-Item x"),
+            RuleDecision::Deny
+        );
+        let bare = rules(&[], &["Bash"]);
+        assert!(bare.denies_tool("bash_start"));
+        assert_eq!(decide(&bare, "bash_start", "ls"), RuleDecision::Deny);
+        assert!(!rules(&[], &["BashStart"]).denies_tool("bash"));
+    }
+
     #[test]
     fn malformed_rules_are_reported_not_silently_applied() {
         let (rules, invalid) = PermissionRules::parse(
@@ -1835,6 +1923,25 @@ mod tests {
             &root,
             serde_json::json!({"pattern": "needle", "respect_gitignore": false})
         ));
+        // The same when the search is set up to open it without being asked.
+        let (ignored, _) = PermissionRules::parse(&[], &["Read(ignored/**)".into()]);
+        let ignored = ignored.with_search_defaults(&crate::world::WalkOptions {
+            respect_gitignore: false,
+            ..Default::default()
+        });
+        for (args, expected) in [
+            (whole.clone(), RuleDecision::Deny),
+            (
+                serde_json::json!({"pattern": "needle", "respect_gitignore": true}),
+                RuleDecision::NoMatch,
+            ),
+        ] {
+            assert_eq!(
+                ignored.decide(&sensitive, "grep", &args.to_string(), &root),
+                expected,
+                "{args}"
+            );
+        }
         for (args, expected) in [
             (serde_json::json!({"pattern": "$X.needle()"}), true),
             (serde_json::json!({"pattern": "$X.absent()"}), false),

@@ -459,10 +459,9 @@ impl Tool for BashTool {
 
         let started_at = tokio::time::Instant::now();
         let started_at_ms = background::now_unix_millis();
-        // Asked once, up front: the answer decides what is kept while reading.
-        let mut early = self
-            .keeps_timed_out()
-            .then(background::EarlyOutput::default);
+        // Kept while reading, for a command that reaches its timeout: it goes on in the
+        // background with it, or is stopped and this is all there is to tell what it did.
+        let mut early = background::EarlyOutput::default();
 
         let result = tokio::select! {
             biased;
@@ -480,7 +479,7 @@ impl Tool for BashTool {
             // The limit is on the command running, not on reading what it left
             // behind: a timeout landing in the post-exit drain would kill what the
             // command had just started and call a finished command a timeout.
-            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress, early.as_mut().map(|early| (early, &*self.world))) => match res {
+            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress, Some((&mut early, &*self.world))) => match res {
                 Ok(Some(collected)) => {
                     let stdout = self.world.decode_capture(collected.stdout);
                     let stderr = self.world.decode_capture(collected.stderr);
@@ -512,7 +511,8 @@ impl Tool for BashTool {
                 Ok(None) => {
                     // Nothing awaits between here and the job being registered, so
                     // a cancel either stopped the command above or finds a job.
-                    let kept = early.take().map(|early| {
+                    let said = early.tail(&*self.world, TIMED_OUT_TAIL_CHARS);
+                    let kept = self.keeps_timed_out().then(|| {
                         background::adopt(
                             &process, &self.world, &a.command, early,
                             started_at, started_at_ms, TIMED_OUT_TAIL_CHARS,
@@ -525,6 +525,14 @@ impl Tool for BashTool {
                             let mut msg = timeout_message(secs, &a.command);
                             if let Some(Err(reason)) = refused {
                                 msg.push_str(&format!(" It could not go on in the background: {reason}"));
+                            }
+                            // Without it the model runs the whole thing again to see
+                            // which test hung.
+                            if said.trim().is_empty() {
+                                msg.push_str("\nIt had written nothing.");
+                            } else {
+                                msg.push_str("\nOutput before it was stopped (its end, if long):\n");
+                                msg.push_str(&said);
                             }
                             err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
                         }
@@ -6736,6 +6744,23 @@ mod tests {
             "the message must name the ceiling: {}",
             r.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_stopped_at_its_timeout_still_says_what_it_had_written() {
+        let d = tempfile::tempdir().unwrap();
+        let r = BashTool::default()
+            .execute(
+                r#"{"command":"echo running test_hangs; sleep 30","timeout":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            r.is_error && r.content.contains("timed out"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("running test_hangs"), "{}", r.content);
     }
 
     /// At the ceiling the `timeout` knob is gone (it's clamped there), so the message must not

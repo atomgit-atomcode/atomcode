@@ -172,6 +172,26 @@ fn render_page(
     (out, end_idx)
 }
 
+/// `head` and then `lines`, as many as `MAX_READ_OUTPUT_BYTES` holds. What was left out
+/// is counted and `rest` says how to reach it: a directory of generated files, and the
+/// outline of a bundled script, are megabytes of names.
+fn bounded_listing(head: String, lines: &[String], what: &str, rest: &str) -> String {
+    const NOTE_RESERVE: usize = 200;
+    let mut out = head;
+    for (shown, line) in lines.iter().enumerate() {
+        if out.len() + line.len() + 1 > MAX_READ_OUTPUT_BYTES - NOTE_RESERVE {
+            out.push_str(&format!(
+                "\n[{shown} of {} {what} shown. {rest}.]",
+                lines.len()
+            ));
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
+}
+
 /// Read several disjoint line windows in ONE call — collapses what would otherwise be
 /// N sequential paginated reads. Ranges render in the order given (no merge/dedup: the
 /// caller asked for exactly these), each under a `[Lines a-b]` header, ALL sharing the
@@ -763,22 +783,27 @@ impl Tool for ReadFileTool {
         };
 
         if meta.is_dir {
-            let mut entries = Vec::new();
-            if let Ok(listed) = self.world.list(&path).await {
-                for e in listed {
-                    let name = e
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    entries.push(if e.is_dir { format!("{name}/") } else { name });
-                }
-            }
+            // One that may not be listed is not an empty one.
+            let listed = match self.world.list(&path).await {
+                Ok(listed) => listed,
+                Err(error) => return err(format!("read_file: {error}")),
+            };
+            let mut entries: Vec<String> = listed
+                .iter()
+                .map(|e| {
+                    let name = e.path.file_name().unwrap_or_default().to_string_lossy();
+                    format!("{name}{}", if e.is_dir { "/" } else { "" })
+                })
+                .collect();
             entries.sort();
-            return ok(format!(
-                "[NOTE: {} is a directory. Its contents:]\n{}",
-                crate::pathnorm::to_display(&path),
-                entries.join("\n")
+            return ok(bounded_listing(
+                format!(
+                    "[NOTE: {} is a directory. Its contents:]",
+                    crate::pathnorm::to_display(&path)
+                ),
+                &entries,
+                "entries",
+                "Use glob with a pattern to find the rest",
             ));
         }
 
@@ -974,7 +999,14 @@ impl Tool for ReadFileTool {
         #[cfg(feature = "codeintel")]
         if a.offset.is_none() && a.limit.is_none() && total > SKELETON_THRESHOLD {
             if let Some(skel) = crate::codeintel::skeleton(&path, text.as_ref(), &a.file_path) {
-                return ok(skel);
+                let mut lines = skel.lines().map(str::to_string);
+                let head = lines.next().unwrap_or_default();
+                return ok(bounded_listing(
+                    head,
+                    &lines.collect::<Vec<_>>(),
+                    "outline lines",
+                    "Use grep on this file, or read_file with offset/limit, for the rest",
+                ));
             }
         }
 
@@ -2145,6 +2177,25 @@ mod tests {
             "{}",
             r.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_directory_of_very_many_files_is_listed_in_part() {
+        let d = tempfile::tempdir().unwrap();
+        for n in 0..1200 {
+            let name = format!("{n:04}-{}", "generated".repeat(7));
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        let args = serde_json::json!({ "file_path": d.path() }).to_string();
+        let r = ReadFileTool::default().execute(&args, &ctx(d.path())).await;
+        assert!(!r.is_error);
+        assert!(
+            r.content.len() <= MAX_READ_OUTPUT_BYTES,
+            "{}",
+            r.content.len()
+        );
+        assert!(r.content.contains("0000-") && !r.content.contains("1199-"));
+        assert!(r.content.contains("of 1200 entries shown"), "{}", r.content);
     }
 
     #[tokio::test]

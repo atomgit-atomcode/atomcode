@@ -293,10 +293,11 @@ fn save_exact_rule(
         bytes.push(b'\n');
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
+        // First: a rule written but not authorized is refused at the next save too.
         if needs_trust {
             project_trust::grant_file(user_dir, cwd, path, &project_trust::digest(&bytes))?;
         }
+        temporary.persist(path)?;
         Ok(())
     };
     operation().map_err(|error| error.to_string())

@@ -89,7 +89,7 @@ Each entry:
 
 | Field | Required | Meaning |
 |-------|:--:|---------|
-| `event` | ✅ | One of the 8 events below (PascalCase or snake_case). |
+| `event` | ✅ | One of the events below (PascalCase or snake_case). |
 | `command` | ✅ | The shell command line to run, **in the project directory**. The shell expands variables — see [How the command runs](#how-the-command-runs). |
 | `matcher` | — | Tool-name glob for tool events; `\|`-separated alternatives (e.g. `bash\|edit_file`, `write*`). Omit to match every tool. |
 | `timeout_ms` | — | Per-run timeout (default `10000`). A required approval blocks on timeout or failure. Ordinary hook processing continues. |
@@ -208,8 +208,7 @@ The command reads a JSON object on stdin. Fields depend on the event:
 > `call_id` correlates a `PreToolUse` with the matching `PostToolUse` /
 > `PostToolUseFailure` of the same call — the only reliable way to pair
 > arguments/result and to tell two concurrent calls of the same tool apart.
-> (A call denied at `PreToolUse` still fires `PostToolUseFailure`, but without a
-> `tool_name`; join it back to the Pre frame by `call_id`.)
+> (A call denied at `PreToolUse` fires no event after it.)
 
 ## The stdout decision
 

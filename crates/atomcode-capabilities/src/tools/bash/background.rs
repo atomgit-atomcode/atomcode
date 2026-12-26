@@ -423,6 +423,12 @@ impl EarlyOutput {
         self.auth.push(chunk, world);
         self.output.append(chunk.bytes());
     }
+
+    /// The end of it, as a person would read it.
+    pub(super) fn tail(&self, world: &dyn Shell, max_chars: usize) -> String {
+        let text = super::sanitize_terminal_output(&world.decode(&self.output.tail));
+        tail_of(&text, max_chars)
+    }
 }
 
 struct Job {
@@ -1169,16 +1175,30 @@ async fn reader_task(
                     Some(request) = kill_rx.recv() => {
                         tree_signalled = process.signal_background(true).await;
                         request.complete(&job_id, tree_signalled);
-                        if tree_signalled {
-                            if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
-                                .await
-                                .is_err()
-                            {
-                                pump.abort();
-                            }
-                            break;
-                        }
                     }
+                    // As silent as a command that never exited, and as little missed.
+                    _ = async { tokio::time::sleep_until(idle_deadline.expect("guarded")).await },
+                        if idle_deadline.is_some() =>
+                    {
+                        let limit = idle_limit.expect("a deadline has a limit");
+                        let quiet_until = *shared.last_output.lock().unwrap() + limit;
+                        if quiet_until > tokio::time::Instant::now() {
+                            idle_deadline = Some(quiet_until);
+                            continue;
+                        }
+                        idle_deadline = None;
+                        tree_signalled = process.signal_background(true).await;
+                        shared.stopped_idle.store(tree_signalled, Ordering::Release);
+                    }
+                }
+                if tree_signalled {
+                    if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
+                        .await
+                        .is_err()
+                    {
+                        pump.abort();
+                    }
+                    break;
                 }
             }
         }
@@ -2271,6 +2291,64 @@ mod tests {
             polled.content
         );
         drop_job(&asked_for).await.unwrap();
+    }
+
+    /// The shell ended and what it started still holds the pipe, as `server &` does.
+    struct LeftServer(PollProcess, tokio_util::sync::CancellationToken);
+
+    #[async_trait]
+    impl Process for LeftServer {
+        async fn next_chunk(&self) -> Option<Chunk> {
+            tokio::select! {
+                _ = self.1.cancelled() => None,
+                chunk = self.0.next_chunk() => match chunk {
+                    None => { self.1.cancelled().await; None }
+                    chunk => chunk,
+                },
+            }
+        }
+        async fn wait(&self) -> Result<Exit, String> {
+            self.0.wait().await
+        }
+        async fn kill(&self) {
+            self.1.cancel();
+        }
+        async fn signal_background(&self, _shell_exited: bool) -> bool {
+            self.1.cancel();
+            true
+        }
+    }
+
+    /// The silence limit holds for the server too: nobody else would ever stop it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_silent_server_left_by_a_kept_command_is_stopped_as_well() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let shell_ended = tokio_util::sync::CancellationToken::new();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let process: Arc<dyn Process> = Arc::new(LeftServer(
+            PollProcess {
+                chunks: tokio::sync::Mutex::new(rx),
+                finish: shell_ended.clone(),
+            },
+            stopped.clone(),
+        ));
+        let (_, _, unused) = foreground(None);
+        let world: Arc<dyn Shell> = Arc::new(PollWorld(unused));
+        let id = register(
+            process,
+            &world,
+            "server &",
+            EarlyOutput::default(),
+            tokio::time::Instant::now(),
+            0,
+            Some(TIMED_OUT_IDLE_LIMIT),
+        );
+        shell_ended.cancel();
+        tokio::time::sleep(Duration::from_secs(29 * 60)).await;
+        assert!(!stopped.is_cancelled());
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert!(stopped.is_cancelled());
+        observe_completion(&id).unwrap().await;
     }
 
     #[test]

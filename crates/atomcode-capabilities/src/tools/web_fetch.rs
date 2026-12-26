@@ -93,129 +93,149 @@ impl Tool for WebFetchTool {
         })
     }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
-    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
-        let a: Args = match serde_json::from_str(args) {
-            Ok(a) => a,
-            Err(e) => {
-                return err(format!(
-                    "web_fetch: invalid arguments: {e}. Expected {{\"url\":\"https://...\"}}."
-                ))
-            }
-        };
-
-        let max = a.max_chars.map(|m| m.min(MAX_CHARS_CAP));
-        let fmt = OutputFormat::from_arg(a.format.as_deref());
-
-        let mut url = match Url::parse(&a.url) {
-            Ok(u) => u,
-            Err(e) => return err(format!("web_fetch: invalid URL: {e}")),
-        };
-
-        let mut hops = 0u8;
-        let response = loop {
-            if let Err(e) = validate_scheme(&url) {
-                return err(format!("web_fetch blocked: {e}"));
-            }
-            // Validate the host AND capture its safe IPs, then dial a client PINNED to
-            // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
-            let pinned = match validate_host(&url).await {
-                Ok(p) => p,
-                Err(e) => return err(format!("web_fetch blocked: {e}")),
-            };
-            let host = url.host_str().unwrap_or_default().to_string();
-            let client = match build_client(&host, &pinned) {
-                Ok(c) => c,
-                Err(e) => return err(e),
-            };
-            let resp = match client.get(url.clone()).send().await {
-                Ok(r) => r,
+    async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
+        // Dropped with the turn: connecting, redirects and the curl fallback can take a
+        // minute between them, and Esc waited for all of it.
+        let fetched = async {
+            let a: Args = match serde_json::from_str(args) {
+                Ok(a) => a,
                 Err(e) => {
-                    // reqwest's TLS stack (rustls) is fingerprinted and reset by some hosts at
-                    // the connection layer — the same block `web_search` dodges by using curl.
-                    // Retry the SAME url with a curl subprocess, PINNED to the already-validated
-                    // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
-                    // curl's mainstream TLS fingerprint often passes where rustls is reset.
-                    if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, &pinned).await {
-                        return render_body(&url.to_string(), code, ct, body, hit_cap, fmt, max);
-                    }
-                    // Surface the REAL cause (TLS handshake / connection reset / DNS) — reqwest's
-                    // top-level Display is opaque ("error sending request for url (…)").
                     return err(format!(
+                        "web_fetch: invalid arguments: {e}. Expected {{\"url\":\"https://...\"}}."
+                    ))
+                }
+            };
+
+            let max = a.max_chars.map(|m| m.min(MAX_CHARS_CAP));
+            let fmt = OutputFormat::from_arg(a.format.as_deref());
+
+            let mut url = match Url::parse(&a.url) {
+                Ok(u) => u,
+                Err(e) => return err(format!("web_fetch: invalid URL: {e}")),
+            };
+
+            let mut hops = 0u8;
+            let response = loop {
+                if let Err(e) = validate_scheme(&url) {
+                    return err(format!("web_fetch blocked: {e}"));
+                }
+                // Validate the host AND capture its safe IPs, then dial a client PINNED to
+                // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
+                let pinned = match validate_host(&url).await {
+                    Ok(p) => p,
+                    Err(e) => return err(format!("web_fetch blocked: {e}")),
+                };
+                let host = url.host_str().unwrap_or_default().to_string();
+                let client = match build_client(&host, &pinned) {
+                    Ok(c) => c,
+                    Err(e) => return err(e),
+                };
+                let resp = match client.get(url.clone()).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // reqwest's TLS stack (rustls) is fingerprinted and reset by some hosts at
+                        // the connection layer — the same block `web_search` dodges by using curl.
+                        // Retry the SAME url with a curl subprocess, PINNED to the already-validated
+                        // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
+                        // curl's mainstream TLS fingerprint often passes where rustls is reset.
+                        if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, &pinned).await
+                        {
+                            return render_body(
+                                &url.to_string(),
+                                code,
+                                ct,
+                                body,
+                                hit_cap,
+                                fmt,
+                                max,
+                            );
+                        }
+                        // Surface the REAL cause (TLS handshake / connection reset / DNS) — reqwest's
+                        // top-level Display is opaque ("error sending request for url (…)").
+                        return err(format!(
                         "web_fetch: failed to fetch {url}: {} (curl fallback also failed or curl is unavailable)",
                         error_chain(&e)
                     ));
+                    }
+                };
+                if !resp.status().is_redirection() {
+                    break resp;
                 }
+                if hops >= MAX_REDIRECTS {
+                    return err(format!(
+                        "web_fetch: too many redirects (>{MAX_REDIRECTS}) from {}",
+                        a.url
+                    ));
+                }
+                let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
+                    break resp; // redirect without Location → treat as terminal
+                };
+                let loc_str = match loc.to_str() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return err(format!(
+                            "web_fetch: redirect from {url} has a non-ASCII Location header"
+                        ))
+                    }
+                };
+                url = match url.join(loc_str) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return err(format!(
+                            "web_fetch: bad redirect target `{loc_str}` from {url}: {e}"
+                        ))
+                    }
+                };
+                hops += 1;
             };
-            if !resp.status().is_redirection() {
-                break resp;
-            }
-            if hops >= MAX_REDIRECTS {
+
+            let final_url = url.to_string();
+            let status = response.status();
+            if !status.is_success() {
                 return err(format!(
-                    "web_fetch: too many redirects (>{MAX_REDIRECTS}) from {}",
-                    a.url
+                    "web_fetch: HTTP {} from {final_url}",
+                    status.as_u16()
                 ));
             }
-            let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
-                break resp; // redirect without Location → treat as terminal
-            };
-            let loc_str = match loc.to_str() {
-                Ok(s) => s,
-                Err(_) => {
-                    return err(format!(
-                        "web_fetch: redirect from {url} has a non-ASCII Location header"
-                    ))
-                }
-            };
-            url = match url.join(loc_str) {
-                Ok(u) => u,
-                Err(e) => {
-                    return err(format!(
-                        "web_fetch: bad redirect target `{loc_str}` from {url}: {e}"
-                    ))
-                }
-            };
-            hops += 1;
-        };
+            let ct_header = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
 
-        let final_url = url.to_string();
-        let status = response.status();
-        if !status.is_success() {
-            return err(format!(
-                "web_fetch: HTTP {} from {final_url}",
-                status.as_u16()
-            ));
-        }
-        let ct_header = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        // Stream with a byte cap (defends against an endless slow-serve under the timeout).
-        let mut stream = response.bytes_stream();
-        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-        let mut hit_cap = false;
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(e) => return err(format!("web_fetch: failed mid-stream for {final_url}: {e}")),
-            };
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                buf.extend_from_slice(&chunk[..MAX_RESPONSE_BYTES - buf.len()]);
-                hit_cap = true;
-                break;
+            // Stream with a byte cap (defends against an endless slow-serve under the timeout).
+            let mut stream = response.bytes_stream();
+            let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+            let mut hit_cap = false;
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return err(format!("web_fetch: failed mid-stream for {final_url}: {e}"))
+                    }
+                };
+                if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    buf.extend_from_slice(&chunk[..MAX_RESPONSE_BYTES - buf.len()]);
+                    hit_cap = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
             }
-            buf.extend_from_slice(&chunk);
+            render_body(
+                &final_url,
+                status.as_u16(),
+                ct_header,
+                buf,
+                hit_cap,
+                fmt,
+                max,
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => err("web_fetch: cancelled before completion."),
+            result = fetched => result,
         }
-        render_body(
-            &final_url,
-            status.as_u16(),
-            ct_header,
-            buf,
-            hit_cap,
-            fmt,
-            max,
-        )
     }
 }
 
