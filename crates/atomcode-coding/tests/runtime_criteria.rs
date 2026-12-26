@@ -9273,12 +9273,12 @@ async fn vl_originals_are_saved_for_other_clients_without_reentering_model_conte
     );
 }
 
-/// Real runtime cancel reaches an executing MCP call; reconnect is explicit and
-/// preserves the coding session instead of rebuilding a second live agent.
+/// Real runtime cancel reaches an executing MCP call; the server is replaced when
+/// the turn ends, which preserves the coding session instead of rebuilding a second live agent.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
-async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_session() {
+async fn cancelling_a_dispatched_mcp_call_replaces_the_server_and_keeps_the_session() {
     let (keep_clock, release_clock) = std::sync::mpsc::channel::<()>();
     let external_io = tokio::task::spawn_blocking(move || {
         let _ = release_clock.recv_timeout(std::time::Duration::from_secs(10));
@@ -9342,6 +9342,8 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
     })
     .await
     .unwrap();
+    // Read now: the replacement writes its own.
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
     let cancelled_at = tokio::time::Instant::now();
     runtime.handle.cancel().await.unwrap();
     assert!(
@@ -9361,7 +9363,6 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
         cancelled_at.elapsed() < std::time::Duration::from_secs(5),
         "the terminal is bounded by owned teardown, not the ten-second RPC deadline"
     );
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
     assert!(
         !std::process::Command::new("kill")
             .args(["-0", pid.trim()])
@@ -9372,16 +9373,9 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
         "cancelled owned backend must be reaped before the native terminal"
     );
     assert_eq!(runtime.session.as_ref().unwrap().id, session);
-    let statuses = runtime.handle.mcp_status().await.unwrap();
-    assert!(statuses.servers.iter().any(|(name, status)| name == "t" && matches!(status, atomcode_capabilities::mcp::ServerStatus::Failed(message) if message.contains("cancelled after dispatch"))));
     assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
     std::fs::write(gate, "release old response").unwrap();
-    runtime
-        .handle
-        .mcp_act("t".into(), atomcode_coding::parts::McpAction::Reconnect)
-        .await
-        .unwrap();
-    tokio::time::pause();
+    // Nobody reconnects it: the next turn's call finds the replacement.
     turn(&mut runtime, "mcp echo").await;
     assert_eq!(runtime.session.as_ref().unwrap().id, session);
     assert_eq!(

@@ -1216,7 +1216,7 @@ async fn cancelled_http_request_cannot_be_unpoisoned_by_a_late_response() {
         },
     };
     let registry = McpRegistry::new(NO_TREE).share();
-    registry.add_server(config.clone()).await.unwrap();
+    registry.add_server(config).await.unwrap();
     let adapter = Arc::new(
         McpToolAdapter::new(registry.clone(), registry.list_all_tools().await.remove(0)).unwrap(),
     );
@@ -1254,7 +1254,7 @@ async fn cancelled_http_request_cannot_be_unpoisoned_by_a_late_response() {
         adapter.execute("{}", &ctx()).await.is_error,
         "late remote completion does not reopen the old client"
     );
-    registry.add_server(config).await.unwrap();
+    registry.finish_turn().await;
     let result = adapter.execute("{}", &ctx()).await;
     assert!(!result.is_error && result.content.contains("http-call-3"));
     assert_eq!(
@@ -1802,5 +1802,395 @@ async fn required_capabilities_apply_to_background_connections_loaded_from_user_
                 "a generic timeout must not count as capability validation");
         }
         reg.shutdown().await;
+    }
+}
+
+/// Stopping a turn costs that call only: the server is back for the next turn,
+/// and the stopped call is not sent again.
+#[tokio::test]
+async fn a_stdio_server_comes_back_by_itself_after_a_cancelled_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name: &str| temp.path().join(name);
+    let env = [
+        ("MCP_TEST_TOOL_CALL_COUNTER", "calls"),
+        ("MCP_TEST_SPAWN_COUNTER", "spawns"),
+        ("MCP_TEST_TOOL_RESPONSE_GATE", "gate"),
+    ]
+    .map(|(key, name)| (key.to_string(), path(name).display().to_string()));
+    let registry = McpRegistry::new(NO_TREE).share();
+    registry
+        .add_server(test_server_config_with_env("back", BTreeMap::from(env)))
+        .await
+        .unwrap();
+    let call = {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .call_tool("back", "echo", serde_json::json!({"message":"stopped"}))
+                .await
+        })
+    };
+    wait_for_tool_counter(path("calls"), 1).await;
+    call.abort();
+    let _ = call.await;
+    std::fs::write(path("gate"), "open").unwrap();
+
+    // Agents sharing the server may end their turns together.
+    tokio::join!(registry.finish_turn(), registry.finish_turn());
+    let next = registry
+        .call_tool("back", "echo", serde_json::json!({"message":"next turn"}))
+        .await
+        .unwrap();
+    assert_eq!(result_text(next), "echo:next turn");
+    assert_eq!(spawn_count(&path("calls")), 2, "nothing was replayed");
+    assert_eq!(spawn_count(&path("spawns")), 2);
+    registry.finish_turn().await;
+    assert_eq!(
+        spawn_count(&path("spawns")),
+        2,
+        "a healthy server is left alone"
+    );
+    assert_eq!(
+        registry.server_statuses().await[0].1,
+        ServerStatus::Connected
+    );
+    registry.shutdown().await;
+}
+
+/// The server reports often enough, though the whole call takes longer than the
+/// timeout.
+#[tokio::test]
+async fn a_tool_that_reports_progress_outlives_its_timeout() {
+    let env = [
+        ("MCP_TEST_PROGRESS_REPORTS", "8"),
+        ("MCP_TEST_PROGRESS_DELAY_MS", "200"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let registry = McpRegistry::new(NO_TREE);
+    registry
+        .add_server(test_server_config_with_env_and_timeout(
+            "slow",
+            BTreeMap::from(env),
+            1_000,
+        ))
+        .await
+        .unwrap();
+    let result = registry
+        .call_tool("slow", "echo", serde_json::json!({"message":"done"}))
+        .await
+        .unwrap();
+    assert_eq!(result_text(result), "echo:done");
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_that_fails_to_start_says_why() {
+    let env = BTreeMap::from([(
+        "MCP_TEST_FAIL_TO_START_WITH_KEY".to_string(),
+        "hunter22".to_string(),
+    )]);
+    let registry = McpRegistry::new(NO_TREE);
+    registry
+        .add_server(test_server_config_with_env("broken", env))
+        .await
+        .unwrap_err();
+    let statuses = registry.server_statuses().await;
+    let ServerStatus::Failed(message) = &statuses[0].1 else {
+        panic!("{statuses:?}");
+    };
+    assert!(message.contains("exited while starting"), "{message}");
+    assert!(message.contains("Cannot find module 'x'"), "{message}");
+    assert!(!message.contains("hunter22"), "{message}");
+}
+
+/// An HTTP server small enough to break in the ways a mock library will not:
+/// `respond` gets the method, the session named and the body, and returns the raw reply.
+/// The connection then stays open until the client leaves.
+async fn raw_http_server(
+    respond: impl Fn(&str, Option<&str>, &serde_json::Value) -> String + Send + Sync + 'static,
+) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let respond = Arc::new(respond);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let respond = respond.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let (mut size, mut session) = (0, None);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    match line.trim().split_once(':') {
+                        Some((name, value)) if name.eq_ignore_ascii_case("content-length") => {
+                            size = value.trim().parse().unwrap();
+                        }
+                        Some((name, value)) if name.eq_ignore_ascii_case("mcp-session-id") => {
+                            session = Some(value.trim().to_string());
+                        }
+                        _ if line == "\r\n" => break,
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or("").to_string();
+                let reply = respond(&method, session.as_deref(), &request);
+                let _ = stream.get_mut().write_all(reply.as_bytes()).await;
+                // Hold the connection: only the client ends it.
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+            });
+        }
+    });
+    url
+}
+
+fn http_reply(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+        body.len()
+    )
+}
+
+fn initialize_reply(id: &serde_json::Value, headers: &str) -> String {
+    let body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+        "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+        "serverInfo":{"name":"raw","version":"1"}}});
+    http_reply("200 OK", headers, &body.to_string())
+}
+
+fn http_config(
+    url: String,
+    auth: Option<atomcode_capabilities::mcp::McpHttpAuthConfig>,
+) -> McpServerConfig {
+    McpServerConfig {
+        config: McpTransportConfig::Http {
+            url,
+            headers: BTreeMap::new(),
+            auth,
+            timeout_ms: Some(5_000),
+        },
+        ..test_server_config("web")
+    }
+}
+
+#[tokio::test]
+async fn an_expired_http_session_is_replaced_and_the_refused_call_sent_once_more() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
+    // Only the session handed out last is alive, and the first is dead on arrival.
+    let url = raw_http_server({
+        let (sessions, ran) = (sessions.clone(), ran.clone());
+        move |method, session, request| match method {
+            "initialize" => {
+                assert_eq!(session, None, "a new session does not name the old one");
+                let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                initialize_reply(&request["id"], &format!("Mcp-Session-Id: s{n}\r\n"))
+            }
+            "tools/call" if session == Some("s2") => {
+                ran.fetch_add(1, Ordering::SeqCst);
+                let body = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                    "result":{"content":[{"type":"text","text":"ok"}]}});
+                http_reply("200 OK", "", &body.to_string())
+            }
+            "tools/call" => http_reply("404 Not Found", "", "session not found"),
+            _ => http_reply("202 Accepted", "", ""),
+        }
+    })
+    .await;
+    let registry = McpRegistry::new(NO_TREE);
+    registry.add_server(http_config(url, None)).await.unwrap();
+    let call = || registry.call_tool("web", "t", serde_json::json!({}));
+    let (a, b) = tokio::join!(call(), call());
+    assert_eq!(result_text(a.unwrap()), "ok");
+    assert_eq!(result_text(b.unwrap()), "ok");
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        2,
+        "calls that expire together share one new session"
+    );
+    assert_eq!(
+        registry.server_statuses().await[0].1,
+        ServerStatus::Connected
+    );
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_endpoint_that_stays_missing_is_an_error_not_a_loop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let url = raw_http_server({
+        let calls = calls.clone();
+        move |method, _, request| match method {
+            "initialize" => initialize_reply(&request["id"], "Mcp-Session-Id: s\r\n"),
+            "tools/call" => {
+                calls.fetch_add(1, Ordering::SeqCst);
+                http_reply("404 Not Found", "", "")
+            }
+            _ => http_reply("202 Accepted", "", ""),
+        }
+    })
+    .await;
+    let registry = McpRegistry::new(NO_TREE);
+    registry.add_server(http_config(url, None)).await.unwrap();
+    let error = registry
+        .call_tool("web", "t", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("404"), "{error:#}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_answer_on_a_stream_left_open_is_returned_at_once() {
+    let url = raw_http_server(|method, _, request| match method {
+        "initialize" => initialize_reply(&request["id"], ""),
+        "tools/call" => {
+            let answer = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                "result":{"content":[{"type":"text","text":"streamed"}]}});
+            // No length and no close: the stream could go on.
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: message\ndata: {answer}\n\n")
+        }
+        _ => http_reply("202 Accepted", "", ""),
+    })
+    .await;
+    let registry = McpRegistry::new(NO_TREE);
+    registry.add_server(http_config(url, None)).await.unwrap();
+    // The request itself times out after five seconds, as an error.
+    let result = registry
+        .call_tool("web", "t", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result_text(result), "streamed");
+    registry.shutdown().await;
+}
+
+/// The token endpoint answers only after another task on this one-threaded
+/// runtime has run, so a refresh that held the thread could never finish.
+#[tokio::test(flavor = "current_thread")]
+async fn refreshing_an_oauth_token_leaves_the_runtime_running() {
+    use std::io::{Read, Write};
+    let url = raw_http_server(|method, _, request| match method {
+        "initialize" => initialize_reply(&request["id"], ""),
+        _ => http_reply("202 Accepted", "", ""),
+    })
+    .await;
+    let token_endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = token_endpoint.local_addr().unwrap();
+    let (other_task_ran, wait) = std::sync::mpsc::channel::<()>();
+    let (asked, refresh_started) = tokio::sync::oneshot::channel::<()>();
+    let refreshes = std::thread::spawn(move || {
+        let (mut stream, _) = token_endpoint.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]).unwrap();
+        let _ = asked.send(());
+        let released = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+        let body = r#"{"access_token":"new","token_type":"bearer","expires_in":3600}"#;
+        stream
+            .write_all(http_reply("200 OK", "", body).as_bytes())
+            .unwrap();
+        released
+    });
+    tokio::spawn(async move {
+        let _ = refresh_started.await;
+        let _ = other_task_ran.send(());
+    });
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tree.path().join("mcp_auth.toml"),
+        format!(
+            "[servers.web]\naccess_token = \"old\"\nrefresh_token = \"r\"\nclient_id = \"c\"\n\
+             expires_at = 1\ntoken_endpoint = \"http://{address}/token\"\n"
+        ),
+    )
+    .unwrap();
+    let registry = McpRegistry::new(tree.path());
+    let auth = atomcode_capabilities::mcp::McpHttpAuthConfig::OAuth(Default::default());
+    registry
+        .add_server(http_config(url, Some(auth)))
+        .await
+        .unwrap();
+    assert!(
+        refreshes.join().unwrap(),
+        "the refresh held the runtime's only thread"
+    );
+    registry.shutdown().await;
+}
+
+/// Stopping while an expired session is being replaced leaves nothing half done:
+/// the next call replaces it. The strict server is one that takes no request on a
+/// session whose capabilities were not checked.
+#[tokio::test]
+async fn stopping_during_a_session_renewal_does_not_disable_the_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for strict in [false, true] {
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let url = raw_http_server({
+            let sessions = sessions.clone();
+            move |method, session, request| match method {
+                "initialize" => {
+                    let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "protocolVersion":"2025-06-18",
+                        "capabilities":{"experimental":{"test/strict":{"version":1}}},
+                        "serverInfo":{"name":"raw","version":"1"}}})
+                    .to_string();
+                    let headers = format!("Mcp-Session-Id: s{n}\r\n");
+                    let reply = http_reply("200 OK", &headers, &body);
+                    // The first renewal names its session and then stalls.
+                    match n {
+                        2 => reply[..reply.len() - 1].to_string(),
+                        _ => reply,
+                    }
+                }
+                "tools/call" if session == Some("s3") => {
+                    let body = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                        "result":{"content":[{"type":"text","text":"ok"}]}});
+                    http_reply("200 OK", "", &body.to_string())
+                }
+                "tools/call" => http_reply("404 Not Found", "", ""),
+                _ => http_reply("202 Accepted", "", ""),
+            }
+        })
+        .await;
+        let mut config = http_config(url, None);
+        if strict {
+            config.required_experimental_capabilities =
+                BTreeMap::from([("test/strict".to_string(), 1)]);
+        }
+        let registry = McpRegistry::new(NO_TREE);
+        registry.add_server(config).await.unwrap();
+        {
+            let call = registry.call_tool("web", "t", serde_json::json!({}));
+            let renewing = async {
+                while sessions.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // Long enough for the reply's headers to be read.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            tokio::select! {
+                result = call => panic!("the renewal is stalled: {result:?}"),
+                _ = renewing => {}
+            }
+        }
+        registry.finish_turn().await;
+        let next = registry
+            .call_tool("web", "t", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result_text(next), "ok");
+        assert_eq!(
+            registry.server_statuses().await[0].1,
+            ServerStatus::Connected
+        );
+        registry.shutdown().await;
     }
 }

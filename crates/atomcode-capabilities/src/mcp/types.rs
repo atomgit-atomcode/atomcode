@@ -143,6 +143,9 @@ impl McpToolDefinition {
 #[derive(Debug, Deserialize)]
 pub struct ListToolsResult {
     pub tools: Vec<McpToolDefinition>,
+    /// Set when the server has more tools than it put in this page.
+    #[serde(default, rename = "nextCursor")]
+    pub next_cursor: Option<String>,
 }
 
 /// Tool call result content.

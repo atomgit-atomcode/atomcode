@@ -1,7 +1,13 @@
 //! MCP client trait and common utilities.
 
-use anyhow::Result;
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use async_trait::async_trait;
+use tokio::time::Instant;
 
 use super::types::{CallToolResult, InitializeResult, ListToolsResult, ServerStatus};
 
@@ -33,7 +39,9 @@ pub trait McpClient: Send + Sync {
         arguments: serde_json::Value,
     ) -> Result<CallToolResult>;
 
-    /// Retire abandoned dispatched work before the current turn terminal.
+    /// Retire abandoned dispatched work before the current turn terminal, and
+    /// make the server usable again for the next one. The abandoned call itself
+    /// is never sent again.
     async fn finish_turn(&self) -> Result<()> {
         Ok(())
     }
@@ -50,7 +58,148 @@ pub trait McpClient: Send + Sync {
 }
 
 /// Shared cancellation diagnostic; transports own their own uncertainty marker.
-pub(super) const CANCELLED_TOOL_REQUEST: &str = "MCP tool call was cancelled after dispatch; result is unknown. Reconnect this server and re-observe before acting; the interrupted call was not replayed.";
+pub(super) const CANCELLED_TOOL_REQUEST: &str = "MCP tool call was cancelled after dispatch; result is unknown and the call was not replayed. Reconnects by itself when this turn ends; re-observe before acting.";
+
+/// Pages of `tools/list` read from one server before it is taken to be paging
+/// without end.
+const MAX_TOOL_PAGES: usize = 100;
+
+/// Every page of `tools/list`. `fetch` sends one request with the given params
+/// (`None` for the first page: some servers hang on `"params": null`).
+///
+/// A failed page fails the listing, so a partial catalog is never taken for the
+/// whole one. A server that hands back a cursor it already gave has no more to
+/// say: it ignores cursors, and what it listed is complete.
+pub(super) async fn list_all_pages<F, Fut>(mut fetch: F) -> Result<ListToolsResult>
+where
+    F: FnMut(Option<serde_json::Value>) -> Fut,
+    Fut: Future<Output = Result<serde_json::Value>>,
+{
+    let mut tools = Vec::new();
+    let mut names = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut params = None;
+    for _ in 0..MAX_TOOL_PAGES {
+        let page: ListToolsResult = serde_json::from_value(fetch(params.take()).await?)
+            .context("Failed to parse tools/list result")?;
+        tools.extend(
+            page.tools
+                .into_iter()
+                .filter(|tool| names.insert(tool.name.clone())),
+        );
+        match page.next_cursor.filter(|cursor| !cursor.is_empty()) {
+            Some(cursor) if cursors.insert(cursor.clone()) => {
+                params = Some(serde_json::json!({ "cursor": cursor }));
+            }
+            _ => {
+                return Ok(ListToolsResult {
+                    tools,
+                    next_cursor: None,
+                })
+            }
+        }
+    }
+    anyhow::bail!("MCP server returned more than {MAX_TOOL_PAGES} pages of tools")
+}
+
+/// The longest a tool call may run on progress reports alone. A server set to a
+/// longer `timeout_ms` keeps its own limit.
+const MAX_PROGRESS_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// When a request is given up on. A tool call that reports progress gets its
+/// full timeout again from each report, up to a fixed total.
+pub(super) struct RequestDeadline {
+    timeout: Duration,
+    latest: Instant,
+    /// The `progressToken` this request was sent with, if it was.
+    token: Option<u64>,
+    at: Mutex<Instant>,
+}
+
+impl RequestDeadline {
+    pub(super) fn new(method: &str, id: u64, timeout: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            timeout,
+            latest: now + timeout.max(MAX_PROGRESS_WAIT),
+            token: (method == "tools/call").then_some(id),
+            at: Mutex::new(now + timeout),
+        }
+    }
+
+    /// Ask for progress reports on `params`, for a request that can use them.
+    pub(super) fn request_progress(&self, params: &mut serde_json::Value) {
+        if let (Some(token), Some(params)) = (self.token, params.as_object_mut()) {
+            params.insert(
+                "_meta".into(),
+                serde_json::json!({ "progressToken": token }),
+            );
+        }
+    }
+
+    /// The most this request can take, for a transport with its own timer.
+    pub(super) fn longest(&self) -> Duration {
+        match self.token {
+            Some(_) => self.timeout.max(MAX_PROGRESS_WAIT),
+            None => self.timeout,
+        }
+    }
+
+    /// Give the request its full timeout again if `message` is its progress.
+    pub(super) fn observe(&self, message: &serde_json::Value) {
+        let Some(token) = self.token else { return };
+        if message.get("method").and_then(|m| m.as_str()) != Some("notifications/progress") {
+            return;
+        }
+        let reported = message.get("params").and_then(|p| p.get("progressToken"));
+        let ours = reported.is_some_and(|value| {
+            value.as_u64() == Some(token)
+                || value
+                    .as_str()
+                    .is_some_and(|text| text == token.to_string().as_str())
+        });
+        if ours {
+            let next = (Instant::now() + self.timeout).min(self.latest);
+            *self.at.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+    }
+
+    fn at(&self) -> Instant {
+        *self.at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `work` until it finishes or the deadline, as moved meanwhile, passes.
+    pub(super) async fn within<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> std::result::Result<T, tokio::time::error::Elapsed> {
+        tokio::pin!(work);
+        loop {
+            let at = self.at();
+            match tokio::time::timeout_at(at, &mut work).await {
+                Err(elapsed) if self.at() <= at => return Err(elapsed),
+                Err(_) => {}
+                done => return done,
+            }
+        }
+    }
+}
+
+/// What introduces a server's own error output in a connection error.
+const SERVER_OUTPUT: &str = "; server error output: ";
+
+/// Add the server's own error output to `error`, for the person to read.
+pub(super) fn with_server_output(error: &str, output: &str) -> String {
+    format!("{error}{SERVER_OUTPUT}{output}")
+}
+
+/// `error` without the server's own output. That text is whatever a third-party
+/// process printed, so it stays on this machine.
+pub fn without_server_output(error: &str) -> &str {
+    error
+        .split_once(SERVER_OUTPUT)
+        .map_or(error, |(ours, _)| ours)
+}
 
 /// Publish uncertainty synchronously before a cancelled RPC releases its locks.
 /// The tag is a nonzero transport generation or HTTP request identity, not data
@@ -83,5 +232,81 @@ impl Drop for ToolRequestGuard {
             self.abandoned
                 .store(tag, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn listed(pages: Vec<serde_json::Value>) -> (Result<Vec<String>>, Vec<String>) {
+        let asked = Mutex::new(Vec::new());
+        let pages = Mutex::new(pages.into_iter());
+        let result = list_all_pages(|params| {
+            let cursor = params.map_or("first".to_string(), |p| p["cursor"].to_string());
+            asked.lock().unwrap().push(cursor);
+            let page = pages.lock().unwrap().next();
+            async move { page.context("connection lost") }
+        })
+        .await
+        .map(|all| all.tools.into_iter().map(|tool| tool.name).collect());
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        (result, asked)
+    }
+
+    #[tokio::test]
+    async fn every_page_of_tools_is_listed() {
+        let (tools, asked) = listed(vec![
+            json!({"tools":[{"name":"a"}],"nextCursor":"p2"}),
+            json!({"tools":[{"name":"b"}],"nextCursor":"p3"}),
+            json!({"tools":[{"name":"c"}]}),
+        ])
+        .await;
+        assert_eq!(tools.unwrap(), ["a", "b", "c"]);
+        assert_eq!(asked, ["first", "\"p2\"", "\"p3\""]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_cursors_is_listed_once() {
+        let page = json!({"tools":[{"name":"a"}],"nextCursor":"same"});
+        let (tools, asked) = listed(vec![page.clone(), page.clone(), page]).await;
+        assert_eq!(tools.unwrap(), ["a"]);
+        assert_eq!(asked.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_is_not_a_complete_listing() {
+        let (tools, _) = listed(vec![json!({"tools":[{"name":"a"}],"nextCursor":"p2"})]).await;
+        assert!(tools.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_its_own_progress_extends_a_tool_call_and_only_so_far() {
+        let second = Duration::from_secs(1);
+        let progress = |token| json!({"method":"notifications/progress","params":{"progressToken":token,"progress":1}});
+        let run = |method: &'static str, token: u64| async move {
+            let deadline = RequestDeadline::new(method, 7, 30 * second);
+            let start = Instant::now();
+            let reporting = async {
+                loop {
+                    tokio::time::sleep(20 * second).await;
+                    deadline.observe(&progress(token));
+                }
+            };
+            assert!(deadline.within::<()>(reporting).await.is_err());
+            start.elapsed()
+        };
+        assert_eq!(run("tools/call", 7).await, MAX_PROGRESS_WAIT);
+        assert_eq!(run("tools/call", 8).await, 30 * second);
+        assert_eq!(run("tools/list", 7).await, 30 * second);
+    }
+
+    #[test]
+    fn a_servers_own_output_can_be_left_out_of_an_error() {
+        let error = with_server_output("exited", "private path");
+        assert!(error.contains("private path"));
+        assert_eq!(without_server_output(&error), "exited");
+        assert_eq!(without_server_output("plain"), "plain");
     }
 }

@@ -11,7 +11,9 @@ use futures::StreamExt;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use super::client::{McpClient, ToolRequestGuard, CANCELLED_TOOL_REQUEST};
+use super::client::{
+    list_all_pages, McpClient, RequestDeadline, ToolRequestGuard, CANCELLED_TOOL_REQUEST,
+};
 use super::config::McpHttpAuthConfig;
 use super::oauth::{refresh_mcp_oauth_token, token_is_expired, McpTokenStore};
 use super::types::{
@@ -37,6 +39,43 @@ const MCP_HTTP_ACCEPT: &str = "application/json, text/event-stream";
 /// enforces it rejects unlabelled requests with HTTP 400.
 const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
 
+/// The server no longer knows the session a request named (HTTP 404), so it did
+/// not act on that request.
+#[derive(Debug)]
+struct SessionExpired(String);
+
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP session expired (HTTP 404)")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
+/// Puts the expired session back when its replacement was not completed — refused,
+/// or its caller stopped — so the next request is refused in turn and starts the
+/// handshake again, rather than using a session that was never agreed on.
+struct UnfinishedHandshake<'a> {
+    client: &'a HttpClient,
+    /// What the status was, until the handshake sets its own.
+    status: Option<ServerStatus>,
+    session: Option<String>,
+}
+
+impl Drop for UnfinishedHandshake<'_> {
+    fn drop(&mut self) {
+        if let (Some(before), Ok(mut status)) = (self.status.take(), self.client.status.try_lock())
+        {
+            *status = before;
+        }
+        if let (Some(expired), Ok(mut session)) =
+            (self.session.take(), self.client.session_id.try_lock())
+        {
+            *session = Some(expired);
+        }
+    }
+}
+
 /// HTTP-based MCP client.
 pub struct HttpClient {
     server_name: String,
@@ -55,6 +94,12 @@ pub struct HttpClient {
     /// `Mcp-Session-Id` on the `initialize` response and REJECT later requests that
     /// don't echo it; we capture it from every response and replay it on every request.
     session_id: Arc<Mutex<Option<String>>>,
+    /// One caller at a time replaces an expired session; the others then find it
+    /// replaced.
+    renew_lock: Mutex<()>,
+    /// Held while the OAuth token is read and, if it expired, refreshed: a refresh
+    /// token may be good for one use only.
+    token_lock: Arc<Mutex<()>>,
     /// Protocol revision the server agreed to in its `initialize` result — the value
     /// every later request must echo in `MCP-Protocol-Version`. `None` until the
     /// handshake completes, which is exactly when the spec says not to send the header.
@@ -110,6 +155,8 @@ impl HttpClient {
             shutdown_lock: Mutex::new(()),
             client,
             session_id: Arc::new(Mutex::new(None)),
+            renew_lock: Mutex::new(()),
+            token_lock: Arc::new(Mutex::new(())),
             negotiated_version: Arc::new(Mutex::new(None)),
             token_store,
         }
@@ -184,8 +231,77 @@ impl HttpClient {
         tokio::select! {
             biased;
             _ = self.closing.cancelled() => bail!("MCP transport is shut down"),
-            result = self.send_open_request(method, params) => result,
+            result = self.send_in_live_session(method, params) => result,
         }
+    }
+
+    /// Send a request, starting a new session first when the server has dropped
+    /// ours. It refused that request without acting on it, so sending it again
+    /// repeats nothing. Once only: a new session refused too is the answer.
+    async fn send_in_live_session(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let error = match self.send_open_request(method, params.clone()).await {
+            Err(error) => error,
+            done => return done,
+        };
+        let Some(SessionExpired(expired)) = error.downcast_ref::<SessionExpired>() else {
+            return Err(error);
+        };
+        {
+            let _renew = self.renew_lock.lock().await;
+            if self.session_id().await.as_deref() == Some(expired) {
+                self.negotiate().await.map_err(|error| {
+                    error.context("MCP session expired and a new one could not be started")
+                })?;
+            }
+        }
+        self.send_open_request(method, params).await
+    }
+
+    /// The `initialize` handshake, for a new client or an expired session.
+    async fn negotiate(&self) -> Result<InitializeResult> {
+        let mut unfinished = UnfinishedHandshake {
+            client: self,
+            status: Some(self.status.lock().await.clone()),
+            session: self.session_id().await,
+        };
+        *self.status.lock().await = ServerStatus::Connecting;
+        let negotiated = self.handshake().await;
+        *self.status.lock().await = match &negotiated {
+            Ok(_) => ServerStatus::Connected,
+            Err(error) => ServerStatus::Failed(format!("{error:#}")),
+        };
+        if negotiated.is_ok() {
+            unfinished.session = None;
+        }
+        unfinished.status = None;
+        negotiated
+    }
+
+    async fn handshake(&self) -> Result<InitializeResult> {
+        let result = self
+            .send_open_request("initialize", Some(initialize_params()))
+            .await?;
+        let init_result: InitializeResult =
+            serde_json::from_value(result).context("Failed to parse initialize result")?;
+        super::requirements::check(
+            &self.required_experimental_capabilities,
+            &init_result.capabilities,
+        )?;
+
+        // Record what the server actually agreed to speak. Every request from here on
+        // must label itself with THIS value (not what we asked for) — an older server
+        // negotiates itself down and would reject its own revision being misreported.
+        if !init_result.protocol_version.is_empty() {
+            *self.negotiated_version.lock().await = Some(init_result.protocol_version.clone());
+        }
+
+        // Send initialized notification (MCP spec requirement — fire and forget)
+        let _ = self.send_notification("notifications/initialized").await;
+        Ok(init_result)
     }
 
     async fn send_open_request(
@@ -213,12 +329,20 @@ impl HttpClient {
             "method".to_string(),
             serde_json::Value::String(method.to_string()),
         );
-        if let Some(p) = params {
+        let deadline = RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms));
+        if let Some(mut p) = params {
+            deadline.request_progress(&mut p);
             request.insert("params".to_string(), p);
         }
         let request = serde_json::Value::Object(request);
 
-        let mut req = self.client.post(&self.url).json(&request);
+        // `deadline` ends the request; the client's own timer must not end one
+        // that is still reporting progress.
+        let mut req = self
+            .client
+            .post(&self.url)
+            .timeout(deadline.longest())
+            .json(&request);
 
         let user_has_accept = self
             .headers
@@ -238,7 +362,7 @@ impl HttpClient {
         }
 
         if !user_has_authorization {
-            if let Some(token) = self.load_oauth_token()? {
+            if let Some(token) = self.load_oauth_token().await? {
                 req = req.bearer_auth(token);
             }
         }
@@ -249,14 +373,22 @@ impl HttpClient {
             .headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("mcp-session-id"));
+        // `initialize` opens a session, so it never names an old one.
+        let session = match method {
+            "initialize" => None,
+            _ if user_has_session => None,
+            _ => self.session_id().await,
+        };
         if !user_has_session {
-            if let Some(sid) = self.session_id().await {
+            if let Some(sid) = &session {
                 req = req.header("Mcp-Session-Id", sid);
             }
         }
 
-        if let Some(version) = self.protocol_version_header().await {
-            req = req.header(MCP_PROTOCOL_VERSION_HEADER, version);
+        if method != "initialize" {
+            if let Some(version) = self.protocol_version_header().await {
+                req = req.header(MCP_PROTOCOL_VERSION_HEADER, version);
+            }
         }
 
         if self.abandoned_request.load(Ordering::SeqCst) != 0 {
@@ -264,23 +396,20 @@ impl HttpClient {
         }
         let guard =
             (method == "tools/call").then(|| ToolRequestGuard::new(self.abandoned_request.clone()));
-        let result = async {
+        let exchange = async {
             self.require_validated_session(method).await?;
             if let Some(guard) = &guard {
                 guard.dispatched(id);
             }
-            let timeout_duration = Duration::from_millis(self.timeout_ms);
-            let response = timeout(timeout_duration, req.send())
-                .await
-                .with_context(|| {
-                    format!(
-                        "HTTP request to MCP server {} timed out after {}ms",
-                        self.server_name, self.timeout_ms
-                    )
-                })?
-                .with_context(|| {
-                    format!("HTTP request to MCP server {} failed", self.server_name)
-                })?;
+            let response = req.send().await.with_context(|| {
+                format!("HTTP request to MCP server {} failed", self.server_name)
+            })?;
+
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                if let Some(session) = session {
+                    return Err(anyhow::Error::new(SessionExpired(session)));
+                }
+            }
 
             // Capture the session id the server may have handed out (e.g. on initialize).
             self.capture_session_id(response.headers()).await?;
@@ -319,18 +448,11 @@ impl HttpClient {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
 
-            let body = read_limited_response_text(response, &self.server_name).await?;
-
             let result: super::types::JsonRpcResponse =
                 if content_type.contains("text/event-stream") {
-                    parse_sse_jsonrpc(&body, id).with_context(|| {
-                        format!(
-                            "Failed to parse MCP SSE response from {} (first 200 bytes: {:?})",
-                            self.server_name,
-                            body.chars().take(200).collect::<String>()
-                        )
-                    })?
+                    read_sse_jsonrpc(response, &self.server_name, id, &deadline).await?
                 } else {
+                    let body = read_limited_response_text(response, &self.server_name).await?;
                     serde_json::from_str(&body).with_context(|| {
                         format!(
                             "Failed to parse MCP HTTP response from {} (content-type={:?}, \
@@ -349,32 +471,52 @@ impl HttpClient {
             result
                 .result
                 .ok_or_else(|| anyhow::anyhow!("MCP response missing result"))
-        }
-        .await;
+        };
+        let result = deadline
+            .within(exchange)
+            .await
+            .with_context(|| {
+                format!(
+                    "HTTP request to MCP server {} timed out after {}ms",
+                    self.server_name, self.timeout_ms
+                )
+            })
+            .and_then(|result| result);
         if let Some(guard) = &guard {
             guard.disarm();
         }
         result
     }
 
-    fn load_oauth_token(&self) -> Result<Option<String>> {
+    /// The stored token, refreshed when it has expired. The store is a file and
+    /// the refresh a blocking request, so neither runs on an executor thread.
+    async fn load_oauth_token(&self) -> Result<Option<String>> {
         let Some(McpHttpAuthConfig::OAuth(_)) = &self.auth else {
             return Ok(None);
         };
-        let Some(token) = self.token_store.load_token(&self.server_name)? else {
-            return Ok(None);
-        };
-        if token_is_expired(&token) {
-            let refreshed = refresh_mcp_oauth_token(&self.server_name, &token, &self.token_store)
+        // The guard goes with the work: a caller that is dropped leaves a refresh
+        // running, and the next one must not start a second on the same token.
+        let guard = self.token_lock.clone().lock_owned().await;
+        let store = self.token_store.clone();
+        let server = self.server_name.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let Some(token) = store.load_token(&server)? else {
+                return Ok(None);
+            };
+            if !token_is_expired(&token) {
+                return Ok(Some(token.access_token));
+            }
+            refresh_mcp_oauth_token(&server, &token, &store)
+                .map(|refreshed| Some(refreshed.access_token))
                 .with_context(|| {
-                format!(
-                    "MCP server {} OAuth token is expired; run `atomcode mcp login {}`",
-                    self.server_name, self.server_name
-                )
-            })?;
-            return Ok(Some(refreshed.access_token));
-        }
-        Ok(Some(token.access_token))
+                    format!(
+                        "MCP server {server} OAuth token is expired; run `atomcode mcp login {server}`"
+                    )
+                })
+        })
+        .await
+        .context("MCP OAuth token task failed")?
     }
 
     /// Send a JSON-RPC notification (no `id` field, no response expected).
@@ -404,7 +546,7 @@ impl HttpClient {
         }
 
         if !user_has_authorization {
-            if let Some(token) = self.load_oauth_token()? {
+            if let Some(token) = self.load_oauth_token().await? {
                 req = req.bearer_auth(token);
             }
         }
@@ -559,44 +701,30 @@ async fn delete_http_session(
 impl McpClient for HttpClient {
     async fn initialize(&mut self) -> Result<InitializeResult> {
         super::requirements::validate(&self.required_experimental_capabilities)?;
-        let mut status = self.status.lock().await;
-        *status = ServerStatus::Connecting;
-        drop(status);
-
-        let result = self
-            .send_request("initialize", Some(initialize_params()))
-            .await?;
-
-        let init_result: InitializeResult =
-            serde_json::from_value(result).context("Failed to parse initialize result")?;
-
-        if let Err(error) = super::requirements::check(
-            &self.required_experimental_capabilities,
-            &init_result.capabilities,
-        ) {
-            *self.status.lock().await = ServerStatus::Failed(error.to_string());
-            return Err(error);
+        tokio::select! {
+            biased;
+            _ = self.closing.cancelled() => bail!("MCP transport is shut down"),
+            result = self.negotiate() => result,
         }
-
-        // Record what the server actually agreed to speak. Every request from here on
-        // must label itself with THIS value (not what we asked for) — an older server
-        // negotiates itself down and would reject its own revision being misreported.
-        if !init_result.protocol_version.is_empty() {
-            *self.negotiated_version.lock().await = Some(init_result.protocol_version.clone());
-        }
-
-        // Send initialized notification (MCP spec requirement — fire and forget)
-        let _ = self.send_notification("notifications/initialized").await;
-
-        let mut status = self.status.lock().await;
-        *status = ServerStatus::Connected;
-
-        Ok(init_result)
     }
 
     async fn list_tools(&self) -> Result<ListToolsResult> {
-        let result = self.send_request("tools/list", None).await?;
-        serde_json::from_value(result).context("Failed to parse tools/list result")
+        list_all_pages(|params| self.send_request("tools/list", params)).await
+    }
+
+    /// Each HTTP request has its own connection, so nothing is left to retire:
+    /// a late reply to the abandoned call has no one to reach. The session is
+    /// kept, with whatever the server holds in it.
+    async fn finish_turn(&self) -> Result<()> {
+        let abandoned = self.abandoned_request.load(Ordering::SeqCst);
+        // Only the call seen here: one abandoned since is another turn's to settle.
+        let _ = self.abandoned_request.compare_exchange(
+            abandoned,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        Ok(())
     }
 
     async fn call_tool(
@@ -671,49 +799,123 @@ impl McpClient for HttpClient {
 /// matches what a streaming client should do, and avoids a noisy
 /// error when servers emit informational events alongside the actual
 /// response.
+#[cfg(test)]
 fn parse_sse_jsonrpc(body: &str, request_id: u64) -> Result<super::types::JsonRpcResponse> {
-    let mut current = String::new();
-    let try_match = |buf: &str| -> Option<super::types::JsonRpcResponse> {
-        if buf.is_empty() {
-            return None;
-        }
-        let val: serde_json::Value = serde_json::from_str(buf).ok()?;
-        let id_match = val
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .is_some_and(|id| id == request_id);
-        if !id_match {
-            return None;
-        }
-        serde_json::from_value(val).ok()
-    };
+    let deadline = RequestDeadline::new("tools/call", request_id, Duration::from_secs(1));
+    let mut frames = SseFrames::new(request_id, &deadline);
+    match frames.push(body.as_bytes()) {
+        Some(response) => Ok(response),
+        None => frames.finish(),
+    }
+}
 
-    for line in body.lines() {
-        if line.is_empty() {
-            if let Some(resp) = try_match(&current) {
-                return Ok(resp);
-            }
-            current.clear();
-            continue;
+/// The frames of one event stream, taken as the bytes arrive.
+struct SseFrames<'a> {
+    request_id: u64,
+    deadline: &'a RequestDeadline,
+    /// Bytes of a line whose end has not arrived.
+    line: Vec<u8>,
+    /// The `data:` of the frame being read.
+    data: String,
+}
+
+impl<'a> SseFrames<'a> {
+    fn new(request_id: u64, deadline: &'a RequestDeadline) -> Self {
+        Self {
+            request_id,
+            deadline,
+            line: Vec::new(),
+            data: String::new(),
         }
-        if let Some(rest) = line.strip_prefix("data:") {
-            // Per SSE spec a single leading space after `data:` is stripped.
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            if !current.is_empty() {
-                current.push('\n');
+    }
+
+    /// Take the next bytes; the response, once its frame is complete.
+    fn push(&mut self, bytes: &[u8]) -> Option<super::types::JsonRpcResponse> {
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                if let Some(response) = self.end_line() {
+                    return Some(response);
+                }
             }
-            current.push_str(rest);
+        }
+        None
+    }
+
+    /// The stream ended; its last frame may lack the closing blank line.
+    fn finish(mut self) -> Result<super::types::JsonRpcResponse> {
+        self.end_line().or_else(|| self.end_frame()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "event-stream contained no JSON-RPC response matching id {}",
+                self.request_id
+            )
+        })
+    }
+
+    fn end_line(&mut self) -> Option<super::types::JsonRpcResponse> {
+        let bytes = std::mem::take(&mut self.line);
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return self.end_frame();
         }
         // event:, id:, retry:, and `:`-comments are deliberately ignored.
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            // Per SSE spec a single leading space after `data:` is stripped.
+            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+        None
     }
-    // Last frame may not be terminated by a blank line.
-    if let Some(resp) = try_match(&current) {
-        return Ok(resp);
+
+    fn end_frame(&mut self) -> Option<super::types::JsonRpcResponse> {
+        let message: serde_json::Value =
+            serde_json::from_str(&std::mem::take(&mut self.data)).ok()?;
+        self.deadline.observe(&message);
+        if message.get("id").and_then(|id| id.as_u64()) != Some(self.request_id) {
+            return None;
+        }
+        serde_json::from_value(message).ok()
     }
-    bail!(
-        "event-stream contained no JSON-RPC response matching id {}",
-        request_id
-    )
+}
+
+/// Read an event stream up to the response to `request_id`, and no further: a
+/// server may keep the stream open after answering.
+async fn read_sse_jsonrpc(
+    response: reqwest::Response,
+    server_name: &str,
+    request_id: u64,
+    deadline: &RequestDeadline,
+) -> Result<super::types::JsonRpcResponse> {
+    let mut frames = SseFrames::new(request_id, deadline);
+    let mut received = 0usize;
+    // For the error only: what a stream without our answer began with.
+    let mut head = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.with_context(|| format!("Failed to read MCP HTTP body from {server_name}"))?;
+        received = received.saturating_add(chunk.len());
+        if received > MAX_MCP_RESPONSE_BYTES {
+            bail!(
+                "MCP server {server_name} response body exceeds limit: received more than \
+                 {MAX_MCP_RESPONSE_BYTES} bytes"
+            );
+        }
+        head.extend(chunk.iter().take(200usize.saturating_sub(head.len())));
+        if let Some(response) = frames.push(&chunk) {
+            return Ok(response);
+        }
+    }
+    frames.finish().with_context(|| {
+        format!(
+            "Failed to parse MCP SSE response from {server_name} (first 200 bytes: {:?})",
+            String::from_utf8_lossy(&head)
+        )
+    })
 }
 
 #[cfg(test)]

@@ -198,7 +198,7 @@ impl Tool for McpToolAdapter {
             biased;
             _ = ctx.cancel.cancelled() => {
                 return ToolResult {
-                    content: "MCP tool cancelled; an already dispatched operation may have taken effect. Its result is unverified; do not replay it. Reconnect and re-observe if the connection reports an unknown result.".into(),
+                    content: "MCP tool cancelled; an already dispatched operation may have taken effect. Its result is unverified; do not replay it. The server reconnects by itself when this turn ends; re-observe the actual state before acting on it again.".into(),
                     is_error: true,
                     ..ToolResult::default()
                 };

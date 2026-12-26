@@ -757,9 +757,22 @@ fn make_name(base: &str, namespace: Option<&str>) -> String {
     }
 }
 
+/// The text of a skill file, without the byte order mark some Windows editors put
+/// in front, which would hide the frontmatter's opening `---`.
+pub(super) fn read_skill_text(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        "the file is not saved as UTF-8 (it may be GBK or UTF-16); re-save it as UTF-8".to_string()
+    })?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
 /// Parse a flat `name.md` skill (name = file stem unless overridden in frontmatter).
 pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, ParseError> {
-    let content = std::fs::read_to_string(path).map_err(|e| ParseError::new(e.to_string()))?;
+    let content = read_skill_text(path).map_err(ParseError::new)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -799,7 +812,7 @@ pub(crate) fn parse_skill_dir(
     skill_md: &Path,
     namespace: Option<&str>,
 ) -> Result<Parsed, ParseError> {
-    let content = std::fs::read_to_string(skill_md).map_err(|e| ParseError::new(e.to_string()))?;
+    let content = read_skill_text(skill_md).map_err(ParseError::new)?;
     let dir_name = skill_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1095,6 +1108,28 @@ mod tests {
             content_hash: String::new(),
             authority: SkillAuthority::granted(),
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        std::fs::write(
+            &file,
+            "\u{feff}---\nname: marked\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        let skill = parse_skill_dir(dir.path(), &file, None).unwrap().skill;
+        assert_eq!((&*skill.name, &*skill.description), ("marked", "d"));
+    }
+
+    #[test]
+    fn a_file_in_another_encoding_is_reported_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        std::fs::write(&file, b"---\ndescription: \xc4\xe3\xba\xc3\n---\nbody").unwrap();
+        let error = parse_skill_dir(dir.path(), &file, None).unwrap_err();
+        assert!(error.message.contains("re-save it as UTF-8"), "{error}");
     }
 
     #[test]

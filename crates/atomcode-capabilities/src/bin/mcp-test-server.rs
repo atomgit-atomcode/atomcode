@@ -6,6 +6,10 @@ fn main() -> io::Result<()> {
         let mut counter = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(counter, "spawn")?;
     }
+    if let Ok(key) = std::env::var("MCP_TEST_FAIL_TO_START_WITH_KEY") {
+        eprintln!("Cannot find module 'x' (key {key})");
+        std::process::exit(3);
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -138,6 +142,16 @@ fn main() -> io::Result<()> {
                     .and_then(|arguments| arguments.get("message"))
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
+                if let Ok(reports) = std::env::var("MCP_TEST_PROGRESS_REPORTS") {
+                    let token = &request["params"]["_meta"]["progressToken"];
+                    for progress in 0..reports.parse::<u64>().map_err(io::Error::other)? {
+                        sleep_from_env("MCP_TEST_PROGRESS_DELAY_MS")?;
+                        write_frame(
+                            &mut writer,
+                            &serde_json::json!({"jsonrpc":"2.0", "method":"notifications/progress", "params":{"progressToken":token, "progress":progress}}),
+                        )?;
+                    }
+                }
                 sleep_from_env("MCP_TEST_TOOL_RESPONSE_DELAY_MS")?;
                 if let Some(path) = std::env::var_os("MCP_TEST_TOOL_RESPONSE_GATE") {
                     while !std::path::Path::new(&path).exists() {

@@ -279,7 +279,8 @@ atomcode</code></pre>
       <h2 id="当前限制">当前限制</h2>
       <ul>
         <li>仅支持 MCP 的 <strong>tools</strong> 能力;尚未实现 resources / prompts / OAuth / roots / elicitation</li>
-        <li>HTTP server 无指数退避重连,stdio 子进程退出后不自动重启 — 需用 <code>/mcp reload</code> 手动重连</li>
+        <li>首次连接失败不会自动重试 — 需用 <code>/mcp reload</code> 手动重连。已连接的 server 会自动恢复:stdio 子进程退出后,下次请求时重启;HTTP 会话过期时自动新建;取消一次调用后,本轮结束时自动重连。结果未知的工具调用不会重发</li>
+        <li>工具调用超过 <code>timeout_ms</code>(默认 30 秒)即按超时处理;server 持续上报进度时会顺延,最长 10 分钟</li>
         <li><code>tools/list</code> 的 <code>list_changed</code> 通知不触发动态刷新</li>
         <li>工具结果只取 <strong>text</strong> 类型 content 块,image / resource 块当前忽略</li>
         <li><code>[A] Always</code> 仅当前会话生效,不写入任何配置文件</li>

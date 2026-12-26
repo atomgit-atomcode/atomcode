@@ -190,7 +190,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
     } in failed
     {
         if failure == LoadFailure::Rejected {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(content) = super::skill::read_skill_text(&path) {
                 check_frontmatter_shape(&path, &content, &mut report);
             }
         }
@@ -228,7 +228,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
     }
 
     for asset in discovered {
-        let content = match std::fs::read_to_string(&asset.path) {
+        let content = match super::skill::read_skill_text(&asset.path) {
             Ok(content) => content,
             Err(error) => {
                 report.push(SkillCheckFinding {
@@ -236,7 +236,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
                     line: None,
                     severity: CheckSeverity::Error,
                     code: "parse",
-                    message: error.to_string(),
+                    message: error,
                 });
                 continue;
             }

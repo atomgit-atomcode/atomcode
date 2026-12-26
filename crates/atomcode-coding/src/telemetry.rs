@@ -836,6 +836,8 @@ impl McpTelemetry {
                 detail["tool_count"] = serde_json::json!(0);
             }
             Some(error) => {
+                // What the server itself printed stays on this machine.
+                let error = atomcode_capabilities::mcp::without_server_output(error);
                 detail["message"] =
                     serde_json::json!(safe_message(error, self.working_dir.as_path()));
             }
@@ -845,7 +847,9 @@ impl McpTelemetry {
             transport,
             success: error.is_none(),
             duration_ms: Some(attempt.duration_ms as u32),
-            error_kind: error.map(|error| classify_mcp_error(error)),
+            error_kind: error.map(|error| {
+                classify_mcp_error(atomcode_capabilities::mcp::without_server_output(error))
+            }),
             error_data: Some(detail.to_string()),
         });
     }
@@ -881,6 +885,28 @@ mod tests {
 
     use super::*;
     use atomcode_kernel::message::MessageMeta;
+
+    #[tokio::test]
+    async fn what_an_mcp_server_printed_is_not_reported() {
+        use atomcode_capabilities::mcp::{
+            ConnectAttempt, McpConfigSource, McpConnectEvent, McpTransportKind,
+        };
+        let (tel, captured) = Telemetry::in_memory("test".into());
+        McpTelemetry::new(tel, std::env::temp_dir()).report(&McpConnectEvent::Failed {
+            name: "s".into(),
+            error: "MCP server exited while starting; server error output: private text".into(),
+            attempt: Some(ConnectAttempt {
+                transport: McpTransportKind::Stdio,
+                source: McpConfigSource::User,
+                duration_ms: 1,
+            }),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let records = captured.lock().await;
+        let sent = format!("{:?}", records[0].event);
+        assert!(sent.contains("exited while starting"), "{sent}");
+        assert!(!sent.contains("private text"), "{sent}");
+    }
 
     #[tokio::test]
     async fn emits_one_llm_chat_per_response_with_attribution() {

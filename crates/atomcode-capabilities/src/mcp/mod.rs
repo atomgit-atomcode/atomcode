@@ -50,7 +50,7 @@ mod util;
 /// What a host implements to keep the user-level config or the OAuth tokens itself
 /// ([`McpStorage::with_user_config`], [`McpStorage::with_tokens`]).
 pub use atomcode_config::{DocumentResult, DocumentStore};
-pub use client::{McpClient, McpToolInfo};
+pub use client::{without_server_output, McpClient, McpToolInfo};
 pub use config::{
     add_auto_approved_tool_to_text, config_path_for_source, load_mcp_config,
     load_mcp_config_including_disabled, merge_http_mcp_server_into_json_file,

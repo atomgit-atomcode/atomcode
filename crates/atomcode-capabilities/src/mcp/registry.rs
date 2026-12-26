@@ -1782,7 +1782,10 @@ mod tests {
             anyhow::bail!("unused")
         }
         async fn list_tools(&self) -> Result<super::super::types::ListToolsResult> {
-            Ok(super::super::types::ListToolsResult { tools: vec![] })
+            Ok(super::super::types::ListToolsResult {
+                tools: vec![],
+                next_cursor: None,
+            })
         }
         async fn call_tool(
             &self,
@@ -2194,7 +2197,10 @@ mod tests {
 
         async fn list_tools(&self) -> Result<super::super::types::ListToolsResult> {
             self.barrier.wait().await;
-            Ok(super::super::types::ListToolsResult { tools: Vec::new() })
+            Ok(super::super::types::ListToolsResult {
+                tools: Vec::new(),
+                next_cursor: None,
+            })
         }
 
         async fn call_tool(
