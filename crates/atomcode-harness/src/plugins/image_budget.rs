@@ -43,8 +43,8 @@
 //! bound a configured one and give up on a refusal — but the person meeting
 //! this limit is the one who did not know to configure it.
 //!
-//! All of it is judged where the request is sent ([`finalize`], called by the
-//! agent loop on a copy of the final messages), not here: a row nearer the
+//! All of it is judged where the request is sent ([`copy_for_send`], called by the
+//! agent loop on the final messages), not here: a row nearer the
 //! provider may rebuild the request from the log — compaction does — and would
 //! bring every left-out picture back. This row only sets the limits for each
 //! attempt and reads back what was sent. Like the budget, only the request
@@ -98,6 +98,10 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
         .iter()
         .flat_map(|m| m.images.iter().map(|image| image.data.len()))
         .collect();
+    drop_oldest(messages, byte_cut(&sizes, budget), IMAGE_LEFT_OUT)
+}
+
+fn byte_cut(sizes: &[usize], budget: usize) -> usize {
     let total: usize = sizes.iter().sum();
     if total <= budget {
         return 0;
@@ -105,7 +109,7 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
     // The fewest oldest that have to go for the rest to fit…
     let mut over = total - budget;
     let mut fewest: usize = 0;
-    for size in &sizes {
+    for size in sizes {
         if over == 0 {
             break;
         }
@@ -113,24 +117,7 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
         fewest += 1;
     }
     // …rounded up to a whole step, so the cut stays put while pictures arrive.
-    let left_out = fewest.div_ceil(STEP).saturating_mul(STEP).min(sizes.len());
-
-    let mut to_drop = left_out;
-    let mut notes = Vec::new();
-    for (index, message) in messages.iter_mut().enumerate() {
-        if to_drop == 0 {
-            break;
-        }
-        if message.images.is_empty() {
-            continue;
-        }
-        let dropped = to_drop.min(message.images.len());
-        message.images.drain(..dropped);
-        to_drop -= dropped;
-        notes.push((index, counted(IMAGE_LEFT_OUT, dropped)));
-    }
-    say(messages, notes);
-    left_out
+    fewest.div_ceil(STEP).saturating_mul(STEP).min(sizes.len())
 }
 
 /// Leave the oldest images out of `messages` until at most `max` are left,
@@ -142,11 +129,18 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
 /// picture is always kept.
 pub fn keep_newest(messages: &mut Vec<Message>, max: usize) -> usize {
     let total: usize = messages.iter().map(|m| m.images.len()).sum();
+    drop_oldest(messages, count_cut(total, max), IMAGE_OVER_COUNT)
+}
+
+fn count_cut(total: usize, max: usize) -> usize {
     if total <= max {
         return 0;
     }
     let step = STEP.min(max).max(1);
-    let left_out = (total - max).div_ceil(step).saturating_mul(step).min(total);
+    (total - max).div_ceil(step).saturating_mul(step).min(total)
+}
+
+fn drop_oldest(messages: &mut Vec<Message>, left_out: usize, note: &str) -> usize {
     let mut to_drop = left_out;
     let mut notes = Vec::new();
     for (index, message) in messages.iter_mut().enumerate() {
@@ -159,7 +153,7 @@ pub fn keep_newest(messages: &mut Vec<Message>, max: usize) -> usize {
         let dropped = to_drop.min(message.images.len());
         message.images.drain(..dropped);
         to_drop -= dropped;
-        notes.push((index, counted(IMAGE_OVER_COUNT, dropped)));
+        notes.push((index, counted(note, dropped)));
     }
     say(messages, notes);
     left_out
@@ -366,93 +360,126 @@ fn leave_out(
     say(messages, notes);
 }
 
-/// What a picture really is — its media type, or `None` when it does not
-/// decode — by [`fingerprint`]. Pure data about bytes, so one table serves
-/// every agent and model; each picture is decoded once.
-fn decoded() -> &'static Mutex<HashMap<u64, Option<&'static str>>> {
-    static DECODED: OnceLock<Mutex<HashMap<u64, Option<&'static str>>>> = OnceLock::new();
-    DECODED.get_or_init(Default::default)
+// Only verdicts, never image data. A direct-mapped cache has a hard size
+// limit and collisions between slots merely cause a fresh decode.
+const CACHE_SLOTS: usize = 1024;
+type Verdict = Option<&'static str>;
+type Slot = Option<(u64, Verdict)>;
+
+fn media_type(image: &ImageContent) -> Verdict {
+    static CACHE: OnceLock<Mutex<Vec<Slot>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(vec![None; CACHE_SLOTS]));
+    let key = fingerprint(image);
+    let index = key as usize % CACHE_SLOTS;
+    let entry = cache.lock().unwrap_or_else(|e| e.into_inner())[index];
+    if let Some((known, verdict)) = entry {
+        if known == key {
+            return verdict;
+        }
+    }
+    let verdict = atomcode_capabilities::image_normalize::base64_image_media_type(&image.data);
+    cache.lock().unwrap_or_else(|e| e.into_inner())[index] = Some((key, verdict));
+    verdict
 }
 
-/// What each picture in `messages` really is, decoding the ones not seen
-/// before outside the lock, so one request is not held up behind another.
-fn media_types(messages: &[Message]) -> HashMap<u64, Option<&'static str>> {
-    let prints: Vec<(u64, &ImageContent)> = messages
-        .iter()
-        .flat_map(|m| &m.images)
-        .map(|image| (fingerprint(image), image))
-        .collect();
-    let mut verdicts = HashMap::new();
-    {
-        let known = decoded().lock().unwrap_or_else(|e| e.into_inner());
-        for (print, _) in &prints {
-            if let Some(verdict) = known.get(print) {
-                verdicts.insert(*print, *verdict);
+// Decide before copying payloads. Broken images consume neither byte nor count budget.
+struct ImagePlan {
+    types: Vec<Verdict>,
+    bytes_cut: usize,
+    count_cut: usize,
+}
+
+impl ImagePlan {
+    fn new(messages: &[Message], limits: &ImageLimits) -> Self {
+        let mut sizes = Vec::new();
+        let mut types = Vec::new();
+        if !limits.none {
+            for image in messages.iter().flat_map(|m| &m.images) {
+                let verdict = media_type(image);
+                if verdict.is_some() {
+                    sizes.push(image.data.len());
+                }
+                types.push(verdict);
             }
         }
-    }
-    let mut fresh = Vec::new();
-    for (print, image) in prints {
-        if let std::collections::hash_map::Entry::Vacant(slot) = verdicts.entry(print) {
-            let verdict =
-                atomcode_capabilities::image_normalize::base64_image_media_type(&image.data);
-            slot.insert(verdict);
-            fresh.push((print, verdict));
+        let bytes_cut = limits.max_bytes.map_or(0, |max| byte_cut(&sizes, max));
+        let count_cut = limits
+            .max_count
+            .map_or(0, |max| count_cut(sizes.len() - bytes_cut, max));
+        Self {
+            types,
+            bytes_cut,
+            count_cut,
         }
     }
-    if !fresh.is_empty() {
-        decoded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(fresh);
-    }
-    verdicts
-}
 
-/// Make `messages` — a copy of what is about to be sent — fit `limits`: no
-/// picture that does not decode (each kept one named by its bytes), then the
-/// budget, or no pictures at all when the provider refused them. Records in
-/// `limits` what is left to send.
-///
-/// The broken ones go first, so they take no room a good one could have had.
-pub fn finalize(messages: &mut Vec<Message>, limits: &mut ImageLimits) {
-    if messages.iter().all(|m| m.images.is_empty()) {
-        limits.sent = 0;
-        limits.sent_bytes = 0;
-        return;
-    }
-    if limits.none {
-        leave_out(messages, IMAGE_WITHHELD, |_| false);
-    } else {
-        let verdicts = media_types(messages);
-        let mut broken = 0;
-        leave_out(messages, IMAGE_REFUSED, |image| {
-            match verdicts.get(&fingerprint(image)).copied().flatten() {
-                Some(media_type) => {
-                    if image.media_type != media_type {
-                        image.media_type = media_type.to_string();
+    fn apply(self, messages: &mut Vec<Message>, limits: &mut ImageLimits) {
+        if limits.none {
+            leave_out(messages, IMAGE_WITHHELD, |_| false);
+        } else if !self.types.is_empty() {
+            let mut types = self.types.into_iter();
+            let mut broken = 0;
+            leave_out(messages, IMAGE_REFUSED, |image| {
+                if let Some(mime) = types.next().expect("one verdict per image") {
+                    if image.media_type != mime {
+                        image.media_type = mime.into();
                     }
                     true
-                }
-                None => {
+                } else {
                     broken += 1;
                     false
                 }
+            });
+            if broken > 0 {
+                tracing::warn!(broken, "images that do not decode left out of the request");
             }
-        });
-        if broken > 0 {
-            tracing::warn!(broken, "images that do not decode left out of the request");
+            drop_oldest(messages, self.bytes_cut, IMAGE_LEFT_OUT);
+            drop_oldest(messages, self.count_cut, IMAGE_OVER_COUNT);
         }
-        if let Some(budget) = limits.max_bytes {
-            keep_within(messages, budget);
-        }
-        if let Some(max) = limits.max_count {
-            keep_newest(messages, max);
-        }
+        let sent = messages.iter().flat_map(|m| &m.images);
+        limits.sent = sent.clone().count();
+        limits.sent_bytes = sent.map(|image| image.data.len()).sum();
     }
-    let sent = messages.iter().flat_map(|m| &m.images);
-    limits.sent = sent.clone().count();
-    limits.sent_bytes = sent.map(|image| image.data.len()).sum();
+}
+
+/// Apply the provider limits to an already owned request.
+pub fn finalize(messages: &mut Vec<Message>, limits: &mut ImageLimits) {
+    ImagePlan::new(messages, limits).apply(messages, limits);
+}
+
+/// Preserve the retry input. Only copy bytes for images the provider will see.
+/// Empty slots preserve positions for the same omission notes as `finalize`.
+pub(super) fn copy_for_send(messages: &mut [Message], limits: &mut ImageLimits) -> Vec<Message> {
+    let plan = ImagePlan::new(messages, limits);
+    let mut types = plan.types.iter();
+    let mut skip = plan.bytes_cut + plan.count_cut;
+    let mut sent = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.images.is_empty() {
+            sent.push(message.clone());
+            continue;
+        }
+        let images = std::mem::take(&mut message.images);
+        let mut copy = message.clone();
+        message.images = images;
+        for image in &message.images {
+            let valid = !limits.none && types.next().expect("one verdict per image").is_some();
+            if valid && skip == 0 {
+                copy.images.push(image.clone());
+            } else {
+                if valid {
+                    skip -= 1;
+                }
+                copy.images.push(ImageContent {
+                    media_type: String::new(),
+                    data: String::new(),
+                });
+            }
+        }
+        sent.push(copy);
+    }
+    plan.apply(&mut sent, limits);
+    sent
 }
 
 struct ImageBudget {
@@ -610,6 +637,30 @@ mod tests {
 
     fn carrying(text: &str, images: Vec<ImageContent>) -> Message {
         Message::user_with_images(text, images)
+    }
+
+    #[test]
+    fn sending_only_survivors_preserves_retry_input_and_omission_notes() {
+        let original = vec![
+            carrying("first", vec![picture(50), decodable(96)]),
+            carrying("next", (1..=7).map(|i| decodable(96 + i * 4)).collect()),
+        ];
+        for none in [true, false] {
+            let mut limits = ImageLimits {
+                none,
+                max_bytes: Some(750),
+                max_count: Some(1),
+                ..Default::default()
+            };
+            let mut expected = original.clone();
+            finalize(&mut expected, &mut limits);
+            let mut input = original.clone();
+            let sent = copy_for_send(&mut input, &mut limits);
+            assert_eq!(input, original);
+            assert_eq!(sent, expected);
+            assert_eq!(limits.sent, usize::from(!none));
+            assert_eq!(limits.sent_bytes, if none { 0 } else { 124 });
+        }
     }
 
     #[test]

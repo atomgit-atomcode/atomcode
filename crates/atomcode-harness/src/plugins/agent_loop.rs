@@ -182,8 +182,7 @@ impl PluginAgentLoop {
                 let session = session.clone();
                 // Pictures are judged here, on exactly what is sent: a row may
                 // have rebuilt the request from the log since `image-budget` ran.
-                let mut messages = req.messages.clone();
-                super::image_budget::finalize(&mut messages, &mut req.images);
+                let messages = super::image_budget::copy_for_send(&mut req.messages, &mut req.images);
                 let tools = if text_only {
                     Vec::new()
                 } else {
