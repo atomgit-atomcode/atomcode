@@ -2105,12 +2105,10 @@ impl SessionSuggestion {
         let mut candidates: Vec<_> = SessionManager::scan_catalog(root)
             .entries
             .into_iter()
-            // A session nothing was ever said in has nothing to reference —
-            // and with no first prompt to name it, the row is a bare
-            // `session-<id>` (issue #1832). The same bar every list asks
-            // (`has_conversation`), including the log-held conversation the
-            // index never counted (#1851).
-            .filter(|entry| reference::available(entry) && entry.has_conversation())
+            // `reference::available` carries the `has_conversation` bar (issue
+            // #1832) so every front end's `@` candidate list asks the same
+            // question; reads still revalidate at submit.
+            .filter(reference::available)
             .map(|entry| Self {
                 entry,
                 preview: None,
