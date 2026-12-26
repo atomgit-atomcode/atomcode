@@ -1851,6 +1851,22 @@ pub enum Msg<'a> {
     CtxTokensSuffix,
 
     // ── /compact ──
+    /// The request waits on a summary being written.
+    CompactingHistory,
+    /// A request that did not fit was made smaller, and by what.
+    OverflowReduced {
+        what: &'a str,
+        action: &'a str,
+        before: u64,
+        after: u64,
+        step: u32,
+        max: u32,
+    },
+    OverflowWouldNotFit,
+    OverflowRefused,
+    OverflowToolOutputReduced,
+    OverflowPartialExcerpts,
+    OverflowSummaryDone,
     CompactSummaryFailed,
     CompactSummaryTimedOut,
     CompactSummaryContextExceeded,

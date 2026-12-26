@@ -200,6 +200,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overflow_notices_are_written_in_one_language() {
+        for (locale, chinese) in [(Locale::En, false), (Locale::ZhCn, true)] {
+            for what in [Msg::OverflowWouldNotFit, Msg::OverflowRefused] {
+                for action in [
+                    Msg::OverflowToolOutputReduced,
+                    Msg::OverflowPartialExcerpts,
+                    Msg::OverflowSummaryDone,
+                ] {
+                    let said = t_with(
+                        locale,
+                        Msg::OverflowReduced {
+                            what: &t_with(locale, what.clone()),
+                            action: &t_with(locale, action),
+                            before: 48_000,
+                            after: 30_000,
+                            step: 1,
+                            max: 3,
+                        },
+                    );
+                    assert!(said.contains("48000") && said.contains("1/3"), "{said}");
+                    let has_chinese = said.chars().any(|c| ('一'..='龥').contains(&c));
+                    assert_eq!(has_chinese, chinese, "{said}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn failed_summary_text_is_distinct_from_a_noop_and_from_tool_output_savings() {
         let _guard = crate::screen::test_lock();
         for locale in [Locale::En, Locale::ZhCn] {

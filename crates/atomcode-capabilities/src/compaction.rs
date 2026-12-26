@@ -277,6 +277,8 @@ pub struct OverflowCompaction {
     auto_token_limit: Option<u32>,
     history_limit: Option<u32>,
     replay_reasoning: bool,
+    /// Why a summary failed moments ago: none is requested while this is set.
+    held: Option<atomcode_kernel::message::CompactionDiagnostic>,
 }
 
 impl OverflowCompaction {
@@ -287,7 +289,20 @@ impl OverflowCompaction {
             auto_token_limit: None,
             history_limit: None,
             replay_reasoning: true,
+            held: None,
         }
+    }
+
+    /// The summarizer failed a moment ago, for this reason: answer as if it had
+    /// failed again, without asking it. Under pressure every request of a turn
+    /// comes back here, and each would wait for, and be billed for, the same
+    /// failure.
+    pub fn with_held_summary(
+        mut self,
+        reason: Option<atomcode_kernel::message::CompactionDiagnostic>,
+    ) -> Self {
+        self.held = reason;
+        self
     }
 
     /// Optional earlier auto-summary budget, independent of the physical model window.
@@ -311,6 +326,16 @@ impl OverflowCompaction {
             .map_or(recent_keep_budget(view.ctx_window), |limit| {
                 recent_keep_budget(view.ctx_window).min(limit as usize / 4)
             })
+    }
+
+    /// [`Self::recent_budget`] for the rungs that summarize. On a small window
+    /// the output reserve and the system prefix can leave the history less room
+    /// than a quarter of the window; keeping that much would leave nothing to
+    /// summarize and fail a turn a summary can save.
+    fn overflow_recent_budget(&self, view: &CompactionView<'_>) -> usize {
+        let recent = self.recent_budget(view);
+        self.history_limit
+            .map_or(recent, |limit| recent.min(limit as usize / 2))
     }
 
     fn auto_mark(&self, view: &CompactionView<'_>) -> u64 {
@@ -482,6 +507,8 @@ impl OverflowCompaction {
             error,
             SummaryError::Incomplete(
                 EmptyBody | Truncated | ReasoningTruncated | Oversized | NoFinish | ToolCall
+            ) | SummaryError::Held(
+                atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete
             )
         ) {
             return None;
@@ -679,7 +706,7 @@ impl OverflowCompaction {
                 // split, `active_turn_start` returns the turn start → noop on a one-turn
                 // overflow → the doomed request fires anyway.
                 let drain_to =
-                    recent_keep_boundary_splitting(msgs, self.recent_budget(view), floor);
+                    recent_keep_boundary_splitting(msgs, self.overflow_recent_budget(view), floor);
                 // Nothing to summarize: folding every result, unanswered ones
                 // included, is all that is left before the turn fails.
                 let last_resort = || CompactionPlan {
@@ -756,7 +783,7 @@ impl OverflowCompaction {
                             drain_from: 0,
                             drain_to: 0,
                             summary: None,
-                            resume_note: (!unsummarized.is_empty())
+                            resume_note: (!unsummarized.is_empty() && self.held.is_none())
                                 .then(|| error.note().to_owned()),
                             rewrites: unsummarized,
                         };
@@ -853,6 +880,9 @@ impl OverflowCompaction {
         let Some(provider) = self.summary_provider.as_ref() else {
             return Ok(None);
         };
+        if let Some(reason) = self.held {
+            return Err(SummaryError::Held(reason));
+        }
         summarize_span(provider.as_ref(), span, cache_prefix, focus, parent)
             .await
             .map(Some)
@@ -989,6 +1019,8 @@ pub enum SummaryError {
     Provider(ProviderError),
     Incomplete(IncompleteReason),
     InputTooLarge,
+    /// Not asked: it failed for this reason moments ago.
+    Held(atomcode_kernel::message::CompactionDiagnostic),
 }
 
 /// Why a summary reply could not be used. All of these surface as
@@ -1042,18 +1074,12 @@ impl SummaryError {
             Self::Provider(e) if e.http_status == Some(429) => D::SummaryRateLimited,
             Self::Provider(e) if summary_request_rejected(e) => D::SummaryRequestRejected,
 
-            Self::Provider(e)
-                if matches!(
-                    e.code.as_deref(),
-                    Some(OPEN_TIMEOUT_CODE | STREAM_IDLE_TIMEOUT_CODE)
-                ) =>
-            {
-                D::SummaryTimedOut
-            }
+            Self::Provider(e) if summary_timed_out(e) => D::SummaryTimedOut,
             Self::Provider(e) if summary_retryable(e) => D::SummaryRequestFailed,
             Self::Provider(_) => D::SummaryFailed,
             Self::Incomplete(_) => D::SummaryIncomplete,
             Self::InputTooLarge => D::SummaryContextExceeded,
+            Self::Held(reason) => *reason,
         }
     }
 
@@ -1098,10 +1124,12 @@ pub async fn summarize_span(
     // token 0, so the provider's warm cache covers the history. The fork
     // replays `cache_prefix` — the FULL conversation prefix up to the drain
     // point, not just the drained span — because a cache only matches from
-    // byte 0. ANY fork failure falls back to the rendered-transcript
+    // byte 0. A fork failure falls back to the rendered-transcript
     // summarizer below, which keeps the drained-span semantics: the injected
     // tool set adds failure modes (tool calls, truncation, non-overflow
-    // rejections) that the tool-free path does not have.
+    // rejections) that the tool-free path does not have. A service that is
+    // down, limited or silent is not one of them: the other wording would meet
+    // the same service, and wait for it again.
     if let Some(parent) = parent {
         let projected = cache_prefix.unwrap_or(span);
         let replay = match &parent.replay {
@@ -1116,6 +1144,9 @@ pub async fn summarize_span(
             match summarize_span_fork(provider, prefix, instruction, parent).await {
                 Ok(body) => {
                     return Ok(format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}"));
+                }
+                Err(SummaryError::Provider(error)) if summary_service_failed(&error) => {
+                    return Err(SummaryError::Provider(error));
                 }
                 Err(error) => {
                     tracing::debug!(
@@ -1257,15 +1288,35 @@ fn summary_request_rejected(error: &ProviderError) -> bool {
     matches!(error.http_status, Some(400 | 402 | 404 | 405 | 415 | 422))
 }
 
+//
+// A timeout is not replayed: the wait it ended was already minutes long, and the
+// turn stands still for another one.
 fn summary_retryable(error: &ProviderError) -> bool {
-    if matches!(error.http_status, Some(401 | 403)) || summary_request_rejected(error) {
+    if matches!(error.http_status, Some(401 | 403))
+        || summary_request_rejected(error)
+        || summary_timed_out(error)
+    {
         return false;
     }
-    error.retryable
-        || matches!(
-            error.code.as_deref(),
-            Some(OPEN_TIMEOUT_CODE | STREAM_IDLE_TIMEOUT_CODE | STREAM_TRANSPORT_INTERRUPTED_CODE)
-        )
+    error.retryable || error.code.as_deref() == Some(STREAM_TRANSPORT_INTERRUPTED_CODE)
+}
+
+fn summary_timed_out(error: &ProviderError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(OPEN_TIMEOUT_CODE | STREAM_IDLE_TIMEOUT_CODE)
+    )
+}
+
+/// The service failed, not this request: another request would fail the same way.
+fn summary_service_failed(error: &ProviderError) -> bool {
+    if error.is_context_overflow() {
+        return false;
+    }
+    matches!(error.http_status, Some(401 | 403 | 429))
+        || error.http_status.is_some_and(|status| status >= 500)
+        || summary_timed_out(error)
+        || summary_retryable(error)
 }
 
 /// One summary request, with bounded transient retries; and when its thinking
@@ -2291,7 +2342,7 @@ impl CompactionStrategy for OverflowCompaction {
             // sacred-floor-protected first message / active turn (e.g. one over-window
             // paste), summarizing the small drainable remainder can't cut pressure, so
             // an LLM summary + cache-bust every turn would be pure waste — stay on stub.
-            CompactTrigger::Auto { .. } if self.auto_due(view) => {
+            CompactTrigger::Auto { .. } if self.held.is_none() && self.auto_due(view) => {
                 self.manual_plan(view, None).await
             }
             _ => self.inner.plan(view).await,
@@ -2306,6 +2357,9 @@ impl CompactionStrategy for OverflowCompaction {
     /// Predict with the same recent-budget split as the actual plans. In particular,
     /// a long active turn has a drainable prefix even before another user turn starts.
     fn will_summarize(&self, view: &CompactionView<'_>) -> bool {
+        if self.held.is_some() {
+            return false;
+        }
         let floor = view.sacred_floor;
         // Mirror the plans' guard exactly: a summarize happens only when the drained span
         // has NON-anchor content (draining a lone prior anchor falls back to the silent
@@ -2315,6 +2369,9 @@ impl CompactionStrategy for OverflowCompaction {
         };
         let drain_to =
             || recent_keep_boundary_splitting(view.messages, self.recent_budget(view), floor);
+        let overflow_drain_to = || {
+            recent_keep_boundary_splitting(view.messages, self.overflow_recent_budget(view), floor)
+        };
         // `manual_plan` also skips a span too small to outweigh its summary.
         let manual_drains = || {
             let drain_to = drain_to();
@@ -2323,7 +2380,7 @@ impl CompactionStrategy for OverflowCompaction {
         };
         match &view.trigger {
             CompactTrigger::Manual { .. } => manual_drains(),
-            CompactTrigger::Overflow { attempt } => *attempt >= 2 && drains(drain_to()),
+            CompactTrigger::Overflow { attempt } => *attempt >= 2 && drains(overflow_drain_to()),
             CompactTrigger::Auto { .. } => self.auto_due(view) && drains(drain_to()),
         }
     }
@@ -3106,6 +3163,81 @@ mod tests {
             .await;
         assert!(conv.apply_plan(last, floor).committed);
         assert!(text_is_compact_stub(&conv.messages[3].text));
+    }
+
+    /// Many small steps on a small window: everything is already folded, and
+    /// what is left is under a quarter of the window but over the history's room.
+    fn many_folded_steps() -> Vec<Message> {
+        let mut msgs = vec![Message::system("persona"), Message::user("long task")];
+        for i in 0..20 {
+            let id = format!("t{i}");
+            msgs.push(asst_call(&id, "bash"));
+            msgs.push(Message::tool_result(&id, "y".repeat(150), false));
+            msgs.push(Message::assistant("z".repeat(1_600), vec![]));
+        }
+        msgs
+    }
+
+    #[tokio::test]
+    async fn a_small_window_summarizes_what_a_quarter_of_it_would_have_kept() {
+        let msgs = many_folded_steps();
+        let total: u32 = msgs.iter().map(Message::estimate_tokens).sum();
+        assert!((9_000..12_000).contains(&total), "{total}");
+        let strategy = OverflowCompaction::new(StubCompaction::default(), None)
+            .with_overflow_budget(Some(9_000), true);
+        let view = overflow_view(&msgs, 2, 2, 48_000);
+        assert!(strategy.will_summarize(&view));
+        let plan = strategy.plan(&view).await;
+        assert!(plan.drain_to > plan.drain_from);
+        let kept: u32 = msgs[plan.drain_to..]
+            .iter()
+            .map(Message::estimate_tokens)
+            .sum();
+        assert!(
+            kept > 2_000 && kept <= 4_500,
+            "keeps the recent part: {kept}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_summary_asks_nothing_and_still_makes_room() {
+        use atomcode_kernel::message::CompactionDiagnostic as D;
+        struct Untouched;
+        #[async_trait::async_trait]
+        impl LlmProvider for Untouched {
+            fn model_name(&self) -> &str {
+                "untouched"
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[ToolDef],
+                _: &ChatOptions,
+            ) -> Result<futures::stream::BoxStream<'static, StreamEvent>, ProviderError>
+            {
+                panic!("a held summary must not reach the model")
+            }
+        }
+        let mut msgs = many_folded_steps();
+        msgs.push(asst_call("last", "bash"));
+        msgs.push(Message::tool_result("last", "x".repeat(8_000), false));
+        let strategy =
+            OverflowCompaction::new(StubCompaction::default(), Some(Arc::new(Untouched)))
+                .with_overflow_budget(Some(9_000), true);
+        let view = overflow_view(&msgs, 2, 2, 48_000);
+        // The service was down: the dialogue stays, only tool output gives way,
+        // and nobody is told of the same failure twice.
+        let down = strategy.clone().with_held_summary(Some(D::SummaryTimedOut));
+        assert!(!down.will_summarize(&view));
+        let plan = down.plan(&view).await;
+        assert_eq!(plan.drain_to, plan.drain_from);
+        assert!(!plan.rewrites.is_empty());
+        assert_eq!(plan.diagnostic, Some(D::SummaryTimedOut));
+        assert!(plan.resume_note.is_none());
+        // The model answered nothing usable: excerpts replace the old dialogue.
+        let unusable = strategy.with_held_summary(Some(D::SummaryIncomplete));
+        let plan = unusable.plan(&view).await;
+        assert!(plan.drain_to > plan.drain_from && plan.summary.is_some());
     }
 
     #[test]

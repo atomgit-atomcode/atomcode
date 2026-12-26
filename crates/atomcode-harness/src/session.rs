@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use atomcode_kernel::message::Message;
+use atomcode_kernel::message::{CompactionDiagnostic, Message};
 use atomcode_kernel::provider::{LlmProvider, ReasoningEffort};
 use atomcode_kernel::tool::ToolDef;
 
@@ -54,7 +54,20 @@ pub struct SessionLog {
     /// The last successful, text-only prompt actually sent. This is request
     /// cache state, derived independently of and never written into the log.
     sent_prompt: Mutex<Option<SentPrompt>>,
+    /// The summary that failed last, while it still counts. Not a fact either:
+    /// it only keeps the same turn from waiting for the same failure again.
+    failed_summary: Mutex<Option<FailedSummary>>,
 }
+
+struct FailedSummary {
+    turn: u64,
+    at: tokio::time::Instant,
+    reason: CompactionDiagnostic,
+}
+
+/// How long a failed summary keeps the rest of its turn from asking for another.
+/// A new turn asks at once.
+const FAILED_SUMMARY_HOLD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 pub(crate) struct SentPrompt {
@@ -165,7 +178,46 @@ impl SessionLog {
             clock,
             prompt_anchor: Mutex::new(None),
             sent_prompt: Mutex::new(None),
+            failed_summary: Mutex::new(None),
         }
+    }
+
+    /// Record how the last summary request went: `None` when it was written.
+    pub(crate) fn note_summary(&self, failed: Option<CompactionDiagnostic>) {
+        *self
+            .failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = failed.map(|reason| FailedSummary {
+            turn: self.current_turn(),
+            at: tokio::time::Instant::now(),
+            reason,
+        });
+    }
+
+    /// Why a summary failed earlier in this turn, while that is recent enough
+    /// not to ask for another.
+    pub fn failed_summary(&self) -> Option<CompactionDiagnostic> {
+        self.failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|f| f.turn == self.current_turn() && f.at.elapsed() < FAILED_SUMMARY_HOLD)
+            .map(|f| f.reason)
+    }
+
+    /// Forget a failed summary that is at least `age` old. True when one was
+    /// holding the next request back.
+    pub(crate) fn release_failed_summary(&self, age: std::time::Duration) -> bool {
+        let held = self.failed_summary().is_some();
+        let mut failed = self
+            .failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let old = held && failed.as_ref().is_some_and(|f| f.at.elapsed() >= age);
+        if old {
+            *failed = None;
+        }
+        old
     }
 
     pub(crate) fn remember_sent_prompt(&self, prompt: SentPrompt) {

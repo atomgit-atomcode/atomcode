@@ -2616,6 +2616,18 @@ fn default_compaction_threshold() -> f32 {
     0.75
 }
 
+/// Why no summary should be requested for `ask`: one failed earlier in this turn.
+/// A person asking by hand is always given another try.
+fn held_summary(
+    log: &atomcode_harness::session::SessionLog,
+    ask: &atomcode_harness::seams::CompactionAsk,
+) -> Option<atomcode_kernel::message::CompactionDiagnostic> {
+    match ask.trigger {
+        atomcode_kernel::message::CompactTrigger::Manual { .. } => None,
+        _ => log.failed_summary(),
+    }
+}
+
 struct CodingCompaction {
     token_limit: Option<u32>,
     stub_recent_budget: Option<u32>,
@@ -2673,10 +2685,12 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> bool {
         let (strategy, provider) = self.strategy();
-        let strategy = strategy.with_overflow_budget(
-            ask.history_limit,
-            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
-        );
+        let strategy = strategy
+            .with_overflow_budget(
+                ask.history_limit,
+                provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+            )
+            .with_held_summary(held_summary(log, ask));
         provider.is_some()
             && atomcode_harness::plugins::compaction::strategy_would_summarize(&strategy, log, ask)
     }
@@ -2695,10 +2709,12 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> atomcode_harness::seams::CompactionAttempt {
         let (strategy, provider) = self.strategy();
-        let strategy = strategy.with_overflow_budget(
-            ask.history_limit,
-            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
-        );
+        let strategy = strategy
+            .with_overflow_budget(
+                ask.history_limit,
+                provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+            )
+            .with_held_summary(held_summary(log, ask));
         atomcode_harness::plugins::compaction::attempt_with_sent_prompt(
             &strategy,
             log,

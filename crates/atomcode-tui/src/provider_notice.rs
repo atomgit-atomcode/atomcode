@@ -85,7 +85,25 @@ fn model_proxy_failed(error: &str) -> bool {
         || detail.starts_with("无法通过模型代理 ")
 }
 
+/// The overflow ladder gave up. Its own words, kept as the diagnostic, say so;
+/// every way it ends carries them, whatever the service answered before.
+pub(crate) fn context_full(error: &str) -> bool {
+    error.contains("Run /compact to summarize earlier turns")
+}
+
+/// Whether `text` is what [`advice`] says about a full context, in whichever
+/// language it was drawn.
+pub(crate) fn advises_context_full(text: &str) -> bool {
+    use atomcode_i18n::{screen::t_with, Locale};
+    [Locale::En, Locale::ZhCn]
+        .into_iter()
+        .any(|locale| text.starts_with(&*t_with(locale, Msg::ContextFull)))
+}
+
 pub(crate) fn reason(error: &str) -> String {
+    if context_full(error) {
+        return t(Msg::ContextFull).into_owned();
+    }
     if authentication_expired(error) {
         return atomcode_i18n::product::t(atomcode_i18n::product::Msg::ChatAuthExpired)
             .into_owned();
@@ -153,6 +171,9 @@ fn partial_reply_preserved(error: &str) -> bool {
 }
 
 pub(crate) fn advice(error: &str) -> String {
+    if context_full(error) {
+        return format!("{} {}", t(Msg::ContextFull), t(Msg::ContextFullAdvice));
+    }
     if authentication_expired(error) || fresh_credential_rejected(error).is_some() {
         return reason(error);
     }
@@ -366,6 +387,23 @@ mod tests {
                 assert!(!authentication_expired(&error));
             }
         }
+    }
+
+    #[test]
+    fn a_full_context_is_not_blamed_on_the_service() {
+        // What the overflow ladder says when it gives up, before and after the
+        // service refused the request itself.
+        let ladder = "no further safe reduction is available; model=m, context_window=48000 tokens; Run /compact to summarize earlier turns, clear or start a new session, or switch to a model with a larger context window before retrying.";
+        for error in [
+            format!("provider error: The request still exceeds the usable context window after safe compaction ({ladder})."),
+            format!("HTTP 400: maximum context length is 48000 tokens ({ladder})"),
+        ] {
+            let shown = advice(&error);
+            assert!(shown.contains(&*t(Msg::ContextFullAdvice)), "{shown}");
+            assert!(!shown.contains(&*t(Msg::ProviderCheckRequest)), "{shown}");
+            assert!(advises_context_full(&shown));
+        }
+        assert!(!advises_context_full(&advice("HTTP 503: down")));
     }
 
     #[test]

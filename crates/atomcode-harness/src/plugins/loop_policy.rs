@@ -1145,7 +1145,8 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
             super::recovery::notice(
                 &self.ctx,
                 crate::session::NoticeKind::Compacting,
-                "summarizing the earlier conversation".into(),
+                atomcode_config::i18n::t(atomcode_config::i18n::Msg::CompactingHistory)
+                    .into_owned(),
             );
         }
         let result = compaction.compact_attempt(&session, &ask).await;

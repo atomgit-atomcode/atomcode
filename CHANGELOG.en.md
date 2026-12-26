@@ -79,6 +79,9 @@ For whoever edits this file; this block is never shown.
 - **Faster webui loading**: scripts and styles are sent compressed and kept by the browser, so opening the page again downloads almost nothing; formula rendering loads only when it is needed. Most noticeable on a phone or over a remote address.
 - **Drop pictures into the webui**: drop an image anywhere on the page to add it to the message box; the browser used to leave the conversation to open the picture instead.
 - **The "Runtime environments" page is no longer shown on desktop**: the packages it installs only run in the Android app, so on a computer it showed errors and scanned your whole home folder. It is unchanged on Android, including when you open the phone from a computer's browser.
+- **A failed context summary is no longer waited for again and again**: when the summary times out, is rate limited or the service is down, it is not resent in another form, nor retried before every request of the same turn; a timeout is waited out once. It is tried again after 5 minutes or on the next turn, and `/compact` by hand always tries.
+- **Long tasks on small-window models no longer stop early**: with a small context window (such as 48K), earlier content is summarized and the task goes on instead of failing; when it truly cannot fit, the message says the context is full rather than pointing at the service provider.
+- **Compaction notices follow the interface language**: automatic compaction and failed summaries no longer mix Chinese and English.
 
 ## v5.3.1 (2026-12-24)
 

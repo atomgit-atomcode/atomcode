@@ -4286,7 +4286,16 @@ impl Content for TurnEndBlock {
         }
         let w = ctx.width;
         let caps = Caps::default();
-        let (mark, said, style) = turn_end_note(self.stop, self.done_index, self.open_items);
+        let (mark, mut said, style) = turn_end_note(self.stop, self.done_index, self.open_items);
+        // The service did nothing wrong: the conversation outgrew the window.
+        if self.stop == StopReason::ProviderError
+            && self
+                .error
+                .as_deref()
+                .is_some_and(crate::provider_notice::advises_context_full)
+        {
+            said = t(Msg::StopContextFull).into_owned();
+        }
         let clean = matches!(self.stop, StopReason::Stopped) && self.open_items == 0;
         let open_items_stop = matches!(self.stop, StopReason::Stopped) && self.open_items > 0;
         // When it ended rides beside the word for a clean finish
