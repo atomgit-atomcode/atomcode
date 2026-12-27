@@ -360,7 +360,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutQuit => "退出".into(),
         Msg::CmdAboutReasoning => "思考:展开或隐藏已收到的内容".into(),
         Msg::CmdAboutErrors => "展开或折叠模型错误的原始详情".into(),
-        Msg::CmdAboutTools => "工具输出:全部、单个摘要、成组摘要;不带参数则循环".into(),
+        Msg::CmdAboutTools => "执行步骤的显示:一段合成一行、全部展开、每步一行;不带参数则循环".into(),
         Msg::CmdAboutShowInject => "环境注入:收起、只留标签、全文,循环;不带名字则全部".into(),
         Msg::CmdAboutMouse => "把鼠标交还终端,或收回来".into(),
         Msg::RecapLabel => "※ 回顾:".into(),
@@ -589,7 +589,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
     Esc                             取消选中
     点击折叠行                      展开或收起思考 / 工具调用那一条
     Ctrl+O / Alt+R                  思考：直接展开 / 隐藏，支持实时内容
-    Ctrl+T                          工具输出：全部 / 单个摘要 / 成组摘要，循环（展开那一档连同答完的审批）
+    Ctrl+T                          执行步骤：一段合成一行 / 全部展开 / 每步一行，循环（展开那一档连同答完的审批）
     Ctrl+L                          重画屏幕
     Ctrl+G / /mouse                 把鼠标交还终端（改用终端自己的框选；这时滚轮/↑↓ 滚动对话）
 
@@ -599,7 +599,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
   提示：输入 /help 查看完整斜杠命令列表。
 "#.into(),
-        Msg::ToolOutputUnknown { what } => format!("没有 `{what}` 这种工具输出形态;可以写 full(全部)/head(前后各20行)/each(单个摘要)/group(成组摘要)").into(),
+        Msg::ToolOutputUnknown { what } => format!("没有 `{what}` 这种显示方式;可以写 group(一段合成一行,默认)/head(全部展开,长输出留前后各20行)/each(每步一行)").into(),
         Msg::InjectionUnknown { what, names } => format!("没有 `{what}` 这种注入;可以写 {names} 或 all").into(),
         Msg::CopyNoSuchBlock { count, asked } => format!("只有 {count} 个代码块,没有第 {asked} 个").into(),
         Msg::CopyNoBlocks => "最后一条回复里没有代码块;直接 /copy 复制整条回复".into(),
@@ -1186,9 +1186,15 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── how the conversation reads (`content.rs`) ──
         Msg::ThoughtLines { gutter, n } => format!("{gutter} 思考 {n} 行").into(),
-        Msg::ToolsRun { count } => format!("已执行了 {count} 个工具").into(),
-        Msg::BrowserActions { count } => format!("已执行 {count} 次浏览器操作").into(),
-        Msg::ToolsFailed { failed } => format!(" · {failed} 失败").into(),
+        Msg::StepsOnFiles { count } => format!("查看文件 {count} 次").into(),
+        Msg::StepsSearching { count } => format!("搜索 {count} 次").into(),
+        Msg::StepsRunning { count } => format!("运行命令 {count} 次").into(),
+        Msg::StepsOnWeb { count } => format!("查网页 {count} 次").into(),
+        Msg::StepsInBrowser { count } => format!("操作浏览器 {count} 次").into(),
+        Msg::StepsDelegated { count } => format!("派出子代理 {count} 次").into(),
+        Msg::StepsOther { count } => format!("其他 {count} 步").into(),
+        Msg::StepsDone { count } => format!("执行了 {count} 步").into(),
+        Msg::StepsFailed { count } => format!("{count} 步失败").into(),
         Msg::VerbSkill => "技能".into(),
         Msg::VerbMemory => "记忆".into(),
         Msg::VerbAsk => "提问".into(),

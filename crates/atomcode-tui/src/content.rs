@@ -1554,6 +1554,21 @@ impl ToolCallBlock {
         )
     }
 
+    /// Whether this call changed files, whether or not it shows how.
+    pub(crate) fn changes_files(&self) -> bool {
+        self.is_change()
+            || matches!(
+                self.name.as_str(),
+                "apply_patch" | "import_patch" | "parallel_edit_files"
+            )
+    }
+
+    /// Whether this call loaded a skill. Which one it was changes how the rest
+    /// of the work is done, so it is named rather than counted.
+    pub(crate) fn loads_skill(&self) -> bool {
+        self.name == "use_skill"
+    }
+
     /// Whether another part of the screen already says everything this row
     /// would: the task panel for an update to the list, the row that started a
     /// background command for a look at how it is doing. A failed one is drawn —
@@ -1621,28 +1636,29 @@ impl ToolCallBlock {
         })
     }
 
-    /// The mark a step opens with. Shape and colour both say the state, so it
-    /// survives a terminal without colour; and only what wants looking at has
-    /// any — a step in flight and one that failed. A finished one is the normal
-    /// case, and forty green dots were the loudest thing on the screen.
+    /// The mark a step opens with: a dot, whose colour is how it went — green
+    /// when it worked, red when it failed. A grey tick for the ones that worked
+    /// was tried (2026-12-27) and left a reader checking the shape of a small
+    /// glyph to learn whether anything had gone wrong. A failure also says so in
+    /// words, for a terminal without colour.
     fn mark(&self, caps: &ShapeCaps) -> (&'static str, Style) {
         if self.is_running() {
             (caps.g(Glyph::ToolMark), theme::fg(Role::Accent))
         } else if self.is_failed() {
-            (caps.g(Glyph::Fail), bad())
+            (caps.g(Glyph::ToolMark), bad())
         } else if self.is_interrupted() {
             (caps.g(Glyph::Interrupted), muted())
         } else if self.job == Some(Job::Left) {
             (caps.g(Glyph::ToolMark), muted())
         } else {
-            (caps.g(Glyph::Ok), muted())
+            (caps.g(Glyph::ToolMark), ok())
         }
     }
 
     /// The colour the call's name is drawn in.
     ///
     /// The terminal's own foreground throughout — running or finished. It sits in
-    /// a line that already has a marker (`●`/`✓`/`✗`), so the marker says the
+    /// a line that already has a marker, so the marker says the
     /// state and the name needs no second colour. Running work is NOT painted the
     /// warning yellow: a call in flight is not a warning, and yellow read as one.
     /// "In flight" is stated by the live line below and the `●` marker here.
@@ -1681,6 +1697,12 @@ impl ToolCallBlock {
     /// this block draws is a still colour; `RenderCtx` carries no phase).
     pub fn is_running(&self) -> bool {
         matches!(self.outcome, Outcome::Pending) || self.job == Some(Job::Running)
+    }
+
+    /// Whether the agent is waiting for this call. A command left running in the
+    /// background is still going too, but nothing waits for it.
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self.outcome, Outcome::Pending)
     }
 
     /// A todo update, batch or incremental. Its "command" is a state marker, not
@@ -1926,32 +1948,12 @@ impl ToolCallBlock {
 
     /// The rows that identify this call when it is open: why, then what.
     ///
-    /// `reason_style` is the first row's, `subject_style` the `⎿` row's under a
-    /// reason: the open form draws both at one volume, a live run's lid draws the
-    /// reason in the terminal's own ink and lets the command recede.
-    fn opening_rows(
-        &self,
-        w: u16,
-        lead: &str,
-        lead_style: Style,
-        reason_style: Style,
-        subject_style: Style,
-    ) -> Vec<Line> {
-        let mut out = self.head(w, lead, lead_style, reason_style);
+    fn opening_rows(&self, w: u16, lead: &str, lead_style: Style, style: Style) -> Vec<Line> {
+        let mut out = self.head(w, lead, lead_style, style);
         if self.reason().is_some() {
-            out.extend(self.subject_line(w, subject_style));
+            out.extend(self.subject_line(w, style));
         }
         out
-    }
-
-    /// The first row's style on a live run's lid: a reason reads in the
-    /// terminal's own ink; a call with no reason keeps the fold grey.
-    fn folded_reason_style(&self) -> Style {
-        if self.reason().is_some() {
-            self.name_style()
-        } else {
-            fold()
-        }
     }
 
     /// The opening line: whatever marks it, and what the call is about — whole.
@@ -2115,88 +2117,135 @@ impl ToolCallBlock {
         }
     }
 
-    /// A run of calls behind one lid.
-    ///
-    /// While the run is still the newest thing on screen — `live`, decided by
-    /// the caller: nothing visible has followed it and the turn has not ended
-    /// — the lid *is* the call in flight: its command and its note, the same
-    /// two rows a single folded call draws. The reader is watching work
-    /// happen, and the rows have to keep up with the tools — when the next
-    /// call starts, the same two rows are redrawn for it, in place. A call
-    /// that merely finished does not collapse the lid: the collapse is for
-    /// *history*, and history begins when something visible comes after the
-    /// run.
-    ///
-    /// Once the run has been followed, it is the count alone: `已执行了 N 个
-    /// 工具`. The commands were on screen while they ran, and a transcript
-    /// read after the fact wants how much work there was, not the last
-    /// command a second time — which is also why the count is the headline
-    /// and the failures ride it rather than taking a row of their own: *how
-    /// much ran* is what the row is for and *what broke* is the qualifier on
-    /// it.
-    ///
-    /// Both forms keep the failure count in the alarm colour. The lid draws the *last*
-    /// call's outcome and nothing else of the members, so without this a run
-    /// whose third call failed and whose fourth succeeded reads exactly like
-    /// a run that never failed — and the red on a failed call is the one
-    /// thing a fold has to keep.
-    pub fn group_lines(
-        last: &ToolCallBlock,
-        count: usize,
-        failed: usize,
-        live: bool,
-        w: u16,
-    ) -> Vec<Line> {
-        if let Some(job) = last.idle_poll_job() {
-            let caps = Caps::default();
-            return vec![Line::from_spans(vec![
-                Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), fold()),
+    /// Looks at one background command that found nothing new, on one row.
+    pub(crate) fn polls_line(&self, count: usize, w: u16) -> Option<Line> {
+        let job = self.idle_poll_job()?;
+        Some(
+            Line::from_spans(vec![
+                Span::styled(format!("{} ", Caps::default().g(Glyph::ToolMark)), fold()),
                 Span::styled(
                     t(Msg::BackgroundPolls { job: &job, count }).into_owned(),
                     muted(),
                 ),
             ])
-            .truncate(w as usize)];
+            .truncate(w as usize),
+        )
+    }
+
+    /// Which kind of step this is, for the row a run of them closes into.
+    fn sort(&self) -> StepSort {
+        if self.activity() == ToolActivity::Browser {
+            return StepSort::Browser;
         }
-        let with_failures = |mut line: Line| {
-            if failed > 0 {
-                let suffix = t(Msg::ToolsFailed { failed });
-                let status = suffix.trim_start_matches(" · ");
-                if width::str_width(status) > w as usize {
-                    // Never show only the trailing digits of a count.
-                    return Line::styled(
-                        width::take_width(&pt(PMsg::SubagentStatusFailed), w as usize),
-                        bad(),
-                    );
-                }
-                reserve_status(&mut line, status, bad(), w as usize);
+        if self.is_external_subagent() {
+            return StepSort::Agent;
+        }
+        match self.name.as_str() {
+            "read_file" | "list_directory" | "read_symbol" | "list_symbols"
+            | "file_dependencies" => StepSort::File,
+            "grep" | "glob" | "ast_grep" | "find_references" | "trace_callers"
+            | "trace_callees" | "trace_chain" | "blast_radius" => StepSort::Search,
+            "bash" | "bash_start" | "powershell" | "pwsh" | "pwsh_start" | "git_status" => {
+                StepSort::Command
             }
-            line
-        };
-        if live {
-            let caps = Caps::default();
-            let lead = format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter));
-            // The same identifying rows a folded call draws, through the same
-            // accessor: a live lid and a folded call are the same two answers
-            // about one call, and a second copy of the pairing is how they come
-            // to disagree on screen.
-            let mut out = last.opening_rows(w, &lead, muted(), last.folded_reason_style(), fold());
-            out.push(with_failures(last.note_line(w)));
-            return out;
+            "web_search" | "web_fetch" => StepSort::Web,
+            "task" => StepSort::Agent,
+            _ => StepSort::Other,
         }
+    }
+}
+
+/// See [`Tally`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepSort {
+    File,
+    Search,
+    Command,
+    Web,
+    Browser,
+    Agent,
+    Other,
+}
+
+/// What a run of steps came to: how many of each kind, and how many failed.
+///
+/// The row it is read from stands for the whole run, so it says what sort of
+/// work that was. A bare count says only that there was some.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    sorts: [u32; 7],
+    failed: u32,
+}
+
+impl Tally {
+    pub(crate) fn add(&mut self, call: &ToolCallBlock) {
+        self.sorts[call.sort() as usize] += 1;
+        // A page with nothing to read is not an alarm (see `unread_page`).
+        if call.is_failed() && call.unread_page().is_none() {
+            self.failed += 1;
+        }
+    }
+
+    /// Whether the row could give no more than a number.
+    pub(crate) fn is_only_a_count(&self) -> bool {
+        self.sorts[..StepSort::Other as usize]
+            .iter()
+            .all(|n| *n == 0)
+    }
+
+    /// `● 查看文件 6 次 · 搜索 2 次 · 运行命令 4 次 ▸`, the arrow turned down while
+    /// the steps are listed under it.
+    ///
+    /// The dot is the one a step has: red when any of them failed, and the row
+    /// then says how many — a failure is the one thing closing them must not
+    /// hide.
+    pub(crate) fn line(&self, open: bool, w: u16) -> Line {
+        let w = w as usize;
         let caps = Caps::default();
-        let spans = vec![
-            Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), fold()),
-            Span::styled(
-                t(match last.activity() {
-                    ToolActivity::Ordinary => Msg::ToolsRun { count },
-                    ToolActivity::Browser => Msg::BrowserActions { count },
-                })
-                .into_owned(),
-                muted(),
-            ),
-        ];
-        vec![with_failures(Line::from_spans(spans).truncate(w as usize))]
+        let of = |sort: StepSort| self.sorts[sort as usize] as usize;
+        let counted = |sort, said: fn(usize) -> Msg<'static>| {
+            Some(of(sort)).filter(|n| *n > 0).map(|n| t(said(n)))
+        };
+        let mut said: Vec<_> = [
+            counted(StepSort::File, |count| Msg::StepsOnFiles { count }),
+            counted(StepSort::Search, |count| Msg::StepsSearching { count }),
+            counted(StepSort::Command, |count| Msg::StepsRunning { count }),
+            counted(StepSort::Web, |count| Msg::StepsOnWeb { count }),
+            counted(StepSort::Browser, |count| Msg::StepsInBrowser { count }),
+            counted(StepSort::Agent, |count| Msg::StepsDelegated { count }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let rest = counted(
+            StepSort::Other,
+            if said.is_empty() {
+                |count| Msg::StepsDone { count }
+            } else {
+                |count| Msg::StepsOther { count }
+            },
+        );
+        said.extend(rest);
+        let dot = if self.failed > 0 { bad() } else { ok() };
+        let mut line = Line::from_spans(vec![
+            Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), dot),
+            Span::styled(said.join(" · "), fold()),
+        ]);
+        if self.failed > 0 {
+            let failed = t(Msg::StepsFailed {
+                count: self.failed as usize,
+            });
+            if width::str_width(&failed) > w {
+                // Never show only the trailing digits of a count.
+                return Line::styled(width::take_width(&pt(PMsg::SubagentStatusFailed), w), bad());
+            }
+            reserve_status(&mut line, &failed, bad(), w);
+        }
+        if line.width() + 2 <= w {
+            let arrow = if open { Glyph::Opened } else { Glyph::Pointer };
+            line.push(Span::styled(format!(" {}", caps.g(arrow)), fold()));
+        }
+        line.truncate(w)
     }
 }
 
@@ -2345,7 +2394,7 @@ pub fn look(tool: &str) -> Look {
         },
         // A replace across many files changed the workspace too. It draws no
         // diff — its result is which files and how many replacements — but that
-        // list is the change, and folded into a run's `已执行了 N 个工具` it was
+        // list is the change, and folded into the row of a run it was
         // a set of edited files nobody could see.
         "search_replace" => Look {
             subject: &["search", "glob", "path"],
@@ -2386,9 +2435,8 @@ pub fn look(tool: &str) -> Look {
         // the top level, several sit in an array, and no key names both.
         //
         // Never folded, and so never behind a run's lid: what the person decided
-        // is not one more step of the agent's work to be counted. A lid reading
-        // `已执行了 5 个工具` over it would hide the one row in the run the person
-        // wrote. (A turn taken back still takes it along — see the host's
+        // is not one more step of the agent's work to be counted. A lid over it
+        // would hide the one row in the run the person wrote. (A turn taken back still takes it along — see the host's
         // `tells_of_the_turn`.)
         REQUEST_USER_INPUT_KIND => Look {
             verb: Some(Verb::Ask),
@@ -2635,7 +2683,16 @@ fn clip(s: &str, cells: usize) -> String {
 
 impl Content for ToolCallBlock {
     fn reading_text(&self, ctx: &RenderCtx) -> String {
-        let (mark, _) = self.mark(&ctx.caps);
+        // Text has no colour to say how it went, so here the shape does.
+        let mark = if self.is_failed() {
+            ctx.caps.g(Glyph::Fail)
+        } else if matches!(self.outcome, Outcome::Ok(_))
+            && matches!(self.job, None | Some(Job::Exited(_)))
+        {
+            ctx.caps.g(Glyph::Ok)
+        } else {
+            self.mark(&ctx.caps).0
+        };
         let body = match &self.outcome {
             Outcome::Ok(text) | Outcome::Failed(text) => text.as_str(),
             _ => "",
@@ -2715,7 +2772,7 @@ impl Content for ToolCallBlock {
         if w == 0 {
             return Vec::new();
         }
-        let running = matches!(self.outcome, Outcome::Pending);
+        let running = self.is_pending();
         let progress = self.progress.as_deref().filter(|_| running);
         let Some(reason) = self.reason() else {
             if let Some(progress) = progress {
@@ -2978,7 +3035,7 @@ impl ToolCallBlock {
         {
             return self.head(w, &lead, mark_style, self.name_style());
         }
-        let mut out = self.opening_rows(w, &lead, mark_style, self.name_style(), self.name_style());
+        let mut out = self.opening_rows(w, &lead, mark_style, self.name_style());
         let opening = out.len();
         let folded_note = |hidden, indent: &str| {
             Line::styled(
@@ -4915,7 +4972,7 @@ mod tests {
             "{done:?}"
         );
         assert!(
-            words(&done[0], "✓").iter().all(|s| *s == muted()),
+            words(&done[0], "●").iter().all(|s| *s == muted()),
             "{done:?}"
         );
 
@@ -4935,20 +4992,57 @@ mod tests {
             words(&slow[1], "⎿").iter().all(|s| *s == fold()),
             "{slow:?}"
         );
+    }
 
-        // A live run's lid is the same two answers about its last call, at the
-        // same volumes — two copies of the pairing are how they come to disagree.
-        let lid = ToolCallBlock::group_lines(&call(), 3, 0, true, 100);
-        let reason = words(&lid[0], "⎿");
-        assert!(
-            !reason.is_empty() && reason.iter().all(|s| *s == tool()),
-            "the lid's reason reads: {lid:?}"
+    /// How a step went is a colour, the same on its own row and on the row of the
+    /// run it is in.
+    #[test]
+    fn the_dot_is_green_when_it_worked_and_red_when_it_failed() {
+        let _locale = crate::i18n::test_lock();
+        let ctx = crate::block::RenderCtx::bare(100);
+        let call = |name: &str, outcome| {
+            ToolCallBlock::pending("c", name, r#"{"intent":"看一下"}"#).with(outcome)
+        };
+        let worked = call("read_file", Outcome::Ok("fine".into()));
+        let failed = call("bash", Outcome::Failed("boom".into()));
+        for (step, style) in [(&worked, ok()), (&failed, bad())] {
+            let dot = &step.summary_lines(&ctx)[0].spans[0];
+            assert_eq!((dot.text.trim(), dot.style), ("●", style));
+        }
+        // Read as text there is no colour, so the shape says it.
+        assert!(worked.reading_text(&ctx).starts_with('✓'));
+        assert!(failed.reading_text(&ctx).starts_with('✗'));
+        // A command left in the background worked once it has ended, not before.
+        let mut job = call("bash_start", Outcome::Ok("bg-1".into()));
+        for (state, mark) in [
+            (Job::Running, '●'),
+            (Job::Left, '●'),
+            (Job::Exited(0), '✓'),
+            (Job::Exited(2), '✗'),
+        ] {
+            job.job = Some(state);
+            assert!(job.reading_text(&ctx).starts_with(mark), "{state:?}");
+        }
+
+        let mut tally = Tally::default();
+        for _ in 0..3 {
+            tally.add(&worked);
+        }
+        let row = tally.line(false, 100);
+        assert_eq!(row.plain(), "● 查看文件 3 次 ▸");
+        assert_eq!(row.spans[0].style, ok());
+        tally.add(&failed);
+        tally.add(&call("grep", Outcome::Ok("fine".into())));
+        tally.add(&call("something_else", Outcome::Ok("fine".into())));
+        let row = tally.line(true, 100);
+        assert_eq!(
+            row.plain(),
+            "● 查看文件 3 次 · 搜索 1 次 · 运行命令 1 次 · 其他 1 步 · 1 步失败 ▾"
         );
-        let command = words(&lid[1], "⎿");
-        assert!(
-            !command.is_empty() && command.iter().all(|s| *s == fold()),
-            "the lid's command recedes: {lid:?}"
-        );
+        assert_eq!(row.spans[0].style, bad());
+        for w in 0..60 {
+            assert!(tally.line(false, w).width() <= w as usize, "{w}");
+        }
     }
 
     /// A known tool called without its subject names nothing, rather than
@@ -7035,8 +7129,8 @@ mod tests {
 
     /// A running call is NOT painted the warning yellow: a call in flight is not
     /// a warning, and the yellow read as one. Its `●` is the accent and its name
-    /// the terminal's own foreground. A finished call's mark is grey (✓) or red
-    /// (✗), and none of the states borrow the warning role.
+    /// the terminal's own foreground. A finished call's is green or red, and none
+    /// of the states borrow the warning role.
     ///
     /// The assertion is on the role, never on a colour: a test that named
     /// `#ffcc00` would pass on a palette where yellow reads as red.
@@ -7322,29 +7416,6 @@ mod tests {
             note.style.fg,
             Some(crate::frame::Color::role(Role::Error)),
             "a fold swallowed the one thing that had to survive it: {rows:?}"
-        );
-
-        // A run still at the visible end of the stream draws the call in
-        // flight — the same two rows a single folded call draws, finished or
-        // not; once something visible has followed it, the lid is the count
-        // alone. The receding volume is the folded call's question
-        // (`summary_lines`), so here it is only asserted that the two forms stay
-        // the two forms.
-        let running = ToolCallBlock::group_lines(&pending, 3, 0, true, 80);
-        assert!(
-            running.iter().any(|l| l.plain().contains("ReadFile")),
-            "a live run does not show the call in it: {running:?}"
-        );
-        assert!(running.len() >= 2, "the call in flight lost its note");
-        let done = ToolCallBlock::group_lines(&failed, 3, 0, false, 80);
-        assert_eq!(
-            done.len(),
-            1,
-            "a followed run is the count and nothing else: {done:?}"
-        );
-        assert!(
-            done[0].plain().contains("已执行了 3 个工具"),
-            "the settled lid does not say how much ran: {done:?}"
         );
     }
 
@@ -8139,13 +8210,15 @@ mod tests {
 
     #[test]
     fn a_narrow_group_never_shows_only_the_last_digit_of_a_failure_count() {
-        let last = ToolCallBlock::pending("c", "read_file", "{}").with(Outcome::Ok("ok".into()));
-        for live in [true, false] {
-            let rows = ToolCallBlock::group_lines(&last, 13, 12, live, 6);
-            assert_eq!(rows.last().unwrap().plain(), "失败");
-            let rows = ToolCallBlock::group_lines(&last, 13, 12, live, 7);
-            assert_eq!(rows.last().unwrap().plain(), "12 失败");
+        let _locale = crate::i18n::test_lock();
+        let failed = ToolCallBlock::pending("c", "read_file", "{}")
+            .with(Outcome::Failed("no such file".into()));
+        let mut tally = Tally::default();
+        for _ in 0..12 {
+            tally.add(&failed);
         }
+        assert_eq!(tally.line(false, 8).plain(), "失败");
+        assert_eq!(tally.line(false, 9).plain(), "12 步失败");
     }
 
     #[test]
@@ -8175,8 +8248,7 @@ mod tests {
     /// failed says so in words, beside the reason when both fit and on a second
     /// row when the cause is too long for that.
     ///
-    /// The mark differs by shape as well as by colour, so a call in flight reads
-    /// apart from a finished one without a word for it.
+    /// The mark is a dot for all of them and its colour says how it went.
     #[test]
     fn a_folded_call_keeps_its_outcome_note_except_when_it_succeeded() {
         let ctx = crate::block::RenderCtx::bare(80);
@@ -8191,11 +8263,10 @@ mod tests {
             b.summary_lines(&ctx).iter().map(|l| l.plain()).collect()
         };
 
+        let mark = |b: ToolCallBlock| b.summary_lines(&ctx)[0].spans[0].style;
         assert_ne!(
-            folded(call())[0].chars().next(),
-            folded(call().with(Outcome::Ok("20 行".into())))[0]
-                .chars()
-                .next(),
+            mark(call()),
+            mark(call().with(Outcome::Ok("20 行".into()))),
             "a call still in flight reads like a finished one"
         );
         assert!(

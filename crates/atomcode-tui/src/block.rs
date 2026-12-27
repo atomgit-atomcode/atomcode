@@ -578,7 +578,6 @@ enum View {
     Folded,
     Excerpt,
     Repeated { count: usize },
-    Group { count: usize, failed: usize },
 }
 
 struct StoredRows {
@@ -762,26 +761,6 @@ impl Slot {
         self.tool_rows(ctx, View::Repeated { count }, || {
             call.repeated_lines(count, ctx)
         })
-    }
-
-    /// The lid belongs to the last call, but its failure count describes
-    /// the entire run. While live it shows the latest activity instead.
-    pub(crate) fn group_rows(
-        &self,
-        ctx: &RenderCtx,
-        count: usize,
-        failed: usize,
-        live: bool,
-    ) -> Arc<Vec<Line>> {
-        let Some(call) = self.block().content.as_tool_call() else {
-            return Arc::default();
-        };
-        let render =
-            || crate::content::ToolCallBlock::group_lines(call, count, failed, live, ctx.width);
-        if live {
-            return Arc::new(render());
-        }
-        self.tool_rows(ctx, View::Group { count, failed }, render)
     }
 
     fn tool_rows(
@@ -1552,16 +1531,10 @@ mod tests {
         assert_ne!(zh, en);
         assert_eq!(*en, done.summary_lines(&ctx));
         assert_eq!(*DrawnRows::default().rows_of(slot, &ctx), done.lines(&ctx));
-        for (count, failed, live) in [(2, 1, false), (3, 1, false), (3, 2, false), (3, 2, true)] {
-            let lid = slot.group_rows(&ctx, count, failed, live);
-            assert_eq!(
-                *lid,
-                ToolCallBlock::group_lines(&done, count, failed, live, ctx.width)
-            );
-            assert_eq!(
-                Arc::ptr_eq(&lid, &slot.group_rows(&ctx, count, failed, live)),
-                !live
-            );
+        for count in [2, 3] {
+            let rows = slot.repeated_rows(&ctx, count);
+            assert_eq!(*rows, done.repeated_lines(count, &ctx));
+            assert!(Arc::ptr_eq(&rows, &slot.repeated_rows(&ctx, count)));
         }
     }
 

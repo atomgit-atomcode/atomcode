@@ -626,6 +626,7 @@ fn ascii_for(ch: char) -> Option<&'static str> {
         // pointers
         '\u{25B8}' | '\u{25B6}' | '\u{25BA}' | '\u{276F}' => ">", // ▸ ▶ ► ❯
         '\u{25C2}' | '\u{25C0}' => "<",                           // ◂ ◀
+        '\u{25BE}' => "v",                                        // ▾
         // arrows
         '\u{2192}' | '\u{21D2}' | '\u{21A6}' | '\u{21B3}' | '\u{2794}' | '\u{27A4}' => ">",
         '\u{2190}' | '\u{21D0}' | '\u{21A9}' | '\u{21B5}' | '\u{23CE}' => "<",
@@ -884,6 +885,8 @@ pub enum Glyph {
     /// filled [`Glyph::Bullet`] of one that is on.
     Hollow,
     Pointer,
+    /// The same pointer turned down: what it stands for is listed under it.
+    Opened,
     /// The prompt marker.
     ///
     /// `❯` and not `›` on purpose: `›` is also ordinary punctuation, and the
@@ -993,6 +996,7 @@ pub fn glyph(unicode: bool, glyph: Glyph) -> &'static str {
             Bullet => "•",
             Hollow => "○",
             Pointer => "▸",
+            Opened => "▾",
             Prompt => "❯",
             Separator => "·",
             Thumb => "█",
@@ -1020,6 +1024,7 @@ pub fn glyph(unicode: bool, glyph: Glyph) -> &'static str {
             Bullet => "*",
             Hollow => "o",
             Pointer => ">",
+            Opened => "v",
             Prompt => ">",
             Separator => ".",
             Thumb => "#",
@@ -1638,6 +1643,7 @@ mod tests {
             Glyph::Bullet,
             Glyph::Hollow,
             Glyph::Pointer,
+            Glyph::Opened,
             Glyph::Prompt,
             Glyph::Thumb,
             Glyph::Track,
