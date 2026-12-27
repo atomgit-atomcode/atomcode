@@ -944,8 +944,27 @@ fn classify_review_error(content: String, open_timeout: bool) -> ToolResult {
 struct BatchOutcome {
     findings: Vec<Finding>,
     error: Option<String>,
-    unverified: usize,
+    // Keep verification status with each finding until retries are deduplicated.
+    unverified: Vec<Finding>,
     retry_smaller: bool,
+}
+
+/// All batches, retry parts and verification passes share this one deadline.
+/// The hook also sees only the time remaining when each pass actually starts.
+struct BatchBudget {
+    started: tokio::time::Instant,
+    duration: Duration,
+    deadline: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl BatchBudget {
+    fn stopped(&self, ctx: &ToolContext) -> bool {
+        ctx.cancel.is_cancelled() || self.deadline.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    fn remaining(&self) -> Duration {
+        self.duration.saturating_sub(self.started.elapsed())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,20 +986,23 @@ async fn run_batched_review(
     let (batches, omitted) = review_batches::plan(annotated, patch_limit);
     let total = batches.len();
     let duration = duration.unwrap_or(review_batches::TOTAL_TIMEOUT);
-    let deadline = crate::shared_review_deadline(Some(duration));
+    let budget = BatchBudget {
+        started: tokio::time::Instant::now(),
+        duration,
+        deadline: crate::shared_review_deadline(Some(duration)),
+    };
     let timing = timing.clone().bounded();
     let mut outcomes = stream::iter(batches.into_iter().enumerate())
         .map(|(index, batch)| {
             let provider = provider.clone();
             let timing = &timing;
-            let deadline = &deadline;
+            let budget = &budget;
             async move {
                 let label = format!("batch {}/{}", index + 1, total);
                 let scope_files = batch.describe();
                 ctx.progress
                     .emit(format!("{REVIEW_ACTIVITY_MARKER}review · {label}"));
-                if ctx.cancel.is_cancelled() || deadline.as_ref().is_some_and(|t| t.is_cancelled())
-                {
+                if budget.stopped(ctx) {
                     return (
                         index,
                         scope_files,
@@ -989,7 +1011,7 @@ async fn run_batched_review(
                             error: Some(
                                 "not started before cancellation or review deadline".into(),
                             ),
-                            unverified: 0,
+                            unverified: vec![],
                             retry_smaller: false,
                         },
                     );
@@ -1003,24 +1025,30 @@ async fn run_batched_review(
                     rules_dir,
                     provider.clone(),
                     timing,
-                    deadline,
+                    budget,
                     ctx,
                     verify,
                     deep,
-                    duration,
                 )
                 .await;
                 // Retry a failed batch once with smaller evidence, sharing
                 // the original concurrency slot and the review deadline.
-                if outcome.retry_smaller && batch.patch.len() > 1024 {
-                    let (parts, skipped) =
-                        review_batches::plan(&batch.patch, batch.patch.len() / 2);
-                    if parts.len() > 1 && skipped == 0 {
+                if outcome.retry_smaller && !budget.stopped(ctx) {
+                    if let Some(parts) = batch.retry_parts() {
                         let mut errors = Vec::new();
                         let mut all_timed_out = true;
                         for (part_index, part) in parts.iter().enumerate() {
                             let part_label =
                                 format!("{label}, retry part {}/{}", part_index + 1, parts.len());
+                            if budget.stopped(ctx) {
+                                all_timed_out = false;
+                                errors.push(format!(
+                                    "{part_label} and remaining parts not reviewed before cancellation or deadline"
+                                ));
+                                break;
+                            }
+                            ctx.progress
+                                .emit(format!("{REVIEW_ACTIVITY_MARKER}review · {part_label}"));
                             let retried = review_batch(
                                 part,
                                 &part_label,
@@ -1030,15 +1058,14 @@ async fn run_batched_review(
                                 rules_dir,
                                 provider.clone(),
                                 timing,
-                                deadline,
+                                budget,
                                 ctx,
                                 verify,
                                 deep,
-                                duration,
                             )
                             .await;
                             outcome.findings.extend(retried.findings);
-                            outcome.unverified += retried.unverified;
+                            outcome.unverified.extend(retried.unverified);
                             if let Some(error) = retried.error {
                                 all_timed_out &= is_review_open_timeout(&error);
                                 errors.push(format!(
@@ -1075,24 +1102,41 @@ async fn run_batched_review(
         .iter()
         .filter(|(_, _, outcome)| outcome.error.is_none())
         .count();
-    let timed_out = outcomes
-        .iter()
-        .any(|(_, _, outcome)| outcome.error.as_deref().is_some_and(is_review_open_timeout));
-    let unverified: usize = outcomes
-        .iter()
-        .map(|(_, _, outcome)| outcome.unverified)
-        .sum();
+    // The handoff turns this marker into a provider timeout. A round cap
+    // or omitted evidence must remain visible as incomplete review coverage.
+    let open_timeout = omitted == 0
+        && !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|(_, _, outcome)| outcome.error.as_deref().is_some_and(is_review_open_timeout));
+    // A retry can rediscover an issue from its parent. Reuse the same
+    // matching and priority rules for both the report and verification count.
     let merged = crate::fanout::merge_findings(
         outcomes
             .iter_mut()
-            .map(|(_, _, outcome)| ("batch", std::mem::take(&mut outcome.findings)))
+            .flat_map(|(_, _, outcome)| {
+                [
+                    ("batch", std::mem::take(&mut outcome.findings)),
+                    ("unverified", std::mem::take(&mut outcome.unverified)),
+                ]
+            })
             .collect(),
     );
+    let unverified = merged
+        .iter()
+        .filter(|item| !item.dimensions.contains(&"batch"))
+        .count();
     let mut findings: Vec<_> = merged.into_iter().map(|item| item.finding).collect();
     sort_findings(&mut findings);
-    let incomplete = completed != total || omitted > 0;
-    let deadline_exhausted = !ctx.cancel.is_cancelled()
-        && deadline.as_ref().is_some_and(|token| token.is_cancelled())
+    // The last verification can be cancelled after all patches were read.
+    // Patch coverage alone cannot establish a successful review.
+    let cancelled = ctx.cancel.is_cancelled();
+    let incomplete = cancelled || completed != total || omitted > 0;
+    let deadline_exhausted = !cancelled
+        && budget
+            .deadline
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
         && (completed != total || unverified > 0);
     let mut content = if incomplete || deadline_exhausted {
         let mut text = format!("Code review incomplete — {completed}/{total} batches completed. {} finding(s) from the evidence reviewed.\n", findings.len());
@@ -1123,13 +1167,16 @@ async fn run_batched_review(
     if unverified > 0 {
         content.push_str(&format!("{unverified} candidate(s) could not be reconfirmed using their assigned evidence and were retained.\n"));
     }
-    if deadline_exhausted {
+    if cancelled {
+        content.push_str("Review cancelled by user.\n");
+        err(content)
+    } else if deadline_exhausted {
         err(format!(
             "{REVIEW_DEADLINE}Review wall-clock budget ({}s) exhausted.\n{content}",
             duration.as_secs()
         ))
     } else if incomplete {
-        classify_review_error(content, timed_out && completed == 0)
+        classify_review_error(content, open_timeout)
     } else {
         ok(content)
     }
@@ -1145,21 +1192,17 @@ async fn review_batch(
     rules_dir: Option<&Path>,
     provider: Arc<dyn LlmProvider>,
     timing: &ReviewTiming,
-    deadline: &Option<tokio_util::sync::CancellationToken>,
+    budget: &BatchBudget,
     ctx: &ToolContext,
     verify: bool,
     deep: bool,
-    duration: Duration,
 ) -> BatchOutcome {
     let rules = render_rules_section(&batch.files, rules_dir);
     let files = batch.files.join("\n");
     let mut cfg = cfg.clone();
     cfg.review_paths = batch.files.clone();
-    cfg.max_rounds = Some(
-        cfg.max_rounds
-            .unwrap_or(review_batches::MAX_ROUNDS)
-            .min(review_batches::MAX_ROUNDS),
-    );
+    cfg.max_rounds = Some(batch.round_limit(deep, cfg.max_rounds));
+    cfg.max_turn_duration = Some(budget.remaining());
     cfg.progress_label = Some(label.into());
     if deep {
         cfg = cfg.with_persona_append("\n\nCheck correctness, security, performance, tests and public contracts for the assigned changes.");
@@ -1171,20 +1214,23 @@ async fn review_batch(
     let (stop, error, report, code) = run_review_pass(
         &cfg,
         provider.clone(),
-        deadline,
+        &budget.deadline,
         &ctx.cancel,
         &timing.pass("batch", None),
         task,
         Some(patch.clone()),
     )
     .await;
-    let retry_smaller = matches!(
-        code.as_deref(),
-        Some(review_batches::INPUT_BUDGET_CODE | atomcode_kernel::stream::OPEN_TIMEOUT_CODE)
-    );
-    let error = review_failure_reason(&stop, error, deadline, Some(duration))
+    // MaxRounds has a structured stop reason but no provider error code.
+    // Reading the patch and completing requires at least two rounds.
+    let retry_smaller = (stop == StopReason::MaxRounds && cfg.max_rounds != Some(1))
+        || matches!(
+            code.as_deref(),
+            Some(review_batches::INPUT_BUDGET_CODE | atomcode_kernel::stream::OPEN_TIMEOUT_CODE)
+        );
+    let error = review_failure_reason(&stop, error, &budget.deadline, Some(budget.duration))
         .or_else(|| (!patch.was_read()).then(|| "reviewer did not read the assigned diff".into()));
-    let findings: Vec<_> = report
+    let mut findings: Vec<_> = report
         .findings()
         .into_iter()
         .filter(|finding| {
@@ -1195,22 +1241,25 @@ async fn review_batch(
         })
         .collect();
 
-    let mut unverified = 0;
+    let mut unverified = Vec::new();
     if verify {
-        for candidate in &findings {
-            if ctx.cancel.is_cancelled() || deadline.as_ref().is_some_and(|t| t.is_cancelled()) {
-                unverified += 1;
+        // Verification tests one candidate, not the entire complex batch.
+        cfg.max_rounds = cfg.max_rounds.map(|n| n.min(review_batches::BASE_ROUNDS));
+        for candidate in std::mem::take(&mut findings) {
+            if budget.stopped(ctx) {
+                unverified.push(candidate);
                 continue;
             }
+            cfg.max_turn_duration = Some(budget.remaining());
             let evidence = Arc::new(ReviewPatch::new(batch.patch.clone()));
             let task = format!(
                 "{instructions}\n\nCall read_review_patch to read the candidate's assigned batch.                  Re-report only if the available evidence confirms it.\n\n{}",
-                render_verify_task(candidate, &rules, ""),
+                render_verify_task(&candidate, &rules, ""),
             );
             let (stop, error, report, _) = run_review_pass(
                 &cfg,
                 provider.clone(),
-                deadline,
+                &budget.deadline,
                 &ctx.cancel,
                 &timing.pass("verify_batch", None),
                 task,
@@ -1220,9 +1269,11 @@ async fn review_batch(
             if stop != StopReason::Stopped
                 || error.is_some()
                 || !evidence.was_read()
-                || !verify_reconfirms(candidate, &report.findings())
+                || !verify_reconfirms(&candidate, &report.findings())
             {
-                unverified += 1;
+                unverified.push(candidate);
+            } else {
+                findings.push(candidate);
             }
         }
     }
@@ -2124,6 +2175,225 @@ mod tests {
         }
     }
 
+    /// One patch read, a configurable number of distinct findings, then a
+    /// text-only stop. The real kernel (not the provider) trips MaxRounds.
+    #[derive(Default)]
+    struct RoundBatchProvider {
+        original_findings: usize,
+        retry_findings: usize,
+        originals: AtomicU32,
+        retries: AtomicU32,
+        stall_retry: bool,
+        cancel_followup: Option<tokio_util::sync::CancellationToken>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RoundBatchProvider {
+        fn model_name(&self) -> &str {
+            "round-batch-fixture"
+        }
+
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let retry = messages.iter().any(|m| m.text.contains(", retry part "));
+            let verify = messages
+                .iter()
+                .any(|m| m.text.contains("candidate's assigned batch"));
+            let step = messages.iter().filter(|m| m.role == Role::Tool).count();
+            let count = if !messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.text.contains("diff --git a/a.rs "))
+            {
+                0
+            } else if retry {
+                self.retry_findings
+            } else {
+                self.original_findings
+            };
+            let event = if step == 0 {
+                if retry {
+                    self.retries.fetch_add(1, Ordering::SeqCst);
+                } else if !verify {
+                    self.originals.fetch_add(1, Ordering::SeqCst);
+                }
+                if verify || retry {
+                    if let Some(cancel) = &self.cancel_followup {
+                        cancel.cancel();
+                        std::future::pending::<()>().await;
+                    }
+                    if self.stall_retry {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                StreamEvent::ToolCall(ToolCall {
+                    id: "evidence".into(),
+                    name: "read_review_patch".into(),
+                    arguments: "{}".into(),
+                })
+            } else if !verify && step <= count {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("issue-{step}"),
+                    name: "report_finding".into(),
+                    arguments: json!({
+                        "title": format!("fixture issue {step}"),
+                        "body": "changed code",
+                        "priority": "P1", "confidence": 0.9,
+                        "file_path": "a.rs", "line_start": step, "line_end": step,
+                    })
+                    .to_string(),
+                })
+            } else {
+                StreamEvent::TextDelta("Finished.".into())
+            };
+            Ok(stream::iter([event, StreamEvent::Done { truncated: false }]).boxed())
+        }
+    }
+
+    fn round_fixture() -> String {
+        let changes = (1..=80)
+            .map(|n| format!("+let row_{n} = {n};\n"))
+            .collect::<String>();
+        annotate_diff_line_numbers(&format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,80 @@\n{changes}"
+        ))
+    }
+
+    async fn run_round_fixture(
+        provider: Arc<RoundBatchProvider>,
+        cap: u32,
+        verify: bool,
+    ) -> ToolResult {
+        let mut cfg = ReviewAgentConfig::new("", "", "round-batch-fixture", ".", test_dirs());
+        cfg.max_rounds = Some(cap);
+        let mut ctx = ctx_in(Path::new("."));
+        if let Some(token) = &provider.cancel_followup {
+            ctx.cancel = token.clone();
+        }
+        // Reproduce the original 3/4 coverage failure: only a.rs needs
+        // several rounds. The first three batches must never be replayed.
+        let patch = round_fixture();
+        let diff = ["b.rs", "c.rs", "d.rs", "a.rs"]
+            .map(|file| patch.replace("a.rs", file))
+            .concat();
+        run_batched_review(
+            &diff,
+            patch.len(),
+            "round fixture",
+            4,
+            "",
+            &cfg,
+            None,
+            provider,
+            &ReviewTiming::new(None),
+            &ctx,
+            verify,
+            true,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_progressing_deep_batch_can_finish_after_twelve_rounds_without_restarting() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 12,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 200, false).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("12 finding(s)"),
+            "{}",
+            result.content
+        );
+        assert_eq!(provider.retries.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_round_limited_batch_recovers_once_and_keeps_distinct_unverified_findings() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 2,
+            retry_findings: 1,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 3, true).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Batch coverage: 4/4 complete."));
+        assert_eq!(provider.originals.load(Ordering::SeqCst), 4);
+        assert_eq!(result.content.matches("fixture issue 1").count(), 1);
+        assert_eq!(result.content.matches("fixture issue 2").count(), 1);
+        assert!(
+            result
+                .content
+                .contains("2 candidate(s) could not be reconfirmed"),
+            "{}",
+            result.content
+        );
+        assert_eq!(provider.retries.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn retries_that_hit_the_round_limit_remain_incomplete_and_do_not_recurse() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 2,
+            retry_findings: 2,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 3, false).await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("3/4 batches completed"));
+        assert!(result.content.contains("max rounds (3) reached"));
+        assert_eq!(result.content.matches("fixture issue 1").count(), 1);
+        let attempts = provider.retries.load(Ordering::SeqCst);
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            result.content.matches("retry part ").count(),
+            attempts as usize
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancellation_and_the_shared_deadline_prevent_further_retry_parts() {
+        for cancel in [false, true] {
+            let provider = Arc::new(RoundBatchProvider {
+                original_findings: 2,
+                stall_retry: true,
+                cancel_followup: cancel.then(tokio_util::sync::CancellationToken::new),
+                ..Default::default()
+            });
+            let result = run_round_fixture(provider.clone(), 3, false).await;
+            assert!(result.is_error, "{}", result.content);
+            assert_eq!(provider.retries.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                review_deadline_detail(&result.content).is_some(),
+                !cancel,
+                "{}",
+                result.content
+            );
+            assert!(result.content.contains("fixture issue 2"));
+            assert!(result.content.contains("3/4 batches completed"));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelling_verification_does_not_report_success_when_all_patches_were_read() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 1,
+            cancel_followup: Some(tokio_util::sync::CancellationToken::new()),
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider, 3, true).await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("cancelled by user"));
+        assert!(result.content.contains("fixture issue 1"));
+        assert!(result.content.contains("4/4 batches completed"));
+        assert!(review_deadline_detail(&result.content).is_none());
+    }
+
     #[derive(Default)]
     struct BoundedBatchProvider {
         active: AtomicU32,
@@ -2346,6 +2616,53 @@ mod tests {
         assert!(
             detail.contains("waiting for model response headers"),
             "{detail}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn mixed_round_and_header_failures_are_not_a_provider_timeout() {
+        let patch = annotate_diff_line_numbers(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let diff = format!("{patch}{}", patch.replace("a.rs", "b.rs"));
+        let mut cfg = ReviewAgentConfig::new("", "", "bounded-review-fixture", ".", test_dirs());
+        cfg.max_rounds = Some(1);
+        let result = run_batched_review(
+            &diff,
+            patch.len(),
+            "mixed failures",
+            2,
+            "",
+            &cfg,
+            None,
+            Arc::new(BoundedBatchProvider {
+                stall_batch: Some("Assigned batch 2/2."),
+                ..Default::default()
+            }),
+            &ReviewTiming::new(None),
+            &ctx_in(Path::new(".")),
+            false,
+            true,
+            None,
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains("max rounds (1) reached"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("waiting for model response headers"),
+            "{}",
+            result.content
+        );
+        assert!(
+            review_open_timeout_detail(&result.content).is_none(),
+            "{}",
+            result.content
         );
     }
 

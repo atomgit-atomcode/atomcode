@@ -16,7 +16,7 @@ pub(crate) const CONCURRENCY: usize = 2;
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
-pub(crate) const MAX_ROUNDS: u32 = 12;
+pub(crate) const BASE_ROUNDS: u32 = 12;
 pub(crate) const INPUT_BUDGET_CODE: &str = "review_input_budget";
 const EVIDENCE_RESULT_BYTES: usize = 8 * 1024;
 const RETAINED_EVIDENCE_BYTES: usize = 32 * 1024;
@@ -179,6 +179,29 @@ fn decode_git_path(path: &str, prefix: &str) -> Option<String> {
 }
 
 impl Batch {
+    /// A large single file and a collection of small files can both require
+    /// more investigation. Count the larger cost once, even when both apply.
+    pub(crate) fn round_limit(&self, deep: bool, configured: Option<u32>) -> u32 {
+        let by_size = self.patch.len().saturating_sub(1) / (16 * 1024);
+        let by_files = self.files.len().saturating_sub(1) / 4;
+        let tier = by_size.max(by_files).min(2) as u32;
+        let limit = BASE_ROUNDS + 4 * (tier + u32::from(deep));
+        configured.map_or(limit, |cap| cap.min(limit))
+    }
+
+    /// Split at most once. A line which no longer fits, or too many fragments
+    /// from repeated file headers, must not turn a failure into full coverage.
+    pub(crate) fn retry_parts(&self) -> Option<Vec<Batch>> {
+        if self.patch.len() <= 1024 {
+            return None;
+        }
+        // Repeated file and hunk headers consume space in both halves. A
+        // strict 50% limit usually creates a third pass for a few last lines.
+        let slack = (self.patch.len() / 10).min(1024);
+        let (parts, omitted) = plan(&self.patch, self.patch.len() / 2 + slack);
+        (omitted == 0 && (2..=4).contains(&parts.len())).then_some(parts)
+    }
+
     fn new(patch: String) -> Self {
         let mut files = Vec::new();
         let mut lines = patch.lines().peekable();
@@ -333,6 +356,35 @@ impl Tool for ReviewPatch {
 mod tests {
     use super::*;
     use atomcode_kernel::tool::ToolCall;
+
+    #[test]
+    fn batch_rounds_follow_size_or_breadth_and_respect_lower_caps() {
+        for (bytes, files, rounds) in [
+            (16 * 1024, 4, 12),
+            (16 * 1024 + 1, 2, 16),
+            (1024, 5, 16),
+            (PATCH_BYTES, 2, 20),
+            (4096, 13, 20),
+            (PATCH_BYTES, 50, 20),
+        ] {
+            let batch = Batch {
+                patch: "x".repeat(bytes),
+                files: (0..files).map(|n| format!("{n}.rs")).collect(),
+            };
+            assert_eq!(batch.round_limit(false, None), rounds);
+            assert_eq!(batch.round_limit(true, Some(200)), rounds + 4);
+            assert_eq!(batch.round_limit(true, Some(6)), 6);
+        }
+    }
+
+    #[test]
+    fn a_retry_never_drops_an_oversized_line_to_claim_coverage() {
+        let patch = format!(
+            "diff --git a/a b/a\n@@ -0,0 +1 @@\n1: +{}\n",
+            "x".repeat(2000)
+        );
+        assert!(Batch::new(patch).retry_parts().is_none());
+    }
 
     #[test]
     fn repeated_evidence_reads_keep_the_patch_reasoning_and_latest_results() {

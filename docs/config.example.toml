@@ -264,9 +264,14 @@ mode = "follow_system"
 #   ATOMCODE_GOAL_MAX_ROUNDS=300
 #   ATOMCODE_GOAL_MAX_DURATION_SECS=0
 # /loop 使用 [loop_config] 的 max_rounds，并可由 ATOMCODE_LOOP_MAX_ROUNDS 覆盖；0 表示不设上限。
-# 内嵌 code_review 在父回合等待期间有自己的默认保险（200 轮/900 秒），均可覆盖，0 为关闭：
+# 内嵌 code_review 默认每次审查调用最多 200 轮，整次审查共用 900 秒。0 关闭对应的通用限制。
 #   ATOMCODE_REVIEW_MAX_ROUNDS=200
 #   ATOMCODE_REVIEW_MAX_DURATION_SECS=900
+# 大改动分批审查时，每批按带行号的补丁大小和文件数取较高档，普通审查为 12/16/20 轮
+# （每 16 KiB 或 4 个文件一档，最多三档），深度审查各加 4 轮。单条发现的复核最多 12 轮。
+# 轮次配置低于分批上限时取较小值，设为 0 仍保留分批上限。总时长设为 0 时，分批审查共用 600 秒。
+# 轮次耗尽、输入超限或等待响应头超时时，只对能完整拆分的失败批次重试一次。
+# 所有批次、重试和复核共用原截止时间。未完成的批次会列出原因，已发现的问题去重保留。
 # 约 5 分钟开始软提醒收尾，不会因此终止；deep 与 verify 共用同一时间预算。
 # 工具返回的截断阈值见下方 [tools.output]；环境变量优先于配置文件：
 #   ATOMCODE_TOOL_OUTPUT_THRESHOLD_BYTES=204800
