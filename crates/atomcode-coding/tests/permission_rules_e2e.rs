@@ -281,7 +281,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates() {
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
 async fn project_authorized_test_loops_run_through_the_native_security_gates_on_windows() {
-    // `detect_windows_bash` looks for Git Bash, and its portable second probe is `where git`,
+    // `detect_windows_bash` looks for Git Bash, and its portable second probe is `git` on PATH,
     // so a `git` on PATH is the signal that the bash tool will run this command in a POSIX
     // shell rather than cmd.exe.
     let has_git_bash = std::process::Command::new("where")

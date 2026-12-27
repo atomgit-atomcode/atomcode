@@ -458,34 +458,50 @@ fn shell_command(command: &str) -> tokio::process::Command {
     }
 }
 
-/// Run one hook: pipe `stdin_json` to it (CC's `json.load(sys.stdin)` contract),
-/// honor the timeout, and return `(exit_code, stdout, stderr)`. `exit_code` is the
-/// process exit status — `None` when the child was killed by a signal. stderr is
-/// captured (not discarded) so callers can (a) surface a real block reason and
-/// (b) tell a DELIBERATE exit-2 block from a hook that merely failed to launch (see
-/// [`deliberate_block_reason`]). The OUTER `None` (timeout / spawn-failure) → the
-/// caller treats it as a silent continue.
-///
-/// The hook runs **in the project** (`project_dir`) and is told where it is, as
-/// `ATOMCODE_PROJECT_DIR` and Claude Code's `CLAUDE_PROJECT_DIR`. That is what
-/// lets one hooks file serve every place the project is mounted — the command
-/// names its script `./hooks/x.sh` or `"$ATOMCODE_PROJECT_DIR"/hooks/x.sh`.
-/// Variables are the shell's to expand, never substituted into the command
-/// here: a value spliced into a shell line would be parsed as shell.
-/// Avoid Windows' implicit current-directory executable search for interpreters.
+/// The program a plugin hook's interpreter name stands for on Windows, never one from the
+/// current directory. `bash`/`sh` are the shell the bash tool uses: the first `bash.exe`
+/// on PATH is usually the WSL launcher, which cannot open a Windows path, and Git for
+/// Windows by default puts only `git` on PATH.
 #[cfg(windows)]
 fn plugin_interpreter(name: &str) -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or("interpreter PATH is unavailable")?;
-    for directory in std::env::split_paths(&path).filter(|directory| directory.is_absolute()) {
-        for suffix in [".exe", ".com"] {
-            let candidate = directory.join(format!("{name}{suffix}"));
-            if candidate.is_file() {
-                return std::fs::canonicalize(candidate)
-                    .map_err(|_| "plugin interpreter is unavailable".into());
-            }
-        }
+    if matches!(name, "bash" | "sh") {
+        let bash = crate::tools::bash::detect_windows_bash()
+            .ok_or("this plugin hook needs bash; install Git for Windows (WSL cannot run it)")?;
+        let sh = bash.with_file_name("sh.exe");
+        return Ok(if name == "sh" && sh.is_file() {
+            sh
+        } else {
+            bash
+        });
     }
-    Err("plugin interpreter was not found in an absolute PATH directory".into())
+    let program = crate::tools::bash::programs_on_path(name)
+        .into_iter()
+        .next()
+        .ok_or("plugin interpreter was not found in an absolute PATH directory")?;
+    crate::pathnorm::canonicalize(&program).map_err(|_| "plugin interpreter is unavailable".into())
+}
+
+/// PATH with `shell`'s own directory first, so a `bash` the hook script starts in turn is
+/// the same one and not the WSL launcher.
+#[cfg(windows)]
+fn path_led_by(shell: &Path) -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let own = shell.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&path))).ok()
+}
+
+/// How a checked script is spelled to its interpreter. Canonical Windows paths start with
+/// `\\?\`, which Git Bash reports as a missing file; forward slashes also keep a script's
+/// own `${0%/*}` working.
+fn interpreter_argument(script: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        crate::pathnorm::to_display(script).into()
+    }
+    #[cfg(not(windows))]
+    {
+        script.into()
+    }
 }
 
 // Recognize only a fixed import wrapper with literal path arguments. Never
@@ -674,9 +690,15 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
     }
     let mut command = if let Some(interpreter) = interpreter {
         #[cfg(windows)]
+        let shell = matches!(interpreter.as_str(), "bash" | "sh");
+        #[cfg(windows)]
         let interpreter = plugin_interpreter(&interpreter)?;
-        let mut command = tokio::process::Command::new(interpreter);
-        command.arg(&script);
+        let mut command = tokio::process::Command::new(&interpreter);
+        #[cfg(windows)]
+        if let Some(path) = shell.then(|| path_led_by(&interpreter)).flatten() {
+            command.env("PATH", path);
+        }
+        command.arg(interpreter_argument(&script));
         command
     } else {
         // Batch files are shell programs and cannot use direct argv semantics.
@@ -716,6 +738,20 @@ pub(crate) fn validate_plugin_hook(
     plugin_hook_command(&config).map(|_| ())
 }
 
+/// Run one hook: pipe `stdin_json` to it (CC's `json.load(sys.stdin)` contract),
+/// honor the timeout, and return `(exit_code, stdout, stderr)`. `exit_code` is the
+/// process exit status — `None` when the child was killed by a signal. stderr is
+/// captured (not discarded) so callers can (a) surface a real block reason and
+/// (b) tell a DELIBERATE exit-2 block from a hook that merely failed to launch (see
+/// [`deliberate_block_reason`]). The OUTER `None` (timeout / spawn-failure) → the
+/// caller treats it as a silent continue.
+///
+/// The hook runs **in the project** (`project_dir`) and is told where it is, as
+/// `ATOMCODE_PROJECT_DIR` and Claude Code's `CLAUDE_PROJECT_DIR`. That is what
+/// lets one hooks file serve every place the project is mounted — the command
+/// names its script `./hooks/x.sh` or `"$ATOMCODE_PROJECT_DIR"/hooks/x.sh`.
+/// Variables are the shell's to expand, never substituted into the command
+/// here: a value spliced into a shell line would be parsed as shell.
 async fn run_command_hook(
     hook: &HookConfig,
     project_dir: &str,
@@ -2383,6 +2419,11 @@ mod tests {
         HookConfig::from_plugin_spec("PreToolUse", None, command.into(), None, root.into()).unwrap()
     }
 
+    /// The argument a checked script is handed to its interpreter as.
+    fn checked_argument(script: &Path) -> std::ffi::OsString {
+        interpreter_argument(&std::fs::canonicalize(script).unwrap())
+    }
+
     /// A plugin entry point whose interpreter actually resolves on this host.
     ///
     /// The pre-check resolves a bare interpreter name against PATH and accepts only a real
@@ -2423,9 +2464,7 @@ mod tests {
         let command = plugin_hook_command(&hook).unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
-            [std::fs::canonicalize(root.path().join("start.js"))
-                .unwrap()
-                .as_os_str()]
+            [checked_argument(&root.path().join("start.js"))]
         );
         let hook = plugin_config(
             root.path(),
@@ -2455,33 +2494,61 @@ mod tests {
         assert!(plugin_hook_command(&plugin_config(root.path(), &escape)).is_err());
     }
 
-    /// Superpowers 7.1.0 dropped the heredoc from its wrapper: the bash half is now
-    /// lines that start with `:;`, a no-op to bash and a label to cmd.
-    #[test]
-    fn a_label_prefixed_polyglot_batch_file_runs_its_bash_half() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("run-hook.cmd"),
+    /// Both wrappers superpowers has shipped: up to 7.0.x a heredoc over the batch half,
+    /// from 7.1.0 lines that start with `:;`, a no-op to bash and a label to cmd. They are
+    /// run, not just recognized: on Windows the right shell must open the script, and the
+    /// `bash` the wrapper starts in turn must open the next one.
+    #[tokio::test]
+    async fn polyglot_batch_files_run_their_bash_half() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("plug in 插件");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("session-start"), "printf 'started %s' \"$1\"").unwrap();
+        for wrapper in [
+            ": << 'CMDBLOCK'\n\
+             @echo off\n\
+             exit /b 1\n\
+             CMDBLOCK\n\
+             here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
+             exec bash \"$here/$1\" \"$2\"\n",
             ":; [ $# -ge 1 ] || exit 0\n\
-             :; exec bash \"${0%[/\\\\]*}/$1\"\n\
+             :; exec bash \"${0%[/\\\\]*}/$1\" \"$2\"\n\
              @echo off\n\
              exit /b 1\n",
-        )
-        .unwrap();
-        std::fs::write(root.path().join("session-start"), "printf started").unwrap();
-        let hook = plugin_config(
-            root.path(),
-            "\"${CLAUDE_PLUGIN_ROOT}/run-hook.cmd\" session-start",
-        );
-        let mut command = plugin_hook_command(&hook).unwrap();
-        assert!(command
-            .as_std()
-            .get_program()
-            .to_string_lossy()
-            .contains("bash"));
-        assert_eq!(command.as_std().get_args().last().unwrap(), "session-start");
-        #[cfg(unix)]
-        assert_eq!(command.as_std_mut().output().unwrap().stdout, b"started");
+        ] {
+            std::fs::write(root.join("run-hook.cmd"), wrapper).unwrap();
+            let hook = plugin_config(
+                &root,
+                "\"${CLAUDE_PLUGIN_ROOT}/run-hook.cmd\" session-start 'a b'",
+            );
+            let (code, stdout, stderr) =
+                run_command_hook(&hook, parent.path().to_str().unwrap(), "{}")
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(0), "started a b"),
+                "{wrapper}\n{stderr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_shell_scripts_run_under_sh_and_bash() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("check.sh"), "printf 'ran %s' \"${0##*/}\"").unwrap();
+        for shell in ["sh", "bash"] {
+            let hook = plugin_config(root.path(), &format!("{shell} check.sh"));
+            let (code, stdout, stderr) =
+                run_command_hook(&hook, root.path().to_str().unwrap(), "{}")
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(0), "ran check.sh"),
+                "{shell}: {stderr}"
+            );
+        }
     }
 
     #[test]
@@ -2547,7 +2614,7 @@ mod tests {
         let command = plugin_hook_command(&hook).unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
-            [std::fs::canonicalize(script).unwrap().as_os_str()]
+            [checked_argument(&script)]
         );
         for arguments in [
             "'..','outside.js'",
@@ -2573,12 +2640,7 @@ mod tests {
         let command =
             plugin_hook_command(&plugin_config(root.path(), &wrapper("check.js"))).unwrap();
         let args: Vec<_> = command.as_std().get_args().collect();
-        assert_eq!(
-            args,
-            [std::fs::canonicalize(root.path().join("check.js"))
-                .unwrap()
-                .as_os_str()]
-        );
+        assert_eq!(args, [checked_argument(&root.path().join("check.js"))]);
         for path in ["../check.js", "check.js');evil('//", "missing.js"] {
             assert!(plugin_hook_command(&plugin_config(root.path(), &wrapper(path))).is_err());
         }

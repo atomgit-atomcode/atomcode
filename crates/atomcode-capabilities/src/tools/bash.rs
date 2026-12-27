@@ -671,10 +671,10 @@ impl LivePipe {
 /// on THIS machine. The single source of truth for both the tool description AND the
 /// system-prompt `Shell:` line, so the model is told the shell IT ACTUALLY GETS instead
 /// of a hard-coded lie. `#[cfg(windows)]` consults the cached `detect_windows_bash()` —
-/// its FIRST call runs up to a few synchronous, console-suppressed probes (`where bash`,
-/// `where git`, then `reg query`), then memoizes; every later call (and `build_command`)
-/// reuses the cache. Elsewhere the tool always uses a real `bash`, so the Windows
-/// cmd-vs-bash fork does not apply and this is `false`.
+/// its FIRST call looks along PATH and may run a synchronous, console-suppressed `reg query`,
+/// then memoizes; every later call (and `build_command`) reuses the cache. Elsewhere the
+/// tool always uses a real `bash`, so the Windows cmd-vs-bash fork does not apply and this
+/// is `false`.
 pub(crate) fn windows_bash_active() -> bool {
     #[cfg(windows)]
     {
@@ -1109,57 +1109,53 @@ fn parse_reg_install_path(reg_stdout: &str) -> Option<&str> {
     })
 }
 
-/// Detect a Git Bash / MSYS2 bash on Windows. Checks PATH (`where bash`) then common
+/// Every `<name>.exe` / `<name>.com` on PATH, in PATH order. Absolute directories only and
+/// never the current one: `where <name>` searches that FIRST, so a project carrying its own
+/// `bash.exe` would have it run as the shell.
+#[cfg(windows)]
+pub(crate) fn programs_on_path(name: &str) -> Vec<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            [".exe", ".com"].map(|suffix| directory.join(format!("{name}{suffix}")))
+        })
+        .filter(|candidate| candidate.is_file())
+        .collect()
+}
+
+/// Detect a Git Bash / MSYS2 bash on Windows. Checks PATH then common
 /// install locations. Deliberately EXCLUDES the WSL launcher (see `is_wsl_launcher`) —
 /// only shells that inherit the Windows PATH and honor a Windows cwd are usable here.
 /// Returns the resolved path so the caller can `Command::new(path)`; `None` if no usable
 /// bash is available (cmd.exe fallback).
 ///
-/// Cheap to call (one `where` + a few `stat`s); cached per-process via `std::sync::OnceLock`.
+/// Cheap to call (a few `stat`s, at worst a `reg query`); cached per-process via
+/// `std::sync::OnceLock`.
 #[cfg(windows)]
-fn detect_windows_bash() -> Option<std::path::PathBuf> {
+pub(crate) fn detect_windows_bash() -> Option<std::path::PathBuf> {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
-            // 1. PATH lookup via `where bash` (cmd.exe builtin, always available). SKIP the
-            // WSL launcher — it is usually first on PATH but runs in the Linux distro.
-            // CREATE_NO_WINDOW: this now runs at prompt-build time (to label the shell), so a
-            // bare spawn would flash a console window on every launch (the daemon/headless
-            // flicker class). Suppress it — one probe per process, cached below.
-            let mut where_bash = std::process::Command::new("where");
-            where_bash.arg("bash");
-            crate::process_utils::suppress_console_window_sync(&mut where_bash);
-            let where_out = where_bash.output();
-            if let Ok(o) = where_out {
-                if o.status.success() {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    for line in txt.lines() {
-                        let p = std::path::PathBuf::from(line.trim());
-                        if p.is_file() && !is_wsl_launcher(&p) {
-                            return Some(p);
-                        }
-                    }
-                }
+            // 1. PATH lookup. SKIP the WSL launcher — it is usually first on PATH but runs in
+            // the Linux distro.
+            if let Some(bash) = programs_on_path("bash")
+                .into_iter()
+                .find(|p| !is_wsl_launcher(p))
+            {
+                return Some(bash);
             }
             // 2. Derive from `git.exe` on PATH. Git for Windows installed ANYWHERE (incl. a
             // non-`C:` drive like `D:\program\git`) is found here even when its `bin\bash.exe`
             // is not on PATH — as long as `git` is (the common case). `bash.exe` lives beside
             // git under `<root>\bin`.
-            let mut where_git = std::process::Command::new("where");
-            where_git.arg("git");
-            crate::process_utils::suppress_console_window_sync(&mut where_git);
-            if let Ok(o) = where_git.output() {
-                if o.status.success() {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    for line in txt.lines() {
-                        if let Some(b) = bash_beside_git(&std::path::PathBuf::from(line.trim())) {
-                            if b.is_file() && !is_wsl_launcher(&b) {
-                                return Some(b);
-                            }
-                        }
-                    }
-                }
+            if let Some(bash) = programs_on_path("git")
+                .iter()
+                .filter_map(|git| bash_beside_git(git))
+                .find(|b| b.is_file() && !is_wsl_launcher(b))
+            {
+                return Some(bash);
             }
             // 3. `GIT_INSTALL_ROOT` env var (some setups export it) → `<root>\bin\bash.exe`.
             if let Ok(root) = std::env::var("GIT_INSTALL_ROOT") {
@@ -1173,9 +1169,9 @@ fn detect_windows_bash() -> Option<std::path::PathBuf> {
                 r"HKLM\SOFTWARE\GitForWindows",
                 r"HKLM\SOFTWARE\WOW6432Node\GitForWindows",
             ] {
-                // Suppress the console window like the `where` probes above — this path is
-                // reached on eager (prompt-build) detection when NO bash/git is on PATH, i.e.
-                // exactly the cmd.exe users, who would otherwise see a `reg` window flash.
+                // CREATE_NO_WINDOW: this path is reached on eager (prompt-build) detection
+                // when NO bash/git is on PATH, i.e. exactly the cmd.exe users, who would
+                // otherwise see a `reg` window flash on every launch.
                 let mut reg = std::process::Command::new("reg");
                 reg.args(["query", key, "/v", "InstallPath"]);
                 crate::process_utils::suppress_console_window_sync(&mut reg);
@@ -5389,6 +5385,49 @@ mod tests {
             assert!(path.starts_with("/usr/bin:/bin"));
             assert!(!path.ends_with(':'));
         }
+    }
+
+    /// A project that carries its own `bash.exe` / `git.exe` must not become the shell.
+    /// The working directory belongs to the whole process, so the lookup runs in a copy of
+    /// this test started inside such a project.
+    #[cfg(windows)]
+    #[test]
+    fn windows_bash_lookup_ignores_the_working_directory() {
+        const INSIDE: &str = "ATOMCODE_TEST_BASH_LOOKUP_INSIDE";
+        if std::env::var_os(INSIDE).is_some() {
+            let here = std::env::current_dir().unwrap();
+            assert!(here.join("bash.exe").is_file());
+            for name in ["bash", "git"] {
+                for found in programs_on_path(name) {
+                    assert!(!found.starts_with(&here), "{}", found.display());
+                }
+            }
+            if let Some(bash) = detect_windows_bash() {
+                assert!(!bash.starts_with(&here), "{}", bash.display());
+            }
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for program in ["bash.exe", "git.exe"] {
+            std::fs::write(bin.join(program), "").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::bash::tests::windows_bash_lookup_ignores_the_working_directory",
+            ])
+            .env(INSIDE, "1")
+            .current_dir(&bin)
+            .output()
+            .unwrap();
+        let stdout = decode_output(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            decode_output(&output.stderr)
+        );
     }
 
     #[cfg(windows)]

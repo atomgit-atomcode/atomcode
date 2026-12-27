@@ -113,7 +113,9 @@ Plugin examples: `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/check.py"` or
 programs into scripts. Known Node path-only wrappers are normalized to their
 script entry point. Batch/bash polyglot `.cmd` wrappers, whose first line starts
 with `: << 'CMDBLOCK'` or `:;`, run through bash with literal arguments; ordinary
-`.cmd`/`.bat` files remain unsupported.
+`.cmd`/`.bat` files remain unsupported. On Windows, `sh` and `bash` mean the shell
+from Git for Windows or MSYS2, found on PATH or beside `git`; the WSL `bash.exe` is
+never used, because it cannot open Windows paths.
 Plugin-root placeholders are resolved as paths; arbitrary shell expansion is not
 performed. Invalid plugin configurations are withheld at load and cannot be
 trusted; inspect `atomcode hooks list`, repair the command or disable the plugin.

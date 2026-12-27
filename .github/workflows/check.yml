@@ -274,6 +274,13 @@ jobs:
           cargo nextest run -p atomcode-capabilities --lib
           -E 'test(windows_encoding_tests) | test(windows_powershell_versions) | test(chinese_workspace_paths) | test(encoded_command_preserves) | test(windows_diagnostics)'
 
+      # A plugin's shell hooks must reach Git Bash, not the WSL launcher, and never a
+      # bash.exe that sits in the project. The hooks module is behind `cc-hooks`.
+      - name: Run plugin shell hooks through Git Bash
+        run: >-
+          cargo nextest run -p atomcode-capabilities --features cc-hooks --lib
+          -E 'test(polyglot_batch_files_run) | test(plugin_shell_scripts_run) | test(windows_bash_lookup)'
+
       - name: Check Windows credential ACLs with a restricted reader
         run: >-
           cargo nextest run -p atomcode-config --lib
