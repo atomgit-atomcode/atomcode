@@ -4,6 +4,7 @@ import {connectConversationStop, watchConversationStop} from '../lib/dshShortcut
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
+import { useComposerToolbarHold } from '../lib/composerFocus';
 import { ConnectionStatus } from './ConnectionStatus';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
@@ -594,6 +595,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const promptHistoryRef = useRef(new PromptHistory<Message>());
   const promptHistoryReading = useRef(false);
   const promptHistoryRevision = useRef(0);
+  // Keeps the mobile composer expanded while the send button is pressed —
+  // see lib/composerFocus. Without it the tap blurs the field, the toolbar
+  // collapses and the button is `display:none` before its click is dispatched,
+  // so the message is silently never sent.
+  const toolbarHold = useComposerToolbarHold();
   useEffect(() => {
     promptHistoryRef.current.reset();
     promptHistoryRevision.current++;
@@ -5584,6 +5590,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 {sendReady && (input.trim() || pendingImages.length > 0) && (
                   <button
                     class="btn-send"
+                    onPointerDown={toolbarHold.onPointerDown}
+                    onPointerUp={toolbarHold.onPointerUp}
+                    onPointerCancel={toolbarHold.onPointerCancel}
                     onClick={sendMessage}
                     disabled={canStopCompaction}
                     title={t(canStop ? 'chat.queue' : 'chat.send')}
@@ -5602,6 +5611,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               </>
             ) : canContinue ? (
               <button class="btn-send" onClick={continueTurn}
+                onPointerDown={toolbarHold.onPointerDown}
+                onPointerUp={toolbarHold.onPointerUp}
+                onPointerCancel={toolbarHold.onPointerCancel}
                 disabled={Boolean(modeState.pendingMode) || compacting}
                 title={t('chat.continueTurn')} aria-label={t('chat.continueTurn')}>
                 <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
@@ -5611,6 +5623,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             ) : (
               <button
                 class="btn-send"
+                onPointerDown={toolbarHold.onPointerDown}
+                onPointerUp={toolbarHold.onPointerUp}
+                onPointerCancel={toolbarHold.onPointerCancel}
                 onClick={sendMessage}
                 disabled={compacting || !sendReady || Boolean(modeState.pendingMode) || (!input.trim() && pendingImages.length === 0)}
                 title={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}

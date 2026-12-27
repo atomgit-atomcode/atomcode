@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import ts from 'typescript';
 
 const root = process.cwd();
 
@@ -114,6 +115,113 @@ test('every mobile collapse rule keeps a held toolbar and an open popup visible'
       rule,
       /:not\(:has\(\.model-dropdown, \.attach-popover\)\)/,
       `a collapse rule must exclude an open toolbar popup: ${rule}`,
+    );
+  }
+});
+
+/**
+ * The opening tag of every button that carries `btn-send`.
+ *
+ * The buttons are found with the TypeScript parser rather than with a
+ * regular expression: a regex over the source text cannot tell a button's
+ * own class from a class mentioned in a string elsewhere, and it cannot see
+ * a class written as an expression (`class={ok ? 'btn-send' : 'x'}`) at all
+ * — so a button that lost its hold could slip past a regex-based check.
+ * The parser sees the real attribute and the real tag it belongs to.
+ *
+ * A button whose class is not a plain string is reported separately: the
+ * check cannot tell whether it carries `btn-send`, so it must be guarded by
+ * hand rather than silently skipped.
+ */
+interface SendButton {
+  /** The opening tag's source text. */
+  tag: string;
+  /** The attributes the tag carries, by name and value. */
+  attributes: Map<string, string>;
+}
+
+function sendButtons(source: string): { buttons: SendButton[]; undecided: string[] } {
+  const file = ts.createSourceFile('Chat.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const buttons: SendButton[] = [];
+  const undecided: string[] = [];
+
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const classAttribute = node.attributes.properties.find(
+        property => ts.isJsxAttribute(property) && property.name.text === 'class',
+      );
+      if (classAttribute && ts.isJsxAttribute(classAttribute)) {
+        const initializer = classAttribute.initializer;
+        if (initializer && ts.isStringLiteral(initializer)) {
+          if (initializer.text.split(/\s+/).includes('btn-send')) {
+            const attributes = new Map<string, string>();
+            for (const property of node.attributes.properties) {
+              if (!ts.isJsxAttribute(property)) continue;
+              const value = property.initializer;
+              attributes.set(
+                property.name.text,
+                value && ts.isStringLiteral(value) ? value.text : value ? value.getText(file) : '',
+              );
+            }
+            buttons.push({ tag: node.getText(file), attributes });
+          }
+        } else if (initializer && ts.isJsxExpression(initializer)) {
+          // The class is computed, so it cannot be resolved here. A button
+          // that might be a send button has to be guarded by hand.
+          const text = classAttribute.getText(file);
+          if (text.includes('btn-send')) undecided.push(text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+
+  return { buttons, undecided };
+}
+
+test('every send button holds the composer open while it is pressed', () => {
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
+
+  // The send button is hidden by the collapse rule like the rest of the
+  // toolbar, so it needs the same hold the model, mode and attach controls
+  // got. Without it the tap blurs the field, the button becomes
+  // display:none before its click is dispatched, and the message is silently
+  // never sent — the failure is invisible, so it needs a guard of its own.
+  const { buttons, undecided } = sendButtons(chat);
+  assert.deepEqual(undecided, [], 'no send button hides its class behind an expression');
+
+  // The composer has three send buttons: the one that queues a message while
+  // a turn runs, the one that continues a paused turn, and the plain one.
+  // The count is checked so that a new send button cannot join the composer
+  // without this check looking at it.
+  assert.equal(buttons.length, 3, 'the composer has one send button per variant');
+
+  // The variants are told apart by what they do — one continues a turn, the
+  // other two send a message — so the check does not depend on the wording
+  // of a label that translation may change.
+  const continuing = buttons.filter(button => button.attributes.get('onClick') === '{continueTurn}');
+  const sending = buttons.filter(button => button.attributes.get('onClick') === '{sendMessage}');
+  assert.equal(continuing.length, 1, 'exactly one send button continues a turn');
+  assert.equal(sending.length, 2, 'the other two send a message');
+
+  // Each button is checked on its own, so one that lost its hold cannot hide
+  // behind a sibling that still has one.
+  for (const button of buttons) {
+    assert.equal(
+      button.attributes.get('onPointerDown'),
+      '{toolbarHold.onPointerDown}',
+      `the send button must hold the composer open while pressed: ${button.tag}`,
+    );
+    assert.equal(
+      button.attributes.get('onPointerUp'),
+      '{toolbarHold.onPointerUp}',
+      `the send button must release the hold: ${button.tag}`,
+    );
+    assert.equal(
+      button.attributes.get('onPointerCancel'),
+      '{toolbarHold.onPointerCancel}',
+      `the send button must release the hold when the gesture is cancelled: ${button.tag}`,
     );
   }
 });

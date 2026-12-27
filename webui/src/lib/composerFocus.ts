@@ -22,8 +22,12 @@ export type ComposerHoldDefer = (task: () => void) => () => void;
 
 export interface ComposerHoldCoreOptions {
   defer: ComposerHoldDefer;
-  /** Subscribes to releases that happen anywhere in the document. */
-  watch: (onPointer: (kind: 'up' | 'cancel') => void) => () => void;
+  /**
+   * Subscribes to releases that happen anywhere in the document. The pointer
+   * that initiated the gesture is passed along so a second finger's release
+   * does not end a hold that the first finger still owns.
+   */
+  watch: (onPointer: (kind: 'up' | 'cancel', pointerId?: number) => void) => () => void;
 }
 
 export interface ComposerToolbarHoldCore {
@@ -125,17 +129,31 @@ export function createComposerToolbarHoldCore(
 }
 
 export interface ComposerToolbarHold {
-  onPointerDown: (event: { currentTarget: HTMLElement }) => void;
+  onPointerDown: (event: { currentTarget: HTMLElement; pointerId?: number }) => void;
   onPointerUp: () => void;
   onPointerCancel: () => void;
 }
+
+/**
+ * The holds that are currently placed on each composer.
+ *
+ * The composer carries several controls — model, mode, attach, send — and
+ * each of them owns its own hold, but they all mark the same composer with
+ * the same class. The marker therefore belongs to the composer, not to
+ * whichever control touched it last: a release that belongs to an older
+ * control must not take the marker away from a control that is still held.
+ *
+ * A `WeakMap` keyed by the composer holds the claims, so a composer that
+ * goes away takes its claims with it.
+ */
+const holders = new WeakMap<Element, Set<object>>();
 
 export interface ComposerHoldDomOptions {
   defer: ComposerHoldDefer;
   /** The composer that owns a pressed control, if any. */
   composerOf: (control: HTMLElement) => Element | null;
   /** Subscribes to releases that happen anywhere in the document. */
-  watch: (onPointer: (kind: 'up' | 'cancel') => void) => () => void;
+  watch: (onPointer: (kind: 'up' | 'cancel', pointerId?: number) => void) => () => void;
 }
 
 /**
@@ -145,17 +163,78 @@ export interface ComposerHoldDomOptions {
 export function createComposerToolbarHoldDom(
   options: ComposerHoldDomOptions,
 ): ComposerToolbarHold & { dispose: () => void } {
-  const core = createComposerToolbarHoldCore({ defer: options.defer, watch: options.watch });
+  // The pointer that started the current press. Document-level releases from
+  // any other pointer (a second finger touching another control) must not end
+  // this hold.
+  let pressedPointerId: number | null = null;
+  const core = createComposerToolbarHoldCore({
+    defer: options.defer,
+    watch: onPointer =>
+      options.watch((kind, pointerId) => {
+        if (pointerId !== undefined && pressedPointerId !== null && pointerId !== pressedPointerId) return;
+        onPointer(kind);
+      }),
+  });
 
-  const onPointerDown = (event: { currentTarget: HTMLElement }) => {
+  // The claim this instance owns on the composer it last pressed. A release
+  // only gives up that claim, so a control that is still held keeps the
+  // marker even when another control lets go first.
+  let claim: { element: Element; token: object } | null = null;
+
+  // Gives up one claim. The marker stays while any other claim is alive on
+  // the same composer.
+  const releaseClaim = (element: Element, token: object) => {
+    const owners = holders.get(element);
+    if (!owners) return;
+    owners.delete(token);
+    // The marker belongs to the composer: it stays while any control holds
+    // it, and goes only when the last holder lets go.
+    if (owners.size === 0) {
+      holders.delete(element);
+      element.classList.remove(COMPOSER_TOOLBAR_HELD);
+    }
+  };
+
+  const giveUp = () => {
+    if (!claim) return;
+    const { element, token } = claim;
+    claim = null;
+    pressedPointerId = null;
+    releaseClaim(element, token);
+  };
+
+  const onPointerDown = (event: { currentTarget: HTMLElement; pointerId?: number }) => {
     const element = options.composerOf(event.currentTarget);
     if (!element) {
       core.press(null);
+      giveUp();
       return;
     }
+    // A new press takes over this instance's claim; the previous one has
+    // already been given up by the core.
+    giveUp();
+    pressedPointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+    const token = {};
+    let owners = holders.get(element);
+    if (!owners) {
+      owners = new Set();
+      holders.set(element, owners);
+    }
+    owners.add(token);
+    const mine = { element, token };
+    claim = mine;
     core.press({
       mark: () => element.classList.add(COMPOSER_TOOLBAR_HELD),
-      unmark: () => element.classList.remove(COMPOSER_TOOLBAR_HELD),
+      // Bound to this press's claim: the core may release an earlier press
+      // while a newer one is already in place, and that older release must
+      // not give up the newer claim.
+      unmark: () => {
+        releaseClaim(mine.element, mine.token);
+        if (claim === mine) {
+          claim = null;
+          pressedPointerId = null;
+        }
+      },
     });
   };
 
@@ -163,7 +242,10 @@ export function createComposerToolbarHoldDom(
     onPointerDown,
     onPointerUp: () => core.lift(),
     onPointerCancel: () => core.cancel(),
-    dispose: () => core.dispose(),
+    dispose: () => {
+      core.dispose();
+      giveUp();
+    },
   };
 }
 
@@ -200,8 +282,8 @@ export function useComposerToolbarHold(): ComposerToolbarHold {
       },
       composerOf: control => control.closest('.input-box'),
       watch: onPointer => {
-        const release = () => onPointer('up');
-        const cancel = () => onPointer('cancel');
+        const release = (event: PointerEvent) => onPointer('up', event.pointerId);
+        const cancel = (event: PointerEvent) => onPointer('cancel', event.pointerId);
         document.addEventListener('pointerup', release);
         document.addEventListener('pointercancel', cancel);
         return () => {

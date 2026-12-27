@@ -40,15 +40,15 @@ function fakeClock() {
 // Releases that land outside the pressed control: a press that drags off the
 // button and lets go never delivers pointerup to the button itself.
 function fakeWatch() {
-  const handlers = new Set<(kind: 'up' | 'cancel') => void>();
+  const handlers = new Set<(kind: 'up' | 'cancel', pointerId?: number) => void>();
   return {
-    watch: (onPointer: (kind: 'up' | 'cancel') => void) => {
+    watch: (onPointer: (kind: 'up' | 'cancel', pointerId?: number) => void) => {
       handlers.add(onPointer);
       return () => { handlers.delete(onPointer); };
     },
-    fire: (kind: 'up' | 'cancel') => {
+    fire: (kind: 'up' | 'cancel', pointerId?: number) => {
       assert.ok(handlers.size > 0, 'the core must watch for releases while it holds');
-      for (const handler of [...handlers]) handler(kind);
+      for (const handler of [...handlers]) handler(kind, pointerId);
     },
     watching: () => handlers.size > 0,
     count: () => handlers.size,
@@ -297,4 +297,119 @@ test('the DOM wiring releases the composer when it goes away', () => {
 
   assert.equal(isMarked(), false);
   assert.equal(watcher.watching(), false);
+});
+
+// ── Several controls, one composer ─────────────────────────────────────────
+// The model, mode, attach and send controls each own their own hold, but
+// they all mark the same composer with the same class. The marker therefore
+// belongs to the composer: a control that lets go must not take the marker
+// away from a control that is still held.
+
+// A composer shared by several controls, so two holds can fight over it.
+function sharedComposer() {
+  const classes = new Set<string>();
+  const composer = {
+    classList: {
+      add: (name: string) => { classes.add(name); },
+      remove: (name: string) => { classes.delete(name); },
+      contains: (name: string) => classes.has(name),
+    },
+  };
+  const control = {
+    closest: (selector: string) => (selector === '.input-box' ? composer : null),
+  };
+  return { control, composer, isMarked: () => classes.has('toolbar-held') };
+}
+
+test('a control that lets go does not release a hold another control still owns', () => {
+  const clock = fakeClock();
+  const watcher = fakeWatch();
+  const { control, isMarked } = sharedComposer();
+
+  const attach = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+  const send = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+
+  // The attach control is pressed and released without ever producing a
+  // click: the drag-off case. Its release is still pending.
+  attach.onPointerDown({ currentTarget: control as unknown as HTMLElement });
+  attach.onPointerUp();
+
+  // The send button is pressed while that release is still outstanding.
+  send.onPointerDown({ currentTarget: control as unknown as HTMLElement });
+  assert.equal(isMarked(), true, 'the send button holds the composer open');
+
+  // The older release now lands — it must not take the marker away from the
+  // send button, which is still pressed.
+  clock.flush();
+  assert.equal(isMarked(), true, 'a stale release from another control keeps the composer open');
+
+  // The send button lets go: now the marker may go.
+  send.onPointerUp();
+  clock.flush();
+  assert.equal(isMarked(), false, 'the last holder releases the composer');
+});
+
+test('a release from another pointer does not end a held control', () => {
+  const clock = fakeClock();
+  const watcher = fakeWatch();
+  const { control, isMarked } = sharedComposer();
+
+  const send = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+  const attach = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+
+  // Two fingers, two controls, one composer.
+  send.onPointerDown({ currentTarget: control as unknown as HTMLElement, pointerId: 1 });
+  attach.onPointerDown({ currentTarget: control as unknown as HTMLElement, pointerId: 2 });
+
+  // The second finger cancels: its document-level cancel bubbles to every
+  // holder, but the first finger still owns its hold.
+  watcher.fire('cancel', 2);
+  assert.equal(isMarked(), true, 'the first finger still holds the composer');
+
+  // The first finger lets go; now the composer may collapse.
+  watcher.fire('cancel', 1);
+  assert.equal(isMarked(), false, 'the last held pointer releases the composer');
+});
+
+test('a hold on one composer does not affect another composer', () => {
+  const clock = fakeClock();
+  const watcher = fakeWatch();
+  const first = sharedComposer();
+  const second = sharedComposer();
+
+  const firstHold = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+  const secondHold = createComposerToolbarHoldDom({
+    defer: clock.defer,
+    composerOf: element => element.closest('.input-box'),
+    watch: watcher.watch,
+  });
+
+  firstHold.onPointerDown({ currentTarget: first.control as unknown as HTMLElement });
+  secondHold.onPointerDown({ currentTarget: second.control as unknown as HTMLElement });
+
+  firstHold.onPointerUp();
+  clock.flush();
+
+  assert.equal(first.isMarked(), false, 'the composer that let go is released');
+  assert.equal(second.isMarked(), true, 'the other composer keeps its own hold');
 });
