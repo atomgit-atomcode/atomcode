@@ -4,6 +4,7 @@
 //! 去哪儿下载、怎么校验、清单拿不到时退到哪个版本,是这个产品的知识,不该跟着旧界面
 //! 一起没掉。要改措辞或改策略另起一条,这一趟只是搬家。
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 
 /// 出问题时告诉人去哪儿自己下载。
@@ -15,7 +16,10 @@ use std::path::PathBuf;
 
 /// Keep relay diagnostics outside the TUI screen. Each host process and entry
 /// point has its own file, so simultaneous App/WebUI tunnels do not mix logs.
-pub(crate) fn capture_relay_output(command: &mut tokio::process::Command, entry: &str) {
+pub(crate) fn capture_relay_output(
+    command: &mut tokio::process::Command,
+    entry: &str,
+) -> Option<PathBuf> {
     let path = atomcode_coding::config::product_dirs_from_env()
         .user()
         .join("logs")
@@ -24,6 +28,7 @@ pub(crate) fn capture_relay_output(command: &mut tokio::process::Command, entry:
         Ok((stdout, stderr)) => {
             command.stdout(stdout).stderr(stderr);
             tracing::info!(path = %path.display(), "relay diagnostics enabled");
+            Some(path)
         }
         Err(error) => {
             // A diagnostic I/O failure must not disable remote access, but it
@@ -32,8 +37,54 @@ pub(crate) fn capture_relay_output(command: &mut tokio::process::Command, entry:
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             tracing::warn!(path = %path.display(), %error, "cannot capture relay diagnostics");
+            None
         }
     }
+}
+
+/// Build the failure message for a relay client that exited during startup.
+/// A dynamic client needing a newer glibc fails before its own CLI gets to
+/// report anything useful; surface that root cause and the log path instead.
+pub(crate) fn relay_exit_error(log: Option<&std::path::Path>) -> String {
+    let Some(log) = log else {
+        return pt(PMsg::RelayClientExited { log: "" }).into_owned();
+    };
+    let log_path = log.display().to_string();
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let symbols = glibc_missing_symbols(&text);
+    if symbols.is_empty() {
+        pt(PMsg::RelayClientExited { log: &log_path }).into_owned()
+    } else {
+        pt(PMsg::RelayGlibcMissing {
+            symbols: &symbols,
+            log: &log_path,
+        })
+        .into_owned()
+    }
+}
+
+fn glibc_missing_symbols(log: &str) -> String {
+    let mut symbols: Vec<String> = Vec::new();
+    for line in log.lines().filter(|line| line.contains("not found")) {
+        let mut rest = line;
+        while let Some(at) = rest.find("GLIBC_") {
+            let tail = &rest[at..];
+            let len = tail
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+                .map(|(i, _)| i)
+                .unwrap_or(tail.len());
+            let token = tail[..len].trim_end_matches('.');
+            if !token.is_empty() && !symbols.iter().any(|seen| seen == token) {
+                symbols.push(token.to_owned());
+            }
+            rest = &tail[len.max(1)..];
+            if len == 0 {
+                break;
+            }
+        }
+    }
+    symbols.join(", ")
 }
 
 fn open_relay_log(path: &std::path::Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
@@ -658,6 +709,37 @@ mod download_tests {
         .is_err());
         assert!(!dest.exists());
         server.abort();
+    }
+
+    #[test]
+    fn relay_exit_error_surfaces_missing_glibc_symbols_and_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webui-relay.log");
+        std::fs::write(
+            &path,
+            "webui-relay: /lib64/libc.so.6: version `GLIBC_2.34' not found (required by /x)\n\
+             webui-relay: /lib64/libc.so.6: version `GLIBC_2.33' not found (required by /x)\n\
+             other failure: GLIBC_2.34 not found\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::glibc_missing_symbols(&std::fs::read_to_string(&path).unwrap()),
+            "GLIBC_2.34, GLIBC_2.33"
+        );
+        let message = super::relay_exit_error(Some(&path));
+        assert!(message.contains("GLIBC_2.34, GLIBC_2.33"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn relay_exit_error_without_glibc_keeps_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webui-relay.log");
+        std::fs::write(&path, "connection refused").unwrap();
+        let message = super::relay_exit_error(Some(&path));
+        assert!(!message.contains("GLIBC"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(!super::relay_exit_error(None).is_empty());
     }
 
     #[tokio::test]

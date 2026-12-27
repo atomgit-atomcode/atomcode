@@ -2479,7 +2479,13 @@ pub enum Msg<'a> {
     RelayUnreachable,
     RelayWebuiNotEnabled,
     RelayClientStartFailed,
-    RelayClientExited,
+    RelayClientExited {
+        log: &'a str,
+    },
+    RelayGlibcMissing {
+        symbols: &'a str,
+        log: &'a str,
+    },
     // External-agent asset migration (see
     // docs/plans/2026-11-17-external-agent-asset-migration-design.md).
     MigrationSkillActive,

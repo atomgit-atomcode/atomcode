@@ -1533,7 +1533,23 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             "中继尚未启用 WebUI，请先升级中继服务并配置 WebUI 静态资源".into()
         }
         Msg::RelayClientStartFailed => "中继客户端启动失败".into(),
-        Msg::RelayClientExited => "中继客户端已退出，请检查接入口令和客户端版本".into(),
+        Msg::RelayClientExited { log } => {
+            if log.is_empty() {
+                "中继客户端已退出，请检查接入口令和客户端版本".into()
+            } else {
+                format!("中继客户端已退出，请检查接入口令和客户端版本（中继日志：{log}）").into()
+            }
+        }
+        Msg::RelayGlibcMissing { symbols, log } => {
+            if log.is_empty() {
+                format!("中继客户端要求的 GLIBC 高于本系统（缺少 {symbols}）").into()
+            } else {
+                format!(
+                    "中继客户端要求的 GLIBC 高于本系统（缺少 {symbols}），详见中继日志：{log}"
+                )
+                .into()
+            }
+        }
         Msg::MigrationSkillActive => "已经生效：直接读取，无需迁移。".into(),
         Msg::MigrationSkillRejected { reason } => format!("技能加载器拒绝了它：{reason}").into(),
         Msg::MigrationSkillOverridden { name } => {
