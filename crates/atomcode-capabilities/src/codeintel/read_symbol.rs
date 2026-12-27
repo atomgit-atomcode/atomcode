@@ -17,6 +17,7 @@ pub struct ReadSymbolTool;
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file", alias = "path")]
     file_path: String,
     symbol: String,
     /// A line inside the one that is meant, when several share the name.

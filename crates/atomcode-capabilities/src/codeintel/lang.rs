@@ -94,14 +94,30 @@ impl Lang {
         Some(match self {
             Lang::Rust => include_str!("queries/rust_calls.scm"),
             Lang::Python => include_str!("queries/python_calls.scm"),
-            Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
-                include_str!("queries/javascript_calls.scm")
-            }
+            Lang::TypeScript => include_str!("queries/javascript_calls.scm"),
+            // The other two have JSX, which the TypeScript grammar does not know.
+            Lang::JavaScript | Lang::Tsx => concat!(
+                include_str!("queries/javascript_calls.scm"),
+                include_str!("queries/jsx_calls.scm")
+            ),
+            Lang::C => include_str!("queries/c_calls.scm"),
+            Lang::Cpp => include_str!("queries/cpp_calls.scm"),
             Lang::Java => include_str!("queries/java_calls.scm"),
             Lang::Go => include_str!("queries/go_calls.scm"),
             Lang::Kotlin => include_str!("queries/kotlin_calls.scm"),
             _ => return None,
         })
+    }
+
+    /// Whether code of the two is written to call each other by name.
+    pub(super) fn links_with(self, other: Lang) -> bool {
+        let family = |lang| match lang {
+            Lang::Cpp => Lang::C,
+            Lang::TypeScript | Lang::Tsx => Lang::JavaScript,
+            Lang::Kotlin => Lang::Java,
+            lang => lang,
+        };
+        family(self) == family(other)
     }
 
     /// Whether this language is walked into the cross-file code graph (`build_graph`).
@@ -211,6 +227,8 @@ mod tests {
             Lang::Tsx,
             Lang::Go,
             Lang::Java,
+            Lang::C,
+            Lang::Cpp,
             Lang::Kotlin,
         ] {
             let Some(q_src) = lang.calls_query() else {

@@ -1,7 +1,10 @@
 //! `trace_callers` — reverse call graph (who calls a symbol), BFS to a depth. `Safe`.
 
 use super::index::{CodeIndex, IndexLimits};
-use super::{ambiguous_symbols, canonical, display_path, err, narrow_by_file, not_indexed, ok};
+use super::{
+    ambiguous_symbols, canonical, display_path, err, find_symbols, in_several_files, not_indexed,
+    ok, CALLS_NOTE,
+};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -25,7 +28,7 @@ struct Args {
     #[serde(default)]
     depth: Option<usize>,
     /// Path suffix that picks one of several same-named symbols.
-    #[serde(default)]
+    #[serde(default, alias = "file_path", alias = "path")]
     file: Option<String>,
 }
 
@@ -42,7 +45,7 @@ impl Tool for TraceCallersTool {
         json!({
             "type": "object",
             "properties": {
-                "symbol": { "type": "string", "description": "Symbol to trace callers for" },
+                "symbol": { "type": "string", "description": "Symbol to trace callers for; `Type::name` or `file.name` picks one of several" },
                 "depth": { "type": "integer", "description": "Max traversal depth (default 3, max 5)" },
                 "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols. Required when a name is ambiguous." }
             },
@@ -88,7 +91,7 @@ fn render(
     let croot = canonical(root);
     let root: &Path = &croot;
     let filter = file.map(str::trim).filter(|f| !f.is_empty());
-    let matches = narrow_by_file(g.find_by_name(symbol), filter);
+    let matches = find_symbols(&g, symbol, filter);
     if matches.is_empty() {
         return err(match filter {
             Some(f) => format!(
@@ -101,16 +104,17 @@ fn render(
     }
     // Same refusal `trace_chain` gives: dumping every same-named `add`/`main` mixes the
     // answer with unrelated projects and the caller cannot tell which part is theirs.
-    if filter.is_none() && matches.len() > 1 {
+    if filter.is_none() && in_several_files(&matches) {
         return err(ambiguous_symbols("trace_callers", symbol, &matches, root));
     }
     let mut out = String::new();
     for sym in &matches {
         out.push_str(&format!(
-            "Callers of {} ({:?}) in {}:\n",
+            "Callers of {} ({:?}) in {}:{}\n",
             sym.name,
             sym.kind,
-            display_path(&sym.file, root)
+            display_path(&sym.file, root),
+            sym.start_line
         ));
         let callers = g.trace_callers(sym.id, depth);
         if callers.is_empty() {
@@ -120,17 +124,19 @@ fn render(
                 if let Some(node) = g.node(*caller_id) {
                     let indent = "  ".repeat(*d);
                     out.push_str(&format!(
-                        "{}[depth {}] {} ({:?}) — {}\n",
+                        "{}[depth {}] {} ({:?}) — {}:{}\n",
                         indent,
                         d,
                         node.name,
                         node.kind,
-                        display_path(&node.file, root)
+                        display_path(&node.file, root),
+                        node.start_line
                     ));
                 }
             }
         }
     }
+    out.push_str(&format!("\n{CALLS_NOTE}\n"));
     ok(out)
 }
 

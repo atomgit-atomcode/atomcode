@@ -23,3 +23,6 @@
 
 (type_item
   name: (type_identifier) @name) @definition
+
+(macro_definition
+  name: (identifier) @name) @definition

@@ -2,7 +2,7 @@
 //! USE it (callers). `Safe`.
 
 use super::index::{CodeIndex, IndexLimits};
-use super::{canonical, display_path, err, ok, resolve_path};
+use super::{canonical, display_path, err, no_symbols_in, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ impl FileDependenciesTool {
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file_path", alias = "path")]
     file: String,
 }
 
@@ -33,7 +34,7 @@ impl Tool for FileDependenciesTool {
     }
     fn description(&self) -> &str {
         "Show a file's dependencies: which files it USES (its symbols' callees) and which \
-         files USE it (callers). Relative paths resolve against the working directory."
+         files USE it (callers), counted from calls between functions. Relative paths resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -80,9 +81,7 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     let symbols = match g.symbols_in_file(file) {
         Some(s) if !s.is_empty() => s.clone(),
         _ => {
-            return err(format!(
-                "File '{display}' not found in the code graph (no indexed symbols)."
-            ))
+            return err(no_symbols_in(file, display));
         }
     };
 
@@ -114,6 +113,10 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     out.push_str(&format_files(&uses, root));
     out.push_str(&format!("\nUSED BY ({} files):\n", used_by.len()));
     out.push_str(&format_files(&used_by, root));
+    out.push_str(
+        "\n[Counted from calls between functions. A file that only uses a type, constant or macro \
+         is not listed; find_references on the name finds it.]\n",
+    );
     ok(out)
 }
 

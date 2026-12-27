@@ -5,6 +5,7 @@
 
 use super::graph::{CodeGraph, Edge, EdgeKind, SymbolId, SymbolKind, SymbolNode, Visibility};
 use super::lang::Lang;
+use super::resolve::{owners, Owner, Resolver, Said, Via};
 use super::symbols::{parse, symbols_in, Symbol};
 use ignore::{DirEntry, WalkBuilder};
 use std::collections::HashMap;
@@ -22,9 +23,22 @@ fn classify_symbol_kind(ts: &str) -> SymbolKind {
         "function_item" | "function_definition" | "function_declaration" | "func_literal" => {
             SymbolKind::Function
         }
-        "method_definition" | "method_declaration" => SymbolKind::Method,
+        // Captured only when the value is a function: `const App = () => ...`.
+        "lexical_declaration" | "variable_declaration" | "generator_function_declaration" => {
+            SymbolKind::Function
+        }
+        "method_definition"
+        | "method_declaration"
+        | "constructor_declaration"
+        | "compact_constructor_declaration"
+        | "public_field_definition"
+        | "field_definition" => SymbolKind::Method,
         "struct_item" | "struct_specifier" | "struct_type" => SymbolKind::Struct,
-        "class_definition" | "class_declaration" | "class_specifier" => SymbolKind::Class,
+        "class_definition"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "record_declaration"
+        | "class_specifier" => SymbolKind::Class,
         "trait_item" => SymbolKind::Trait,
         "interface_declaration" | "interface_type" => SymbolKind::Interface,
         "enum_item" | "enum_declaration" | "enum_specifier" => SymbolKind::Enum,
@@ -36,7 +50,7 @@ fn classify_symbol_kind(ts: &str) -> SymbolKind {
         "enum_entry" => SymbolKind::Constant,
         "property_declaration" => SymbolKind::Variable,
         "const_item" | "const_declaration" => SymbolKind::Constant,
-        "let_declaration" | "variable_declaration" | "static_item" => SymbolKind::Variable,
+        "let_declaration" | "static_item" => SymbolKind::Variable,
         "mod_item" | "module" => SymbolKind::Module,
         "use_declaration" | "import_statement" | "import_declaration" => SymbolKind::Import,
         "type_item" | "type_alias_declaration" => SymbolKind::TypeAlias,
@@ -51,29 +65,39 @@ struct RawCall {
     /// instead of a name lookup (removes a scan and fixes wrong-caller attribution).
     caller_line: usize,
     callee_name: String,
+    via: Via,
     line: usize,
 }
 
 /// Extract raw call edges via the language's calls query (`@callee`). Each call is
 /// attributed to the innermost enclosing Function/Method symbol; self-calls are skipped.
-fn extract_calls(tree: &Tree, source: &str, lang: Lang, syms: &[Symbol]) -> Vec<RawCall> {
+fn extract_calls(
+    tree: &Tree,
+    source: &str,
+    lang: Lang,
+    syms: &[Symbol],
+    owners: &[Option<Owner>],
+) -> Vec<RawCall> {
     let Some(query) = lang.compiled_calls_query() else {
         return Vec::new();
     };
     let Some(callee_idx) = query.capture_index_for_name("callee") else {
         return Vec::new();
     };
+    let on_idx = query.capture_index_for_name("on");
+    let path_idx = query.capture_index_for_name("path");
     // Who can be a caller, by where it starts.
-    let mut callers: Vec<&Symbol> = syms
+    let mut callers: Vec<(&Symbol, &Option<Owner>)> = syms
         .iter()
-        .filter(|s| {
+        .zip(owners)
+        .filter(|(s, _)| {
             matches!(
                 classify_symbol_kind(&s.kind),
                 SymbolKind::Function | SymbolKind::Method
             )
         })
         .collect();
-    callers.sort_by_key(|s| s.start_line);
+    callers.sort_by_key(|(s, _)| s.start_byte);
 
     let mut cursor = QueryCursor::new();
     let mut calls = Vec::new();
@@ -84,22 +108,35 @@ fn extract_calls(tree: &Tree, source: &str, lang: Lang, syms: &[Symbol]) -> Vec<
             Some(m) => m,
             None => break,
         };
+        let text = |index: Option<u32>| {
+            let found = m.captures.iter().find(|cap| Some(cap.index) == index)?;
+            Some(&source[found.node.byte_range()])
+        };
         for cap in m.captures {
             if cap.index != callee_idx {
                 continue;
             }
             let callee_name = source[cap.node.start_byte()..cap.node.end_byte()].to_string();
             let line = cap.node.start_position().row + 1;
+            let at = cap.node.start_byte();
             // Innermost enclosing Function/Method: the last to start of those that have
             // not ended.
-            let started = callers.partition_point(|s| s.start_line <= line);
-            let caller = callers[..started].iter().rfind(|s| line <= s.end_line);
-            if let Some(caller) = caller {
-                if caller.name != callee_name {
+            let started = callers.partition_point(|(s, _)| s.start_byte <= at);
+            let caller = callers[..started].iter().rfind(|(s, _)| at < s.end_byte);
+            if let Some((caller, owner)) = caller {
+                // `Inner::new()` in `new` is a call of another one; so may others be, but
+                // nothing tells.
+                let via = Via::of(
+                    text(on_idx),
+                    text(path_idx),
+                    owner.as_ref().map(|o| o.name.as_str()),
+                );
+                if caller.name != callee_name || matches!(via, Via::Path(_)) {
                     calls.push(RawCall {
                         caller_name: caller.name.clone(),
                         caller_line: caller.start_line,
                         callee_name,
+                        via,
                         line,
                     });
                 }
@@ -109,18 +146,20 @@ fn extract_calls(tree: &Tree, source: &str, lang: Lang, syms: &[Symbol]) -> Vec<
     calls
 }
 
-fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall>)> {
+fn parse_file(path: &Path, source: &str) -> Option<Found> {
     let lang = Lang::detect(path)?;
     if !lang.is_indexed() {
         return None;
     }
     let tree = parse(source, lang)?;
-    let raw = symbols_in(&tree, source, lang)?;
-    let nodes = raw
+    let mut raw = symbols_in(&tree, source, lang)?;
+    // C++ defines a method as `S::step` and calls it as `step`.
+    let short = |name: &str| name.rsplit("::").next().unwrap_or(name).to_string();
+    let nodes: Vec<SymbolNode> = raw
         .iter()
         .map(|s| SymbolNode {
-            id: CodeGraph::make_id(path, &s.name, s.start_line),
-            name: s.name.clone(),
+            id: CodeGraph::make_id(path, &short(&s.name), s.start_line),
+            name: short(&s.name),
             kind: classify_symbol_kind(&s.kind),
             visibility: Visibility::Unknown,
             file: path.to_path_buf(),
@@ -129,8 +168,16 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
             signature: None,
         })
         .collect();
-    let calls = extract_calls(&tree, source, lang, &raw);
-    Some((nodes, calls))
+    let owners = owners(&raw, &nodes, source, lang);
+    for s in &mut raw {
+        s.name = short(&s.name);
+    }
+    Some(Found {
+        calls: extract_calls(&tree, source, lang, &raw, &owners),
+        said: Said::of(&tree, source, lang),
+        owners,
+        nodes,
+    })
 }
 
 /// Extensions walked into the graph (matches production's INDEXED set + variants).
@@ -312,65 +359,20 @@ fn fingerprint(files: &[Walked]) -> u64 {
     h.finish()
 }
 
-fn top_component(p: &Path, root: &Path) -> Option<std::ffi::OsString> {
-    p.strip_prefix(root)
-        .ok()?
-        .components()
-        .next()
-        .map(|c| c.as_os_str().to_os_string())
-}
-
-/// Resolve a callee name to a symbol id, preferring closer candidates (production
-/// scoring): same file (4) > same dir (2) > same top-level component (1) > any (0).
-/// (Import-based score 3 is omitted — like production, we do not parse imports yet.)
-/// Ties are broken DETERMINISTICALLY by the smallest (file, start_line) — production's
-/// tie-break depends on HashMap iteration order, which is not reproducible.
-fn resolve_callee(
-    g: &CodeGraph,
-    callee: &str,
-    caller_file: &Path,
-    root: &Path,
-) -> Option<SymbolId> {
-    let score = |n: &SymbolNode| -> i32 {
-        if n.file == caller_file {
-            4
-        } else if n.file.parent().is_some() && n.file.parent() == caller_file.parent() {
-            2
-        } else {
-            let a = top_component(&n.file, root);
-            if a.is_some() && a == top_component(caller_file, root) {
-                1
-            } else {
-                0
-            }
-        }
-    };
-    let mut best: Option<&SymbolNode> = None;
-    let mut best_score = i32::MIN;
-    for n in g.find_by_name(callee) {
-        let s = score(n);
-        let better = match best {
-            None => true,
-            Some(b) => {
-                s > best_score
-                    || (s == best_score
-                        && (n.file.as_path(), n.start_line) < (b.file.as_path(), b.start_line))
-            }
-        };
-        if better {
-            best = Some(n);
-            best_score = s;
-        }
-    }
-    best.map(|n| n.id)
-}
-
 /// What one file adds to the graph. It holds for as long as the file stays as it was.
 struct ParsedFile {
     mtime_ns: u128,
     len: u64,
     /// `None` for a file that is not readable as source.
-    found: Option<(Vec<SymbolNode>, Vec<RawCall>)>,
+    found: Option<Found>,
+}
+
+struct Found {
+    nodes: Vec<SymbolNode>,
+    /// The type each of `nodes` is a member of.
+    owners: Vec<Option<Owner>>,
+    calls: Vec<RawCall>,
+    said: Said,
 }
 
 type ParsedFiles = HashMap<PathBuf, Arc<ParsedFile>>;
@@ -439,28 +441,32 @@ fn assemble(root: &Path, files: &[Walked], parsed: &[Arc<ParsedFile>]) -> CodeGr
             .zip(parsed)
             .filter_map(|(w, p)| Some((w, p.found.as_ref()?)))
     };
-    for (w, (nodes, _)) in found() {
-        for n in nodes {
+    for (w, file) in found() {
+        for n in &file.nodes {
             g.add_symbol(n.clone());
         }
         g.file_mtimes
             .insert(w.path.clone(), (w.mtime_ns / 1_000_000_000) as u64);
     }
     // Resolve after ALL symbols are inserted (a call may target a not-yet-seen file).
-    for (w, (_, calls)) in found() {
-        // The same name means the same symbol all through a file, and a common one
-        // (`new`) has thousands of candidates to choose from.
-        let mut callees: HashMap<&str, Option<SymbolId>> = HashMap::new();
-        for rc in calls {
+    let resolver = Resolver::new(
+        root,
+        found().map(|(w, file)| (w.path.as_path(), &file.nodes[..], &file.owners[..])),
+    );
+    for (from, (w, file)) in found().enumerate() {
+        // Written the same way it means the same symbol all through a file, and a common
+        // one (`new`) has thousands of candidates to choose from.
+        let mut callees: HashMap<(&str, &Via), Option<SymbolId>> = HashMap::new();
+        for rc in &file.calls {
             // Exact caller id: same make_id inputs as when the caller symbol was inserted.
             let caller = CodeGraph::make_id(&w.path, &rc.caller_name, rc.caller_line);
             if g.node(caller).is_none() {
                 continue;
             }
             let callee = *callees
-                .entry(&rc.callee_name)
-                .or_insert_with(|| resolve_callee(&g, &rc.callee_name, &w.path, root));
-            if let Some(callee) = callee {
+                .entry((&rc.callee_name, &rc.via))
+                .or_insert_with(|| resolver.resolve(&rc.callee_name, &rc.via, from, &file.said));
+            if let Some(callee) = callee.filter(|callee| *callee != caller) {
                 g.add_edge(
                     caller,
                     Edge {
@@ -725,6 +731,92 @@ mod tests {
         assert_eq!(fresh.callees(caller).unwrap()[0].to, to);
     }
 
+    /// What a file calls, as `caller -> callee`.
+    fn edges(name: &str, source: &str) -> Vec<String> {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(name), source).unwrap();
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let mut edges: Vec<String> = Vec::new();
+        for node in g.nodes.values() {
+            for edge in g.callees(node.id).into_iter().flatten() {
+                edges.push(format!(
+                    "{} -> {}",
+                    node.name,
+                    g.node(edge.to).unwrap().name
+                ));
+            }
+        }
+        edges.sort();
+        edges.dedup();
+        edges
+    }
+
+    /// "No callers" is an answer people act on: every way a language has of writing a
+    /// function counts as a caller, and every way of calling one as a call.
+    #[test]
+    fn calls_are_found_however_a_function_is_written() {
+        let tsx = "function load() {}\n\
+                   export const useData = () => {\n  load();\n};\n\
+                   export const App = () => {\n  useData();\n  return <Row />;\n};\n\
+                   const Row = memo(() => {\n  load();\n  return <div><App>x</App></div>;\n});\n\
+                   const plain = function () {\n  load();\n};\n\
+                   class K {\n  go = () => {\n    load();\n  };\n}\n\
+                   function div() {}\n\
+                   export function make() {\n  return new K();\n}\n";
+        let expected = [
+            "App -> Row",
+            "App -> useData",
+            "Row -> App",
+            "Row -> load",
+            "go -> load",
+            "make -> K",
+            "plain -> load",
+            "useData -> load",
+        ];
+        assert_eq!(edges("a.tsx", tsx), expected);
+        assert_eq!(edges("a.js", tsx), expected);
+        assert_eq!(
+            edges(
+                "A.java",
+                "class A {\n  A() {\n    go();\n  }\n  void go() {\n    new B<>();\n  }\n}\nclass B<T> {}\n"
+            ),
+            ["A -> go", "go -> B"]
+        );
+        assert_eq!(
+            edges(
+                "a.c",
+                "static int add(int a) { return a; }\nchar *name(void) { add(2); return 0; }\nint main(void) { name(); return add(1); }\n"
+            ),
+            ["main -> add", "main -> name", "name -> add"]
+        );
+        assert_eq!(
+            edges(
+                "a.cpp",
+                "struct S {\n  void run() { this->step(); }\n  void step();\n};\nvoid S::step() { ns::id<int>(1); }\n\
+                 template <class T> T id(T x) { return x; }\nint main() { S s; s.run(); }\n"
+            ),
+            ["main -> run", "run -> step", "step -> id"]
+        );
+        assert_eq!(
+            edges("a.rs", "fn read<T>() {}\nfn main() { read::<u8>(); }\n"),
+            ["main -> read"]
+        );
+    }
+
+    /// A Python script does not call the Rust function that happens to have the name.
+    #[test]
+    fn a_call_stays_in_its_language() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(d.path().join(name), text).unwrap();
+        write("a.py", "def run():\n    helper()\n");
+        write("b.rs", "fn helper() {}\n");
+        write("c.ts", "export function shared() {}\n");
+        write("d.jsx", "function view() { shared(); }\n");
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let callees = |name: &str| g.callees(g.find_by_name(name)[0].id).map_or(0, Vec::len);
+        assert_eq!((callees("run"), callees("view")), (0, 1));
+    }
+
     /// Nested functions, one after another: a call belongs to the innermost function
     /// that is still open where it stands.
     #[test]
@@ -881,6 +973,174 @@ mod tests {
             names,
             vec!["main.rs".to_string()],
             "only the normal source file may be walked; walked: {names:?}"
+        );
+    }
+
+    /// The graph of these files, and what each call in it leads to: `caller -> file:callee`.
+    fn links(files: &[(&str, &str)]) -> Vec<String> {
+        let d = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = d.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let root = super::super::canonical(d.path());
+        let mut links = Vec::new();
+        for node in g.nodes.values() {
+            for edge in g.callees(node.id).into_iter().flatten() {
+                let to = g.node(edge.to).unwrap();
+                let file = to.file.strip_prefix(&root).unwrap().display().to_string();
+                links.push(format!(
+                    "{} -> {}:{}",
+                    node.name,
+                    file.replace('\\', "/"),
+                    to.name
+                ));
+            }
+        }
+        links.sort();
+        links
+    }
+
+    #[test]
+    fn a_name_alone_does_not_make_a_call() {
+        // Every one of these is of the standard library, and has a namesake here.
+        let types = "pub struct Slot;\nimpl Slot {\n    pub fn new() -> Self { Slot }\n    \
+             pub fn clone(&self) -> Self { Slot }\n    pub fn push(&mut self) {}\n    \
+             pub fn join(&self) {}\n    pub fn plain() -> Self { Slot }\n}\n";
+        let calls = "use crate::slot::Slot;\nfn run(slots: Vec<Slot>, text: String) {\n    \
+             let mut all = Vec::new();\n    all.push(text.clone());\n    \
+             root.join(\"x\");\n    text.plain();\n    push();\n}\n";
+        let files = [
+            ("Cargo.toml", ""),
+            ("src/slot.rs", types),
+            ("src/run.rs", calls),
+        ];
+        assert_eq!(links(&files), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_call_is_linked_by_what_is_written() {
+        let types = "pub struct MemoryStore;\nimpl MemoryStore {\n    \
+             pub fn new() -> Self { MemoryStore }\n    pub fn get(&self) { self.load() }\n    \
+             fn load(&self) {}\n    pub fn rebuild_all(&self) {}\n}\n";
+        let other = "pub struct Cache;\nimpl Cache {\n    pub fn new() -> Self { Cache }\n    \
+             pub fn get(&self) {}\n    fn load(&self) {}\n}\n";
+        let calls =
+            "use crate::{cache::Cache, store::MemoryStore};\nfn run(x: MemoryStore) {\n    \
+             let store = MemoryStore::new();\n    self.store.lock().unwrap().get();\n    \
+             x.rebuild_all();\n}\n";
+        let files = [
+            ("Cargo.toml", ""),
+            ("src/cache.rs", other),
+            ("src/run.rs", calls),
+            ("src/store.rs", types),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "get -> src/store.rs:load",
+                "run -> src/store.rs:get",
+                "run -> src/store.rs:new",
+                "run -> src/store.rs:rebuild_all",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_into_another_package_needs_its_name() {
+        let files = [
+            ("crates/my-kit/Cargo.toml", ""),
+            ("crates/my-kit/src/tool.rs", "pub fn open_all() {}\n"),
+            ("crates/one/Cargo.toml", ""),
+            (
+                "crates/one/src/a.rs",
+                "use my_kit::open_all;\nfn one() { open_all(); }\n",
+            ),
+            ("crates/two/Cargo.toml", ""),
+            (
+                "crates/two/src/b.rs",
+                "use elsewhere::*;\nfn two() { open_all(); }\n",
+            ),
+        ];
+        assert_eq!(links(&files), ["one -> crates/my-kit/src/tool.rs:open_all"]);
+    }
+
+    #[test]
+    fn a_call_through_a_module_is_linked() {
+        let files = [
+            ("Cargo.toml", ""),
+            ("src/engine.rs", "mod tests;\nuse crate::util::*;\npub fn spin() {}\n"),
+            (
+                "src/engine/tests.rs",
+                "use super::*;\nfn check() { spin(); level(); std::util::swap(); }\n",
+            ),
+            (
+                "src/util.rs",
+                "pub fn level() {}\npub fn swap() {}\nfn a() { crate::engine::spin(); inner::deep(); }\n\
+                 mod inner { pub fn deep() {} }\n",
+            ),
+            ("c/lib/sum.c", "int sum(void) { return 1; }\n"),
+            ("c/app/main.c", "#include <all.h>\nint main(void) { return sum(); }\n"),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "a -> src/engine.rs:spin",
+                "a -> src/util.rs:deep",
+                "check -> src/engine.rs:spin",
+                "check -> src/util.rs:level",
+                "main -> c/lib/sum.c:sum",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_namesake_nearby_is_not_the_one_called() {
+        let files = [
+            ("package.json", ""),
+            ("Cargo.toml", ""),
+            // `fs` is no module of this file.
+            ("a.rs", "use std::fs;\nfn write() {}\nfn save() { fs::write(); }\n"),
+            // One name is imported, not all there are.
+            ("ui/a.ts", "import * as React from 'react';\nexport function one() { render(); }\n"),
+            ("lib/b.ts", "export function render() {}\n"),
+            // Named after the file, though `get` is a common name.
+            ("store.py", "def get(): pass\n"),
+            ("use.py", "import store\ndef two(settings):\n    store.get()\ndef no(settings):\n    settings.get()\n"),
+            ("vue.js", "export default { methods: { load() { this.show(); }, show() {} } };\n"),
+        ];
+        assert_eq!(
+            links(&files),
+            ["load -> vue.js:show", "two -> store.py:get"]
+        );
+    }
+
+    #[test]
+    fn members_are_told_apart_in_every_language() {
+        let files = [
+            ("go.mod", ""),
+            ("a.go", "package a\ntype Client struct{}\nfunc (c *Client) Fetch() {}\n"),
+            ("b.go", "package a\nfunc Go(c Client) { c.Fetch() }\nfunc No() { Fetch() }\n"),
+            ("kit.py", "class Kit:\n    def build(self):\n        self.step()\n    def step(self): pass\n"),
+            ("use.py", "from kit import Kit\ndef make(k):\n    Kit().build()\ndef no():\n    build()\n"),
+            ("api.ts", "export class Api { fetchAll() {} }\nexport function helper() {}\n"),
+            (
+                "page.ts",
+                "import { Api, helper } from './api';\nconst Page = (a: Api) => { a.fetchAll(); helper(); };\n",
+            ),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "Go -> a.go:Fetch",
+                "Page -> api.ts:fetchAll",
+                "Page -> api.ts:helper",
+                "build -> kit.py:step",
+                "make -> kit.py:Kit",
+                "make -> kit.py:build",
+            ]
         );
     }
 }

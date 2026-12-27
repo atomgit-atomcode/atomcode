@@ -14,6 +14,7 @@ pub struct ListSymbolsTool;
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file", alias = "path")]
     file_path: String,
 }
 

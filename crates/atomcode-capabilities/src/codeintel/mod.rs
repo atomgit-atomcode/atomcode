@@ -30,6 +30,7 @@ pub mod index;
 pub mod lang;
 pub mod list_symbols;
 pub mod read_symbol;
+mod resolve;
 pub mod symbols;
 pub mod trace_callees;
 pub mod trace_callers;
@@ -264,6 +265,75 @@ pub(crate) fn narrow_by_file<'a>(
         .collect()
 }
 
+/// What the graph does not know, for an answer that would otherwise read as everybody.
+pub(crate) const CALLS_NOTE: &str =
+    "[Calls are found from the text, without types: one on a value whose type its file does not \
+     name, or made outside a function, is not listed. find_references shows every use of a name.]";
+
+/// The symbols called `name`, in the files `file` lets through. A name may say where it
+/// belongs, `Client::new` or `store.load`: then only those in a type, file or directory of
+/// that name are meant.
+pub(crate) fn find_symbols<'a>(
+    g: &'a CodeGraph,
+    name: &str,
+    file: Option<&str>,
+) -> Vec<&'a graph::SymbolNode> {
+    let name = name.trim().trim_end_matches("()");
+    let mut parts = name
+        .split([':', '.', '#', '>'])
+        .map(|part| part.trim_end_matches('-'))
+        .filter(|part| !part.is_empty())
+        .rev();
+    let found = match (g.find_by_name(name), parts.next(), parts.next()) {
+        (found, Some(last), Some(owner)) if found.is_empty() => g
+            .find_by_name(last)
+            .into_iter()
+            .filter(|node| belongs_to(g, node, owner))
+            .collect(),
+        (found, ..) => found,
+    };
+    narrow_by_file(found, file)
+}
+
+fn belongs_to(g: &CodeGraph, node: &graph::SymbolNode, owner: &str) -> bool {
+    // A C++ method is defined outside of its class, where nothing here says which.
+    let elsewhere = || matches!(Lang::detect(&node.file), Some(Lang::C | Lang::Cpp));
+    let in_path = || {
+        node.file.components().any(|part| {
+            let part = Path::new(part.as_os_str());
+            part.file_stem().is_some_and(|stem| stem == owner)
+        })
+    };
+    let in_type = || {
+        let ids = g.symbols_in_file(&node.file).into_iter().flatten();
+        ids.filter_map(|id| g.node(*id)).any(|outer| {
+            resolve::bare(&outer.name) == owner
+                && outer.id != node.id
+                && outer.start_line <= node.start_line
+                && node.end_line <= outer.end_line
+        })
+    };
+    in_type() || in_path() || elsewhere()
+}
+
+/// Whether `file` is what tells them apart. Several of one file are all shown instead:
+/// nothing the caller could pass would pick one.
+pub(crate) fn in_several_files(hits: &[&graph::SymbolNode]) -> bool {
+    hits.iter().any(|hit| hit.file != hits[0].file)
+}
+
+/// Why the graph has nothing about a file, for the tools that take one.
+pub(crate) fn no_symbols_in(file: &Path, display: &str) -> String {
+    let why = if file.is_dir() {
+        "it is a directory; name one file"
+    } else if !file.exists() {
+        "there is no such file"
+    } else {
+        "no function or type of it is indexed. find_references finds where a name is used"
+    };
+    format!("File '{display}' not found in the code graph: {why}.")
+}
+
 /// The refusal a codeintel tool returns when several symbols share a name: listing the
 /// candidates turns an unanswerable question into a retry with `file`.
 pub(crate) fn ambiguous_symbols(
@@ -277,11 +347,15 @@ pub(crate) fn ambiguous_symbols(
     );
     for n in hits.iter().take(5) {
         out.push_str(&format!(
-            "  {} ({:?}) — {}\n",
+            "  {} ({:?}) — {}:{}\n",
             n.name,
             n.kind,
-            display_path(&n.file, root)
+            display_path(&n.file, root),
+            n.start_line
         ));
+    }
+    if hits.len() > 5 {
+        out.push_str(&format!("  … and {} more\n", hits.len() - 5));
     }
     out
 }

@@ -2,7 +2,7 @@
 //! dependent files + total. `Safe`.
 
 use super::index::{CodeIndex, IndexLimits};
-use super::{canonical, display_path, err, ok, resolve_path};
+use super::{canonical, display_path, err, no_symbols_in, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ impl BlastRadiusTool {
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file_path", alias = "path")]
     file: String,
 }
 
@@ -33,7 +34,8 @@ impl Tool for BlastRadiusTool {
     }
     fn description(&self) -> &str {
         "Estimate the blast radius of changing a file: direct dependents (depth 1), \
-         indirect dependents (depth 2-3), and total impacted file count. Relative paths \
+         indirect dependents (depth 2-3), and total impacted file count, counted from calls \
+         between functions. Relative paths \
          resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
@@ -81,9 +83,7 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     let symbols = match g.symbols_in_file(file) {
         Some(s) if !s.is_empty() => s.clone(),
         _ => {
-            return err(format!(
-                "File '{display}' not found in the code graph (no indexed symbols)."
-            ))
+            return err(no_symbols_in(file, display));
         }
     };
 
@@ -117,6 +117,10 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     ));
     out.push_str(&format_files(&indirect, root));
     out.push_str(&format!("\nTOTAL IMPACT: {total} files\n"));
+    out.push_str(
+        "\n[Counted from calls between functions. A file that only uses a type, constant or macro \
+         is not listed; find_references on the name finds it.]\n",
+    );
     ok(out)
 }
 
