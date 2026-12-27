@@ -14,7 +14,7 @@ struct Tunnel {
     child: Child,
     endpoint: String,
     route: String,
-    log: Option<std::path::PathBuf>,
+    log: Option<crate::relay::RelayLog>,
 }
 static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -272,7 +272,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
                 return Err(pt(PMsg::RelayStartCancelled).into_owned());
             }
             if !matches!(tunnel.child.try_wait(), Ok(None)) {
-                return Err(crate::relay::relay_exit_error(tunnel.log.as_deref()));
+                return Err(crate::relay::relay_exit_error(tunnel.log.as_ref()));
             }
             if http
                 .get(format!("{base}/api/project"))

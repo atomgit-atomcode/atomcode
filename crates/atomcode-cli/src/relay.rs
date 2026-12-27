@@ -12,23 +12,32 @@ const RELEASES_PAGE: &str = "https://gitcode.com/atomgit_atomcode/atomcode-relay
 /// 一行装好的脚本。
 const INSTALL_SCRIPT: &str =
     "curl -fsSL https://raw.gitcode.com/atomgit_atomcode/atomcode-relay-release/raw/main/scripts/install.sh | sh";
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Where this launch's diagnostics start in the shared relay log file.
+/// The log is appended across restarts (and PID reuse), so a failure must only
+/// inspect the slice written by the current client, not stale earlier output.
+#[derive(Debug)]
+pub(crate) struct RelayLog {
+    pub(crate) path: PathBuf,
+    start: u64,
+}
 
 /// Keep relay diagnostics outside the TUI screen. Each host process and entry
 /// point has its own file, so simultaneous App/WebUI tunnels do not mix logs.
 pub(crate) fn capture_relay_output(
     command: &mut tokio::process::Command,
     entry: &str,
-) -> Option<PathBuf> {
+) -> Option<RelayLog> {
     let path = atomcode_coding::config::product_dirs_from_env()
         .user()
         .join("logs")
         .join(format!("{entry}-relay-{}.log", std::process::id()));
     match open_relay_log(&path) {
-        Ok((stdout, stderr)) => {
+        Ok((stdout, stderr, start)) => {
             command.stdout(stdout).stderr(stderr);
             tracing::info!(path = %path.display(), "relay diagnostics enabled");
-            Some(path)
+            Some(RelayLog { path, start })
         }
         Err(error) => {
             // A diagnostic I/O failure must not disable remote access, but it
@@ -45,12 +54,12 @@ pub(crate) fn capture_relay_output(
 /// Build the failure message for a relay client that exited during startup.
 /// A dynamic client needing a newer glibc fails before its own CLI gets to
 /// report anything useful; surface that root cause and the log path instead.
-pub(crate) fn relay_exit_error(log: Option<&std::path::Path>) -> String {
+pub(crate) fn relay_exit_error(log: Option<&RelayLog>) -> String {
     let Some(log) = log else {
         return pt(PMsg::RelayClientExited { log: "" }).into_owned();
     };
-    let log_path = log.display().to_string();
-    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let log_path = log.path.display().to_string();
+    let text = read_log_since(&log.path, log.start);
     let symbols = glibc_missing_symbols(&text);
     if symbols.is_empty() {
         pt(PMsg::RelayClientExited { log: &log_path }).into_owned()
@@ -61,6 +70,30 @@ pub(crate) fn relay_exit_error(log: Option<&std::path::Path>) -> String {
         })
         .into_owned()
     }
+}
+
+/// Read only the part of the log written by this launch. Subprocess output is
+/// not guaranteed to be UTF-8, so decode lossily instead of failing the whole
+/// diagnostic on one stray byte.
+fn read_log_since(path: &Path, start: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot open relay diagnostics");
+            return String::new();
+        }
+    };
+    if let Err(error) = file.seek(SeekFrom::Start(start)) {
+        tracing::warn!(path = %path.display(), %error, "cannot seek relay diagnostics");
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        tracing::warn!(path = %path.display(), %error, "cannot read relay diagnostics");
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn glibc_missing_symbols(log: &str) -> String {
@@ -87,7 +120,7 @@ fn glibc_missing_symbols(log: &str) -> String {
     symbols.join(", ")
 }
 
-fn open_relay_log(path: &std::path::Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+fn open_relay_log(path: &std::path::Path) -> std::io::Result<(std::fs::File, std::fs::File, u64)> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -100,12 +133,13 @@ fn open_relay_log(path: &std::path::Path) -> std::io::Result<(std::fs::File, std
         options.mode(0o600);
     }
     let mut log = options.open(path)?;
+    let start = log.metadata()?.len();
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     writeln!(log, "\n--- relay started at unix {started} ---")?;
-    Ok((log.try_clone()?, log))
+    Ok((log.try_clone()?, log, start))
 }
 
 /// 中继客户端 oss 下载地址。
@@ -644,7 +678,7 @@ mod download_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs/app-relay.log");
         for _ in 0..2 {
-            let (mut stdout, mut stderr) = super::open_relay_log(&path).unwrap();
+            let (mut stdout, mut stderr, _) = super::open_relay_log(&path).unwrap();
             writeln!(stdout, "connected").unwrap();
             writeln!(stderr, "reconnecting").unwrap();
         }
@@ -726,7 +760,11 @@ mod download_tests {
             super::glibc_missing_symbols(&std::fs::read_to_string(&path).unwrap()),
             "GLIBC_2.34, GLIBC_2.33"
         );
-        let message = super::relay_exit_error(Some(&path));
+        let log = super::RelayLog {
+            path: path.clone(),
+            start: 0,
+        };
+        let message = super::relay_exit_error(Some(&log));
         assert!(message.contains("GLIBC_2.34, GLIBC_2.33"), "{message}");
         assert!(message.contains(&path.display().to_string()), "{message}");
     }
@@ -736,10 +774,52 @@ mod download_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webui-relay.log");
         std::fs::write(&path, "connection refused").unwrap();
-        let message = super::relay_exit_error(Some(&path));
+        let log = super::RelayLog {
+            path: path.clone(),
+            start: 0,
+        };
+        let message = super::relay_exit_error(Some(&log));
         assert!(!message.contains("GLIBC"), "{message}");
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(!super::relay_exit_error(None).is_empty());
+    }
+
+    #[test]
+    fn relay_exit_error_ignores_glibc_output_from_earlier_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webui-relay.log");
+        std::fs::write(
+            &path,
+            "old: /lib64/libc.so.6: version `GLIBC_2.34' not found\n",
+        )
+        .unwrap();
+        let (mut stdout, _stderr, start) = super::open_relay_log(&path).unwrap();
+        use std::io::Write;
+        writeln!(stdout, "connection refused").unwrap();
+        let log = super::RelayLog {
+            path: path.clone(),
+            start,
+        };
+        let message = super::relay_exit_error(Some(&log));
+        assert!(!message.contains("GLIBC"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn relay_exit_error_tolerates_non_utf8_log_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webui-relay.log");
+        std::fs::write(
+            &path,
+            b"\xff\xfe binary noise\n/lib64/libc.so.6: version `GLIBC_2.33' not found\n",
+        )
+        .unwrap();
+        let log = super::RelayLog {
+            path: path.clone(),
+            start: 0,
+        };
+        let message = super::relay_exit_error(Some(&log));
+        assert!(message.contains("GLIBC_2.33"), "{message}");
     }
 
     #[tokio::test]
