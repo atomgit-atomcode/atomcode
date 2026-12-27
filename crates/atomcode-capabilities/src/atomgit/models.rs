@@ -126,7 +126,7 @@ pub struct Issue {
     pub user: User,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct Comment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
@@ -136,6 +136,11 @@ pub struct Comment {
     pub user: User,
     #[serde(default)]
     pub html_url: String,
+    /// Whether `id` came from the server. A successful write that returns an empty
+    /// body carries no id; callers must not render `id = 0` as a real comment id.
+    /// Set by the client's empty-body-success path, never decoded from the wire.
+    #[serde(skip)]
+    pub id_known: bool,
 }
 
 /// `POST .../tags` (create-tag) response. AtomGit's shape is loose, so every field
@@ -150,12 +155,17 @@ pub struct Tag {
 }
 
 /// `POST .../comments` returns an `id` that AtomGit sends as a string.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct CreatedComment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
     #[serde(default)]
     pub html_url: String,
+    /// Whether `id` came from the server. A successful write that returns an empty
+    /// body carries no id; callers must not render `id = 0` as a real comment id.
+    /// Set by the client's empty-body-success path, never decoded from the wire.
+    #[serde(skip)]
+    pub id_known: bool,
 }
 
 #[cfg(test)]
