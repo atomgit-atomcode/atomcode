@@ -15,7 +15,10 @@ use crate::frame::{Color, Line, Span, Style};
 use crate::theme::Role;
 use crate::width;
 
+mod plain;
 mod table;
+
+pub(crate) use plain::PlainWrap;
 
 /// Markdown's horizontal decoration: the rule under a heading or table header.
 ///
@@ -75,6 +78,39 @@ pub struct Rendered {
     pub open: Option<OpenFence>,
 }
 
+/// At most one unfinished table per live render. ShapeCaps changes replace
+/// the owning CachedRender. Match the exact complete source prefix as well,
+/// so even a same-length edit cannot reuse a row from a different table.
+#[derive(Debug, Default)]
+pub(crate) struct TableCache(Option<Box<SavedTable>>);
+
+#[derive(Debug)]
+struct SavedTable {
+    key: (u16, Style, crate::i18n::Locale),
+    source: String,
+    table: table::Table,
+}
+
+/// In a live render, the unchanged rows of a growing table can stay in the
+/// caller's buffer. They count towards `settled_lines` once the table ends.
+pub(crate) struct CachedTail {
+    pub lines: Vec<Line>,
+    pub reused_lines: usize,
+    pub settled: usize,
+    pub settled_lines: usize,
+    pub open: Option<OpenFence>,
+}
+
+pub(crate) fn render_cached(
+    text: &str,
+    w: u16,
+    base: Style,
+    open: Option<OpenFence>,
+    cache: &mut TableCache,
+) -> CachedTail {
+    render_inner(text, w, base, open, Some(cache))
+}
+
 /// A code block whose end has not arrived.
 #[derive(Clone, Debug)]
 pub struct OpenFence {
@@ -125,37 +161,55 @@ impl CodeFence {
 ///
 /// A **buffered table block** does not: a row is only known to be a table row once a
 /// delimiter row shows up, and every row's arrival can change every column's width,
-/// so the whole block is re-laid-out at once. `settled` stays before its first row
-/// until it ends.
+/// so `settled` stays before its first row until it ends. A live caller can
+/// still keep the complete rows while their layout holds, via `render_cached`.
 pub fn render_settled(text: &str, w: u16, base: Style) -> Rendered {
     render_on(text, w, base, None)
 }
 
 /// [`render_settled`], from a point inside `open`.
 pub fn render_on(text: &str, w: u16, base: Style, open: Option<OpenFence>) -> Rendered {
+    let tail = render_inner(text, w, base, open, None);
+    Rendered {
+        lines: tail.lines,
+        settled: tail.settled,
+        settled_lines: tail.settled_lines,
+        open: tail.open,
+    }
+}
+
+fn render_inner(
+    text: &str,
+    w: u16,
+    base: Style,
+    open: Option<OpenFence>,
+    mut cache: Option<&mut TableCache>,
+) -> CachedTail {
+    let saved = cache.as_deref_mut().and_then(|cache| cache.0.take());
     if w == 0 {
-        return Rendered {
+        return CachedTail {
             lines: Vec::new(),
+            reused_lines: 0,
             settled: 0,
             settled_lines: 0,
             open,
         };
     }
     let mut out = Vec::new();
+    let mut reused_lines = 0;
+    let key = (w, base, crate::i18n::current_locale());
+    let (mut source, mut table) = saved
+        .filter(|s| open.is_none() && s.key == key && text.starts_with(&s.source))
+        .map(|s| (s.source, s.table))
+        .unwrap_or_default();
     let mut in_code = open.clone();
     let mut settled_in = open;
-    // Rows of a table block that has not ended yet. See `settled` above.
-    let mut table_rows: Vec<String> = Vec::new();
-    // The offset of the last line boundary seen outside a table, and how many
-    // lines had been produced by then.
     let mut settled = 0usize;
     let mut settled_lines = 0usize;
-    let mut off = 0usize;
+    let mut off = source.len();
 
-    for raw in text.split('\n') {
+    for raw in text.get(off..).expect("matched table prefix").split('\n') {
         let line_end = off + raw.len();
-        // A segment not followed by a newline is the still-arriving last line,
-        // which more text can extend — so it is never a settled boundary.
         let complete = line_end < text.len();
         let trimmed = raw.trim_end();
         let body = trimmed.trim_start();
@@ -170,34 +224,48 @@ pub fn render_on(text: &str, w: u16, base: Style, open: Option<OpenFence>) -> Re
         } else if let Some((opener, rest)) = CodeFence::parse(body)
             .filter(|(fence, rest)| fence.marker != b'`' || !rest.contains('`'))
         {
-            flush_table(&mut table_rows, &mut out, w, base);
+            reused_lines += table.flush(None, &mut out, w, base);
             let lang = rest.split_whitespace().next().unwrap_or("").to_string();
-            // Not while its name is still arriving, a letter at a time.
             if complete {
                 out.extend(code_label(&lang, w));
             }
             in_code = Some(OpenFence { opener, lang });
-        } else {
-            match table_row(body) {
-                Some(row) => table_rows.push(row),
-                None => {
-                    flush_table(&mut table_rows, &mut out, w, base);
-                    out.extend(ordinary_line(body, indent, w, base));
-                }
+        } else if let Some(row) = table_row(body) {
+            if complete {
+                table.push(row, base);
+                off = line_end + 1;
+                continue;
             }
+            reused_lines += table.flush(Some(row), &mut out, w, base);
+        } else {
+            reused_lines += table.flush(None, &mut out, w, base);
+            out.extend(ordinary_line(body, indent, w, base));
         }
-        off = if complete { line_end + 1 } else { line_end };
-        if complete && table_rows.is_empty() {
+        if complete {
+            // A non-table line only closes a table irrevocably at its newline.
+            // A pipeless row can still acquire a pipe in the next delta.
+            if !table.is_empty() {
+                source.clear();
+                table = table::Table::default();
+            }
+            off = line_end + 1;
             settled = off;
-            settled_lines = out.len();
+            settled_lines = reused_lines + out.len();
             settled_in = in_code.clone();
         }
     }
-    // A table block that never got its closing blank line is common in a stream that
-    // is still arriving; show what there is rather than swallowing it.
-    flush_table(&mut table_rows, &mut out, w, base);
-    Rendered {
+    if let Some(cache) = cache {
+        if !table.is_empty() && table.cacheable(text.len() - settled) {
+            source.push_str(
+                text.get(settled + source.len()..off)
+                    .expect("complete rows"),
+            );
+            cache.0 = Some(Box::new(SavedTable { key, source, table }));
+        }
+    }
+    CachedTail {
         lines: out,
+        reused_lines,
         settled,
         settled_lines,
         open: settled_in,
@@ -225,26 +293,6 @@ fn table_row(t: &str) -> Option<String> {
         return None;
     }
     table::row(t)
-}
-
-/// Emit a buffered table block — or hand it back as ordinary lines.
-///
-/// A block of pipe-splitting lines is only a table when a delimiter row
-/// (`---|---`) is among them; a paragraph that happens to contain a `|` is
-/// prose, and drawing a box around it would invent structure that is not there.
-fn flush_table(rows: &mut Vec<String>, out: &mut Vec<Line>, w: u16, base: Style) {
-    let buffered = std::mem::take(rows);
-    if buffered.is_empty() {
-        return;
-    }
-    match table::render(&buffered, w, base) {
-        Some(lines) => out.extend(lines),
-        None => {
-            for row in &buffered {
-                out.extend(ordinary_line(row.trim_start(), 0, w, base));
-            }
-        }
-    }
 }
 
 /// One line that is not part of a table: a blank, a heading, a rule, a quote, a
@@ -1228,6 +1276,127 @@ mod tests {
         let r = render_settled(&closed, 40, Style::new());
         assert_eq!(r.settled, closed.len());
         assert_eq!(r.settled_lines + 1, r.lines.len());
+    }
+
+    #[test]
+    fn growing_a_long_table_only_parses_and_draws_the_tail() {
+        let _locale = crate::i18n::test_lock();
+        let base = Style::new();
+        let mut cache = TableCache::default();
+        let mut text = String::from("| index | 名称 |\n|---|---|\n");
+        for i in 0..500 {
+            text.push_str(&format!("| {i} | 示例 |\n"));
+        }
+        text.push_str("| 500 | 甲");
+        let mut lines = render_cached(&text, 50, base, None, &mut cache).lines;
+        // 502 content rows, the top and bottom borders and a header rule.
+        assert_eq!(lines.len(), 505);
+        for (delta, parsed, reused) in [
+            ("乙 |", 1, 503),
+            ("\n| 501 | 丙", 2, 503),
+            ("丁 |", 1, 504),
+            ("\n| a wider cell | 戊 |", 2, 0),
+        ] {
+            text.push_str(delta);
+            table::PARSED_ROWS.set(0);
+            let tail = render_cached(&text, 50, base, None, &mut cache);
+            assert_eq!(table::PARSED_ROWS.get(), parsed);
+            assert_eq!(tail.reused_lines, reused);
+            lines.truncate(tail.reused_lines);
+            lines.extend(tail.lines);
+            assert_eq!(lines, render(&text, 50, base));
+        }
+    }
+
+    #[test]
+    fn every_partial_table_matches_a_cold_render_across_layout_and_block_changes() {
+        let doc = "intro\n| | |\n|---|---|\n| 中文 | 🙂 |\n| a | a fairly long row with **bold** words |\n\n\
+                   heading | value\n---|---\nname | [example](https://example.org/)\n\
+                   other | `a | b` and 中文\n```rust\n| literal |\n```\n\
+                   ┌───┬───┐\n│ a │ b │\n└───┴───┘\nend";
+        for width in [1, 12, 30, 80] {
+            let mut cache = TableCache::default();
+            let (mut settled, mut settled_lines, mut open) = (0, 0, None);
+            let mut lines = Vec::new();
+            for (at, c) in doc.char_indices() {
+                let text = doc.get(..at + c.len_utf8()).unwrap();
+                let tail = render_cached(
+                    text.get(settled..).unwrap(),
+                    width,
+                    Style::new(),
+                    open,
+                    &mut cache,
+                );
+                lines.truncate(settled_lines + tail.reused_lines);
+                lines.extend(tail.lines);
+                settled += tail.settled;
+                settled_lines += tail.settled_lines;
+                open = tail.open;
+                let cold = render_settled(text, width, Style::new());
+                assert_eq!((settled, settled_lines), (cold.settled, cold.settled_lines));
+                assert_eq!(lines, cold.lines, "width {width}, text {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_reuse_checks_the_exact_prefix_width_style_and_language() {
+        use crate::i18n::{set_locale, test_lock, Locale};
+        let _locale = test_lock();
+        let mut cache = TableCache::default();
+        let base = Style::new();
+        let text = "| key | value |\n|---|---|\n| one | 甲 |\n| two | 乙 |";
+        let edit = text.replace("one", "six");
+        set_locale(Locale::En);
+        render_cached(text, 50, base, None, &mut cache);
+        assert!(render_cached(text, 50, base, None, &mut cache).reused_lines > 0);
+        for (w, style, locale) in [
+            (50, base, Locale::En),
+            (49, base, Locale::En),
+            (49, base.bold(), Locale::En),
+            (49, base.bold(), Locale::ZhCn),
+        ] {
+            set_locale(locale);
+            let tail = render_cached(&edit, w, style, None, &mut cache);
+            assert_eq!(tail.reused_lines, 0);
+            assert_eq!(tail.lines, render(&edit, w, style));
+        }
+        render_cached(&edit, 0, base, None, &mut cache);
+        assert!(cache.0.is_none());
+    }
+
+    #[test]
+    fn a_changing_share_of_cramped_rows_reselects_the_layout() {
+        let mut cache = TableCache::default();
+        let mut text = String::from("| k | v |\n|---|---|\n");
+        let long = format!("| a | {} |\n", "word ".repeat(48));
+        let mut lines = Vec::new();
+        for (row, grid) in [
+            (long.as_str(), false),
+            ("| b | x |\n", true),
+            (&long, false),
+        ] {
+            text.push_str(row);
+            let tail = render_cached(&text, 30, Style::new(), None, &mut cache);
+            lines.truncate(tail.reused_lines);
+            lines.extend(tail.lines);
+            assert_eq!(lines, render(&text, 30, Style::new()));
+            assert_eq!(lines[0].plain().starts_with('┌'), grid);
+        }
+    }
+
+    #[test]
+    fn an_oversize_table_is_drawn_but_not_kept() {
+        let mut cache = TableCache::default();
+        for text in [
+            format!("| x | y |\n{}| a | b |", "|---|---|\n".repeat(8192)),
+            format!("| x | y |\n|---|---|\n{}\n| a | b |", "|".repeat(32769)),
+            format!("| x | y |\n|---|---|{}\n| a | b |", " ".repeat(256 * 1024)),
+        ] {
+            let tail = render_cached(&text, 80, Style::new(), None, &mut cache);
+            assert_eq!(tail.lines, render(&text, 80, Style::new()));
+            assert!(cache.0.is_none());
+        }
     }
 
     #[test]
