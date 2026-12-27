@@ -158,7 +158,7 @@ default = ["provider", "tools"]
 
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level ATOMCODE_WIRE_DUMP.
-provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
+provider = ["dep:tempfile", "dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
 tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:atomcode-grammars", "atomcode-grammars/bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]

@@ -95,7 +95,7 @@ pub struct AnthropicConfig {
     /// Coding assembly fills it from config, reported via
     /// [`LlmProvider::effort_levels`].
     pub effort_levels: Vec<String>,
-    /// Where `ATOMCODE_WIRE_DUMP=1` writes the exact request bodies (the host
+    /// Where `ATOMCODE_WIRE_DUMP=1` writes sensitive request diagnostics (the host
     /// passes `<user tree>/wire-dump`). `None` ⇒ no dump even with the switch on.
     pub wire_dump_dir: Option<std::path::PathBuf>,
 }
