@@ -2418,11 +2418,19 @@ impl Host {
 
     /// Update one live call through its owning producer. Late/orphan activity
     /// is ignored and never becomes a notice or a persisted transcript fact.
+    ///
+    /// Pinned like any other row the conversation gains: the first note adds a
+    /// row under a folded call, and unpinned it slid the text a scrolled-back
+    /// reader was on.
     pub fn tool_progress(&self, call_id: &str, message: &str) -> bool {
-        let mut stream = self.stream.write().expect("stream poisoned");
-        self.modules.producers().iter().any(|producer| {
-            producer.tool_progress(call_id, message, &mut stream.writer(producer.id()))
-        })
+        let mut taken = false;
+        self.pinned(true, || {
+            let mut stream = self.stream.write().expect("stream poisoned");
+            taken = self.modules.producers().iter().any(|producer| {
+                producer.tool_progress(call_id, message, &mut stream.writer(producer.id()))
+            });
+        });
+        taken
     }
 
     /// Deliver one committed fact to every module, with no sequence number of
@@ -14425,6 +14433,78 @@ mod tests {
             rows_at_rest,
             "and the rows under the eyes are the ones that were there"
         );
+    }
+
+    #[test]
+    fn a_progress_note_under_a_running_call_is_pinned_too() {
+        // A sub-agent reports progress every few seconds. Its first note adds
+        // rows under the folded call, and the reader who had scrolled back saw
+        // the page slide by that much.
+        let _locale = crate::i18n::test_lock();
+        let size = (80, 24);
+        for mode in [ToolOutput::Each, ToolOutput::Group] {
+            let h = host();
+            h.presentation.write().unwrap().set_tool_output(mode);
+            h.absorb(&SessionEvent::TurnStart { turn: 1 });
+            let say =
+                |round: u32, text: String, call: Option<&str>| SessionEvent::AssistantMessage {
+                    turn: 1,
+                    round,
+                    text,
+                    reasoning: String::new(),
+                    tool_calls: call
+                        .map(|id| atomcode_kernel::tool::ToolCall {
+                            id: id.into(),
+                            name: "bash".into(),
+                            arguments: r#"{"command":"cargo test"}"#.into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                };
+            for round in 0..30 {
+                h.absorb(&say(round, format!("paragraph {round}"), None));
+            }
+            for (round, id) in [(30, "a"), (31, "b"), (32, "c")] {
+                h.absorb(&say(round, String::new(), Some(id)));
+                if id != "c" {
+                    h.absorb(&SessionEvent::ToolResultLogged {
+                        turn: 1,
+                        round,
+                        call_id: id.into(),
+                        content: "ok".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                    });
+                }
+            }
+            let _ = h.compose(size);
+            let height = || h.stream_height(size, &h.moment.read().unwrap().clone());
+            let quiet = height();
+
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(12);
+            let rows_before = lines_of(&h.compose(size), "stream");
+            assert!(h.tool_progress("c", "compiling"));
+            let grew = height() - quiet;
+            assert!(
+                grew > 0,
+                "{mode:?}: the note added no row, so nothing is judged"
+            );
+            assert_eq!(h.moment.read().unwrap().scroll.0, 12 + grew, "{mode:?}");
+            assert_eq!(
+                lines_of(&h.compose(size), "stream"),
+                rows_before,
+                "{mode:?}"
+            );
+
+            // Replacing the note adds no row, and at the bottom nothing is held.
+            assert!(h.tool_progress("c", "linking"));
+            assert_eq!(h.moment.read().unwrap().scroll.0, 12 + grew, "{mode:?}");
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+            assert!(h.tool_progress("c", "running"));
+            assert_eq!(h.moment.read().unwrap().scroll.0, 0, "{mode:?}");
+        }
     }
 
     /// What `modules::live` asks for while its row is up: the blank row above

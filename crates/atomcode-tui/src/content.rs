@@ -2610,7 +2610,13 @@ impl Content for ToolCallBlock {
                     below: diff.added - shown,
                     arrow: "→ /read",
                 });
-                out.extend(wrapped(&format!("⋯ {first} · {more}"), w, muted(), indent));
+                let mark = caps.g(Glyph::Pending);
+                out.extend(wrapped(
+                    &format!("{mark} {first} · {more}"),
+                    w,
+                    muted(),
+                    indent,
+                ));
             }
             return out;
         }
