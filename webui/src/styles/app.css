@@ -4894,7 +4894,8 @@ button.connection-status {
  * / effort chips and the cwd subbar. On a phone that reads as the composer
  * losing its settings — there is no hover to bring the toolbar back, so every
  * glance at "which model, mode and effort will this turn use" cost a tap into
- * the input. The toolbar now stays visible at every width.
+ * the input. The toolbar now stays visible while it is in use: the field has
+ * focus, a popup is open, or a control is held.
  */
 @media (max-width: 768px) {
   /* Only populated conversations collapse; the empty landing keeps its full composer.

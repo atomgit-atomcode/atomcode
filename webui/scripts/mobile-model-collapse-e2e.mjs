@@ -21,6 +21,7 @@ const models = ['first', 'second', 'third'].map(provider => ({
 const history = [{ role: 'user', content: 'Original task' }, { role: 'assistant', content: 'Original output' }];
 let selected = 'first';
 const providerWrites = [];
+const sentMessages = [];
 const clients = new Set();
 const emit = event => { for (const client of clients) client.write('data: ' + JSON.stringify(event) + '\n\n'); };
 const readBody = async req => { let raw = ''; for await (const chunk of req) raw += chunk; return JSON.parse(raw || '{}'); };
@@ -46,6 +47,11 @@ const server = createServer(async (req, res) => {
     return json({ ok: true });
   }
   if (path === '/live/mode') return json({ mode: 'build' });
+  if (path === '/live/message') {
+    const body = await readBody(req);
+    sentMessages.push(body);
+    return json({ accepted: true, disposition: 'started', generation: 1, turn_id: 1 });
+  }
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
   if (path === '/models') return json(models);
@@ -170,6 +176,56 @@ try {
     await page.locator('.attach-btn').tap();
     await page.waitForTimeout(200);
     assert.equal((await composer()).attachMenu, false, `${width}px: the attach menu closes again`);
+
+    // The send button lives in the same footer and has the same trap. It is
+    // the one control whose failure is silent: the tap is swallowed, no
+    // message is sent, and the composer just sits there.
+    await page.locator('.message-input').tap();
+    await page.locator('.message-input').fill('sent from a phone');
+    await page.waitForTimeout(120);
+
+    // The preconditions have to be checked, or the tap below proves nothing:
+    // a button that stays visible for some other reason (a detail row, an
+    // open popup, a hold that was never released) would deliver the message
+    // even with the fix reverted.
+    const sendPreconditions = await page.evaluate(() => {
+      const box = document.querySelector('.input-box');
+      return {
+        focused: document.activeElement?.classList.contains('message-input') ?? false,
+        canCollapse: box?.classList.contains('can-collapse') ?? false,
+        hasDetail: box?.classList.contains('has-input-detail') ?? false,
+        held: box?.classList.contains('toolbar-held') ?? false,
+        popupOpen: !!document.querySelector('.model-dropdown, .attach-popover'),
+      };
+    });
+    assert.equal(sendPreconditions.focused, true, `${width}px: the field has focus before the send tap`);
+    assert.equal(sendPreconditions.canCollapse, true, `${width}px: the composer is the collapsible one`);
+    assert.equal(sendPreconditions.hasDetail, false, `${width}px: no detail row keeps the toolbar open`);
+    assert.equal(sendPreconditions.held, false, `${width}px: no hold is outstanding before the send tap`);
+    assert.equal(sendPreconditions.popupOpen, false, `${width}px: no popup keeps the toolbar open`);
+
+    const beforeSend = sentMessages.length;
+    const sendButton = page.locator('.input-turn-controls .btn-send');
+    // The button is on screen when it is tapped — the collapse happens
+    // because the tap blurs the field, not because it was already hidden.
+    assert.equal(await sendButton.isVisible(), true, `${width}px: the send button is visible while the field has focus`);
+
+    // Wait for the request itself rather than for a fixed delay: a slow
+    // answer must not read as a failed send.
+    const posted = page.waitForRequest(
+      request => request.url().endsWith('/live/message') && request.method() === 'POST',
+      { timeout: 5000 },
+    );
+    await sendButton.tap();
+    await posted;
+    assert.equal(sentMessages.length, beforeSend + 1, `${width}px: tapping send delivers the message`);
+    assert.equal(sentMessages.at(-1)?.message, 'sent from a phone', `${width}px: the tapped message is the one that was sent`);
+
+    // The hold has to be given back: a composer that never collapses again
+    // would be a composer that stays expanded forever.
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.input-box').evaluate(box => box.classList.contains('toolbar-held')), false,
+      `${width}px: the completed send releases its hold`);
 
     // The model card opens from inside the toolbar, so it must not be laid out
     // inside the collapsed composer either.
