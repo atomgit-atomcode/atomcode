@@ -22,9 +22,10 @@ use agent_client_protocol::schema::v1::{
     CloseSessionRequest, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
     DeleteSessionRequest, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, InitializeRequest, ListSessionsRequest,
-    NewSessionRequest, PromptRequest, ResumeSessionRequest, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
-    SessionNotification, SetSessionConfigOptionRequest, TextContent,
+    LoadSessionRequest, NewSessionRequest, PromptRequest, ResumeSessionRequest,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionNotification, SetSessionConfigOptionRequest,
+    TextContent,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Channel, Client, ConnectionTo};
@@ -667,11 +668,17 @@ async fn resume_reconnects_to_persisted_session() {
             conn.send_request(CloseSessionRequest::new(sid.clone()))
                 .block_task()
                 .await?;
-            let loaded = conn
-                .send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
-                    sid.clone(),
+            let before_load = updates_in_client.lock().unwrap().len();
+            let missing = conn
+                .send_request(LoadSessionRequest::new(
+                    SessionId::new("acp-definitely-missing"),
                     cwd_path.clone(),
                 ))
+                .block_task()
+                .await;
+            assert!(missing.is_err(), "loading an unknown session must fail");
+            let loaded = conn
+                .send_request(LoadSessionRequest::new(sid.clone(), cwd_path.clone()))
                 .block_task()
                 .await?;
             let loaded = serde_json::to_value(&loaded).unwrap();
@@ -689,6 +696,28 @@ async fn resume_reconnects_to_persisted_session() {
                 .block_task()
                 .await?;
             assert!(after_delete.sessions.is_empty());
+            // A restarted editor rebuilds its slash menu from the load notification.
+            // Check after the following round trips: the ad follows the load response.
+            let updates = updates_in_client.lock().unwrap();
+            let restored = &updates[before_load..];
+            let replay = restored
+                .iter()
+                .position(|u| {
+                    u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "second"
+                })
+                .expect("load replays the last assistant reply");
+            let ads: Vec<_> = restored
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u["sessionUpdate"] == "available_commands_update")
+                .collect();
+            assert_eq!(ads.len(), 1, "only the successful load advertises commands");
+            assert!(ads[0].0 > replay, "commands must follow history replay");
+            let initial = updates[..before_resume]
+                .iter()
+                .find(|u| u["sessionUpdate"] == "available_commands_update")
+                .expect("session/new advertises commands");
+            assert_eq!(ads[0].1["availableCommands"], initial["availableCommands"]);
             Ok(())
         });
 

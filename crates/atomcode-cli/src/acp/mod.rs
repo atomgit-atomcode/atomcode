@@ -32,7 +32,7 @@ use agent_client_protocol::schema::v1::{
     InitializeResponse, ListSessionsRequest, LoadSessionRequest, LoadSessionResponse,
     McpCapabilities, NewSessionRequest, PromptCapabilities, PromptRequest, ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
-    SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities,
+    SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities, SessionId,
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
@@ -212,6 +212,19 @@ where
     result.map_err(|e| anyhow::anyhow!("acp serve failed: {e}"))
 }
 
+/// A v1 client rebuilds its slash menu after new, resume and load. Send the
+/// current session's catalog after the response (and history replay on load).
+/// Losing this notification must never undo an already accepted session.
+async fn advertise_v1_commands(cx: &ConnectionTo<Client>, sessions: &Sessions, id: SessionId) {
+    let catalog = commands::catalog_of(sessions, id.0.as_ref()).await;
+    let _ = cx.send_notification(SessionNotification::new(
+        id,
+        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+            commands::available_acp_commands(&catalog),
+        )),
+    ));
+}
+
 /// Build the stable v1 handler chain.
 ///
 /// Mirrors [`crate::acp::v2::build_v2_agent`]: both take a [`SharedState`],
@@ -333,21 +346,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
                     ).await?;
-                    // Advertise the slash-command surface right after setup (the
-                    // names/descriptions come from the single built-in command
-                    // table). Best-effort: a dropped notification must not fail
-                    // the already-accepted session/new — swallow the error so
-                    // the handler returns success (the request is already
-                    // answered, so a send failure only means the connection is
-                    // closing and there is nobody to receive it).
-                    let catalog =
-                        crate::acp::commands::catalog_of(&sessions, sid.0.as_ref()).await;
-                    let _ = cx.send_notification(SessionNotification::new(
-                        sid,
-                        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
-                            crate::acp::commands::available_acp_commands(&catalog),
-                        )),
-                    ));
+                    advertise_v1_commands(&cx, &sessions, sid).await;
                     Ok(())
                 }
             },
@@ -396,17 +395,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                             auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
                         ).await?;
-                        // Best-effort: a dropped notification must not fail the
-                        // already-accepted session/resume (same reasoning as the
-                        // session/new handler above).
-                        let catalog =
-                            crate::acp::commands::catalog_of(&sessions, id.0.as_ref()).await;
-                        let _ = cx.send_notification(SessionNotification::new(
-                            id,
-                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
-                                crate::acp::commands::available_acp_commands(&catalog),
-                            )),
-                        ));
+                        advertise_v1_commands(&cx, &sessions, id).await;
                         Ok(())
                     }).await
                 }
@@ -470,7 +459,9 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         dispatch::start_v1_events(
                             &cx, &sessions, &id, auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
-                        ).await
+                        ).await?;
+                        advertise_v1_commands(&cx, &sessions, id).await;
+                        Ok(())
                     }).await
                 }
             },
