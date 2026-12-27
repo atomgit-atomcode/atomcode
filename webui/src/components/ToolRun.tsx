@@ -14,10 +14,11 @@ const chosen = createRunChoices();
 const ICON: Partial<Record<ToolKind, string>> = { edit: 'edit_file', run: 'bash' };
 
 /** Consecutive steps as one line; the steps themselves are a click away. */
-export function ToolRun({ tools, compact, pinned, sessionId, turnKey, row }: {
+export function ToolRun({ tools, bare, pinned, sessionId, turnKey, row }: {
   tools: ToolRow[];
-  /** Compact live runs arrive already filtered, with no summary. */
-  compact: boolean;
+  /** The steps are behind the turn's row: only the ones that must be seen are
+   *  given, with no summary. */
+  bare: boolean;
   pinned: (tool: ToolRow) => boolean;
   sessionId: string | null;
   turnKey: string;
@@ -25,7 +26,7 @@ export function ToolRun({ tools, compact, pinned, sessionId, turnKey, row }: {
 }) {
   const { t, lang, processDetail } = useSettings();
   const [, redraw] = useState(0);
-  if (compact || tools.length < 2) return <>{tools.map(row)}</>;
+  if (bare || tools.length < 2) return <>{tools.map(row)}</>;
 
   const open = chosen.get(sessionId, turnKey, tools) ?? processDetail === 'detailed';
   const { counts, failed } = summarizeRun(tools);

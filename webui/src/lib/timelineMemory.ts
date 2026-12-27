@@ -12,6 +12,8 @@ export interface TimelineMessage {
   retryDiagnostics?: string[];
   archiveKey?: string;
   archiveBytes?: number;
+  /** Which tools an archived message called: a plugin may draw one as a card. */
+  toolNames?: string[];
   images?: { data: string }[];
 }
 export const SEGMENT_PARTS = 8;
@@ -46,8 +48,16 @@ export function segmentMessages<T extends TimelineMessage>(messages: T[]): T[] {
 /** Only small labels remain resident. Full search/copy reads the archived payload. */
 export function archivedMessage<T extends TimelineMessage>(message: T, archiveKey: string): T {
   const text = message.parts.filter(part => part.kind === 'text').map(part => part.text.slice(0, 240)).join('').slice(0, 240);
-  return { ...message, archiveKey, archiveBytes: timelineWeight(message), parts: text ? [{ kind: 'text', text }] : [],
+  const toolNames = [...new Set(message.parts.flatMap(part => part.kind === 'tool' ? [part.tool.name] : []))];
+  return { ...message, archiveKey, archiveBytes: timelineWeight(message), toolNames: toolNames.length ? toolNames : undefined, parts: text ? [{ kind: 'text', text }] : [],
     ...('images' in message ? { images: undefined } : {}) };
+}
+
+/** Whether anything of a message is on the page while its steps are not: what
+ * was said, a step waiting for the person, and one a plugin draws as a card. */
+export function speaks(message: TimelineMessage, isCard: (toolName: string) => boolean): boolean {
+  return message.role !== 'assistant' || Boolean(message.toolNames?.some(isCard)) || message.parts.some(part => part.kind === 'tool'
+    ? part.tool.status === 'waiting_approval' || isCard(part.tool.name) : Boolean(part.text.trim()));
 }
 
 export function timelineRange(count: number, size: number, start: number | null) {

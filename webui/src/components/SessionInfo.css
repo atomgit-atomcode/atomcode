@@ -31,7 +31,6 @@
 .session-info-meter i.is-high { background: var(--app-warning-accent); }
 .session-info-note { margin: 0; padding: 2px 8px; color: var(--app-secondary-foreground); }
 @media (max-width: 850px) {
-  .process-detail-label { display: none; }
   .session-info-toggle-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .workbench-toggle ~ .session-header.has-info { padding-right: 52px; }
 }

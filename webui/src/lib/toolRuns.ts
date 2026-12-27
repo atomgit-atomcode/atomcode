@@ -1,6 +1,7 @@
 import type { MsgPart, ToolRow } from './toolRows.ts';
 import { backgroundPresentation } from './backgroundTools.ts';
 import { cacheSession } from './timelineMemory.ts';
+import { isTodoTool } from './todoState.ts';
 
 /** What a step did, in the few words a summary can count. */
 export type ToolKind = 'read' | 'search' | 'edit' | 'run' | 'web' | 'list' | 'other';
@@ -101,18 +102,15 @@ export function groupToolRuns(messages: readonly { role: string; parts: readonly
   return runs;
 }
 
+/** A plan that was taken in is shown by the composer. */
+export function shouldShowToolRow(tool: ToolRow): boolean {
+  return !isTodoTool(tool.name) || tool.status === 'error' || tool.status === 'incomplete';
+}
+
 /** A successful poll can report an unsuccessful process. Leave its actual status intact. */
 export function stepFailed(tool: ToolRow): boolean {
   return tool.status === 'error' || tool.status === 'incomplete'
     || (tool.name === 'bash_poll' && backgroundPresentation(tool)?.cls === 'error');
-}
-
-/** Rows kept when the run is folded or the live view is compact. */
-export function needsAttention(tool: ToolRow): boolean {
-  if (tool.status !== 'done') return true;
-  if (tool.name !== 'bash_poll') return false;
-  const cls = backgroundPresentation(tool)?.cls;
-  return cls === 'error' || cls === 'warning';
 }
 
 /** Manual choices survive window eviction and rehydration, which replace row objects. */

@@ -24,7 +24,6 @@ import { McpPage, SkillsPage } from './components/CapabilityPages';
 import { SessionInfo, type ConversationInfo } from './components/SessionInfo';
 import { infoPlacement as placeInfo, type InfoPlacement } from './lib/sessionInfo';
 import { useMcp } from './mcp';
-import { ProcessDetailPicker } from './components/ProcessDetailPicker';
 import { SettingsNavContext, type SettingsNavigation } from './components/SettingsShell';
 import { showToast } from './lib/toast';
 import { lazyPanel, preloadPanels } from './lib/lazyPanel';
@@ -945,7 +944,6 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
               <TeamMembers key={`${activeSession.project_hash}/${activeSession.id}`} project={activeSession.project_hash} lead={activeSession.id} panelHost={teamPanelHost}
                 rosterHost={infoSession ? teamRosterHost : null} onCount={setTeamCount} onPick={closeInfo} />
             )}
-            {activeSession.id === sessionId && <ProcessDetailPicker />}
             {activeSession.id === sessionId && <button type="button" class="session-info-toggle" aria-expanded={!!infoSession}
               onClick={() => chooseInfo(!infoOpen)}><ListIcon size={16} /><span class="session-info-toggle-label">{t('info.title')}</span></button>}
             {headerMenuOpen && headerMenuPos && (

@@ -2,7 +2,7 @@ import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft
 import { ask } from '../lib/ask';
 import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, conversationStopOwner, watchConversationStop} from '../lib/dshShortcuts';
-import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
+import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, useIsToolCard, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
 import { useComposerToolbarHold } from '../lib/composerFocus';
@@ -20,7 +20,7 @@ import { TaskSpecifications } from './TaskSpecifications';
 import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
-import { processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
+import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
 import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
@@ -32,7 +32,7 @@ import { TodoGuidanceSources } from './TodoGuidanceSources';
 import type { ConversationInfo } from './SessionInfo';
 import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
-import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
+import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, speaks, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
 import { loadAfterSessionSwitch, readHistoryPage, type InitialHistoryState } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
@@ -120,7 +120,7 @@ import {
   splitAtToken,
 } from '../lib/atMention';
 import { appendToolOutput, completedToolPatch, historyToolPatch, historyToolRow, settlePendingToolParts, toolIntent, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
-import { groupToolRuns, needsAttention, NO_RUNS, type ToolRuns } from '../lib/toolRuns';
+import { groupToolRuns, NO_RUNS, shouldShowToolRow, type ToolRuns } from '../lib/toolRuns';
 import { ToolRun } from './ToolRun';
 import { ToolTypeIcon } from './ToolIcon';
 import { backgroundPresentation, groupEmptyPolls, type PollGroups } from '../lib/backgroundTools';
@@ -175,7 +175,6 @@ import { createScrollRestoration } from '../lib/scrollRestoration';
 import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyboard';
 import { randomId } from '../lib/randomId';
 import { historyAboveTurn } from '../lib/historyMerge';
-import { selfStartedTurns } from '../lib/turnBoundary';
 import { QueuedCards } from './QueuedCards';
 import { Notice } from './Notice';
 import { SkeletonConversation, WorkingMark } from './Loading';
@@ -830,10 +829,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (next.notice) pushCommandNotice(t('context.summaryRecorded', { count: next.count! }), true);
   }
 
-  const [processExpanded, setProcessExpanded] = useState<Record<string, boolean>>({});
+  const [processExpanded, setProcessExpanded] = useState<Record<string, ProcessChoice>>({});
   const processDetail = useProcessDetail();
-  // A finished turn folds to one line unless every step was asked for.
-  const processIsOpen = (key: string) => processExpanded[key] ?? processDetail === 'detailed';
+  const processChoice = (key: string) => processExpanded[key] ?? processDetail === 'detailed';
+  // Read when a turn ends, by a stream older than the last change of the setting.
+  const stepsListed = useRef(false);
+  stepsListed.current = processDetail === 'detailed';
   const processReadIntent = useRef(false);
   const [turnStats, setTurnStats] = useState<TurnStats | null>(null);
   const [historyHint, setHistoryHint] = useState<string | null>(null);
@@ -1117,6 +1118,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     };
   }, [sessionId, sync, busy, wantsIdleMenu, modeState.confirmedMode, sync || busy ? slashOpen : false]);
   const browserCatalog = useDshBrowserCatalog();
+  const isCard = useIsToolCard(sessionId);
   const [popup, setPopup] = useState<(CommandOverlay & {draft:ComposerDraft; session:string; sync:boolean; generation:number; command:PluginCommand}) | null>(null);
   const activePopup = popup && popup.draft === draft && popup.session === sessionId && popup.sync === sync &&
     !attachments.length && popup.generation === sessionGenerationRef.current &&
@@ -2921,7 +2923,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!atBottomRef.current || readingProcess) {
       const groups = turnProcesses(messagesRef.current);
       const group = groups.get(messagesRef.current.length - 1);
-      if (group) setProcessExpanded(prev => ({ ...prev, [`${scope}/${group.key}`]: true }));
+      const key = `${scope}/${group?.key}`;
+      if (group) setProcessExpanded(prev => (prev[key] ?? stepsListed.current) === true ? prev : { ...prev, [key]: 'words' });
     }
     processReadIntent.current = false;
     setMessages((prev) => {
@@ -3656,10 +3659,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     [t, modeState, chatTurnMode, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
-  function pushReplyNotice(text: string, tone: 'error' | 'warning' | 'info' = 'info', reason?: string) {
+  function pushReplyNotice(text: string, tone: 'error' | 'warning' | 'info' = 'info', reason?: string,
+    saidAlready: (messages: Message[]) => boolean = () => false) {
     replies.flush();
     const update = replyNotice(replies.current, { kind: 'notice', text, tone, reason });
-    if (update) setMessages(update);
+    if (update) setMessages(previous => saidAlready(previous) ? previous : update(previous));
   }
 
   function pushError(message: string) {
@@ -3668,7 +3672,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function pushIncompleteNotice(stopReason: string | undefined, detail: string) {
-    if (stopReason === 'cancelled') pushReplyNotice(t('chat.stoppedByUser'));
+    // The row of a turn that did something already says it was stopped.
+    if (stopReason === 'cancelled') pushReplyNotice(t('chat.stoppedByUser'), 'info', undefined, messages => {
+      const turn = turnProcesses(messages).get(messages.length - 1);
+      return Boolean(turn && hasProcessRow(turn));
+    });
     else pushReplyNotice(t('chat.incomplete', { msg: detail }), 'warning', detail);
   }
 
@@ -5110,8 +5118,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 不过滤时间线，而是展示完整消息流
   const liveFrom = historyDisplay.active ? historyDisplay.liveStart : 0;
   const processes = turnProcesses(messages, busy);
-  const timeline = groupedTimelinePage(messages, limits.mounted, timelineStart, limits.pageBytes, processes,
-    process => Boolean(searchTrim) || processIsOpen(`${activeIdRef.current ?? sessionId}/${process.key}`));
+  const viewOf = (process: TurnProcess) => searchTrim || !hasProcessRow(process) ? 'all'
+    : processView(process, processChoice(`${activeIdRef.current ?? sessionId}/${process.key}`));
+  const timeline = groupedTimelinePage(messages, limits.mounted, timelineStart, limits.pageBytes, processes, viewOf, isCard);
   const range = timeline.range;
   const page = useTimelinePage(messages,
     historyDisplay.showLive ? timeline.indexes.filter(index => index >= liveFrom) : [], readTimelineMessage,
@@ -5132,8 +5141,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           && item.node.getBoundingClientRect().top < line + viewport.clientHeight);
       const anchor = before ? candidates[0] : candidates[candidates.length - 1];
       if (anchor?.node) timelineAnchorRef.current = { index: anchor.index, top: anchor.node.getBoundingClientRect().top,
-        start: groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes, processes,
-          process => Boolean(searchTrim) || processIsOpen(`${activeIdRef.current ?? sessionId}/${process.key}`)).range.start, before };
+        start: groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes, processes, viewOf, isCard).range.start, before };
     } else timelineAnchorRef.current = null;
     timelineIgnoreScrollRef.current = performance.now() + 500;
     setTimelineStart(start);
@@ -5195,9 +5203,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     } else if (direction < 0 && viewport.scrollTop <= 80 && range.start === 0) {
       void loadServerHistory();
     } else if (direction > 0 && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 80 && range.end < messages.length) {
-      let next = adjacentTimelineStart(messages, range, 1, limits.mounted, limits.pageBytes);
-      const candidate = groupedTimelinePage(messages, limits.mounted, next, limits.pageBytes, processes,
-        process => Boolean(searchTrim) || processIsOpen(`${activeIdRef.current ?? sessionId}/${process.key}`));
+      // From the window itself: the page may reach far back from it for what was said.
+      let next = adjacentTimelineStart(messages, { start: timeline.windowStart, end: range.end }, 1, limits.mounted, limits.pageBytes);
+      const candidate = groupedTimelinePage(messages, limits.mounted, next, limits.pageBytes, processes, viewOf, isCard);
       // An overlap inside the same collapsed group cannot advance the page.
       if (candidate.range.end <= range.end && candidate.range.start <= range.start) next = range.end;
       showTimelinePage(next, true);
@@ -5994,12 +6002,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const tail = messages[messages.length - 1];
   const runningTool = busy && tail?.role === 'assistant'
     ? tail.parts.find(part => part.kind === 'tool' && part.tool.status === 'pending') : undefined;
+  const running = !compression && !blockingInteraction && runningTool?.kind === 'tool' ? runningTool.tool : undefined;
+  // The steps are behind the turn's row, so what is going on is said here: what
+  // for, then how far it is, or what it is until it says.
+  const runningDetail = running && (running.progress
+    || (running.intent && (running.detail ?? formatToolDetail(running.name, running.args))))?.split('\n')[0];
   const activity = compression ? t('context.summarizing')
     : !busy || blockingInteraction ? null
-    : runningTool?.kind === 'tool' ? runningLabel(runningTool.tool, t)
+    : running ? running.intent ?? runningLabel(running, t)
     : modelPhase === 'retrying' ? t('chat.retrying')
     : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
-  const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
+  const activityBar = activity && <ConversationActivity label={activity} detail={runningDetail} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
   // Any message takes a paused goal up again; this sends one, leaving the draft alone.
   const canResumeGoal = !busy && !canStop && !compacting && sendReady && !blockingInteraction && !modeState.pendingMode;
   function resumeGoal() {
@@ -6250,7 +6263,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         {(() => {
           const assistantTurnEnds = assistantTurnEndFlags(messages);
           const turnArtifacts = artifactsByAssistantIndex(messages);
-          const liveFromIndex = busy ? lastTurnIndex(messages) : messages.length;
           const firstVisible = new Map<string, number>();
           const visibleIndexes = new Set(visibleMessages.map(item => item.origIdx));
           for (const { origIdx } of visibleMessages) {
@@ -6314,15 +6326,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
             const process = processes.get(origIdx);
             const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
-            const canFold = process?.foldable && visibleIndexes.has(process.last) && !searchTrim;
-            const expanded = !canFold || processIsOpen(processKey);
-            const toggle = process && canFold && firstVisible.get(process.key) === origIdx
-              ? <TurnProcessToggle process={process} expanded={expanded}
-                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: !expanded }))} /> : null;
-            if (!expanded && process && origIdx !== process.last) {
+            const hasRow = process && hasProcessRow(process) && !searchTrim
+              && (!process.foldable || visibleIndexes.has(process.last));
+            const view = hasRow ? viewOf(process) : 'all';
+            const toggle = hasRow && firstVisible.get(process.key) === origIdx
+              ? <TurnProcessToggle process={process} expanded={view === 'all'}
+                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
+            if (view === 'answer' && process && origIdx !== process.last) {
               return <Fragment key={origIdx}>{toggle}</Fragment>;
             }
-            const finalOnly = process && (!expanded || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
+            const finalOnly = process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
             const summary = finalOnly ? processSummary(msg) : undefined;
             const displayMessage = summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
             return (
@@ -6344,7 +6357,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 isActiveSearchMatch={isActiveSearchMatch}
                 pollGroups={pollGroups}
                 toolRuns={toolRuns}
-                quiet={origIdx > liveFromIndex}
+                stepsAway={view === 'words'} saidInTurn={process?.said}
               />{isLastInTurn && !(busy && isLast) && turnTailAnchors.has(origIdx) &&
                 <LiveTurnTail project={activeSession?.project_hash} session={sessionId} call={turnTailAnchors.get(origIdx)} />}
               </Fragment>
@@ -6615,7 +6628,6 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
   const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   const polls = groupEmptyPolls(messages);
   const toolRuns = useMemo(() => groupToolRuns(messages, tool => skippedStep(tool, polls)), [messages]);
-  const liveFromIndex = executing ? lastTurnIndex(messages) : messages.length;
   const detailed = useProcessDetail() === 'detailed';
   function updateActive() {
     const el = viewport();
@@ -6652,12 +6664,13 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} />;
       const process = processes.get(index);
       const processKey = process ? String(messages.length - process.last) : '';
-      const folded = process?.foldable && !(expanded[processKey] ?? detailed);
-      const toggle = process?.foldable && process.first === index
-        ? <TurnProcessToggle process={process} expanded={!folded}
-            onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: Boolean(folded) }))} /> : null;
-      if (folded && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
-      const display = folded && process ? { ...msg, parts: process.finalParts } : msg;
+      const hasRow = process && hasProcessRow(process);
+      const view = hasRow ? processView(process, expanded[processKey] ?? detailed) : 'all';
+      const toggle = hasRow && process.first === index
+        ? <TurnProcessToggle process={process} expanded={view === 'all'}
+            onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: view !== 'all' }))} /> : null;
+      if (view === 'answer' && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
+      const display = view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
       return <Fragment key={key}>{toggle}<AssistantMessageView msg={display}
         turnKey={process?.key ?? String(key)}
         isLast={index === messages.length - 1 || index === current.assistant} busy={executing} lastIdx={messages.length - 1}
@@ -6665,7 +6678,7 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
           return Promise.resolve(messages.slice(assistantTurnRange(messages, index).start, index + 1)
             .filter(message => message.role === 'assistant').map(message => messageFullText(message, t)).join('\n\n'));
 }} fileChanges={fileChanges.get(index)} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
-        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} toolRuns={toolRuns} quiet={index > liveFromIndex} /></Fragment>;
+        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} toolRuns={toolRuns} stepsAway={view === 'words'} saidInTurn={process?.said} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
     {host && createPortal(<TurnNavRail items={turns} activeIndex={active} streaming={executing}
@@ -6683,14 +6696,22 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
   onEdges: (before: boolean, after: boolean) => void;
 }) {
   const t = useT();
-  const messages = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
-  const webSources = useMemo(() => webSourcesByTurnEnd(messages).get(messages.length - 1), [messages]);
-  const [start, setStart] = useState<number | null>(null);
+  const all = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
+  const webSources = useMemo(() => webSourcesByTurnEnd(all).get(all.length - 1), [all]);
   const detailed = useProcessDetail() === 'detailed';
   const [chosenOpen, setChosenOpen] = useState<boolean>();
   const processOpen = chosenOpen ?? detailed;
-  const process = useMemo(() => turnProcesses(messages).get(messages.length - 1), [messages]);
-  const folded = Boolean(process?.foldable && !processOpen && !search.trim());
+  const process = useMemo(() => turnProcesses(all).get(all.length - 1), [all]);
+  const hasRow = Boolean(process && hasProcessRow(process) && !search.trim());
+  const view = process && hasRow ? processView(process, processOpen) : 'all';
+  const folded = view === 'answer';
+  const isCard = useIsToolCard(sessionId);
+  // Rounds of steps alone draw nothing while the steps are away.
+  const messages = useMemo(() => view === 'words' ? all.filter((message, index) => index === all.length - 1 || speaks(message, isCard)) : all,
+    [all, view, isCard]);
+  // A place counts through the messages of one view, and means nothing in another.
+  const [place, setPlace] = useState<{ view: ProcessView; start: number } | null>(null);
+  const start = place?.view === view ? place.start : null;
   const limits = timelineLimits(compact);
   const range = boundedTimelineRange(messages, limits.mounted, start, limits.pageBytes);
   const polls = useMemo(() => groupEmptyPolls(search.trim() ? [] : messages.slice(range.start, range.end)),
@@ -6722,7 +6743,7 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
     const keep = direction < 0 ? visible[0] : visible[visible.length - 1];
     anchor.current = keep ? { index: Number(keep.dataset.historySegment), top: keep.getBoundingClientRect().top, before: direction < 0 } : null;
     onBeforeRead(); ignoreUntil.current = performance.now() + 500;
-    setStart(adjacentTimelineStart(messages, range, direction, limits.mounted, limits.pageBytes, 0, automatic));
+    setPlace({ view, start: adjacentTimelineStart(messages, range, direction, limits.mounted, limits.pageBytes, 0, automatic) });
   }
   const moveRef = useRef(move); moveRef.current = move;
   useLayoutEffect(() => {
@@ -6754,13 +6775,13 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
   }, []);
   return <div ref={root}>
     <UserMessageView msg={messages[0]} timeLabel={formatMsgTime(messages[0].ts)} search={search} isActiveSearchMatch={false} />
-    {process?.foldable && !search.trim() && <TurnProcessToggle process={process} expanded={!folded}
+    {process && hasRow && <TurnProcessToggle process={process} expanded={view === 'all'}
       onToggle={() => setChosenOpen(!processOpen)} />}
     {folded && process ? <>
-      <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
+      <AssistantMessageView msg={{ ...all[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         turnKey={`history-${turn.turn_id}`}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
-fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(all[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
@@ -6768,23 +6789,40 @@ fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId
             turnKey={`history-${turn.turn_id}`} pollGroups={polls}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
-fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} toolRuns={toolRuns} />}
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} toolRuns={toolRuns} stepsAway={view === 'words'} saidInTurn={process?.said} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
 }
 
+/** The one row a turn's work takes until it is opened. */
 function TurnProcessToggle({ process, expanded, onToggle }: {
   process: TurnProcess; expanded: boolean; onToggle: () => void;
 }) {
   const { t, lang } = useSettings();
+  const since = process.running ? process.startedAt : undefined;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (since == null) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [since]);
+  const steps = process.tools > 0 && t(process.tools === 1 ? 'chat.stepCount.one' : 'chat.stepCount.many', { n: process.tools });
+  const seconds = since == null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
+  const time = seconds ? formatTurnTime(seconds * 1000, lang)
+    : !process.running && process.duration != null ? formatTurnTime(process.duration, lang) : undefined;
+  // With its answer below it, how it went is enough; the count is in the tip.
+  const label = process.foldable ? [time ? t('chat.processDoneIn', { duration: time }) : t('chat.processDone')]
+    : process.running ? [t('chat.processRunning'), time, steps]
+    : [t(process.stopped ? 'chat.processStopped' : 'chat.processSteps'), time, steps];
   return <button type="button" class="turn-process-toggle" aria-expanded={expanded} onClick={onToggle}>
     <span class="turn-process-duration" title={t('chat.processSummary', { steps: process.steps, tools: process.tools })}>
-      {process.duration != null ? t('chat.processDoneIn', { duration: formatTurnTime(process.duration, lang) }) : t('chat.processDone')}
-      {process.failed > 0 && <span class="tool-annotation error">{' · '}{t(
-        process.failed === 1 ? 'chat.stepsFailed.one' : 'chat.stepsFailed.many', { n: process.failed },
-      )}</span>}
+      {label.filter(Boolean).join(' · ')}
     </span>
+    {process.failed > 0 && <span class="turn-process-failed">{t(
+      process.failed === 1 ? 'chat.stepsFailed.one' : 'chat.stepsFailed.many', { n: process.failed },
+    )}</span>}
     <span class="turn-process-chevron"><ChevronDown /></span>
   </button>;
 }
@@ -6807,7 +6845,8 @@ function AssistantMessageView({
   isActiveSearchMatch,
   pollGroups,
   toolRuns = NO_RUNS,
-  quiet = false,
+  stepsAway = false,
+  saidInTurn = false,
 }: {
   msg: Message;
   turnKey: string;
@@ -6829,8 +6868,10 @@ function AssistantMessageView({
   pollGroups?: PollGroups;
   /** Steps drawn together under one line, across the messages around this one. */
   toolRuns?: ToolRuns;
-  /** Part of the turn that is still running. */
-  quiet?: boolean;
+  /** The steps are behind the turn's row. */
+  stepsAway?: boolean;
+  /** Whether anything was said in the turn, here or in an earlier message. */
+  saidInTurn?: boolean;
 }) {
   const t = useT();
   const text = messageText(msg);
@@ -6887,21 +6928,20 @@ function AssistantMessageView({
   }
 
   const groups = pollGroups ?? groupEmptyPolls(search.trim() ? [] : [msg]);
-  const detail = useProcessDetail();
-  const catalog = useDshBrowserCatalog();
-  // A waiting poll may be represented by its first (completed) call. Plugin
-  // cards are content and must remain mounted when other steps are folded.
+  const isCard = useIsToolCard(sessionId);
+  // Never behind a row: a step waiting for the person, and a plugin card, which
+  // is content. A waiting poll may be represented by its first (completed) call.
   const pinned = (tool: ToolRow) => {
     const polls = groups.byFirst.get(tool);
-    return needsAttention(polls ? polls[polls.length - 1] : tool)
-      || Boolean(catalog && catalog.session === sessionId && catalog.tools.get(tool.name)?.length);
+    return (polls ? polls[polls.length - 1] : tool).status === 'waiting_approval' || isCard(tool.name);
   };
   const renderedParts = renderAssistantParts(msg.parts, search, groups, sessionId, toolRuns, turnKey,
-    quiet && detail === 'compact', pinned);
-  // A completed tool-only turn can end in a segment drawn under an earlier
-  // run. Keep the whole-turn copy action accessible for those visible steps.
-  const groupedTail = isLastInTurn && !quiet && msg.parts.some(part => part.kind === 'tool'
-    && (groups.hidden.has(part.tool) || toolRuns.hidden.has(part.tool)));
+    stepsAway, pinned);
+  // A turn can end in a segment that draws nothing itself: its steps are under
+  // an earlier run, or behind the turn's row with what was said above them. Keep
+  // the whole-turn copy action for what is on the page.
+  const groupedTail = isLastInTurn && (stepsAway ? saidInTurn : msg.parts.some(part => part.kind === 'tool'
+    && (groups.hidden.has(part.tool) || toolRuns.hidden.has(part.tool))));
   const copyBtn = isLastInTurn && !streaming && (renderedParts.length > 0 || groupedTail) ? (
     <button
       class={'msg-copy-btn' + (copied ? ' copied' : '')}
@@ -6972,7 +7012,7 @@ function AssistantMessageView({
 }
 
 function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: PollGroups, sessionId: string | null,
-  toolRuns: ToolRuns, turnKey: string, compact: boolean, pinned: (tool: ToolRow) => boolean): VNode[] {
+  toolRuns: ToolRuns, turnKey: string, bare: boolean, pinned: (tool: ToolRow) => boolean): VNode[] {
   const out: VNode[] = [];
   let i = 0;
   while (i < parts.length) {
@@ -6992,8 +7032,8 @@ function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: Poll
         const tool = q.tool;
         if (skippedStep(tool, pollGroups) || toolRuns.hidden.has(tool)) continue;
         const run = toolRuns.byFirst.get(tool) ?? [tool];
-        const visible = compact ? run.filter(pinned) : run;
-        if (visible.length) runs.push(<ToolRun key={tool.id} tools={visible} compact={compact} pinned={pinned}
+        const visible = bare ? run.filter(pinned) : run;
+        if (visible.length) runs.push(<ToolRun key={tool.id} tools={visible} bare={bare} pinned={pinned}
           sessionId={sessionId} turnKey={turnKey} row={row} />);
       }
       if (runs.length) out.push(<div class="tool-list" key={JSON.stringify([sessionId, turnKey, groupKey])}>{runs}</div>);
@@ -7222,22 +7262,6 @@ function skippedStep(tool: ToolRow, polls: PollGroups): boolean {
   return !shouldShowToolRow(tool) || polls.hidden.has(tool);
 }
 
-/** The row above the replies of the last turn: its message, or for a turn that
- * started by itself the row before its first reply. */
-function lastTurnIndex(messages: readonly Message[]): number {
-  const selfStarted = selfStartedTurns(messages);
-  let index = messages.length - 1;
-  while (index >= 0 && messages[index].role !== 'user') {
-    if (selfStarted.has(index)) return index - 1;
-    index--;
-  }
-  return index;
-}
-
-function shouldShowToolRow(tool: ToolRow): boolean {
-  return !isTodoTool(tool.name) || tool.status === 'error' || tool.status === 'incomplete';
-}
-
 function ToolRowView({ tool: original, polls, sessionId, search }: {
   tool: ToolRow; polls?: ToolRow[]; sessionId: string | null; search: string;
 }) {
@@ -7347,8 +7371,9 @@ function ToolRowView({ tool: original, polls, sessionId, search }: {
 }
 
 // Tick only this small readout, never the entire transcript.
-function ConversationActivity({ label, compression, hint }: {
+function ConversationActivity({ label, detail, compression, hint }: {
   label: string;
+  detail?: string;
   hint?: string;
   compression: { since: number; utilization?: number } | null;
 }) {
@@ -7365,6 +7390,7 @@ function ConversationActivity({ label, compression, hint }: {
   return <><div class="conversation-activity">
     <WorkingMark />
     <span class="conversation-activity-label" role="status">{label}</span>
+    {detail && <span class="conversation-activity-detail" title={detail}>{detail}</span>}
     {compression?.utilization != null && <span>{t('context.pressure', { percent: Math.round(compression.utilization * 100) })}</span>}
     {compression && <span role="timer">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>}
   </div>

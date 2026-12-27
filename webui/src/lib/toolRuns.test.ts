@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRunChoices, groupToolRuns, needsAttention, summarizeRun } from './toolRuns.ts';
+import { createRunChoices, groupToolRuns, summarizeRun } from './toolRuns.ts';
 import type { MsgPart, ToolRow } from './toolRows.ts';
 
 const tool = (id: string, name = 'bash', args: object = {}, status: ToolRow['status'] = 'done'): MsgPart =>
@@ -69,17 +69,11 @@ test('manual choices survive rehydration, stay within a session/turn, and evict 
   assert.equal(choices.get('a', 'two', [call]), true);
 });
 
-test('compact runs retain unresolved steps, failures and stopped jobs, without changing successful poll status', () => {
+test('a poll that reports a failed job counts as failed, without changing its own status', () => {
   const call: ToolRow = { id: 'read', name: 'read_file', args: '{}', status: 'done' };
   const failed = { ...call, name: 'bash_poll', output: 'test failure\nstatus: exited (code 3)' };
-  assert.equal(needsAttention(call), false);
-  for (const status of ['incomplete', 'error', 'pending', 'waiting_approval'] as const) {
-    assert.equal(needsAttention({ ...call, status }), true);
-  }
-  assert.equal(needsAttention(failed), true);
-  assert.equal(needsAttention({ ...failed, output: 'status: killed' }), true);
-  assert.equal(needsAttention({ ...failed, output: 'status: exited (code 0)' }), false);
-  assert.equal(needsAttention({ ...failed, name: 'read_file' }), false);
   assert.equal(summarizeRun([call, failed]).failed, 1);
+  assert.equal(summarizeRun([{ ...failed, output: 'status: exited (code 0)' }]).failed, 0);
+  assert.equal(summarizeRun([{ ...failed, name: 'read_file' }]).failed, 0);
   assert.equal(failed.status, 'done');
 });

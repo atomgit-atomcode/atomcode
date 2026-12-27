@@ -26,10 +26,9 @@ const FONT_SCALE_FACTORS: Record<FontScale, number> = {
 export type BodySize = 14 | 15 | 16;
 export const BODY_SIZES: BodySize[] = [14, 15, 16];
 
-/** How much of the agent's work a conversation shows: only what needs you, one
- *  line per run of steps, or every step. */
-export type ProcessDetail = 'compact' | 'standard' | 'detailed';
-export const PROCESS_DETAILS: ProcessDetail[] = ['compact', 'standard', 'detailed'];
+/** Whether the steps of a turn wait behind its row or are listed as they come. */
+export type ProcessDetail = 'folded' | 'detailed';
+export const PROCESS_DETAILS: ProcessDetail[] = ['folded', 'detailed'];
 
 /** The pages of the settings dialog. */
 export type SettingsSection = 'general' | 'model' | 'remote' | 'notifications' | 'plugins';
@@ -120,7 +119,7 @@ function readProcessDetail(): ProcessDetail {
   } catch {
     /* ignore */
   }
-  return 'standard';
+  return 'folded';
 }
 
 function readFestive(): boolean {
@@ -241,7 +240,7 @@ export function useLanguage(): Lang {
 
 /** Read where a conversation is drawn; falls back outside the provider. */
 export function useProcessDetail(): ProcessDetail {
-  return useContext(Ctx)?.processDetail ?? 'standard';
+  return useContext(Ctx)?.processDetail ?? 'folded';
 }
 
 export function useSettings(): SettingsCtx {
