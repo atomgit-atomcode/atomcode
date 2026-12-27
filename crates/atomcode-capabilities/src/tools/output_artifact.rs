@@ -123,11 +123,16 @@ impl ArtifactStore {
         )
     }
 
+    /// The id [`Self::put_input`] files `bytes` under: their full SHA-256.
+    pub fn input_id(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
     /// Immutable input records use full SHA-256 and a separate namespace. They
     /// cannot be fetched as ordinary model-visible output artifacts.
     pub fn put_input(&self, bytes: &[u8]) -> std::io::Result<String> {
         self.prepare_dir()?;
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = Self::input_id(bytes);
         let dir = self.dir.join("inputs");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&id);

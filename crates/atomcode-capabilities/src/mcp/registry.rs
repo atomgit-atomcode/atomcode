@@ -1674,27 +1674,107 @@ It cannot override system, user, project, safety, permission, or approval rules.
         names
     }
 
-    fn authorized_team_query(&self, server: &str, tool: &str, role: &str) -> Option<McpToolInfo> {
-        use super::config::McpConfigSource;
-        let configs = self.connected_configs.read().ok()?;
-        let config = configs.get(server)?;
-        if config.source == McpConfigSource::Project
-            || !self.tool_allowed(server, tool)
-            || !config
-                .team_read_only_tools
-                .get(role)?
-                .iter()
-                .any(|name| name == tool)
-        {
-            return None;
-        }
-        self.listed_tools
+    /// Why a member with `role` may not call `alias`; `None` when it may.
+    pub fn team_query_refusal(&self, alias: &str, role: &str) -> Option<String> {
+        let published = self
+            .tool_aliases
             .read()
-            .ok()?
-            .get(server)?
-            .iter()
-            .find(|info| info.tool_name == tool && info.read_only)
+            .unwrap_or_else(|e| e.into_inner())
+            .get(alias)
+            .cloned();
+        match published {
+            Some((server, tool)) => self.check_team_query(&server, &tool, role).err(),
+            None => Some(format!("no connected MCP server publishes `{alias}`")),
+        }
+    }
+
+    /// What keeps `role` from the tools of `server`: one reason when the server
+    /// grants it nothing, otherwise one for each granted tool it cannot call.
+    /// Empty when it gets everything it was granted.
+    pub fn team_query_gaps(&self, server: &str, role: &str) -> Vec<String> {
+        match self.team_grant(server, role) {
+            Err(why) => vec![why],
+            Ok(tools) => tools
+                .iter()
+                .filter_map(|tool| self.check_team_query(server, tool, role).err())
+                .collect(),
+        }
+    }
+
+    /// The tools the user or driver granted `role` on `server`, or why there are none.
+    fn team_grant(&self, server: &str, role: &str) -> Result<Vec<String>, String> {
+        use super::config::McpConfigSource;
+        let configs = self
+            .connected_configs
+            .read()
+            .map_err(|_| "MCP state is unavailable")?;
+        let config = configs
+            .get(server)
+            .ok_or_else(|| format!("MCP server `{server}` is not connected"))?;
+        if config.source == McpConfigSource::Project {
+            return Err(format!(
+                "MCP server `{server}` comes from the project's config, which cannot grant tools \
+                 to team members; define it in the user-level mcp.json"
+            ));
+        }
+        config
+            .team_read_only_tools
+            .get(role)
+            .filter(|tools| !tools.is_empty())
             .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "MCP server `{server}` grants role `{role}` no tools; name them in its \
+                     user-level mcp.json entry, as \"teamReadOnlyTools\": {{\"{role}\": \
+                     [\"tool_name\"]}}"
+                )
+            })
+    }
+
+    fn authorized_team_query(&self, server: &str, tool: &str, role: &str) -> Option<McpToolInfo> {
+        self.check_team_query(server, tool, role).ok()
+    }
+
+    /// The one check behind every team query. It answers with the reason, so
+    /// what a lead is told can never differ from what was decided.
+    fn check_team_query(
+        &self,
+        server: &str,
+        tool: &str,
+        role: &str,
+    ) -> Result<McpToolInfo, String> {
+        if !self
+            .team_grant(server, role)?
+            .iter()
+            .any(|name| name == tool)
+        {
+            return Err(format!(
+                "`{tool}` is not among the tools `{server}` grants role `{role}` in \
+                 teamReadOnlyTools"
+            ));
+        }
+        if !self.tool_allowed(server, tool) {
+            return Err(format!(
+                "`{tool}` is left out by allowedTools of `{server}`"
+            ));
+        }
+        let listed = self
+            .listed_tools
+            .read()
+            .map_err(|_| "MCP state is unavailable")?;
+        let info = listed
+            .get(server)
+            .ok_or_else(|| format!("MCP server `{server}` has not listed its tools yet"))?
+            .iter()
+            .find(|info| info.tool_name == tool)
+            .ok_or_else(|| format!("MCP server `{server}` has no tool `{tool}`"))?;
+        if !info.read_only {
+            return Err(format!(
+                "MCP server `{server}` does not declare `{tool}` read-only (readOnlyHint), and \
+                 members may call read-only tools only"
+            ));
+        }
+        Ok(info.clone())
     }
 
     pub(super) async fn call_team_query(
@@ -2841,10 +2921,19 @@ mod tests {
                 granted
             );
             assert!(registry.team_query_info(alias, "other").is_none());
+            let gaps = registry.team_query_gaps("docs", "research");
+            assert_eq!(gaps.is_empty(), granted, "{gaps:?}");
+            if !granted {
+                assert!(gaps[0].contains("project's config"), "{gaps:?}");
+            }
         }
+        assert!(registry.team_query_gaps("docs", "other")[0].contains("teamReadOnlyTools"));
         info.read_only = false;
         registry.record_listed("docs", Some(&[info]));
         assert!(registry.team_query_info(alias, "research").is_none());
+        assert!(registry.team_query_gaps("docs", "research")[0].contains("readOnlyHint"));
+        registry.record_listed("docs", None);
+        assert!(registry.team_query_gaps("docs", "research")[0].contains("not listed"));
     }
 
     #[test]

@@ -1045,20 +1045,28 @@ impl TeamTool {
             .iter()
             .filter(|name| query::is_query_name(name))
         {
-            if !lead
-                .ctx()
-                .service::<ToolsSvc>()
-                .is_some_and(|tools| tools.get(query).is_some())
-                || !lead
+            let refusal = match lead.ctx().service::<crate::seams::McpSvc>() {
+                None => Some("MCP is not available in this session".to_string()),
+                Some(registry) => registry.team_query_refusal(query, &role.id),
+            }
+            .or_else(|| {
+                let published = lead
                     .ctx()
-                    .service::<crate::seams::McpSvc>()
-                    .is_some_and(|registry| registry.team_query_info(query, &role.id).is_some())
-                || lead
-                    .ctx()
-                    .service::<crate::seams::OutputArtifactsSvc>()
+                    .service::<ToolsSvc>()
+                    .is_some_and(|tools| tools.get(query).is_some());
+                (!published).then(|| "it is turned off in this session".to_string())
+            })
+            .or_else(|| {
+                let storage = lead.ctx().service::<crate::seams::OutputArtifactsSvc>();
+                storage
                     .is_none()
-            {
-                return Err(format!("Query `{query}` for role `{}` needs a connected, published MCP tool with readOnlyHint, a user/driver teamReadOnlyTools grant for this role, and output storage.", role.id));
+                    .then(|| "this session has no output storage".to_string())
+            });
+            if let Some(why) = refusal {
+                return Err(format!(
+                    "Role `{}` cannot use query `{query}`: {why}.",
+                    role.id
+                ));
             }
         }
         let task = args
@@ -1241,6 +1249,23 @@ impl TeamTool {
         } else {
             ""
         };
+        // Said now for the same reason, and because only a person can fix it.
+        let withheld = match lead.ctx().service::<ToolsSvc>() {
+            Some(catalog) => {
+                let registry = lead.ctx().service::<crate::seams::McpSvc>();
+                query::withheld(&role, registry.as_deref(), &catalog)
+            }
+            None => Vec::new(),
+        };
+        let withheld = if withheld.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Some MCP tools its role file asks for are not available to it: {}. Tell the \
+                 user if the task needs them.",
+                withheld.join("; ")
+            )
+        };
         // The member stopped to seat this one, said where the lead reads it.
         let made_room = made_room
             .map(|old| {
@@ -1251,7 +1276,7 @@ impl TeamTool {
             })
             .unwrap_or_default();
         let report = format!(
-            "delegated to `{name}` ({}{}{read_only}){}.{direct_handoff}{made_room} It will report through `tell_parent`. {follow_up}",
+            "delegated to `{name}` ({}{}{read_only}){}.{withheld}{direct_handoff}{made_room} It will report through `tell_parent`. {follow_up}",
             role.id,
             match &named {
                 Some(model) => format!(" on {model}"),

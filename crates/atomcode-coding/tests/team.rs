@@ -1,6 +1,6 @@
 //! A team: members that stay, report to the lead and hand off work when authorized.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -3452,8 +3452,11 @@ async fn a_shell_less_member_hands_unverified_edits_to_the_lead_in_its_report() 
 /// Set on the child that [`docs_mcp_server`] runs in.
 const DOCS_MCP_SERVER: &str = "ATOMCODE_TEST_DOCS_MCP_SERVER";
 
-/// A stdio MCP server with one read-only `search_docs` tool, for the tests
-/// that need a real transport. It is this test binary run again with
+/// A 2x1 PNG, as `look` returns it.
+const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+
+/// A stdio MCP server for the tests that need a real transport: `search_docs`
+/// and `look` (a picture) are read-only, `click` does not say it is. It is this test binary run again with
 /// `--exact docs_mcp_server` and [`DOCS_MCP_SERVER`] set — so it runs on every
 /// platform the suite does, where the `sh` script it replaces left Windows
 /// with no check of the member-query path at all. In an ordinary run the
@@ -3479,7 +3482,13 @@ fn docs_mcp_server() {
                 "capabilities":{"tools":{}},"serverInfo":{"name":"docs","version":"1"}}),
             Some("tools/list") => serde_json::json!({"tools":[{"name":"search_docs",
                 "inputSchema":{"type":"object","properties":{"query":{"type":"string"}}},
-                "annotations":{"readOnlyHint":true}}]}),
+                "annotations":{"readOnlyHint":true}},
+                {"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+                {"name":"click","inputSchema":{"type":"object"}}]}),
+            Some("tools/call") if request["params"]["name"] == "look" => {
+                serde_json::json!({"content":[{"type":"text","text":"OCR: Submit"},
+                    {"type":"image","mimeType":"image/png","data":PICTURE}]})
+            }
             Some("tools/call") => {
                 serde_json::json!({"content":[{"type":"text","text":"contract from docs"}]})
             }
@@ -3504,6 +3513,174 @@ fn docs_mcp_entry() -> serde_json::Value {
     })
 }
 
+/// A tree whose members can query the MCP servers in `home`'s `mcp.json`.
+/// `member` is the script a member's model follows.
+fn mcp_team_tree(
+    dir: &Path,
+    home: &Path,
+    sessions: &Path,
+    member: &str,
+    resume: bool,
+) -> ConfigTree {
+    let mut layers = layers_with(dir, r#"{ text = "ok" }"#, member, "");
+    let settings = format!(
+        "[[patch]]\nid='product-dirs'\nconfig={{user={home:?}}}\n[[patch]]\nid='mcp'\ndisabled=false\nconfig={{project_root={dir:?}}}\n[[insert]]\nname='tool-output-artifact'\nconfig={{dir={artifacts:?}}}\n[[patch]]\nid='session-persistence-jsonl'\ndisabled=false\nconfig={{root={sessions:?}, project_root={dir:?}}}\n[[patch]]\nid='session'\nconfig={{id='lead', resume={resume}}}",
+        artifacts = dir.join("artifacts")
+    );
+    layers.push(Layer::from_toml(&settings).unwrap());
+    ConfigTree::from_layers(layers).unwrap()
+}
+
+/// `allowed_mcp_servers` grants nothing by itself. A role that names a server
+/// and still gets none of its tools has the reason said to the lead when it
+/// delegates, for each of the ways that happens; one that gets all it was
+/// granted, or that turned MCP off, has nothing said (#1931).
+#[tokio::test]
+async fn a_role_that_gets_no_mcp_tools_is_told_why() {
+    use serde_json::json;
+    let dir = scratch("team-mcp-withheld");
+    let home = scratch("team-mcp-withheld-user");
+    let sessions = scratch("team-mcp-withheld-sessions");
+    let mut docs = docs_mcp_entry();
+    docs["teamReadOnlyTools"] = json!({
+        "granted": ["search_docs", "look"],
+        "clicker": ["search_docs", "click", "missing"],
+        "silent": ["search_docs"],
+    });
+    let config = json!({"mcpServers":{"docs":docs}}).to_string();
+    std::fs::write(home.join("mcp.json"), config).unwrap();
+    for (role, lists) in [
+        ("granted", "allowed_mcp_servers: [docs]"),
+        ("clicker", "allowed_mcp_servers: [docs]"),
+        ("ungranted", "allowed_mcp_servers: [docs]"),
+        ("elsewhere", "allowed_mcp_servers: [desktop]"),
+        ("silent", "allowed_mcp_servers: []"),
+        (
+            "listed",
+            "tools: read_file, mcp__docs__click\nallowed_mcp_servers: [docs]",
+        ),
+        ("strict", "tools: read_file, mcp__docs__click"),
+    ] {
+        write_role(
+            &dir,
+            role,
+            &format!("---\npermission: explore\ndifficulty: simple\n{lists}\n---\nLook."),
+        );
+    }
+    let app = start(mcp_team_tree(
+        &dir,
+        &home,
+        &sessions,
+        r#"{ text = "done" }"#,
+        false,
+    ))
+    .await;
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "go").await.unwrap();
+    let delegate = |role: &str| {
+        let args = json!({"action":"delegate","name":role,"role":role,"task":"look"}).to_string();
+        let (app, lead) = (&app, &lead);
+        async move { as_lead(app, lead, &args).await }
+    };
+    for quiet in ["granted", "silent"] {
+        let said = delegate(quiet).await;
+        assert!(!said.is_error, "{quiet}: {}", said.content);
+        assert!(
+            !said.content.contains("not available"),
+            "{quiet}: {}",
+            said.content
+        );
+    }
+    for (role, reasons) in [
+        (
+            "clicker",
+            &["`click` read-only (readOnlyHint)", "no tool `missing`"][..],
+        ),
+        ("ungranted", &["\"teamReadOnlyTools\": {\"ungranted\""][..]),
+        ("elsewhere", &["`desktop` is not connected"][..]),
+        ("listed", &["teamReadOnlyTools"][..]),
+    ] {
+        let said = delegate(role).await;
+        assert!(!said.is_error, "{role}: {}", said.content);
+        for reason in reasons {
+            assert!(said.content.contains(reason), "{role}: {}", said.content);
+        }
+        assert!(
+            said.content.contains("Tell the user"),
+            "{role}: {}",
+            said.content
+        );
+    }
+    let refused = delegate("strict").await;
+    assert!(
+        refused.is_error && refused.content.contains("teamReadOnlyTools"),
+        "{}",
+        refused.content
+    );
+}
+
+/// A read-only query may answer with a picture: the member sees it, and the
+/// lead's evidence names the picture without carrying its data (#1931).
+#[tokio::test]
+async fn a_member_query_may_return_a_picture() {
+    use serde_json::json;
+    let dir = scratch("team-picture");
+    let home = scratch("team-picture-user");
+    let sessions = scratch("team-picture-sessions");
+    let mut docs = docs_mcp_entry();
+    docs["teamReadOnlyTools"] = json!({"watcher":["look"]});
+    let config = json!({"mcpServers":{"docs":docs}}).to_string();
+    std::fs::write(home.join("mcp.json"), config).unwrap();
+    write_role(
+        &dir,
+        "watcher",
+        "---\npermission: explore\ndifficulty: simple\nallowed_mcp_servers: [docs]\n---\nWatch.",
+    );
+    let member =
+        r#"{ text = "", calls = [{name = "mcp__docs__look", args = {}}]}, { text = "seen" }"#;
+    let app = start(mcp_team_tree(&dir, &home, &sessions, member, false)).await;
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "go").await.unwrap();
+    let args = r#"{"action":"delegate","name":"eye","role":"watcher","task":"look"}"#;
+    let delegated = as_lead(&app, &lead, args).await;
+    assert!(!delegated.is_error, "{}", delegated.content);
+    let agents = app.context().service::<AgentsSvc>().unwrap();
+    let eye = agents.by_session("lead/eye").unwrap();
+    until_idle(&eye).await;
+    let (content, images) = eye
+        .session()
+        .events()
+        .into_iter()
+        .find_map(|e| match e.event {
+            SessionEvent::ToolResultLogged {
+                content,
+                is_error: false,
+                images,
+                ..
+            } => Some((content, images)),
+            _ => None,
+        })
+        .expect("the query succeeded");
+    assert!(content.contains("OCR: Submit"), "{content}");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data, PICTURE);
+    let reference = content
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Team evidence "))
+        .unwrap();
+    let args = json!({"action":"evidence","name":"eye","reference":reference}).to_string();
+    let evidence = as_lead(&app, &lead, &args).await;
+    assert!(!evidence.is_error, "{}", evidence.content);
+    assert!(!evidence.content.contains(PICTURE));
+    let record: serde_json::Value = serde_json::from_str(&evidence.content).unwrap();
+    assert_eq!(record["images"][0]["media_type"], "image/png");
+    assert_eq!(
+        record["images"][0]["base64_sha256"],
+        atomcode_capabilities::tools::ArtifactStore::input_id(PICTURE.as_bytes())
+    );
+}
+
 /// A real MCP transport and member turn. The lead can reopen an immutable
 /// result from a fresh runtime without sending the original query again.
 #[tokio::test]
@@ -3520,20 +3697,8 @@ async fn team_query_evidence_survives_resume() {
     write_role(&dir, "research",
         "---\npermission: explore\ndifficulty: simple\nallowed_tools: []\nallowed_mcp_servers: [docs]\n---\nLook up the contract.");
     write_role(&dir, "other", role);
-    let build = |resume: bool| {
-        let mut layers = layers_with(
-            &dir,
-            r#"{ text = "ok" }"#,
-            r#"{ text = "checking", calls = [{name = "mcp__docs__search_docs", args = {query = "contract"}}]}, { text = "query complete" }"#,
-            "",
-        );
-        let settings = format!(
-            "[[patch]]\nid='product-dirs'\nconfig={{user={home:?}}}\n[[patch]]\nid='mcp'\ndisabled=false\nconfig={{project_root={dir:?}}}\n[[insert]]\nname='tool-output-artifact'\nconfig={{dir={artifacts:?}}}\n[[patch]]\nid='session-persistence-jsonl'\ndisabled=false\nconfig={{root={sessions:?}, project_root={dir:?}}}\n[[patch]]\nid='session'\nconfig={{id='lead', resume={resume}}}",
-            artifacts = dir.join("artifacts")
-        );
-        layers.push(Layer::from_toml(&settings).unwrap());
-        ConfigTree::from_layers(layers).unwrap()
-    };
+    let member = r#"{ text = "checking", calls = [{name = "mcp__docs__search_docs", args = {query = "contract"}}]}, { text = "query complete" }"#;
+    let build = |resume: bool| mcp_team_tree(&dir, &home, &sessions, member, resume);
     let reference = {
         let app = start(build(false)).await;
         let lead = create_agent(&app).await.unwrap();

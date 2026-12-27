@@ -1,6 +1,6 @@
 //! A role selects a published MCP query. The connected server's user/driver
 //! configuration authorizes it, including after a reconnect or session restore.
-use super::{fail, Agent, Arc, Tool, ToolBox, ToolContext, ToolResult, Value};
+use super::{fail, Agent, Arc, Role, Tool, ToolBox, ToolContext, ToolResult, Value};
 use async_trait::async_trait;
 use atomcode_capabilities::mcp::{McpRegistry, McpToolAdapter};
 use atomcode_capabilities::tools::ArtifactStore;
@@ -14,6 +14,65 @@ pub(super) fn is_query_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// The MCP tools `role`'s file asks for that its member will not get, each with
+/// the reason. `allowed_mcp_servers` alone grants nothing — the user-level MCP
+/// config does — so without this a member simply had no tools and nobody was
+/// told why. An empty server list asks for none, and is not reported.
+pub(super) fn withheld(
+    role: &Role,
+    registry: Option<&McpRegistry>,
+    catalog: &ToolBox,
+) -> Vec<String> {
+    let Some(servers) = role.allowed_mcp_servers.as_ref().filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(registry) = registry else {
+        return vec!["MCP is not available in this session".into()];
+    };
+    let off = |name: &str| {
+        catalog
+            .get(name)
+            .is_none()
+            .then(|| format!("`{name}` is turned off in this session"))
+    };
+    let kept = |name: &&String| !role.denied_tools.contains(name);
+    let listed: Vec<&String> = role
+        .tools
+        .iter()
+        .flatten()
+        .filter(|name| is_query_name(name))
+        .collect();
+    if !listed.is_empty() {
+        return listed
+            .into_iter()
+            .filter(kept)
+            .filter_map(|name| {
+                registry
+                    .team_query_refusal(name, &role.id)
+                    .or_else(|| {
+                        let server = registry.team_query_info(name, &role.id)?.server_name;
+                        (!servers.contains(&server)).then(|| {
+                            format!("`{name}` belongs to MCP server `{server}`, which allowed_mcp_servers does not name")
+                        })
+                    })
+                    .or_else(|| off(name))
+            })
+            .collect();
+    }
+    let mut reasons: Vec<String> = servers
+        .iter()
+        .flat_map(|server| registry.team_query_gaps(server, &role.id))
+        .collect();
+    reasons.extend(
+        registry
+            .team_query_aliases(&role.id, servers)
+            .iter()
+            .filter(kept)
+            .filter_map(|name| off(name)),
+    );
+    reasons
 }
 
 /// A busy lead can resume before claiming a queued note. Its member still
@@ -130,16 +189,34 @@ impl Tool for MemberQuery {
         if ctx.cancel.is_cancelled() {
             return result;
         }
-        if !result.images.is_empty() || result.content.len() + args.len() > 4 * 1024 * 1024 {
-            return fail("Team query returned an image or exceeded the 4 MiB evidence limit. Narrow the text query.");
+        if result.content.len() + args.len() > 4 * 1024 * 1024 {
+            return fail("Team query exceeded the 4 MiB evidence limit. Narrow the query.");
         }
-        let record = json!({
+        let mut record = json!({
             "member": self.member, "role": self.role, "tool": self.name,
             "call_id": ctx.progress.source_id(), "arguments": serde_json::from_str::<Value>(args).unwrap_or(Value::Null),
             "is_error": result.is_error, "content": result.content
-        }).to_string();
+        });
         let store = self.evidence.clone();
-        let saved = tokio::task::spawn_blocking(move || store.put_input(record.as_bytes())).await;
+        let images = result.images.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            // The pictures themselves are in the member's log, with this result.
+            // The record names them by the hash of their data there: a second
+            // copy would cost disk, and base64 is nothing a lead can read.
+            if !images.is_empty() {
+                record["images"] = images
+                    .iter()
+                    .map(|image| {
+                        json!({
+                            "media_type": image.media_type,
+                            "base64_sha256": ArtifactStore::input_id(image.data.as_bytes()),
+                        })
+                    })
+                    .collect();
+            }
+            store.put_input(record.to_string().as_bytes())
+        })
+        .await;
         match saved {
             Ok(Ok(id)) => {
                 if let Some(lead) = self.lead.upgrade() {

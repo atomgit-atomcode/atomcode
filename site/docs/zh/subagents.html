@@ -172,7 +172,9 @@ tools: read_file, grep   # 可选：限定可用工具，只能从 permission �
       <p>在用户目录的 <code>mcp.json</code> 中，给文档服务添加按角色名授权的字段。例如，要把 <code>docs</code> 服务的 <code>search_docs</code> 授予角色 <code>research</code>，在该服务的配置里写：</p>
       <pre><code>"teamReadOnlyTools": {"research": ["search_docs"]}</code></pre>
       <p>在 <code>research.md</code> 写 <code>allowed_mcp_servers: [docs]</code>，或沿用逐工具配置 <code>tools: read_file, mcp__docs__search_docs</code>。服务需声明该工具的 <code>readOnlyHint</code> 并已连接。用户级授权按角色名跨项目生效，请只授权可信的只读实现。项目里的 MCP 配置不能授予这项权限。<code>tell_parent</code> 自动提供。</p>
-      <p>每次查询都会给主代理留下一条包含结果引用的记录，不会唤醒主代理。主代理可用 <code>team(action="evidence", name="成员名", reference="引用")</code> 核对同一次调用的参数、返回文本和错误状态。在同一项目恢复会话后仍可读取。</p>
+      <p><code>teamReadOnlyTools</code> 和角色文件两处都要写，只写 <code>allowed_mcp_servers</code> 不会授予任何工具。委派时如果有工具没给到成员，主代理会收到原因：服务没连接、配置来自项目、没有给这个角色授权，或工具没有声明 <code>readOnlyHint</code>。</p>
+      <p>只读工具可以返回图片，例如屏幕截图，成员能直接看到，前提是成员所用的模型支持图片。</p>
+      <p>每次查询都会给主代理留下一条包含结果引用的记录，不会唤醒主代理。主代理可用 <code>team(action="evidence", name="成员名", reference="引用")</code> 核对同一次调用的参数、返回文本和错误状态；图片只记录格式和校验值，不附原图。在同一项目恢复会话后仍可读取。</p>
       <p>技能只提供 Python 查询脚本时，仓库示例 <code>examples/mcp/skill_docs.py</code> 可将其接为 stdio MCP。在用户控制的位置保存适配器和可信技能，给服务设置 <code>command: uv</code>，<code>args</code> 依次为 <code>run</code>、<code>--script</code>、适配器绝对路径、技能的 <code>scripts/search_docs.py</code> 绝对路径。如果脚本要求 <code>--query</code>，再加 <code>--query-option=--query</code>。示例通过单个文本参数传递查询，脚本需输出 UTF-8 文本。</p>
       <h2 id="关闭该功能">关闭该功能</h2>
       <p><code>task</code> 工具默认开启。若要彻底移除它，设置：</p>
