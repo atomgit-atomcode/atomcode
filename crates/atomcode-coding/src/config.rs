@@ -641,7 +641,8 @@ pub fn describe_config_file_for(
          an external CLI as a delegate. Codex and Claude Code also accept `reasoning_effort`. \
          Calls may override the profile's model and effort or shorten its timeout (default 1800s). \
          Use separate Git worktrees for simultaneous writable external agents. \
-         Grok and OpenCode support only `read-only`.\n\
+         Grok and OpenCode support only `read-only`. A `read-only` Claude Code has only its \
+         Read, Grep and Glob tools and loads nothing from the project (hooks, permissions, MCP servers, CLAUDE.md).\n\
          - `[tools.todo]` `enabled`, and `eager` = `auto` | `preferred` | `always`.\n\
          - `[tools.atomgit]` `tool_search` (default true): discover the schemas of AtomGit and other low-frequency built-ins (scheduled tasks, `debug`, patch files) via `builtin_search`; false sends them all eagerly.\n\
          - `[tools.mcp]` `tool_search`: `on` (default), `auto`, or `off`; \

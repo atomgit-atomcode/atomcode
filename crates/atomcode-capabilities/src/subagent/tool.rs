@@ -60,39 +60,10 @@ pub fn build_backend(profile: &ExternalSubagentProfile) -> Box<dyn SubagentBacke
     }
 }
 
-/// Whether an EXECUTABLE named `bin` is found on `PATH`. Bare probe (no spawn):
-/// scans `PATH` entries for a matching file (and, on Windows, common extensions).
-/// On Unix the file must also have an execute bit — a plain data file named
-/// `codex`/`claude` (e.g. a not-yet-`chmod`ed download) is not a runnable agent,
-/// so it is rejected here rather than surfacing as a spawn `Permission denied`
-/// only when the model first calls the tool.
+/// Whether an EXECUTABLE named `bin` is found on `PATH`. Bare probe (no spawn), by the
+/// same lookup that starts it, so a tool is never mounted for a program that cannot run.
 pub fn binary_on_path(bin: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let exts: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    std::env::split_paths(&path).any(|dir| {
-        exts.iter()
-            .any(|ext| is_executable_file(&dir.join(format!("{bin}{ext}"))))
-    })
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    // On Windows executability is implied by the extension (probed above).
-    path.is_file()
+    super::proc::find_on_path(bin).is_some()
 }
 
 /// Serialize writable external CLIs across sessions/processes sharing a
@@ -158,8 +129,9 @@ impl ExternalSubagentTool {
              prompt in `prompt`: the agent runs in a separate process with no \
              access to this conversation, so include all needed context. List essential \
              workspace-relative files in `required_files` for a launch-time read check. \
-             Returns the agent's final answer.",
-            perm = permission
+             Returns the agent's final answer.{limits}",
+            perm = permission,
+            limits = read_only_limits(backend.kind(), permission),
         );
         Self {
             lock_dir: lock_dir.to_owned(),
@@ -169,6 +141,23 @@ impl ExternalSubagentTool {
             description,
             backend,
             read_only: permission == PermissionMode::ReadOnly,
+        }
+    }
+}
+
+/// What a read-only agent cannot find out for itself, so that the prompt says it.
+/// Codex runs its commands in a sandbox and needs none of this.
+fn read_only_limits(kind: SubagentKind, permission: PermissionMode) -> &'static str {
+    match kind {
+        _ if permission != PermissionMode::ReadOnly => "",
+        SubagentKind::Codex => "",
+        SubagentKind::ClaudeCode => {
+            " It can only read and search files. It runs no commands and does not see the \
+             project's instruction files: put a diff or any project rule it needs in the prompt."
+        }
+        SubagentKind::Grok | SubagentKind::OpenCode => {
+            " It can only read and search files: put a diff or other command output it needs \
+             in the prompt."
         }
     }
 }
@@ -426,10 +415,22 @@ impl Tool for ExternalSubagentTool {
                 "{}: {e}. Verify access using this agent's execution environment before retrying.",
                 self.tool_name
             )),
-            Err(e @ SubagentError::RateLimited { .. }) => err(format!(
-                "{}: {e}. Wait for the provider quota to reset before retrying.",
-                self.tool_name
-            )),
+            Err(e @ SubagentError::RateLimited { .. }) => {
+                // A limit on one model leaves the others usable.
+                let family = match &e {
+                    SubagentError::RateLimited { message, .. } => {
+                        super::failure::claude_limited_family(message)
+                    }
+                    _ => None,
+                };
+                let next = match family {
+                    Some(family) => format!(
+                        "Only {family} is used up: pass another `model`, or wait for the quota to reset."
+                    ),
+                    None => "Wait for the provider quota to reset before retrying.".to_owned(),
+                };
+                err(format!("{}: {e}. {next}", self.tool_name))
+            }
             Err(e) => err(format!("{}: {e}", self.tool_name)),
         }
     }
@@ -669,6 +670,71 @@ mod tests {
         );
         assert!(!rw.read_only_hint());
         assert!(matches!(rw.risk(""), RiskLevel::Risky));
+    }
+
+    /// The caller has to put in the prompt what the delegate cannot look up.
+    #[test]
+    fn a_read_only_delegate_says_what_it_cannot_see() {
+        let describe = |kind, permission| {
+            let profile = ExternalSubagentProfile {
+                permission,
+                ..ExternalSubagentProfile::new("x", kind)
+            };
+            ExternalSubagentTool::new(build_backend(&profile), permission, Path::new("unused"))
+                .description()
+                .to_owned()
+        };
+        let read_only = PermissionMode::ReadOnly;
+        let claude = describe(SubagentKind::ClaudeCode, read_only);
+        assert!(claude.contains("project's instruction files"), "{claude}");
+        for kind in [SubagentKind::Grok, SubagentKind::OpenCode] {
+            assert!(describe(kind, read_only).contains("command output"));
+        }
+        for (kind, permission) in [
+            (SubagentKind::Codex, read_only),
+            (SubagentKind::ClaudeCode, PermissionMode::AcceptEdits),
+        ] {
+            assert!(!describe(kind, permission).contains("only read"));
+        }
+    }
+
+    /// A limit on one model has a way round it that a limit on the account has not.
+    #[tokio::test]
+    async fn a_used_up_model_is_answered_with_another_model() {
+        struct Limited(&'static str);
+        #[async_trait]
+        impl SubagentBackend for Limited {
+            fn name(&self) -> &str {
+                "claude"
+            }
+            fn kind(&self) -> SubagentKind {
+                SubagentKind::ClaudeCode
+            }
+            fn capabilities(&self) -> super::super::SubagentCapabilities {
+                super::super::SubagentCapabilities::default()
+            }
+            async fn run(&self, _: SubagentRun) -> Result<SubagentResult, SubagentError> {
+                Err(SubagentError::RateLimited {
+                    message: format!("You've hit your {} limit", self.0),
+                    retry_at: None,
+                })
+            }
+        }
+        for (limit, another_model) in [("Opus", true), ("weekly", false)] {
+            let tool = ExternalSubagentTool::new(
+                Box::new(Limited(limit)),
+                PermissionMode::ReadOnly,
+                Path::new("unused"),
+            );
+            let said = tool.execute(r#"{"prompt":"x"}"#, &ctx()).await;
+            assert!(said.is_error);
+            assert_eq!(
+                said.content.contains("another `model`"),
+                another_model,
+                "{}",
+                said.content
+            );
+        }
     }
 
     #[test]

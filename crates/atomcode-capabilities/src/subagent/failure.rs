@@ -48,6 +48,17 @@ pub(super) fn claude_quota(diagnostic: &str, now: DateTime<Utc>) -> Option<Subag
     })
 }
 
+/// The model family a quota message is about; `None` for a limit on every model.
+pub(super) fn claude_limited_family(message: &str) -> Option<&'static str> {
+    let kind = message
+        .strip_prefix("You've hit your ")?
+        .split_once(" limit")?
+        .0;
+    ["Opus", "Sonnet"]
+        .into_iter()
+        .find(|family| *family == kind)
+}
+
 fn claude_limit_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -123,6 +134,16 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(
+            claude_limited_family("You've hit your Opus limit · resets 1am"),
+            Some("Opus")
+        );
+        for all_models in [
+            "You've hit your weekly limit · resets 1am",
+            "You've hit your spend limit · your Opus limit resets 1am",
+        ] {
+            assert_eq!(claude_limited_family(all_models), None, "{all_models}");
+        }
         assert!(claude_quota("You've hit your context limit", now).is_none());
         assert!(claude_quota("You've hit your weekly limit in this example", now).is_none());
     }
