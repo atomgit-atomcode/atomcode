@@ -14,6 +14,7 @@ struct Tunnel {
     child: Child,
     endpoint: String,
     route: String,
+    log: Option<crate::relay::RelayLog>,
 }
 static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -232,28 +233,8 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            let mut command = tokio::process::Command::new(binary);
-            command
-                .args([
-                    "run",
-                    "--relay",
-                    &ws,
-                    "--token",
-                    &route,
-                    "--daemon",
-                    &target.endpoint,
-                    "--supervise-daemon",
-                    "false",
-                ])
-                .kill_on_drop(true);
-            crate::relay::capture_relay_output(&mut command, "webui");
-            if let Some(secret) = std::env::var("ATOMCODE_APP_RELAY_SECRET")
-                .ok()
-                .or_else(|| std::env::var("ATOM_RELAY_REGISTER_SECRET").ok())
-                .filter(|s| !s.is_empty())
-            {
-                command.env("ATOM_RELAY_REGISTER_SECRET", secret);
-            }
+            let mut command = crate::relay::relay_command(&binary, &ws, &route, &target.endpoint);
+            let log = crate::relay::capture_relay_output(&mut command, "webui");
             let child = command
                 .spawn()
                 .map_err(|_| pt(PMsg::RelayClientStartFailed).into_owned())?;
@@ -261,6 +242,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
                 child,
                 endpoint: target.endpoint.clone(),
                 route,
+                log,
             }
         }
     };
@@ -269,9 +251,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
             if EPOCH.load(Ordering::SeqCst) != epoch {
                 return Err(pt(PMsg::RelayStartCancelled).into_owned());
             }
-            if !matches!(tunnel.child.try_wait(), Ok(None)) {
-                return Err(pt(PMsg::RelayClientExited).into_owned());
-            }
+            crate::relay::check_relay_running(&mut tunnel.child, tunnel.log.as_ref())?;
             if http
                 .get(format!("{base}/api/project"))
                 .header("X-Atom-Token", &tunnel.route)
@@ -280,7 +260,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
-                return Ok(());
+                return crate::relay::check_relay_running(&mut tunnel.child, tunnel.log.as_ref());
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }

@@ -1583,8 +1583,18 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "The relay has no WebUI yet — upgrade the relay service and configure the WebUI static assets".into()
         }
         Msg::RelayClientStartFailed => "The relay client failed to start".into(),
-        Msg::RelayClientExited => {
-            "The relay client exited — check the access phrase and the client version".into()
+        Msg::RelayClientExited { log } => {
+            if log.is_empty() {
+                "The relay client exited — check the access phrase and the client version".into()
+            } else {
+                format!(
+                    "The relay client exited — check the access phrase and the client version (relay log: {log})"
+                )
+                .into()
+            }
+        }
+        Msg::RelayGlibcMissing { symbols, log } => {
+            format!("The relay client needs a newer glibc (missing {symbols}). See the relay log at {log}").into()
         }
         Msg::MigrationSkillActive => "Already in effect: read directly, nothing to move.".into(),
         Msg::MigrationSkillRejected { reason } => {
