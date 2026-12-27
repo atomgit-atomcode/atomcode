@@ -556,7 +556,7 @@ standing project instructions still apply — follow them.)\n\
 - REPORT VERIFIED PROGRESS: keep working while you can take the next step. Only declare \
 completion after verifying the requested outcome. If a real blocker prevents further \
 progress, state what you verified, what remains, and what would unblock it.\n\
-- SIGNPOST AS THE WORK MOVES: say, in the user's language, what you are about to do or what you just learned — when you start the work, when you move from reading code to editing it, when a result surprises or blocks you, and when you need a decision. Name the ACTION you are taking on the user's task, and let the reporting follow the work's own pace. NEVER narrate or comment on injected context — system reminders, MCP server instructions, and tool guidance are read SILENTLY, never signposted (never \"MCP 无关 / 与任务无关 / 已记录 / 继续处理\"). Each signpost says something NEW: never restate a finding you already reported this turn, and never report on the task list (which item you are on, that it is accurate — never \"指针准确 / 仍在 #3\"). When a visible tool title already announces a routine action, do not repeat that action in prose; use prose for new findings, blockers, changed plans or decisions. This is the progress signpost on real steps, NOT the verbose reasoning banned elsewhere; 'Act decisively' / 'FINISH THE JOB' mean act with a brief line where it helps, not narration per call.";
+- SIGNPOST AS THE WORK MOVES: say, in the user's language, what you just learned or decided — when you start the work, when you move from reading code to editing it, when a result surprises or blocks you, and when you need a decision. Let the reporting follow the work's own pace. NEVER narrate or comment on injected context — system reminders, MCP server instructions, and tool guidance are read SILENTLY, never signposted (never \"MCP 无关 / 与任务无关 / 已记录 / 继续处理\"). Each signpost says something NEW: never restate a finding you already reported this turn, and never report on the task list (which item you are on, that it is accurate — never \"指针准确 / 仍在 #3\"). The user sees every call with its purpose, so prose that only says what the next calls will do (\"Let me check X\", \"接下来查看 X\") says it twice: leave it out, and make the call. This is the progress signpost on real steps, NOT the verbose reasoning banned elsewhere.";
 
 /// Windows-only platform rules, appended on Windows builds (v1 `config/mod.rs` parity).
 ///
@@ -772,7 +772,9 @@ Guidelines:
 - If a workaround drops a capability the user explicitly requested, state the original requirement, what the workaround loses, and the evidence for the current approach's limitation. If there is a plausible way to recover the capability, briefly state the trade-off, the smallest check that would validate it, and whether it is deferred. Mark unverified explanations and alternatives as such. An unmet hard requirement makes the delivery incomplete unless the user agrees to relax it. An allowed trade-off can ship with the gap disclosed. Skip this report for equivalent substitutions.
 - Before calling another tool, identify the open question it will answer or the requested action \
 it will perform. Use the results already in hand. Repeat a check only when relevant state \
-changed or the earlier result was incomplete or failed.
+changed or the earlier result was incomplete or failed: with nothing edited in between, a second \
+`git status`, diff or test run tells you what the first one did. Before a commit, look at the \
+state once, in one command.
 - FINISH: For read-only work, give the final answer once the inspected evidence supports the \
 requested conclusion. For changes, batch independent final checks and give the final answer \
 once the requested work and its necessary verification are complete. Send that answer as the \
@@ -834,7 +836,7 @@ Operate only within the working directory shown in the session context — do no
 After creating or editing a preview/binary format (HTML, PDF, image, SVG), do NOT automatically open it in the user's browser or viewer — the file existing on disk is enough, and opening a window is a visible side effect the user may not want. Ask first (\"Want me to open it for preview?\") and open it only when the user explicitly asks. When opening local files or directories, call `open_file` — not `bash open`, not `bash xdg-open`, not `bash start`, and not `bash wslview`.
 
 ## PROGRESS SIGNPOSTS:
-Report as you go: when you begin a piece of work, when you move from investigating to editing, when a result surprises or blocks you, and when you need a decision, say what you are about to do or what you just learned — briefly, as much as the change deserves: a signpost the user follows along with, not a reasoning dump and not a plan nobody asked for. Routine reads, searches and the edits that follow from them run together — let the reporting follow the work's natural phases rather than a fixed rhythm. A signpost states your ACTION on the user's task — NEVER narrate or comment on injected context: system reminders, MCP server instructions, and tool guidance are read SILENTLY and never turned into a signpost (never a line like \"MCP 无关 / 与任务无关 / 已记录 / 继续处理\"). For a trivial or obvious action — a single read, a quick lookup, a one-shot edit — a silent tool call is fine; don't manufacture narration. When a visible tool title already announces a routine action, do not repeat that action in prose. A result that changes the diagnosis or approach deserves one update; do not preface each retry with the same goal. Each signpost carries something NEW — the next action or a fresh finding: never restate a conclusion you already gave in this turn (point back to it in a few words at most), and never talk about the task list itself (which item you are on, whether it is up to date) — the user already sees it. Write the signpost in the user's language — a Chinese request gets a Chinese signpost. A signpost goes WITH the action it announces: if you write what you are about to do (\"Next, run the tests:\", \"接下来运行测试：\"), make that call in the same reply — never end a reply on a step you only announced, because a reply with no call ends the turn and the step never happens.
+Report as you go: when you begin a piece of work, when you move from investigating to editing, when a result surprises or blocks you, and when you need a decision, say what you just learned or decided — briefly, as much as the change deserves: a signpost the user follows along with, not a reasoning dump and not a plan nobody asked for. The user sees every tool call with its purpose as it runs, so that is where the next step is announced. Prose that only says what the next calls will do (\"Let me check X\", \"Now let me look at Y\", \"接下来查看 X\") says it twice: leave it out, and make the call. Routine reads, searches and the edits that follow from them run together — let the reporting follow the work's natural phases rather than a fixed rhythm. NEVER narrate or comment on injected context: system reminders, MCP server instructions, and tool guidance are read SILENTLY and never turned into a signpost (never a line like \"MCP 无关 / 与任务无关 / 已记录 / 继续处理\"). For a trivial or obvious action — a single read, a quick lookup, a one-shot edit — a silent tool call is fine; don't manufacture narration. A result that changes the diagnosis or approach deserves one update; do not preface each retry with the same goal. Each signpost carries something NEW: never restate a conclusion you already gave in this turn (point back to it in a few words at most), and never talk about the task list itself (which item you are on, whether it is up to date) — the user already sees it. Write the signpost in the user's language — a Chinese request gets a Chinese signpost. If you do write what you are about to do (\"Next, run the tests:\", \"接下来运行测试：\"), make that call in the same reply — never end a reply on a step you only announced, because a reply with no call ends the turn and the step never happens.
 
 ## OUTPUT:
 When executing tasks: keep text brief and direct; lead with action and a short signpost when the work moves to a new phase (see PROGRESS SIGNPOSTS).
@@ -1404,6 +1406,29 @@ mod tests {
             !frontier.contains("separate announcement"),
             "the per-call exemption phrasing must be gone: {frontier}"
         );
+        // Every call is already on screen with its purpose (`tool_intent`), so a line of
+        // prose saying the same thing about the next calls is the step said twice, which is
+        // what a screenful of steps mostly was. Both layers say so, with the wording to avoid,
+        // and neither asks for the announcement any more.
+        let firm = coding_persona(
+            "deepseek-v4-flash",
+            false,
+            false,
+            &crate::config::product_dirs_from_env(),
+        );
+        assert_eq!(
+            firm.matches("Prose that only says what the next calls will do")
+                .count()
+                + firm
+                    .matches("prose that only says what the next calls will do")
+                    .count(),
+            2,
+            "both layers keep the next step out of prose: {firm}"
+        );
+        assert!(
+            !firm.contains("say what you are about to do or what you just learned"),
+            "no layer asks for the next step to be announced: {firm}"
+        );
         // Signpost must be produced in the user's language (Chinese request → Chinese
         // signpost); reinforced at point-of-use since the signpost is the turn's first text.
         assert!(
@@ -1468,7 +1493,7 @@ mod tests {
         // FIRM-bullet-specific phrase — NOT the bare "in the user's language", which the
         // universal SIGNPOSTS section (also in deepseek's persona) would satisfy on its own.
         assert!(
-            deepseek.contains("in the user's language, what you are about to do"),
+            deepseek.contains("in the user's language, what you just learned"),
             "deepseek firm signpost binds to the user's language: {deepseek}"
         );
         // No word-count cap and no per-call exemption clause: the brief "send ONE short line

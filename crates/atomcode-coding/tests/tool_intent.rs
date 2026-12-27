@@ -170,12 +170,13 @@ async fn every_tool_is_offered_somewhere_to_say_why() {
         "no tools were advertised, so this would pass for the wrong reason"
     );
     assert!(
-        seen.system.contains("do not repeat that action in prose"),
+        seen.system
+            .contains("says it twice: leave it out, and make the call"),
         "phase-level progress rules must not require duplicate tool announcements"
     );
     assert!(
         seen.system
-            .contains("do not repeat its purpose in assistant prose"),
+            .contains("do not say it again in assistant prose"),
         "the mounted tool-intent rule must explain that its title already announces the action"
     );
     assert!(
