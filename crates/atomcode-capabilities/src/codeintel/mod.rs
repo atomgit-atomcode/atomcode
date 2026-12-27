@@ -203,6 +203,21 @@ pub(crate) fn resolve_path(raw: &str, working_dir: &Path) -> PathBuf {
     }
 }
 
+/// The text of a source file. One that is not UTF-8 is read the way `read_file` reads
+/// it: Chinese editors on Windows still write GBK.
+pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(std::fs::read(path)?).or_else(|error| {
+        #[cfg(feature = "tools")]
+        if let Some(text) = crate::tools::encoding::decode_non_utf8_text(path, error.as_bytes()) {
+            return Ok(text);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.utf8_error(),
+        ))
+    })
+}
+
 /// Canonicalize a path (resolve symlinks / `.`/`..`), falling back to the original on
 /// error. The graph build AND the tool lookups both canonicalize, so a file referenced
 /// via a different alias (e.g. macOS `/var` vs `/private/var`) still matches the graph's
@@ -321,5 +336,22 @@ mod ide_registration_tests {
             .unwrap()
             .description()
             .contains("configured IDE"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They only look: refused where only reads are allowed, they leave the model to grep.
+    #[test]
+    fn every_code_intelligence_tool_is_read_only() {
+        let mut reg = ToolRegistry::new();
+        register_codeintel_tools(&mut reg, &crate::product_dirs::test_dirs());
+        let mounted = reg.mount(codeintel_tool_names());
+        for name in codeintel_tool_names() {
+            let tool = mounted.get(name).expect(name);
+            assert!(tool.read_only_hint(), "{name}");
+        }
     }
 }

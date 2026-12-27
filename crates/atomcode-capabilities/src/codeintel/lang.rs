@@ -3,7 +3,8 @@
 //! Vue/Svelte dual-parse belong to the later graph layer and are intentionally omitted.)
 
 use std::path::Path;
-use tree_sitter::Language;
+use std::sync::OnceLock;
+use tree_sitter::{Language, Query};
 
 /// A source language with a tree-sitter grammar + symbol query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,7 +24,31 @@ pub enum Lang {
     Kotlin,
 }
 
+/// How many languages there are; `Kotlin` is the last one.
+const LANGS: usize = Lang::Kotlin as usize + 1;
+
+/// One compiled query per language, `None` for one that has none or does not compile.
+type Compiled = [OnceLock<Option<Query>>; LANGS];
+
+static SYMBOL_QUERIES: Compiled = [const { OnceLock::new() }; LANGS];
+static CALL_QUERIES: Compiled = [const { OnceLock::new() }; LANGS];
+
 impl Lang {
+    /// [`symbols_query`](Self::symbols_query), compiled once: compiling it takes longer
+    /// than parsing most files.
+    pub(super) fn compiled_symbols_query(self) -> Option<&'static Query> {
+        SYMBOL_QUERIES[self as usize]
+            .get_or_init(|| Query::new(&self.grammar(), self.symbols_query()).ok())
+            .as_ref()
+    }
+
+    /// [`calls_query`](Self::calls_query), compiled once.
+    pub(super) fn compiled_calls_query(self) -> Option<&'static Query> {
+        CALL_QUERIES[self as usize]
+            .get_or_init(|| Query::new(&self.grammar(), self.calls_query()?).ok())
+            .as_ref()
+    }
+
     /// The tree-sitter grammar for this language.
     pub fn grammar(&self) -> Language {
         match self {

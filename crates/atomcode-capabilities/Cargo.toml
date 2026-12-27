@@ -178,6 +178,8 @@ grape = ["tools", "dep:reqwest", "dep:atomcode-auth"]
 # Code-intelligence tools (tree-sitter symbol extraction): list_symbols / read_symbol.
 # Opt-in (NOT default) — pulls 13 tree-sitter grammars (C compilation).
 codeintel = [
+    # files are read and searched as read_file and grep do it
+    "tools",
     "dep:toml",
     "dep:tree-sitter", "dep:tree-sitter-html", "dep:atomcode-grammars", "atomcode-grammars/code",
     # the cross-file graph layer (build_graph) walks the repo gitignore-aware

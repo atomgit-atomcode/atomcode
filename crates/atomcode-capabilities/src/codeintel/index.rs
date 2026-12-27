@@ -1,17 +1,19 @@
 //! `build_graph(root)` + the shared, lazily-built [`CodeIndex`] the graph tools hold.
-//! Ported from production `graph/indexer.rs` (the build + call-resolution; the
-//! background/incremental indexer + CPU throttling are replaced by a simpler
-//! build-once-then-rebuild-on-mtime-change cache — correct first, optimize later).
+//! Ported from production `graph/indexer.rs` (the build + call-resolution). Instead of
+//! its background indexer, the index is brought up to date when it is asked for: only
+//! files that changed are parsed again, several at a time.
 
 use super::graph::{CodeGraph, Edge, EdgeKind, SymbolId, SymbolKind, SymbolNode, Visibility};
 use super::lang::Lang;
-use super::symbols::{extract_symbols, Symbol};
+use super::symbols::{parse, symbols_in, Symbol};
 use ignore::{DirEntry, WalkBuilder};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
-use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{QueryCursor, StreamingIterator, Tree};
 
 /// Map a tree-sitter node-kind string to a [`SymbolKind`]. From production
 /// `classify_symbol_kind`.
@@ -54,28 +56,28 @@ struct RawCall {
 
 /// Extract raw call edges via the language's calls query (`@callee`). Each call is
 /// attributed to the innermost enclosing Function/Method symbol; self-calls are skipped.
-fn extract_calls(source: &str, lang: Lang, syms: &[Symbol]) -> Vec<RawCall> {
-    let Some(q_src) = lang.calls_query() else {
-        return Vec::new();
-    };
-    let grammar = lang.grammar();
-    let mut parser = Parser::new();
-    if parser.set_language(&grammar).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
-    };
-    let Ok(query) = Query::new(&grammar, q_src) else {
+fn extract_calls(tree: &Tree, source: &str, lang: Lang, syms: &[Symbol]) -> Vec<RawCall> {
+    let Some(query) = lang.compiled_calls_query() else {
         return Vec::new();
     };
     let Some(callee_idx) = query.capture_index_for_name("callee") else {
         return Vec::new();
     };
+    // Who can be a caller, by where it starts.
+    let mut callers: Vec<&Symbol> = syms
+        .iter()
+        .filter(|s| {
+            matches!(
+                classify_symbol_kind(&s.kind),
+                SymbolKind::Function | SymbolKind::Method
+            )
+        })
+        .collect();
+    callers.sort_by_key(|s| s.start_line);
 
     let mut cursor = QueryCursor::new();
     let mut calls = Vec::new();
-    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     loop {
         matches.advance();
         let m = match matches.get() {
@@ -88,17 +90,10 @@ fn extract_calls(source: &str, lang: Lang, syms: &[Symbol]) -> Vec<RawCall> {
             }
             let callee_name = source[cap.node.start_byte()..cap.node.end_byte()].to_string();
             let line = cap.node.start_position().row + 1;
-            // Innermost enclosing Function/Method (max start_line whose range covers the call).
-            let caller = syms
-                .iter()
-                .filter(|s| {
-                    matches!(
-                        classify_symbol_kind(&s.kind),
-                        SymbolKind::Function | SymbolKind::Method
-                    )
-                })
-                .filter(|s| s.start_line <= line && line <= s.end_line)
-                .max_by_key(|s| s.start_line);
+            // Innermost enclosing Function/Method: the last to start of those that have
+            // not ended.
+            let started = callers.partition_point(|s| s.start_line <= line);
+            let caller = callers[..started].iter().rfind(|s| line <= s.end_line);
             if let Some(caller) = caller {
                 if caller.name != callee_name {
                     calls.push(RawCall {
@@ -119,7 +114,8 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
     if !lang.is_indexed() {
         return None;
     }
-    let raw = extract_symbols(source, lang)?;
+    let tree = parse(source, lang)?;
+    let raw = symbols_in(&tree, source, lang)?;
     let nodes = raw
         .iter()
         .map(|s| SymbolNode {
@@ -133,7 +129,7 @@ fn parse_file(path: &Path, source: &str) -> Option<(Vec<SymbolNode>, Vec<RawCall
             signature: None,
         })
         .collect();
-    let calls = extract_calls(source, lang, &raw);
+    let calls = extract_calls(&tree, source, lang, &raw);
     Some((nodes, calls))
 }
 
@@ -369,40 +365,111 @@ fn resolve_callee(
     best.map(|n| n.id)
 }
 
-fn build_from_files(root: &Path, files: Vec<Walked>) -> CodeGraph {
-    let mut g = CodeGraph::new();
-    let mut raw_calls: Vec<(PathBuf, RawCall)> = Vec::new();
-    for w in &files {
-        let Ok(source) = std::fs::read_to_string(&w.path) else {
-            continue;
-        };
-        if let Some((nodes, calls)) = parse_file(&w.path, &source) {
-            for n in nodes {
-                g.add_symbol(n);
-            }
-            g.file_mtimes
-                .insert(w.path.clone(), (w.mtime_ns / 1_000_000_000) as u64);
-            for c in calls {
-                raw_calls.push((w.path.clone(), c));
-            }
+/// What one file adds to the graph. It holds for as long as the file stays as it was.
+struct ParsedFile {
+    mtime_ns: u128,
+    len: u64,
+    /// `None` for a file that is not readable as source.
+    found: Option<(Vec<SymbolNode>, Vec<RawCall>)>,
+}
+
+type ParsedFiles = HashMap<PathBuf, Arc<ParsedFile>>;
+
+/// Threads one build parses on.
+const MAX_PARSE_THREADS: usize = 8;
+
+/// Every file of `files` parsed: taken from `known` when it is as it was then, and the
+/// others on several threads.
+fn parse_files(files: &[Walked], known: &ParsedFiles) -> Vec<Arc<ParsedFile>> {
+    let mut parsed: Vec<Option<Arc<ParsedFile>>> = files
+        .iter()
+        .map(|w| {
+            known
+                .get(&w.path)
+                .filter(|p| p.mtime_ns == w.mtime_ns && p.len == w.len)
+                .cloned()
+        })
+        .collect();
+    let changed: Vec<usize> = (0..files.len()).filter(|i| parsed[*i].is_none()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(&at) = changed.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let w = &files[at];
+            let found = super::read_source(&w.path)
+                .ok()
+                .and_then(|source| parse_file(&w.path, &source));
+            done.push((
+                at,
+                ParsedFile {
+                    mtime_ns: w.mtime_ns,
+                    len: w.len,
+                    found,
+                },
+            ));
         }
+        done
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_PARSE_THREADS)
+        .min(changed.len());
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut done = work();
+        for other in others {
+            done.extend(
+                other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        for (at, file) in done {
+            parsed[at] = Some(Arc::new(file));
+        }
+    });
+    parsed.into_iter().flatten().collect()
+}
+
+fn assemble(root: &Path, files: &[Walked], parsed: &[Arc<ParsedFile>]) -> CodeGraph {
+    let mut g = CodeGraph::new();
+    let found = || {
+        files
+            .iter()
+            .zip(parsed)
+            .filter_map(|(w, p)| Some((w, p.found.as_ref()?)))
+    };
+    for (w, (nodes, _)) in found() {
+        for n in nodes {
+            g.add_symbol(n.clone());
+        }
+        g.file_mtimes
+            .insert(w.path.clone(), (w.mtime_ns / 1_000_000_000) as u64);
     }
     // Resolve after ALL symbols are inserted (a call may target a not-yet-seen file).
-    for (caller_file, rc) in raw_calls {
-        // Exact caller id: same make_id inputs as when the caller symbol was inserted.
-        let caller = CodeGraph::make_id(&caller_file, &rc.caller_name, rc.caller_line);
-        if g.node(caller).is_none() {
-            continue;
-        }
-        if let Some(callee) = resolve_callee(&g, &rc.callee_name, &caller_file, root) {
-            g.add_edge(
-                caller,
-                Edge {
-                    to: callee,
-                    kind: EdgeKind::Calls,
-                    line: rc.line,
-                },
-            );
+    for (w, (_, calls)) in found() {
+        // The same name means the same symbol all through a file, and a common one
+        // (`new`) has thousands of candidates to choose from.
+        let mut callees: HashMap<&str, Option<SymbolId>> = HashMap::new();
+        for rc in calls {
+            // Exact caller id: same make_id inputs as when the caller symbol was inserted.
+            let caller = CodeGraph::make_id(&w.path, &rc.caller_name, rc.caller_line);
+            if g.node(caller).is_none() {
+                continue;
+            }
+            let callee = *callees
+                .entry(&rc.callee_name)
+                .or_insert_with(|| resolve_callee(&g, &rc.callee_name, &w.path, root));
+            if let Some(callee) = callee {
+                g.add_edge(
+                    caller,
+                    Edge {
+                        to: callee,
+                        kind: EdgeKind::Calls,
+                        line: rc.line,
+                    },
+                );
+            }
         }
     }
     g
@@ -415,19 +482,26 @@ fn build_from_files(root: &Path, files: Vec<Walked>) -> CodeGraph {
 /// Our own per-project dir (named by `dirs`) is skipped along with the fixed list.
 pub fn build_graph(root: &Path, dirs: &crate::ProductDirs) -> CodeGraph {
     let root = super::canonical(root);
-    build_from_files(
-        &root,
-        collect_files(&root, &crate::pathutil::skip_dir_for(dirs)),
-    )
+    let files = collect_files(&root, &crate::pathutil::skip_dir_for(dirs));
+    assemble(&root, &files, &parse_files(&files, &ParsedFiles::new()))
 }
 
 /// Shared, lazily-built code index the graph tools hold. `get` returns a cached graph
-/// when the indexed files' (path, mtime) fingerprint is unchanged, else rebuilds. O(repo)
-/// and CPU-bound — call from a blocking context (the tools use `spawn_blocking`).
+/// when the indexed files' (path, mtime) fingerprint is unchanged, else rebuilds it from
+/// what is known of the unchanged files. The first build is O(repo) and CPU-bound — call
+/// from a blocking context (the tools use `spawn_blocking`).
 pub struct CodeIndex {
-    cache: Mutex<Option<(u64, Arc<CodeGraph>)>>,
+    /// Locked for the whole of a build: who else asks meanwhile wants its result.
+    cache: Mutex<Cache>,
     /// Directories the walk never enters — the fixed list plus our own project dir.
     skip: crate::world::SkipDir,
+}
+
+#[derive(Default)]
+struct Cache {
+    graph: Option<(u64, Arc<CodeGraph>)>,
+    /// The files the graph was built from.
+    files: ParsedFiles,
 }
 
 impl CodeIndex {
@@ -435,7 +509,7 @@ impl CodeIndex {
     /// team worktrees — whole copies of the repository) along with the fixed list.
     pub fn new(dirs: &crate::ProductDirs) -> Self {
         Self {
-            cache: Mutex::new(None),
+            cache: Mutex::default(),
             skip: crate::pathutil::skip_dir_for(dirs),
         }
     }
@@ -460,13 +534,16 @@ impl CodeIndex {
         let root = super::canonical(root);
         let files = collect_files_limited(&root, limits, &self.skip)?;
         let fp = fingerprint(&files);
-        if let Some((cfp, g)) = self.cache.lock().unwrap().as_ref() {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cfp, g)) = &cache.graph {
             if *cfp == fp {
                 return Ok(g.clone());
             }
         }
-        let g = Arc::new(build_from_files(&root, files));
-        *self.cache.lock().unwrap() = Some((fp, g.clone()));
+        let parsed = parse_files(&files, &cache.files);
+        let g = Arc::new(assemble(&root, &files, &parsed));
+        cache.graph = Some((fp, g.clone()));
+        cache.files = files.into_iter().map(|w| w.path).zip(parsed).collect();
         Ok(g)
     }
 }
@@ -612,6 +689,61 @@ mod tests {
             !g3.find_by_name("two").is_empty(),
             "rebuilt graph sees new symbol"
         );
+    }
+
+    /// One edit must not cost the whole repository again: what did not change is not
+    /// parsed again, and what did, or went away, is not remembered.
+    #[test]
+    fn only_changed_files_are_parsed_again() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(d.path().join(name), text).unwrap();
+        write("a.rs", "fn caller() {\n    target();\n}\n");
+        write("b.rs", "fn target() {}\n");
+        write("gone.rs", "fn gone() {}\n");
+        let idx = CodeIndex::new(&crate::product_dirs::test_dirs());
+        idx.get(d.path());
+        let known = |name: &str| {
+            let path = super::super::canonical(d.path()).join(name);
+            idx.cache.lock().unwrap().files.get(&path).cloned()
+        };
+        let (a, b) = (known("a.rs").unwrap(), known("b.rs").unwrap());
+
+        write("b.rs", "fn unrelated() {}\n\nfn target() {}\n");
+        std::fs::remove_file(d.path().join("gone.rs")).unwrap();
+        let g = idx.get(d.path());
+        assert!(Arc::ptr_eq(&a, &known("a.rs").unwrap()));
+        assert!(!Arc::ptr_eq(&b, &known("b.rs").unwrap()));
+        assert!(known("gone.rs").is_none() && g.find_by_name("gone").is_empty());
+
+        // The call from the unchanged file goes to where the callee is now.
+        let caller = g.find_by_name("caller")[0].id;
+        let to = g.callees(caller).unwrap()[0].to;
+        assert_eq!(g.node(to).unwrap().start_line, 3);
+        // And the graph is the one a fresh build gives.
+        let fresh = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        assert_eq!(g.nodes.len(), fresh.nodes.len());
+        assert_eq!(fresh.callees(caller).unwrap()[0].to, to);
+    }
+
+    /// Nested functions, one after another: a call belongs to the innermost function
+    /// that is still open where it stands.
+    #[test]
+    fn a_call_after_a_nested_function_belongs_to_the_outer_one() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.rs"),
+            "fn target() {}\nfn outer() {\n    fn inner() {\n        target();\n    }\n    inner();\n    target();\n}\n",
+        )
+        .unwrap();
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let id = |name: &str| g.find_by_name(name)[0].id;
+        let lines = |name: &str| -> Vec<usize> {
+            let edges = g.callees(id(name)).unwrap();
+            let to = edges.iter().filter(|e| e.to == id("target"));
+            to.map(|e| e.line).collect()
+        };
+        assert_eq!(lines("inner"), [4]);
+        assert_eq!(lines("outer"), [7]);
     }
 
     #[test]

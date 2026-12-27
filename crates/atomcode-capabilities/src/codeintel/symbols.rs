@@ -5,7 +5,7 @@
 
 use crate::codeintel::lang::Lang;
 use std::path::Path;
-use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Parser, QueryCursor, StreamingIterator, Tree};
 
 /// Per-signature display cap in a skeleton — mirrors `read_file`'s line cap so the
 /// skeleton never shows MORE of a (pathologically long, minified) line than a full read.
@@ -29,12 +29,18 @@ pub struct Symbol {
 /// methods, …) via the language's tree-sitter query. `None` only if parsing or query
 /// compilation fails; an empty `Vec` means a clean parse with no symbols.
 pub fn extract_symbols(source: &str, lang: Lang) -> Option<Vec<Symbol>> {
-    let grammar = lang.grammar();
-    let mut parser = Parser::new();
-    parser.set_language(&grammar).ok()?;
-    let tree = parser.parse(source, None)?;
+    symbols_in(&parse(source, lang)?, source, lang)
+}
 
-    let query = Query::new(&grammar, lang.symbols_query()).ok()?;
+pub(super) fn parse(source: &str, lang: Lang) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.grammar()).ok()?;
+    parser.parse(source, None)
+}
+
+/// The symbol definitions of an already parsed file.
+pub(super) fn symbols_in(tree: &Tree, source: &str, lang: Lang) -> Option<Vec<Symbol>> {
+    let query = lang.compiled_symbols_query()?;
     let def_idx = query.capture_index_for_name("definition")?;
     let name_idx = query.capture_index_for_name("name")?;
 
@@ -43,7 +49,7 @@ pub fn extract_symbols(source: &str, lang: Lang) -> Option<Vec<Symbol>> {
     // Dedup by byte range — a query may match the same definition via multiple patterns.
     let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
 
-    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     loop {
         matches.advance();
         let m = match matches.get() {
