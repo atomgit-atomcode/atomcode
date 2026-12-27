@@ -207,7 +207,7 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<CreatedComment, String> {
-        self.post_json(
+        self.post_json_empty_ok(
             &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
             &json!({ "body": body }),
         )
@@ -236,7 +236,7 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.patch_json(
+        self.patch_json_empty_ok(
             &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
             &json!({ "body": body }),
         )
@@ -265,7 +265,7 @@ impl AtomgitClient {
         parent_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.post_json(
+        self.post_json_empty_ok(
             &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{parent_id}/comments"),
             &json!({ "body": body }),
         )

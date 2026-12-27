@@ -126,7 +126,7 @@ pub struct Issue {
     pub user: User,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct Comment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
@@ -150,7 +150,7 @@ pub struct Tag {
 }
 
 /// `POST .../comments` returns an `id` that AtomGit sends as a string.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct CreatedComment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
