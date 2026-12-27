@@ -159,7 +159,8 @@ export function historyToolRow(call: ToolCallInfo): ToolRow {
 }
 
 export function historyToolPatch(result: ToolResultInfo, content?: string): Partial<ToolRow> {
-  const patch = completedToolPatch(result.success, content || result.summary, result.images, undefined, result.diff_stats);
+  const output = content || result.summary || '';
+  const patch = completedToolPatch(result.success, output, result.images, undefined, result.diff_stats);
   if (!content && result.summary) patch.outputIsSummary = true;
   return patch;
 }

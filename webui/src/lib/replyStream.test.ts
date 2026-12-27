@@ -179,11 +179,45 @@ test('a local error without a wire reason is deduplicated by its displayed text 
   const f = fixture();
   const first = f.start('first');
   const local = { kind: 'notice', tone: 'error', text: 'could not cancel' } as const;
-  assert.ok(replyNotice(first, local));
+  const apply = replyNotice(first, local);
+  assert.ok(apply);
+  f.replace(apply(f.messages));
   f.stream.push('more');
   assert.equal(replyNotice(first, local), undefined);
   const second = f.start('second');
   f.stream.finish(first);
   assert.ok(replyNotice(second, local));
   assert.equal(f.stream.current, second);
+});
+
+test('a terminal error without a wire reason replaces the warning with the same displayed cause', () => {
+  const f = fixture();
+  f.start('reply');
+  const warning = { kind: 'notice' as const, tone: 'warning' as const, text: 'same cause' };
+  const error = { kind: 'notice' as const, tone: 'error' as const, text: 'same cause' };
+  const first = replyNotice(f.stream.current, warning);
+  assert.ok(first);
+  f.replace(first(f.messages));
+  const second = replyNotice(f.stream.current, error);
+  assert.ok(second);
+  f.replace(second(f.messages));
+  assert.deepEqual(f.messages[1].parts, [error]);
+  assert.equal(replyNotice(f.stream.current, error), undefined);
+});
+
+test('a deduplicated system notice does not consume the reply error cause', () => {
+  const f = fixture();
+  const reply = f.stream.start('reply');
+  const notice = { kind: 'notice' as const, tone: 'error' as const, text: 'same failure', reason: 'core' };
+  const existing = { role: 'system' as const, parts: [notice], ts: 1 };
+  f.replace([existing]);
+  const first = replyNotice(reply, notice);
+  assert.ok(first);
+  assert.equal(first(f.messages), f.messages, 'duplicate trailing system notice is not appended');
+  f.replace([{ role: 'assistant', replyId: reply.id, parts: [] }]);
+  const second = replyNotice(reply, notice);
+  assert.ok(second, 'dedupe without commit did not consume the cause');
+  const next = second([{ role: 'assistant', replyId: reply.id, parts: [] }]);
+  assert.deepEqual(next, [{ role: 'assistant', replyId: reply.id, parts: [notice] }]);
+  assert.equal(replyNotice(reply, notice), undefined);
 });

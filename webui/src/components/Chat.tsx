@@ -839,6 +839,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [initialHistory, setInitialHistory] = useState<InitialHistoryState>(
     sessionId ? 'metadata' : 'ready',
   );
+  // Metadata can fail to resolve (deleted session, transient resolve failure):
+  // bound the loading skeleton instead of leaving it up forever.
+  const metadataUnresolved = initialHistory === 'metadata' && sessionId !== null
+    && !(activeSession && activeSession.id === sessionId && activeSession.project_hash);
+  const [metadataTimedOut, setMetadataTimedOut] = useState(false);
+  useEffect(() => {
+    if (!metadataUnresolved || restoring) {
+      setMetadataTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setMetadataTimedOut(true), 3000);
+    return () => window.clearTimeout(timer);
+  }, [metadataUnresolved, restoring]);
+  const metadataUnavailable = metadataUnresolved && !restoring && metadataTimedOut;
   const [provider, setProvider] = useState<string | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<{
     provider: string;
@@ -1602,6 +1616,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       return;
     }
     const { detail } = result;
+    loadedForRef.current = id;
     setServerHistory({ session: id, cursor: detail.history_older, baseline: detail.history_older });
     updateSummaryCount(detail.summary_count);
     const cachedTodos = todoCacheRef.current.get(id);
@@ -5367,8 +5382,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const historyFailed = activeIdRef.current === sessionId && (initialHistory === 'failed' || initialHistory === 'cached');
   // Cover the render before the session-loading effect runs as well as the
   // relay's first snapshot, which may arrive well after the page has painted.
-  const awaitingMetadata = Boolean(restoring) || initialHistory === 'metadata';
-  const awaitingConversation = awaitingMetadata || initialHistory === 'loading'
+  const awaitingMetadata = !metadataUnavailable && (Boolean(restoring) || initialHistory === 'metadata');
+  const awaitingConversation = awaitingMetadata || metadataUnavailable || initialHistory === 'loading'
     || (sessionId !== null && activeIdRef.current !== sessionId)
     || (sync && !liveSnapshotReady);
   // A conversation just created has nothing to wait for: it stays on this page
@@ -6184,7 +6199,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
         <HistoryLoading active={page.loading} />
         {(page.error || timelineSearch.error) && <Notice tone="error" actions={<button onClick={page.retry}>{t('chat.historyRetry')}</button>}>{t('chat.historyFailed')}</Notice>}
-        {messages.length === 0 && !historyHint && !historyFailed && awaitingConversation && (
+        {messages.length === 0 && !historyHint && !historyFailed && !metadataUnavailable && awaitingConversation && (
           <SkeletonConversation label={t(awaitingMetadata ? 'chat.loadingMetadata' : 'chat.loadingHistory')} />
         )}
 
@@ -6421,6 +6436,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               {t(initialHistory === 'cached' ? 'chat.historyRefresh' : 'chat.historyRetry')}
             </button>}>
             {t(initialHistory === 'cached' ? 'chat.historyCached' : 'chat.initialHistoryFailed')}
+          </Notice>}
+        {metadataUnavailable && sessionId &&
+          <Notice class="initial-history-error" tone="error" actions={
+            <button type="button" onClick={() => window.location.reload()}>{t('chat.historyRetry')}</button>
+          }>
+            {t('chat.metadataFailed')}
           </Notice>}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
@@ -6918,7 +6939,7 @@ function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: Poll
       const runs: VNode[] = [];
       const row = (tool: ToolRow) => (
         <SessionToolCard key={tool.id} sessionId={sessionId} tool={tool}>
-          <ToolRowView tool={tool} polls={pollGroups.byFirst.get(tool)} />
+          <ToolRowView tool={tool} polls={pollGroups.byFirst.get(tool)} sessionId={sessionId} search={search} />
         </SessionToolCard>
       );
       while (i < parts.length) {
@@ -7168,7 +7189,9 @@ function shouldShowToolRow(tool: ToolRow): boolean {
   return !isTodoTool(tool.name) || tool.status === 'error' || tool.status === 'incomplete';
 }
 
-function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow[] }) {
+function ToolRowView({ tool: original, polls, sessionId, search }: {
+  tool: ToolRow; polls?: ToolRow[]; sessionId: string | null; search: string;
+}) {
   const t = useT();
   const stepName = (name: string) => {
     const label = STEP_LABELS[name];
@@ -7254,7 +7277,11 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
             call.output && (
               <div key={`${call.id}-output`} class="tool-body-row">
                 <div class="tool-body-row-label">{t(call.outputIsSummary ? 'tool.outputSummary' : 'tool.output')}</div>
-                <div class="tool-body-row-content">{call.output}</div>
+                <div class="tool-body-row-content">
+                  {call.status === 'done' && !call.outputIsSummary && call.name.startsWith('subagent_')
+                    ? <Markdown content={call.output} sessionId={sessionId} search={search} />
+                    : call.output}
+                </div>
               </div>
             ),
             Boolean(call.images?.length) && (

@@ -101,21 +101,27 @@ type NoticePart = Extract<MsgPart, { kind: 'notice' }>;
  * splits, even if the segment containing the first error has been archived. */
 export function replyNotice(reply: Reply | undefined, notice: NoticePart) {
   const cause = (notice.reason ?? (notice.tone === 'error' ? notice.text : undefined))?.trim();
-  if (cause && reply) {
-    if (reply.errors.has(cause)) return;
-    if (notice.tone === 'error') reply.errors.add(cause);
-  }
+  if (cause && reply?.errors.has(cause)) return;
   const id = reply?.id;
   return (messages: ReplyMessage[]): ReplyMessage[] => {
+    if (cause && reply?.errors.has(cause)) return messages;
+    const remember = () => {
+      if (cause && reply && notice.tone === 'error') reply.errors.add(cause);
+    };
     const last = messages[messages.length - 1];
     if (!id || last?.role !== 'assistant' || last.replyId !== id) {
       if (isDuplicateTrailingNotice(messages, notice.text, false, cause)) return messages;
+      remember();
       return [...messages, { role: 'system', parts: [notice], ts: Date.now() }];
     }
     const tail = last.parts[last.parts.length - 1];
     // A terminal may explain the same cause just shown as a warning.
-    const replace = cause && tail?.kind === 'notice' && tail.reason?.trim() === cause;
+    const tailCause = tail?.kind === 'notice'
+      ? (tail.reason ?? (tail.tone === 'error' || tail.tone === 'warning' ? tail.text : undefined))?.trim()
+      : undefined;
+    const replace = cause && tailCause === cause;
     const parts = replace ? last.parts.slice(0, -1) : last.parts;
+    remember();
     return [...messages.slice(0, -1), { ...last, parts: [...parts, notice] }];
   };
 }

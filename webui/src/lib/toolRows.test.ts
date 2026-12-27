@@ -206,3 +206,19 @@ test('no reason keeps the plain name+detail row', () => {
   assert.equal(toolIntent(''), undefined);
   assert.equal(toolIntent('not json'), undefined);
 });
+
+test('a historical result with neither content nor summary still restores safely', () => {
+  const malformed = historyToolPatch(
+    { call_id: 'c', success: false, summary: undefined as unknown as string, line_count: 0 },
+    undefined,
+  );
+  assert.equal(malformed.output, '');
+  assert.equal(malformed.status, 'error');
+  assert.equal(malformed.outputIsSummary, undefined);
+  const summaryOnly = historyToolPatch(
+    { call_id: 'c', success: true, summary: 'first line', line_count: 1 },
+    undefined,
+  );
+  assert.equal(summaryOnly.output, 'first line');
+  assert.equal(summaryOnly.outputIsSummary, true);
+});
