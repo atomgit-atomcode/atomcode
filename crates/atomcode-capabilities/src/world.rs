@@ -646,7 +646,7 @@ pub trait FileSystem: Send + Sync {
     #[cfg(feature = "tools")]
     async fn search(&self, root: &Path, query: &SearchQuery) -> Result<SearchResult, FsError> {
         let matcher = build_matcher(query)?;
-        let mut searcher = build_searcher(query.context);
+        let mut searcher = build_searcher(query.context, &matcher);
         let mut result = SearchResult::default();
         let walked = self
             .walk_with_options(root, &query.skip_dir, &query.cancel, &query.walk)
@@ -671,7 +671,9 @@ pub trait FileSystem: Send + Sync {
                 result: &mut result,
                 max: query.max_matches,
             };
-            let _ = searcher.search_slice(&matcher, &bytes, sink);
+            let text = legacy_text(&path, &bytes);
+            let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
+            let _ = searcher.search_slice(&matcher, bytes, sink);
         }
         result.scan.result_limit_reached = result.matches >= query.max_matches;
         Ok(result)
@@ -2266,7 +2268,7 @@ impl<'a> BatchSearcher<'a> {
             world,
             query,
             matcher: matcher.clone(),
-            searcher: build_searcher(query.context),
+            searcher: build_searcher(query.context, matcher),
             deadline,
         }
     }
@@ -2316,22 +2318,73 @@ impl<'a> BatchSearcher<'a> {
         {
             return Visit::Passed;
         }
-        let sink = CollectingSink {
-            path,
-            result: found,
-            max: self.query.max_matches,
-        };
         // io / binary / decode errors ⇒ skip the file.
-        let failed = self
-            .searcher
-            .search_path(&self.matcher, path, sink)
-            .is_err();
+        let failed = self.search_file(path, found).is_err();
         Visit::Searched {
             rows: found.lines.len(),
             failed,
             cut: found.scan.byte_limit_reached,
         }
     }
+
+    /// Search one file, decoded first when it is text in a legacy encoding: its bytes
+    /// neither contain a pattern in that script nor make rows anybody can read.
+    fn search_file(&mut self, path: &Path, found: &mut SearchResult) -> std::io::Result<()> {
+        let max = self.query.max_matches;
+        let legacy = crate::tools::encoding::has_text_extension(path);
+        if legacy && !self.query.pattern.is_ascii() {
+            if let Some(bytes) = read_small_file(path)? {
+                let text = legacy_text(path, &bytes);
+                let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
+                let sink = CollectingSink::new(path, found, max);
+                return self.searcher.search_slice(&self.matcher, bytes, sink);
+            }
+        }
+        let before = (found.lines.len(), found.retained_bytes, found.matches);
+        self.searcher
+            .search_path(&self.matcher, path, CollectingSink::new(path, found, max))?;
+        // What an ASCII pattern found is found either way; only its rows are not readable.
+        let readable = found.lines[before.0..].iter().all(|row| match row {
+            SearchLine::Match { text, .. } | SearchLine::Context { text, .. } => {
+                std::str::from_utf8(text).is_ok()
+            }
+            SearchLine::Break => true,
+        });
+        if legacy && !readable {
+            let bytes = read_small_file(path)?;
+            if let Some(text) = bytes.and_then(|bytes| legacy_text(path, &bytes)) {
+                found.lines.truncate(before.0);
+                (found.retained_bytes, found.matches) = (before.1, before.2);
+                found.scan.byte_limit_reached = false;
+                let sink = CollectingSink::new(path, found, max);
+                return self
+                    .searcher
+                    .search_slice(&self.matcher, text.as_bytes(), sink);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of a file no larger than the search may hold; `None` for a larger one.
+#[cfg(feature = "tools")]
+fn read_small_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_LINE_BUF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_LINE_BUF_BYTES).then_some(bytes))
+}
+
+/// `bytes` decoded, when they are text in a legacy encoding that `read_file` reads too.
+/// `None` for UTF-8, which is searched as it is, and for anything else.
+#[cfg(feature = "tools")]
+fn legacy_text(path: &Path, bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    crate::tools::encoding::decode_non_utf8_text(path, bytes)
 }
 
 /// Batches put together in the order of the walk, to the limits of the search.
@@ -2660,12 +2713,74 @@ fn local_walker(root: &Path, skip_dir: SkipDir) -> ignore::Walk {
         .build()
 }
 
+/// How a pattern asks for text across lines without naming a line end: a class of
+/// everything, or `.` made to match everything.
+#[cfg(feature = "tools")]
+const SPANS_LINES: [&str; 8] = [
+    r"[\s\S]", r"[\S\s]", r"[\w\W]", r"[\W\w]", r"[\d\D]", r"[\D\d]", "(?s)", "(?s:",
+];
+
+/// The matcher for `query`. Its line terminator says how it is to be used, see
+/// [`build_searcher`]: one that has none matches across lines.
 #[cfg(feature = "tools")]
 fn build_matcher(query: &SearchQuery) -> Result<grep::regex::RegexMatcher, FsError> {
-    grep::regex::RegexMatcherBuilder::new()
-        .case_insensitive(query.case_insensitive)
-        .build(&query.pattern)
+    let builder = || {
+        let mut builder = grep::regex::RegexMatcherBuilder::new();
+        builder
+            .case_insensitive(query.case_insensitive)
+            .multi_line(true);
+        builder
+    };
+    if !SPANS_LINES.iter().any(|asks| query.pattern.contains(asks)) {
+        // `$` stands before `\r\n` as well as before `\n`. This refuses a pattern that
+        // names a line end, which one naming only `\r` means as a character of the line.
+        if let Ok(matcher) = builder().crlf(true).build(&query.pattern) {
+            return Ok(matcher);
+        }
+        if let Ok(matcher) = builder().line_terminator(Some(b'\n')).build(&query.pattern) {
+            return Ok(matcher);
+        }
+    }
+    builder()
+        .crlf(true)
+        .line_terminator(None)
+        .build(&any_line_end(&query.pattern))
         .map_err(|e| FsError::io(format!("invalid pattern '{}': {e}", query.pattern)))
+}
+
+/// `pattern` with each `\n` matching `\r\n` too: whoever writes it means the end of a
+/// line, whichever of the two the file has.
+#[cfg(feature = "tools")]
+fn any_line_end(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars().peekable();
+    // How many character classes are open: there, `\n` is one character of several.
+    let mut classes = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' if classes == 0 => out.push_str(r"(?:\r?\n)"),
+            '\\' => match chars.next() {
+                Some('n') if classes == 0 => out.push_str(r"(?:\r?\n)"),
+                escaped => {
+                    out.push(c);
+                    out.extend(escaped);
+                }
+            },
+            '[' => {
+                classes += 1;
+                out.push(c);
+                out.extend(chars.next_if_eq(&'^'));
+                // A bracket that comes first is not the end.
+                out.extend(chars.next_if_eq(&']'));
+            }
+            ']' if classes > 0 => {
+                classes -= 1;
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Per-file heap cap for the searcher's line buffer. Without it the searcher
@@ -2703,8 +2818,13 @@ fn search_line_preview(bytes: &[u8]) -> (&[u8], bool) {
 }
 
 #[cfg(feature = "tools")]
-fn build_searcher(context: usize) -> grep::searcher::Searcher {
+fn build_searcher(context: usize, matcher: &grep::regex::RegexMatcher) -> grep::searcher::Searcher {
+    let line_end = grep::matcher::Matcher::line_terminator(matcher);
     grep::searcher::SearcherBuilder::new()
+        // The two have to agree on it. Matches across lines need the whole file at
+        // once, which the heap limit bounds as well.
+        .multi_line(line_end.is_none())
+        .line_terminator(line_end.unwrap_or_default())
         .line_number(true)
         .before_context(context)
         .after_context(context)
@@ -2764,7 +2884,11 @@ impl SearchResult {
 }
 
 #[cfg(feature = "tools")]
-impl CollectingSink<'_> {
+impl<'a> CollectingSink<'a> {
+    fn new(path: &'a Path, result: &'a mut SearchResult, max: usize) -> Self {
+        Self { path, result, max }
+    }
+
     fn collect(&mut self, bytes: &[u8], line: u64, matched: bool) -> bool {
         let (preview, truncated) = search_line_preview(bytes);
         let text_len = preview.len() + if truncated { "…".len() } else { 0 };
@@ -2798,11 +2922,18 @@ impl grep::searcher::Sink for CollectingSink<'_> {
         _: &grep::searcher::Searcher,
         mat: &grep::searcher::SinkMatch<'_>,
     ) -> Result<bool, std::io::Error> {
-        if !self.collect(mat.bytes(), mat.line_number().unwrap_or(0), true) {
-            return Ok(false);
+        // More than one line only for a match across lines; each is a row of its own.
+        let first = mat.line_number().unwrap_or(0);
+        for (line, bytes) in (first..).zip(mat.lines()) {
+            if !self.collect(bytes, line, true) {
+                return Ok(false);
+            }
+            self.result.matches += 1;
+            if self.result.is_full(self.max) {
+                return Ok(false);
+            }
         }
-        self.result.matches += 1;
-        Ok(self.result.matches < self.max && !self.result.scan.byte_limit_reached)
+        Ok(true)
     }
 
     fn context(
@@ -3067,7 +3198,8 @@ mod search_memory_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = b"NEEDLE ".to_vec();
         bytes.extend(std::iter::repeat_n(0x80, 8_000));
-        std::fs::write(dir.path().join("invalid.txt"), bytes).unwrap();
+        // Not a name that says "text": that would be decoded as GBK first.
+        std::fs::write(dir.path().join("invalid.dat"), bytes).unwrap();
         let result = LocalFs::unfenced()
             .search(dir.path(), &query(0))
             .await
@@ -3211,7 +3343,8 @@ mod search_memory_tests {
             result: &mut result,
             max: 1,
         };
-        let searcher = build_searcher(0);
+        let matcher = build_matcher(&query(0)).unwrap();
+        let searcher = build_searcher(0, &matcher);
         while grep::searcher::Sink::context_break(&mut sink, &searcher).unwrap() {}
         assert!(result.scan.byte_limit_reached);
         assert!(result.retained_bytes <= MAX_SEARCH_RESULT_BYTES);
