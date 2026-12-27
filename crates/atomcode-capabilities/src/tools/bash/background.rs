@@ -1384,6 +1384,14 @@ struct StartArgs {
     command: String,
     #[serde(default = "default_notify_on_exit")]
     notify_on_exit: bool,
+    /// Not a parameter of this tool, see [`super::refuse_other_directory`].
+    #[serde(
+        default,
+        alias = "workdir",
+        alias = "working_dir",
+        alias = "working_directory"
+    )]
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1531,6 +1539,11 @@ impl Tool for BashStartTool {
                 ))
             }
         };
+        if let Some(refusal) =
+            super::refuse_other_directory(self.label, a.cwd.as_deref(), &ctx.working_dir)
+        {
+            return err(refusal);
+        }
         let artifacts = self.output_preview.as_ref().and_then(|provider| provider());
         match start_with_store(&self.world, &a.command, ctx, artifacts).await {
             // The prefix up to "Collect output with bash_poll " is parsed back by

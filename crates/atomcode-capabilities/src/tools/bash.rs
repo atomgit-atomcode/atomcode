@@ -10,12 +10,13 @@
 
 use super::bash_workspace_gate::scan_redirect_writes;
 use super::sensitive_path::SensitivePaths;
-use super::{err, ok};
+use super::{err, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -275,6 +276,32 @@ struct Args {
     timeout: Option<u64>,
     #[serde(default)]
     output_tail_lines: Option<u64>,
+    /// Not a parameter of this tool, see [`refuse_other_directory`].
+    #[serde(
+        default,
+        alias = "workdir",
+        alias = "working_dir",
+        alias = "working_directory"
+    )]
+    cwd: Option<String>,
+}
+
+/// Other tools take the directory as a parameter, and a model that gives it here too would
+/// have its command run in another place than it asked for, without a word: refused, unless
+/// it is where the command runs anyway. Not honored: what a command may touch is judged from
+/// the command and the working directory.
+fn refuse_other_directory(label: &str, cwd: Option<&str>, working_dir: &Path) -> Option<String> {
+    let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty())?;
+    let asked = resolve_path(cwd, working_dir);
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if real(&asked) == real(working_dir) {
+        return None;
+    }
+    Some(format!(
+        "{label}: there is no parameter for the directory, so nothing was run. Change to it in \
+         the command itself, e.g. `cd {cwd} && …`; this call would have run in {}.",
+        crate::pathnorm::to_display(working_dir)
+    ))
 }
 
 #[async_trait]
@@ -414,6 +441,11 @@ impl Tool for BashTool {
         };
         if a.dsh_batch.is_some() {
             return err("Missing batch shell approval context");
+        }
+        if let Some(refusal) =
+            refuse_other_directory(self.label, a.cwd.as_deref(), &ctx.working_dir)
+        {
+            return err(refusal);
         }
         let output_preview = self
             .output_preview
@@ -6772,6 +6804,33 @@ mod tests {
 
     /// Below the ceiling the message still points at the `timeout` knob, and now names the
     /// ceiling so the caller cannot ask for something that will be silently clamped.
+    /// `rm -rf build` meant for one directory must not run in another.
+    #[tokio::test]
+    async fn a_directory_given_as_a_parameter_is_not_passed_over() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |args: serde_json::Value| {
+            let ctx = ctx(d.path());
+            async move { BashTool::default().execute(&args.to_string(), &ctx).await }
+        };
+        for name in ["cwd", "workdir", "working_directory"] {
+            let r = run(json!({"command": "echo ran", name: "elsewhere"})).await;
+            assert!(
+                r.is_error && r.content.contains("nothing was run"),
+                "{name}: {}",
+                r.content
+            );
+        }
+        let here = d.path().to_string_lossy().to_string();
+        for same in ["", ".", here.as_str()] {
+            let r = run(json!({"command": "echo ran", "cwd": same})).await;
+            assert!(
+                r.content.contains("ran") && !r.is_error,
+                "{same}: {}",
+                r.content
+            );
+        }
+    }
+
     #[tokio::test]
     async fn timeout_message_below_ceiling_points_at_the_knob() {
         let d = tempfile::tempdir().unwrap();

@@ -4,7 +4,8 @@
 //! the L1 `ToolContext` has none of that. Reads, writes and compensation all go
 //! through the same execution world's filesystem.
 
-use super::{coerce_eol, err, ok, resolve_path};
+use super::encoding::FileEncoding;
+use super::{coerce_eol, err, looks_binary, ok, resolve_path};
 use crate::world::{FileSystem, LocalFs};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
@@ -241,7 +242,7 @@ impl Tool for SearchReplaceTool {
         "Find and replace text across MANY files at once — replaces every occurrence in \
          every matching file. Use for project-wide renames (a CSS class, an import, a \
          config key, a string literal). For a single file, prefer `edit_file`. \
-         `regex:true` enables regex (with `$1`/`$2` capture groups in `replace`; write \
+         `regex:true` enables regex (`^` and `$` match at every line; with `$1`/`$2` capture groups in `replace`; write \
          `${1}` when the number is followed by name characters, e.g. `${1}_DONE` — \
          `$1_DONE` is read as the group name `1_DONE` and is now rejected); the \
          default is literal matching. `glob` limits scope (e.g. \"*.rs\", \"src/**/*.ts\"); \
@@ -315,7 +316,8 @@ impl Tool for SearchReplaceTool {
         // (no regex, so `$1` in the replacement stays literal and an EOL mismatch can be
         // tolerated per-file — see sr_scan).
         let re = if a.regex {
-            match regex::Regex::new(&a.search) {
+            // As `grep` finds it: `^` and `$` are the ends of a line.
+            match regex::RegexBuilder::new(&a.search).multi_line(true).build() {
                 Ok(r) => Some(r),
                 Err(e) => return err(format!("search_replace: invalid regex '{}': {e}", a.search)),
             }
@@ -338,7 +340,7 @@ impl Tool for SearchReplaceTool {
         };
 
         // Phase 1: walk + read + compute replacements, all through the world.
-        let (modified, scanned, too_large) = match sr_scan(
+        let (modified, scanned, skipped) = match sr_scan(
             self.world.as_ref(),
             crate::pathutil::skip_dir_for(&self.dirs),
             &root,
@@ -354,7 +356,7 @@ impl Tool for SearchReplaceTool {
             Err(e) => return err(format!("search_replace: {e}")),
         };
 
-        let too_large = not_searched(&too_large);
+        let left_out = skipped.to_string();
 
         let total: usize = modified.iter().map(|edit| edit.count).sum();
         // Conservative bulk-operation heuristics, not syntax validation. Small
@@ -385,7 +387,7 @@ impl Tool for SearchReplaceTool {
             if !modified.is_empty() && (a.dry_run || a.preview_token.is_none()) {
                 self.remember_preview(IssuedPreview::new(&token, &a, &root, &modified));
                 let report = preview_report(&a, &root, &modified, total, &token);
-                return ok(format!("{report}{too_large}"));
+                return ok(format!("{report}{left_out}"));
             }
         }
 
@@ -395,7 +397,7 @@ impl Tool for SearchReplaceTool {
 
         if modified.is_empty() {
             return ok(format!(
-                "No matches for '{}' in {} ({scanned} files scanned).{too_large}",
+                "No matches for '{}' in {} ({scanned} files scanned).{left_out}",
                 a.search,
                 crate::pathnorm::to_display(&root)
             ));
@@ -415,7 +417,7 @@ impl Tool for SearchReplaceTool {
                 // Here and not where they are written: that is another task, which
                 // does not know whose call this is.
                 for (edit, target) in edits.iter().zip(&targets) {
-                    super::git_index::note_write(target, edit.after.as_bytes());
+                    super::git_index::note_write(target, &edit.bytes(&edit.after));
                 }
                 // Show at most 8 diffs, and stop judging after 32 files so a
                 // tree of mostly sensitive matches costs no more than that.
@@ -439,7 +441,7 @@ impl Tool for SearchReplaceTool {
             Err(error) => return err(format!("search_replace: commit task failed ({error}); file states are unknown. Inspect the workspace before retrying.")),
         };
         ok(format!(
-            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}{too_large}",
+            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}{left_out}",
             a.search,
             a.replace,
             report.len(),
@@ -448,27 +450,39 @@ impl Tool for SearchReplaceTool {
     }
 }
 
-/// What to say of the files left out for their size, nothing when there are none.
-fn not_searched(too_large: &[PathBuf]) -> String {
-    if too_large.is_empty() {
-        return String::new();
+/// What to say of the files left out, nothing when there are none.
+impl std::fmt::Display for NotSearched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let too_large = format!(
+            "larger than {} MB",
+            super::read::MAX_IN_MEMORY_BYTES / (1024 * 1024)
+        );
+        for (why, files) in [
+            (too_large.as_str(), &self.too_large),
+            ("neither UTF-8 nor GBK text", &self.unknown_encoding),
+        ] {
+            if files.is_empty() {
+                continue;
+            }
+            let named: Vec<String> = files
+                .iter()
+                .take(5)
+                .map(|path| crate::pathnorm::to_display(path).to_string())
+                .collect();
+            let more = if files.len() > named.len() {
+                ", …"
+            } else {
+                ""
+            };
+            write!(
+                f,
+                "\nNot searched, {why}: {} files ({}{more}).",
+                files.len(),
+                named.join(", ")
+            )?;
+        }
+        Ok(())
     }
-    let named: Vec<String> = too_large
-        .iter()
-        .take(5)
-        .map(|path| crate::pathnorm::to_display(path).to_string())
-        .collect();
-    format!(
-        "\nNot searched, larger than {} MB: {} files ({}{}).",
-        super::read::MAX_IN_MEMORY_BYTES / (1024 * 1024),
-        too_large.len(),
-        named.join(", "),
-        if too_large.len() > named.len() {
-            ", …"
-        } else {
-            ""
-        },
-    )
 }
 
 struct PlannedEdit {
@@ -476,6 +490,24 @@ struct PlannedEdit {
     before: String,
     after: String,
     count: usize,
+    /// What the file is written in, and stays written in.
+    encoding: FileEncoding,
+}
+
+impl PlannedEdit {
+    /// `before` came from these bytes, and every character of `after` exists in either
+    /// encoding: nothing is lost on the way back.
+    fn bytes(&self, text: &str) -> Vec<u8> {
+        super::encoding::encode(text, self.encoding).unwrap_or_else(|| text.as_bytes().to_vec())
+    }
+}
+
+/// The files that would have been searched, but could not be.
+#[derive(Default)]
+struct NotSearched {
+    too_large: Vec<PathBuf>,
+    /// Text of an encoding this tool cannot write back.
+    unknown_encoding: Vec<PathBuf>,
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<(), String> {
@@ -501,7 +533,7 @@ async fn commit_edits(
                 .canonicalize(&edit.path)
                 .await
                 .map_err(|e| e.to_string())?;
-            verify_bytes(world, &edit.path, edit.before.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &edit.bytes(&edit.before)).await?;
             Ok::<_, String>(target)
         }
         .await;
@@ -522,15 +554,16 @@ async fn commit_edits(
                 _ = cancel.cancelled() => return Err("cancelled".into()),
             };
             verify_target(world, &edit.path, target).await?;
-            verify_bytes(world, &edit.path, edit.before.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &edit.bytes(&edit.before)).await?;
             check_cancelled(cancel)?;
+            let after = edit.bytes(&edit.after);
             attempted += 1;
             world
-                .write_text(&edit.path, &edit.after)
+                .write_bytes(&edit.path, &after)
                 .await
                 .map_err(|e| format!("write failed: {e}"))?;
             verify_target(world, &edit.path, target).await?;
-            verify_bytes(world, &edit.path, edit.after.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &after).await?;
             check_cancelled(cancel)
         }
         .await;
@@ -584,17 +617,13 @@ async fn restore_original(world: &dyn FileSystem, edit: &PlannedEdit, target: &P
     if verify_target(world, &edit.path, target).await.is_err() {
         return false;
     }
+    let before = edit.bytes(&edit.before);
     match world.read_bytes(&edit.path).await {
-        Ok(current) if current == edit.before.as_bytes() => true,
-        Ok(current) if current == edit.after.as_bytes() => {
-            world
-                .write_bytes(&edit.path, edit.before.as_bytes())
-                .await
-                .is_ok()
+        Ok(current) if current == before => true,
+        Ok(current) if current == edit.bytes(&edit.after) => {
+            world.write_bytes(&edit.path, &before).await.is_ok()
                 && verify_target(world, &edit.path, target).await.is_ok()
-                && verify_bytes(world, &edit.path, edit.before.as_bytes())
-                    .await
-                    .is_ok()
+                && verify_bytes(world, &edit.path, &before).await.is_ok()
         }
         _ => false,
     }
@@ -678,7 +707,7 @@ fn preview_report(
 
 /// Walk + read + replace computation, through the world. Does NOT write — returns
 /// the original, replacement and match count per changed file, the count of files
-/// scanned, and those too large to read into memory. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
+/// scanned, and those that could not be searched. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
 /// (verbatim `search`/`replace`, with per-file CRLF/LF tolerance).
 async fn sr_scan(
     world: &dyn FileSystem,
@@ -688,9 +717,9 @@ async fn sr_scan(
     args: &Args,
     glob_filter: Option<&FileGlob>,
     cancel: &CancellationToken,
-) -> Result<(Vec<PlannedEdit>, usize, Vec<PathBuf>), crate::world::FsError> {
+) -> Result<(Vec<PlannedEdit>, usize, NotSearched), crate::world::FsError> {
     let mut modified = Vec::new();
-    let mut too_large = Vec::new();
+    let mut skipped = NotSearched::default();
     let mut scanned = 0usize;
     // The caller discards the plan on cancellation, including a partial walk.
     for path in world.walk(root, &skip, cancel).await? {
@@ -705,13 +734,20 @@ async fn sr_scan(
         // A log or a dump of gigabytes in the tree would be read whole, and kept twice.
         if matches!(world.info(&path).await, Ok(info) if info.len > super::read::MAX_IN_MEMORY_BYTES)
         {
-            too_large.push(path);
+            skipped.too_large.push(path);
             continue;
         }
-        let content = match world.read_text(&path).await {
-            Ok(c) => c,
-            Err(_) => continue, // skip binary / unreadable
+        let Ok(bytes) = world.read_bytes(&path).await else {
+            continue; // unreadable
         };
+        let Some(decoded) = super::encoding::decode_for_edit(&path, &bytes) else {
+            // Said, or a rename looks complete that is not.
+            if !looks_binary(&bytes) {
+                skipped.unknown_encoding.push(path);
+            }
+            continue;
+        };
+        let (content, encoding) = (decoded.text, decoded.encoding);
         scanned += 1;
         if let Some((new_content, count)) = replace_in(&content, re, &args.search, &args.replace) {
             modified.push(PlannedEdit {
@@ -719,11 +755,12 @@ async fn sr_scan(
                 before: content,
                 after: new_content,
                 count,
+                encoding,
             });
         }
     }
     modified.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((modified, scanned, too_large))
+    Ok((modified, scanned, skipped))
 }
 
 /// Capture-group references a replacement string makes, following the `regex`
@@ -804,13 +841,27 @@ fn replace_in(
 ) -> Option<(String, usize)> {
     let (new_content, count) = match re {
         Some(re) => {
-            if !re.is_match(content) {
+            // In a file that ends every line with CRLF, `$` is not before the `\r`, `.*`
+            // takes it along, and the lines a replacement adds would end differently. So
+            // the line ends are put aside, unless the pattern is about them.
+            let crlf = super::edit::crlf_only(content)
+                && !(search.contains('\r') || search.contains("\\r"));
+            let text = if crlf {
+                std::borrow::Cow::Owned(content.replace("\r\n", "\n"))
+            } else {
+                std::borrow::Cow::Borrowed(content)
+            };
+            let count = re.find_iter(&text).count();
+            if count == 0 {
                 return None;
             }
-            (
-                re.replace_all(content, replace).to_string(),
-                re.find_iter(content).count(),
-            )
+            let replaced = re.replace_all(&text, replace);
+            let replaced = if crlf {
+                coerce_eol(&replaced, "\r\n")
+            } else {
+                replaced.into_owned()
+            };
+            (replaced, count)
         }
         None => {
             // Literal mode. Match verbatim first; on a literal hit the search already
@@ -1764,5 +1815,65 @@ mod tests {
     #[test]
     fn risk_is_risky() {
         assert_eq!(SearchReplaceTool::default().risk("{}"), RiskLevel::Risky);
+    }
+
+    /// Files of a Windows project: nothing about their line ends changes but what was asked.
+    #[tokio::test]
+    async fn a_regex_works_on_the_lines_of_a_crlf_file() {
+        for (search, replace, after) in [
+            (";$", "", "let a = 1\r\n// note\r\nlet b = 2\r\n"),
+            ("^// .*", "//", "let a = 1;\r\n//\r\nlet b = 2;\r\n"),
+            (r"// note\n", "", "let a = 1;\r\nlet b = 2;\r\n"),
+            (
+                "^(// note)$",
+                "$1\n// more",
+                "let a = 1;\r\n// note\r\n// more\r\nlet b = 2;\r\n",
+            ),
+            (r"// note\r\n", "", "let a = 1;\r\nlet b = 2;\r\n"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let file = d.path().join("a.js");
+            std::fs::write(&file, "let a = 1;\r\n// note\r\nlet b = 2;\r\n").unwrap();
+            let args = json!({"search": search, "replace": replace, "regex": true}).to_string();
+            let r = SearchReplaceTool::default()
+                .execute(&args, &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "{search}");
+        }
+    }
+
+    /// A rename has to reach them too, and must not turn them into another encoding.
+    #[tokio::test]
+    async fn gbk_files_are_replaced_in_their_own_encoding_and_others_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+        std::fs::write(d.path().join("old.c"), gbk("foo(); // 计数\n")).unwrap();
+        std::fs::write(d.path().join("new.c"), "foo(); // 计数\n").unwrap();
+        std::fs::write(d.path().join("latin.unknown"), b"foo caf\xe9 \xff\n").unwrap();
+        std::fs::write(d.path().join("binary.bin"), b"foo\0\xff\n").unwrap();
+        let r = SearchReplaceTool::default()
+            .execute(r#"{"search":"foo(","replace":"求和("}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("2 replacements across 2 files"),
+            "{}",
+            r.content
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("old.c")).unwrap(),
+            gbk("求和(); // 计数\n")
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("new.c")).unwrap(),
+            "求和(); // 计数\n".as_bytes()
+        );
+        assert!(
+            r.content.contains("neither UTF-8 nor GBK text: 1 files"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("latin.unknown"), "{}", r.content);
     }
 }
