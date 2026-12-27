@@ -64,9 +64,18 @@ pub(crate) struct CreateAccountRequest {
     pub set_default: bool,
 }
 
+/// The connection as displayed by /config, without any secret values.
+#[derive(Debug, Deserialize)]
+struct ExpectedConnection {
+    provider: String,
+    base_url: Option<String>,
+    has_api_key: bool,
+}
+
 /// PATCH /provider-accounts/:id — a field left out is kept.
 #[derive(Debug, Deserialize)]
 pub(crate) struct EditAccountRequest {
+    expected_connection: Option<ExpectedConnection>,
     /// Empty clears the name.
     pub display_name: Option<String>,
     /// Empty falls back to the protocol's own endpoint.
@@ -454,6 +463,7 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
         return refusal;
     }
     let models = model_inputs(&req.models, req.set_default);
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().create_account(
         &AccountInput {
             name,
@@ -497,7 +507,47 @@ pub(crate) async fn edit_account(
         Some("") => Edit::Clear,
         Some(name) => Edit::Set(name),
     };
-    match ProviderBook::default_book().edit_account(
+    // A stale tab could otherwise put its old URL back while retaining the
+    // key that another tab saved for the new URL. Serialize daemon account
+    // changes from comparison through the book's normal transaction.
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
+    let book = ProviderBook::default_book();
+    if req.expected_connection.is_some() || req.base_url.is_some() || protocol.is_some() {
+        let current = config_response(&book.load());
+        // A missing account falls through to the book so it still answers 404;
+        // only an existing account with a different connection is a conflict.
+        if let Some(account) = current
+            .provider_accounts
+            .iter()
+            .find(|account| account.id == id)
+        {
+            let matches = match &req.expected_connection {
+                Some(expected) => {
+                    account.provider == expected.provider
+                        && account.base_url == expected.base_url
+                        && account.has_api_key == expected.has_api_key
+                }
+                // A legacy patch may echo its existing connection, but
+                // cannot move stored credentials to an unverified target.
+                None => {
+                    protocol.is_none_or(|p| p == account.provider)
+                        && req.base_url.as_deref().is_none_or(|url| {
+                            url.trim() == account.base_url.as_deref().unwrap_or_default()
+                        })
+                }
+            };
+            if !matches {
+                return coded_json_error(
+                    StatusCode::CONFLICT,
+                    "connection_changed",
+                    "The saved provider connection has changed. Reload it before editing.",
+                    false,
+                )
+                .into_response();
+            }
+        }
+    }
+    match book.edit_account(
         &id,
         &AccountEdit {
             protocol,
@@ -514,6 +564,7 @@ pub(crate) async fn edit_account(
 
 /// DELETE /provider-accounts/:id — the account and every model on it.
 pub(crate) async fn delete_account(Path(id): Path<String>) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().delete_account(&id) {
         Ok(()) => written(StatusCode::OK, serde_json::json!({})),
         Err(error) => refused(error),

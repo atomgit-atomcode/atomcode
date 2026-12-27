@@ -586,6 +586,9 @@ struct ActiveChatOperation {
     /// changes the one it was started with.
     mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
     session_id: Option<String>,
+    /// Only the original request id proves which /chat turn a page started.
+    /// The other stop aliases include the canonical session and survive rebinding.
+    request_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
     stopped: bool,
@@ -691,6 +694,7 @@ impl ActiveChatRegistry {
                 runtime: watch::channel(None).0,
                 mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
+                request_id: request_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
                 stopped: false,
@@ -771,6 +775,20 @@ impl ActiveChatRegistry {
         session: &str,
         mode: crate::approval_mode::ApprovalMode,
     ) -> Result<(), atomcode_coding::RuntimeError> {
+        self.change_running_mode(session, None, mode).await
+    }
+
+    /// Independent tabs may only switch their own ready turn. Verify both
+    /// identities while capturing that operation's handle, never resolve it
+    /// again after releasing the lock. Legacy IDE fan-out keeps its startup
+    /// and no-turn semantics when no request id is supplied.
+    async fn change_running_mode(
+        &self,
+        session: &str,
+        expected_request: Option<&str>,
+        mode: crate::approval_mode::ApprovalMode,
+    ) -> Result<(), atomcode_coding::RuntimeError> {
+        use atomcode_coding::RuntimeError;
         let (handle, chosen) = {
             let index = self.inner.read().await;
             let Some(operation) = index
@@ -779,9 +797,24 @@ impl ActiveChatRegistry {
                 .and_then(|id| index.operations.get(id))
                 .filter(|op| op.owner == ChatOwner::Turn && !op.stopped)
             else {
+                if expected_request.is_some() {
+                    return Err(RuntimeError::Unavailable);
+                }
                 return Ok(());
             };
+            if let Some(request) = expected_request {
+                if request == session
+                    || operation.session_id.as_deref() != Some(session)
+                    || operation.request_id.as_deref() != Some(request)
+                    || operation.cancellation.is_cancelled()
+                {
+                    return Err(RuntimeError::Unavailable);
+                }
+            }
             let Some(handle) = operation.runtime.borrow().clone() else {
+                if expected_request.is_some() {
+                    return Err(RuntimeError::Unavailable);
+                }
                 // Under the index lock, so `bind_runtime` cannot slip between
                 // the check and this: the turn reads it once it is bound.
                 operation.mode.send_replace(Some(mode));
@@ -7513,6 +7546,10 @@ struct McpServerStatus {
 
 #[derive(Serialize)]
 struct McpStatusResponse {
+    /// The project whose configuration and trust were read. A path that cannot
+    /// round-trip through JSON must not be used as an authorization target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<String>,
     writable: bool,
     transports: HashMap<String, &'static str>,
     user_servers: Vec<String>,
@@ -7647,6 +7684,7 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
         error: None,
     }));
     Json(McpStatusResponse {
+        working_dir: working_dir.to_str().map(str::to_owned),
         writable: state.enforce_token,
         transports,
         user_servers,
@@ -11988,6 +12026,266 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stale_provider_editor_cannot_redirect_another_tabs_saved_credentials() {
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let _home = ScopedChatHome::new();
+        let path = atomcode_config::config::Config::default_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[provider_accounts.mine]
+provider = "openai-compatible"
+base_url = "https://a.example/v1"
+api_key = "fixture-a"
+"#,
+        )
+        .unwrap();
+        let app = Router::new().route(
+            "/provider-accounts/:account",
+            axum::routing::patch(api_provider_accounts::edit_account),
+        );
+        let patch = |body: serde_json::Value| {
+            app.clone().oneshot(
+                axum::http::Request::patch("/provider-accounts/mine")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let expected = json!({
+            "provider":"openai-compatible", "base_url":"https://a.example/v1", "has_api_key":true
+        });
+        let saved = patch(json!({
+            "expected_connection":expected, "base_url":"https://b.example/v1",
+            "api_key":"fixture-b", "headers":{"x-private":"fixture-header-b"}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("https://b.example/v1") && after.contains("fixture-b"));
+        assert!(after.contains("fixture-header-b"));
+        let stale = patch(json!({
+            "expected_connection":expected, "base_url":"https://a.example/v1",
+            "headers":{"x-private":null}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
+        let refusal = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(refusal["code"], "connection_changed");
+        let unbound = patch(json!({"base_url":"https://a.example/v1"}))
+            .await
+            .unwrap();
+        assert_eq!(unbound.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        // A legacy rename still leaves the connection alone.
+        let legacy = patch(json!({"display_name":"Renamed"})).await.unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+        let config = api_config::load_config().unwrap();
+        let account = &config.provider_accounts["mine"];
+        assert_eq!(account.base_url.as_deref(), Some("https://b.example/v1"));
+        assert_eq!(account.api_key.as_deref(), Some("fixture-b"));
+    }
+
+    fn git_panel_router(state: AppState) -> Router {
+        Router::new()
+            .route("/sessions", post(create_session))
+            .route("/git/status", get(git_ops::status))
+            .route("/git/diff", get(git_ops::diff))
+            .route("/git/init", post(git_ops::init))
+            .route("/git/clone", post(git_ops::clone))
+            .route("/git/stage", post(git_ops::stage))
+            .route("/git/unstage", post(git_ops::unstage))
+            .route("/git/commit", post(git_ops::commit))
+            .route("/git/pull", post(git_ops::pull))
+            .route("/git/push", post(git_ops::push))
+            .with_state(state)
+    }
+
+    async fn git_panel_call(
+        app: &Router,
+        uri: &str,
+        body: serde_json::Value,
+        expected: StatusCode,
+    ) -> serde_json::Value {
+        use tower::ServiceExt;
+        let request = if body.is_null() {
+            axum::http::Request::get(uri).body(axum::body::Body::empty())
+        } else {
+            axum::http::Request::post(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+        }
+        .unwrap();
+        // Git is a real child process. Inhibit paused-clock auto-advance while
+        // waiting for its I/O, or the command timeout can elapse before it runs.
+        let app = app.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(app.oneshot(request))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn git_panel_rejects_unbound_operations_and_never_falls_back_from_an_unknown_session() {
+        use serde_json::json;
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let previous = home._dir.path().join("previous");
+        let current = home._dir.path().join("current");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::create_dir(&current).unwrap();
+        state.project.write().await.working_dir = current.clone();
+        let app = git_panel_router(state);
+        for (uri, body) in [
+            ("/git/status?session_id=missing-session", json!(null)),
+            ("/git/diff?path=a&kind=worktree", json!(null)),
+            ("/git/init", json!({})),
+            ("/git/init", json!({"expected_working_dir": previous})),
+            (
+                "/git/clone",
+                json!({"url": "local", "expected_working_dir": previous}),
+            ),
+            ("/git/stage", json!({"paths": ["a"]})),
+            ("/git/unstage", json!({"paths": ["a"]})),
+            ("/git/commit", json!({"message": "do not commit"})),
+            ("/git/pull", json!({})),
+            ("/git/push", json!({})),
+            (
+                "/git/push",
+                json!({"session_id": "missing-session", "expected_root": current}),
+            ),
+        ] {
+            let error = git_panel_call(&app, uri, body, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "git_target_changed", "{uri}");
+            assert_eq!(error["retryable"], false, "{uri}");
+        }
+        assert!(std::fs::read_dir(current).unwrap().next().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn git_panel_switching_projects_cannot_redirect_a_commit_or_push() {
+        use serde_json::json;
+        let home = ScopedChatHome::new();
+        let app = git_panel_router(chat_test_state(&home));
+        // The root is echoed through JSON and a query string. A newline in
+        // the path must not turn the first line into a different repository.
+        let a = home._dir.path().join(if cfg!(unix) {
+            "a\n & + one"
+        } else {
+            "a & + one"
+        });
+        let b = home._dir.path().join("b");
+        for dir in [&a, &b] {
+            std::fs::create_dir(dir).unwrap();
+            let result = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status();
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                result => assert!(result.unwrap().success()),
+            }
+            std::fs::write(dir.join("shared.txt"), "local edit").unwrap();
+        }
+        let session = git_panel_call(
+            &app,
+            "/sessions",
+            json!({"working_dir": a}),
+            StatusCode::CREATED,
+        )
+        .await;
+        let panel_a = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        let session_id = session["id"].as_str().unwrap();
+        assert_eq!(panel_a["repo"], true);
+        git_panel_call(
+            &app,
+            "/sessions",
+            json!({"working_dir": b}),
+            StatusCode::CREATED,
+        )
+        .await;
+        let panel_b = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        assert_ne!(panel_a["root"], panel_b["root"]);
+        git_panel_call(
+            &app,
+            "/git/stage",
+            json!({"expected_root":panel_b["root"],"paths":["shared.txt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        let before = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        assert_eq!(before["changes"][0]["staged"], true);
+        assert_eq!(before["has_commits"], false);
+
+        for (uri, body) in [
+            (
+                "/git/commit",
+                json!({"expected_root":panel_a["root"],"message":"wrong repository"}),
+            ),
+            ("/git/push", json!({"expected_root":panel_a["root"]})),
+            (
+                "/git/unstage",
+                json!({"expected_root":panel_a["root"],"paths":["shared.txt"]}),
+            ),
+            (
+                "/git/commit",
+                json!({"session_id":session_id,"expected_root":panel_b["root"],"message":"wrong session"}),
+            ),
+        ] {
+            let error = git_panel_call(&app, uri, body, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "git_target_changed");
+        }
+
+        // A scoped tab can still read and stage in A, even after B became current.
+        let scoped = format!("/git/status?session_id={session_id}");
+        assert_eq!(
+            git_panel_call(&app, &scoped, json!(null), StatusCode::OK).await,
+            panel_a
+        );
+        git_panel_call(
+            &app,
+            "/git/stage",
+            json!({"session_id":session_id,"expected_root":panel_a["root"],"paths":["shared.txt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        let after = git_panel_call(&app, &scoped, json!(null), StatusCode::OK).await;
+        assert_eq!(after["changes"][0]["staged"], true);
+        let mut diff = reqwest::Url::parse("http://localhost/git/diff").unwrap();
+        diff.query_pairs_mut()
+            .append_pair("session_id", session_id)
+            .append_pair("expected_root", panel_a["root"].as_str().unwrap())
+            .append_pair("kind", "staged")
+            .append_pair("path", "shared.txt");
+        let uri = format!("/git/diff?{}", diff.query().unwrap());
+        let staged = git_panel_call(&app, &uri, json!(null), StatusCode::OK).await;
+        assert!(staged["patch"].as_str().unwrap().contains("+local edit"));
+        assert_eq!(
+            git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await,
+            before
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn git_branch_endpoint_reads_display_metadata_without_changing_the_project() {
         use axum::response::IntoResponse;
@@ -12731,6 +13029,114 @@ mod tests {
 
         assert!(result.is_err());
         assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn mcp_trust_follows_the_displayed_project_and_reports_reload_separately() {
+        use atomcode_capabilities::mcp::trust::is_project_trusted;
+        use atomcode_coding::{
+            CodingRuntimeHandle, DriverCommand, RuntimePhase, RuntimeStatus, RuntimeUnavailable,
+        };
+        use tower::ServiceExt;
+
+        // No runtime handle: a reload of the terminal's project will fail. A
+        // reload attempted for a different project would fail this test too.
+        struct Terminal;
+        impl live_hub::LiveRuntimeControl for Terminal {
+            fn status(&self) -> RuntimeStatus {
+                RuntimeStatus {
+                    generation: 1,
+                    phase: RuntimePhase::Ready,
+                }
+            }
+            fn dispatch(&self, _: DriverCommand) -> Result<(), RuntimeUnavailable> {
+                panic!("trust should not dispatch a command")
+            }
+            fn handle(&self) -> Option<CodingRuntimeHandle> {
+                None
+            }
+        }
+
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        let a = home._dir.path().join("terminal");
+        let b = home._dir.path().join("web");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(
+            b.join(".mcp.json"),
+            r#"{"mcpServers":{"web-only":{"command":"/bin/true"}}}"#,
+        )
+        .unwrap();
+        let terminal = native_live::register_embedded_runtime(
+            "terminal-session".into(),
+            a.clone(),
+            "test".into(),
+            "test".into(),
+            atomcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            Arc::new(Terminal),
+        )
+        .unwrap();
+        state.project.write().await.working_dir = b.clone();
+        let Json(status) = mcp_status(State(state.clone())).await;
+        assert_eq!(status.working_dir.as_deref(), b.to_str());
+        assert_eq!(status.blocked, ["web-only"]);
+
+        let app = Router::new()
+            .route("/live/mcp/trust", post(live_api::live_mcp_trust))
+            .with_state(state.clone());
+        let trust = |body: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::post("/live/mcp/trust");
+                let request = match body {
+                    Some(body) => request
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(body.to_string())),
+                    None => request.body(axum::body::Body::empty()),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+        let shown = serde_json::json!({"working_dir": status.working_dir});
+        let dirs = atomcode_coding::config::product_dirs_from_env();
+        state.project.write().await.working_dir = a.clone();
+        for missing in [None, Some(serde_json::json!({}))] {
+            let (code, result) = trust(missing).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert_eq!(result["code"], "mcp_project_required");
+            assert!(!is_project_trusted(&a, dirs.user()));
+            assert!(!is_project_trusted(&b, dirs.user()));
+        }
+        let (code, result) = trust(Some(shown.clone())).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(result["code"], "mcp_project_changed");
+        assert!(!is_project_trusted(&a, dirs.user()));
+        assert!(!is_project_trusted(&b, dirs.user()));
+        state.project.write().await.working_dir = b.clone();
+        let (code, result) = trust(Some(shown)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result, serde_json::json!({"ok":true,"trusted":true}));
+        assert!(is_project_trusted(&b, dirs.user()));
+        assert!(!is_project_trusted(&a, dirs.user()));
+        assert!(mcp_status(State(state.clone())).await.0.blocked.is_empty());
+
+        state.project.write().await.working_dir = a.clone();
+        let (code, result) = trust(Some(serde_json::json!({"working_dir":a}))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result, serde_json::json!({"ok":false,"trusted":true}));
+        assert!(is_project_trusted(&a, dirs.user()));
+        native_live::unregister_embedded_runtime(&terminal).unwrap();
     }
 
     /// With no live session nothing is connected, and `/mcp/status` says so: the
@@ -14643,6 +15049,178 @@ done
         });
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{address}"), task)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn independent_mode_only_switches_the_exact_running_chat_and_never_the_terminal() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build, Plan};
+        use tower::ServiceExt;
+
+        let home = ScopedChatHome::new();
+        let _mode_guard = live_api::ScopedApprovalModeForTest::new();
+        let state = chat_test_state(&home);
+        let mut config = Config::with_default_provider("main");
+        config.providers.insert(
+            "main".into(),
+            test_provider("test", "http://127.0.0.1:1/v1".into()),
+        );
+        config.save(&Config::default_path()).unwrap();
+        let start = || async {
+            let mut cfg = live_api::chat_runtime_config(
+                &config,
+                "main",
+                home._dir.path(),
+                state.telemetry.clone(),
+            );
+            cfg.mcp = false;
+            kernel_runtime::start_native_runtime(cfg).await.unwrap().0
+        };
+        let terminal = start().await;
+        let chat = start().await;
+        let terminal_id = terminal.handle.live_view().unwrap().session_id;
+        let chat_id = chat.handle.live_view().unwrap().session_id;
+        let binding = native_live::register_embedded_runtime(
+            terminal_id.clone(),
+            home._dir.path().to_path_buf(),
+            "main".into(),
+            "test".into(),
+            atomcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            Arc::new(terminal.handle.clone()),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/approval_mode",
+                get(live_api::approval_mode_get).post(live_api::approval_mode_set),
+            )
+            .route("/live/mode", post(live_api::live_mode))
+            .with_state(state.clone());
+        let call = |path: &'static str, data: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let request = match data {
+                    None => axum::http::Request::get(path).body(axum::body::Body::empty()),
+                    Some(data) => axum::http::Request::post(path)
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(data.to_string())),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        for session in [None, Some(&terminal_id), Some(&chat_id)] {
+            let receipt = call(
+                "/approval_mode",
+                Some(serde_json::json!({
+                    "independent":true, "session_id":session, "mode":"bypass", "persist":false
+                })),
+            )
+            .await;
+            assert_eq!(receipt["applied_to"], "next_chat", "{receipt}");
+            assert_eq!(receipt["mode"], "bypass");
+            assert_eq!(terminal.handle.mode().await.unwrap(), Build);
+            assert_eq!(chat.handle.mode().await.unwrap(), Build);
+            assert_eq!(live_current_approval_mode(), Build);
+        }
+        let admission = state
+            .active_chats
+            .admit(Some(&chat_id), Some("new-request"))
+            .await
+            .unwrap();
+        let change = |session: &str, request: Option<&str>| {
+            call(
+                "/live/mode",
+                Some(serde_json::json!({
+                    "independent":true, "running":true, "session_id":session, "request_id":request,
+                    "previous_mode":"build", "mode":"bypass"
+                })),
+            )
+        };
+        // An unbound handle cannot acknowledge a live change.
+        assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+        assert!(state
+            .active_chats
+            .mode_changes(&admission.operation_id)
+            .await
+            .borrow()
+            .is_none());
+        assert!(
+            state
+                .active_chats
+                .bind_runtime(&admission.operation_id, &chat_id, chat.handle.clone())
+                .await
+        );
+        for (session, request) in [
+            (&chat_id, None),
+            (&chat_id, Some("old-request")),
+            (&terminal_id, Some("new-request")),
+            (&chat_id, Some(chat_id.as_str())),
+        ] {
+            let receipt = change(session, request).await;
+            assert_eq!(receipt["ok"], false, "{receipt}");
+            assert_eq!(receipt["running_unchanged"][0], *session);
+            assert_eq!(receipt["mode"], "build");
+        }
+        let fan_out = call(
+            "/approval_mode",
+            Some(serde_json::json!({
+                "independent":true, "running_sessions":[chat_id], "mode":"bypass"
+            })),
+        )
+        .await;
+        assert_eq!(fan_out["ok"], true);
+        assert_eq!(fan_out["applied_to"], "next_chat");
+        assert_eq!(chat.handle.mode().await.unwrap(), Build);
+        let receipt = change(&chat_id, Some("new-request")).await;
+        assert_eq!(receipt["applied_to"], "running_chat", "{receipt}");
+        assert_eq!(chat.handle.mode().await.unwrap(), Auto);
+        assert_eq!(terminal.handle.mode().await.unwrap(), Build);
+        assert_eq!(live_current_approval_mode(), Build);
+        state.active_chats.complete(&admission.operation_id).await;
+        assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+
+        // Neither a late request from the previous turn nor a legacy caller
+        // reusing its session id as a stop alias proves ownership of this turn.
+        for request in ["replacement", chat_id.as_str()] {
+            let replacement = state
+                .active_chats
+                .admit(Some(&chat_id), Some(request))
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .active_chats
+                    .bind_runtime(&replacement.operation_id, &chat_id, chat.handle.clone())
+                    .await
+            );
+            assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+            assert_eq!(change(&chat_id, Some(&chat_id)).await["ok"], false);
+            state.active_chats.complete(&replacement.operation_id).await;
+        }
+
+        let synced = call(
+            "/approval_mode",
+            Some(serde_json::json!({
+                "session_id":terminal_id, "mode":"plan"
+            })),
+        )
+        .await;
+        assert_eq!(synced["applied_to"], "live", "{synced}");
+        assert_eq!(terminal.handle.mode().await.unwrap(), Plan);
+        assert_eq!(chat.handle.mode().await.unwrap(), Auto);
+        assert_eq!(
+            call("/approval_mode?independent=true", None).await["mode"],
+            "build"
+        );
+        native_live::unregister_embedded_runtime(&binding).unwrap();
+        terminal.handle.shutdown().await.unwrap();
+        chat.handle.shutdown().await.unwrap();
     }
 
     /// Runs a turn of three removals, switching its mode when it first asks (and,

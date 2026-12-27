@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { getMcpSession, getMcpStatus, postLiveMcpTrust, setMcpSession, type McpStatusInfo } from './api';
+import { ApiCallError, getMcpSession, getMcpStatus, postLiveMcpTrust, setMcpSession, type McpStatusInfo } from './api';
+import { useT } from './settings';
 
 const CONNECTING_POLL_MS = 1500;
 /** ~30s: a server that never settles must not be polled forever. */
@@ -11,6 +12,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
  *  page shows and changes the rest. `open` re-reads it, because servers connect
  *  after the first answer. */
 export function useMcp(sessionId: string | null, open: boolean) {
+  const t = useT();
   const [status, setStatus] = useState<McpStatusInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -26,7 +28,7 @@ export function useMcp(sessionId: string | null, open: boolean) {
   currentSession.current = sessionId;
 
   const [trusting, setTrusting] = useState(false);
-  const [trustError, setTrustError] = useState('');
+  const [trustNotice, setTrustNotice] = useState<{ tone: 'warning' | 'error'; text: string } | null>(null);
 
   function read() {
     if (reading.current) { queued.current = true; return; }
@@ -51,7 +53,7 @@ export function useMcp(sessionId: string | null, open: boolean) {
     read();
   }
 
-  useEffect(refresh, [open]);
+  useEffect(refresh, [open, sessionId]);
   useEffect(() => {
     if (!(status?.servers ?? []).some(server => server.status === 'connecting')) {
       polls.current = 0;
@@ -67,6 +69,7 @@ export function useMcp(sessionId: string | null, open: boolean) {
     const mine = ++revision.current;
     setSession(null);
     setSwitchError('');
+    setTrustNotice(null);
     if (sessionId) getMcpSession(sessionId).then(({ paused }) => {
       if (!cancelled && mine === revision.current) setSession({ session: sessionId, paused });
     }).catch(() => {});
@@ -103,14 +106,29 @@ export function useMcp(sessionId: string | null, open: boolean) {
 
   async function trust() {
     if (trusting) return;
+    const project = status?.working_dir;
+    if (!project) {
+      setTrustNotice({ tone: 'warning', text: t('mcp.projectUnknown') });
+      return;
+    }
+    if (!status?.writable || loading || failed) return;
     setTrusting(true);
-    setTrustError('');
+    setTrustNotice(null);
     try {
-      const result = await postLiveMcpTrust();
-      if (result.ok) refresh();
-      else setTrustError(result.error ?? 'Trust failed');
+      const result = await postLiveMcpTrust(project);
+      if (result.trusted || result.ok) {
+        if (!result.ok) setTrustNotice({ tone: 'warning', text: t('mcp.trustReloadFailed', { project }) });
+        refresh();
+      } else {
+        setTrustNotice({ tone: 'error', text: result.error || t('mcp.trustFailed', { project }) });
+      }
     } catch (error) {
-      setTrustError(message(error));
+      if (error instanceof ApiCallError && error.status === 409) {
+        setTrustNotice({ tone: 'warning', text: t('mcp.projectChanged', { project }) });
+        refresh();
+      } else {
+        setTrustNotice({ tone: 'error', text: message(error) });
+      }
     } finally {
       setTrusting(false);
     }
@@ -119,7 +137,7 @@ export function useMcp(sessionId: string | null, open: boolean) {
   return {
     status, loading, failed, refresh,
     session: session?.session === sessionId ? session : null, switching, switchError, toggleSession,
-    trusting, trustError, trust,
+    trusting, trustNotice, dismissTrustNotice: () => setTrustNotice(null), trust,
   };
 }
 

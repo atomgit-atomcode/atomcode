@@ -2,6 +2,8 @@
 // types, and deciding what still blocks a form. No DOM, no fetch — so each
 // rule is judged by a test rather than by clicking through the page.
 
+import { headerBody, type HeaderRow } from './providerHeaders.ts';
+
 /** Parse a token count as a person writes it: `128000`, `128K`, `1M`, `1.5m`.
  * `undefined` for empty input; `null` for something that is not a positive
  * whole number of tokens. */
@@ -45,14 +47,19 @@ export function validAccountId(id: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id);
 }
 
-/** Whether a base URL is something a request can be sent to. */
-export function validBaseUrl(raw: string): boolean {
+/** Only a usable HTTP(S) endpoint can own credentials. */
+export function providerOrigin(raw: string): string | null {
   try {
     const url = new URL(raw.trim());
-    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password
+      ? url.origin : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function validBaseUrl(raw: string): boolean {
+  return providerOrigin(raw) !== null;
 }
 
 /** Convert only a catalogued pair, preserving its plan/region. Custom URLs
@@ -153,7 +160,9 @@ export function updateModelDraft(row: ModelDraft, patch: Partial<ModelDraft>): M
 
 /** The add form, in either mode. */
 export interface ProviderDraft {
-  headers?: import("./providerHeaders").HeaderRow[];
+  /** The target at which the key and header values were entered. */
+  credentialTarget?: string;
+  headers?: HeaderRow[];
   mode: 'preset' | 'custom';
   /** Preset id (preset mode) or protocol id (custom mode). */
   provider: string;
@@ -163,6 +172,27 @@ export interface ProviderDraft {
   baseUrl: string;
   apiKey: string;
   models: ModelDraft[];
+}
+
+/** Rebind before rendering or building requests, including when the effective
+ * URL comes from a preset. Any header can contain a secret. */
+export function providerConnection(typed: ProviderDraft, endpoint: string, type: string) {
+  const origin = providerOrigin(endpoint);
+  const target = JSON.stringify([typed.mode, typed.provider, origin, type === 'ollama']);
+  const keep = typed.credentialTarget === target;
+  const draft = {
+    ...typed,
+    credentialTarget: target,
+    apiKey: keep && type !== 'ollama' ? typed.apiKey : '',
+    headers: keep ? typed.headers : undefined,
+  };
+  const request = {
+    type,
+    base_url: endpoint,
+    api_key: origin ? draft.apiKey.trim() || undefined : undefined,
+    headers: headerBody(origin ? draft.headers ?? [] : []),
+  };
+  return { draft, request };
 }
 
 /** Why the form cannot be submitted yet — the first reason only, so the page

@@ -1265,6 +1265,25 @@ pub async fn reload_capabilities() -> Result<atomcode_coding::SessionChanged, Hu
     hub().reload_capabilities().await
 }
 
+/// Only runtimes serving this project's /mcp/status need to reconnect.
+/// A project without a live connection reads trust on its next prepare.
+pub(crate) async fn reload_trusted_project(project: &Path) -> Result<(), HubError> {
+    let mut failure = None;
+    for hub in hubs().distinct() {
+        match hub.binding() {
+            Ok(binding) if binding.working_dir == project => {
+                if let Err(error) = hub.reload_capabilities_for(Some(&binding)).await {
+                    failure = Some(error);
+                }
+            }
+            Ok(_) => {}
+            Err(HubError::Unbound) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// "Always allow" an MCP tool through the live runtime — see
 /// [`atomcode_coding::CodingRuntimeHandle::approve_mcp_tool`].
 pub async fn approve_mcp_tool(

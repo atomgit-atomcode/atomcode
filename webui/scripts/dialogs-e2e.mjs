@@ -13,7 +13,8 @@ try {
   await page.addInitScript(() => { localStorage.setItem('atomcode.lang', 'en'); localStorage.setItem('atomcode.onboarding.done', '1'); });
   const posts = []; let refuse = false, move = { success: false, message: 'Held by the test', current_dir: '/work/shop-web' };
   const change = (path, status, flags) => ({ path, status, staged: false, unstaged: false, untracked: false, conflicted: false, ...flags });
-  const git = { repo: true, root: '/work/shop-web', branch: 'main', upstream: '', ahead: 0, behind: 0, has_commits: true, remotes: [],
+  const target = { session_id: 's1', expected_root: '/work/shop-web' };
+  const git = { repo: true, working_dir: '/work/shop-web', root: '/work/shop-web', branch: 'main', upstream: '', ahead: 0, behind: 0, has_commits: true, remotes: [],
     changes: [change('a.ts', ' M', { unstaged: true }), change('b.ts', '??', { unstaged: true, untracked: true })] };
   await page.route('**/fs/list*', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
@@ -22,9 +23,15 @@ try {
   await page.route('**/cd', route => { posts.push(['cd', route.request().postDataJSON().path]); return route.fulfill({ json: move }); });
   await page.route('**/git/**', route => {
     const name = new URL(route.request().url()).pathname;
-    if (name === '/git/status') return route.fulfill({ json: git });
+    if (name === '/git/status') {
+      assert.equal(new URL(route.request().url()).searchParams.get('session_id'), 's1');
+      return route.fulfill({ json: git });
+    }
     if (name === '/git/credentials') return route.fulfill({ status: 502, contentType: 'text/html', body: '<html>proxy</html>' });
     posts.push([name, route.request().postDataJSON()]);
+    if (route.request().postDataJSON().expected_root !== git.root) {
+      return route.fulfill({ status: 409, json: { code: 'git_target_changed', error: 'wrong target' } });
+    }
     if (name === '/git/stage') git.changes = git.changes.map(c => ({ ...c, staged: true, unstaged: false }));
     if (refuse) return route.fulfill({ status: 409, json: { error: 'hook said no' } });
     if (name === '/git/commit') git.changes = [];
@@ -78,7 +85,7 @@ try {
   refuse = false; posts.pop();
   await commit.click();
   await scm.getByText('Committed').waitFor();
-  assert.deepEqual(posts, [['/git/stage', { paths: ['a.ts', 'b.ts'] }], ['/git/commit', { message: 'First' }]]);
+  assert.deepEqual(posts, [['/git/stage', { paths: ['a.ts', 'b.ts'], ...target }], ['/git/commit', { message: 'First', ...target }]]);
   posts.length = 0;
 
   // Unstaging a rename puts both names back, or the old one stays deleted.
@@ -86,7 +93,19 @@ try {
   await scm.getByRole('button', { name: 'Refresh' }).click();
   await scm.getByRole('button', { name: 'Unstage', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.scm-row-action')?.disabled);
-  assert.deepEqual(posts.splice(0), [['/git/unstage', { paths: ['old.ts', 'new.ts'] }]]);
+  assert.deepEqual(posts.splice(0), [['/git/unstage', { paths: ['old.ts', 'new.ts'], ...target }]]);
+
+  // A stale panel may never retry Commit against a different checkout.
+  const message = scm.getByRole('textbox', { name: 'Commit message' });
+  await message.fill('For shop-web only');
+  git.root = git.working_dir = '/work/gateway';
+  git.changes = [change('gateway.ts', 'A ', { staged: true })];
+  await commit.click();
+  await scm.getByRole('alert').filter({ hasText: 'Check the directory before continuing' }).waitFor();
+  await scm.getByText('gateway.ts').waitFor();
+  assert.equal(await scm.locator('.modal-sub').textContent(), '/work/gateway');
+  assert.equal(await message.inputValue(), '', 'the old draft cannot be committed to the new repository');
+  assert.deepEqual(posts.splice(0), [['/git/commit', { message: 'For shop-web only', ...target }]]);
 
   // Two accounts on one host are two rows, and only the chosen one is removed.
   const accounts = ['jo', 'ci'].map(username => ({ scheme: 'https', host: 'git.example', username }));
@@ -111,7 +130,14 @@ try {
   // A clone that ends after its dialog was closed does not move the page.
   let cloned;
   git.repo = false;
-  await page.route('**/git/clone', async route => { await new Promise(resolve => { cloned = resolve; }); return route.fulfill({ json: { root: '/work/copy', output: '' } }); });
+  git.root = null;
+  await page.route('**/git/clone', async route => {
+    assert.deepEqual(route.request().postDataJSON(), {
+      url: 'https://git.example/copy.git', session_id: 's1', expected_working_dir: '/work/gateway',
+    });
+    await new Promise(resolve => { cloned = resolve; });
+    return route.fulfill({ json: { root: '/work/copy', output: '' } });
+  });
   await scm.getByRole('button', { name: 'Close' }).click();
   await openScm();
   await scm.getByRole('textbox', { name: 'Repository URL' }).fill('https://git.example/copy.git');

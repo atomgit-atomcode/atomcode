@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
+  ApiCallError,
   gitStatus,
   gitInit,
   gitStage,
@@ -39,12 +40,17 @@ function errText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function targetChanged(error: unknown): boolean {
+  return error instanceof ApiCallError && error.status === 409 && error.code === 'git_target_changed';
+}
+
 interface SourceControlProps {
+  sessionId?: string;
   onClose: () => void;
   onPick: (path: string, sessionId?: string) => void;
 }
 
-export function SourceControl({ onClose, onPick }: SourceControlProps) {
+export function SourceControl({ sessionId, onClose, onPick }: SourceControlProps) {
   const t = useT();
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,6 +79,9 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   const [diffError, setDiffError] = useState<string | null>(null);
   const diffRequest = useRef(0);
   const closed = useRef(false);
+  // Bind every action (including inline diffs) to the status the person saw.
+  const repo = { session_id: sessionId, expected_root: status?.root ?? '' };
+  const directory = { session_id: sessionId, expected_working_dir: status?.working_dir ?? '' };
 
   function clearDiff() {
     setDiffKey(null);
@@ -85,9 +94,23 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     diffRequest.current += 1;
     clearDiff();
     try {
-      setStatus(await gitStatus());
+      const next = await gitStatus(sessionId);
+      if (closed.current) return;
+      const supported = !!next.working_dir && (!next.repo || !!next.root);
+      const moved = status && (status.root || status.working_dir) !== (next.root || next.working_dir);
+      if (moved || !supported) {
+        setMessage('');
+        setCloneUrl('');
+        setCloneDir('');
+        setError(t('scm.targetChanged'));
+      }
+      setStatus(next);
     } catch (failure) {
-      setError(errText(failure));
+      if (closed.current) return;
+      setStatus(null);
+      setError(targetChanged(failure) ? t('scm.targetChanged') : errText(failure));
+    } finally {
+      if (!closed.current) setLoading(false);
     }
   }
 
@@ -102,16 +125,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
 
   useEffect(() => {
     let live = true;
-    gitStatus()
-      .then((next) => {
-        if (live) setStatus(next);
-      })
-      .catch((failure) => {
-        if (live) setError(errText(failure));
-      })
-      .finally(() => {
-        if (live) setLoading(false);
-      });
+    void reload();
     listGitCredentials()
       .then((next) => {
         if (live) setCredentials(next);
@@ -130,6 +144,8 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   async function run(label: string, action: () => Promise<{ output?: string }>) {
     if (busy) return false;
     setBusy(label);
+    diffRequest.current += 1;
+    clearDiff();
     setError(null);
     setNotice(null);
     setOutput('');
@@ -140,7 +156,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       await reloadCredentials();
       return true;
     } catch (failure) {
-      setError(errText(failure));
+      setError(targetChanged(failure) ? t('scm.targetChanged') : errText(failure));
       // A failed command may still have changed the repository (a conflict, a
       // half-completed pull), so never leave the panel showing stale status.
       await reload();
@@ -163,10 +179,21 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     setDiffError(null);
     setDiffLoading(true);
     try {
-      const result = await gitDiff(path, kind);
+      const result = await gitDiff(path, kind, repo);
       if (diffRequest.current === request) setDiff(result);
     } catch (failure) {
-      if (diffRequest.current === request) setDiffError(errText(failure));
+      if (diffRequest.current !== request) return;
+      if (targetChanged(failure)) {
+        setError(t('scm.targetChanged'));
+        setBusy(t('scm.refresh'));
+        try {
+          await reload();
+        } finally {
+          setBusy('');
+        }
+      } else {
+        setDiffError(errText(failure));
+      }
     } finally {
       if (diffRequest.current === request) setDiffLoading(false);
     }
@@ -190,7 +217,9 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   const unstaged = changes.filter((change) => change.unstaged);
   const hasRepo = status?.repo === true;
   const hasRemotes = (status?.remotes.length ?? 0) > 0;
+  const targetReady = !!status?.working_dir && (!status?.repo || !!status.root);
   const disabled = busy !== '';
+  const actionsDisabled = disabled || !targetReady;
 
   async function handleCommit() {
     const text = message.trim();
@@ -198,7 +227,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       setError(t('scm.commitEmpty'));
       return;
     }
-    const ok = await run(t('scm.commit'), () => gitCommit(text));
+    const ok = await run(t('scm.commit'), () => gitCommit(text, repo));
     if (ok) {
       setMessage('');
       setNotice(t('scm.commitDone'));
@@ -206,7 +235,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
   }
 
   async function handleInit() {
-    const ok = await run(t('scm.init'), () => gitInit());
+    const ok = await run(t('scm.init'), () => gitInit(directory));
     if (ok) setNotice(t('scm.initDone'));
   }
 
@@ -222,7 +251,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
     setNotice(null);
     setOutput('');
     try {
-      const cloned = await gitClone(url, cloneDir.trim() || undefined);
+      const cloned = await gitClone(url, cloneDir.trim() || undefined, directory);
       // Closed meanwhile: say where it is, and leave the person where they are.
       if (closed.current) {
         showToast(t('scm.clonedTo', { root: cloned.root }), 'success');
@@ -245,7 +274,8 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
       onPick(opened.current_dir || cloned.root, opened.session_id);
       onClose();
     } catch (failure) {
-      setError(errText(failure));
+      setError(targetChanged(failure) ? t('scm.targetChanged') : errText(failure));
+      if (targetChanged(failure)) await reload();
     } finally {
       setBusy('');
     }
@@ -311,6 +341,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
             class="scm-row-path scm-diff-trigger"
             title={path}
             aria-expanded={expanded}
+            disabled={actionsDisabled}
             onClick={() => void toggleDiff(path, kind)}
           >
             {path}
@@ -320,12 +351,12 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
             <button
               type="button"
               class="btn scm-row-action"
-              disabled={disabled}
+              disabled={actionsDisabled}
               onClick={() =>
                 void run(
                   kind === 'staged' ? t('scm.unstage') : t('scm.stage'),
                   // A staged rename is two entries: the old name leaves with the new one.
-                  () => (kind === 'staged' ? gitUnstage(orig ? [orig, path] : [path]) : gitStage([path])),
+                  () => (kind === 'staged' ? gitUnstage(orig ? [orig, path] : [path], repo) : gitStage([path], repo)),
                 )
               }
             >
@@ -346,7 +377,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
 
   function gitButton(label: string, action: () => Promise<{ output?: string }>, off: boolean) {
     return (
-      <button type="button" class="btn" disabled={disabled || off} onClick={() => void run(label, action)}>
+      <button type="button" class="btn" disabled={actionsDisabled || off} onClick={() => void run(label, action)}>
         {busy === label ? t('scm.working') : label}
       </button>
     );
@@ -360,7 +391,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
         <div class="modal-header">
           <BranchIcon />
           <h3 id="scm-title">{t('scm.title')}</h3>
-          {hasRepo && status?.root && <span class="modal-sub" title={status.root}>{status.root}</span>}
+          {status && <span class="modal-sub" title={status.root || status.working_dir}>{status.root || status.working_dir}</span>}
           <button type="button" class="ghost-btn modal-close" onClick={onClose} aria-label={t('scm.close')}>
             <CloseIcon size={16} />
           </button>
@@ -373,8 +404,8 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               {status.upstream || t('scm.noUpstream')}
               {status.upstream && ` ↑${status.ahead} ↓${status.behind}`}
             </span>
-            {gitButton(t('scm.pull'), () => gitPull(), noRemoteBranch)}
-            {gitButton(t('scm.push'), () => gitPush(), noRemoteBranch)}
+            {gitButton(t('scm.pull'), () => gitPull(repo), noRemoteBranch)}
+            {gitButton(t('scm.push'), () => gitPush(repo), noRemoteBranch)}
             <button
               type="button"
               class="ghost-btn"
@@ -408,7 +439,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               </section>
               <section class="scm-choice">
                 <span>{t('scm.startHere')}</span>
-                <button type="button" class="btn" disabled={disabled} onClick={() => void handleInit()}>
+                <button type="button" class="btn" disabled={actionsDisabled} onClick={() => void handleInit()}>
                   {busy === t('scm.init') ? t('scm.working') : t('scm.init')}
                 </button>
               </section>
@@ -440,7 +471,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
                   </label>
                 </div>
                 <div class="scm-actions scm-actions-end">
-                  <button type="button" class="btn btn-primary" disabled={disabled || !cloneUrl.trim()} onClick={() => void handleClone()}>
+                  <button type="button" class="btn btn-primary" disabled={actionsDisabled || !cloneUrl.trim()} onClick={() => void handleClone()}>
                     {busy === t('scm.clone') ? t('scm.working') : t('scm.clone')}
                   </button>
                 </div>
@@ -470,7 +501,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
               <section class="scm-section">
                 <h4>
                   {t('scm.changes')} <small>{unstaged.length}</small>
-                  {unstaged.length > 1 && gitButton(t('scm.stageAll'), () => gitStage(unstaged.map((change) => change.path)), false)}
+                  {unstaged.length > 1 && gitButton(t('scm.stageAll'), () => gitStage(unstaged.map((change) => change.path), repo), false)}
                 </h4>
                 {unstaged.length === 0 && <p class="scm-note">{t('scm.noChanges')}</p>}
                 {unstaged.map((change) =>
@@ -594,7 +625,7 @@ export function SourceControl({ onClose, onPick }: SourceControlProps) {
             <button
               type="button"
               class="btn btn-primary"
-              disabled={disabled || !message.trim() || staged.length === 0 || conflicts.length > 0}
+              disabled={actionsDisabled || !message.trim() || staged.length === 0 || conflicts.length > 0}
               onClick={() => void handleCommit()}
             >
               {busy === t('scm.commit') ? t('scm.working') : t('scm.commit')}

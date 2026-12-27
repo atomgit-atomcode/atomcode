@@ -76,7 +76,7 @@ pub(crate) struct WorkspaceQuery {
     #[serde(default)]
     path: String,
 }
-async fn workspace(state: &AppState, id: &str) -> Result<(String, PathBuf), String> {
+pub(crate) async fn workspace(state: &AppState, id: &str) -> Result<(String, PathBuf), String> {
     if id.is_empty() {
         return Err("Select a session first".into());
     }

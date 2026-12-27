@@ -3376,6 +3376,9 @@ pub(crate) struct LiveModeReq {
     pub session_id: Option<String>,
     #[serde(default)]
     pub independent: bool,
+    /// Browser-generated id of this page's in-flight /chat request.
+    #[serde(default)]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub current_model: Option<atomcode_config::mode_models::ModeSelection>,
     #[serde(default)]
@@ -3395,7 +3398,18 @@ pub(crate) struct LiveModeReq {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ModeApplication {
+    NextChat,
+    RunningChat,
+    Live,
+    Unchanged,
+}
+
+#[derive(serde::Serialize)]
 pub(crate) struct ApprovalModeResp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_to: Option<ModeApplication>,
     pub ok: bool,
     pub mode: ApprovalMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3411,27 +3425,61 @@ pub(crate) struct ApprovalModeResp {
     pub running_unchanged: Vec<String>,
 }
 
+impl ApprovalModeResp {
+    fn current(mode: ApprovalMode) -> Self {
+        Self {
+            ok: true,
+            mode,
+            applied_to: None,
+            error: None,
+            selection: None,
+            warning: None,
+            running_unchanged: Vec::new(),
+        }
+    }
+
+    fn rejected(mode: ApprovalMode, error: String) -> Self {
+        Self {
+            ok: false,
+            error: Some(error),
+            applied_to: Some(ModeApplication::Unchanged),
+            ..Self::current(mode)
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct ApprovalModeQuery {
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    independent: bool,
 }
 
 pub(crate) async fn approval_mode_get(
     axum::extract::Query(query): axum::extract::Query<ApprovalModeQuery>,
 ) -> impl IntoResponse {
+    if query.independent {
+        // Each /chat supplies its own mode. Never seed an independent page
+        // from another session's live (possibly temporary Auto) mode.
+        return Json(match crate::api_config::load_config() {
+            Ok(config) => ApprovalModeResp::current(
+                config
+                    .permissions
+                    .default_mode
+                    .map(Into::into)
+                    .unwrap_or_default(),
+            ),
+            Err(error) => ApprovalModeResp::rejected(ApprovalMode::Build, error),
+        });
+    }
     let mode = match mode_scope(query.session_id) {
         Some(session) => crate::native_live::current_mode_of(&session),
         None => crate::native_live::current_mode(),
     };
-    Json(ApprovalModeResp {
-        ok: true,
-        mode: mode.unwrap_or_else(live_current_approval_mode),
-        error: None,
-        selection: None,
-        warning: None,
-        running_unchanged: Vec::new(),
-    })
+    Json(ApprovalModeResp::current(
+        mode.unwrap_or_else(live_current_approval_mode),
+    ))
 }
 
 /// The session a mode request is scoped to, or `None` for the live view's.
@@ -3514,100 +3562,127 @@ async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     live_set_mode(mode);
     Ok(())
 }
+fn independent_model_selection(
+    req: &LiveModeReq,
+) -> Result<Option<atomcode_config::mode_models::ModeSelection>, String> {
+    use atomcode_config::mode_models::{resolve_driver_selection, ModeSelection};
+    if req.previous_mode == Some(req.mode) {
+        return Ok(None);
+    }
+    let config = crate::api_config::load_config()?;
+    let current = req.current_model.clone().or_else(|| {
+        config
+            .effective_model_selection()
+            .map(|model| ModeSelection {
+                model,
+                reasoning_effort: None,
+            })
+    });
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let mode = match req.mode {
+        ApprovalMode::Plan => "plan",
+        ApprovalMode::Build => "build",
+        _ => "other",
+    };
+    let selection = resolve_driver_selection(
+        &config,
+        mode,
+        req.previous_mode == Some(ApprovalMode::Plan),
+        &current,
+        req.return_model.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    if selection.is_some() && req.running {
+        return Err("Stop the current task before changing a mode-bound model".into());
+    }
+    Ok(selection)
+}
+
+/// Independent pages never address a live hub, even if they name a session
+/// also open in a terminal. An idle choice travels on the next /chat body.
+async fn apply_independent_mode(state: &AppState, req: &LiveModeReq) -> ApprovalModeResp {
+    let previous = req.previous_mode.unwrap_or_default();
+    let selection = match independent_model_selection(req) {
+        Ok(selection) => selection,
+        Err(error) => return ApprovalModeResp::rejected(previous, error),
+    };
+    let mut response = ApprovalModeResp::current(req.mode);
+    response.selection = selection;
+    if req.running {
+        // Never honor the IDE's list of other turns from this branch.
+        let session = parse_session_id(req.session_id.clone());
+        let request = parse_session_id(req.request_id.clone());
+        let changed = match (session.as_deref(), request.as_deref()) {
+            (Some(session), Some(request)) => state
+                .active_chats
+                .change_running_mode(session, Some(request), req.mode)
+                .await
+                .is_ok(),
+            _ => false,
+        };
+        if !changed {
+            let mut rejected = ApprovalModeResp::rejected(
+                previous,
+                "The running chat could not be switched".into(),
+            );
+            rejected.running_unchanged = req.running_sessions.clone();
+            if let Some(session) = session {
+                rejected.running_unchanged.push(session);
+            }
+            return rejected;
+        }
+        response.applied_to = Some(ModeApplication::RunningChat);
+    } else {
+        response.applied_to = Some(ModeApplication::NextChat);
+    }
+    response
+}
+
 async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeResp {
     let _update = atomcode_coding::runtime::lock_model_selection_update().await;
-    let scope = mode_scope(req.session_id.clone());
-    let selected = (|| -> Result<_, String> {
-        if !req.independent || req.previous_mode == Some(req.mode) {
-            return Ok(None);
-        }
-        let config = crate::api_config::load_config()?;
-        let current = req.current_model.as_ref().cloned().or_else(|| {
-            config.effective_model_selection().map(|model| {
-                atomcode_config::mode_models::ModeSelection {
-                    model,
-                    reasoning_effort: None,
-                }
-            })
-        });
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        let mode = match req.mode {
-            ApprovalMode::Plan => "plan",
-            ApprovalMode::Build => "build",
-            _ => "other",
-        };
-        let selection = atomcode_config::mode_models::resolve_driver_selection(
-            &config,
-            mode,
-            req.previous_mode == Some(ApprovalMode::Plan),
-            &current,
-            req.return_model.as_ref(),
-        )
-        .map_err(|error| error.to_string())?;
-        if selection.is_some() && req.running {
-            return Err("Stop the current task before changing a mode-bound model".into());
-        }
-        Ok(selection)
-    })();
-    match selected {
-        Err(error) => ApprovalModeResp {
-            ok: false,
-            mode: live_current_approval_mode(),
-            error: Some(error),
-            selection: None,
-            warning: None,
-            running_unchanged: Vec::new(),
-        },
-        Ok(selection) => match match scope.clone() {
-            Some(session) => apply_session_mode(state, session, req.mode).await,
+    let mut response = if req.independent {
+        apply_independent_mode(state, &req).await
+    } else {
+        let scope = mode_scope(req.session_id);
+        let applied = match scope.as_deref() {
+            Some(session) => apply_session_mode(state, session.to_owned(), req.mode).await,
             None => apply_live_mode(req.mode)
                 .await
                 .map(|()| live_current_approval_mode()),
-        } {
-            Ok(mode) => {
-                let warning = if req.persist {
-                    persist_default_mode(req.mode).err()
-                } else {
-                    None
-                };
-                let selection = if req.independent {
-                    selection
-                } else {
-                    match scope.as_deref() {
-                        Some(session) => crate::native_live::model_selection_of(session).await,
-                        None => crate::native_live::model_selection().await,
-                    }
-                    .ok()
-                };
-                let mut running_unchanged = Vec::new();
-                for session in req.running_sessions {
-                    if let Err(error) = state.active_chats.set_running_mode(&session, mode).await {
-                        tracing::warn!("running turn kept its approval mode: {error}");
-                        running_unchanged.push(session);
-                    }
-                }
-                ApprovalModeResp {
-                    ok: true,
-                    mode,
-                    error: None,
-                    selection,
-                    warning,
-                    running_unchanged,
-                }
+        };
+        let mode = match applied {
+            Ok(mode) => mode,
+            Err(error) => {
+                let actual = scope
+                    .as_deref()
+                    .and_then(crate::native_live::current_mode_of)
+                    .unwrap_or_else(live_current_approval_mode);
+                return ApprovalModeResp::rejected(actual, error);
             }
-            Err(error) => ApprovalModeResp {
-                ok: false,
-                mode: live_current_approval_mode(),
-                error: Some(error),
-                selection: None,
-                warning: None,
-                running_unchanged: Vec::new(),
-            },
-        },
+        };
+        let mut response = ApprovalModeResp::current(mode);
+        response.applied_to = Some(ModeApplication::Live);
+        response.selection = match scope.as_deref() {
+            Some(session) => crate::native_live::model_selection_of(session).await,
+            None => crate::native_live::model_selection().await,
+        }
+        .ok();
+        for session in req.running_sessions {
+            if let Err(error) = state.active_chats.set_running_mode(&session, mode).await {
+                tracing::warn!("running turn kept its approval mode: {error}");
+                response.running_unchanged.push(session);
+            }
+        }
+        response
+    };
+    if response.ok && req.persist {
+        response.warning = persist_default_mode(response.mode).err();
     }
+    response
 }
+
 pub(crate) async fn approval_mode_set(
     State(state): State<AppState>,
     Json(req): Json<LiveModeReq>,
@@ -4237,28 +4312,52 @@ fn mcp_session_reply(result: Result<bool, crate::live_hub::HubError>) -> axum::r
     }
 }
 
-/// POST /live/mcp/trust — Trust the current project so its `.mcp.json` servers
-/// are allowed to connect on the next turn. Rebuilds the serving MCP registry
-/// so newly-allowed servers start connecting immediately.
-///
-/// Response on success: `{"ok": true, "trusted": true}`
-/// Response on failure: HTTP 500 + `{"ok": false, "error": "..."}`
-pub(crate) async fn live_mcp_trust(State(state): State<AppState>) -> impl IntoResponse {
-    let fallback = { state.project.read().await.working_dir.clone() };
-    let working_dir = live_current_working_dir(&fallback);
-    match atomcode_capabilities::mcp::trust::trust_project(
+#[derive(serde::Deserialize)]
+pub(crate) struct McpTrustRequest {
+    working_dir: Option<String>,
+}
+
+/// POST /live/mcp/trust — only authorize the project shown by /mcp/status.
+/// The embedded terminal can be in a different project. Hold the project read
+/// lock through the trust write, then release it before waiting for a reload.
+pub(crate) async fn live_mcp_trust(
+    State(state): State<AppState>,
+    body: Option<Json<McpTrustRequest>>,
+) -> impl IntoResponse {
+    let expected = match body.and_then(|Json(req)| req.working_dir) {
+        Some(dir) if !dir.is_empty() => dir,
+        _ => {
+            return crate::coded_json_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "mcp_project_required",
+                "Refresh MCP status and send its project before trusting it.",
+                false,
+            )
+            .into_response();
+        }
+    };
+    let project = state.project.read().await;
+    if Some(expected.as_str()) != project.working_dir.to_str() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false, "code": "mcp_project_changed",
+                "error": "Refresh MCP status and confirm the project before trusting it.",
+            })),
+        )
+            .into_response();
+    }
+    let working_dir = project.working_dir.clone();
+    let saved = atomcode_capabilities::mcp::trust::trust_project(
         &working_dir,
         atomcode_coding::config::product_dirs_from_env().user(),
-    ) {
+    );
+    drop(project);
+    match saved {
         Ok(()) => {
-            // Re-prepare the persistent native runtime so it mounts the newly
-            // trusted project servers immediately. Best-effort: before the first
-            // turn there is no runtime yet, and its first prepare reads trust
-            // from disk directly.
-            let reloaded = match crate::native_live::binding() {
-                Ok(_) => crate::native_live::reload_capabilities().await.is_ok(),
-                Err(_) => true,
-            };
+            let reloaded = crate::native_live::reload_trusted_project(&working_dir)
+                .await
+                .is_ok();
             Json(serde_json::json!({
                 "ok": reloaded,
                 "trusted": true,
@@ -4929,10 +5028,12 @@ mod tests {
         let _mode_guard = ScopedApprovalModeForTest::new();
         live_set_mode(ApprovalMode::Auto);
 
-        let response =
-            approval_mode_get(axum::extract::Query(ApprovalModeQuery { session_id: None }))
-                .await
-                .into_response();
+        let response = approval_mode_get(axum::extract::Query(ApprovalModeQuery {
+            session_id: None,
+            independent: false,
+        }))
+        .await
+        .into_response();
         assert_eq!(response.status().as_u16(), 200);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

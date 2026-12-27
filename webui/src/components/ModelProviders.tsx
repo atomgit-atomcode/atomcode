@@ -53,6 +53,8 @@ import {
   providerHost,
   formatTokens,
   apiKeyProblem,
+  providerConnection,
+  providerOrigin,
   validBaseUrl,
   switchConnectionUrl,
   ReasoningDraft,
@@ -73,6 +75,7 @@ const ERROR_CODES = new Set([
   'invalid_id',
   'id_required',
   'unknown_provider',
+  'connection_changed',
   'write_failed',
   'invalid_effort',
   'legacy_display_name',
@@ -297,7 +300,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                         onProbe={() => void probe(account.id, modelsOf(config, account)[0]?.name)}
                         onApplyFix={(url) =>
                           void act(async () => {
-                            await editAccount(account.id, { base_url: url });
+                            await editAccount(account, { base_url: url });
                             void probe(account.id, modelsOf(config, account)[0]?.name);
                           })
                         }
@@ -456,10 +459,11 @@ function AccountCard({
       <div class="provider-card-body">
         {account.base_url && <code title={account.base_url}>{account.base_url}</code>}
         {account.legacy && !account.managed && <span>{t('providers.legacyHint')}</span>}
-        <ProbeLine probe={probe} onProbe={account.probeable && editable ? onProbe : undefined} onApplyFix={onApplyFix} />
+        <ProbeLine probe={probe} endpoint={account.base_url} onProbe={account.probeable && editable ? onProbe : undefined} onApplyFix={onApplyFix} />
       </div>
       {samePanel(panel, { kind: 'account', id: account.id }) && (
-        <AccountEditor account={account} modelCount={models.length} onCancel={onClosePanel} onSaved={() => onSaved(models[0]?.name)} />
+        <AccountEditor key={JSON.stringify([account.provider, account.base_url, account.has_api_key])}
+          account={account} modelCount={models.length} onCancel={onClosePanel} onSaved={() => onSaved(models[0]?.name)} />
       )}
       {samePanel(panel, { kind: 'models', id: account.id }) && (
         <AddModelsPanel
@@ -531,10 +535,12 @@ function ReasoningFact({ model }: { model: ProviderInfo }) {
 /** The last connectivity check, said once under the account. */
 function ProbeLine({
   probe,
+  endpoint,
   onProbe,
   onApplyFix,
 }: {
   probe?: ProbeState;
+  endpoint?: string;
   onProbe?: () => void;
   onApplyFix: (url: string) => void;
 }) {
@@ -552,7 +558,7 @@ function ProbeLine({
   return (
     <span class={'probe-line ' + (probe.ok ? 'ok' : 'nok')} role="status">
       {probe.ok ? `✓ ${t('providers.probeOk')}` : probe.message}
-      {probe.fix && (
+      {probe.fix && endpoint && validBaseUrl(endpoint) && providerOrigin(probe.fix) === providerOrigin(endpoint) && (
         <button class="link-btn" type="button" onClick={() => onApplyFix(probe.fix as string)}>
           {t('providers.probeApplyFix', { url: probe.fix })}
         </button>
@@ -641,23 +647,16 @@ function AddProviderCard({
   const connection = connections.find((option) => option.type === presetProtocol) ?? connections[0];
   const selectedType = connection?.type ?? chosen?.type;
   const defaultEndpoint = connection?.base_urls[0] ?? chosen?.default_base_url;
-  // A local Ollama takes no key: one typed before switching to it is hidden,
-  // so it is neither judged nor sent.
-  const keyless = selectedType === 'ollama';
-  const draft = keyless ? { ...typed, apiKey: '' } : typed;
+  const endpoint = typed.baseUrl.trim() || defaultEndpoint || '';
+  const { draft, request } = providerConnection(typed, endpoint, selectedType ?? 'openai');
   const takenIds = (config.provider_accounts ?? []).map((a) => a.id);
   const blocker = firstBlocker(draft, {
     takenIds,
     hasDefaultEndpoint: !!defaultEndpoint,
-    requiresKey: mode === 'preset' && !!chosen?.requires_api_key && chosen?.type !== 'ollama' && Object.keys(headerBody(draft.headers ?? [])).length === 0,
+    requiresKey: mode === 'preset' && !!chosen?.requires_api_key && selectedType !== 'ollama' && Object.keys(request.headers).length === 0,
   });
-  const endpoint = draft.baseUrl.trim() || defaultEndpoint || '';
-  const discoveryRequest = useMemo(() => ({
-    type: selectedType ?? 'openai',
-    base_url: endpoint,
-    api_key: draft.apiKey.trim() || undefined,
-    headers: headerBody(draft.headers ?? []),
-  }), [selectedType, endpoint, draft.apiKey, draft.headers]);
+  // Editing model rows must not restart an automatic discovery.
+  const discoveryRequest = useMemo(() => request, [selectedType, endpoint, draft.apiKey, draft.headers]);
 
   async function submit() {
     if (blocker || saving || headerProblem(draft.headers ?? [])) return;
@@ -669,9 +668,9 @@ function AddProviderCard({
         provider: draft.provider,
         protocol: connection?.type,
         display_name: draft.displayName.trim() || undefined,
-        base_url: connection ? endpoint : draft.baseUrl.trim() || undefined,
-        api_key: draft.apiKey.trim() || undefined,
-        headers: headerBody(draft.headers ?? []),
+        base_url: request.base_url,
+        api_key: request.api_key,
+        headers: request.headers,
         models: draft.models.map(modelBody),
         set_default: setDefault,
       });
@@ -714,11 +713,11 @@ function AddProviderCard({
             return { value: p.id, label: host ? `${p.display_name} · ${host}` : p.display_name };
           })}
           onChange={(v) => {
-            const address = typed.baseUrl.trim().replace(/\/+$/, '');
+            const address = draft.baseUrl.trim().replace(/\/+$/, '');
             const knownAddress = !address || address === chosen?.default_base_url
               || connections.some((option) => option.base_urls.includes(address));
             if (mode === 'preset') setPresetProtocol('');
-            setDraft({ ...typed, provider: v, baseUrl: knownAddress ? '' : typed.baseUrl, models: [emptyModelDraft()] });
+            setDraft({ ...draft, provider: v, baseUrl: knownAddress ? '' : draft.baseUrl, models: [emptyModelDraft()] });
           }}
         />
       </div>
@@ -735,7 +734,7 @@ function AddProviderCard({
               const next = connections.find((option) => option.type === type);
               if (!next || !connection) return;
               setPresetProtocol(type);
-              setDraft({ ...typed, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [emptyModelDraft()] });
+              setDraft({ ...draft, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [emptyModelDraft()] });
             }}
           />
           <span class="field-hint">{t('providers.protocolEndpointHint')}</span>
@@ -759,7 +758,7 @@ function AddProviderCard({
             placeholder="my-gateway"
             value={draft.id}
             aria-label={t('providers.accountId')}
-            onInput={(e) => setDraft({ ...typed, id: (e.target as HTMLInputElement).value })}
+            onInput={(e) => setDraft({ ...draft, id: (e.target as HTMLInputElement).value })}
           />
           <span class="field-hint">{t('providers.accountIdHint')}</span>
         </div>
@@ -774,24 +773,24 @@ function AddProviderCard({
           placeholder={defaultEndpoint ?? (selectedType === 'anthropic' ? 'https://gateway.example' : 'https://gateway.example/v1')}
           aria-label={t('providers.baseUrl')}
           value={mode === 'preset' ? endpoint : draft.baseUrl}
-          onInput={(e) => setDraft({ ...typed, baseUrl: (e.target as HTMLInputElement).value })}
+          onInput={(e) => setDraft({ ...draft, baseUrl: (e.target as HTMLInputElement).value })}
         />
       </div>
 
       <div class="add-model-field">
         <label class="add-model-label">{t('providers.apiKey')}</label>
-        {chosen?.type === 'ollama' ? (
+        {selectedType === 'ollama' ? (
           <span class="field-hint">{t('providers.apiKeyNone')}</span>
         ) : (
           <KeyInput
             value={draft.apiKey}
-            onInput={(v) => setDraft({ ...typed, apiKey: v })}
+            onInput={(v) => setDraft({ ...draft, apiKey: v })}
             placeholder={t('providers.apiKeyOptional')}
           />
         )}
       </div>
 
-      <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...typed, headers })} />
+      <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...draft, headers })} />
 
       <details class="add-provider-advanced">
         <summary>{t('providers.advanced')}</summary>
@@ -805,7 +804,7 @@ function AddProviderCard({
             value={draft.displayName}
             placeholder={chosen?.display_name ?? ''}
             aria-label={t('providers.displayName')}
-            onInput={(e) => setDraft({ ...typed, displayName: (e.target as HTMLInputElement).value })}
+            onInput={(e) => setDraft({ ...draft, displayName: (e.target as HTMLInputElement).value })}
           />
         </div>
       </details>
@@ -814,9 +813,9 @@ function AddProviderCard({
         key={`${mode}:${draft.provider}:${selectedType}`}
         rows={draft.models}
         levels={levelsOf(config)}
-        setRows={(models) => setDraft({ ...typed, models })}
+        setRows={(models) => setDraft({ ...draft, models })}
         discoveryIdentity={discoveryRequest}
-        autoDiscover={chosen?.type === 'ollama'}
+        autoDiscover={selectedType === 'ollama'}
         discover={
           chosen?.discoverable !== false && endpoint && validBaseUrl(endpoint) && !apiKeyProblem(draft.apiKey) && !headerProblem(draft.headers ?? [])
             ? () => discoverProviderModels(discoveryRequest)
@@ -1256,23 +1255,33 @@ function AccountEditor({
   const [baseUrl, setBaseUrl] = useState(account.base_url ?? '');
   const [apiKey, setApiKey] = useState('');
   const [headers, setHeaders] = useState<HeaderRow[]>(() => (account.header_names ?? []).map((name) => ({ name, value: '', stored: true })));
+  const [reuseSaved, setReuseSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const local = account.type === 'ollama';
   const keyProblem = apiKeyProblem(apiKey);
   const urlBad = baseUrl.trim() !== '' && !validBaseUrl(baseUrl);
+  // PATCH keeps an omitted key and null header values. A save can immediately
+  // trigger a probe, so reusing these values at a new origin needs consent.
+  const origin = providerOrigin(baseUrl);
+  const moved = baseUrl.trim() !== (account.base_url ?? '').trim()
+    && (!origin || origin !== providerOrigin(account.base_url ?? ''));
+  const needsConsent = moved && ((account.has_api_key && !apiKey.trim())
+    || headers.some((row) => row.stored && !row.value));
   const blocker = keyProblem
     ? t(`providers.block.key_${keyProblem}` as MsgKey)
     : urlBad
       ? t('providers.block.base_url')
       : null;
 
+  const disabled = !!blocker || saving || headerProblem(headers) || (needsConsent && !reuseSaved);
+
   async function save() {
-    if (blocker || saving || headerProblem(headers)) return;
+    if (disabled) return;
     setSaving(true);
     setError(null);
     try {
-      await editAccount(account.id, {
+      await editAccount(account, {
         ...(account.legacy ? {} : { display_name: displayName.trim() }),
         base_url: baseUrl.trim(),
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -1310,7 +1319,15 @@ function AccountEditor({
           spellcheck={false}
           aria-label={t('providers.baseUrl')}
           value={baseUrl}
-          onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+          onInput={(e) => {
+            const next = e.currentTarget.value;
+            if (!origin || providerOrigin(next) !== origin) {
+              setApiKey('');
+              setHeaders(headers.filter((row) => row.stored).map((row) => ({ ...row, value: '' })));
+              setReuseSaved(false);
+            }
+            setBaseUrl(next);
+          }}
         />
       </div>
       {!local && (
@@ -1324,6 +1341,12 @@ function AccountEditor({
         </div>
       )}
       <HeaderRows rows={headers} onChange={setHeaders} />
+      {needsConsent && !urlBad && (
+        <label class="field-row">
+          <input type="checkbox" checked={reuseSaved} onChange={(e) => setReuseSaved(e.currentTarget.checked)} />
+          <span>{t('providers.reuseSaved', { target: origin ?? t('providers.defaultEndpoint') })}</span>
+        </label>
+      )}
       {error && (
         <div class="modal-error" role="alert">
           {error}
@@ -1334,7 +1357,7 @@ function AccountEditor({
         <button class="btn" type="button" onClick={onCancel} disabled={saving}>
           {t('common.cancel')}
         </button>
-        <button class="btn btn-primary" type="button" disabled={!!blocker || saving || headerProblem(headers)} onClick={() => void save()}>
+        <button class="btn btn-primary" type="button" disabled={disabled} onClick={() => void save()}>
           {saving ? t('providers.saving') : t('providers.save')}
         </button>
       </div>

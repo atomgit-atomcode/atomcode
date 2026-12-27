@@ -137,6 +137,7 @@ export function McpPage({ mcp, onClose, leaveGuard }: { mcp: McpState; onClose: 
     actions={<div class="cap-actions">{writable && <>{admin.add}
       <button class="btn" disabled={locked} onClick={() => admin.start('', true)}>{t('manage.import')}</button></>}<button type="button" class="btn" disabled={mcp.loading} onClick={mcp.refresh}>{t('mcp.refresh')}</button></div>}>
     {mcp.status && !writable && <p class="capability-desc">{t('manage.readonly')}</p>}
+    {mcp.status?.working_dir && <p class="capability-desc">{t('mcp.project', { project: mcp.status.working_dir })}</p>}
     {admin.editor}
     {servers.length > 0 && <div class="cap-summary">
       <span>{t('cap.total', { n: servers.length })}</span>
@@ -153,11 +154,12 @@ export function McpPage({ mcp, onClose, leaveGuard }: { mcp: McpState; onClose: 
     {blocked.length > 0 && <div class="mcp-blocked-notice">
       <span>{t('mcp.blockedUntrusted', { n: blocked.length })}</span>
       <span class="capability-desc">{blocked.join(', ')}</span>
-      {mcp.trustError && <span role="alert" class="mcp-blocked-error">{mcp.trustError}</span>}
-      {writable && <button type="button" class="btn btn-primary" disabled={mcp.trusting} onClick={() => void mcp.trust()}>
+      {writable && !mcp.status?.working_dir && <span class="capability-desc">{t('mcp.projectUnknown')}</span>}
+      {writable && mcp.status?.working_dir && <button type="button" class="btn btn-primary" disabled={mcp.trusting || mcp.loading || mcp.failed} onClick={() => void mcp.trust()}>
         {mcp.trusting ? '…' : t('mcp.trustProject')}
       </button>}
     </div>}
+    {mcp.trustNotice && <Notice tone={mcp.trustNotice.tone} onDismiss={mcp.dismissTrustNotice}>{mcp.trustNotice.text}</Notice>}
     {mcp.failed && <Notice tone="warning">{t('mcp.loadFailed')}</Notice>}
     {!mcp.status && mcp.loading && <p class="capability-empty" role="status">{t('sidebar.mcpLoading')}</p>}
     {mcp.status && !servers.length && !blocked.length && <p class="capability-empty">{t('sidebar.mcpEmpty')}</p>}

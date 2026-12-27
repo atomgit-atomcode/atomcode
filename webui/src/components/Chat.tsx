@@ -69,7 +69,7 @@ import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionRefe
 import { sessionReferenceCandidates, setDefaultModel } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
+import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, RunningModeUnchanged, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
 import {
   parseSlashCommand,
   buildCommandMap,
@@ -82,7 +82,7 @@ import { resolvePendingAfterDecision } from '../lib/pendingPermission';
 import { handBackDraft, OwnQueued, tabStorage } from '../lib/liveQueueHandBack';
 import { fileToImageData, MAX_RAW_BYTES } from '../lib/imageAttach';
 import { isDuplicateTrailingNotice } from '../lib/notices';
-import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
+import { ModeRequests, beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
 import { Markdown } from './Markdown';
 import { isRetainedHistoryUserMessage } from '../lib/historyMessages';
 import { CompactionHistory } from './CompactionHistory';
@@ -642,7 +642,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     session: string; generation: number; sync: boolean;
   } | null>(null);
   function setBusy(next: boolean) {
-    if (!next) setModelPhase('waiting');
+    if (!next) {
+      setModelPhase('waiting');
+      setChatTurnMode(null);
+    }
     if (next) setCancelledTurn(null);
     // SSE callbacks and composer events can occur before Preact commits the
     // next render. Keep the ref authoritative synchronously so an active
@@ -874,10 +877,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setProvider(name);
     }
   }, []);
-  // Only the untouched initial state may be replaced by the startup GET.
-  // A switch or live update creates a new state even if it returns to Build.
   const [modeState, setModeState] = useState(() => initModeState('build'));
-  const initialModeState = useRef(modeState);
+  // A queued prompt may have frozen a different mode. Show that turn's
+  // actual approval mode without changing the selection for future prompts.
+  const [chatTurnMode, setChatTurnMode] = useState<ApprovalMode | null>(null);
+  const [modeRequests] = useState(() => new ModeRequests());
+  const liveMode = useRef<{ generation: number; mode: ApprovalMode } | null>(null);
+
+  function observeLiveMode(mode: ApprovalMode) {
+    liveMode.current = { generation: sessionGenerationRef.current, mode };
+    setModeState(state => state.pendingMode
+      ? { ...state, confirmedMode: mode }
+      : initModeState(mode));
+  }
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [attachments, setAttachments] = useState<DraftAttachment<ImageData>[]>([]);
   const pendingImages = useMemo(() => attachments.map(entry => entry.value), [attachments]);
@@ -1298,7 +1310,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // 会话 id 变化（外部切换 / 新建按钮）才重置画布。本 Chat 自建会话首条消息完成后
     // sessionId 变成自己的 id（activeIdRef 已同步），不重置，以免清空刚看到的对话。
     if (sessionId !== activeIdRef.current) {
-      prePlanModel.current = null;
       setCurrentTurnModel(null);
       currentTurnModelRef.current = null;
       modelSwitchRequest.current++;
@@ -1797,17 +1808,25 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    getApprovalMode()
-      .then((current) => {
-        if (!cancelled) {
-          setModeState(state => state === initialModeState.current ? initModeState(current) : state);
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+  // A real navigation increments the generation, including A -> B -> A.
+  // /chat assigning an id to our first turn keeps the same generation and mode.
+  const modeGeneration = sessionGenerationRef.current;
+  const syncSession = sync ? sessionId : null;
+  useLayoutEffect(() => {
+    prePlanModel.current = null;
+    setChatTurnMode(null);
+    if (!sync) liveMode.current = null;
+    const observed = liveMode.current;
+    const initial = initModeState(observed?.generation === modeGeneration ? observed.mode : 'build');
+    setModeState(initial);
+    if ((!sync || syncSession) && observed?.generation !== modeGeneration) {
+      void modeRequests.load(() => getApprovalMode(sessionId, !sync), mode => {
+        if (sessionGenerationRef.current !== modeGeneration || syncRef.current !== sync) return;
+        setModeState(state => state === initial ? initModeState(mode) : state);
+      }).catch(() => {}); // Retain Build until a selection or an authoritative snapshot.
+    }
+    return () => modeRequests.invalidate();
+  }, [modeGeneration, sync, syncSession]);
 
   // 斜杠菜单：点击外部关闭
   useEffect(() => {
@@ -2375,7 +2394,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setProvider(e.provider);
       }
       // 同步当前审批模式，让新 tab 显示正确的模式 pill（含别的 tab 切成的 Auto/Plan）。
-      if (e.mode) setModeState(initModeState(e.mode));
+      if (e.mode) observeLiveMode(e.mode);
       // 把稳定的 session_id 告知 App，接入侧边栏历史 + URL 刷新恢复。
       // 与 /chat 的 'done' 事件同路径：activeIdRef + loadedForRef 标记，
       // 避免 App 回填 project_hash 时触发重复加载覆盖当前画布。
@@ -2426,9 +2445,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       return;
     }
-    // 审批模式切换是进程级（另一 tab / 未来 TUI）→ 始终同步 pill。
+    // The previous stream can still be alive while a sidebar switch is
+    // awaiting its receipt. Its mode cannot confirm the new page's choice.
     if (e.type === 'mode') {
-      setModeState(initModeState(e.mode));
+      if (syncRef.current && liveSessionIdRef.current === activeIdRef.current
+          && activeIdRef.current === renderedSessionIdRef.current) observeLiveMode(e.mode);
       return;
     }
     // 工作目录切换是进程级（另一端 /cd），与查看哪个会话无关 → 不门控，始终上报
@@ -3096,48 +3117,68 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
    *  mode after the backend round-trip completes (used by slash commands to
    *  emit a notice with the ACTUAL confirmed mode, not the requested one). */
   function switchMode(m: ApprovalMode, onConfirmed?: (confirmed: ApprovalMode) => void) {
-    if (modeState.pendingMode) return;
-    const nextState = beginModeSwitch(modeState, m);
-    if (nextState === modeState) return;
+    const beforeMode = chatTurnMode ?? modeState.confirmedMode;
+    const current = chatTurnMode ? { ...modeState, displayMode: chatTurnMode } : modeState;
+    const nextState = beginModeSwitch(current, m);
+    if (nextState === current) return;
+    const session = sessionId;
+    if (session && session !== activeIdRef.current) {
+      pushCommandNotice(t('modeBindings.noSession'));
+      return;
+    }
+    if (!sync && busyRef.current && !session) {
+      pushCommandNotice(t('modeBindings.runningUnchanged'));
+      return;
+    }
     if (hasRelayPairing()) modelSwitchRequest.current++;
     setModeState(nextState);
-    const beforeMode = modeState.displayMode;
     const selectedBefore = providerRef.current;
     const knownEffort = reasoningEffort?.provider === selectedBefore ? reasoningEffort.effort : undefined;
-    const switchGeneration = sessionGenerationRef.current;
-    void (async () => {
-      const beforeEffort = knownEffort !== undefined ? knownEffort
-        : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null);
-      // Sync mode: this tab's own session, so the mode never lands on another
-      // conversation — the terminal's included — that happens to be the live view.
-      const result = await postModeSelection(m, {independent:!sync, previous_mode:beforeMode, running:busyRef.current,
-        persist: m !== 'bypass',
-        ...(sync && activeIdRef.current ? {session_id:activeIdRef.current} : {}),
-        ...(selectedBefore?{current_model:{model:selectedBefore,reasoning_effort:beforeEffort}}:{}),
-        ...(prePlanModel.current?{return_model:prePlanModel.current}:{})});
-      return {result,beforeEffort};
-    })()
-      .then(({result,beforeEffort}) => {
-        if(switchGeneration!==sessionGenerationRef.current)return;
-        if(!sync && result.selection) {
-          if(m==='plan'&&selectedBefore)prePlanModel.current={model:selectedBefore,reasoning_effort:beforeEffort};
-          providerRef.current=result.selection.model; setProvider(result.selection.model); providerPinnedRef.current=true;
-          confirmedProviderRef.current=result.selection.model;
-          setReasoningEffort({provider:result.selection.model,effort:result.selection.reasoning_effort});
-
+    const generation = sessionGenerationRef.current;
+    let sentRequest: string | null = null;
+    void modeRequests.change(
+      () => generation === sessionGenerationRef.current && sync === syncRef.current
+        && session === renderedSessionIdRef.current && (!session || session === activeIdRef.current),
+      async () => knownEffort !== undefined ? knownEffort
+        : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null),
+      beforeEffort => {
+        const running = busyRef.current;
+        const request = requestIdRef.current;
+        if (!sync && running && (!session || !request || request === session)) {
+          throw new RunningModeUnchanged();
         }
-        if(result.warning)pushCommandNotice(t('modeBindings.notKept',{error:result.warning}));
-        if(result.selection)pushCommandNotice(t('modeBindings.changed',{mode:result.mode,model:result.selection.model,effort:result.selection.reasoning_effort??t('effort.default')}));
-        if(m==='bypass')setModelNotice(t('modeBindings.autoSessionOnly'));
-        if(beforeMode==='plan')prePlanModel.current=null;
-        setModeState((cur) => completeModeSwitch(cur, result.mode));
+        sentRequest = !sync && running ? request : null;
+        return postModeSelection(m, {
+          independent: !sync, previous_mode: beforeMode, running, persist: m !== 'bypass',
+          ...(session ? {session_id: session} : {}),
+          ...(!sync && running && request ? {request_id: request} : {}),
+          ...(selectedBefore ? {current_model: {model: selectedBefore, reasoning_effort: beforeEffort}} : {}),
+          ...(prePlanModel.current ? {return_model: prePlanModel.current} : {}),
+        });
+      },
+      (result, beforeEffort) => {
+        if (!sync && result.selection) {
+          if (result.mode === 'plan' && selectedBefore) prePlanModel.current = {model: selectedBefore, reasoning_effort: beforeEffort};
+          providerRef.current = result.selection.model;
+          setProvider(result.selection.model);
+          providerPinnedRef.current = true;
+          confirmedProviderRef.current = result.selection.model;
+          setReasoningEffort({provider: result.selection.model, effort: result.selection.reasoning_effort});
+        }
+        if (result.warning) pushCommandNotice(t('modeBindings.notKept', {error: result.warning}));
+        if (result.selection) pushCommandNotice(t('modeBindings.changed', {mode: result.mode, model: result.selection.model, effort: result.selection.reasoning_effort ?? t('effort.default')}));
+        if (result.mode === 'bypass') setModelNotice(t('modeBindings.autoSessionOnly'));
+        if (beforeMode === 'plan') prePlanModel.current = null;
+        if (!sync && sentRequest && sentRequest === requestIdRef.current && busyRef.current) setChatTurnMode(result.mode);
+        setModeState(cur => completeModeSwitch(cur, result.mode));
         onConfirmed?.(result.mode);
-      })
-      .catch((error) => {
-        if(switchGeneration!==sessionGenerationRef.current)return;
-        setModeState((cur) => failModeSwitch(cur));
-        pushCommandNotice(t('modeBindings.failed',{error:String(error)}));
-      });
+      },
+      error => {
+        setModeState(cur => failModeSwitch(cur));
+        pushCommandNotice(error instanceof RunningModeUnchanged
+          ? t('modeBindings.runningUnchanged') : t('modeBindings.failed', {error: String(error)}));
+      },
+    );
   }
 
   /** Queue a default-model write behind earlier selections so the latest choice wins. */
@@ -3558,7 +3599,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       t,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
+    [t, modeState, chatTurnMode, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
   function pushReplyNotice(text: string, tone: 'error' | 'warning' | 'info' = 'info', reason?: string) {
@@ -4070,7 +4111,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // done 事件中 onSessionId 会再刷一次确保更新。
     setTimeout(() => onLiveTurnDone?.(), 200);
 
-    // Push user message + empty assistant placeholder
+    // The turn now has its own explicit approval mode. A late startup GET
+    // must not claim a different mode while this request is running.
+    modeRequests.invalidate();
+    setChatTurnMode(approvalMode);
     const requestId = randomId();
     const reply = replies.start(requestId);
     setMessages((prev) => [
@@ -5613,7 +5657,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             onAddImages={addImageFiles}
           />
           <ModeSelector
-            value={modeState.displayMode}
+            value={modeState.pendingMode ?? chatTurnMode ?? modeState.displayMode}
             disabled={Boolean(modeState.pendingMode)}
             onChange={(m) => switchMode(m)}
           />

@@ -898,6 +898,8 @@ export interface McpServerInfo {
 }
 
 export interface McpStatusInfo {
+  /** Echo this exact project on trust. Older daemons cannot verify a target. */
+  working_dir?: string;
   writable?: boolean;
   source?: 'live' | 'daemon';
   transports?: Record<string, 'stdio' | 'http'>;
@@ -925,11 +927,12 @@ export async function getMcpStatus(): Promise<McpStatusInfo> {
   return readJson(resp);
 }
 
-/** Trust the current project for MCP servers, then rebuild the MCP registry. */
-export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string }> {
+/** Trust the project shown in the MCP list. The write can succeed even if reload fails. */
+export async function postLiveMcpTrust(workingDir: string): Promise<{ ok: boolean; trusted?: boolean; error?: string }> {
   const resp = await apiFetch('/live/mcp/trust', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ working_dir: workingDir }),
   });
   return readJson(resp);
 }
@@ -1098,8 +1101,11 @@ export interface EditAccountBody {
 }
 
 /** PATCH /provider-accounts/:id — the connection every model on it shares. */
-export function editAccount(id: string, body: EditAccountBody) {
-  return call<{ config: ConfigInfo }>('PATCH', `/provider-accounts/${enc(id)}`, body);
+export function editAccount(account: Pick<ProviderAccountInfo, 'id' | 'provider' | 'base_url' | 'has_api_key'>, body: EditAccountBody) {
+  const { id, provider, base_url, has_api_key } = account;
+  return call<{ config: ConfigInfo }>('PATCH', `/provider-accounts/${enc(id)}`, {
+    ...body, expected_connection: { provider, base_url, has_api_key },
+  });
 }
 
 /** DELETE /provider-accounts/:id — the account and every model on it. */
@@ -1742,30 +1748,45 @@ export async function postCommand(body: {
   return readJson(resp);
 }
 
-/** Switch the approval mode (build / accept_edits / bypass / plan). Runtime
- *  session state — the next turn's PermissionDecider follows it; broadcast to
- *  other tabs. */
 export interface ModeSelection {model:string;reasoning_effort:string|null}
-export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection;warning?:string}
+export interface ModeSelectionResult extends ApprovalModeResponse {
+  error?: string;
+  selection?: ModeSelection;
+  warning?: string;
+  applied_to?: 'next_chat' | 'running_chat' | 'live' | 'unchanged';
+  running_unchanged?: string[];
+}
+
+export class RunningModeUnchanged extends Error {}
+
+/** A sync request controls the named live session. Independent choices go on
+ * the next /chat, or address exactly one running /chat by both ids. */
 export async function postModeSelection(mode: ApprovalMode, context: {
   independent?: boolean; current_model?: ModeSelection; return_model?: ModeSelection; previous_mode?: ApprovalMode; running?: boolean;
-  /** Whether this selection becomes the startup default. Auto opts out. */
   persist?: boolean;
-  /** The session whose mode this is; without it the live view's (the terminal's, when one shares). */
   session_id?: string;
+  request_id?: string;
 } = {}): Promise<ModeSelectionResult> {
   const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,persist:true,...context})});
   const body = await readJson<ModeSelectionResult>(resp);
-  if(!body.ok) throw new Error(body.error || 'live runtime rejected the mode switch');
+  if (context.independent && (body.running_unchanged?.length ||
+      (context.running && body.ok && body.applied_to !== 'running_chat'))) {
+    throw new RunningModeUnchanged(body.error);
+  }
+  if (!body.ok || body.applied_to === 'unchanged') throw new Error(body.error || 'live runtime rejected the mode switch');
   return body;
 }
 export async function postLiveMode(mode: ApprovalMode): Promise<ApprovalMode> {
   return (await postModeSelection(mode)).mode;
 }
 
-export async function getApprovalMode(): Promise<ApprovalMode> {
-  const resp = await apiFetch('/approval_mode', { headers: authHeaders() });
-  const body = await readJson<ApprovalModeResponse>(resp);
+export async function getApprovalMode(sessionId?: string | null, independent = false): Promise<ApprovalMode> {
+  const query = new URLSearchParams();
+  if (sessionId) query.set('session_id', sessionId);
+  if (independent) query.set('independent', 'true');
+  const resp = await apiFetch('/approval_mode' + (query.size ? '?' + query : ''), { headers: authHeaders() });
+  const body = await readJson<ModeSelectionResult>(resp);
+  if (!body.ok) throw new Error(body.error || 'approval mode unavailable');
   return body.mode;
 }
 
@@ -1975,7 +1996,9 @@ export interface GitRemote {
 
 export interface GitStatus {
   repo: boolean;
-  root?: string;
+  root?: string | null;
+  /** The directory to which init and clone apply when there is no repository. */
+  working_dir?: string;
   branch: string;
   upstream: string;
   ahead: number;
@@ -2035,44 +2058,56 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return readJson<T>(resp);
 }
 
-export async function gitStatus(): Promise<GitStatus> {
-  const resp = await apiFetch('/git/status', { headers: authHeaders() });
+interface GitRepoTarget {
+  session_id?: string;
+  expected_root: string;
+}
+
+interface GitDirectoryTarget {
+  session_id?: string;
+  expected_working_dir: string;
+}
+
+export async function gitStatus(sessionId?: string): Promise<GitStatus> {
+  const scope = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+  const resp = await apiFetch('/git/status' + scope, { headers: authHeaders() });
   return readJson<GitStatus>(resp);
 }
 
-export async function gitDiff(path: string, kind: GitDiffKind): Promise<GitDiffResult> {
-  const resp = await apiFetch(`/git/diff?path=${encodeURIComponent(path)}&kind=${kind}`, {
+export async function gitDiff(path: string, kind: GitDiffKind, target: GitRepoTarget): Promise<GitDiffResult> {
+  const scope = target.session_id ? `&session_id=${encodeURIComponent(target.session_id)}` : '';
+  const resp = await apiFetch(`/git/diff?path=${encodeURIComponent(path)}&kind=${kind}&expected_root=${encodeURIComponent(target.expected_root)}${scope}`, {
     headers: authHeaders(),
   });
   return readJson<GitDiffResult>(resp);
 }
 
-export function gitInit(): Promise<GitInitResult> {
-  return postJson<GitInitResult>('/git/init');
+export function gitInit(target: GitDirectoryTarget): Promise<GitInitResult> {
+  return postJson<GitInitResult>('/git/init', target);
 }
 
-export function gitStage(paths: string[]): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/stage', { paths });
+export function gitStage(paths: string[], target: GitRepoTarget): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/stage', { paths, ...target });
 }
 
-export function gitUnstage(paths: string[]): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/unstage', { paths });
+export function gitUnstage(paths: string[], target: GitRepoTarget): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/unstage', { paths, ...target });
 }
 
-export function gitCommit(message: string): Promise<GitCommitResult> {
-  return postJson<GitCommitResult>('/git/commit', { message });
+export function gitCommit(message: string, target: GitRepoTarget): Promise<GitCommitResult> {
+  return postJson<GitCommitResult>('/git/commit', { message, ...target });
 }
 
-export function gitPull(remote?: string, branch?: string): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/pull', { remote, branch });
+export function gitPull(target: GitRepoTarget, remote?: string, branch?: string): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/pull', { remote, branch, ...target });
 }
 
-export function gitPush(remote?: string, branch?: string): Promise<GitPushResult> {
-  return postJson<GitPushResult>('/git/push', { remote, branch });
+export function gitPush(target: GitRepoTarget, remote?: string, branch?: string): Promise<GitPushResult> {
+  return postJson<GitPushResult>('/git/push', { remote, branch, ...target });
 }
 
-export function gitClone(url: string, dir?: string): Promise<GitCloneResult> {
-  return postJson<GitCloneResult>('/git/clone', { url, dir });
+export function gitClone(url: string, dir: string | undefined, target: GitDirectoryTarget): Promise<GitCloneResult> {
+  return postJson<GitCloneResult>('/git/clone', { url, dir, ...target });
 }
 
 export async function listGitCredentials(): Promise<GitCredential[]> {

@@ -1072,6 +1072,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       )}
       {showSourceControl && (
         <SourceControl
+          key={displayedSessionId ?? ''}
+          sessionId={displayedSessionId ?? undefined}
           onPick={handlePickCwd}
           onClose={() => setShowSourceControl(false)}
         />

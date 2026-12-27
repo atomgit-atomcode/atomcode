@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -88,17 +88,43 @@ pub struct RepoStatus {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct StatusQuery {
+    session_id: Option<String>,
+}
+
+// Expected paths are comparison values from /git/status, never authority to
+// choose a directory. Older clients can still read status, but a missing
+// precondition cannot authorize a change to the daemon's current project.
+#[derive(Debug, Default, Deserialize)]
+struct RepoTarget {
+    session_id: Option<String>,
+    expected_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DirectoryTarget {
+    session_id: Option<String>,
+    expected_working_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PathsRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CommitRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub message: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RemoteBranchRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     #[serde(default)]
     pub remote: Option<String>,
     #[serde(default)]
@@ -107,6 +133,8 @@ pub struct RemoteBranchRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CloneRequest {
+    #[serde(flatten)]
+    target: DirectoryTarget,
     pub url: String,
     #[serde(default)]
     pub dir: Option<String>,
@@ -114,6 +142,8 @@ pub struct CloneRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct DiffQuery {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub path: String,
     pub kind: DiffKind,
 }
@@ -136,9 +166,18 @@ pub struct DiffResult {
     pub truncated: bool,
 }
 
-/// GET /git/status
-pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+/// GET /git/status[?session_id=…]
+pub(crate) async fn status(
+    State(state): State<AppState>,
+    Query(req): Query<StatusQuery>,
+) -> impl IntoResponse {
+    let cwd = match working_dir(&state, req.session_id.as_deref()).await {
+        Some(cwd) => cwd,
+        None if req.session_id.is_some() => return target_conflict(),
+        // The default project may point at a directory that is not there yet;
+        // keep the old "not a repository" answer instead of a target conflict.
+        None => state.project.read().await.working_dir.clone(),
+    };
     let Some(root) = repo_root(&cwd).await else {
         let error = if git_available().await {
             "current directory is not a git repository".to_string()
@@ -148,6 +187,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         return Json(serde_json::json!({
             "success": true,
             "repo": false,
+            "working_dir": cwd,
             "root": serde_json::Value::Null,
             "branch": "",
             "upstream": "",
@@ -164,6 +204,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         Ok(status) => Json(serde_json::json!({
             "success": true,
             "repo": true,
+            "working_dir": cwd,
             "root": status.root,
             "branch": status.branch,
             "upstream": status.upstream,
@@ -183,9 +224,8 @@ pub(crate) async fn diff(
     State(state): State<AppState>,
     Query(req): Query<DiffQuery>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     match diff_at(&root, &req.path, req.kind).await {
         Ok(diff) => Json(diff).into_response(),
@@ -197,8 +237,16 @@ pub(crate) async fn diff(
 }
 
 /// POST /git/init
-pub(crate) async fn init(State(state): State<AppState>) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+pub(crate) async fn init(
+    State(state): State<AppState>,
+    req: Option<Json<DirectoryTarget>>,
+) -> impl IntoResponse {
+    let Some(Json(target)) = req else {
+        return target_conflict();
+    };
+    let Some(cwd) = target.checked_dir(&state).await else {
+        return target_conflict();
+    };
     if let Some(root) = repo_root(&cwd).await {
         // Already a repository: report success without re-initialising anything.
         return Json(serde_json::json!({
@@ -229,9 +277,8 @@ pub(crate) async fn stage(
     State(state): State<AppState>,
     Json(req): Json<PathsRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let paths = match validated_paths(&req.paths) {
         Ok(paths) => paths,
@@ -254,9 +301,8 @@ pub(crate) async fn unstage(
     State(state): State<AppState>,
     Json(req): Json<PathsRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let paths = match validated_paths(&req.paths) {
         Ok(paths) => paths,
@@ -277,9 +323,8 @@ pub(crate) async fn commit(
     State(state): State<AppState>,
     Json(req): Json<CommitRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let message = req.message.trim();
     if message.is_empty() {
@@ -304,9 +349,8 @@ pub(crate) async fn pull(
     State(state): State<AppState>,
     Json(req): Json<RemoteBranchRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let mut args = vec!["pull".to_string(), "--no-edit".to_string()];
     if let Some(remote) = clean_ref(req.remote.as_deref()) {
@@ -330,9 +374,8 @@ pub(crate) async fn push(
     State(state): State<AppState>,
     Json(req): Json<RemoteBranchRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     match push_at(&root, req.remote.as_deref(), req.branch.as_deref()).await {
         Ok((output, upstream)) => Json(serde_json::json!({
@@ -350,7 +393,9 @@ pub(crate) async fn clone(
     State(state): State<AppState>,
     Json(req): Json<CloneRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+    let Some(cwd) = req.target.checked_dir(&state).await else {
+        return target_conflict();
+    };
     let url = req.url.trim();
     if url.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "clone URL is empty").into_response();
@@ -412,10 +457,43 @@ pub(crate) async fn clone(
     }
 }
 
-const NOT_A_REPO: &str = "current directory is not a git repository";
+fn target_conflict() -> Response {
+    crate::coded_json_error(
+        StatusCode::CONFLICT,
+        "git_target_changed",
+        "Git target is missing or has changed. Refresh and check the directory.",
+        false,
+    )
+    .into_response()
+}
 
-async fn working_dir(state: &AppState) -> PathBuf {
-    state.project.read().await.working_dir.clone()
+// Resolve once per request. A concurrent project switch cannot redirect the
+// command after validation: all subprocesses use the returned path directly.
+async fn working_dir(state: &AppState, session: Option<&str>) -> Option<PathBuf> {
+    let dir = match session {
+        Some(id) => crate::workbench::workspace(state, id).await.ok()?.1,
+        None => state.project.read().await.working_dir.clone(),
+    };
+    let dir = tokio::fs::canonicalize(dir).await.ok()?;
+    dir.to_str()?;
+    Some(atomcode_capabilities::pathnorm::strip_verbatim_path(&dir))
+}
+
+impl RepoTarget {
+    async fn checked_root(&self, state: &AppState) -> Option<PathBuf> {
+        let expected = self.expected_root.as_deref()?;
+        let dir = working_dir(state, self.session_id.as_deref()).await?;
+        let root = repo_root(&dir).await?;
+        (root.to_str()? == expected).then_some(root)
+    }
+}
+
+impl DirectoryTarget {
+    async fn checked_dir(&self, state: &AppState) -> Option<PathBuf> {
+        let expected = self.expected_working_dir.as_deref()?;
+        let dir = working_dir(state, self.session_id.as_deref()).await?;
+        (dir.to_str()? == expected).then_some(dir)
+    }
 }
 
 async fn git_available() -> bool {
@@ -434,16 +512,23 @@ async fn git_available() -> bool {
 /// (or git cannot run). Operations then run at the root, so a working directory
 /// that is a subdirectory of the repository still behaves.
 async fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = run_git(dir, &["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)
+    let output = git_output(dir, &["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)
         .await
         .ok()?;
-    let line = output.lines().next()?.trim();
-    if line.is_empty() {
+    if !output.status.success() {
         return None;
     }
+    // The root is an identity, not human-readable command output. Keep
+    // embedded newlines and spaces, never stderr or lossy UTF-8 replacement.
+    let line = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    #[cfg(windows)]
+    let line = line.strip_suffix('\r').unwrap_or(line);
     // Windows git may answer with forward slashes; the path is handed straight
     // back to `current_dir`, which accepts either form.
-    Some(PathBuf::from(line))
+    let root = PathBuf::from(line);
+    root.is_absolute().then_some(root)
 }
 
 /// The session log's root, as this process resolved it.
@@ -747,14 +832,12 @@ async fn first_remote(root: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Run git with the panel's fixed environment. `Ok` is the raw combined output
-/// (stdout then stderr) — callers that display it pass it through
-/// [`trim_output`]; the status parser needs it untruncated.
-async fn run_git<S: AsRef<std::ffi::OsStr>>(
+/// Run Git with the panel's fixed environment, keeping both streams separate.
+async fn git_output<S: AsRef<std::ffi::OsStr>>(
     cwd: &Path,
     args: &[S],
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command
         .arg("-c")
@@ -784,6 +867,16 @@ async fn run_git<S: AsRef<std::ffi::OsStr>>(
             return Err(format!("git {what} timed out after {}s", timeout.as_secs()));
         }
     };
+    Ok(output)
+}
+
+/// Combine stdout and stderr for display, without truncating status data.
+async fn run_git<S: AsRef<std::ffi::OsStr>>(
+    cwd: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> Result<String, String> {
+    let output = git_output(cwd, args, timeout).await?;
     let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {

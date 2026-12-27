@@ -27,7 +27,22 @@ try {
  const skills = [{name:'plugin:fixed',description:'Plugin'}];
  await page.route('**/skills', r => r.fulfill({json:skills}));
  await page.route('**/skills/installed', r => r.fulfill({json:{writable,plugins:['plugin','cmd-only'],commands:[{name:'cmd-only:worktree',description:'Manage worktrees'}]}}));
- await page.route('**/mcp/status',r=>r.fulfill({json:{servers,writable,source:'live',user_servers:['fs'],trusted:true,blocked:[]}}));
+ let project = '/work/web', blocked = ['web-only'], trustResult = 'conflict';
+ const trustRequests = [];
+ await page.route('**/mcp/status',r=>r.fulfill({json:{
+   working_dir:project,servers,writable,source:'live',user_servers:['fs'],trusted:!blocked.length,blocked,
+ }}));
+ await page.route('**/live/mcp/trust',r=>{
+   trustRequests.push(r.request().postDataJSON());
+   if (trustResult === 'conflict') {
+     project = '/work/another';
+     blocked = ['another-only'];
+     return r.fulfill({ status:409,json:{ok:false,code:'mcp_project_changed',error:'Project changed'} });
+   }
+   if (trustResult === 'refused') return r.fulfill({status:500,json:{ok:false,error:'Cannot save trust'}});
+   blocked = [];
+   return r.fulfill({json:{ok:trustResult === 'ok',trusted:true}});
+ });
  await page.route('**/capabilities/change', r => {
    const change = r.request().postDataJSON();
    changes.push(change);
@@ -38,6 +53,40 @@ try {
    return r.fulfill({json:{runtime_reloaded:true}});
  });
  await page.goto(server.resolvedUrls.local[0]+'__mcp_fixture');
+
+ const trust = page.locator('.mcp-blocked-notice button');
+ const projectLabel = page.locator('.capability-body > .capability-desc');
+ await projectLabel.filter({hasText:'/work/web'}).waitFor();
+ await page.getByText('web-only',{exact:true}).waitFor();
+ await trust.click();
+ await page.getByText('another-only',{exact:true}).waitFor();
+ await projectLabel.filter({hasText:'/work/another'}).waitFor();
+ await page.getByText(/项目已切换.*\/work\/web/).waitFor();
+ assert.deepEqual(trustRequests,[{working_dir:'/work/web'}]);
+ trustResult = 'refused';
+ await trust.click();
+ await page.getByRole('alert').filter({hasText:'Cannot save trust'}).waitFor();
+ await page.getByText('another-only',{exact:true}).waitFor();
+ trustResult = 'reload-failed';
+ await trust.click();
+ await page.locator('.mcp-blocked-notice').waitFor({state:'detached'});
+ await page.getByText(/已保存.*\/work\/another.*MCP 重载失败/).waitFor();
+ assert.deepEqual(trustRequests.slice(1),[{working_dir:'/work/another'},{working_dir:'/work/another'}]);
+ assert.equal(await page.getByRole('alert').count(),0);
+ await page.locator('.notice-close').click();
+ const refresh = page.getByRole('button',{name:'刷新',exact:true});
+ blocked = ['old-daemon'];
+ project = undefined;
+ await refresh.click();
+ await page.getByText('old-daemon',{exact:true}).waitFor();
+ assert.equal(await trust.count(),0);
+ project = '/work/updated';
+ trustResult = 'ok';
+ await refresh.click();
+ await trust.click();
+ await page.locator('.mcp-blocked-notice').waitFor({state:'detached'});
+ assert.deepEqual(trustRequests.at(-1),{working_dir:'/work/updated'});
+ assert.equal(await page.locator('.notice-warning,.notice-error').count(),0);
 
  const pause=()=>page.locator('.mcp-session-control button').filter({hasText:/暂停全部|Pause all/});
  const resume=()=>page.locator('.mcp-session-control button').filter({hasText:/恢复|Resume/});
@@ -161,5 +210,5 @@ try {
  await page.locator('.hub-row').waitFor();
  assert.equal(await page.locator('.skill-hub button').count(),0);
  assert.deepEqual(errors,[]);
- console.log('MCP pause/resume, busy refusal and stale-session isolation passed');
+ console.log('MCP project trust, reload warnings, pause/resume, busy refusal and stale-session isolation passed');
 }finally{await browser.close();await server.close();}

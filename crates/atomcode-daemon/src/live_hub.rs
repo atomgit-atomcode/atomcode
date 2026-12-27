@@ -1784,7 +1784,17 @@ impl LiveViewHub {
     }
 
     pub async fn reload_capabilities(&self) -> Result<atomcode_coding::SessionChanged, HubError> {
+        self.reload_capabilities_for(None).await
+    }
+
+    pub(crate) async fn reload_capabilities_for(
+        &self,
+        expected: Option<&LiveBinding>,
+    ) -> Result<atomcode_coding::SessionChanged, HubError> {
         let (binding, handle) = self.bound_handle()?;
+        if expected.is_some_and(|target| target != &binding) {
+            return Err(HubError::StaleBinding);
+        }
         let changed = handle
             .reload_capabilities_with_plugin_skills(Some(crate::gather_plugin_skill_dirs_for(
                 &binding.working_dir,
