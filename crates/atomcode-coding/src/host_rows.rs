@@ -2641,12 +2641,15 @@ impl Listener<TurnFinishing> for WorkspaceCaptureBarrier {
 /// under pressure, old tool output is folded in place and the conversation's
 /// words kept (`read_file` exempt, the active turn whole); past 0.78 of the
 /// window, or once a request would not fit beside its reply and a summary sheds
-/// enough of it, older turns are summarized by the conversation's own model — the
+/// enough of it, older turns are summarized by the configured summary model
+/// when `[compaction].summary_model` names one, and by the conversation's own
+/// model otherwise — the
 /// last summary updated rather than rewritten, the first request and about a
 /// quarter of the window of recent turns kept; on an overflow, stub → truncate
 /// → summarize, splitting a turn too long to keep whole. A `/compact` the
 /// person asks for is that summary, steered by their focus. Every summary is
-/// billed to the session through the side provider, and every way it can fail
+/// billed to whoever wrote it — the configured model's account when one is
+/// named, the session's side provider otherwise — and every way it can fail
 /// falls back to something model-free.
 pub(crate) struct CompactionCodingPlugin {
     pub(crate) providers: crate::on_harness::SharedCompactionProviders,
@@ -2784,7 +2787,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
                 )
             })
             .unwrap_or_default();
-        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the conversation's model summarize older turns; on an overflow, stub, truncate, then summarize")
+        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the configured summary model — or the conversation's model when none is configured — summarize older turns; on an overflow, stub, truncate, then summarize")
     }
 
     fn calls_model(
@@ -2842,7 +2845,7 @@ impl Plugin for CompactionCodingPlugin {
         &["compaction"]
     }
     fn description(&self) -> &'static str {
-        "history compaction: a model-free list under pressure, the conversation model's summary on request"
+        "history compaction: a model-free list under pressure, the configured summary model's (or the conversation model's) summary on request"
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let row: CompactionCodingRow = if config.is_null() {
@@ -4410,27 +4413,6 @@ mod tests {
                 atomcode_kernel::stream::StreamEvent::Done { truncated: false },
             ])))
         }
-    }
-
-    fn summary_model_row() -> Arc<atomcode_config::config::Config> {
-        Arc::new(
-            toml::from_str(
-                r#"
-default_model = "cheap/summary"
-
-[provider_accounts.cheap]
-provider = "openai"
-base_url = "https://example.invalid/v1"
-api_key = "sk-test-only"
-
-[models."cheap/summary"]
-account = "cheap"
-model = "summary-wire"
-context_window = 128000
-"#,
-            )
-            .expect("the summary-model config parses"),
-        )
     }
 
     /// The chain the row builds a configured summary model through: a resolver
