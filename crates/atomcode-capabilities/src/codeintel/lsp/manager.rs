@@ -586,6 +586,23 @@ impl LspManager {
             .unwrap_or_default()
     }
 
+    /// Wait up to `limit` for a server to report on `path` since it was last synced; false
+    /// when none has. One that is still starting or indexing takes far longer than the
+    /// settle delay, and its silence is not "no problems".
+    pub async fn wait_for_report(&self, path: &Path, limit: Duration) -> bool {
+        let clients: Vec<_> = self.clients.lock().await.values().cloned().collect();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if clients.iter().any(|client| client.has_reported(path)) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn all_diagnostics(&self) -> Vec<Diagnostic> {
         let clients: Vec<_> = self.clients.lock().await.values().cloned().collect();
         clients
@@ -618,6 +635,59 @@ impl Default for LspManager {
 
 #[cfg(test)]
 mod tests {
+    /// A server that is still indexing says nothing for a while; one that found nothing
+    /// says so.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn silence_about_a_file_is_told_from_a_report_without_problems() {
+        use super::super::jsonrpc;
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let workspace = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let manager = LspManager::with_registry(LspServerRegistry::empty());
+        let (client_end, server_end) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_end);
+        let (sr, mut sw) = tokio::io::split(server_end);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(sr);
+            while let Ok(body) = jsonrpc::read_message(&mut reader).await {
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let uri = &message["params"]["textDocument"]["uri"];
+                let answer = match message["method"].as_str() {
+                    Some("initialize") => {
+                        json!({"jsonrpc":"2.0","id":message["id"],"result":{"capabilities":{}}})
+                    }
+                    Some("textDocument/didOpen") if uri.as_str().unwrap().ends_with("slow.rs") => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[]}})
+                    }
+                    _ => continue,
+                };
+                let answer = serde_json::to_vec(&answer).unwrap();
+                sw.write_all(&jsonrpc::encode(&answer)).await.unwrap();
+            }
+        });
+        let uri = url::Url::from_file_path(&root).unwrap().to_string();
+        let client = LspClient::connect(Box::new(cr), Box::new(cw), uri)
+            .await
+            .unwrap();
+        let config = super::super::registry::LspServerConfig {
+            command: "mock-no-spawn".into(),
+            args: vec![],
+            root_markers: vec![],
+            options: Default::default(),
+        };
+        let client = Arc::new(client);
+        let key = LspManager::client_key(root.clone(), &config);
+        manager.clients.lock().await.insert(key, client.clone());
+        for (name, reported) in [("slow.rs", true), ("never.rs", false)] {
+            let file = root.join(name);
+            client.sync_document(&file, "", "rust").await.unwrap();
+            let waited = manager.wait_for_report(&file, Duration::from_secs(5)).await;
+            assert_eq!(waited, reported, "{name}");
+            assert!(manager.diagnostics(&file).await.is_empty(), "{name}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn document_symbols_open_once_and_retry_on_the_same_client() {
         use super::super::jsonrpc;

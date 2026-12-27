@@ -15,6 +15,8 @@ use std::time::Duration;
 const MAX_LOCATIONS: usize = 200;
 const MAX_HOVER_CHARS: usize = 12_000;
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+/// How long a server that has not reported on a file yet is waited for.
+const REPORT_WAIT: Duration = Duration::from_secs(5);
 
 pub struct LspTool {
     manager: Arc<LspManager>,
@@ -417,6 +419,18 @@ impl Tool for LspTool {
                         return ok("LSP diagnostics query cancelled.");
                     }
                     return unavailable(error);
+                }
+                let reported = tokio::select! {
+                    reported = self.manager.wait_for_report(&path, REPORT_WAIT) => reported,
+                    _ = ctx.cancel.cancelled() => return ok("LSP diagnostics query cancelled."),
+                };
+                if !reported {
+                    return ok(format!(
+                        "The language server has not reported on {} yet; it may still be starting \
+                         or indexing. This does not mean there are no problems: ask again later, \
+                         or run the project's own check.",
+                        display_path(&path, &root)
+                    ));
                 }
                 let severity = diagnostic_severity.expect("validated diagnostics severity");
                 let mut diagnostics = self.manager.diagnostics(&path).await;

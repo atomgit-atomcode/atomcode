@@ -786,6 +786,12 @@ impl LspClient {
             .unwrap_or_default()
     }
 
+    /// Whether the server has reported on the document since it was last synced.
+    pub fn has_reported(&self, path: &Path) -> bool {
+        let reported = self.diagnostics.lock().unwrap();
+        reported.contains_key(&diagnostics_key(path))
+    }
+
     pub fn all_diagnostics(&self) -> Vec<Diagnostic> {
         self.diagnostics
             .lock()
@@ -895,7 +901,8 @@ fn parse_locations(value: &Value) -> Vec<Location> {
 }
 
 /// Parse a `textDocument/publishDiagnostics` params object into our `Diagnostic`s,
-/// keyed by the file path. An empty list clears that file's entry.
+/// keyed by the file path. An empty list is kept as one: the server looked and found
+/// nothing, which a file without an entry does not say.
 fn handle_publish(params: &Value, diagnostics: &DiagMap) {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
         return;
@@ -908,10 +915,6 @@ fn handle_publish(params: &Value, diagnostics: &DiagMap) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if items.is_empty() {
-        diagnostics.lock().unwrap().remove(&diagnostics_key(&path));
-        return;
-    }
     let file = path.display().to_string();
     let parsed: Vec<Diagnostic> = items
         .iter()
@@ -959,7 +962,8 @@ fn handle_publish(params: &Value, diagnostics: &DiagMap) {
             })
         })
         .collect();
-    if parsed.is_empty() {
+    if parsed.is_empty() && !items.is_empty() {
+        // Something was reported, but nothing that can be read: not "no problems".
         diagnostics.lock().unwrap().remove(&diagnostics_key(&path));
     } else {
         diagnostics
@@ -1507,6 +1511,8 @@ mod tests {
             0,
             "empty publish clears"
         );
+        // Which is not the same as never having heard of the file.
+        assert_eq!(dm.lock().unwrap().len(), 1);
     }
 
     #[test]
