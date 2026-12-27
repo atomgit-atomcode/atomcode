@@ -358,6 +358,10 @@ export async function streamChat(
   };
   resetIdleTimer();
   let terminalSeen = false;
+  // A standalone failure may close /chat with only an error. If the stream
+  // continues producing output, that earlier diagnostic cannot cover a later
+  // disconnect. A real done/stopped remains authoritative throughout.
+  let trailingError = false;
   try {
     const resp = await apiFetch('/chat', {
       method: 'POST',
@@ -372,7 +376,8 @@ export async function streamChat(
       // Preserve /chat's existing callback isolation; /live dispatch errors
       // propagate so its caller can reconnect rather than appear healthy.
       try {
-        if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
+        trailingError = event.type === 'error';
+        if (event.type === 'done' || event.type === 'stopped') {
           terminalSeen = true;
         }
         onEvent(event);
@@ -381,8 +386,8 @@ export async function streamChat(
   } catch (error) {
     // A terminal already delivered to the UI wins over a later stream failure.
     if (timedOut && !signal?.aborted) {
-      if (!terminalSeen) throw new ApiStreamInterruptedError();
-    } else if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
+      if (!terminalSeen && !trailingError) throw new ApiStreamInterruptedError();
+    } else if ((!terminalSeen && !trailingError) || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
       throw error;
     }
   } finally {
@@ -395,7 +400,7 @@ export async function streamChat(
     error.name = 'AbortError';
     throw error;
   }
-  if (!terminalSeen) {
+  if (!terminalSeen && !trailingError) {
     throw new ApiStreamInterruptedError();
   }
 }

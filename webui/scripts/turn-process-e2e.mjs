@@ -59,6 +59,7 @@ try {
   assert.equal(await historySource.getAttribute('href'),'https://example.com/history');
   const toggle=page.locator('.turn-process-toggle').first();
   assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+  assert.doesNotMatch(await toggle.textContent(),/failed/);
   assert.match(await toggle.textContent(),/4s/,'restored completion time must not be replaced by reconnect time');
   await toggle.click(); await page.getByText('HISTORY_PROCESS',{exact:true}).waitFor();
   await toggle.press('Enter');
@@ -67,11 +68,14 @@ try {
   await page.locator('.msg-search-input').fill('HISTORY_PROCESS');
   await page.getByText('HISTORY_PROCESS',{exact:true}).waitFor();
   await page.locator('.msg-search-input').press('Escape');
-  const beforeReload=connections;
-  await page.reload(); await page.getByText('HISTORY_FINAL',{exact:true}).waitFor();
-  await historySource.waitFor();
-  for(let attempt=0;attempt<100 && (connections<=beforeReload || !clients.size);attempt++) await page.waitForTimeout(20);
-  assert.ok(connections>beforeReload && clients.size,'reload established a new live subscriber');
+  async function reloadLive(){
+    const beforeReload=connections;
+    await page.reload(); await page.getByText('HISTORY_FINAL',{exact:true}).waitFor();
+    await historySource.waitFor();
+    for(let attempt=0;attempt<100 && (connections<=beforeReload || !clients.size);attempt++) await page.waitForTimeout(20);
+    assert.ok(connections>beforeReload && clients.size,'reload established a new live subscriber');
+  }
+  await reloadLive();
   assert.equal(await page.getByText('HISTORY_PROCESS',{exact:true}).count(),0);
   emit({type:'user',text:'LIVE_REQUEST'});
   await page.getByText('LIVE_REQUEST',{exact:true}).waitFor();
@@ -87,7 +91,7 @@ try {
   assert.equal(await page.locator('.btn-stop:visible').count(),1,'Stop remains available during retry');
   assert.equal(await page.locator('.provider-diagnostics:visible').count(),0,'no retry disclosure during the active request');
   assert.equal(await page.getByText('RETRY_DIAGNOSTIC_ONE',{exact:true}).count(),0);
-  emit({type:'text',content:'LIVE_FINAL'});
+  emit({type:'text',content:'LIVE_FINAL\n\n**Example**: `[Error: missing]`'});
   await page.getByText('LIVE_PROCESS',{exact:true}).waitFor();
   await page.getByText('LIVE_FINAL',{exact:true}).waitFor();
   assert.equal(await page.getByRole('link',{name:'Live source',exact:true}).count(),0);
@@ -99,24 +103,41 @@ try {
   await page.getByText('LIVE_FINAL',{exact:true}).waitFor();
   const liveSource=page.getByRole('link',{name:'Live source',exact:true});
   await liveSource.waitFor();
+  const example=page.locator('.timeline-message').filter({hasText:'[Error: missing]'});
+  await example.locator('strong').filter({hasText:'Example'}).waitFor();
+  await example.locator('code').filter({hasText:'[Error: missing]'}).waitFor();
+  assert.equal(await example.locator('.msg-copy-btn').count(),1);
+  assert.equal(await example.locator('.notice-error').count(),0);
+  assert.equal(await example.getByRole('link',{name:'Live source',exact:true}).count(),1);
   assert.equal(await liveSource.getAttribute('href'),'https://example.com/live');
   const untitledSource=page.getByRole('link',{name:'docs.example.com',exact:true});
   assert.equal(await untitledSource.getAttribute('href'),untitledUrl);
   assert.equal(await page.getByRole('link',{name:'Missing source',exact:true}).count(),0);
   await page.screenshot({path:'/tmp/atomcode-turn-process.png',fullPage:true});
+  assert.match(await page.locator('.turn-process-toggle').last().textContent(),/1 step failed/);
   await page.locator('.turn-process-toggle').last().click();
   await page.getByText('LIVE_PROCESS',{exact:true}).waitFor();
+  await page.locator('.tool-header .tool-annotation.error').filter({hasText:'Failed'}).waitFor();
+  const runs=page.locator('.tool-run-toggle');
+  await runs.first().click();
+  assert.equal(await runs.first().getAttribute('aria-expanded'),'true');
   const diagnostic=page.locator('.provider-diagnostics').last();
   await diagnostic.locator('summary').click();
   assert.match(await diagnostic.locator('pre').textContent(),/RETRY_DIAGNOSTIC_ONE\nRETRY_DIAGNOSTIC_TWO/);
   emit({type:'user',text:'CANCEL_REQUEST'});emit({type:'state',running:true});
   emit({type:'text',content:'CANCEL_PROCESS'});
+  await page.getByText('CANCEL_PROCESS',{exact:true}).waitFor();
+  assert.equal(await diagnostic.isVisible(),true,'the previous retry details stay available during the next turn');
   emit({type:'tool_start',id:'cancel-tool',name:'read',arguments:'{}'});
   emit({type:'tool_result',id:'cancel-tool',name:'read',output:'ok',success:true,duration_ms:1});
+  emit({type:'tool_start',id:'read-live',name:'read',arguments:'{}'});
+  emit({type:'tool_result',id:'read-live',name:'read',output:'ok',success:true,duration_ms:1});
   emit({type:'text',content:'CANCEL_PARTIAL'});
   emit({type:'state',running:false,stop_reason:'cancelled'});
   await page.getByText('CANCEL_PROCESS',{exact:true}).waitFor();
   await page.getByText('CANCEL_PARTIAL',{exact:true}).waitFor();
+  assert.deepEqual(await runs.evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-expanded'))),
+    ['true','false'],'reusing the first call id in another run must neither hide it nor carry its expansion over');
   emit({type:'user',text:'READ_REQUEST'});emit({type:'state',running:true});
   emit({type:'text',content:'READ_PROCESS\n\n' + Array.from({length:50},(_,i)=>`Reading line ${i}`).join('\n\n')});
   emit({type:'tool_start',id:'read-reading',name:'read',arguments:'{}'});
@@ -125,9 +146,68 @@ try {
   await page.getByText('READ_FINAL',{exact:true}).waitFor();
   await page.locator('.messages-container').last().evaluate(el=>{el.dispatchEvent(new WheelEvent('wheel',{deltaY:-120,bubbles:true}));el.scrollTop=0;el.dispatchEvent(new Event('scroll'));});
   await page.waitForTimeout(250);
-  emit({type:'state',running:false,stop_reason:'stopped'});
+  emit({type:'state',running:false,stop_reason:'stopped',stats:{
+    rounds:3,tool_calls:1,duration_ms:18000,prompt_tokens:60,completion_tokens:30,cached_tokens:0,
+  }});
   await page.waitForTimeout(300);
   assert.equal(await page.locator('.turn-process-toggle').last().getAttribute('aria-expanded'),'true','reading progress must not collapse on completion');
+
+  const stats=page.locator('.turn-stats');
+  const priorStats=await stats.textContent();
+  assert.match(priorStats,/18s/);
+  await page.locator('.jump-to-bottom').click();
+  assert.equal(await stats.textContent(),priorStats,'scrolling does not reset completed turn stats');
+
+  emit({type:'user',text:'LONG_RETRY'});emit({type:'state',running:true});
+  emit({type:'provider_retry',message:'BEFORE_SPLIT'});
+  for(let n=0;n<19;n++){
+    emit({type:'tool_start',id:'split-'+n,name:'read_file',arguments:'{}'});
+    emit({type:'tool_result',id:'split-'+n,name:'read_file',output:'done',success:true,duration_ms:1});
+  }
+  emit({type:'provider_retry',message:'AFTER_SPLIT'});
+  emit({type:'text',content:'SPLIT_FINAL'});
+  emit({type:'state',running:false,stop_reason:'stopped'});
+  await page.getByText('SPLIT_FINAL',{exact:true}).waitFor();
+  const splitDetails=page.locator('.provider-diagnostics').filter({hasText:'BEFORE_SPLIT'});
+  await splitDetails.waitFor();
+  const lastToggle=page.locator('.turn-process-toggle').last();
+  if(await lastToggle.getAttribute('aria-expanded')==='false')await lastToggle.click();
+  assert.equal(await splitDetails.count(),1);
+  assert.equal(await splitDetails.locator('pre').textContent(),'BEFORE_SPLIT\nAFTER_SPLIT');
+
+  await page.evaluate(()=>localStorage.setItem('atomcode.processDetail','compact'));
+  await reloadLive();
+  const initialRows=await page.locator('.timeline-message').count();
+  emit({type:'user',text:'COMPACT_REQUEST'});emit({type:'state',running:true});
+  emit({type:'tool_start',id:'ok',name:'read_file',arguments:'{}'});
+  await page.locator('.tool-header .tool-annotation.pending').waitFor();
+  emit({type:'tool_result',id:'ok',name:'read_file',output:'ok',success:true,duration_ms:1});
+  await page.locator('.tool-header').waitFor({state:'detached'});
+  assert.equal(await page.locator('.tool-list').count(),0,'no wrapper for a hidden successful step');
+  assert.equal(await page.locator('.timeline-message').count(),initialRows,'no blank assistant row in compact mode');
+  emit({type:'tool_start',id:'poll',name:'bash_poll',arguments:'{"job_id":"bg-2"}'});
+  emit({type:'tool_result',id:'poll',name:'bash_poll',output:'compiler failed\nstatus: exited (code 2)',success:true,duration_ms:1});
+  emit({type:'tool_start',id:'incomplete',name:'review',arguments:'{}'});
+  emit({type:'tool_result',id:'incomplete',name:'review',output:'Code review incomplete',success:false,duration_ms:1});
+  emit({type:'tool_start',id:'bad',name:'read_file',arguments:'{}'});
+  emit({type:'tool_result',id:'bad',name:'read_file',output:'unreadable',success:false,duration_ms:1});
+  await page.getByText('Process exited (2)',{exact:true}).waitFor();
+  await page.getByText('Incomplete',{exact:true}).waitFor();
+  await page.locator('.tool-header .tool-annotation.error').filter({hasText:'Failed'}).waitFor();
+  assert.equal(await page.locator('.tool-header').count(),3,'a hidden run leader cannot hide its failed steps');
+  emit({type:'state',running:false,stop_reason:'stopped'});
+  emit({type:'user',text:'OLD_REPLY'});emit({type:'state',running:true});
+  emit({type:'text',content:'OLD_BUFFER'});
+  emit({...snapshot(),messages:[]});
+  emit({type:'state',running:false});
+  emit({type:'error',message:'NO_ACTIVE_ASSISTANT'});
+  emit({type:'error',message:'NO_ACTIVE_ASSISTANT'});
+  const sessionError=page.locator('.notice-error').filter({hasText:'NO_ACTIVE_ASSISTANT'});
+  await sessionError.waitFor();
+  await page.waitForTimeout(100);
+  assert.equal(await sessionError.count(),1);
+  assert.equal(await page.locator('.timeline-message .notice-error').count(),0);
+  assert.equal(await page.getByText('OLD_BUFFER',{exact:true}).count(),0);
   assert.deepEqual(errors,[]);
   console.log('PASS: history collapse, keyboard expansion, reload, live process, Web sources, completion and cancellation');
 } finally {

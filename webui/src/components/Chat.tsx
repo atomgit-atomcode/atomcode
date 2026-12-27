@@ -20,13 +20,13 @@ import { TaskSpecifications } from './TaskSpecifications';
 import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
-import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
+import { processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
 import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
-import { StreamTextFlush } from '../lib/streamTextFlush';
+import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs } from '../lib/replyStream';
 import { BrandMark } from './BrandMark';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
 import type { ConversationInfo } from './SessionInfo';
@@ -34,7 +34,7 @@ import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
 import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
-import { loadAfterSessionSwitch } from '../lib/sessionSwitch';
+import { loadAfterSessionSwitch, readHistoryPage, type InitialHistoryState } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
 import { useSkills, refreshSkills, invalidateSkills } from '../skills';
 import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabilities } from '../api';
@@ -119,8 +119,8 @@ import {
   ensureActiveDescendantVisible,
   splitAtToken,
 } from '../lib/atMention';
-import { completedToolPatch, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
-import { groupToolRuns, NO_RUNS, type ToolRuns } from '../lib/toolRuns';
+import { appendToolOutput, completedToolPatch, historyToolPatch, historyToolRow, settlePendingToolParts, toolIntent, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
+import { groupToolRuns, needsAttention, NO_RUNS, type ToolRuns } from '../lib/toolRuns';
 import { ToolRun } from './ToolRun';
 import { ToolTypeIcon } from './ToolIcon';
 import { backgroundPresentation, groupEmptyPolls, type PollGroups } from '../lib/backgroundTools';
@@ -187,6 +187,8 @@ import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAs
 import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
 
 interface Message {
+  /** The browser-local assistant placeholder, stable through timeline splits. */
+  replyId?: string;
   retryDiagnostics?: string[];
   turnStop?: string;
   recapKey?: string;
@@ -228,7 +230,7 @@ interface QueuedMessage {
   approvalMode?: ApprovalMode;
 }
 
-/** Concatenate all text segments (error-detection, skill-title, etc.). */
+/** Concatenate only the authored text, excluding tools and diagnostics. */
 function messageText(m: Message): string {
   return m.parts.reduce((acc, p) => (p.kind === 'text' ? acc + p.text : acc), '');
 }
@@ -268,7 +270,7 @@ function formatMsgTime(ts: number | undefined, compact = false): string {
 /** Format all parts of a message as readable text (including tool calls and their
  *  output), matching what is displayed on the page. Used by the copy button to
  *  copy the full visible content of an assistant turn. */
-function messageFullText(m: Message): string {
+function messageFullText(m: Message, t: ReturnType<typeof useT>): string {
   const lines: string[] = [];
   for (const p of m.parts) {
     if (p.kind === 'text') {
@@ -278,8 +280,8 @@ function messageFullText(m: Message): string {
       lines.push(`🔧 ${displayToolName(tool.name)}`);
       const detail = formatToolDetail(tool.name, tool.args);
       if (detail) lines.push(`   ${detail}`);
-      if (tool.args) lines.push(`   参数: ${tool.args}`);
-      if (tool.output) lines.push(`   输出: ${tool.output}`);
+      if (tool.args) lines.push(`   ${t('tool.args')}: ${tool.args}`);
+      if (tool.output) lines.push(`   ${t(tool.outputIsSummary ? 'tool.outputSummary' : 'tool.output')}: ${tool.output}`);
     } else if (p.kind === 'notice') {
       lines.push(p.text);
     } else if (p.kind === 'rate_limited') {
@@ -784,9 +786,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (pending.length === 0) return;
     const draft = pendingSteersToDraft(pending);
     const pendingIds = new Set(pending.map((item) => item.id));
-    setMessages((current) => current.filter((message) => !(
-      message.pendingSteerId !== undefined && pendingIds.has(message.pendingSteerId)
-    )));
+    replies.flush();
+    const continuingId = busyRef.current ? replies.current?.id : undefined;
+    setMessages(current => withoutPendingInputs(current, pendingIds, continuingId));
     setInput((current) => [draft.text, current].filter(Boolean).join('\n'));
     restoreImages(draft.images);
     setPendingSteers((current) => current.filter((item) => !pendingIds.has(item.id)));
@@ -830,8 +832,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // assistant transcript. Replacing this value also deduplicates repeated
   // failures for the same session/path.
   const [persistenceWarning, setPersistenceWarning] = useState<string | null>(null);
-  // 正在拉取某会话历史：用于抑制落地页，避免切到「有内容的会话」时先闪一下落地页。
-  const [loading, setLoading] = useState(sessionId != null);
+  // The first read is independent of older-page errors and /chat/active discovery.
+  const [initialHistory, setInitialHistory] = useState<InitialHistoryState>(
+    sessionId ? 'metadata' : 'ready',
+  );
   const [provider, setProvider] = useState<string | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<{
     provider: string;
@@ -971,15 +975,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<string | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
-  // Streaming reply text reaches the transcript at a fixed rate (one update per
-  // window) instead of once per SSE fragment: Markdown re-parses and re-sanitizes
-  // the whole reply on every render, so per-fragment commits made parsing cost
-  // follow the model's chunking. Flushed before every non-text event and at
-  // stream end; discarded when the transcript it was headed for is replaced.
-  const streamTextRef = useRef<StreamTextFlush | null>(null);
-  if (streamTextRef.current === null) {
-    streamTextRef.current = new StreamTextFlush((text) => appendToLastAssistant(text));
-  }
   const [liveTurnRevision, setLiveTurnRevision] = useState(0);
   const liveLifecycleRef = useRef(createLiveLifecycleState());
   // Wall-clock of the last byte received on the /live stream (any event OR the
@@ -1022,6 +1017,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // the session id would let the first A's late active-check/cancel result
   // mutate the replacement A view.
   const sessionGenerationRef = useRef(0);
+  const [replies] = useState(() => new ReplyStream(
+    () => syncRef.current ? liveAbortRef.current?.signal : sessionGenerationRef.current,
+    (id, text) => setMessages(current => appendReplyText(current, id, text)),
+  ));
   const renderedSessionIdRef = useRef(sessionId);
   if (renderedSessionIdRef.current !== sessionId) {
     // Advance during render, before a passive effect can abort the old reader.
@@ -1131,6 +1130,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   const switchReadyRef = useRef<{ id: string; generation: number; ready: Promise<boolean> } | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
+  function cancelInitialHistory() {
+    historyAbortRef.current?.abort();
+    setInitialHistory('ready');
+  }
   useEffect(() => () => { historyAbortRef.current?.abort(); serverHistoryRequest.current?.abort(); }, []);
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
   const messageCacheRef = useRef<Map<string, Message[]>>(new Map());
@@ -1289,7 +1292,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   // 切换/恢复会话时重置画布并加载历史。依赖 project_hash：刷新后 sessionId 先于
-  // 元数据就绪，此时只显示提示；待 App 从会话列表回填 project_hash，本 effect 因
+  // 元数据就绪，此时只显示加载骨架；待 App 从会话列表回填 project_hash，本 effect 因
   // 依赖变化重跑，再真正拉取历史。
   useEffect(() => {
     // 会话 id 变化（外部切换 / 新建按钮）才重置画布。本 Chat 自建会话首条消息完成后
@@ -1322,6 +1325,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return;
         }
       }
+      replies.discard();
       const detachedRequestId = requestIdRef.current;
       const detachedController = abortRef.current;
       if (prevId && messagesRef.current.length > 0) {
@@ -1406,9 +1410,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setTurnStats(null);
       setHistoryHint(null);
       setPersistenceWarning(null);
-      // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
-      // 无 id（新建）则不加载、直接落地。
-      setLoading(sessionId != null && !cached);
+      setInitialHistory(sessionId ? 'metadata' : 'ready');
       // sync 模式：本端切到另一个会话时，请后端打开它。本窗口显示的正是 TUI 当前
       // 会话、且没有别的窗口也在同步时，TUI 一起切过去；否则在旁边另起运行时，
       // TUI 和别的窗口都不动。
@@ -1514,24 +1516,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
     const projectHash = activeSession?.project_hash;
     if (!projectHash || (activeSession && activeSession.id !== sessionId)) {
-      // 还没拿到对齐的 project_hash / activeSession：先给「继续会话」提示，等其到位再由本 effect 重跑加载。
-      setHistoryHint(t('chat.continueSession', { id: sessionId.slice(0, 8) }));
-      setLoading(false);
+      setInitialHistory('metadata');
       return;
     }
 
     // 标记已为该会话发起加载，避免并发/重复。
     loadedForRef.current = sessionId;
-    const cached = messageCacheRef.current.get(sessionId);
-    if (!cached) {
-      setLoading(true);
-    }
     const loadId = sessionId;
     const loadGeneration = sessionGenerationRef.current;
     const loadRecoveryRevision = chatRecoveryRevision.current;
-    const historyController = new AbortController();
-    historyAbortRef.current?.abort();
-    historyAbortRef.current = historyController;
     const pendingSwitch = switchReadyRef.current;
     const accepted = pendingSwitch?.id === loadId && pendingSwitch.generation === loadGeneration
       ? pendingSwitch.ready : undefined;
@@ -1571,65 +1564,53 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
         if (nextHint) setHistoryHint(nextHint);
       });
-    loadAfterSessionSwitch(accepted,
-      () => !historyController.signal.aborted && activeIdRef.current === loadId
-        && sessionGenerationRef.current === loadGeneration,
-      () => Promise.allSettled([getSessionPage(projectHash, loadId, historyController.signal)]))
-      .then((results) => {
-        if (!results || historyController.signal.aborted) return;
-        const [sessionResult] = results;
-        // Generation also covers A -> B -> A; id equality alone is insufficient.
-        if (
-          activeIdRef.current !== loadId ||
-          sessionGenerationRef.current !== loadGeneration
-        ) return;
-
-        let nextHint: string | null = null;
-        if (sessionResult.status === 'fulfilled' && sessionResult.value && Array.isArray(sessionResult.value.messages)) {
-          setServerHistory({ session: loadId, cursor: sessionResult.value.history_older, baseline: sessionResult.value.history_older });
-          updateSummaryCount(sessionResult.value.summary_count);
-          const currentCached = messageCacheRef.current.get(loadId);
-          const cachedTodos = todoCacheRef.current.get(loadId);
-          const cachedTodoVisibility = todoVisibilityCacheRef.current.get(loadId);
-          // Convert loaded messages to display format (reuses sessionMessagesToDisplay).
-          const loaded = restoreSessionMessages(sessionResult.value);
-
-          if (currentCached && currentCached.length > 0) {
-            // If the loaded messages from the backend are shorter than the cached messages,
-            // it means the backend task is still running or hasn't saved yet.
-            // Keep the cached messages and do not overwrite them with stale backend history.
-            if (sessionResult.value.history_seed || sessionResult.value.history_older || loaded.length >= (messageCacheCountRef.current.get(loadId) ?? currentCached.length)) {
-              setMessages(loaded);
-              messageCacheRef.current.delete(loadId);
-              messageCacheCountRef.current.delete(loadId);
-            } else {
-              // `sessionMessagesToDisplay` also projects Todo state. If the
-              // persisted transcript loses to our longer local cache, restore
-              // the matching local Todo projection as well; otherwise the
-              // canvas and task card would represent different revisions.
-              restoreTodoTitles(currentCached);
-              if (cachedTodos) replaceTodoItems(cachedTodos);
-              if (cachedTodoVisibility !== undefined) {
-                setTodoPanelVisible(cachedTodoVisibility);
-              }
-            }
-          } else if (loaded.length > 0) {
-            // A newly loaded session starts at the bottom regardless of prior scroll state.
-            atBottomRef.current = true;
-            setMessages(loaded);
-          }
-        } else {
-          loadedForRef.current = null;
-          nextHint = t('chat.continueSession', { id: loadId.slice(0, 8) });
-        }
-
-
-        setHistoryHint(nextHint);
-        setLoading(false);
-      });
+    void readInitialHistory(projectHash, loadId, accepted);
     // A fork may resolve its metadata later within the same project bucket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.id, activeSession?.project_hash]);
+
+  // Retry only the display read. The switch and operation discovery have their
+  // own lifecycles and must not be repeated by a history button.
+  async function readInitialHistory(projectHash: string, id: string, accepted?: Promise<boolean>) {
+    const generation = sessionGenerationRef.current;
+    const controller = new AbortController();
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = controller;
+    const current = () => !controller.signal.aborted && activeIdRef.current === id
+      && sessionGenerationRef.current === generation;
+    const cached = messageCacheRef.current.get(id);
+    // A cached conversation keeps its canvas while the refresh runs; only a
+    // cold read may cover it with the loading skeleton.
+    setInitialHistory(cached?.length ? 'ready' : 'loading');
+    const result = await loadAfterSessionSwitch(accepted, current,
+      () => readHistoryPage(() => getSessionPage(projectHash, id, controller.signal), Boolean(cached?.length)));
+    if (!current() || !result) return;
+    setInitialHistory(result.state);
+    if (result.state !== 'ready') {
+      if (loadedForRef.current === id) loadedForRef.current = null;
+      return;
+    }
+    const { detail } = result;
+    setServerHistory({ session: id, cursor: detail.history_older, baseline: detail.history_older });
+    updateSummaryCount(detail.summary_count);
+    const cachedTodos = todoCacheRef.current.get(id);
+    const cachedVisibility = todoVisibilityCacheRef.current.get(id);
+    const loaded = restoreSessionMessages(detail);
+    // A shorter, unpaged backend transcript can lag behind a running turn.
+    // Keep the local messages and the matching Todo projection together.
+    if (cached?.length && !detail.history_seed && !detail.history_older
+        && loaded.length < (messageCacheCountRef.current.get(id) ?? cached.length)) {
+      restoreTodoTitles(cached);
+      if (cachedTodos) replaceTodoItems(cachedTodos);
+      if (cachedVisibility !== undefined) setTodoPanelVisible(cachedVisibility);
+    } else if (loaded.length || cached?.length) {
+      if (!cached?.length) atBottomRef.current = true;
+      replies.discard();
+      setMessages(loaded);
+      messageCacheRef.current.delete(id);
+      messageCacheCountRef.current.delete(id);
+    }
+  }
 
   // Only retry a failed discovery read. Lost submissions and failed stops
   // have different semantics and still require explicit reconciliation.
@@ -1704,10 +1685,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     scrollRestorationRef.current?.interact();
     atBottomRef.current = true;
     setShowJumpBtn(false);
-    // Completion stats belong to the previous turn. Clear them as soon as a
-    // new message is actually delivered so stale data is never shown while
-    // the next turn is running or after an early transport failure.
-    setTurnStats(null);
     const el = scrollRef.current;
     const generation = sessionGenerationRef.current;
     if (el) requestAnimationFrame(() => {
@@ -1813,6 +1790,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // component unmounts while sync is on.
   useEffect(() => () => {
     syncEpoch.current++;
+    replies.discard();
+    requestIdRef.current = null;
     finishRelaySwitch();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
@@ -1964,6 +1943,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // subscription would re-deliver every turn event (duplicate tool rows, double
     // token counts). startLiveStream is reachable from mount, toggleSync, and
     // session_switched — without this, those overlap into N concurrent streams.
+    replies.flush();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) {
       clearTimeout(reconnectTimerRef.current);
@@ -1987,6 +1967,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // Superseded by a newer stream (session switch / manual toggle / watchdog)
       // — that one owns reconnection now.
       if (controller.signal.aborted) return;
+      replies.flush();
       // A connection that stayed up a while was healthy → reset the backoff so a
       // later idle-death starts fresh. A connect that dies immediately keeps
       // escalating, so a broken/flapping daemon backs off and eventually falls
@@ -2007,6 +1988,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         offlineAttempts = 0;
       }
       if (error instanceof SseEventTooLargeError || attempt > 6) {
+        const message = t('sync.reconnectFailed');
+        pushReplyNotice(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message, 'error');
         stopLiveStream();
         liveLifecycleRef.current = createLiveLifecycleState();
         restorePendingSteers();
@@ -2016,9 +1999,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         returnQueued();
         setLiveApprovals([]);
         setUserInputReq(null);
-        const message = t('sync.reconnectFailed');
         setHistoryHint(message);
-        pushNoticeToLastAssistant(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message);
         return;
       }
       const delay = Math.min(1000 * 2 ** ((offline ? offlineAttempts : attempt) - 1), 15000);
@@ -2057,6 +2038,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function stopLiveStream(detaching = false) {
+    replies.finish();
     syncEpoch.current++;
     // Manual detach still needs the standalone history and active-chat checks.
     finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
@@ -2161,20 +2143,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const parts: MsgPart[] = [];
         if (msg.content) parts.push({ kind: 'text', text: msg.content });
         for (const tc of msg.tool_calls ?? []) {
-          const args = tc.arguments || tc.display || '';
-          parts.push({
-            kind: 'tool',
-            tool: {
-              id: tc.id,
-              name: tc.name,
-              args,
-              detail: formatToolDetail(tc.name, args, todoTitles),
-              intent: toolIntent(args),
-              status: 'done',
-            },
-          });
-          const part = parts[parts.length - 1];
-          if (part.kind === 'tool') displayTools.set(tc.id, part.tool);
+          const tool = historyToolRow(tc);
+          const { args } = tool;
+          tool.detail = formatToolDetail(tc.name, args, todoTitles);
+          parts.push({ kind: 'tool', tool });
+          displayTools.set(tc.id, tool);
           pendingTodoCalls.set(tc.id, { name: tc.name, args });
           if (isTodoTool(tc.name)) {
             orderedTodoCalls.push({ id: tc.id, name: tc.name, args });
@@ -2186,7 +2159,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const result = msg.tool_result;
         const tool = displayTools.get(result.call_id);
         if (tool) {
-          Object.assign(tool, completedToolPatch(result.success, result.summary, result.images, undefined, result.diff_stats));
+          Object.assign(tool, historyToolPatch(result, msg.content));
           tool.webSource = webSourceUpdate(tool.name, tool.args, msg.content ?? '', result.success);
           const pending = pendingTodoCalls.get(result.call_id);
           if (pending && isTodoTool(pending.name)) {
@@ -2278,6 +2251,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function onLiveEvent(e: LiveWireEvent) {
+    // The live-only cases below bypass handleEvent, including idle, approvals,
+    // diagnostics and the next input. A snapshot replaces the entire tail.
+    if (e.type === 'snapshot') replies.discard();
+    else if (e.type !== 'text') replies.flush();
     if (e.type === 'loop_changed') {
       recapAutonomy.current.loop = e.active;
       setLoopSampledAt(Date.now());
@@ -2313,7 +2290,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       promptHistoryRef.current.reset();
       promptHistoryRevision.current++;
       liveSessionObservationRef.current++;
-      historyAbortRef.current?.abort();
+      cancelInitialHistory();
       serverHistoryRequest.current?.abort();
       serverHistoryRequest.current = null;
       setServerHistoryLoading(false);
@@ -2324,7 +2301,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       updateSummaryCount(e.summary_count);
       setCompacting(false);
       setLiveSnapshotReady(true);
-      setLoading(false);
       setGoalSampledAt(Date.now());
       setGoalProgress(e.goal ?? null);
       goalRef.current = e.goal ?? null;
@@ -2472,9 +2448,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
     // 会话切换：另一端（webui 新建对话 / TUI /session）创建了新会话，
     // 本端跟随切换——更新 session id 并重置画布。
-    // 不设置 loadedForRef：让 Chat useEffect 在 activeSession 到位后
-    // 正常走 getSession 加载（空）历史并清除 historyHint；
-    // 否则 loadedForRef 会阻止加载，导致 historyHint 永远不被清除。
+    // 等待匹配的元数据再加载历史；若实时快照先到，直接采用快照。
     // 重启 SSE 连接以取得新会话的 authoritative snapshot 和 replay window。
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
@@ -2513,9 +2487,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         onSessionId(e.session_id);
         todoTitlesRef.current.clear();
         resetTodoBatch(true, false);
-        streamTextRef.current?.discard();
+        replies.discard();
         setMessages([]);
-        setLoading(true);
+        historyAbortRef.current?.abort();
+        loadedForRef.current = null;
+        setInitialHistory('metadata');
         // bot review P2: 切换会话时重置搜索状态,避免残留关键词过滤新会话、matchIdx 超界致计数错乱。
         setSearch('');
         setMatchIdx(0);
@@ -2579,11 +2555,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           }
         }
         // Append the peer's user message + empty assistant placeholder
+        cancelInitialHistory();
+        const reply = replies.start(randomId());
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
           { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id },
-          { role: 'assistant', parts: [] },
+          { role: 'assistant', parts: [], replyId: reply.id },
         ]);
         break;
       }
@@ -2612,18 +2590,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           setSwitchRetryTarget(null);
         }
         if (e.running) {
-          // Text still buffered belongs to the round before.
-          streamTextRef.current?.flush();
           const goal = goalRef.current;
           const opened = goalRoundRef.current;
-          if (goal?.active && goal.control_id) goalRoundRef.current = goalRoundKey(goal);
-          setMessages(prev => {
-            const opening = goalRoundOpening(goal, opened, prev);
-            if (!opening) return prev;
-            return [...prev,
-              ...(opening.prompt ? [{ role: 'user' as const, parts: [{ kind: 'text' as const, text: opening.prompt }], ts: Date.now() }] : []),
-              { role: 'assistant' as const, parts: [] }];
-          });
+          const round = goal?.active && goal.control_id ? goalRoundKey(goal) : null;
+          if (round) goalRoundRef.current = round;
+          // A replay or autonomous round can start without a user echo. Give
+          // it a destination of its own, never the last completed history row.
+          if (!replies.current || (round && opened && round !== opened)) {
+            cancelInitialHistory();
+            const reply = replies.start(randomId());
+            setMessages(prev => {
+              const opening = goalRoundOpening(goal, opened, prev);
+              return [...prev,
+                ...(opening?.prompt ? [{ role: 'user' as const, parts: [{ kind: 'text' as const, text: opening.prompt }], ts: Date.now() }] : []),
+                { role: 'assistant' as const, parts: [], replyId: reply.id }];
+            });
+          }
         }
         if (e.running) setTurnStats(null);
         else if (terminal) setTurnStats(completedTurnStats(e.stats, e.stop_reason));
@@ -2648,6 +2630,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // receipt lands as `release` (terminal now consumed) and drops it.
             setPendingSteers((pending) => pending.filter((item) => !item.confirmed));
           }
+          replies.finish();
           setLiveApprovals((pending) => pending.filter((request) => request.session_scoped));
           setUserInputReq((current) => retainContinuedUserInput(current, !terminal.discardQueued));
           if (e.stop_reason !== 'policy_denied') setPolicyIntervention(null);
@@ -2702,7 +2685,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           message: e.message,
         });
         liveLifecycleRef.current = lifecycle.state;
-        pushNoticeToLastAssistant(t('chat.error', { msg: lifecycle.diagnostic ?? e.message }));
+        pushError(lifecycle.diagnostic ?? e.message);
         break;
       }
       case 'permission_request': {
@@ -2800,7 +2783,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           liveLifecycleRef.current.running || busyRef.current,
         );
         if (!detach.allowed) {
-          pushNoticeToLastAssistant(t('sync.stopBeforeDetach'));
+          pushReplyNotice(t('sync.stopBeforeDetach'));
           return prev;
         }
       }
@@ -2853,29 +2836,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     });
   }
 
-  function appendToLastAssistant(content: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      const parts = last.parts.slice();
-      const tail = parts[parts.length - 1];
-      if (tail && tail.kind === 'text') {
-        // Continue the current text run.
-        parts[parts.length - 1] = { kind: 'text', text: tail.text + content };
-      } else {
-        // First text, or text after a tool → start a new text segment so the
-        // chronological order (…tool → text…) is preserved.
-        parts.push({ kind: 'text', text: content });
-      }
-      return [...prev.slice(0, -1), { ...last, parts }];
-    });
-  }
-
   /** Stamp the assistant when the turn actually finishes. The optimistic
    *  placeholder intentionally has no clock, keeping reply completion distinct
    *  from the user's submission time. */
   function stampLastAssistantCompletion(ts = Date.now(), stopReason?: string, scope = activeIdRef.current, recapKey?: string) {
+    const replyId = replies.current?.id;
+    if (!replyId) return;
     const viewport = scrollRef.current;
     const readingProcess = processReadIntent.current && viewport
       && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > BOTTOM_SLACK;
@@ -2887,7 +2853,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     processReadIntent.current = false;
     setMessages((prev) => {
       for (let index = prev.length - 1; index >= 0; index -= 1) {
-        if (prev[index].role !== 'assistant') continue;
+        if (prev[index].role !== 'assistant' || prev[index].replyId !== replyId) continue;
         const next = prev.slice();
         next[index] = { ...next[index], ts: next[index].ts ?? ts, turnStop: stopReason ?? next[index].turnStop, parts: settlePendingToolParts(next[index].parts) };
         if (recapKey) next[index].recapKey = recapKey;
@@ -2899,13 +2865,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   // 命令输出以独立 system 消息追加进转录，与 assistant 消息分离。
   // 若流式 assistant 回复正在进行（busy），把 notice 插到它之前，
-  // 确保 appendToLastAssistant 始终以真正的 assistant 气泡为最后一条。
+  // 让流式正文和工具更新的目标气泡留在末尾。
   // A failure the person has to see. The history hint alone is drawn only over
   // an empty conversation, and a synced page always carries the terminal's —
   // so a refused send used to flash its bubble and vanish without a word.
   function reportFailure(text: string) {
     setHistoryHint(text);
-    pushCommandNotice(text);
+    pushCommandNotice(text, false, 'error');
   }
 
   /** `/chat` queue after a turn that did not finish by itself: the words go
@@ -3077,7 +3043,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     setAttachError(t(images.length ? 'attach.requestTooLarge' : 'chat.requestTooLarge'));
   }
 
-  function pushCommandNotice(text: string, contextSummary = false) {
+  function pushCommandNotice(text: string, contextSummary = false, tone?: 'error') {
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       const insertBeforeBusyAssistant = !!(last && last.role === 'assistant' && busyRef.current);
@@ -3087,9 +3053,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // (the reported "刷了一屏"). The run resets once real content follows, so a
       // genuine later repeat still shows.
       if (isDuplicateTrailingNotice(prev, text, insertBeforeBusyAssistant)) return prev;
-      const note: Message = { role: 'system', parts: [{ kind: 'notice', text }], ts: Date.now(), contextSummary };
+      const note: Message = { role: 'system', parts: [{ kind: 'notice', text, tone }], ts: Date.now(), contextSummary };
       // Keep an in-flight streaming assistant reply as the last element so
-      // appendToLastAssistant still targets IT, not this notice.
+      // tool and text updates still target the current assistant.
       if (insertBeforeBusyAssistant) {
         return [...prev.slice(0, -1), note, last];
       }
@@ -3105,13 +3071,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!projectHash) return;
     const generation = sessionGenerationRef.current;
     const liveObservation = liveSessionObservationRef.current;
+    const replyRevision = replies.revision;
     try {
       const detail = await getSessionPage(projectHash, id, signal);
       if (!signal?.aborted && activeIdRef.current === id
           && sessionGenerationRef.current === generation
-          && liveSessionObservationRef.current === liveObservation) {
+          && liveSessionObservationRef.current === liveObservation
+          && replies.revision === replyRevision && !busyRef.current) {
+        cancelInitialHistory();
         setServerHistory({ session: id, cursor: detail.history_older, baseline: detail.history_older });
         updateSummaryCount(detail.summary_count);
+        replies.discard();
         setMessages(restoreSessionMessages(detail));
       }
     } catch { /* refresh failure is non-fatal; the notice still gives feedback */ }
@@ -3591,30 +3561,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
-  // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
-  // never styled as an error). Mirrors appendToLastAssistant's last-assistant guard.
-  function pushNoticeToLastAssistant(text: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      const parts: MsgPart[] = [...last.parts, { kind: 'notice', text }];
-      return [...prev.slice(0, -1), { ...last, parts }];
-    });
+  function pushReplyNotice(text: string, tone: 'error' | 'warning' | 'info' = 'info', reason?: string) {
+    replies.flush();
+    const update = replyNotice(replies.current, { kind: 'notice', text, tone, reason });
+    if (update) setMessages(update);
   }
 
-  /** Why the turn ended early, said once: stopping it is not a failure, and an
-   * error already shown as a warning is completed rather than repeated. */
+  function pushError(message: string) {
+    const text = sessionHeldElsewhere(message) ? t('chat.sessionInUse') : t('chat.error', { msg: message });
+    pushReplyNotice(text, 'error', message);
+  }
+
   function pushIncompleteNotice(stopReason: string | undefined, detail: string) {
-    const text = stopReason === 'cancelled' ? t('chat.stoppedByUser') : t('chat.incomplete', { msg: detail });
-    const shown = t('chat.warning', { msg: detail });
-    setMessages((prev) => {
-      const last = prev[prev.length - 1];
-      if (last?.role !== 'assistant') return prev;
-      const tail = last.parts[last.parts.length - 1];
-      const kept = tail?.kind === 'notice' && tail.text === shown ? last.parts.slice(0, -1) : last.parts;
-      return [...prev.slice(0, -1), { ...last, parts: [...kept, { kind: 'notice', text }] }];
-    });
+    if (stopReason === 'cancelled') pushReplyNotice(t('chat.stoppedByUser'));
+    else pushReplyNotice(t('chat.incomplete', { msg: detail }), 'warning', detail);
   }
 
   function pushRateLimitedToLastAssistant(text: string) {
@@ -3646,30 +3606,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     });
   }
 
-  function appendToolOutput(chunk: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      // Append to the most recent tool segment's output.
-      let idx = -1;
-      for (let i = last.parts.length - 1; i >= 0; i--) {
-        if (last.parts[i].kind === 'tool') {
-          idx = i;
-          break;
-        }
-      }
-      if (idx < 0) return prev;
-      const parts = last.parts.slice();
-      const tp = parts[idx] as { kind: 'tool'; tool: ToolRow };
-      parts[idx] = {
-        kind: 'tool',
-        tool: { ...tp.tool, output: (tp.tool.output ?? '') + chunk },
-      };
-      return [...prev.slice(0, -1), { ...last, parts }];
-    });
-  }
-
   function addToolToLastAssistant(tool: ToolRow) {
     setMessages((prev) => {
       if (prev.length === 0) return prev;
@@ -3685,7 +3621,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function handleEvent(event: SSEEvent) {
     // Buffered reply text must land on screen before whatever follows it: tool
     // rows, approval cards, artifacts and terminals all keep their order.
-    if (event.type !== 'text' && event.type !== 'artifact_content') streamTextRef.current?.flush();
+    if (event.type !== 'text' && event.type !== 'artifact_content') replies.flush();
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active, event.elapsed_ms, event.utilization);
@@ -3720,7 +3656,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
       case 'text':
         setModelPhase('replying');
-        streamTextRef.current?.push(event.content);
+        replies.push(event.content);
         break;
 
       case 'reasoning':
@@ -3748,18 +3684,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
 
       case 'tool_output':
-        appendToolOutput(event.chunk);
-        break;
-
       case 'tool_progress':
         setMessages((prev) => {
-          if (prev.length === 0) return prev;
           const last = prev[prev.length - 1];
-          if (last.role !== 'assistant') return prev;
-          return [
-            ...prev.slice(0, -1),
-            { ...last, parts: updateToolProgress(last.parts, event.id, event.progress) },
-          ];
+          if (last?.role !== 'assistant') return prev;
+          const parts = event.type === 'tool_output'
+            ? appendToolOutput(last.parts, event.chunk)
+            : updateToolProgress(last.parts, event.id, event.progress);
+          return parts === last.parts ? prev : [...prev.slice(0, -1), { ...last, parts }];
         });
         break;
 
@@ -3872,27 +3804,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         break;
 
       case 'error':
-        setCompacting(false);
-        stampLastAssistantCompletion(Date.now(), 'error');
-        resetTodoBatch(false);
-        // A session another atomcode holds says so in words, with what to do —
-        // not the session store's own line about leases.
-        appendToLastAssistant(
-          '\n\n' +
-            (sessionHeldElsewhere(event.message)
-              ? t('chat.sessionInUse')
-              : t('chat.error', { msg: event.message })),
-        );
-        transitionChatRecovery({ type: 'authoritative_terminal' });
-        setBusy(false);
-        returnQueued(); // 出错：排队消息退回输入框
-        onPermissionResolved?.(null);
-        setUserInputReq(null);
-        finishTurnNotification({
-          stopReason: 'error',
-          sessionId: activeIdRef.current ?? undefined,
-          message: event.message,
-        });
+        // A diagnostic can precede more output or an authoritative done.
+        pushError(event.message);
         break;
 
       case 'provider_retry':
@@ -3909,7 +3822,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       case 'warning':
         // 非致命提示（如"已自动压缩上下文"）：渲染成淡色 notice 行 —— 不染红、不并进
         // 回复文本、不结束回合（任务继续）。对齐 TUI 的黄色 "!" 提示。
-        pushNoticeToLastAssistant(t('chat.warning', { msg: event.message }));
+        pushReplyNotice(event.message, 'warning', event.message);
         break;
 
       case 'persistence_warning':
@@ -3959,16 +3872,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       case 'artifact_start':
         setModelPhase('replying');
         artifactLineOpenRef.current = false;
-        appendToLastAssistant('\n```' + (event.language ?? '') + '\n');
+        replies.push('\n```' + (event.language ?? '') + '\n');
+        replies.flush();
         break;
       case 'artifact_content':
         if (!event.content) break;
         artifactLineOpenRef.current = !event.content.endsWith('\n');
-        streamTextRef.current?.push(event.content);
+        replies.push(event.content);
         break;
       case 'artifact_end':
         // The body already ends its own last line, except where the reply was cut.
-        appendToLastAssistant((artifactLineOpenRef.current ? '\n' : '') + '```\n');
+        replies.push((artifactLineOpenRef.current ? '\n' : '') + '```\n');
+        replies.flush();
         break;
 
       default:
@@ -4004,6 +3919,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setTimelineStart(null);
     }
     if (startsNewTurn) {
+      cancelInitialHistory();
+      setTurnStats(null);
       setTodoPanelVisible(reduceTodoPanelVisibility(
         todoPanelVisibleRef.current,
         { type: 'user_input', hasOpenItems: todoItemsRef.current.some((item) => item.status !== 'completed') },
@@ -4038,6 +3955,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         confirmed: false,
       };
       pendingSelfEchoRef.current.push({ id: pendingSteer.id, text });
+      const reply = replies.start(pendingSteer.id);
       setMessages((prev) => [
         ...prev,
         {
@@ -4048,7 +3966,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           pendingSteerId: pendingSteer.id,
           turnAnchorId,
         },
-        { role: 'assistant', parts: [], pendingSteerId: pendingSteer.id },
+        { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: pendingSteer.id },
       ]);
       // Register before the HTTP round-trip. A very fast round boundary can
       // emit `steered` on SSE before the submit response reaches this tab.
@@ -4108,7 +4026,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return true;
         }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
-        setMessages((prev) => prev.filter((message) => message.pendingSteerId !== pendingSteer.id));
+        const continuingId = steering && busyRef.current ? replies.current?.id : undefined;
+        if (reply.id !== continuingId) replies.finish(reply);
+        setMessages(prev => withoutPendingInputs(prev, new Set([pendingSteer.id]), continuingId));
         setPendingSteers((pending) => pending.filter((item) => item.id !== pendingSteer.id));
         if (!steering) {
           setBusy(false);
@@ -4152,13 +4072,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
     // Push user message + empty assistant placeholder
     const requestId = randomId();
+    const reply = replies.start(requestId);
     setMessages((prev) => [
       ...prev,
       {
         role: 'user', parts: [{ kind: 'text', text }], images: images.length ? images : undefined,
         ts: Date.now(), turnAnchorId, chatRequestId: requestId,
       },
-      { role: 'assistant', parts: [], chatRequestId: requestId },
+      { role: 'assistant', parts: [], replyId: reply.id, chatRequestId: requestId },
     ]);
 
     const controller = new AbortController();
@@ -4168,6 +4089,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     let keepStopAlias = false;
     let started = false;
     let imageRejected = false;
+    let diagnostic: string | undefined;
+    let completed = false;
     const requestedSessionId = sessionId;
 
     try {
@@ -4194,6 +4117,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               controller.signal.aborted,
             )
           ) {
+            if (completed || imageRejected) return;
             if (event.type === 'turn_started') {
               started = true;
               onAccepted?.();
@@ -4210,11 +4134,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               restoreRejectedImage(event.message, text, images);
               return;
             }
+            if (event.type === 'error') diagnostic = event.message;
+            if (event.type === 'done' || event.type === 'stopped') completed = true;
             handleEvent(event);
+            if (completed) replies.finish(reply);
           }
         },
         controller.signal,
       );
+      // /chat can close with only an error (e.g. failed admission). Preserve
+      // that existing failure path at EOF, never at the first diagnostic.
+      if (!completed && !imageRejected && diagnostic !== undefined && replies.current === reply) {
+        replies.flush();
+        setCompacting(false);
+        stampLastAssistantCompletion(Date.now(), 'error');
+        resetTodoBatch(false);
+        transitionChatRecovery({ type: 'authoritative_terminal' });
+        setBusy(false);
+        returnQueued();
+        onPermissionResolved?.(null);
+        setUserInputReq(null);
+        finishTurnNotification({ stopReason: 'error', sessionId: activeIdRef.current ?? undefined, message: diagnostic });
+      }
     } catch (err: unknown) {
       const stillCurrent = isCurrentChatStream(
         requestId,
@@ -4263,7 +4204,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         keepStopAlias = true;
         transitionChatRecovery({ type: 'transport_lost' });
         const msg = err instanceof Error ? err.message : String(err);
-        appendToLastAssistant('\n\n' + t('chat.connError', { msg }));
+        pushReplyNotice(t('chat.connError', { msg }), 'error', msg);
       }
       if (stillCurrent) {
         setBusy(false);
@@ -4276,11 +4217,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setPolicyIntervention(null);
       }
     } finally {
-      // Commit the tail of a stream that ended without a further event (cancel,
-      // transport loss); drop it only when this transcript was replaced, so
-      // buffered text can never surface in another conversation.
-      if (sessionGenerationRef.current === requestGeneration) streamTextRef.current?.flush();
-      else streamTextRef.current?.discard();
+      replies.finish(reply);
       if (abortRef.current === controller) {
         abortRef.current = null;
         setCompacting(false);
@@ -4656,7 +4593,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     } catch (error) {
       if (!stillCurrent()) return;
       returnQueued();
-      pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      pushReplyNotice(t('chat.cancelFailed', { error: String(error) }), 'error');
       if (!sync) {
         // Keep an attached stream alive so a later authoritative terminal can
         // still recover it. A detached stream has no reattach path, so it stays
@@ -4815,8 +4752,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   function handleInput(e: Event) {
     const ta = e.target as HTMLTextAreaElement;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
     // 始终把 DOM 值镜像进 state（包括组合期的中间草稿）。textarea 保持受控
     // (value={input})，而 Preact 只在 state 与 DOM 值不同时才写回，因此：
     //   - 组合期 state 永远等于 DOM，写回不会发生，IME 预编辑缓冲不受干扰；
@@ -5186,7 +5121,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       for (let i = start; i < end; i++) {
         if (snapshot[i].role !== 'assistant') continue;
         const full = await readTimelineMessage(snapshot[i]);
-        const text = messageFullText(full);
+        const text = messageFullText(full, t);
         if (text) parts.push(text);
       }
       return parts.join('\n\n');
@@ -5384,17 +5319,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   // 落地态：对话为空就用 claude.ai 风格的居中落地页（无论是否已有 session id —
   // 新建会话、空的同步会话、空的历史会话都适用）。
-  // 抑制条件：正在拉历史（loading，避免切到有内容会话时闪屏）、restoring（刷新还原中）、
-  // 已有 historyHint（无法加载、提示去 TUI/磁盘续聊）。
+  // Failed reads keep the retry action on screen, even if metadata says zero messages.
+  const historyFailed = activeIdRef.current === sessionId && (initialHistory === 'failed' || initialHistory === 'cached');
   // Cover the render before the session-loading effect runs as well as the
   // relay's first snapshot, which may arrive well after the page has painted.
-  const awaitingConversation = Boolean(restoring) || loading
+  const awaitingMetadata = Boolean(restoring) || initialHistory === 'metadata';
+  const awaitingConversation = awaitingMetadata || initialHistory === 'loading'
     || (sessionId !== null && activeIdRef.current !== sessionId)
     || (sync && !liveSnapshotReady);
   // A conversation just created has nothing to wait for: it stays on this page
   // instead of flashing the other layout while its (empty) history loads.
-  const justCreated = !restoring && sessionId !== null && activeSession?.id === sessionId && activeSession.message_count === 0;
-  const landing = messages.length === 0 && !historyHint && (!awaitingConversation || justCreated);
+  const justCreated = !restoring && sessionId !== null && activeSession?.id === sessionId
+    && Boolean(activeSession.project_hash) && activeSession.message_count === 0;
+  const landing = messages.length === 0 && !historyHint && !historyFailed && (!awaitingConversation || justCreated);
   // The two layouts each mount a message box. Whoever is typing when they swap
   // keeps the caret, or every further key would go nowhere.
   const composer = textareaRef.current;
@@ -5533,7 +5470,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     pluginCommands.some(command => command.instance === selection.command.instance && command.name === selection.command.name)
     ? selection.command.name : null);
   const claimAttachments = (submitting ? submitting.acceptsAttachments : selection?.command.acceptsAttachments) === true;
-  const inputDock = useMemo(() => sessionId && !awaitingConversation && !historyHint &&
+  const inputDock = useMemo(() => sessionId && !awaitingConversation && !historyHint && !historyFailed &&
     attachmentIds !== null && inputQueue !== null && (!pendingSteers.length || submitting) &&
     (!input || draft.owner === sessionId) && <SessionInputDock zone={{
       session:{sessionId, running:busy, blank:landing, hasMore:Boolean(serverHistory.cursor),
@@ -5543,7 +5480,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         ...(!busy && {pendingSubmissions:[], awaitingFirstTurn:false})},
       input:{draft:projectedDraft.text, draftRev:projectedDraft.revision, phase:submitting ? (submitting.name ? 'submitting' : 'sending') : claimedName ? 'claimed' : 'plain',
         ...(claimedName && {claim:{name:claimedName, token:'/'+claimedName+' ', attachments:claimAttachments}}), attachmentIds:submitting?.attachmentIds ?? attachmentIds, occurrences, queue:inputQueue},
-    }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
+    }} />, [sessionId, awaitingConversation, historyHint, historyFailed, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
     <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
@@ -6203,18 +6140,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
         <HistoryLoading active={page.loading} />
         {(page.error || timelineSearch.error) && <Notice tone="error" actions={<button onClick={page.retry}>{t('chat.historyRetry')}</button>}>{t('chat.historyFailed')}</Notice>}
-        {messages.length === 0 && !historyHint && awaitingConversation && (
-          <SkeletonConversation label={t('chat.loadingHistory')} />
+        {messages.length === 0 && !historyHint && !historyFailed && awaitingConversation && (
+          <SkeletonConversation label={t(awaitingMetadata ? 'chat.loadingMetadata' : 'chat.loadingHistory')} />
         )}
 
-        {messages.length === 0 && historyHint && (
-          <div class="messages-empty">
-            <div>
-              {historyHint}
-              <div class="sub">{t('chat.continueHint')}</div>
-            </div>
-          </div>
-        )}
+        {messages.length === 0 && historyHint && <div class="messages-empty">{historyHint}</div>}
 
         {(() => {
           const assistantTurnEnds = assistantTurnEndFlags(messages.map((message) => message.role));
@@ -6261,6 +6191,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // system messages render as a standalone notice row (no copy button,
             // no turn grouping, no streaming cursor).
             if (msg.role === 'system') {
+              const notice = msg.parts[0];
+              if (notice?.kind === 'notice' && notice.tone) {
+                return <div key={origIdx} ref={setMatchRef} class={isActiveSearchMatch ? 'is-active-search-match' : ''}>
+                  <Notice class="msg-notice" tone={notice.tone}>{highlightText(notice.text, search)}</Notice>
+                </div>;
+              }
               const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
               const sysCls = (msg.contextSummary ? 'msg-notice context-summary-note' : 'msg-notice command-output') + (isActiveSearchMatch ? ' is-active-search-match' : '');
               return (
@@ -6290,7 +6226,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             const displayMessage = summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
             return (
               <Fragment key={origIdx}>{toggle}<AssistantMessageView
-                msg={displayMessage}
+                msg={isLastInTurn && process?.retryDiagnostics ? { ...displayMessage, retryDiagnostics: process.retryDiagnostics } : displayMessage}
+                turnKey={process?.key ?? String(origIdx)}
                 isLast={isLast}
                 busy={busy}
                 lastIdx={lastIdx}
@@ -6433,6 +6370,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         <Notice tone="warning" class="persistence-warning" onDismiss={() => setPersistenceWarning(null)}>{persistenceWarning}</Notice>
       )}
       <div class="input-container">
+        {/* Keep the action reachable below a long cached transcript. */}
+        {historyFailed && sessionId && activeSession?.id === sessionId && activeSession.project_hash &&
+          <Notice class="initial-history-error" tone={initialHistory === 'cached' ? 'warning' : 'error'} actions={
+            <button type="button" onClick={() => void readInitialHistory(activeSession.project_hash, sessionId)}>
+              {t(initialHistory === 'cached' ? 'chat.historyRefresh' : 'chat.historyRetry')}
+            </button>}>
+            {t(initialHistory === 'cached' ? 'chat.historyCached' : 'chat.initialHistoryFailed')}
+          </Notice>}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}
@@ -6540,6 +6485,7 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
   messages: Message[]; sessionId: string; cwd: string; viewport: () => HTMLElement | null;
   executing: boolean; activity: 'running' | 'waiting' | 'syncing';
 }) {
+  const t = useT();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [active, setActive] = useState(0);
   const refs = useRef<(HTMLElement | null)[]>([]);
@@ -6604,11 +6550,12 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
       if (folded && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
       const display = folded && process ? { ...msg, parts: process.finalParts } : msg;
       return <Fragment key={key}>{toggle}<AssistantMessageView msg={display}
+        turnKey={process?.key ?? String(key)}
         isLast={index === messages.length - 1 || index === current.assistant} busy={executing} lastIdx={messages.length - 1}
         isLastInTurn={ends[index]} copyText={() => {
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
-            .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
+            .filter(message => message.role === 'assistant').map(message => messageFullText(message, t)).join('\n\n'));
 }} fileChanges={fileChanges.get(index)} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} toolRuns={toolRuns} quiet={index > liveFromIndex} /></Fragment>;
     })}
@@ -6638,15 +6585,16 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
   const folded = Boolean(process?.foldable && !processOpen && !search.trim());
   const limits = timelineLimits(compact);
   const range = boundedTimelineRange(messages, limits.mounted, start, limits.pageBytes);
+  const polls = useMemo(() => groupEmptyPolls(search.trim() ? [] : messages.slice(range.start, range.end)),
+    [messages, range.start, range.end, search]);
   const toolRuns = useMemo(() => {
     if (search.trim()) return NO_RUNS;
     const mounted = messages.slice(range.start, range.end);
     const cuts = new Set<number>();
     if (range.start > 0) cuts.add(0);
     if (range.end < messages.length) cuts.add(mounted.length);
-    const polls = groupEmptyPolls([]);
     return groupToolRuns(mounted, tool => skippedStep(tool, polls), cuts);
-  }, [messages, range.start, range.end, search]);
+  }, [messages, range.start, range.end, search, polls]);
   const root = useRef<HTMLDivElement>(null);
   const ignoreUntil = useRef(0);
   const anchor = useRef<{ index: number; top: number; before: boolean } | null>(null);
@@ -6702,14 +6650,16 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
       onToggle={() => setChosenOpen(!processOpen)} />}
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
-        isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
+        turnKey={`history-${turn.turn_id}`}
+        isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
 fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
+            turnKey={`history-${turn.turn_id}`} pollGroups={polls}
             isLastInTurn={range.start + offset === messages.length - 1}
-            copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
+            copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
 fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} toolRuns={toolRuns} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
@@ -6723,6 +6673,9 @@ function TurnProcessToggle({ process, expanded, onToggle }: {
   return <button type="button" class="turn-process-toggle" aria-expanded={expanded} onClick={onToggle}>
     <span class="turn-process-duration" title={t('chat.processSummary', { steps: process.steps, tools: process.tools })}>
       {process.duration != null ? t('chat.processDoneIn', { duration: formatTurnTime(process.duration, lang) }) : t('chat.processDone')}
+      {process.failed > 0 && <span class="tool-annotation error">{' · '}{t(
+        process.failed === 1 ? 'chat.stepsFailed.one' : 'chat.stepsFailed.many', { n: process.failed },
+      )}</span>}
     </span>
     <span class="turn-process-chevron"><ChevronDown /></span>
   </button>;
@@ -6730,6 +6683,7 @@ function TurnProcessToggle({ process, expanded, onToggle }: {
 
 function AssistantMessageView({
   msg,
+  turnKey,
   isLast,
   busy,
   isLastInTurn,
@@ -6748,6 +6702,7 @@ function AssistantMessageView({
   quiet = false,
 }: {
   msg: Message;
+  turnKey: string;
   isLast: boolean;
   busy: boolean;
   lastIdx: number;
@@ -6771,7 +6726,7 @@ function AssistantMessageView({
 }) {
   const t = useT();
   const text = messageText(msg);
-  const isError = hasChatErrorNotice(text);
+  const isError = msg.parts.some(part => part.kind === 'notice' && part.tone === 'error');
   const streaming = isLast && busy;
   const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
   const filesNote = !isLastInTurn || streaming ? null
@@ -6780,7 +6735,7 @@ function AssistantMessageView({
       count: fileChanges.count, added: fileChanges.additions, removed: fileChanges.deletions, binary: fileChanges.binary,
     })
     : null;
-  const sources = isLastInTurn && !streaming && !isError && webSources
+  const sources = isLastInTurn && !streaming && webSources
     ? visibleWebSources(webSources, text)
     : [];
   // 三点 loading 覆盖整个回合：思考（无可见输出）和文本输出阶段都显示，
@@ -6823,7 +6778,23 @@ function AssistantMessageView({
     }).catch(() => setCopyError(true));
   }
 
-  const copyBtn = isLastInTurn && !isError && !streaming && msg.parts.length > 0 ? (
+  const groups = pollGroups ?? groupEmptyPolls(search.trim() ? [] : [msg]);
+  const detail = useProcessDetail();
+  const catalog = useDshBrowserCatalog();
+  // A waiting poll may be represented by its first (completed) call. Plugin
+  // cards are content and must remain mounted when other steps are folded.
+  const pinned = (tool: ToolRow) => {
+    const polls = groups.byFirst.get(tool);
+    return needsAttention(polls ? polls[polls.length - 1] : tool)
+      || Boolean(catalog && catalog.session === sessionId && catalog.tools.get(tool.name)?.length);
+  };
+  const renderedParts = renderAssistantParts(msg.parts, search, groups, sessionId, toolRuns, turnKey,
+    quiet && detail === 'compact', pinned);
+  // A completed tool-only turn can end in a segment drawn under an earlier
+  // run. Keep the whole-turn copy action accessible for those visible steps.
+  const groupedTail = isLastInTurn && !quiet && msg.parts.some(part => part.kind === 'tool'
+    && (groups.hidden.has(part.tool) || toolRuns.hidden.has(part.tool)));
+  const copyBtn = isLastInTurn && !streaming && (renderedParts.length > 0 || groupedTail) ? (
     <button
       class={'msg-copy-btn' + (copied ? ' copied' : '')}
       onClick={handleCopy}
@@ -6845,28 +6816,16 @@ function AssistantMessageView({
 
   const showTimestamp = Boolean(timeLabel) && shouldShowAssistantTimestamp(isLastInTurn, streaming, text, isError);
 
-  const groups = pollGroups ?? groupEmptyPolls(search.trim() ? [] : [msg]);
-  const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
-    ? groups.hidden.has(part.tool.id) || toolRuns.hidden.has(part.tool.id) || !shouldShowToolRow(part.tool) : part.kind === 'text' && !part.text.trim());
+  const diagnostics = isLastInTurn && !streaming ? msg.retryDiagnostics : undefined;
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
   // A turn with nothing to show yet has its status above the composer.
-  if (onlyHiddenPolls && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  if (!renderedParts.length && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0
+    && !sources.length && !diagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
       {copyError && <div role="alert">{t('copy.failed')}</div>}
-      {/* Error turns are pure injected text — render flat. */}
-      {isError ? (
-        <div class="error-message-content">
-          {highlightText(text, search)}
-        </div>
-      ) : (
-        <>
-          {/* Segments in chronological order: text→tool→text→tool,
-              matching the TUI. Consecutive tools share one tool-list. */}
-          {renderAssistantParts(msg.parts, search, groups, sessionId, toolRuns, quiet)}
-        </>
-      )}
+      {renderedParts}
       {sources.length > 0 && (
         <section class="web-sources" aria-label={t('chat.webSources')}>
           <div class="web-sources-heading">{t('chat.webSources')}</div>
@@ -6881,10 +6840,10 @@ function AssistantMessageView({
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}
-      {!busy && msg.retryDiagnostics?.length ? (
+      {diagnostics?.length ? (
         <details class="provider-diagnostics">
           <summary>{t('chat.requestDiagnostics')}</summary>
-          <pre>{msg.retryDiagnostics.join('\n')}</pre>
+          <pre>{diagnostics.join('\n')}</pre>
         </details>
       ) : null}
       {(copyBtn || showTimestamp) && (
@@ -6904,36 +6863,37 @@ function AssistantMessageView({
   );
 }
 
-function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: PollGroups, sessionId: string | null, toolRuns: ToolRuns, quiet: boolean): VNode[] {
+function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: PollGroups, sessionId: string | null,
+  toolRuns: ToolRuns, turnKey: string, compact: boolean, pinned: (tool: ToolRow) => boolean): VNode[] {
   const out: VNode[] = [];
   let i = 0;
   while (i < parts.length) {
     const p = parts[i];
     if (p.kind === 'tool') {
       const groupKey = i;
-      const tools: ToolRow[] = [];
+      const runs: VNode[] = [];
+      const row = (tool: ToolRow) => (
+        <SessionToolCard key={tool.id} sessionId={sessionId} tool={tool}>
+          <ToolRowView tool={tool} polls={pollGroups.byFirst.get(tool)} />
+        </SessionToolCard>
+      );
       while (i < parts.length) {
         const q = parts[i];
         if (q.kind !== 'tool') break;
-        tools.push(q.tool);
         i++;
+        const tool = q.tool;
+        if (skippedStep(tool, pollGroups) || toolRuns.hidden.has(tool)) continue;
+        const run = toolRuns.byFirst.get(tool) ?? [tool];
+        const visible = compact ? run.filter(pinned) : run;
+        if (visible.length) runs.push(<ToolRun key={tool.id} tools={visible} compact={compact} pinned={pinned}
+          sessionId={sessionId} turnKey={turnKey} row={row} />);
       }
-      const row = (tool: ToolRow) => (
-        <SessionToolCard key={tool.id} sessionId={sessionId} tool={tool}>
-          <ToolRowView tool={tool} polls={pollGroups.byFirstId.get(tool.id)} />
-        </SessionToolCard>
-      );
-      const visibleTools = tools.filter(tool => !skippedStep(tool, pollGroups) && !toolRuns.hidden.has(tool.id));
-      if (visibleTools.length > 0) {
-        out.push(
-          <div class="tool-list" key={`tg-${groupKey}`}>
-            {visibleTools.map(tool => <ToolRun key={tool.id} tools={toolRuns.byFirstId.get(tool.id) ?? [tool]} live={quiet} sessionId={sessionId} row={row} />)}
-          </div>,
-        );
-      }
+      if (runs.length) out.push(<div class="tool-list" key={JSON.stringify([sessionId, turnKey, groupKey])}>{runs}</div>);
     } else if (p.kind === 'notice') {
       out.push(
-        <Notice class="msg-notice" tone={p.text.startsWith('⚠') ? 'warning' : 'info'} key={`nt-${i}`}>{highlightText(p.text.replace(/^⚠\s*/, ''), search)}</Notice>,
+        <Notice class={p.tone === 'error' ? 'msg-notice error-message-content' : 'msg-notice'} tone={p.tone ?? 'info'} key={`nt-${i}`}>
+          {highlightText(p.text, search)}
+        </Notice>,
       );
       i++;
     } else if (p.kind === 'rate_limited') {
@@ -6942,7 +6902,7 @@ function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: Poll
       );
       i++;
     } else {
-      if (p.text) out.push(<Markdown key={`tx-${i}`} content={p.text} search={search} sessionId={sessionId} />);
+      if (p.text.trim()) out.push(<Markdown key={`tx-${i}`} content={p.text} search={search} sessionId={sessionId} />);
       i++;
     }
   }
@@ -7151,7 +7111,7 @@ function runningLabel(tool: ToolRow, t: ReturnType<typeof useT>): string {
 
 /** Not a step of its own: a plan shown by the composer, or a poll drawn by another row. */
 function skippedStep(tool: ToolRow, polls: PollGroups): boolean {
-  return !shouldShowToolRow(tool) || polls.hidden.has(tool.id);
+  return !shouldShowToolRow(tool) || polls.hidden.has(tool);
 }
 
 function lastUserIndex(messages: readonly Message[]): number {
@@ -7249,7 +7209,7 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
             ),
             call.output && (
               <div key={`${call.id}-output`} class="tool-body-row">
-                <div class="tool-body-row-label">{t('tool.output')}</div>
+                <div class="tool-body-row-label">{t(call.outputIsSummary ? 'tool.outputSummary' : 'tool.output')}</div>
                 <div class="tool-body-row-content">{call.output}</div>
               </div>
             ),

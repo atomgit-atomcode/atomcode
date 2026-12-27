@@ -1,4 +1,6 @@
 import type { MsgPart, ToolRow } from './toolRows.ts';
+import { backgroundPresentation } from './backgroundTools.ts';
+import { cacheSession } from './timelineMemory.ts';
 
 /** What a step did, in the few words a summary can count. */
 export type ToolKind = 'read' | 'search' | 'edit' | 'run' | 'web' | 'list' | 'other';
@@ -50,18 +52,18 @@ export function summarizeRun(tools: readonly ToolRow[]): RunSummary {
     // Reads and edits count files; everything else counts calls.
     things.add((kind === 'read' || kind === 'edit') && fileOf(tool) || `call:${tool.id}`);
     seen.set(kind, things);
-    if (tool.status === 'error' || tool.status === 'incomplete') failed++;
+    if (stepFailed(tool)) failed++;
   }
   return { counts: [...seen].map(([kind, things]) => ({ kind, count: things.size })), failed };
 }
 
 export interface ToolRuns {
-  /** The steps drawn together, keyed by the first of them. */
-  byFirstId: Map<string, ToolRow[]>;
+  /** Use the first row itself as key. Call ids can repeat in other turns. */
+  byFirst: Map<ToolRow, ToolRow[]>;
   /** Steps drawn by their run instead of where they were called. */
-  hidden: Set<string>;
+  hidden: Set<ToolRow>;
 }
-export const NO_RUNS: ToolRuns = { byFirstId: new Map(), hidden: new Set() };
+export const NO_RUNS: ToolRuns = { byFirst: new Map(), hidden: new Set() };
 
 /**
  * Consecutive steps with nothing said between them, across model rounds: a
@@ -74,13 +76,13 @@ export const NO_RUNS: ToolRuns = { byFirstId: new Map(), hidden: new Set() };
  */
 export function groupToolRuns(messages: readonly { role: string; parts: readonly MsgPart[]; archiveKey?: string }[],
   skip: (tool: ToolRow) => boolean, cuts: ReadonlySet<number> = new Set()): ToolRuns {
-  const runs: ToolRuns = { byFirstId: new Map(), hidden: new Set() };
+  const runs: ToolRuns = { byFirst: new Map(), hidden: new Set() };
   let run: ToolRow[] = [];
   let partial = false;
   const flush = () => {
     if (run.length > 1 && !partial) {
-      runs.byFirstId.set(run[0].id, run);
-      for (const tool of run.slice(1)) runs.hidden.add(tool.id);
+      runs.byFirst.set(run[0], run);
+      for (const tool of run.slice(1)) runs.hidden.add(tool);
     }
     run = [];
     partial = false;
@@ -99,5 +101,35 @@ export function groupToolRuns(messages: readonly { role: string; parts: readonly
   return runs;
 }
 
-/** Still working, or waiting for an answer: shown even while its run is folded. */
-export const needsAttention = (tool: ToolRow) => tool.status === 'pending' || tool.status === 'waiting_approval';
+/** A successful poll can report an unsuccessful process. Leave its actual status intact. */
+export function stepFailed(tool: ToolRow): boolean {
+  return tool.status === 'error' || tool.status === 'incomplete'
+    || (tool.name === 'bash_poll' && backgroundPresentation(tool)?.cls === 'error');
+}
+
+/** Rows kept when the run is folded or the live view is compact. */
+export function needsAttention(tool: ToolRow): boolean {
+  if (tool.status !== 'done') return true;
+  if (tool.name !== 'bash_poll') return false;
+  const cls = backgroundPresentation(tool)?.cls;
+  return cls === 'error' || cls === 'warning';
+}
+
+/** Manual choices survive window eviction and rehydration, which replace row objects. */
+export function createRunChoices(limit = 512) {
+  const choices = new Map<string, boolean>();
+  const key = (session: string | null, turn: string, tool: ToolRow) => JSON.stringify([session, turn, tool.id]);
+  return {
+    get(session: string | null, turn: string, tools: readonly ToolRow[]) {
+      if (!choices.size) return;
+      for (const tool of tools) {
+        const choice = choices.get(key(session, turn, tool));
+        if (choice !== undefined) return choice;
+      }
+    },
+    set(session: string | null, turn: string, tools: readonly ToolRow[], open: boolean) {
+      if (limit <= 0) return;
+      for (const tool of tools) cacheSession(choices, key(session, turn, tool), open, limit);
+    },
+  };
+}

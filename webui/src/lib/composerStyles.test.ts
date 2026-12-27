@@ -14,6 +14,9 @@ test('landing composer starts at two text rows and keeps shared auto-growth beha
   assert.match(css, /\.message-input\s*\{[^}]*min-height:\s*3em;/s);
   assert.doesNotMatch(css, /\.landing-inner \.message-input\s*\{[^}]*min-height:/s);
   assert.match(chat, /ta\.style\.height = Math\.min\(ta\.scrollHeight, 160\) \+ 'px';/);
+  const inputPath = chat.slice(chat.indexOf('function commitComposerInput('), chat.indexOf('function handleCompositionStart('));
+  assert.match(inputPath, /function handleInput\([\s\S]*?commitComposerInput\(ta\)/);
+  assert.equal(inputPath.match(/ta\.scrollHeight/g)?.length, 1, 'each input triggers one layout measurement');
 });
 
 test('composer mirrors IME drafts without un-controlling the textarea', () => {

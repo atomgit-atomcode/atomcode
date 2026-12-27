@@ -135,3 +135,15 @@ test('tool result image bytes count toward resident budget and leave with archiv
   assert.equal(archived.parts.length, 0);
   assert.equal(pictured.parts[0].kind === 'tool' && pictured.parts[0].tool.images?.[0], image);
 });
+
+test('repeated splits retain retry details once on the mutable tail, never on archived prefixes', () => {
+  const original = { role: 'assistant' as const, parts: Array.from({ length: 30 }, (_, i) => tool(i)), retryDiagnostics: ['retry A'] };
+  const first = segmentMessages([original]);
+  const tail = first.pop()!;
+  const next = segmentMessages([...first, { ...tail, retryDiagnostics: [...tail.retryDiagnostics, 'retry B'],
+    parts: [...tail.parts, ...Array.from({ length: 25 }, (_, i) => tool(30 + i))] }]);
+  assert.ok(next.length > 5);
+  assert.deepEqual(next.at(-1)?.retryDiagnostics, ['retry A', 'retry B']);
+  assert.ok(next.slice(0, -1).every(m => !archivedMessage(m, 'key').retryDiagnostics));
+  assert.deepEqual(next.flatMap(m => m.retryDiagnostics ?? []), ['retry A', 'retry B']);
+});

@@ -1364,3 +1364,29 @@ test('removing a Git credential names the account, not only the host', async () 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('/chat keeps delivering after a diagnostic and requires a terminal for subsequent output', async () => {
+  const originalFetch = globalThis.fetch;
+  const { streamChat } = await import('./api.ts');
+  const frames = [{ type: 'turn_started' }, { type: 'error', message: 'recovering' }, { type: 'text', content: 'more' }];
+  const done = { type: 'done', session_id: 'session-1', stop_reason: 'stopped' };
+  const encode = (events: object[]) => events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('');
+  try {
+    const events: unknown[] = [];
+    globalThis.fetch = async () => new Response(encode([...frames, done]));
+    await streamChat({ message: 'hello' }, event => events.push(event));
+    assert.deepEqual(events, [...frames, done]);
+    for (const disconnected of [false, true]) {
+      const bytes = new TextEncoder().encode(encode(frames));
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(bytes); },
+        pull(controller) { if (disconnected) controller.error(new TypeError('disconnected')); else controller.close(); },
+      }, { highWaterMark: 0 });
+      globalThis.fetch = async () => new Response(body);
+      const partial: unknown[] = [];
+      await assert.rejects(streamChat({ message: 'hello' }, event => partial.push(event)), { name: 'ApiStreamInterruptedError' });
+      assert.deepEqual(partial, frames);
+      assert.equal(body.locked, false);
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});

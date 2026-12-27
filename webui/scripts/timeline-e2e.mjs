@@ -13,7 +13,8 @@ const meta = { id, name: 'Overnight fixture', working_dir: '/fixture', project_h
 const messages = [{ role: 'user', content: 'Overnight task', created_at: 1700000000000 }];
 for (let i = 0; i < 1000; i++) {
   messages.push({ role: 'assistant', content: i === 5 ? 'prefix '.repeat(80) + 'needle-5' : `step ${i}`, tool_calls: [{ id: `tool-${i}`, name: 'bash', arguments: JSON.stringify({ command: `command-${i}` }) }] });
-  messages.push({ role: 'tool', content: '', tool_result: { call_id: `tool-${i}`, summary: `output-${i} ` + 'data '.repeat(200), success: true } });
+  const content = `output-${i} ` + 'data '.repeat(200) + `\nfull-detail-${i}\n`;
+  messages.push({ role: 'tool', content, tool_result: { call_id: `tool-${i}`, summary: `output-${i} data…`, line_count: 2, success: i !== 0 } });
 }
 let historyMode = false;
 const archivedTurn = { turn_id: 42, user: 'Archived task', assistant: '', undone: false, started_at: 1699999999000, ts: 1699999999500,
@@ -144,6 +145,7 @@ try {
     assert.equal(await page.locator('.tool-name-secondary').first().innerText(), reading, 'live events must preserve the old reading page');
     await page.locator('.tool-header').first().click();
     assert.match(await page.locator('.tool-body-grid').first().innerText(), /output-\d+ data/);
+    assert.match(await page.locator('.tool-body-grid').first().innerText(), /full-detail-\d+/, 'archived details retain the second line');
     await page.keyboard.press('Control+f');
     await page.locator('.msg-search-input').fill('needle-5');
     await until(() => page.evaluate(() => document.querySelector('.msg-search-count')?.textContent === '1/1'));
@@ -157,6 +159,8 @@ try {
     await until(() => page.evaluate(async () => { const text = await navigator.clipboard.readText(); return text.includes('output-0') && text.includes('needle-5') && text.includes('output-999'); }));
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     assert.ok(copied.includes('output-0') && copied.includes('needle-5') && copied.includes('output-999'));
+    assert.ok(copied.includes(messages[2].content), 'copy restores even the first failed tool in full from IndexedDB');
+    assert.ok(copied.includes(messages.at(-1).content), 'copy preserves the final multiline tool result');
     if (!compact) {
       const storage = await page.evaluate(async () => {
         const { createTimelineArchive } = await import('/__timeline_archive.js');
@@ -206,6 +210,10 @@ try {
     for (const client of clients) client.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: id, project_hash: 'fixture', working_dir: '/fixture', messages: single })}\n\n`);
     await until(async () => (await page.locator('.tool-name-secondary').last().innerText()).includes('single-999'));
     assert.ok(await page.locator('.tool-body').count() <= 12 * 8);
+    const summary = page.locator('.tool-body').filter({ hasText: 'single-999' });
+    await summary.locator('.tool-header').click();
+    await summary.getByText('single-output-999', { exact: true }).waitFor();
+    assert.match(await summary.locator('.tool-body-row-label').last().innerText(), /输出摘要|Output summary/i);
     console.log('single-assistant 1,000-tool turn: mounted tools', await page.locator('.tool-body').count());
     await context.close();
   }

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { turnProcesses, type ProcessMessage } from './turnProcess.ts';
+import { processSummary, turnProcesses, type ProcessMessage } from './turnProcess.ts';
+import type { MsgPart } from './toolRows.ts';
 const fixture = (): ProcessMessage[] => [
   { role: 'user', ts: 1000, parts: [{ kind: 'text', text: 'implement' }] },
   { role: 'assistant', parts: [{ kind: 'text', text: 'checking' }, { kind: 'tool', tool: { id: 'read', name: 'read', args: '{}', status: 'done' } }] },
@@ -68,4 +69,83 @@ test('steering input does not collapse an earlier part of the running turn', () 
   messages.push({ role: 'user', parts: [{ kind: 'text', text: 'also check this' }] });
   messages.push({ role: 'assistant', parts: [{ kind: 'text', text: 'still working' }] });
   assert.equal(turnProcesses(messages, true).get(1)!.foldable, false);
+});
+
+test('failed steps and nonzero background exits are counted even in a folded archived process', () => {
+  const messages = fixture();
+  messages[1].parts.push(
+    { kind: 'tool', tool: { name: 'read', id: 'b', args: '{}', status: 'error' } },
+    { kind: 'tool', tool: { name: 'bash_poll', id: 'c', args: '{}', status: 'done', output: 'failed\nstatus: exited (code 1)' } },
+  );
+  const archived = { ...messages[1], archiveKey: 'k', processSummary: processSummary(messages[1]), parts: [] };
+  for (const step of [messages[1], archived]) {
+    const process = turnProcesses([messages[0], step, messages[2]]).get(1)!;
+    assert.equal(process.foldable, true);
+    assert.equal(process.failed, 2);
+    assert.equal(process.tools, 3);
+  }
+});
+
+test('turn keys also isolate repeated ids when timestamps have the same precision', () => {
+  const groups = turnProcesses([...fixture(), ...fixture()]);
+  assert.notEqual(groups.get(1)?.key, groups.get(4)?.key);
+});
+
+test('same-clock turn keys stay stable when an earlier turn gains its first process', () => {
+  const text = (value: string): MsgPart => ({ kind: 'text', text: value });
+  const tool = (id: string): MsgPart => ({ kind: 'tool', tool: { id, name: 'read', args: '{}', status: 'done' } });
+  const base: ProcessMessage[] = [
+    { role: 'user', ts: 5000, parts: [text('one')] },
+    { role: 'assistant', ts: 5000, parts: [text('answer one')] },
+    { role: 'user', ts: 5000, parts: [text('two')] },
+    { role: 'assistant', ts: 5000, parts: [text('check'), tool('t'), text('answer two')] },
+  ];
+  const before = turnProcesses(base).get(3)!;
+  const grown = base.map((message, index) => index === 1
+    ? { ...message, parts: [text('check'), tool('u'), text('answer one')] }
+    : message);
+  assert.equal(turnProcesses(grown).get(3)!.key, before.key);
+});
+
+test('an archived summary from an older build without failures does not become NaN', () => {
+  const messages = fixture();
+  const archived = {
+    ...messages[1], archiveKey: 'old', parts: [],
+    processSummary: { tools: 1, firstTool: 'read', unsafe: false, finalStart: 2, parts: 2, hasAnswer: false } as unknown as ReturnType<typeof processSummary>,
+  };
+  const process = turnProcesses([messages[0], archived, messages[2]]).get(1)!;
+  assert.equal(process.failed, 0);
+  assert.equal(process.tools, 1);
+});
+
+test('error examples in plain text, Markdown and code do not change the answer or hide steps', () => {
+  for (const text of ['Example: [Error: missing]', '**[错误: 示例]**', '`[Connection error: example]`']) {
+    const messages = fixture();
+    messages[2].parts = [{ kind: 'text', text }];
+    const process = turnProcesses(messages).get(1)!;
+    assert.equal(process.foldable, true);
+    assert.deepEqual(process.finalParts, messages[2].parts);
+    assert.equal(process.tools, 1);
+    assert.equal(process.failed, 0);
+  }
+});
+
+test('an actual diagnostic keeps partial content and tools expanded even if more text follows', () => {
+  const messages = fixture();
+  messages[2].parts.push({ kind: 'notice', text: 'lost', tone: 'error' }, { kind: 'text', text: '**partial**' });
+  const process = turnProcesses(messages).get(1)!;
+  assert.equal(process.foldable, false);
+  assert.equal(process.tools, 1);
+  assert.equal(messages[2].parts.length, 3);
+});
+
+test('retry details collect across assistant rounds but stop at the next turn', () => {
+  const messages = [...fixture(), ...fixture()];
+  messages[1].retryDiagnostics = ['first', 'second'];
+  messages[2].retryDiagnostics = ['third'];
+  messages[4].retryDiagnostics = ['current'];
+  const processes = turnProcesses(messages, true);
+  assert.deepEqual(processes.get(2)?.retryDiagnostics, ['first', 'second', 'third']);
+  assert.deepEqual(processes.get(5)?.retryDiagnostics, ['current']);
+  assert.deepEqual(messages[1].retryDiagnostics, ['first', 'second']);
 });

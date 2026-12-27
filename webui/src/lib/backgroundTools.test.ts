@@ -22,6 +22,7 @@ test('poll presentation distinguishes process exit, cancellation, and live desce
     ['status: exited (code -1)', 'error', 'tool.jobExited'],
     ['status: killed', 'warning', 'tool.jobStopped'],
     ['status: exited (code 0); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'background', 'tool.jobChildrenRunning'],
+    ['status: exited (code 2); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'error', 'tool.jobFailedWithChildren'],
   ]) {
     const view = backgroundPresentation(poll('a', { output }));
     assert.equal(view?.cls, cls);
@@ -69,12 +70,12 @@ test('adjacent empty polls across assistant rounds share a stable first-call anc
   const original = [assistant(first), assistant(second), assistant(pending)];
   const before = JSON.stringify(original);
   const grouped = groupEmptyPolls(original);
-  assert.deepEqual([...grouped.byFirstId.keys()], ['a']);
-  assert.deepEqual(grouped.byFirstId.get('a'), [first, second, pending]);
-  assert.deepEqual([...grouped.hidden], ['b', 'c']);
+  assert.deepEqual([...grouped.byFirst.keys()], [first]);
+  assert.deepEqual(grouped.byFirst.get(first), [first, second, pending]);
+  assert.deepEqual([...grouped.hidden], [second, pending]);
   assert.equal(JSON.stringify(original), before);
   const updated = groupEmptyPolls([assistant(first), assistant(second), assistant(poll('c'))]);
-  assert.deepEqual([...updated.byFirstId.keys()], ['a']);
+  assert.deepEqual([...updated.byFirst.keys()], [first]);
 });
 
 test('text, notices, user turns, system records, and other tools break a poll streak', () => {
@@ -107,7 +108,7 @@ test('new output, progress, failures, job changes, and completion remain separat
 
 test('an empty placeholder is transparent but missing or malformed identities never group', () => {
   const grouped = groupEmptyPolls([assistant(poll('a')), { role: 'assistant', parts: [{ kind: 'text' as const, text: '' }] }, assistant(poll('b'))]);
-  assert.deepEqual([...grouped.hidden], ['b']);
+  assert.deepEqual([...grouped.hidden].map(row => row.id), ['b']);
   for (const args of ['{broken', 'null', '[]', '{}', '{"job_id":9}', '{"job_id":""}']) {
     assert.equal(groupEmptyPolls([assistant(poll('a', { args }), poll('b', { args }))]).hidden.size, 0);
   }
@@ -116,9 +117,9 @@ test('an empty placeholder is transparent but missing or malformed identities ne
 test('a completed poll with output leaves the previous empty-wait group intact', () => {
   const tools = [poll('a'), poll('b'), poll('c', { output: 'All done\nstatus: exited (code 0)' })];
   const grouped = groupEmptyPolls([assistant(...tools)]);
-  assert.deepEqual([...grouped.hidden], ['b']);
-  assert.equal(grouped.hidden.has('c'), false);
-  assert.deepEqual(grouped.byFirstId.get('a'), tools.slice(0, 2));
+  assert.deepEqual([...grouped.hidden].map(row => row.id), ['b']);
+  assert.equal(grouped.hidden.has(tools[2]), false);
+  assert.deepEqual(grouped.byFirst.get(tools[0]), tools.slice(0, 2));
 });
 
 test('a command that outlived its timeout is shown as a background job, an ordinary one is not', () => {
@@ -126,4 +127,15 @@ test('a command that outlived its timeout is shown as a background job, an ordin
   assert.deepEqual(backgroundPresentation(bash('Started background job bg-3. Collect output with bash_poll {"job_id":"bg-3"} once')),
     { title: 'tool.backgroundBash', detail: 'bg-3 · cargo test', cls: 'neutral', label: 'tool.jobStarted' });
   assert.equal(backgroundPresentation(bash('ok\nStarted background job bg-3. Collect output with bash_poll x')), undefined);
+});
+
+test('reused poll ids do not hide or overwrite waits in other turns', () => {
+  const first = [poll('a'), poll('b')];
+  const second = [poll('b'), poll('a')];
+  const groups = groupEmptyPolls([assistant(...first), { role: 'user', parts: [] }, assistant(...second)]);
+  for (const pair of [first, second]) {
+    assert.equal(groups.byFirst.get(pair[0])?.[1], pair[1]);
+    assert.equal(groups.hidden.has(pair[0]), false);
+    assert.equal(groups.hidden.has(pair[1]), true);
+  }
 });

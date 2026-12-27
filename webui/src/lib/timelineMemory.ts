@@ -6,6 +6,7 @@ export interface TimelineMessage {
   parts: MsgPart[];
   ts?: number;
   pendingSteerId?: string;
+  retryDiagnostics?: string[];
   archiveKey?: string;
   archiveBytes?: number;
   images?: { data: string }[];
@@ -30,7 +31,7 @@ export function segmentMessages<T extends TimelineMessage>(messages: T[]): T[] {
     const safeEnd = pending < 0 ? message.parts.length - 1 : pending;
     let start = 0;
     while (start + SEGMENT_PARTS <= safeEnd) {
-      result.push({ ...message, ts: undefined, parts: message.parts.slice(start, start + SEGMENT_PARTS) });
+      result.push({ ...message, ts: undefined, retryDiagnostics: undefined, parts: message.parts.slice(start, start + SEGMENT_PARTS) });
       start += SEGMENT_PARTS;
       changed = true;
     }

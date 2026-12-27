@@ -49,10 +49,14 @@ export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | 
     if (status === 'status: running') return { ...common, cls: 'background', label: 'tool.jobRunning' };
     if (status === 'status: killed') return { ...common, cls: 'warning', label: 'tool.jobStopped' };
     // A shell may have exited while descendants still hold its output pipe.
-    if (/^status: (?:running|exited \(code -?\d+\)|killed); what it started is still running and writing here — keep polling, or stop it with bash_kill$/.test(status ?? '')) {
+    const children = /^status: (?:running|exited \(code (-?\d+)\)|killed); what it started is still running and writing here — keep polling, or stop it with bash_kill$/.exec(status);
+    if (children) {
+      if (children[1] && children[1] !== '0') {
+        return { ...common, cls: 'error', label: 'tool.jobFailedWithChildren', params: { code: children[1] } };
+      }
       return { ...common, cls: 'background', label: 'tool.jobChildrenRunning' };
     }
-    const exited = /^status: exited \(code (-?\d+)\)$/.exec(status ?? '');
+    const exited = /^status: exited \(code (-?\d+)\)$/.exec(status);
     if (exited) return { ...common, cls: exited[1] === '0' ? 'success' : 'error', label: 'tool.jobExited', params: { code: exited[1] } };
     return { ...common, cls: 'neutral', label: 'tool.pollReturned' };
   }
@@ -78,9 +82,9 @@ export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | 
 }
 
 export interface PollGroups {
-  /** First call id is stable while subsequent polling rounds arrive. */
-  byFirstId: Map<string, ToolRow[]>;
-  hidden: Set<string>;
+  /** Only rows in this projection belong to a group. Call ids can repeat in other turns. */
+  byFirst: Map<ToolRow, ToolRow[]>;
+  hidden: Set<ToolRow>;
 }
 
 function emptyPollJob(tool: ToolRow): string | undefined {
@@ -93,13 +97,13 @@ function emptyPollJob(tool: ToolRow): string | undefined {
 /** Collapse presentation across adjacent assistant rounds only. The original
  * messages, call ids, result statuses and outputs are retained without mutation. */
 export function groupEmptyPolls(messages: readonly { role: string; parts: readonly MsgPart[] }[]): PollGroups {
-  const groups: PollGroups = { byFirstId: new Map(), hidden: new Set() };
+  const groups: PollGroups = { byFirst: new Map(), hidden: new Set() };
   let streak: ToolRow[] = [];
   let job: string | undefined;
   const flush = () => {
     if (streak.length > 1) {
-      groups.byFirstId.set(streak[0].id, streak);
-      for (const tool of streak.slice(1)) groups.hidden.add(tool.id);
+      groups.byFirst.set(streak[0], streak);
+      for (const tool of streak.slice(1)) groups.hidden.add(tool);
     }
     streak = [];
     job = undefined;

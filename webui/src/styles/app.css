@@ -292,7 +292,6 @@ body {
   color: var(--app-secondary-foreground);
   font-size: 0.875rem;
 }
-.messages-empty .sub { color: var(--app-tertiary-foreground); font-size: 0.8125rem; margin-top: 4px; }
 
 /* === Timeline Message === */
 /* No left rail: the dot (::before) + connecting line / end-dot (::after) were

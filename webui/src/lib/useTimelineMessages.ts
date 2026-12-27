@@ -22,7 +22,10 @@ export function useTimelineMessages<T extends TimelineMessage>(resident: number,
   const [revision, setRevision] = useState(0);
 
   function setMessages(update: T[] | ((current: T[]) => T[])) {
-    setState(current => segmentMessages(typeof update === 'function' ? update(current) : update));
+    setState(current => {
+      const next = typeof update === 'function' ? update(current) : update;
+      return next === current ? current : segmentMessages(next);
+    });
   }
   function hold(snapshot: readonly T[]) { return archive.current!.pin(snapshot.flatMap(message => message.archiveKey ? [message.archiveKey] : [])); }
   function read(message: T): Promise<T> {
