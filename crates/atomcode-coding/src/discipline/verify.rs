@@ -65,7 +65,11 @@ fn lexical_normalize(p: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                // Only a normal component can cancel a parent. At a root we
+                // stay put, and on relative paths we retain unresolved parents.
+                if out.file_name().is_some() {
+                    out.pop();
+                } else if !out.has_root() {
                     out.push("..");
                 }
             }
@@ -76,8 +80,8 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 }
 
 /// Whether an edit/write target resolves INSIDE the workspace root, decided purely lexically.
-/// Relative targets resolve against `workspace` (the tools' cwd) so they are in-workspace by
-/// construction; a leading `~` expands via `$HOME`; absolute targets are `..`/`.`-folded and
+/// Relative targets resolve against `workspace` (the tools' cwd) before folding parents.
+/// A leading `~` expands via `$HOME`; absolute targets are `..`/`.`-folded and
 /// prefix-checked. Deliberately does NOT `canonicalize` (that would block on a stale network
 /// mount — the WriteApprovalGate already owns the authoritative canonical decision at write
 /// time), so a symlinked/differently-cased in-workspace path may read as outside; that only ever
@@ -852,6 +856,48 @@ mod tests {
             owed_in(workspace, &messages).is_some(),
             "an edit with no parseable path stays in-workspace (conservative) and nudges"
         );
+    }
+
+    #[test]
+    fn unresolved_parents_survive_but_never_cross_a_root() {
+        for (input, expected) in [
+            ("../../src", "../../src"),
+            ("a/../../../b", "../../b"),
+            ("../a/../..", "../.."),
+            ("a/b/../../c", "c"),
+        ] {
+            assert_eq!(
+                lexical_normalize(Path::new(input)),
+                Path::new(expected),
+                "{input}"
+            );
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let workspace = Path::new(root).join("project");
+        let target = Path::new(root).join("../../project/lib.rs");
+        assert!(path_in_workspace_lexical(
+            target.to_str().unwrap(),
+            &workspace
+        ));
+        assert!(path_in_workspace_lexical(
+            "../../project/lib.rs",
+            &workspace
+        ));
+        assert!(!path_in_workspace_lexical(
+            "../../outside/lib.rs",
+            &workspace
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folding_parents_preserves_drive_relative_and_unc_prefixes() {
+        for (input, expected) in [
+            (r"C:..\..\a", r"C:..\..\a"),
+            (r"\\host\share\..\..\a", r"\\host\share\a"),
+        ] {
+            assert_eq!(lexical_normalize(Path::new(input)), Path::new(expected));
+        }
     }
 
     #[test]
