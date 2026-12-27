@@ -99,6 +99,17 @@ pub(super) fn check_write_status(data: &serde_json::Value) -> Result<bool, &'sta
     Ok(acknowledged)
 }
 
+/// Rows of a list, and how many the platform has in all, when it says so.
+pub struct Listed<T> {
+    pub rows: Vec<T>,
+    pub total: Option<usize>,
+}
+
+/// The largest page the platform gives.
+const MAX_PER_PAGE: usize = 100;
+/// The most rows one listing collects, over as many pages as that takes.
+pub const MAX_LISTED: usize = 500;
+
 /// Thin async wrapper over the AtomGit REST API.
 pub struct AtomgitClient {
     http: reqwest::Client,
@@ -217,18 +228,59 @@ impl AtomgitClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, String> {
+        Ok(self.get_page(path, query).await?.0)
+    }
+
+    /// The answer, and the count of all rows that comes with a page of a list.
+    pub(crate) async fn get_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(T, Option<usize>), String> {
         // The read-only 429 backoff lives in `send`, so a plain call here already
         // waits out a bounded `Retry-After` before surfacing anything.
         let ApiResponse { raw, details } = self
             .send(self.http.get(self.url(path)).query(query))
             .await?;
         let status = raw.status().as_u16();
-        raw.json::<T>().await.map_err(|e| {
+        let total = raw
+            .headers()
+            .get("total_count")
+            .and_then(|count| count.to_str().ok()?.trim().parse().ok());
+        let rows = raw.json::<T>().await.map_err(|e| {
             format!(
                 "failed to parse AtomGit response (HTTP {status}): {}. {details}",
                 e.without_url()
             )
-        })
+        })?;
+        Ok((rows, total))
+    }
+
+    /// Up to `limit` rows of a list. Without `per_page` the platform gives 20 or 100,
+    /// depending on the list, however many were asked for.
+    pub(crate) async fn get_list<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        limit: usize,
+    ) -> Result<Listed<T>, String> {
+        let limit = limit.clamp(1, MAX_LISTED);
+        let per_page = limit.min(MAX_PER_PAGE);
+        let mut rows: Vec<T> = Vec::new();
+        let mut page = 1;
+        loop {
+            let mut query = query.to_vec();
+            query.push(("per_page", per_page.to_string()));
+            query.push(("page", page.to_string()));
+            let (batch, total) = self.get_page::<Vec<T>>(path, &query).await?;
+            let last = batch.len() < per_page;
+            rows.extend(batch);
+            if last || rows.len() >= limit || total.is_some_and(|total| rows.len() >= total) {
+                rows.truncate(limit);
+                return Ok(Listed { rows, total });
+            }
+            page += 1;
+        }
     }
 
     pub(crate) async fn post_json<T: DeserializeOwned, B: Serialize>(

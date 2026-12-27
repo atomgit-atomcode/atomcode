@@ -3,16 +3,26 @@
 
 use serde_json::json;
 
-use super::client::AtomgitClient;
+use super::client::{AtomgitClient, Listed};
 use super::models::{Repo, Tag};
 
 impl AtomgitClient {
-    /// `GET /user/repos` — the caller's repos. `limit` truncates client-side
-    /// (AtomGit returns a server-paginated list; we cap what we show the model).
-    pub async fn repo_list(&self, limit: usize) -> Result<Vec<Repo>, String> {
-        let mut repos: Vec<Repo> = self.get_json("/user/repos", &[]).await?;
-        repos.truncate(limit);
-        Ok(repos)
+    /// `GET /user/repos` — the caller's repos, up to `limit`.
+    pub async fn repo_list(&self, limit: usize) -> Result<Listed<Repo>, String> {
+        self.get_list("/user/repos", &[], limit).await
+    }
+
+    /// The branch a repository starts from, for a call that names none. Guessing one
+    /// (`main`, `master`) aims at the wrong branch of a repository that has both.
+    pub(crate) async fn repo_default_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<String, String> {
+        let found = self.repo_view(owner, repo).await?;
+        Some(found.default_branch)
+            .filter(|branch| !branch.is_empty())
+            .ok_or_else(|| format!("AtomGit does not report the default branch of {owner}/{repo}"))
     }
 
     /// `GET /repos/{owner}/{repo}`.
@@ -174,8 +184,8 @@ mod tests {
             .mount(&server)
             .await;
         let repos = client(&server).repo_list(2).await.unwrap();
-        assert_eq!(repos.len(), 2);
-        assert_eq!(repos[0].name, "a");
+        assert_eq!(repos.rows.len(), 2);
+        assert_eq!(repos.rows[0].name, "a");
     }
 
     #[tokio::test]

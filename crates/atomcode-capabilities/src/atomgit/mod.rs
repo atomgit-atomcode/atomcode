@@ -28,6 +28,15 @@ pub use client::AtomgitClient;
 
 use std::sync::Arc;
 
+/// The filters of a list that were given a value; an empty one means none.
+pub(crate) fn given<'a>(filters: &[(&'a str, Option<String>)]) -> Vec<(&'a str, String)> {
+    let set = |value: &String| !value.trim().is_empty();
+    filters
+        .iter()
+        .filter_map(|(name, value)| Some((*name, value.clone().filter(set)?)))
+        .collect()
+}
+
 /// AtomGit's production API base. The embedder may override via [`AtomgitConfig`].
 pub const DEFAULT_BASE_URL: &str = "https://api.atomgit.com/api/v5";
 
