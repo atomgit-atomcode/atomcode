@@ -853,7 +853,8 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
     let cwd = tempfile::tempdir().expect("cwd tempdir");
 
     let stub = RecordingProvider::new(read_then_reply_events(cwd.path(), "hello-v2"))
-        .with_ctx_window(200_000);
+        .with_ctx_window(200_000)
+        .with_vision();
     let calls = stub.calls();
     let mut config = dummy_engine().to_coding_config(cwd.path().to_owned());
     config.supports_vision = true;

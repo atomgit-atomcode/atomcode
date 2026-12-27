@@ -1400,7 +1400,8 @@ async fn streamed_app(
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let dir = scratch("confirmed-stream");
-    let provider = Arc::new(atomcode_kernel::testkit::RecordingProvider::new(scripts));
+    let provider =
+        Arc::new(atomcode_kernel::testkit::RecordingProvider::new(scripts).with_vision());
     let mut registry = atomcode_coding::on_harness::catalog();
     registry.register(Arc::new(StreamScript(provider.clone())));
     let mut layers =
@@ -2838,6 +2839,9 @@ struct SilentAfterImages {
 impl atomcode_kernel::provider::LlmProvider for SilentAfterImages {
     fn model_name(&self) -> &str {
         "silent-after-images"
+    }
+    fn supports_vision(&self) -> bool {
+        true
     }
     async fn chat_stream(
         &self,

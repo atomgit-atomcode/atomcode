@@ -200,6 +200,24 @@ pub fn normalize_image_raw(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     }
 }
 
+/// Encode an already decoded image into at most `max_bytes` without changing its
+/// size in pixels, for a picture whose coordinates the model will act on (a
+/// screenshot): lossless first, then JPEG at falling quality. `None` when even
+/// the lowest quality is too large.
+pub(crate) fn encode_same_size(
+    img: &image::DynamicImage,
+    max_bytes: usize,
+) -> Option<(&'static str, Vec<u8>)> {
+    if let Some(png) = encode_png(img).filter(|png| png.len() <= max_bytes) {
+        return Some(("image/png", png));
+    }
+    [90u8, 80, 70, 55, 40].into_iter().find_map(|quality| {
+        encode_jpeg(img, quality)
+            .filter(|jpeg| jpeg.len() <= max_bytes)
+            .map(|jpeg| ("image/jpeg", jpeg))
+    })
+}
+
 fn encode_png(img: &image::DynamicImage) -> Option<Vec<u8>> {
     let rgba = img.to_rgba8();
     let mut out = Vec::new();
@@ -487,6 +505,21 @@ mod tests {
         let raw = big_png(64, 64);
         assert!(raw.len() <= TARGET_BYTES);
         assert!(normalize_image_raw(&raw).is_none(), "under budget → no-op");
+    }
+
+    #[test]
+    fn encoding_at_the_same_size_prefers_lossless_and_gives_up_when_nothing_fits() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 37 + y * 91) as u8, (x * y) as u8, (x ^ y) as u8])
+        }));
+        let png = encode_png(&img).unwrap().len();
+        assert_eq!(encode_same_size(&img, png).unwrap().0, "image/png");
+        let (media_type, jpeg) = encode_same_size(&img, png - 1).unwrap();
+        assert_eq!(media_type, "image/jpeg");
+        assert!(jpeg.len() < png);
+        let sent = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((sent.width(), sent.height()), (64, 48));
+        assert!(encode_same_size(&img, 100).is_none());
     }
 
     #[test]

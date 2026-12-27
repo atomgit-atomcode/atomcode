@@ -73,6 +73,9 @@ pub struct ImageLimits {
     pub max_count: Option<usize>,
     /// Send no pictures at all: the provider refused this request's.
     pub none: bool,
+    /// Send no pictures at all: the model does not view any. The loop sets it
+    /// from the provider it is about to call.
+    pub unviewable: bool,
     /// Pictures and encoded bytes the request was sent with.
     pub sent: usize,
     pub sent_bytes: usize,

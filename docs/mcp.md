@@ -276,7 +276,7 @@ schema，模型按原 `mcp__<server>__<tool>` 名称调用，审批、plan mode 
 
 - **Resources / Prompts**：无 `resources/*`、`prompts/*`，MCP prompt 不映射为斜杠命令。
 - **通知 / 订阅**：只处理 `notifications/tools/list_changed` 和 `notifications/progress`；HTTP 无 GET 监听流；无 sampling、无 elicitation、无 roots。
-- **工具结果**：支持 **text** 和 **image** 内容块；resource 等其他类型被忽略，`structuredContent` / `outputSchema` 未支持。
+- **工具结果**：支持 **text** 和 **image** 内容块（每次最多 4 张 PNG / JPEG / GIF / WebP；单张 base64 超过 4 MiB 时按原尺寸重新压缩，仍超限或合计超过 8 MiB 则拒收并说明；当前模型不支持图片时不发送图片，改为告诉模型）；resource 等其他类型被忽略，`structuredContent` / `outputSchema` 未支持。
 - **HTTP 重连**：会话过期（404）时新建一次；已连接后的其他网络错误直接报给该次调用，不重试。
 - **OAuth**：仅覆盖 HTTP MCP；无 `iss` 校验（RFC 9207）、DCR 不带 `application_type`、凭证未按 issuer 绑定——均为 `2026-07-28` 修订新增的 SHOULD/MUST。
 - **`2026-07-28` 修订整体未支持**：该修订删除 `initialize` 握手改用 `server/discover`，本客户端不会说；同时新增的 Tasks / MRTR / `subscriptions/listen` / 缓存提示均未实现。

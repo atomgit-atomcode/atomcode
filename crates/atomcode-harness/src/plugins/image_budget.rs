@@ -29,6 +29,11 @@
 //! once more without them. Nothing is remembered about a refusal: which picture
 //! it was is not said, and another model may take it.
 //!
+//! A model that views no pictures gets none, and is told so. The adapters drop
+//! them for such a model too, but without a word: a screenshot an MCP tool took
+//! became an empty message after a result that says it holds an image, and the
+//! model was left to guess what was on it.
+//!
 //! And a deployment can cap how *many* pictures one request carries: vLLM
 //! started with `--limit-mm-per-prompt image=1` answers `400 … At most 1
 //! image(s) may be provided in one prompt`. The first picture of a session
@@ -77,6 +82,12 @@ a format the model service does not accept — tell the user, and do not read it
 /// What stands where the pictures of a request the provider refused were.
 pub const IMAGE_WITHHELD: &str = "[an image was left out of this request: the model service \
 refused the images in it]";
+
+/// What stands where a picture was left out for a model that views none.
+pub const IMAGE_UNVIEWABLE: &str = "[an image was left out of this request: the current model \
+cannot view images. Do not guess what it shows. Work from the text you have or a tool that \
+returns text, or tell the user that switching to a model that accepts images will let you \
+see it]";
 
 /// How many images are left out at a time.
 ///
@@ -382,6 +393,11 @@ fn media_type(image: &ImageContent) -> Verdict {
     verdict
 }
 
+/// Whether the request goes out without any picture, whatever they are.
+fn withheld(limits: &ImageLimits) -> bool {
+    limits.none || limits.unviewable
+}
+
 // Decide before copying payloads. Broken images consume neither byte nor count budget.
 struct ImagePlan {
     types: Vec<Verdict>,
@@ -393,7 +409,7 @@ impl ImagePlan {
     fn new(messages: &[Message], limits: &ImageLimits) -> Self {
         let mut sizes = Vec::new();
         let mut types = Vec::new();
-        if !limits.none {
+        if !withheld(limits) {
             for image in messages.iter().flat_map(|m| &m.images) {
                 let verdict = media_type(image);
                 if verdict.is_some() {
@@ -414,7 +430,9 @@ impl ImagePlan {
     }
 
     fn apply(self, messages: &mut Vec<Message>, limits: &mut ImageLimits) {
-        if limits.none {
+        if limits.unviewable {
+            leave_out(messages, IMAGE_UNVIEWABLE, |_| false);
+        } else if limits.none {
             leave_out(messages, IMAGE_WITHHELD, |_| false);
         } else if !self.types.is_empty() {
             let mut types = self.types.into_iter();
@@ -463,7 +481,7 @@ pub(super) fn copy_for_send(messages: &mut [Message], limits: &mut ImageLimits) 
         let mut copy = message.clone();
         message.images = images;
         for image in &message.images {
-            let valid = !limits.none && types.next().expect("one verdict per image").is_some();
+            let valid = !withheld(limits) && types.next().expect("one verdict per image").is_some();
             if valid && skip == 0 {
                 copy.images.push(image.clone());
             } else {
@@ -661,6 +679,29 @@ mod tests {
             assert_eq!(limits.sent, usize::from(!none));
             assert_eq!(limits.sent_bytes, if none { 0 } else { 124 });
         }
+    }
+
+    /// What a tool's screenshot becomes for a text-only model: the message that
+    /// carried it says so instead of going out empty.
+    #[test]
+    fn a_model_that_views_no_images_is_told_one_was_left_out() {
+        let mut messages = vec![
+            carrying("", vec![decodable(96)]),
+            carrying("two", vec![decodable(96), picture(50)]),
+            Message::user("none"),
+        ];
+        let original = messages.clone();
+        let mut limits = ImageLimits {
+            unviewable: true,
+            ..Default::default()
+        };
+        let sent = copy_for_send(&mut messages, &mut limits);
+        assert_eq!(messages, original, "a later model may view them");
+        assert_eq!(images_in(&sent), 0);
+        assert_eq!(sent[0].text, IMAGE_UNVIEWABLE);
+        assert_eq!(sent[1].text, format!("two\n\n{IMAGE_UNVIEWABLE} (×2)"));
+        assert_eq!(sent[2], original[2]);
+        assert_eq!((limits.sent, limits.sent_bytes), (0, 0));
     }
 
     #[test]

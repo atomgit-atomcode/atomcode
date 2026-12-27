@@ -944,6 +944,10 @@ impl LlmProvider for ResponsesProvider {
         self.cfg.max_tokens
     }
 
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
+    }
+
     fn effort_levels(&self) -> Vec<String> {
         self.cfg.effort_levels.clone()
     }
@@ -1414,6 +1418,18 @@ mod tests {
         assert_eq!(content2[0]["text"], "看这张图");
         let wire = body2.to_string();
         assert!(!wire.contains("QUJD"), "image bytes must not leak: {wire}");
+    }
+
+    /// The adapter sends pictures, so it must say so: a front end asks before
+    /// it attaches one, and the agent loop before it sends one.
+    #[test]
+    fn the_provider_reports_whether_its_model_views_images() {
+        for vision in [true, false] {
+            let mut cfg = test_cfg();
+            cfg.supports_vision = vision;
+            let provider = ResponsesProvider::new(cfg).unwrap();
+            assert_eq!(provider.supports_vision(), vision);
+        }
     }
 
     // ----- SSE decoding -----

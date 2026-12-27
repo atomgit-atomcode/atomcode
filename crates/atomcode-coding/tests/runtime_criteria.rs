@@ -145,6 +145,8 @@ struct RecordingProvider {
     recorder: Arc<Recorder>,
     /// The budget of the model it was built for.
     budget: Option<u32>,
+    /// Whether that model views images.
+    vision: bool,
 }
 
 #[async_trait::async_trait]
@@ -159,6 +161,10 @@ impl LlmProvider for RecordingProvider {
 
     fn compaction_window(&self) -> u32 {
         self.budget.unwrap_or_else(|| self.context_window())
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.vision
     }
 
     async fn chat_stream(
@@ -594,6 +600,7 @@ impl CodingProviderFactory for RecordingFactory {
         let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider {
             recorder: self.0.clone(),
             budget: config.effective_window,
+            vision: config.supports_vision,
         });
         self.0.built.lock().unwrap().push(Arc::downgrade(&provider));
         Ok(provider)
@@ -4048,9 +4055,18 @@ async fn a_typed_command_reaches_the_model_as_what_it_says() {
 }
 
 /// An inline MCP screenshot must reach the next model request, through the
-/// same event-log projection as pictures produced by built-in tools.
+/// same event-log projection as pictures produced by built-in tools. A model that
+/// views no images is told so: its request used to carry an empty message there.
 #[cfg(unix)]
 async fn an_mcp_screenshot_reaches_the_next_model_request() {
+    for vision in [true, false] {
+        an_mcp_screenshot_for_a_model(vision).await;
+    }
+}
+
+#[cfg(unix)]
+async fn an_mcp_screenshot_for_a_model(vision: bool) {
+    use atomcode_harness::plugins::image_budget::IMAGE_UNVIEWABLE;
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -4068,7 +4084,7 @@ async fn an_mcp_screenshot_reaches_the_next_model_request() {
     assert_ne!(replaced, original, "fixture result must be replaced");
     std::fs::write(&script, replaced).unwrap();
     let mut config = start_with_mcp_server(env.project.path(), &recorder, &script, true);
-    config.agent.supports_vision = true;
+    config.agent.supports_vision = vision;
     let mut runtime = CodingRuntime::start(config).await.unwrap();
     runtime
         .handle
@@ -4090,11 +4106,27 @@ async fn an_mcp_screenshot_reaches_the_next_model_request() {
         .filter(|m| m.role == Role::User)
         .flat_map(|m| m.images.iter())
         .collect();
-    assert_eq!(pictures.len(), 1);
-    assert_eq!(pictures[0].media_type, "image/png");
-    assert_eq!(
-        pictures[0].data, PNG,
-        "the next model request sees original screenshot bytes"
+    let told = request
+        .iter()
+        .filter(|m| m.role == Role::User && m.text == IMAGE_UNVIEWABLE)
+        .count();
+    if vision {
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].media_type, "image/png");
+        assert_eq!(
+            pictures[0].data, PNG,
+            "the next model request sees original screenshot bytes"
+        );
+        assert_eq!(told, 0);
+    } else {
+        assert!(pictures.is_empty());
+        assert_eq!(told, 1, "said where the picture was");
+    }
+    assert!(
+        request
+            .iter()
+            .all(|m| m.role != Role::User || !m.text.is_empty() || !m.images.is_empty()),
+        "no empty user message"
     );
     runtime.handle.shutdown().await.unwrap();
 }

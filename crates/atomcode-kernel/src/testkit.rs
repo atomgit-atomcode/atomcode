@@ -245,6 +245,7 @@ pub struct RecordingProvider {
     turns: Mutex<VecDeque<Vec<StreamEvent>>>,
     calls: CallLog,
     ctx_window: u32,
+    vision: bool,
 }
 
 impl RecordingProvider {
@@ -253,10 +254,16 @@ impl RecordingProvider {
             turns: Mutex::new(turns.into_iter().collect()),
             calls: Arc::new(Mutex::new(Vec::new())),
             ctx_window: 0,
+            vision: false,
         }
     }
     pub fn with_ctx_window(mut self, w: u32) -> Self {
         self.ctx_window = w;
+        self
+    }
+    /// The model views images. One that does not say so is sent none.
+    pub fn with_vision(mut self) -> Self {
+        self.vision = true;
         self
     }
     /// Shared handle to the recorded calls; clone before moving the provider into
@@ -289,6 +296,9 @@ impl LlmProvider for RecordingProvider {
     }
     fn context_window(&self) -> u32 {
         self.ctx_window
+    }
+    fn supports_vision(&self) -> bool {
+        self.vision
     }
     async fn chat_stream(
         &self,
