@@ -175,6 +175,49 @@ try {
   assert.equal(await splitDetails.count(),1);
   assert.equal(await splitDetails.locator('pre').textContent(),'BEFORE_SPLIT\nAFTER_SPLIT');
 
+  await page.evaluate(()=>localStorage.setItem('atomcode.processDetail','detailed'));
+  await reloadLive();
+  async function expandedOutput(intent) {
+    const card=page.locator('.tool-body').filter({has:page.getByText(intent,{exact:true})});
+    await card.locator('.tool-header').click();
+    const result=card.locator('.tool-body-row-content').nth(1); // after the arguments
+    await result.waitFor();
+    return result;
+  }
+  emit({type:'user',text:'SUBAGENT_REQUEST'});emit({type:'state',running:true});
+  for (const [name,success,output] of [
+    ['subagent_codex',true,'## Findings\n\n**Passed** with `check`\n\n<script>throw Error("untrusted")</script>'],
+    ['subagent_claude_review',true,'**Reviewed**'],
+    ['subagent_failed',false,'**diagnostic**'],
+    ['bash',true,'**literal**'],
+  ]) {
+    emit({type:'tool_start',id:name,name,arguments:JSON.stringify({intent:name})});
+    emit({type:'tool_result',id:name,name,output,success,duration_ms:1});
+    const result=await expandedOutput(name);
+    if (name==='subagent_codex') {
+      assert.deepEqual(await result.locator('h2').allTextContents(),['Findings']);
+      assert.equal(await result.locator('strong').textContent(),'Passed');
+      assert.equal(await result.locator('code').textContent(),'check');
+      assert.equal(await result.locator('script').count(),0);
+    } else if (name==='subagent_claude_review') {
+      assert.deepEqual(await result.locator('strong').allTextContents(),['Reviewed']);
+    } else {
+      assert.equal(await result.textContent(),output);
+    }
+  }
+  emit({type:'state',running:false,stop_reason:'stopped'});
+  emit({...snapshot(),messages:[
+    ...full,
+    {role:'user',content:'RESTORED_SUBAGENTS'},
+    {role:'assistant',content:'',tool_calls:['full','summary'].map(key=>({
+      id:key,name:'subagent_codex',arguments:JSON.stringify({intent:'restored_'+key}),
+    }))},
+    {role:'tool',content:'**Complete**',tool_result:{call_id:'full',success:true,summary:'preview'}},
+    {role:'tool',content:'',tool_result:{call_id:'summary',success:true,summary:'**Preview**'}},
+    {role:'assistant',content:'RESTORED_FINAL'},
+  ]});
+  assert.deepEqual(await (await expandedOutput('restored_full')).locator('strong').allTextContents(),['Complete']);
+  assert.equal(await (await expandedOutput('restored_summary')).textContent(),'**Preview**');
   await page.evaluate(()=>localStorage.setItem('atomcode.processDetail','compact'));
   await reloadLive();
   const initialRows=await page.locator('.timeline-message').count();

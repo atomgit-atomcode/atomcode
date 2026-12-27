@@ -1241,20 +1241,24 @@ pub use atomcode_i18n::product::split_vl_caption;
 pub struct ModelSaid(pub String);
 
 impl ModelSaid {
-    /// Remove only outer blank lines, preserving indentation and Markdown spaces.
     pub(crate) fn display_text(&self) -> &str {
-        let mut offset = 0;
-        let mut start = None;
-        let mut end = 0;
-        for line in self.0.split_inclusive('\n') {
-            if !line.trim().is_empty() {
-                start.get_or_insert(offset);
-                end = offset + line.trim_end_matches(['\r', '\n']).len();
-            }
-            offset += line.len();
-        }
-        start.and_then(|start| self.0.get(start..end)).unwrap_or("")
+        answer_text(&self.0)
     }
+}
+
+/// Remove only outer blank lines, preserving indentation and Markdown spaces.
+fn answer_text(raw: &str) -> &str {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = 0;
+    for line in raw.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            start.get_or_insert(offset);
+            end = offset + line.trim_end_matches(['\r', '\n']).len();
+        }
+        offset += line.len();
+    }
+    start.and_then(|start| raw.get(start..end)).unwrap_or("")
 }
 
 impl Content for ModelSaid {
@@ -1602,6 +1606,10 @@ impl ToolCallBlock {
         matches!(self.name.as_str(), "todo" | "todowrite")
     }
 
+    fn is_external_subagent(&self) -> bool {
+        self.name.starts_with("subagent_")
+    }
+
     /// Each question this call asked, with the answer that came back.
     ///
     /// Read from the result text, because that is the only record there is —
@@ -1946,7 +1954,7 @@ impl ToolCallBlock {
         } else if let Some(said) = self.unread_page() {
             (t(said).into_owned(), muted())
         } else {
-            outcome_note(&self.outcome)
+            outcome_note(self)
         }
     }
 
@@ -2389,8 +2397,8 @@ fn answer_words(answer: &ReadAnswer) -> Option<String> {
 }
 
 /// What came back, in a few words.
-fn outcome_note(outcome: &Outcome) -> (String, Style) {
-    match outcome {
+fn outcome_note(call: &ToolCallBlock) -> (String, Style) {
+    match &call.outcome {
         Outcome::Pending => (pt(PMsg::BgStateRunning).into_owned(), muted()),
         Outcome::Interrupted => (t(Msg::OutcomeInterrupted).into_owned(), muted()),
         Outcome::Failed(s) => {
@@ -2414,6 +2422,12 @@ fn outcome_note(outcome: &Outcome) -> (String, Style) {
             let lines = s.lines().filter(|l| !l.trim().is_empty()).count();
             if lines > 1 {
                 (t(Msg::OutcomeLines { lines }).into_owned(), muted())
+            } else if call.is_external_subagent() {
+                // Bound the work for a folded, possibly very long line. Let
+                // Markdown distinguish list markers from signs such as `-42`.
+                let preview = crate::markdown::render(&clip(s, 120), 120, muted());
+                let text = preview.first().map(Line::plain).unwrap_or_default();
+                (clip(&text, 60), muted())
             } else {
                 (clip(s.trim(), 60), muted())
             }
@@ -2606,6 +2620,30 @@ impl Content for ToolCallBlock {
             // Pending / interrupted / a call that returned nothing: the short
             // status note (`运行中` / `已中断` / `完成`) is all there is to say.
             0 => out.push(self.note_line(w)),
+            // External agents return an answer. Keep the tool gutter and line
+            // count outside the document so indentation cannot turn it into code.
+            _ if self.is_external_subagent() && matches!(self.outcome, Outcome::Ok(_)) => {
+                let prefix = if non_empty == 1 {
+                    gutter.as_str()
+                } else {
+                    out.push(self.note_line(w));
+                    "     "
+                };
+                let indent = width::str_width(prefix) as u16;
+                let (prefix, indent) = if w >= indent + 2 {
+                    (prefix, indent)
+                } else {
+                    ("", 0)
+                };
+                let rows = crate::markdown::render(answer_text(body), w - indent, Style::new());
+                let padding = " ".repeat(indent as usize);
+                for (i, mut row) in rows.into_iter().enumerate() {
+                    let lead = if i == 0 { prefix } else { &padding };
+                    row.spans
+                        .insert(0, Span::styled(lead, muted()).decoration());
+                    out.push(row);
+                }
+            }
             // A single-line result rides one gutter line, shown WHOLE and wrapped
             // rather than clipped — an image-attachment note or a one-line message
             // is never cut off at the edge. A failure keeps its `失败 ·` word and
@@ -6796,6 +6834,72 @@ mod tests {
         let _ = a.summary(&crate::block::RenderCtx::bare(10));
         assert_eq!(a.content_hash(), ModelSaid("hello".into()).content_hash());
         assert_ne!(a.content_hash(), ModelSaid("hellp".into()).content_hash());
+    }
+
+    #[test]
+    fn external_subagent_answers_render_markdown_but_keep_the_source() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        for (name, body) in [
+            ("subagent_codex", "**通过**"),
+            (
+                "subagent_claude_review",
+                "## 结果\n\n- **通过** `check`\n\n```\n**literal**\n```",
+            ),
+        ] {
+            let call = ToolCallBlock::pending("c", name, "{}").with(Outcome::Ok(body.into()));
+            let lines = call.lines(&ctx);
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.text == "通过" && span.style.bold),
+                "{lines:?}"
+            );
+            let open = lines.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(
+                !open.contains("**通过**") && !open.contains("## ") && !open.contains("`check`")
+            );
+            if body.contains('\n') {
+                assert!(
+                    open.contains("结果") && open.contains("check") && open.contains("**literal**")
+                );
+            } else {
+                assert!(open.contains("⎿ 通过"));
+                let folded = call.summary(&ctx).plain();
+                assert!(folded.contains("通过") && !folded.contains("**"));
+            }
+            assert!(call.reading_text(&ctx).ends_with(body));
+            for width in [1, 4, 12, 24] {
+                let narrow = crate::block::RenderCtx::bare(width);
+                assert!(call
+                    .lines(&narrow)
+                    .iter()
+                    .all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn folded_external_subagent_result_keeps_a_negative_sign() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        let call = ToolCallBlock::pending("c", "subagent_codex", "{}")
+            .with(Outcome::Ok("-42 `items`".into()));
+        assert!(call.summary(&ctx).plain().contains("-42 items"));
+    }
+
+    #[test]
+    fn external_subagent_errors_and_ordinary_tool_output_stay_literal() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        for (name, outcome) in [
+            ("subagent_codex", Outcome::Failed("**diagnostic**".into())),
+            ("bash", Outcome::Ok("## header\n**diagnostic**".into())),
+        ] {
+            let call = ToolCallBlock::pending("c", name, "{}").with(outcome);
+            assert!(call
+                .lines(&ctx)
+                .iter()
+                .any(|line| line.plain().contains("**diagnostic**")));
+        }
     }
 
     #[test]
