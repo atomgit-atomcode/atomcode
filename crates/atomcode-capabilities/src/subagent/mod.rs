@@ -13,11 +13,64 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+// The shared artifact middleware provides retrieval above the inline budget.
+// Keep protocol memory bounded, including when there is no session store.
+const MAX_OUTPUT_BYTES: usize = proc::MAX_PROTOCOL_BYTES;
+const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Per-task choices. Permissions and the timeout ceiling stay with the profile.
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct RunOptions {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+impl RunOptions {
+    pub fn validate(&self, kind: SubagentKind) -> Result<(), &'static str> {
+        if kind.efforts().is_empty() && self != &Self::default() {
+            return Err("this backend does not accept per-task model, effort or timeout options");
+        }
+        if self.model.as_ref().is_some_and(|m| {
+            m.is_empty()
+                || m.starts_with('-')
+                || m.len() > 256
+                || m.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err("invalid external model id");
+        }
+        if self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|e| !kind.efforts().contains(&e))
+        {
+            return Err("unsupported reasoning_effort for this external agent");
+        }
+        if self.timeout_secs == Some(0) {
+            return Err("timeout_secs must be positive");
+        }
+        Ok(())
+    }
+
+    fn timeout(&self, ceiling: Duration) -> Result<Duration, SubagentError> {
+        let requested = self
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(ceiling);
+        if requested > ceiling || requested.is_zero() {
+            return Err(SubagentError::ProtocolError(format!(
+                "timeout_secs must be between 1 and {} for this profile",
+                ceiling.as_secs()
+            )));
+        }
+        Ok(requested)
+    }
+}
 
 pub mod claude_code;
 pub mod codex;
@@ -25,8 +78,6 @@ mod failure;
 pub mod proc;
 mod read_only_cli;
 pub mod tool;
-
-use std::time::Duration;
 
 /// A configured external-agent instance (`[[subagent.external]]` profile). Each
 /// enabled profile builds one [`SubagentBackend`] and registers one named
@@ -40,6 +91,8 @@ pub struct ExternalSubagentProfile {
     pub kind: SubagentKind,
     /// Optional model override passed to the agent.
     pub model: Option<String>,
+    /// Default reasoning level when the task does not specify one.
+    pub reasoning_effort: Option<String>,
     /// Non-interactive permission posture (defaults to `ReadOnly` at the config
     /// layer when the field is absent).
     pub permission: PermissionMode,
@@ -57,6 +110,7 @@ impl ExternalSubagentProfile {
             name: name.into(),
             kind,
             model: None,
+            reasoning_effort: None,
             permission: PermissionMode::ReadOnly,
             allow_dangerous: false,
             timeout: None,
@@ -79,6 +133,16 @@ pub enum SubagentKind {
 }
 
 impl SubagentKind {
+    pub fn efforts(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &[
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ],
+            Self::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
+            Self::Grok | Self::OpenCode => &[],
+        }
+    }
+
     /// Parse from a config string (`"claude-code"` / `"codex"`); accepts a few
     /// common spellings. Returns `None` for anything unrecognized so config
     /// loading can surface an explicit error rather than guessing.
@@ -203,6 +267,7 @@ pub type EventSink = Box<dyn Fn(SubagentEvent) + Send + Sync>;
 /// here. Backends are one-shot in Phase 1 — no multi-turn continuation (that is
 /// Phase 4, Codex app-server).
 pub struct SubagentRun {
+    pub options: RunOptions,
     /// The task prompt handed to the external agent.
     pub prompt: String,
     /// Working directory the agent runs in.
@@ -220,6 +285,7 @@ impl SubagentRun {
     /// Minimal constructor for a no-streaming run.
     pub fn new(prompt: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
         Self {
+            options: RunOptions::default(),
             prompt: prompt.into(),
             cwd: cwd.into(),
             tool_filter: None,

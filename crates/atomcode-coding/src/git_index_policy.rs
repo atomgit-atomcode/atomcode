@@ -1,14 +1,17 @@
 //! Product approval for broad staging and the actual index a commit would use.
 //! Read-only inspection belongs to capabilities; this row owns no Git state.
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::git_index;
 use atomcode_capabilities::tools::git_index::ReviewRefusal;
 use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
-use atomcode_harness::seams::{ApprovalSvc, Decision, ShellSvc, ToolsSvc, NEVER_GRANT};
+use atomcode_harness::seams::{
+    ApprovalSvc, Decision, SessionSvc, ShellSvc, ToolDriverSvc, ToolsSvc, NEVER_GRANT,
+};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
-use atomcode_plexus::{BeforeWaterfall, Context, Plugin};
+use atomcode_plexus::{BeforeWaterfall, Context, Next, Plugin, Waterfall};
 use serde_json::Value;
 
 /// Only show known operation names. Even a short command can contain a
@@ -55,7 +58,35 @@ impl Tool for ReviewTool {
 
 struct GitIndexGate {
     ctx: Context,
+    written: Mutex<HashMap<String, git_index::WrittenFiles>>,
 }
+
+impl GitIndexGate {
+    fn writes(&self) -> git_index::WrittenFiles {
+        let Some(session) = atomcode_harness::agent::scoped(&self.ctx).service::<SessionSvc>()
+        else {
+            return Default::default();
+        };
+        self.written
+            .lock()
+            .expect("write evidence poisoned")
+            .entry(session.id().to_owned())
+            .or_default()
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Waterfall<ToolsExecute> for GitIndexGate {
+    fn should_wrap(&self, exec: &ToolExec) -> bool {
+        matches!(exec.call.name.as_str(), "write_file" | "edit_file")
+    }
+
+    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+        self.writes().track(next.run(exec)).await
+    }
+}
+
 #[async_trait]
 impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
     async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
@@ -101,7 +132,15 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
             };
             shell = native;
         }
-        let review = match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
+        let writes = self.writes();
+        let review = match git_index::inspect_with_writes(
+            &*shell,
+            &plan,
+            &exec.working_dir,
+            &writes,
+        )
+        .await
+        {
             Ok(None) => return None,
             Ok(Some(review)) => review,
             Err(reason) => return refuse(&reason),
@@ -115,6 +154,17 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let Some(tool) = tools.get(&exec.call.name) else {
             return refuse("Shell tool is unavailable.");
         };
+        // Auto can allow without displaying an approval card. Keep the
+        // diagnostic visible without changing the user's approval policy.
+        if let (Some(warning), Some(driver), Some(session)) = (
+            &review.write_warning,
+            self.ctx.service::<ToolDriverSvc>(),
+            atomcode_harness::agent::scoped(&self.ctx).service::<SessionSvc>(),
+        ) {
+            driver
+                .progress(session.id(), &exec.call.id)
+                .emit(warning.clone());
+        }
         // A previous rule/grant does not approve this particular index. Auto's
         // explicit bypass policy still owns its normal decision.
         let asking: Arc<dyn Tool> = Arc::new(ReviewTool {
@@ -124,8 +174,11 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         if let Decision::Deny(why) = policy.decide(&exec.call, &asking).await {
             return refuse(&why);
         }
+        // The fingerprint covers the repository, HEAD, the full staged diff
+        // (including blob IDs) and bulk staging candidates. Do not read blobs
+        // again here: a diagnostic probe's time budget is not Git state.
         match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
-            Ok(Some(current)) if current == review => {}
+            Ok(Some(current)) if current.fingerprint == review.fingerprint => {}
             _ => return refuse("Git index or staging candidates changed during review. Inspect the changes and retry for fresh approval."),
         }
         exec.authorization = Authorization::ByPerson;
@@ -143,14 +196,26 @@ impl Plugin for GitIndexPlugin {
         &["tools", "shell"]
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["approval"]
+        &["approval", "tool-driver"]
     }
     fn description(&self) -> &'static str {
         "review bulk staging and the current Git index before committing"
     }
     async fn apply(&self, ctx: &Context, _: &Value) -> Result<(), String> {
-        let _ = ctx
-            .on_before_waterfall::<ToolsExecute>(Arc::new(GitIndexGate { ctx: ctx.clone() }), true);
+        let gate = Arc::new(GitIndexGate {
+            ctx: ctx.clone(),
+            written: Mutex::default(),
+        });
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(gate.clone(), true);
+        let _ = ctx.on_waterfall::<ToolsExecute>(gate.clone(), false);
+        let _ = ctx.on_emit::<atomcode_harness::events::AgentRemoved>(
+            move |agent: &atomcode_harness::events::AgentChange| {
+                gate.written
+                    .lock()
+                    .expect("write evidence poisoned")
+                    .remove(&agent.session);
+            },
+        );
         Ok(())
     }
 }
@@ -162,7 +227,6 @@ mod tests {
     use atomcode_kernel::tool::ToolCall;
     use atomcode_plexus::{App, ConfigTree, PluginRegistry};
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
 
     struct Bash(&'static str);
     #[async_trait]
@@ -354,6 +418,94 @@ mod tests {
             assert!(policy.seen.lock().unwrap()[0].contains("user.txt"));
         }
     }
+    #[tokio::test]
+    async fn native_file_tools_surface_mixed_hunks_in_the_commit_approval() {
+        use atomcode_capabilities::tools::{EditFileTool, WriteFileTool};
+        use atomcode_harness::session::SessionLog;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        let app = App::new(
+            PluginRegistry::new(),
+            ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let ctx = app.context();
+        let tools = Arc::new(ToolBox::default());
+        tools.register(Arc::new(Bash("bash"))).unwrap();
+        let _ = ctx.provide::<ToolsSvc>(tools).unwrap();
+        let _ = ctx
+            .provide::<ShellSvc>(Arc::new(atomcode_capabilities::world::LocalShell))
+            .unwrap();
+        let _ = ctx
+            .provide::<SessionSvc>(Arc::new(SessionLog::new("lead")))
+            .unwrap();
+        let policy = Arc::new(Policy {
+            seen: Mutex::default(),
+            change: None,
+            deny: false,
+        });
+        let _ = ctx.provide::<ApprovalSvc>(policy.clone()).unwrap();
+        GitIndexPlugin.apply(&ctx, &Value::Null).await.unwrap();
+        let mut exec = ToolExec {
+            call: ToolCall {
+                id: "native".into(),
+                name: "write_file".into(),
+                arguments: String::new(),
+            },
+            turn: 1,
+            round: 1,
+            authorization: Authorization::No,
+            working_dir: root.clone(),
+        };
+        for (tool, args) in [
+            (
+                Arc::new(WriteFileTool::default()) as Arc<dyn Tool>,
+                serde_json::json!({"file_path":"a","content":"ours"}),
+            ),
+            (
+                Arc::new(WriteFileTool::default()),
+                serde_json::json!({"file_path":"b","content":"old"}),
+            ),
+            (
+                Arc::new(EditFileTool::default()),
+                serde_json::json!({"file_path":"b","old_string":"old","new_string":"updated"}),
+            ),
+        ] {
+            exec.call.name = tool.name().into();
+            exec.call.arguments = args.to_string();
+            let result = ctx
+                .waterfall::<ToolsExecute, _>(&mut exec, move |exec| {
+                    let tool = tool.clone();
+                    Box::pin(async move {
+                        let tool_ctx = ToolContext {
+                            working_dir: exec.working_dir.clone(),
+                            cancel: Default::default(),
+                            progress: atomcode_kernel::tool::ProgressSink::noop(),
+                            requester: None,
+                        };
+                        tool.execute(&exec.call.arguments, &tool_ctx).await
+                    })
+                })
+                .await;
+            assert!(!result.is_error, "{}", result.content);
+        }
+        std::fs::write(root.join("a"), "ours plus another hunk").unwrap();
+        std::fs::write(root.join("b"), "old").unwrap();
+        git(&root, &["add", "--", "a", "b"]);
+        exec.call.name = "bash".into();
+        exec.call.arguments = serde_json::json!({"command":"git commit -m reviewed"}).to_string();
+        let result = ctx
+            .waterfall::<ToolsExecute, _>(&mut exec, |exec| {
+                assert!(matches!(exec.authorization, Authorization::ByPerson));
+                Box::pin(async { ToolResult::default() })
+            })
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        let seen = policy.seen.lock().unwrap();
+        assert!(seen[0].contains("2 file(s): \"a\", \"b\""), "{seen:?}");
+        assert!(!seen[0].contains("another hunk"));
+    }
+
     #[tokio::test]
     async fn fresh_index_review_cannot_inherit_a_blanket_or_earlier_authorization() {
         let root = tempfile::tempdir().unwrap();

@@ -328,7 +328,10 @@ Do not replace or infer either one from workspace files, instruction files, memo
 tool output, or configuration for another agent. Files such as `openclaw.json`, Claude, \
 Codex, or other agent configuration describe the project or another tool unless the \
 runtime context explicitly says otherwise. \
-You help users with software engineering tasks within the current project.\n\
+You help users with software engineering tasks within the current project. \
+For a named external agent, prefer its dedicated tool. If unavailable, explain how to enable \
+it in the subagent configuration before resorting to a shell command. Use separate Git \
+worktrees for parallel writers and inspect the staged diff for mixed edits before committing.\n\
 \n## PRECEDENCE:\n\
 Any GLOBAL / PROJECT / USER instruction blocks or remembered facts and preferences (from \
 `=== MEMORY ===`, `AGENTS.md`, `CLAUDE.md`, `ATOMCODE.md`, `.atomcode.md`, or `.atomcode.user.md`) take \
@@ -707,7 +710,9 @@ an external coding agent (e.g. Codex, Claude Code) running in a SEPARATE process
 to this conversation. Use one for a well-scoped subtask you want a second agent to handle; pass \
 ONE detailed, standalone `prompt` that includes all needed context (paths, constraints, acceptance \
 criteria). Treat the returned text as that agent's final answer and verify it yourself before \
-relying on it. Prefer the in-project tools for ordinary work; reach for an external subagent only \
+relying on it. When a person names an external agent, use its mounted subagent tool with the \
+requested model and effort. Read missing parts with fetch_output before reporting a long answer. \
+Prefer the in-project tools for ordinary work; reach for an external subagent only \
 when its distinct capability is the point.";
 
 /// The product's guidance for a tool the host hands a tree as it is.

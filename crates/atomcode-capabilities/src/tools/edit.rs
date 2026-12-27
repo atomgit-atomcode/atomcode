@@ -388,7 +388,9 @@ async fn write_encoded(
             "edit_file: failed to write {}: {e}",
             crate::pathnorm::to_display(path)
         )
-    })
+    })?;
+    super::git_index::note_write(path, &bytes);
+    Ok(())
 }
 
 /// Commit an edit only while the file still contains the bytes read at the start of

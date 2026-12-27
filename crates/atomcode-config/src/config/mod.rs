@@ -554,6 +554,9 @@ pub struct ExternalSubagentConfig {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Default reasoning effort for Codex or Claude Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// `"read-only"` (default) / `"accept-edits"` / `"auto"` / `"bypass"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
@@ -3302,6 +3305,7 @@ name = "codex-primary"
 kind = "codex"
 permission = "accept-edits"
 model = "gpt-5-codex"
+reasoning_effort = "high"
 
 [[subagent.external]]
 name = "claude-review"
@@ -3317,8 +3321,10 @@ kind = "claude-code"
         assert!(!a.allow_dangerous, "defaults to fail-closed");
         assert!(a.enabled, "defaults enabled");
         assert!(a.timeout_secs.is_none());
+        assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
         let b = &cfg.subagent.external[1];
         assert_eq!(b.kind, "claude-code");
+        assert!(b.reasoning_effort.is_none());
         assert_eq!(
             b.permission, None,
             "absent permission stays None (→ read-only downstream)"

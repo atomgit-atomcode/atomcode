@@ -32,7 +32,7 @@ use super::{
 };
 
 /// Default overall wall-clock ceiling for one delegated run.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_TIMEOUT: Duration = super::DEFAULT_AGENT_TIMEOUT;
 const UNKNOWN_QUOTA_BACKOFF: TimeDelta = TimeDelta::minutes(5);
 
 /// A named Claude Code instance driven via `claude -p`.
@@ -156,9 +156,8 @@ struct ClaudeOutcome {
 }
 
 /// Parse the single `claude --output-format json` result object. Extracts the
-/// `result` string and the `is_error` flag; falls back to the raw buffer for the
-/// text when the payload cannot be parsed or `result` is absent/non-string
-/// (defensive against schema drift — never drop the output entirely).
+/// final result or error diagnostic. A success envelope without a string
+/// result is not an answer. Older plain-text output remains supported.
 fn parse_result(buf: &str) -> ClaudeOutcome {
     let trimmed = buf.trim();
     if trimmed.is_empty() {
@@ -170,6 +169,12 @@ fn parse_result(buf: &str) -> ClaudeOutcome {
     match serde_json::from_str::<serde_json::Value>(trimmed) {
         Ok(v) => {
             let is_error = v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false);
+            if !is_error && !v["result"].is_string() {
+                return ClaudeOutcome {
+                    text: "Claude Code returned no final result".into(),
+                    is_error: true,
+                };
+            }
             let text = v
                 .get("result")
                 .and_then(|r| r.as_str())
@@ -184,6 +189,10 @@ fn parse_result(buf: &str) -> ClaudeOutcome {
                 });
             ClaudeOutcome { text, is_error }
         }
+        Err(_) if trimmed.starts_with('{') => ClaudeOutcome {
+            text: "Claude Code returned an invalid or incomplete JSON result".into(),
+            is_error: true,
+        },
         Err(_) => ClaudeOutcome {
             text: trimmed.to_string(),
             is_error: false,
@@ -224,7 +233,15 @@ impl SubagentBackend for ClaudeCodeBackend {
         if let Some(error) = self.active_quota(Utc::now()) {
             return Err(error);
         }
-        let argv = claude_argv(self.permission, self.model.as_deref());
+        req.options
+            .validate(self.kind())
+            .map_err(|e| SubagentError::ProtocolError(e.into()))?;
+        let timeout = req.options.timeout(self.timeout)?;
+        let model = req.options.model.as_deref().or(self.model.as_deref());
+        let mut argv = claude_argv(self.permission, model);
+        if let Some(effort) = &req.options.reasoning_effort {
+            argv.extend(["--effort".into(), effort.clone()]);
+        }
         let mut spec = ChildSpec::new(&self.program, &req.cwd).args(argv);
         spec.stdin = super::proc::StdinMode::Piped;
         let mut child = ManagedChild::spawn(spec)?;
@@ -236,7 +253,7 @@ impl SubagentBackend for ClaudeCodeBackend {
         let mut buf = String::new();
         let (outcome, stderr_tail) = try_drain_and_wait(
             &mut child,
-            self.timeout,
+            timeout,
             &req.cancel,
             LineOverflow::Error,
             |line| {
@@ -343,6 +360,10 @@ mod tests {
         assert_eq!(raw.text, "plain text out");
         assert!(!raw.is_error);
         assert_eq!(parse_result("   ").text, "");
+        assert!(parse_result(r#"{"type":"result","subtype":"success","result":null}"#).is_error);
+        let partial = parse_result(r#"{"type":"result","result":"unfinished"#);
+        assert!(partial.is_error);
+        assert!(!partial.text.contains("unfinished"));
     }
 
     #[tokio::test]
@@ -415,7 +436,7 @@ mod tests {
         let stub = dir.path().join("claude-stub.sh");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"CLAUDE ANSWER\",\"is_error\":false}'\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv.txt\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"CLAUDE ANSWER\",\"is_error\":false}'\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -423,10 +444,14 @@ mod tests {
         let backend = ClaudeCodeBackend::new("cc-stub", PermissionMode::ReadOnly)
             .with_program(&stub)
             .with_timeout(Duration::from_secs(10));
-        let run = SubagentRun::new("summarize", dir.path());
+        let mut run = SubagentRun::new("summarize", dir.path());
+        run.options.model = Some("sonnet".into());
+        run.options.reasoning_effort = Some("max".into());
         let res = backend.run(run).await.unwrap();
         assert_eq!(res.stop_reason, SubagentStopReason::Completed);
         assert_eq!(res.output, "CLAUDE ANSWER");
+        let argv = std::fs::read_to_string(dir.path().join("argv.txt")).unwrap();
+        assert!(argv.contains("--model\nsonnet\n--effort\nmax\n"), "{argv}");
     }
 
     // claude exits 0 but reports is_error → surfaced as AgentError, not Completed.

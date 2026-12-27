@@ -322,6 +322,21 @@ pub fn external_subagent_profiles(
             ));
             continue;
         };
+        if c.timeout_secs == Some(0) {
+            warnings.push(format!(
+                "subagent: skipping `{}`: timeout_secs must be positive",
+                c.name
+            ));
+            continue;
+        }
+        let options = atomcode_capabilities::subagent::RunOptions {
+            reasoning_effort: c.reasoning_effort.clone(),
+            ..Default::default()
+        };
+        if let Err(reason) = options.validate(kind) {
+            warnings.push(format!("subagent: skipping `{}`: {reason}", c.name));
+            continue;
+        }
         let mut permission = match &c.permission {
             Some(p) => PermissionMode::from_config_str(p).unwrap_or_else(|| {
                 warnings.push(format!(
@@ -347,6 +362,7 @@ pub fn external_subagent_profiles(
             name: c.name.clone(),
             kind,
             model: c.model.clone(),
+            reasoning_effort: c.reasoning_effort.clone(),
             permission,
             allow_dangerous,
             timeout: c.timeout_secs.map(std::time::Duration::from_secs),
@@ -415,6 +431,7 @@ fn builtin_external_profile(
         name: name.to_string(),
         kind,
         model: None,
+        reasoning_effort: None,
         permission,
         allow_dangerous: false,
         timeout: None,
@@ -962,6 +979,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             atomcode_capabilities::subagent::tool::register_external_subagent_tools(
                 &mut registry,
                 &opts.external_subagents,
+                &cfg.dirs.user().join("external-agent-locks"),
             );
         startup_warnings.extend(skipped);
         let any = !mounted.is_empty();
@@ -2626,12 +2644,22 @@ mod tests {
                 name: name.into(),
                 kind: kind.into(),
                 model: None,
+                reasoning_effort: None,
                 permission: perm.map(Into::into),
                 allow_dangerous: allow,
                 timeout_secs: None,
                 enabled,
             }
         };
+        let mut invalid = cfg("wrong-effort", "claude-code", None, false, true);
+        invalid.reasoning_effort = Some("ultra".into());
+        let mut zero = cfg("zero", "codex", None, false, true);
+        zero.timeout_secs = Some(0);
+        let (profiles, warnings) = external_subagent_profiles(&[invalid, zero], true);
+        assert!(profiles.is_empty());
+        assert!(warnings[0].contains("reasoning_effort"));
+        assert!(warnings[1].contains("timeout_secs"));
+
         let configs = vec![
             cfg("codex-ro", "codex", None, false, true), // default read-only
             cfg("cc-edit", "claude-code", Some("accept-edits"), false, true),
@@ -2693,6 +2721,7 @@ mod tests {
             name: "codex".into(),
             kind: "codex".into(),
             model: Some("gpt-5-codex".into()),
+            reasoning_effort: None,
             permission: Some("accept-edits".into()),
             allow_dangerous: false,
             timeout_secs: None,
@@ -2722,6 +2751,7 @@ mod tests {
             name: "codex".into(),
             kind: "codex".into(),
             model: None,
+            reasoning_effort: None,
             permission: Some("auto".into()),
             allow_dangerous: false,
             timeout_secs: None,

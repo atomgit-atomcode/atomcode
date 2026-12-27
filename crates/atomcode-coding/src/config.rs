@@ -638,7 +638,10 @@ pub fn describe_config_file_for(
          roster, including idle members. `[team.role_request_budgets]` maps role names to provider calls per member turn (omitted or 0 = unlimited, plus at most one text-only closing call); `codex` / `claude` = `off` | `read-only` | `accept-edits` | \
          `auto`, and `[[subagent.external]]` entries (`name`, `kind` = `codex` | \
          `claude-code` | `grok` | `opencode`, `model`, `permission`, `timeout_secs`, `enabled`), add \
-         an external CLI as a delegate. Grok and OpenCode support only `read-only`.\n\
+         an external CLI as a delegate. Codex and Claude Code also accept `reasoning_effort`. \
+         Calls may override the profile's model and effort or shorten its timeout (default 1800s). \
+         Use separate Git worktrees for simultaneous writable external agents. \
+         Grok and OpenCode support only `read-only`.\n\
          - `[tools.todo]` `enabled`, and `eager` = `auto` | `preferred` | `always`.\n\
          - `[tools.atomgit]` `tool_search` (default true): discover the schemas of AtomGit and other low-frequency built-ins (scheduled tasks, `debug`, patch files) via `builtin_search`; false sends them all eagerly.\n\
          - `[tools.mcp]` `tool_search`: `on` (default), `auto`, or `off`; \
@@ -1635,6 +1638,7 @@ mod tests {
     fn the_config_file_is_described_as_the_product_s() {
         let file = std::path::Path::new("/h/config.toml");
         let stock = describe_config_file(file);
+        assert!(stock.contains("`reasoning_effort`") && stock.contains("1800s"));
         assert!(
             stock.contains("— the AtomCode home's `config.toml`"),
             "{stock}"

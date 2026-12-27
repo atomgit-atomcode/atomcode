@@ -389,7 +389,26 @@ eager = "auto"
 max_concurrent = 3      # 并发子 agent 上限（下限 1）
 max_rounds = 200        # 单个子任务模型轮次高水位（0=不设上限）
 
-# 可选的只读外部子代理。使用各 CLI 自己已配置的登录和模型。
+# 原生外部子代理默认关闭，需安装相应 CLI 并在本机登录。以下开关和同名自定义配置二选一。
+# codex = "read-only"
+# claude = "read-only"
+#
+# Codex 和 Claude Code 单次调用可指定 model、reasoning_effort 和 timeout_secs。
+# 省略时沿用配置，默认超时 1800 秒。单次超时只能缩短，推理级别需由 CLI 和模型支持。
+# [[subagent.external]]
+# name = "codex"
+# kind = "codex"            # Claude Code 使用 "claude-code"
+# permission = "read-only"
+# model = "your-model-id"
+# reasoning_effort = "high"
+# timeout_secs = 1800
+#
+# 超过内联长度的报告用 fetch_output 分段读取，最终输出和协议响应均有 1 MiB 上限。
+# 共用产品目录的原生可写外部代理每个 Git 工作树只运行一个，并行写入请使用独立 worktree。
+# 直接从 shell 启动的程序不参与互斥。提交审查会对比当前会话原生编辑写入与暂存内容，
+# 部分暂存、格式化或 Git 换行转换也可能触发差异提示。恢复会话时不会重建写入摘要。
+#
+# 其他可选的只读外部子代理。使用各 CLI 自己已配置的登录和模型。
 # Grok Build 的只读沙箱支持 macOS / Linux。
 # [[subagent.external]]
 # name = "grok"
