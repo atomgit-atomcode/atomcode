@@ -578,7 +578,14 @@ impl Tool for AtomgitIssueTool {
             ) {
                 Ok((o, r, n)) => match a.body {
                     Some(b) => match c.issue_comment_create(&o, &r, n, &b).await {
-                        Ok(cm) => ok(format!("Comment {} created", cm.id)),
+                        Ok(cm) => ok(format!(
+                            "Comment {} created",
+                            if cm.id_known {
+                                cm.id.to_string()
+                            } else {
+                                "(written; server returned no id)".to_string()
+                            }
+                        )),
                         Err(e) => err(e),
                     },
                     None => err("atomgit_issue comment_create: body is required".to_string()),
@@ -950,7 +957,11 @@ fn render_comments(cs: &[Comment]) -> String {
         .join("\n")
 }
 fn render_created_comment(c: &CreatedComment) -> String {
-    format!("Comment {} created: {}", c.id, c.html_url)
+    if c.id_known {
+        format!("Comment {} created: {}", c.id, c.html_url)
+    } else {
+        format!("Comment created (server returned no id): {}", c.html_url)
+    }
 }
 
 /// Owner+repo+number are required by most pr actions; this extracts them with a
@@ -1160,7 +1171,14 @@ impl Tool for AtomgitPrTool {
             },
             "comment_reply" => match (a.owner, a.repo, a.number, a.parent_id, a.body) {
                 (Some(o), Some(r), Some(n), Some(pid), Some(b)) => match c.pr_comment_reply(&o, &r, n, pid, &b).await {
-                    Ok(cm) => ok(format!("Replied (comment {})", cm.id)),
+                    Ok(cm) => ok(format!(
+                        "Replied (comment {})",
+                        if cm.id_known {
+                            cm.id.to_string()
+                        } else {
+                            "(written; server returned no id)".to_string()
+                        }
+                    )),
                     Err(e) => err(write_error_hint(e)),
                 },
                 _ => err("atomgit_pr comment_reply: owner, repo, number, parent_id and body are required".to_string()),

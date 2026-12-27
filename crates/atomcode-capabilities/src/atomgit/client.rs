@@ -73,7 +73,15 @@ impl AtomgitClient {
         let mut attempt = 0u32;
         let mut req = request;
         let resp = loop {
-            let owned = req.try_clone().expect("Request is cloneable");
+            let owned = req.try_clone().ok_or_else(|| {
+                let message =
+                    "AtomGit request body is not cloneable for a rate-limit retry".to_string();
+                if writing {
+                    uncertain(message)
+                } else {
+                    message
+                }
+            })?;
             let resp = self.http.execute(owned).await.map_err(|e| {
                 let message = format!("AtomGit request failed: {}", e.without_url());
                 if writing {
@@ -154,14 +162,44 @@ impl AtomgitClient {
         })
     }
 
-    /// True when the response declares an empty body: `Content-Length: 0`, or no
-    /// length and no transfer-encoding (a 204/304-style bodyless success). A chunked
-    /// or length-bearing response is never treated as empty, so a non-empty body that
-    /// fails to decode keeps the existing uncertain-for-writes behavior.
-    fn body_is_empty(resp: &reqwest::Response) -> bool {
-        resp.content_length() == Some(0)
-            || (resp.content_length().is_none()
-                && resp.headers().get("transfer-encoding").is_none())
+    /// Read the body once and decode it, tolerating a successful empty body as a
+    /// landed write. Emptiness is decided by the bytes actually read, so HTTP/2
+    /// (no `Transfer-Encoding`, optional `Content-Length`) and close-delimited or
+    /// chunked responses are judged correctly — header sniffing would misjudge them.
+    /// A non-empty body is re-parsed from the bytes already read, keeping the exact
+    /// `parse` error semantics (including uncertain-for-writes) without consuming the
+    /// response body twice.
+    ///
+    /// `id_from_server` is set to whether the decoded value came from a non-empty
+    /// body: an empty-body success yields the type's `Default` (no server id), a
+    /// decoded body yields the server's id. Comment callers use it to avoid rendering
+    /// a default `id = 0` as a real comment id.
+    async fn parse_empty_ok<T: DeserializeOwned + Default>(
+        resp: reqwest::Response,
+        writing: bool,
+        id_from_server: &mut bool,
+    ) -> Result<T, String> {
+        // Snapshot status + headers before `text()` consumes the response.
+        let status = resp.status();
+        let details = response_details(resp.headers());
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            *id_from_server = false;
+            return Ok(T::default());
+        }
+        *id_from_server = true;
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            let message = format!(
+                "failed to parse AtomGit response (HTTP {}): {}; {details}",
+                status.as_u16(),
+                e
+            );
+            if writing {
+                uncertain(message)
+            } else {
+                message
+            }
+        })
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(
@@ -210,33 +248,38 @@ impl AtomgitClient {
     /// a landed write rather than a decode failure. AtomGit returns 2xx with an empty
     /// body for some comment writes (mirroring ag-cli, which treats 204 / EOF as
     /// success); without this the caller would report a spurious "write outcome
-    /// unconfirmed" for a write that actually succeeded. Non-empty bodies decode and
-    /// error exactly as [`post_json`].
+    /// unconfirmed" for a write that actually succeeded. Emptiness is decided by the
+    /// bytes actually read, not by response headers: HTTP/2 carries no
+    /// `Transfer-Encoding` and `Content-Length` is optional, so header sniffing would
+    /// misjudge a real JSON body as empty (and a chunked zero-byte body as non-empty).
+    /// A non-empty body decodes and errors exactly as [`post_json`].
+    ///
+    /// Returns the decoded value and whether its id came from a non-empty server
+    /// body; an empty-body success yields `T::default()` with `false` (no server id).
+    /// Comment callers use the flag to avoid rendering a default `id = 0` as real.
     pub(crate) async fn post_json_empty_ok<T: DeserializeOwned + Default, B: Serialize>(
         &self,
         path: &str,
         body: &B,
-    ) -> Result<T, String> {
+    ) -> Result<(T, bool), String> {
         let resp = self.send(self.http.post(self.url(path)).json(body)).await?;
-        if Self::body_is_empty(&resp) {
-            return Ok(T::default());
-        }
-        Self::parse(resp, true).await
+        let mut id_from_server = false;
+        let value = Self::parse_empty_ok(resp, true, &mut id_from_server).await?;
+        Ok((value, id_from_server))
     }
 
-    /// [`patch_json`]'s empty-body-success counterpart; see [`post_json_empty_ok`].
+    /// [`post_json_empty_ok`]'s PATCH counterpart; see its docs.
     pub(crate) async fn patch_json_empty_ok<T: DeserializeOwned + Default, B: Serialize>(
         &self,
         path: &str,
         body: &B,
-    ) -> Result<T, String> {
+    ) -> Result<(T, bool), String> {
         let resp = self
             .send(self.http.patch(self.url(path)).json(body))
             .await?;
-        if Self::body_is_empty(&resp) {
-            return Ok(T::default());
-        }
-        Self::parse(resp, true).await
+        let mut id_from_server = false;
+        let value = Self::parse_empty_ok(resp, true, &mut id_from_server).await?;
+        Ok((value, id_from_server))
     }
 
     pub(crate) async fn delete(&self, path: &str) -> Result<(), String> {
@@ -591,9 +634,10 @@ mod tests {
                 c.patch_json_empty_ok::<Comment, _>("/comments/1", &json!({ "body": "hi" }))
                     .await
             };
-            let comment = result
+            let (comment, id_known) = result
                 .unwrap_or_else(|e| panic!("{helper} HTTP {status} empty body must succeed: {e}"));
             assert_eq!(comment.id, 0, "empty body yields the default Comment");
+            assert!(!id_known, "empty body reports no server id");
         }
     }
 

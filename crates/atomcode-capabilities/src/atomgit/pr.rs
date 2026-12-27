@@ -207,11 +207,16 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<CreatedComment, String> {
-        self.post_json_empty_ok(
-            &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-            &json!({ "body": body }),
-        )
-        .await
+        let (mut cc, id_known) = self
+            .post_json_empty_ok::<CreatedComment, _>(
+                &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
+                &json!({ "body": body }),
+            )
+            .await?;
+        // An empty-body success carries no server id; create has no caller-side id
+        // to backfill, so leave it unknown rather than faking `id = 0`.
+        cc.id_known = id_known;
+        Ok(cc)
     }
 
     /// `GET /repos/{o}/{r}/pulls/{number}/comments`.
@@ -236,11 +241,19 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.patch_json_empty_ok(
-            &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
-            &json!({ "body": body }),
-        )
-        .await
+        let (mut cm, id_known) = self
+            .patch_json_empty_ok::<Comment, _>(
+                &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
+                &json!({ "body": body }),
+            )
+            .await?;
+        // Editing an existing comment: the id is the one we sent. An empty-body
+        // success still knows it, so backfill and mark it known.
+        cm.id_known = id_known || {
+            cm.id = comment_id;
+            true
+        };
+        Ok(cm)
     }
 
     /// `DELETE /repos/{o}/{r}/pulls/comments/{comment_id}`.
@@ -265,11 +278,16 @@ impl AtomgitClient {
         parent_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.post_json_empty_ok(
-            &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{parent_id}/comments"),
-            &json!({ "body": body }),
-        )
-        .await
+        let (mut cm, id_known) = self
+            .post_json_empty_ok::<Comment, _>(
+                &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{parent_id}/comments"),
+                &json!({ "body": body }),
+            )
+            .await?;
+        // A reply's new comment id only comes from the server; an empty-body
+        // success carries none, so leave it unknown rather than faking `id = 0`.
+        cm.id_known = id_known;
+        Ok(cm)
     }
 
     /// `POST /repos/{o}/{r}/pulls/{number}/issues` with a JSON array of issue numbers.
