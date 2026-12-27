@@ -25,6 +25,8 @@
 //! on Unix (pre-existing and inherent — the foreground tool has the same limit; Windows
 //! self-reaps via the OS closing the job handle even then).
 
+mod capture;
+
 use super::{check_destructive_command, shell_always_grant_scope, LocalShell};
 use crate::tools::{err, ok};
 use crate::world::{Chunk, Exit, Process, Shell, SpawnOptions};
@@ -40,8 +42,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::instrument::WithSubscriber;
 
 /// Per-job output is bounded so a chatty long-runner can't grow the process heap without
-/// limit (cf. the grep-OOM lesson). Past this, the OLDEST bytes are dropped and the next
-/// poll that would have seen them is flagged truncated — the tail is what a poller needs.
+/// limit. Only the tail lives in memory. Hosts with an artifact store can
+/// recover earlier bytes from a bounded spool when collecting a large job.
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Upper bound on concurrent background jobs. Removal from [`STORE`] happens on the poll
@@ -286,18 +288,23 @@ fn job_order(job_id: &str) -> u64 {
 /// non-UTF8 (GBK/OEM) chunk is never mistaken for EOF the way a UTF-8 line reader would.
 #[derive(Default)]
 struct Buf {
+    capture: Option<capture::Capture>,
     tail: Vec<u8>,
     total: usize,
 }
 
 impl Buf {
     fn append(&mut self, bytes: &[u8]) {
-        self.tail.extend_from_slice(bytes);
-        self.total += bytes.len();
-        if self.tail.len() > MAX_OUTPUT_BYTES {
-            let drop = self.tail.len() - MAX_OUTPUT_BYTES;
-            self.tail.drain(0..drop);
+        self.total = self.total.saturating_add(bytes.len());
+        if let Some(capture) = &mut self.capture {
+            capture.append(&self.tail, self.total, bytes);
         }
+        // A single world chunk can itself be larger than the tail.
+        let keep = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
+        let discard = self.tail.len().saturating_sub(keep);
+        self.tail.drain(..discard);
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(MAX_OUTPUT_BYTES)..]);
     }
 
     /// Raw bytes appended since absolute offset `delivered`; returns `(bytes, new_delivered,
@@ -419,6 +426,12 @@ pub(super) struct EarlyOutput {
 }
 
 impl EarlyOutput {
+    pub(super) fn with_store(store: Option<Arc<crate::tools::ArtifactStore>>) -> Self {
+        let mut early = Self::default();
+        early.output.capture = store.map(capture::Capture::new);
+        early
+    }
+
     pub(super) fn push(&mut self, chunk: &Chunk, world: &dyn Shell) {
         self.auth.push(chunk, world);
         self.output.append(chunk.bytes());
@@ -461,6 +474,8 @@ fn next_id() -> String {
 
 /// The result of a `poll`: incremental (decoded + sanitized) text plus the status at read.
 pub(crate) struct PollResult {
+    range: std::ops::Range<usize>,
+    archive: Option<(capture::Snapshot, Arc<dyn Shell>)>,
     pub(crate) text: String,
     pub(crate) truncated: bool,
     pub(crate) status: Status,
@@ -613,14 +628,20 @@ fn check_capacity() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+async fn start(world: &Arc<dyn Shell>, command: &str, ctx: &ToolContext) -> Result<String, String> {
+    start_with_store(world, command, ctx, None).await
+}
+
 /// Spawn `command` in `world`, register it, and return its job id. The world is what
 /// makes a backgrounded command behave identically to a foreground one — same shell
 /// selection, non-interactive env, UTF-8 locale and tty-detach — because it is the same
 /// `spawn`; this function just doesn't await it.
-pub(crate) async fn start(
+async fn start_with_store(
     world: &Arc<dyn Shell>,
     command: &str,
     ctx: &ToolContext,
+    artifacts: Option<Arc<crate::tools::ArtifactStore>>,
 ) -> Result<String, String> {
     // Bound the store BEFORE spawning so a runaway starter can't grow it (or leak processes)
     // without limit; the lock is not held across the await-y spawn below.
@@ -653,7 +674,7 @@ pub(crate) async fn start(
         process,
         world,
         command,
-        EarlyOutput::default(),
+        EarlyOutput::with_store(artifacts),
         started_at,
         unix_millis(),
         None,
@@ -780,23 +801,92 @@ fn register(
     id
 }
 
-/// Return output appended since the last poll (decoded + terminal-sanitized via the same
-/// pipeline as the foreground tool) plus the current status. A FINISHED job is reaped from
-/// the store on this call (its output is fully delivered here), so a later poll of the same
-/// id reports "no such job".
-pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
-    let mut guard = store().lock().unwrap();
-    let job = guard.get_mut(job_id).ok_or_else(|| {
+#[cfg(test)]
+fn poll(job_id: &str) -> Result<PollResult, String> {
+    let mut result = snapshot_poll(job_id, None)?;
+    assert!(result.commit(job_id));
+    Ok(result)
+}
+
+impl PollResult {
+    /// Run disk reads, terminal cleanup, hashing and publication away from
+    /// the async workers that are also responsible for draining other jobs.
+    async fn publish(
+        &mut self,
+        preview: Option<&crate::tools::ArtifactMiddleware>,
+        lines: Option<usize>,
+        status: &str,
+    ) -> Option<Result<String, &'static str>> {
+        let (snapshot, world) = self.archive.take()?;
+        let store = preview?.store.clone();
+        let increment = self.text.clone();
+        let status = status.to_owned();
+        let publish = tokio::task::spawn_blocking(move || {
+            let (bytes, scope) = snapshot.read()?;
+            let full = super::sanitize_terminal_output(&world.decode(&bytes));
+            let preview = crate::tools::ArtifactMiddleware::new(store);
+            Ok(preview.background_preview(&full, &increment, scope, lines, &status))
+        });
+        Some(
+            publish
+                .await
+                .unwrap_or(Err("could not publish the background capture")),
+        )
+    }
+
+    /// Publishing a large capture may be cancelled. Only advance the cursor
+    /// and reap a finished job once the caller has a result ready to return.
+    /// If another poll won the race, take a fresh snapshot instead of
+    /// returning an already consumed increment or rewinding the cursor.
+    fn commit(&mut self, job_id: &str) -> bool {
+        let mut guard = store().lock().unwrap();
+        let Some(job) = guard.get_mut(job_id) else {
+            return false;
+        };
+        if job.delivered != self.range.start {
+            return false;
+        }
+        job.delivered = self.range.end;
+        self.exit_status_note = std::mem::take(&mut job.exit_status_note);
+        if !matches!(self.status, Status::Running) && !self.left_running {
+            guard.remove(job_id);
+        }
+        true
+    }
+}
+
+/// Snapshot one increment. Do not hold registry/output locks across decoding,
+/// file reads, hashing, or publication.
+fn snapshot_poll(
+    job_id: &str,
+    preview: Option<&crate::tools::ArtifactMiddleware>,
+) -> Result<PollResult, String> {
+    let guard = store().lock().unwrap();
+    let job = guard.get(job_id).ok_or_else(|| {
         format!(
             "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
         )
     })?;
-    let (raw, new_delivered, truncated) = job.shared.output.lock().unwrap().since(job.delivered);
-    job.delivered = new_delivered;
+    // Observe termination before taking the output snapshot. Otherwise the
+    // pump could append and finish between the snapshot and job removal.
     let status = job.shared.status.lock().unwrap().clone();
     let left_running = job.shared.left_running();
+    let terminal = !matches!(status, Status::Running) && !left_running;
+    let output = job.shared.output.lock().unwrap();
+    let (raw, new_delivered, truncated) = output.since(job.delivered);
+    let snapshot = if terminal || truncated {
+        preview.and_then(|p| {
+            output
+                .capture
+                .as_ref()?
+                .snapshot(p, job.delivered, &output, terminal)
+        })
+    } else {
+        None
+    };
+    drop(output);
+    let range = job.delivered..new_delivered;
     let stopped_idle = job.shared.stopped_idle() && status == Status::Killed;
-    let exit_status_note = std::mem::take(&mut job.exit_status_note);
     let world = Arc::clone(&job.world);
     let diagnostic_code = match status {
         Status::Exited(code)
@@ -807,22 +897,19 @@ pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
         _ => None,
     };
     let auth_failure = job.shared.git_auth_failure.load(Ordering::Acquire);
-    if !matches!(status, Status::Running) && !left_running {
-        // Terminal status is only set AFTER the reader finalizes, and `left_running` only
-        // clears once the output has ended, so everything is delivered by the `since`
-        // above — safe to drop the entry now.
-        guard.remove(job_id);
-    }
+    drop(guard);
     // The world decodes (non-UTF8/GBK/UTF-16 is *its* code page); the ANSI/CSI strip is
     // ours, so a color- or cursor-emitting long-runner doesn't flood the model with escapes.
     let mut text = super::sanitize_terminal_output(&world.decode(&raw));
     super::append_git_auth_hint(&mut text, diagnostic_code, auth_failure);
     Ok(PollResult {
+        range,
+        archive: snapshot.map(|snapshot| (snapshot, world)),
         text,
         truncated,
         status,
         left_running,
-        exit_status_note,
+        exit_status_note: false,
         stopped_idle,
     })
 }
@@ -1411,7 +1498,8 @@ impl Tool for BashStartTool {
                 ))
             }
         };
-        match start(&self.world, &a.command, ctx).await {
+        let artifacts = self.output_preview.as_ref().and_then(|provider| provider());
+        match start_with_store(&self.world, &a.command, ctx, artifacts).await {
             // The prefix up to "Collect output with bash_poll " is parsed back by
             // `started_job`. How to wait is the
             // host's call (its background completion policy): a concrete wait
@@ -1537,7 +1625,8 @@ fn poll_description(preview: bool) -> &'static str {
         concat!(
             base!(),
             " Pass `output_tail_lines: 12` for a short tail with the job's real status, \
-             not a filter or a closing echo in the command."
+             not a filter or a closing echo in the command. For a truncated report, follow `fetch_output` \
+             pages for the omitted evidence before summarizing. Do not restart the job to recover output."
         )
     } else {
         base!()
@@ -1595,45 +1684,61 @@ async fn execute_poll(
     if let Err(e) = wait_for_poll(&a.job_id, requested_wait, a.wait_until, ctx).await {
         return err(e);
     }
-    match poll(&a.job_id) {
-        Ok(r) => {
-            let notice = if r.truncated {
-                "[earlier output dropped — buffer is capped]\n"
-            } else {
-                ""
-            };
-            let mut body = String::from(notice);
-            body.push_str(&r.text);
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
-            }
-            if r.left_running || matches!(r.status, Status::Running) {
-                if let Some(id) = ctx.progress.source_id() {
-                    BashPollTool::report_pending(id);
-                }
-            }
-            let status = poll_status_line(&r);
-            body.push_str(&status);
-            let mut result = ok(body);
-            if let (Some(lines), Some(preview)) = (preview_lines, preview) {
-                preview.shell_tail(&mut result, lines, &status, true, notice);
-            }
-            // shell_tail only emits its notice when it truncates. Prefix the
-            // final preview instead, leaving the terminal status line intact.
-            if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
-                result.content.insert_str(0, &note);
-            }
-            if r.stopped_idle {
-                result
-                    .content
-                    .insert_str(0, &format!("[{}]\n", idle_stop_note()));
-            }
-            if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
-                super::exit_diagnostic::append_note(&mut result, preview.is_some());
-            }
-            result
+    loop {
+        let mut r = match snapshot_poll(&a.job_id, preview) {
+            Ok(r) => r,
+            Err(e) => return err(e),
+        };
+        let status = poll_status_line(&r);
+        let archive = r.publish(preview, preview_lines, &status).await;
+        if ctx.cancel.is_cancelled() {
+            return err("bash_poll: cancelled. The job's output remains available.");
         }
-        Err(e) => err(e),
+        if !r.commit(&a.job_id) {
+            continue;
+        }
+        if r.left_running || matches!(r.status, Status::Running) {
+            if let Some(id) = ctx.progress.source_id() {
+                BashPollTool::report_pending(id);
+            }
+        }
+        let mut result = match archive {
+            Some(Ok(body)) => ok(body),
+            other => {
+                let notice = match other {
+                    Some(Err(reason)) => format!(
+                        "[Full job output unavailable: {reason}. Only retained output follows.]\n"
+                    ),
+                    _ if r.truncated => "[earlier output dropped — buffer is capped]\n".into(),
+                    _ => String::new(),
+                };
+                let mut body = notice.clone();
+                body.push_str(&r.text);
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+                body.push_str(&status);
+                let mut result = ok(body);
+                if let (Some(lines), Some(preview)) = (preview_lines, preview) {
+                    preview.shell_tail(&mut result, lines, &status, true, &notice);
+                }
+                result
+            }
+        };
+        // shell_tail only emits its notice when it truncates. Prefix the
+        // final preview instead, leaving the terminal status line intact.
+        if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
+            result.content.insert_str(0, &note);
+        }
+        if r.stopped_idle {
+            result
+                .content
+                .insert_str(0, &format!("[{}]\n", idle_stop_note()));
+        }
+        if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
+            super::exit_diagnostic::append_note(&mut result, preview.is_some());
+        }
+        return result;
     }
 }
 
@@ -1786,6 +1891,185 @@ mod tests {
         );
         kill(&id).unwrap();
         drain(&id).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn large_job_recovers_unread_bytes_then_publishes_the_whole_job() {
+        use crate::tools::{ArtifactStore, FetchOutputTool};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let tool = BashPollTool::with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id":id,"wait_ms":0,"output_tail_lines":1}).to_string();
+        tx.send(out("first poll\n")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let first = tool.execute(&args, &ctx).await;
+        assert_eq!(first.content, "first poll\nstatus: running");
+        let output = format!(
+            "start\n{}中间证据{}\nend\n",
+            "x".repeat(140_000),
+            "y".repeat(140_000)
+        );
+        tx.send(out(&format!("\x1b[31m{output}\x1b[0m"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let running = tool.execute(&args, &ctx).await;
+        assert!(
+            running.content.contains("this poll only"),
+            "{}",
+            running.content
+        );
+        assert!(!running.content.contains("dropped"));
+        assert!(running.content.ends_with("end\nstatus: running"));
+        let key = crate::tools::output_artifact::artifact_id(output.as_bytes());
+        assert!(running.content.contains(&key));
+        assert_eq!(
+            store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+            output.as_bytes()
+        );
+        assert_eq!(tool.execute(&args, &ctx).await.content, "status: running");
+        tx.send(Chunk::Stderr(b"final stderr\n".to_vec())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let done = tool.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        assert!(done.content.contains("whole job") && done.content.contains("fetch_output"));
+        assert!(done
+            .content
+            .ends_with("final stderr\nstatus: exited (code 0)"));
+        assert!(!done.content.contains("first poll"));
+        assert_eq!(job_finished(&id), None);
+        let full = format!("first poll\n{output}final stderr\n");
+        let key = crate::tools::output_artifact::artifact_id(full.as_bytes());
+        assert!(done.content.contains(&key));
+        let fetch = FetchOutputTool::new(store);
+        let mut recovered = String::new();
+        while recovered.len() < full.len() {
+            let args = json!({"artifact_id":key,"offset": recovered.len()});
+            let result = fetch.execute(&args.to_string(), &ctx).await;
+            assert!(!result.is_error, "{}", result.content);
+            let (body, hint) = result.content.rsplit_once("\n\n[showing bytes ").unwrap();
+            assert!(!body.is_empty());
+            recovered.push_str(body);
+            if recovered.len() < full.len() {
+                assert!(hint.contains(&format!("offset={}", recovered.len())));
+            }
+        }
+        assert_eq!(recovered, full);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn abandoned_and_racing_polls_do_not_consume_or_replay_the_same_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let preview = crate::tools::ArtifactMiddleware::new(store.clone());
+        let tool = BashPollTool::with_output_preview(store);
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id":id,"wait_ms":0}).to_string();
+        tx.send(out(&"a".repeat(MAX_OUTPUT_BYTES + 1))).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // A dropped future after taking the snapshot leaves all bytes unread.
+        let abandoned = snapshot_poll(&id, Some(&preview)).unwrap();
+        assert!(abandoned.archive.is_some());
+        drop(abandoned);
+        let (first, second) = tokio::join!(tool.execute(&args, &ctx), tool.execute(&args, &ctx));
+        let replies = [first.content, second.content];
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|s| s.contains("this poll only"))
+                .count(),
+            1
+        );
+        assert!(replies.iter().any(|s| s == "status: running"));
+        process.finish.cancel();
+        let done = tool.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        assert!(done.content.contains("whole job"));
+        assert_eq!(job_finished(&id), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn small_polls_can_be_recovered_as_one_report_when_the_job_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let poll = BashPollTool::with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id": id, "wait_ms": 0}).to_string();
+        let full = ["a".repeat(35_000), "b".repeat(25_000)];
+        for part in &full {
+            tx.send(out(part)).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(
+                poll.execute(&args, &ctx).await.content,
+                format!("{part}\nstatus: running")
+            );
+        }
+        process.finish.cancel();
+        let done = poll.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        let full = full.concat();
+        let key = crate::tools::output_artifact::artifact_id(full.as_bytes());
+        assert!(done.content.contains(&key) && done.content.contains("whole job"));
+        assert!(done.content.ends_with("status: exited (code 0)"));
+        assert_eq!(
+            store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+            full.as_bytes()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn timed_out_foreground_job_preserves_its_early_output_and_splits_at_utf8_boundaries() {
+        use crate::tools::output_artifact::{ArtifactStore, MAX_ARTIFACT_BYTES};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let (tool, tx, process) = foreground(Some(true));
+        let tool = tool.with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let prefix = "p".repeat(MAX_OUTPUT_BYTES + 5);
+        tx.send(out(&prefix)).unwrap();
+        let receipt = tool
+            .execute(r#"{"command":"build","timeout":5}"#, &ctx)
+            .await;
+        let id = started_job(&receipt.content).unwrap();
+        let padding = "q".repeat(MAX_ARTIFACT_BYTES - prefix.len() - 1);
+        tx.send(out(&padding)).unwrap();
+        tx.send(out("界\nfinal\n")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let result = BashPollTool::with_output_preview(store.clone())
+            .execute(&json!({"job_id":id}).to_string(), &ctx)
+            .await;
+        assert!(result.content.contains("Part 2"), "{}", result.content);
+        assert!(result.content.ends_with("final\nstatus: exited (code 0)"));
+        for part in [format!("{prefix}{padding}"), "界\nfinal\n".to_owned()] {
+            let key = crate::tools::output_artifact::artifact_id(part.as_bytes());
+            assert!(result.content.contains(&key));
+            assert_eq!(
+                store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+                part.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_different_artifact_store_cannot_publish_a_jobs_archived_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(crate::tools::ArtifactStore::new(dir.path().join("owner")));
+        let sink = Arc::new(crate::tools::ArtifactStore::new(dir.path().join("other")));
+        let (id, tx, process) = poll_job_with_store("build", Some(source)).await;
+        tx.send(out(&format!(
+            "private prefix{}",
+            "z".repeat(MAX_OUTPUT_BYTES)
+        )))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let result = BashPollTool::with_output_preview(sink)
+            .execute(&json!({"job_id":id}).to_string(), &ctx(dir.path()))
+            .await;
+        assert!(result.content.contains("earlier output dropped"));
+        assert!(!result.content.contains("private prefix"));
+        assert!(!result.content.contains("whole job"));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2123,13 +2407,36 @@ mod tests {
         tokio::sync::mpsc::UnboundedSender<Chunk>,
         Arc<PollProcess>,
     ) {
+        poll_job_with_store(command, None).await
+    }
+
+    async fn poll_job_with_store(
+        command: &str,
+        artifacts: Option<Arc<crate::tools::ArtifactStore>>,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedSender<Chunk>,
+        Arc<PollProcess>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let process = Arc::new(PollProcess {
             chunks: tokio::sync::Mutex::new(rx),
             finish: tokio_util::sync::CancellationToken::new(),
         });
         let world: Arc<dyn Shell> = Arc::new(PollWorld(process.clone()));
-        let id = start(&world, command, &ctx(Path::new("."))).await.unwrap();
+        let context = ctx(Path::new("."));
+        let id = if let Some(store) = artifacts {
+            let start =
+                BashStartTool::with_world(world, crate::tools::sensitive_path::test_guard())
+                    .with_output_preview_provider(Arc::new(move || Some(store.clone())));
+            let receipt = start
+                .execute(&json!({"command":command}).to_string(), &context)
+                .await;
+            assert!(!receipt.is_error, "{}", receipt.content);
+            started_job(&receipt.content).unwrap().to_owned()
+        } else {
+            start(&world, command, &context).await.unwrap()
+        };
         (id, tx, process)
     }
 
@@ -3396,10 +3703,7 @@ mod tests {
 
     #[test]
     fn buf_since_delivers_increments_and_flags_truncation() {
-        let mut b = Buf {
-            tail: Vec::new(),
-            total: 0,
-        };
+        let mut b = Buf::default();
         b.append(b"one\n");
         let (bytes, delivered, truncated) = b.since(0);
         assert_eq!(bytes, b"one\n");

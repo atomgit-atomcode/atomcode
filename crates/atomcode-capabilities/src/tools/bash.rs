@@ -461,7 +461,12 @@ impl Tool for BashTool {
         let started_at_ms = background::now_unix_millis();
         // Kept while reading, for a command that reaches its timeout: it goes on in the
         // background with it, or is stopped and this is all there is to tell what it did.
-        let mut early = background::EarlyOutput::default();
+        let mut early = background::EarlyOutput::with_store(
+            output_preview
+                .as_ref()
+                .filter(|_| self.keeps_timed_out())
+                .map(|preview| preview.store.clone()),
+        );
 
         let result = tokio::select! {
             biased;

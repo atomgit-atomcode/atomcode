@@ -61,10 +61,13 @@ impl ArtifactStore {
                 .open(&path)
                 .and_then(|file| file.set_modified(std::time::SystemTime::now()));
         } else {
-            // Write to a temp sibling then rename → readers never see a partial file.
-            let tmp = self.dir.join(format!("{id}.tmp"));
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, &path)?;
+            // Concurrent jobs can produce identical segments. Give each
+            // writer its own sibling so a second writer cannot truncate
+            // a file the first writer has already published.
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            tmp.write_all(bytes)?;
+            tmp.persist(&path).map_err(|err| err.error)?;
         }
         Ok(id)
     }
@@ -73,19 +76,27 @@ impl ArtifactStore {
         if !is_valid_id(id) {
             return Ok(None);
         }
-        let bytes = match std::fs::read(self.dir.join(id)) {
+        // A long report is fetched page by page. Read only that range
+        // instead of allocating and reading the entire file on every page.
+        let read_page = |path| -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start((offset as u64).min(file.metadata()?.len())))?;
+            let mut bytes = Vec::new();
+            file.take(limit as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = match read_page(self.dir.join(id)) {
             Ok(b) => b,
             // A configured store that is unwritable (or not even a directory) spilled
             // this capture to `fallback_dir`; an id we handed out must still resolve.
-            Err(primary) => match std::fs::read(fallback_dir().join(id)) {
+            Err(primary) => match read_page(fallback_dir().join(id)) {
                 Ok(b) => b,
                 Err(_) if primary.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(_) => return Err(primary),
             },
         };
-        let start = offset.min(bytes.len());
-        let end = start.saturating_add(limit).min(bytes.len());
-        Ok(Some(bytes[start..end].to_vec()))
+        Ok(Some(bytes))
     }
 
     /// Keep input grants separate across sessions, even when output storage is
@@ -265,9 +276,8 @@ impl ArtifactStore {
     }
 }
 
-/// The store's own files, with their age and size: names made of a hash (one being
-/// written ends in `.tmp`), here and in the directories the store makes. Anything else
-/// in there is not ours.
+/// Only hash-named store files (including older `.tmp` siblings), here and
+/// in the directories the store makes. Ignore in-flight unique temp files.
 fn collect(dir: &Path, depth: usize, files: &mut Vec<(Duration, u64, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -439,8 +449,14 @@ fallback store error: {fallback}."
     )
 }
 
+pub(super) enum BackgroundScope {
+    Increment,
+    Whole,
+    Prefix,
+}
+
 pub struct ArtifactMiddleware {
-    store: Arc<ArtifactStore>,
+    pub(super) store: Arc<ArtifactStore>,
     /// `[tools.output] threshold_bytes`, when the deployment set one.
     threshold: Option<usize>,
 }
@@ -458,6 +474,71 @@ impl ArtifactMiddleware {
                 Err(fallback) => Err(both_failed_message(&primary, &fallback)),
             },
         }
+    }
+
+    /// A running poll owns just its missed increment. The terminal poll
+    /// publishes the whole job, including previously delivered increments,
+    /// without replaying those increments into the conversation.
+    pub(super) fn background_preview(
+        &self,
+        full: &str,
+        increment: &str,
+        scope: BackgroundScope,
+        lines: Option<usize>,
+        status: &str,
+    ) -> String {
+        use std::fmt::Write;
+        let label = match scope {
+            BackgroundScope::Whole => "whole job",
+            BackgroundScope::Increment => "this poll only",
+            BackgroundScope::Prefix => {
+                "partial job, first 16 MiB only. There may be a gap before the retained tail"
+            }
+        };
+        let mut marker = format!(
+            "{ARTIFACT_TRUNCATION_MARKER_PREFIX} — tail preview, {label}. {} bytes. ",
+            full.len()
+        );
+        let mut save = |name: &str, bytes: &[u8]| match self.save_capture(bytes) {
+            Ok((id, fallback)) => {
+                let temporary = if fallback.is_some() { "temporary " } else { "" };
+                let _ = write!(marker, "{name} ({temporary}artifact {id}): fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT}). ");
+            }
+            Err(reason) => {
+                let _ = write!(marker, "{name} unavailable. {reason} ");
+            }
+        };
+        let mut start = 0;
+        let mut part = 1;
+        while start < full.len() {
+            let end = start + head_boundary(&full[start..], MAX_ARTIFACT_BYTES);
+            save(
+                &format!("Part {part}, bytes {start}–{end}"),
+                &full.as_bytes()[start..end],
+            );
+            start = end;
+            part += 1;
+        }
+        let body = increment.trim_end_matches('\n');
+        let from = lines
+            .and_then(|n| body.rmatch_indices('\n').nth(n - 1))
+            .map_or(0, |(i, _)| i + 1);
+        let tail = &body[from.max(tail_start(body, PREVIEW_TAIL))..];
+        // When the spool has filled, the final unread bytes may only exist in
+        // the live tail. Do not discard those bytes when shortening the preview.
+        if matches!(scope, BackgroundScope::Prefix) && tail.len() < body.len() {
+            save(
+                "Retained tail (may overlap the prefix)",
+                increment.as_bytes(),
+            );
+        }
+        marker.push_str("Read the omitted evidence before reporting conclusions. Follow each page's next offset within its part. If evidence is missing, report the gap.]\n");
+        if !tail.is_empty() {
+            marker.push_str(tail);
+            marker.push('\n');
+        }
+        marker.push_str(status);
+        marker
     }
 
     /// A caller-requested shell preview. Only presentation changes; the caller
@@ -489,7 +570,7 @@ impl ArtifactMiddleware {
                 format!("Full captured result unavailable (exceeds {MAX_ARTIFACT_BYTES}-byte artifact ceiling).")
             } else {
                 match self.save_capture(result.content.as_bytes()) {
-                    Ok((id, None)) => format!("Full captured result saved as artifact {id}; read with fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT})."),
+                    Ok((id, None)) => format!("Full captured result saved as artifact {id}; before summarizing, read missing evidence with fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT})."),
                     Ok((id, Some(primary))) => format!(
                         "Full captured result saved as a TEMPORARY artifact {id} (primary store failed: {primary}); read it with fetch_output(artifact_id=\"{id}\") in this session."
                     ),
@@ -575,7 +656,7 @@ re-run the tool call with narrower output to see that range.]\n\n"
         let marker = match self.save_capture(result.content.as_bytes()) {
             Ok((id, None)) => format!(
                 "\n\n{missing} Full output saved as artifact {id}; the missing range is {} part(s) of up to \
-{FETCH_MAX_LIMIT} bytes. Read part 1: fetch_output(artifact_id=\"{id}\", offset={head_end}, limit={FETCH_MAX_LIMIT}).]\n\n",
+{FETCH_MAX_LIMIT} bytes. Before summarizing, read missing evidence. Read part 1: fetch_output(artifact_id=\"{id}\", offset={head_end}, limit={FETCH_MAX_LIMIT}).]\n\n",
                 (tail_begin - head_end).div_ceil(FETCH_MAX_LIMIT).max(1),
             ),
             Ok((id, Some(primary))) => format!(
@@ -841,6 +922,35 @@ mod tests {
         );
         assert!(result.content.contains(&id));
         assert!(!result.is_error);
+    }
+
+    #[test]
+    fn partial_job_keeps_the_unread_tail_when_the_preview_omits_it() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let preview = ArtifactMiddleware::new(store.clone());
+        let increment = format!("last error\n{}\nend\n", "x".repeat(PREVIEW_TAIL));
+        for lines in [None, Some(1)] {
+            let result = preview.background_preview(
+                "prefix",
+                &increment,
+                BackgroundScope::Prefix,
+                lines,
+                "status: exited (code 1)",
+            );
+            assert!(result.contains("partial job") && result.contains("gap"));
+            assert!(!result.contains("last error"));
+            assert!(result.ends_with("end\nstatus: exited (code 1)"));
+            for part in ["prefix", increment.as_str()] {
+                let id = artifact_id(part.as_bytes());
+                assert!(result.contains(&id));
+                assert_eq!(
+                    store.get(&id, 0, usize::MAX).unwrap().unwrap(),
+                    part.as_bytes()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1388,8 +1498,9 @@ impl atomcode_kernel::tool::Tool for FetchOutputTool {
 
     fn description(&self) -> &str {
         "Read more of a large tool output that was truncated. Pass the artifact_id from a \
-truncation marker plus a byte offset and limit. Returns the requested byte slice; if the \
-artifact is unavailable, re-run the original command instead."
+truncation marker plus a byte offset and limit. Before summarizing a report, read its \
+missing evidence. Follow the returned next offset until the needed range is covered. \
+If a page is unavailable, state the gap and avoid repeating side effects."
     }
 
     fn read_only_hint(&self) -> bool {
@@ -1461,7 +1572,7 @@ artifact is unavailable, re-run the original command instead."
             }
             Ok(None) => super::err(format!(
                 "Artifact {} is no longer available (truncated captures don't survive across machines or after cleanup). \
-Re-run the original command to regenerate its output.",
+Report missing evidence. Only re-run a command if it is safe and authorized.",
                 parsed.artifact_id
             )),
             Err(e) => super::err(format!("fetch_output failed: {e}")),
