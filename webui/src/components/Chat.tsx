@@ -66,7 +66,7 @@ import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabili
 // 我们愿意根据再审意见继续优化。
 
 import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionReferences';
-import { sessionReferenceCandidates } from '../api';
+import { sessionReferenceCandidates, setDefaultModel } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
@@ -838,9 +838,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     effort: string | null;
   } | null>(null);
   const providerRef = useRef<string | null>(null);
+  const confirmedProviderRef = useRef<string | null>(null);
+  const providerIntentRef = useRef(0);
   const [currentTurnModel, setCurrentTurnModel] = useState<RuntimeModelIdentity | null>(null);
   const currentTurnModelRef = useRef<RuntimeModelIdentity | null>(null);
   const modelSwitchRequest = useRef(0);
+  const latestProviderSelectionRef = useRef<string | null>(null);
+  const defaultModelSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const liveProviderQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [modelNotice, setModelNotice] = useState('');
   useEffect(() => {
     if (!modelNotice) return;
@@ -861,6 +866,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const followDefaultProvider = useCallback((name: string) => {
     if (mayFollowModelDefault(providerPinnedRef.current, runtimeModelRef.current, syncRef.current || busyRef.current)) {
       providerRef.current = name;
+      confirmedProviderRef.current = name;
       setProvider(name);
     }
   }, []);
@@ -2389,6 +2395,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (e.provider) rememberRuntimeModel({ provider: e.provider, model: e.model });
       if (e.provider && !providerPinnedRef.current) {
         providerRef.current = e.provider;
+        confirmedProviderRef.current = e.provider;
         setProvider(e.provider);
       }
       // 同步当前审批模式，让新 tab 显示正确的模式 pill（含别的 tab 切成的 Auto/Plan）。
@@ -2413,6 +2420,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (hasRelayPairing()) modelSwitchRequest.current++;
       rememberRuntimeModel({ provider: e.provider, model: e.model });
       providerRef.current = e.provider;
+      confirmedProviderRef.current = e.provider;
       setProvider(e.provider);
       providerPinnedRef.current = false;
       return;
@@ -3133,6 +3141,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // Sync mode: this tab's own session, so the mode never lands on another
       // conversation — the terminal's included — that happens to be the live view.
       const result = await postModeSelection(m, {independent:!sync, previous_mode:beforeMode, running:busyRef.current,
+        persist: m !== 'bypass',
         ...(sync && activeIdRef.current ? {session_id:activeIdRef.current} : {}),
         ...(selectedBefore?{current_model:{model:selectedBefore,reasoning_effort:beforeEffort}}:{}),
         ...(prePlanModel.current?{return_model:prePlanModel.current}:{})});
@@ -3143,10 +3152,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         if(!sync && result.selection) {
           if(m==='plan'&&selectedBefore)prePlanModel.current={model:selectedBefore,reasoning_effort:beforeEffort};
           providerRef.current=result.selection.model; setProvider(result.selection.model); providerPinnedRef.current=true;
+          confirmedProviderRef.current=result.selection.model;
           setReasoningEffort({provider:result.selection.model,effort:result.selection.reasoning_effort});
 
         }
+        if(result.warning)pushCommandNotice(t('modeBindings.notKept',{error:result.warning}));
         if(result.selection)pushCommandNotice(t('modeBindings.changed',{mode:result.mode,model:result.selection.model,effort:result.selection.reasoning_effort??t('effort.default')}));
+        if(m==='bypass')setModelNotice(t('modeBindings.autoSessionOnly'));
         if(beforeMode==='plan')prePlanModel.current=null;
         setModeState((cur) => completeModeSwitch(cur, result.mode));
         onConfirmed?.(result.mode);
@@ -3158,51 +3170,95 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       });
   }
 
+  /** Queue a default-model write behind earlier selections so the latest choice wins. */
+  function queueDefaultModelSave(name: string, generation: number, epoch: number) {
+    const save = defaultModelSaveRef.current
+      .catch(() => {})
+      .then(() => {
+        if (latestProviderSelectionRef.current !== name) return;
+        return setDefaultModel(name);
+      })
+      .then(() => {});
+    defaultModelSaveRef.current = save.catch(() => {});
+    void save.catch(error => {
+      if (latestProviderSelectionRef.current !== name
+          || generation !== sessionGenerationRef.current
+          || epoch !== syncEpoch.current) return;
+      pushCommandNotice(t('cmd.model.notKept', { error: String(error) }));
+    });
+  }
+
   /** Switch the active provider and notify the backend when in sync mode. */
   function switchProvider(name: string) {
     if (modeState.pendingMode) { pushCommandNotice(t('modeBindings.switching')); return; }
     setModelNotice('');
+    latestProviderSelectionRef.current = name;
+    const intent = ++providerIntentRef.current;
+    const switchGeneration = sessionGenerationRef.current;
+    const switchEpoch = syncEpoch.current;
     const remote = sync && hasRelayPairing();
     // Keep the last confirmed model visible during relay retries. A subsequent
     // selection must never roll back to an earlier, rejected optimistic value.
     providerPinnedRef.current = !remote;
     if (!sync) {
       providerRef.current = name;
+      confirmedProviderRef.current = name;
       setProvider(name);
+      queueDefaultModelSave(name, switchGeneration, switchEpoch);
       void getModeModels().then(info => {
         const binding = info.bindings[modeState.displayMode === 'plan' ? 'plan' : 'build'];
         if(binding.model || binding.reasoning_effort)pushCommandNotice(t('modeBindings.temporaryNotice'));
       }).catch(() => {});
       return;
     }
-    const previous = provider;
-    const request = ++modelSwitchRequest.current;
-    const generation = sessionGenerationRef.current;
+    const generation = switchGeneration;
     if (!remote) {
       providerRef.current = name;
       setProvider(name);
     }
-    const epoch = syncEpoch.current;
-    const current = () => request === modelSwitchRequest.current && generation === sessionGenerationRef.current
-      && epoch === syncEpoch.current && syncRef.current && (remote || providerRef.current === name);
+    const epoch = switchEpoch;
+    const current = () => intent === providerIntentRef.current
+      && generation === sessionGenerationRef.current
+      && epoch === syncEpoch.current && syncRef.current;
+    let relayAttempt = 0;
     // Only these explicit relay rejections happen before forwarding. Never
     // replay a POST after an ambiguous network failure or a newer selection.
     async function select() {
+      if (!current()) return;
+      const attempt = ++modelSwitchRequest.current;
+      relayAttempt = attempt;
       for (const delay of [250, 750]) {
         try {
           return await postLiveProvider(name, sessionId);
         } catch (error) {
           if (!(error instanceof RelayRejectedError)) throw error;
           await new Promise(resolve => window.setTimeout(resolve, delay));
-          if (!current()) return;
+          if (!current() || attempt !== modelSwitchRequest.current) return;
         }
       }
       return postLiveProvider(name, sessionId);
     }
-    void select().then((res) => {
-      if (!res || !current()) return;
+    const queued = liveProviderQueueRef.current
+      .catch(() => {})
+      .then(() => select());
+    liveProviderQueueRef.current = queued.then(() => {}, () => {});
+    void queued.then((res) => {
+      if (!res) return;
+      const sameScope = switchGeneration === sessionGenerationRef.current
+        && switchEpoch === syncEpoch.current && syncRef.current;
+      const relayVersionCurrent = !remote || relayAttempt === modelSwitchRequest.current
+        || providerRef.current === name;
+      if (res.ok && sameScope && relayVersionCurrent) confirmedProviderRef.current = name;
+      if (res.ok && res.warning
+          && latestProviderSelectionRef.current === name
+          && relayVersionCurrent
+          && switchGeneration === sessionGenerationRef.current
+          && switchEpoch === syncEpoch.current) {
+        pushCommandNotice(t('cmd.model.notKept', { error: res.warning }));
+      }
+      if (!current()) return;
       if (res.ok) {
-        if (remote) {
+        if (sameScope && relayVersionCurrent) {
           providerRef.current = name;
           setProvider(name);
         }
@@ -3210,17 +3266,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       // Rejected (e.g. a turn is running): undo the optimistic selection and unpin
       // so the selector resumes following the runtime's authoritative model.
-      if (!remote) {
-        providerRef.current = previous;
-        setProvider(previous);
+      const confirmed = confirmedProviderRef.current;
+      if (confirmed) {
+        providerRef.current = confirmed;
+        setProvider(confirmed);
       }
       providerPinnedRef.current = false;
       pushCommandNotice(res.activeTurn ? t('cmd.model.syncBusy') : (res.error ?? t('cmd.model.syncBusy')));
     }).catch((error) => {
       if (!current()) return;
-      if (!remote) {
-        providerRef.current = previous;
-        setProvider(previous);
+      const confirmed = confirmedProviderRef.current;
+      if (confirmed) {
+        providerRef.current = confirmed;
+        setProvider(confirmed);
       }
       providerPinnedRef.current = false;
       if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
@@ -3644,6 +3702,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       case 'runtime_info':
         rememberRuntimeModel({ provider: event.provider, model: event.model });
         providerRef.current = event.provider;
+        confirmedProviderRef.current = event.provider;
         setProvider(event.provider);
         break;
       case 'session_assigned':
@@ -4017,6 +4076,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // Follow the daemon's authoritative provider instead of leaving the
           // selector pinned to a model that never became active.
           providerRef.current = receipt.provider;
+          confirmedProviderRef.current = receipt.provider;
           setProvider(receipt.provider);
           providerPinnedRef.current = false;
           pushCommandNotice(t('cmd.model.syncBusy'));

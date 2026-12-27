@@ -25,7 +25,15 @@ use toml_edit::{value, DocumentMut, Item, Table, TableLike, Value};
 /// run of the providers panel lost the first line of a config file this way.
 pub(crate) fn set_key(table: &mut dyn TableLike, key: &str, item: Item) {
     match table.get_mut(key) {
-        Some(existing) => *existing = item,
+        Some(existing) => {
+            // Keep the value's decoration (including an inline comment) when the
+            // key is written again in place.
+            let decor = existing.as_value().map(|value| value.decor().clone());
+            *existing = item;
+            if let (Some(decor), Some(value)) = (decor, existing.as_value_mut()) {
+                *value.decor_mut() = decor;
+            }
+        }
         None => {
             table.insert(key, item);
         }

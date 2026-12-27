@@ -21,6 +21,11 @@ pub fn provider_fingerprint(config: &Config, provider_name: &str) -> Result<Stri
     }
     let mut normalized = config.clone();
     normalized.default_provider = provider_name.to_string();
+    // Startup defaults are not part of what a provider means: choosing a
+    // different default model or execution mode must not make a running
+    // binding look stale and reload it over the same provider configuration.
+    normalized.default_model = None;
+    normalized.permissions.default_mode = None;
     // Config contains HashMaps whose iteration order differs from one load to
     // the next. A Value alone does not settle it: a dependency can turn on
     // `serde_json/preserve_order`, and then it keeps that order.
@@ -83,6 +88,21 @@ mod tests {
     /// This is the other half of the contract: a hash that never changed would
     /// make the daemon's "has the provider configuration changed?" question
     /// always answer no, and a binding would keep serving a stale provider.
+    #[test]
+    fn startup_defaults_do_not_change_a_provider_fingerprint() {
+        let config = configured();
+        let before = provider_fingerprint(&config, "p").unwrap();
+
+        let mut changed = config.clone();
+        changed.default_model = Some("m".into());
+        changed.permissions.default_mode = Some(crate::config::DefaultExecutionMode::Plan);
+        assert_eq!(
+            before,
+            provider_fingerprint(&changed, "p").unwrap(),
+            "saving a startup default must not make the running provider stale"
+        );
+    }
+
     #[test]
     fn a_changed_configuration_has_a_different_fingerprint() {
         let config = configured();

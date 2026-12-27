@@ -106,6 +106,63 @@ pub fn live_set_mode(mode: ApprovalMode) {
     }
 }
 
+/// The value `permissions.default_mode` stores for a runtime mode.
+fn default_mode_value(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Build => "build",
+        ApprovalMode::Plan => "plan",
+        ApprovalMode::AcceptEdits => "accept-edits",
+        ApprovalMode::Auto => "auto",
+    }
+}
+
+/// Persist the chosen mode as the startup default, in place, so WebUI mode
+/// switches survive the next start. Best-effort: the runtime switch already
+/// landed, so a write failure is reported as a warning rather than refusing it.
+fn persist_default_mode(mode: ApprovalMode) -> Result<(), String> {
+    if !mode_can_persist(mode) {
+        return Err("auto mode is not saved as the startup default".to_string());
+    }
+    persist_default_mode_at(&Config::default_path(), mode)
+}
+
+fn persist_default_mode_at(path: &Path, mode: ApprovalMode) -> Result<(), String> {
+    let spec = atomcode_config::settings::SETTINGS
+        .iter()
+        .find(|spec| spec.id == "permissions.default_mode")
+        .ok_or_else(|| "permissions.default_mode is not a known setting".to_string())?;
+    atomcode_config::ConfigStore::new(path)
+        .update_document(|document| spec.patch(document, default_mode_value(mode)))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn mode_can_persist(mode: ApprovalMode) -> bool {
+    mode != ApprovalMode::Auto
+}
+
+fn persist_default_model(provider: &str) -> Result<(), String> {
+    atomcode_config::provider_book::ProviderBook::default_book()
+        .set_default(provider)
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn provider_saved_warning(provider: &str) -> Option<String> {
+    persist_default_model(provider)
+        .err()
+        .map(|error| format!("model switched, but saving it as default failed: {error}"))
+}
+
+fn provider_ok_response(provider: &str, persist: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({ "ok": true });
+    if persist {
+        if let Some(warning) = provider_saved_warning(provider) {
+            body["warning"] = serde_json::Value::String(warning);
+        }
+    }
+    body
+}
+
 #[cfg(test)]
 pub(crate) struct ScopedApprovalModeForTest {
     _guard: std::sync::MutexGuard<'static, ()>,
@@ -249,7 +306,7 @@ fn live_current_provider() -> String {
         return binding.provider;
     }
     Config::load(&Config::default_path())
-        .map(|c| c.default_provider)
+        .map(|config| resolve_provider_name(&config, None))
         .unwrap_or_default()
 }
 
@@ -3205,13 +3262,18 @@ pub(crate) struct LiveProviderReq {
     pub provider: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Whether this accepted switch also becomes `default_model`. The WebUI
+    /// asks for it; other clients keep their provider switch runtime-only.
+    #[serde(default)]
+    pub persist: bool,
 }
 
 /// POST /live/provider — 同步模型选择；运行中选择从下一回合生效。
 ///
 /// 与"发送消息才带 provider"不同，下拉框一变就调本端点，让对端立即跟随而无需先发消息。
 /// 该端点使用 runtime 的安全 provider patch；当前回合继续持有原 provider。
-/// TUI `/model` 另会更新新会话默认值。
+/// 网页端选择模型时会在同一把 `lock_model_selection_update` 锁内写入 `default_model`，
+/// 保证与运行时切换、其他端的选择保持同一顺序。
 pub(crate) async fn live_provider(
     State(state): State<AppState>,
     Json(req): Json<LiveProviderReq>,
@@ -3275,7 +3337,7 @@ pub(crate) async fn live_provider(
         &req.provider,
         &requested_fingerprint,
     ) {
-        return Json(serde_json::json!({ "ok": true }));
+        return Json(provider_ok_response(&req.provider, req.persist));
     }
     let runtime_config = chat_runtime_config(
         &config,
@@ -3290,7 +3352,7 @@ pub(crate) async fn live_provider(
     )
     .await
     {
-        Ok(_) => Json(serde_json::json!({ "ok": true })),
+        Ok(_) => Json(provider_ok_response(&req.provider, req.persist)),
         // Busy remains possible during compaction or a competing transition.
         Err(crate::live_hub::HubError::ActiveTurn) => Json(serde_json::json!({
             "ok": false,
@@ -3326,6 +3388,10 @@ pub(crate) struct LiveModeReq {
     /// Named rather than implied: another window's turn is not this one's.
     #[serde(default)]
     pub running_sessions: Vec<String>,
+    /// Whether the selection should also become the startup default. Only the
+    /// WebUI asks for this; other clients keep their mode switch session-local.
+    #[serde(default)]
+    pub persist: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -3336,6 +3402,8 @@ pub(crate) struct ApprovalModeResp {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<atomcode_config::mode_models::ModeSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Those of `running_sessions` whose turn could not be switched and goes on
     /// in the mode it had (Plan can be bound to another model, and the model of
     /// a running turn cannot change).
@@ -3361,6 +3429,7 @@ pub(crate) async fn approval_mode_get(
         mode: mode.unwrap_or_else(live_current_approval_mode),
         error: None,
         selection: None,
+        warning: None,
         running_unchanged: Vec::new(),
     })
 }
@@ -3446,6 +3515,7 @@ async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     Ok(())
 }
 async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeResp {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     let scope = mode_scope(req.session_id.clone());
     let selected = (|| -> Result<_, String> {
         if !req.independent || req.previous_mode == Some(req.mode) {
@@ -3487,6 +3557,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
             mode: live_current_approval_mode(),
             error: Some(error),
             selection: None,
+            warning: None,
             running_unchanged: Vec::new(),
         },
         Ok(selection) => match match scope.clone() {
@@ -3496,6 +3567,11 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                 .map(|()| live_current_approval_mode()),
         } {
             Ok(mode) => {
+                let warning = if req.persist {
+                    persist_default_mode(req.mode).err()
+                } else {
+                    None
+                };
                 let selection = if req.independent {
                     selection
                 } else {
@@ -3517,6 +3593,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                     mode,
                     error: None,
                     selection,
+                    warning,
                     running_unchanged,
                 }
             }
@@ -3525,6 +3602,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                 mode: live_current_approval_mode(),
                 error: Some(error),
                 selection: None,
+                warning: None,
                 running_unchanged: Vec::new(),
             },
         },
@@ -4197,6 +4275,63 @@ pub(crate) async fn live_mcp_trust(State(state): State<AppState>) -> impl IntoRe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_the_execution_mode_updates_the_startup_default_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep me\n[permissions]\ndefault_mode = \"build\" # keep mode comment\nallow = [\"Read(src/**)\"]\n",
+        )
+        .unwrap();
+
+        super::persist_default_mode_at(&path, super::ApprovalMode::Plan).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# keep me"), "comments stay in place");
+        assert!(
+            saved.contains("default_mode = \"plan\" # keep mode comment"),
+            "{saved}"
+        );
+        assert!(saved.contains("allow = [\"Read(src/**)\"]"));
+
+        super::persist_default_mode_at(&path, super::ApprovalMode::AcceptEdits).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("default_mode = \"accept-edits\" # keep mode comment"));
+        assert!(super::persist_default_mode(super::ApprovalMode::Auto).is_err());
+    }
+
+    #[test]
+    fn setting_the_default_model_keeps_inline_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "default_model = \"a\" # keep model comment\n\n[providers.a]\ntype = \"openai\"\napi_key = \"k\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        atomcode_config::provider_book::ProviderBook::new(&path)
+            .set_default("a")
+            .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("default_model = \"a\" # keep model comment"),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn mode_requests_persist_only_when_explicitly_asked() {
+        let omitted: super::LiveModeReq =
+            serde_json::from_value(serde_json::json!({"mode": "plan"})).unwrap();
+        assert!(!omitted.persist);
+        let explicit: super::LiveModeReq =
+            serde_json::from_value(serde_json::json!({"mode": "plan", "persist": true})).unwrap();
+        assert!(explicit.persist);
+        assert!(!super::mode_can_persist(super::ApprovalMode::Auto));
+        assert!(super::mode_can_persist(super::ApprovalMode::Plan));
+    }
+
     #[test]
     fn tool_result_images_preserve_wire_order_mime_and_failed_status() {
         let mut projector = NativeLiveWireProjector::default();

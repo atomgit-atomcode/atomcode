@@ -76,6 +76,9 @@ const zh = {
   'modeBindings.failed': '切换模式失败：{error}',
   'modeBindings.changed': '已进入 {mode} · {model} · 思考强度 {effort}',
   'modeBindings.temporaryNotice': '临时使用所选模型；下次切换模式时恢复配置绑定。',
+  'modeBindings.notKept': '模式已切换，但未能保存为默认模式，重启后会恢复旧值：{error}',
+  'modeBindings.autoSessionOnly': '自动模式不会保存为启动默认模式；如需长期使用请在设置中修改。',
+  'cmd.model.notKept': '模型已切换，但未能保存为默认模型，重启后会恢复旧值：{error}',
 
   'cards.noPublicBadge': '暂无评测',
   'cards.noPublic': '当前评测目录未收录此型号，暂无公开评测数据。模型仍可正常使用；不会将缺失数据记为零分或猜测其对应型号。',
@@ -1473,6 +1476,9 @@ const en: Record<MsgKey, string> = {
   'modeBindings.failed': 'Mode switch failed: {error}',
   'modeBindings.changed': '{mode} · {model} · reasoning effort {effort}',
   'modeBindings.temporaryNotice': 'Temporary model selection; switching modes reapplies the configured binding.',
+  'modeBindings.notKept': 'Mode switched, but saving it as the default failed; it will revert after restart: {error}',
+  'modeBindings.autoSessionOnly': 'Auto is not saved as the startup default; change it in settings to make it permanent.',
+  'cmd.model.notKept': 'Model switched, but saving it as the default failed; it will revert after restart: {error}',
 
   'cards.noPublicBadge': 'No scores',
   'cards.noPublic': 'This model is not in the current evaluation catalogue. No public scores are available here. Model use is unaffected; missing evidence is neither a zero score nor a guessed model mapping.',

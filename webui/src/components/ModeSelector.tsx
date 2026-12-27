@@ -1,5 +1,5 @@
 import { CheckIcon, ChevronDown, ShieldIcon } from './icons';
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { ApprovalMode } from '../api';
 import { useT } from '../settings';
 import { useComposerToolbarHold } from '../lib/composerFocus';
@@ -30,6 +30,43 @@ export function ModeSelector({
   const [configuring, setConfiguring] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const toolbarHold = useComposerToolbarHold();
+  const [popupStyle, setPopupStyle] = useState<{
+    position: 'fixed'; left: string; right: string; width: string; top: string; bottom: string; maxHeight: string;
+  } | undefined>();
+  useLayoutEffect(() => {
+    if (!open) return;
+    const position = () => {
+      if (!ref.current) return;
+      const rect = (ref.current.querySelector('.model-selector-trigger') ?? ref.current).getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const visibleTop = viewport?.offsetTop ?? 0;
+      const visibleBottom = visibleTop + (viewport?.height ?? window.innerHeight);
+      const visibleLeft = viewport?.offsetLeft ?? 0;
+      const visibleWidth = viewport?.width ?? window.innerWidth;
+      const width = Math.max(0, Math.min(292, visibleWidth - 24));
+      const left = Math.max(visibleLeft + 12, Math.min(rect.right - width, visibleLeft + visibleWidth - width - 12));
+      const above = Math.max(0, rect.top - visibleTop - 20);
+      const below = Math.max(0, visibleBottom - rect.bottom - 20);
+      const base = {position: 'fixed' as const, left: `${left}px`, right: 'auto', width: `${width}px`};
+      setPopupStyle(above >= Math.min(280, below) || above >= below
+        ? {...base, top: 'auto', bottom: `${window.innerHeight - rect.top + 8}px`, maxHeight: `${Math.min(420, above)}px`}
+        : {...base, top: `${rect.bottom + 8}px`, bottom: 'auto', maxHeight: `${Math.min(420, below)}px`});
+    };
+    position();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(position);
+    if (ref.current) observer?.observe(ref.current.querySelector('.model-selector-trigger') ?? ref.current);
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', position, true);
+    window.visualViewport?.addEventListener('resize', position);
+    window.visualViewport?.addEventListener('scroll', position);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', position, true);
+      window.visualViewport?.removeEventListener('resize', position);
+      window.visualViewport?.removeEventListener('scroll', position);
+    };
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const h = (e: MouseEvent) => {
@@ -63,7 +100,7 @@ export function ModeSelector({
       </button>
       {configuring && <ModeModelsDialog onClose={() => setConfiguring(false)} />}
       {open && (
-        <div class="model-dropdown mode-dropdown">
+        <div class="model-dropdown mode-dropdown" style={popupStyle}>
           {MODE_OPTIONS.map((o) => (
             <button
               key={o.val}

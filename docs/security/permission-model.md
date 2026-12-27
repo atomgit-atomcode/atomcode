@@ -53,8 +53,11 @@ rejected during config parsing; existing wire names are unchanged.
 
 The setting takes effect when a new runtime starts (restart to apply it).
 Shift+Tab and mode commands change only the current runtime; reloads preserve
-that choice and do not write it back to the default. Explicit driver modes,
-such as a scheduled job or a WebUI request, continue to override startup defaults.
+that choice and do not write it back to the default. WebUI mode switches save
+Build, Plan and Accept Edits as the startup default, while Auto is never saved
+as the startup default and must be changed explicitly in settings. Explicit
+driver modes, such as a scheduled job or a WebUI request, continue to override
+startup defaults.
 JSON permission files import allow/deny rules only; their `defaultMode` field
 does not select AtomCode's startup mode.
 

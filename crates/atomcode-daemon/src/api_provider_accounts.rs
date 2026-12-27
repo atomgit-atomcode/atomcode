@@ -684,6 +684,7 @@ pub(crate) async fn delete_model(Path(id): Path<String>) -> impl IntoResponse {
 
 /// POST /model-profiles/:id/default
 pub(crate) async fn set_default(Path(id): Path<String>) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().set_default(&id) {
         Ok(()) => written(StatusCode::OK, serde_json::json!({})),
         Err(error) => refused(error),

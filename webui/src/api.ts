@@ -1689,16 +1689,16 @@ export async function postLiveSwitchSession(
 export async function postLiveProvider(
   provider: string,
   sessionId?: string | null,
-): Promise<{ ok: boolean; activeTurn: boolean; error?: string }> {
+): Promise<{ ok: boolean; activeTurn: boolean; error?: string; warning?: string }> {
   const resp = await apiFetch('/live/provider', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ provider, ...(sessionId ? { session_id: sessionId } : {}) }),
+    body: JSON.stringify({ provider, persist: true, ...(sessionId ? { session_id: sessionId } : {}) }),
   });
   // A business rejection (e.g. active_turn) is NOT thrown — the caller reverts its
   // optimistic selection and shows a notice. Only transport failures throw.
-  const body = await readJson(resp) as { ok?: boolean; active_turn?: boolean; error?: string };
-  return { ok: body.ok === true, activeTurn: body.active_turn === true, error: body.error };
+  const body = await readJson(resp) as { ok?: boolean; active_turn?: boolean; error?: string; warning?: string };
+  return { ok: body.ok === true, activeTurn: body.active_turn === true, error: body.error, warning: body.warning };
 }
 
 // --- /command endpoint ---
@@ -1741,13 +1741,15 @@ export async function postCommand(body: {
  *  session state — the next turn's PermissionDecider follows it; broadcast to
  *  other tabs. */
 export interface ModeSelection {model:string;reasoning_effort:string|null}
-export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection}
+export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection;warning?:string}
 export async function postModeSelection(mode: ApprovalMode, context: {
   independent?: boolean; current_model?: ModeSelection; return_model?: ModeSelection; previous_mode?: ApprovalMode; running?: boolean;
+  /** Whether this selection becomes the startup default. Auto opts out. */
+  persist?: boolean;
   /** The session whose mode this is; without it the live view's (the terminal's, when one shares). */
   session_id?: string;
 } = {}): Promise<ModeSelectionResult> {
-  const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,...context})});
+  const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,persist:true,...context})});
   const body = await readJson<ModeSelectionResult>(resp);
   if(!body.ok) throw new Error(body.error || 'live runtime rejected the mode switch');
   return body;

@@ -11,7 +11,7 @@ const models=[
  {provider:'deep',model:'deep-wire',provider_type:'openai',effort_applicable:true,effort_levels:['low','high'],reasoning_effort:'low',context_window:128000},
 ];
 let bindings={plan:{},build:{}};
-let mode='build';let reject=false;let modeRequests=0;let saved=0;const chats=[];
+let mode='build';let reject=false;let modeRequests=0;let saved=0;const chats=[];const modeInputs=[];
 const choices=models.map(m=>({id:m.provider,label:m.model+' · '+m.provider,effort_levels:m.effort_levels}));
 const server=createServer(async(req,res)=>{
  const path=new URL(req.url,'http://localhost').pathname;
@@ -29,7 +29,7 @@ const server=createServer(async(req,res)=>{
  }
  if(path==='/approval_mode'){
   if(req.method==='GET')return json({ok:true,mode});
-  const input=await body();modeRequests++;
+  const input=await body();modeRequests++;modeInputs.push(input);
   if(reject)return json({ok:false,mode,error:'Stop the current task before changing a mode-bound model'});
   let selection;
   const binding=bindings[input.mode];
@@ -89,6 +89,7 @@ try{
   assert.equal(await trigger.locator('.model-selector-label').innerText(),'Auto');
   if (pending) await confirm();
   assert.equal(await trigger.locator('.model-selector-label').innerText(),'Auto');
+  assert.equal(modeInputs.at(-1)?.persist,false,'Auto mode stays scoped to the conversation');
   await page.locator('.message-input').fill('First turn after switching');
   await page.locator('.message-input').press('Enter');
   await page.getByText('Turn reply 1',{exact:true}).waitFor();
@@ -112,6 +113,7 @@ try{
   };
   await selectMode('Plan');
   await page.waitForFunction(()=>document.querySelector('.mode-selector .model-selector-label')?.textContent==='Plan');
+  assert.equal(modeInputs.at(-1)?.persist,true,'Plan saves as the startup default');
   assert.match(await page.locator('.model-selector-trigger').last().innerText(),/fast-wire/);
   await selectMode('Build');
   await page.locator('.message-input').focus();

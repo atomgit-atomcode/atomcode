@@ -230,6 +230,7 @@ test('postLiveProvider scopes the runtime switch to the active session', async (
     assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
       provider: 'provider-b',
       session_id: 'session-1',
+      persist: true,
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -351,7 +352,7 @@ test('postModeSelection names the session whose mode it is', async () => {
     const result = await postModeSelection('plan', { session_id: 'session-b' });
     assert.equal(result.mode, 'plan');
     assert.equal(calls[0].url, '/approval_mode');
-    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b' });
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b', persist: true });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1069,7 +1070,7 @@ test('mode switches preserve independent selection context and explicit API-defa
     const {postModeSelection}=await import('./api.ts');
     const result=await postModeSelection('plan',{independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false});
     assert.deepEqual(result.selection,{model:'planner',reasoning_effort:'high'});
-    assert.deepEqual(submitted,{mode:'plan',independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false});
+    assert.deepEqual(submitted,{mode:'plan',independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false,persist:true});
   }finally{globalThis.fetch=originalFetch;}
 });
 

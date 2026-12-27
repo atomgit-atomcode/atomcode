@@ -45,6 +45,7 @@ const server = createServer(async (req, res) => {
     return json({ ok: true });
   }
   if (path === '/live/provider') return json({ok:true});
+  if (path.startsWith('/model-profiles/') && path.endsWith('/default')) return json({ ok: true, config: {} });
   if (path === '/models') return json(models);
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });

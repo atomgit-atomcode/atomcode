@@ -420,7 +420,8 @@ pub struct PermissionsConfig {
     /// Inherit permits schedule mutations without a click only in live Auto mode.
     #[serde(default, skip_serializing_if = "AutomationApproval::is_always")]
     pub automation_approval: AutomationApproval,
-    /// Startup mode; temporary mode changes never write this value back.
+    /// Startup mode; terminal mode changes stay temporary, while an explicit
+    /// WebUI selection of a non-Auto mode is saved here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<DefaultExecutionMode>,
     /// Calls matching any of these run WITHOUT an approval prompt.
