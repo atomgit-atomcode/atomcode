@@ -9,6 +9,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use super::comments::CommentWrite;
+use super::models::Comment;
 use super::{AtomgitConfig, TokenProvider};
 
 const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -16,8 +18,86 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Read-only 429 backoff bounds (mirroring ag-cli's bounded rate-limit retry). Only
 /// honoured when the platform supplies a valid, positive `Retry-After`; without one
 /// the existing "report unknown recovery, do not retry" behaviour is kept.
-const READ_RATE_LIMIT_MAX_ATTEMPTS: u32 = 2;
+const READ_RATE_LIMIT_MAX_RETRIES: u32 = 2;
 const READ_RATE_LIMIT_MAX_DELAY_SECS: u64 = 30;
+
+// Keep only sanitized diagnostic headers with the response. The bearer used
+// for this request is available in send(), even if the provider later refreshes it.
+struct ApiResponse {
+    raw: reqwest::Response,
+    details: String,
+}
+
+impl ApiResponse {
+    /// A failed read can never establish an empty response. Include the
+    /// request context but never echo deserializer errors or raw JSON values.
+    async fn write<T>(
+        self,
+        decode: impl FnOnce(&[u8]) -> Result<T, &'static str>,
+    ) -> Result<T, String> {
+        let Self { raw, details } = self;
+        let status = raw.status().as_u16();
+        let unknown = |reason: &str| {
+            uncertain(format!(
+                "AtomGit write (HTTP {status}): {reason}. {details}"
+            ))
+        };
+        let bytes = raw
+            .bytes()
+            .await
+            .map_err(|_| unknown("response body could not be read"))?;
+        decode(&bytes).map_err(unknown)
+    }
+
+    async fn written_json<T: DeserializeOwned>(self) -> Result<T, String> {
+        self.write(|bytes| {
+            let value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON response")?;
+            check_write_status(&value)?;
+            serde_json::from_value(value).map_err(|_| "unexpected response format")
+        })
+        .await
+    }
+
+    // DELETE and link/unlink do not require a JSON response. Respect explicit
+    // failures if an endpoint does send an envelope.
+    async fn status_only(self) -> Result<(), String> {
+        self.write(|bytes| {
+            if let Ok(value) = serde_json::from_slice(bytes) {
+                check_write_status(&value)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Reject explicit business errors even on HTTP 2xx. A true result means an
+/// explicit success flag was present. A normal resource has no such flag.
+pub(super) fn check_write_status(data: &serde_json::Value) -> Result<bool, &'static str> {
+    let mut acknowledged = false;
+    for key in ["ok", "success"] {
+        if let Some(flag) = data.get(key) {
+            match flag.as_bool() {
+                Some(true) => acknowledged = true,
+                Some(false) => return Err("server reported a failed write"),
+                None => return Err("invalid write status"),
+            }
+        }
+    }
+    for key in ["error", "errors"] {
+        if let Some(error) = data.get(key) {
+            if !(error.is_null()
+                || error == false
+                || error == ""
+                || error.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err("server reported a write error");
+            }
+        }
+    }
+
+    Ok(acknowledged)
+}
 
 /// Thin async wrapper over the AtomGit REST API.
 pub struct AtomgitClient {
@@ -58,31 +138,25 @@ impl AtomgitClient {
     /// waited out and retried (capped) before the error is surfaced — mirroring
     /// ag-cli's bounded rate-limit retry. Writes and 429s without a usable header
     /// keep the existing "report unknown recovery, do not retry" behaviour.
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<ApiResponse, String> {
         let token = self.token.token()?;
-        let request = req
+        let mut request = req
             .bearer_auth(&token)
             .header("Accept", "application/json")
             .build()
             .map_err(|e| format!("AtomGit request could not be built: {}", e.without_url()))?;
         let writing =
             request.method() != reqwest::Method::GET && request.method() != reqwest::Method::HEAD;
-        // A read-only (GET/HEAD) 429 with a valid, bounded `Retry-After` is waited
-        // out and retried here, before the error is surfaced. `Request` is single-
-        // use, so each retry clones it. Writes never retry (duplicate-write risk).
-        let mut attempt = 0u32;
-        let mut req = request;
+        // Keep a replayable copy only while a read has retries left. In
+        // particular, no write depends on its body being cloneable.
+        let mut retries = 0;
         let resp = loop {
-            let owned = req.try_clone().ok_or_else(|| {
-                let message =
-                    "AtomGit request body is not cloneable for a rate-limit retry".to_string();
-                if writing {
-                    uncertain(message)
-                } else {
-                    message
-                }
-            })?;
-            let resp = self.http.execute(owned).await.map_err(|e| {
+            let next = if !writing && retries < READ_RATE_LIMIT_MAX_RETRIES {
+                request.try_clone()
+            } else {
+                None
+            };
+            let resp = self.http.execute(request).await.map_err(|e| {
                 let message = format!("AtomGit request failed: {}", e.without_url());
                 if writing {
                     uncertain(message)
@@ -90,13 +164,13 @@ impl AtomgitClient {
                     message
                 }
             })?;
-            if !writing && resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                if let Some(delay) = retry_after_delay(resp.headers()) {
-                    if attempt < READ_RATE_LIMIT_MAX_ATTEMPTS {
-                        attempt += 1;
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if let (Some(next), Some(delay)) = (next, retry_after_delay(resp.headers())) {
+                    drop(resp);
+                    retries += 1;
+                    request = next;
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
             }
             break resp;
@@ -114,91 +188,27 @@ impl AtomgitClient {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err("AtomGit returned 404 Not Found: the target may not exist, may be inaccessible to this account, or may not be supported by this API. Verify the API path, account access and target type. For repository lookups, check the exact owner/repo; this error alone does not establish whether issues are supported.".into());
         }
+        let details = response_details(resp.headers(), &token);
+        if status.is_success() {
+            return Ok(ApiResponse { raw: resp, details });
+        }
+        if status == reqwest::StatusCode::IM_A_TEAPOT {
+            return Err(format!("AtomGit refused the request (HTTP 418). This does not establish whether the resource exists. Check platform access before retrying. {details}"));
+        }
+        let body = error_detail(resp, &token).await;
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let details = response_details(resp.headers());
-            let body = resp.text().await.unwrap_or_default();
-            let body = if token.is_empty() {
-                body
-            } else {
-                body.replace(&token, "[redacted]")
-            };
             return Err(format!(
                 "AtomGit platform API rate limited (HTTP 429), not model rate limiting. \
                  Do not immediately retry, switch comment types, or bypass with curl. \
                  Recovery time and quota scope are unknown unless supplied by the platform. \
-                 {details} Platform response: {}",
-                safe_detail(&body)
+                 {details} Platform response: {body}"
             ));
         }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let message = format!("AtomGit returned {status}: {body}");
-            return Err(if writing && status.is_server_error() {
-                uncertain(message)
-            } else {
-                message
-            });
-        }
-        Ok(resp)
-    }
-
-    async fn parse<T: DeserializeOwned>(
-        resp: reqwest::Response,
-        writing: bool,
-    ) -> Result<T, String> {
-        let status = resp.status();
-        let details = response_details(resp.headers());
-        resp.json::<T>().await.map_err(|e| {
-            let message = format!(
-                "failed to parse AtomGit response (HTTP {}): {}; {details}",
-                status.as_u16(),
-                e.without_url()
-            );
-            if writing {
-                uncertain(message)
-            } else {
-                message
-            }
-        })
-    }
-
-    /// Read the body once and decode it, tolerating a successful empty body as a
-    /// landed write. Emptiness is decided by the bytes actually read, so HTTP/2
-    /// (no `Transfer-Encoding`, optional `Content-Length`) and close-delimited or
-    /// chunked responses are judged correctly — header sniffing would misjudge them.
-    /// A non-empty body is re-parsed from the bytes already read, keeping the exact
-    /// `parse` error semantics (including uncertain-for-writes) without consuming the
-    /// response body twice.
-    ///
-    /// `id_from_server` is set to whether the decoded value came from a non-empty
-    /// body: an empty-body success yields the type's `Default` (no server id), a
-    /// decoded body yields the server's id. Comment callers use it to avoid rendering
-    /// a default `id = 0` as a real comment id.
-    async fn parse_empty_ok<T: DeserializeOwned + Default>(
-        resp: reqwest::Response,
-        writing: bool,
-        id_from_server: &mut bool,
-    ) -> Result<T, String> {
-        // Snapshot status + headers before `text()` consumes the response.
-        let status = resp.status();
-        let details = response_details(resp.headers());
-        let text = resp.text().await.unwrap_or_default();
-        if text.trim().is_empty() {
-            *id_from_server = false;
-            return Ok(T::default());
-        }
-        *id_from_server = true;
-        serde_json::from_str::<T>(&text).map_err(|e| {
-            let message = format!(
-                "failed to parse AtomGit response (HTTP {}): {}; {details}",
-                status.as_u16(),
-                e
-            );
-            if writing {
-                uncertain(message)
-            } else {
-                message
-            }
+        let message = format!("AtomGit returned {status}: {body}. {details}");
+        Err(if writing && status.is_server_error() {
+            uncertain(message)
+        } else {
+            message
         })
     }
 
@@ -209,10 +219,16 @@ impl AtomgitClient {
     ) -> Result<T, String> {
         // The read-only 429 backoff lives in `send`, so a plain call here already
         // waits out a bounded `Retry-After` before surfacing anything.
-        let resp = self
+        let ApiResponse { raw, details } = self
             .send(self.http.get(self.url(path)).query(query))
             .await?;
-        Self::parse(resp, false).await
+        let status = raw.status().as_u16();
+        raw.json::<T>().await.map_err(|e| {
+            format!(
+                "failed to parse AtomGit response (HTTP {status}): {}. {details}",
+                e.without_url()
+            )
+        })
     }
 
     pub(crate) async fn post_json<T: DeserializeOwned, B: Serialize>(
@@ -221,7 +237,7 @@ impl AtomgitClient {
         body: &B,
     ) -> Result<T, String> {
         let resp = self.send(self.http.post(self.url(path)).json(body)).await?;
-        Self::parse(resp, true).await
+        resp.written_json().await
     }
 
     pub(crate) async fn post_no_content<B: Serialize>(
@@ -229,8 +245,10 @@ impl AtomgitClient {
         path: &str,
         body: &B,
     ) -> Result<(), String> {
-        self.send(self.http.post(self.url(path)).json(body)).await?;
-        Ok(())
+        self.send(self.http.post(self.url(path)).json(body))
+            .await?
+            .status_only()
+            .await
     }
 
     pub(crate) async fn patch_json<T: DeserializeOwned, B: Serialize>(
@@ -241,50 +259,32 @@ impl AtomgitClient {
         let resp = self
             .send(self.http.patch(self.url(path)).json(body))
             .await?;
-        Self::parse(resp, true).await
+        resp.written_json().await
     }
 
-    /// Like [`post_json`], but a successful response with an empty body is treated as
-    /// a landed write rather than a decode failure. AtomGit returns 2xx with an empty
-    /// body for some comment writes (mirroring ag-cli, which treats 204 / EOF as
-    /// success); without this the caller would report a spurious "write outcome
-    /// unconfirmed" for a write that actually succeeded. Emptiness is decided by the
-    /// bytes actually read, not by response headers: HTTP/2 carries no
-    /// `Transfer-Encoding` and `Content-Length` is optional, so header sniffing would
-    /// misjudge a real JSON body as empty (and a chunked zero-byte body as non-empty).
-    /// A non-empty body decodes and errors exactly as [`post_json`].
-    ///
-    /// Returns the decoded value and whether its id came from a non-empty server
-    /// body; an empty-body success yields `T::default()` with `false` (no server id).
-    /// Comment callers use the flag to avoid rendering a default `id = 0` as real.
-    pub(crate) async fn post_json_empty_ok<T: DeserializeOwned + Default, B: Serialize>(
+    /// Comment endpoints can return either a JSON resource or an empty 2xx.
+    pub(super) async fn write_comment(
         &self,
         path: &str,
-        body: &B,
-    ) -> Result<(T, bool), String> {
-        let resp = self.send(self.http.post(self.url(path)).json(body)).await?;
-        let mut id_from_server = false;
-        let value = Self::parse_empty_ok(resp, true, &mut id_from_server).await?;
-        Ok((value, id_from_server))
-    }
-
-    /// [`post_json_empty_ok`]'s PATCH counterpart; see its docs.
-    pub(crate) async fn patch_json_empty_ok<T: DeserializeOwned + Default, B: Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<(T, bool), String> {
-        let resp = self
-            .send(self.http.patch(self.url(path)).json(body))
-            .await?;
-        let mut id_from_server = false;
-        let value = Self::parse_empty_ok(resp, true, &mut id_from_server).await?;
-        Ok((value, id_from_server))
+        body: &str,
+        kind: CommentWrite<'_>,
+    ) -> Result<Comment, String> {
+        let request = match kind {
+            CommentWrite::Edit(0) => return Err("comment_id must be positive".into()),
+            CommentWrite::Edit(_) => self.http.patch(self.url(path)),
+            CommentWrite::Create | CommentWrite::Reply(_) => self.http.post(self.url(path)),
+        };
+        self.send(request.json(&serde_json::json!({ "body": body })))
+            .await?
+            .write(|bytes| kind.decode(bytes))
+            .await
     }
 
     pub(crate) async fn delete(&self, path: &str) -> Result<(), String> {
-        self.send(self.http.delete(self.url(path))).await?;
-        Ok(())
+        self.send(self.http.delete(self.url(path)))
+            .await?
+            .status_only()
+            .await
     }
 
     pub(crate) async fn delete_with_body<B: Serialize>(
@@ -293,8 +293,9 @@ impl AtomgitClient {
         body: &B,
     ) -> Result<(), String> {
         self.send(self.http.delete(self.url(path)).json(body))
-            .await?;
-        Ok(())
+            .await?
+            .status_only()
+            .await
     }
 
     /// Generic REST call for AtomGit endpoints that have no typed helper. The
@@ -318,7 +319,7 @@ impl AtomgitClient {
             req = req.json(body);
         }
         let resp = self.send(req).await?;
-        resp.text().await.map_err(|e| {
+        resp.raw.text().await.map_err(|e| {
             let message = format!("failed to read AtomGit response: {}", e.without_url());
             if writing {
                 uncertain(message)
@@ -330,10 +331,34 @@ impl AtomgitClient {
 }
 
 fn uncertain(message: String) -> String {
+    let message = message.trim_end_matches('.');
     format!("{message}. AtomGit write outcome is unconfirmed; it may already have succeeded. Query the target first; do not resend or switch comment types until confirmed, to avoid duplicate writes.")
 }
 
-fn safe_detail(value: &str) -> String {
+// Bound buffering as well as the displayed excerpt. Suppress an oversized
+// body entirely so truncation cannot expose a partial bearer token.
+async fn error_detail(mut resp: reqwest::Response, token: &str) -> String {
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 16 * 1024 => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(Some(_)) => return "(large error body omitted)".into(),
+            Ok(None) => return safe_detail(&String::from_utf8_lossy(&bytes), token),
+            Err(_) => return "(error body unreadable)".into(),
+        }
+    }
+}
+
+fn safe_detail(value: &str, token: &str) -> String {
+    let redacted;
+    let value = if token.is_empty() {
+        value
+    } else {
+        redacted = value.replace(token, "[redacted]");
+        &redacted
+    };
     value
         .chars()
         .filter(|c| !c.is_control())
@@ -341,7 +366,7 @@ fn safe_detail(value: &str) -> String {
         .collect()
 }
 
-fn response_details(headers: &reqwest::header::HeaderMap) -> String {
+fn response_details(headers: &reqwest::header::HeaderMap, token: &str) -> String {
     let mut details = Vec::new();
     for name in [
         "retry-after",
@@ -352,7 +377,7 @@ fn response_details(headers: &reqwest::header::HeaderMap) -> String {
         "x-gitcode-request-id",
     ] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            details.push(format!("{name}={}", safe_detail(value)));
+            details.push(format!("{name}={}", safe_detail(value, token)));
         }
     }
     if details.is_empty() {
@@ -368,7 +393,11 @@ fn response_details(headers: &reqwest::header::HeaderMap) -> String {
 /// recovery" behaviour instead of guessing.
 fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get("retry-after")?.to_str().ok()?;
-    let secs: u64 = raw.trim().parse().ok()?;
+    let raw = raw.trim();
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = raw.parse().ok()?;
     if secs == 0 || secs > READ_RATE_LIMIT_MAX_DELAY_SECS {
         return None;
     }
@@ -378,7 +407,6 @@ fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atomgit::models::Comment;
     use crate::atomgit::testutil::StaticToken;
     use serde::Deserialize;
     use serde_json::json;
@@ -627,17 +655,14 @@ mod tests {
                 .mount(&server)
                 .await;
             let c = client(&server);
-            let result = if helper == "post" {
-                c.post_json_empty_ok::<Comment, _>("/comments", &json!({ "body": "hi" }))
-                    .await
+            if helper == "post" {
+                let comment = c.issue_comment_create("o", "r", 1, "hi").await.unwrap();
+                assert!(!comment.id_known);
             } else {
-                c.patch_json_empty_ok::<Comment, _>("/comments/1", &json!({ "body": "hi" }))
-                    .await
-            };
-            let (comment, id_known) = result
-                .unwrap_or_else(|e| panic!("{helper} HTTP {status} empty body must succeed: {e}"));
-            assert_eq!(comment.id, 0, "empty body yields the default Comment");
-            assert!(!id_known, "empty body reports no server id");
+                let comment = c.issue_comment_edit("o", "r", 77, "hi").await.unwrap();
+                assert!(comment.id_known);
+                assert_eq!(comment.id, 77);
+            }
         }
     }
 
@@ -652,7 +677,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = client(&server)
-            .post_json_empty_ok::<Comment, _>("/comments", &json!({ "body": "hi" }))
+            .issue_comment_create("o", "r", 1, "hi")
             .await
             .unwrap_err();
         assert!(err.contains("201"), "{err}");
@@ -660,7 +685,7 @@ mod tests {
         assert!(err.contains("Query the target first"), "{err}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn read_429_with_retry_after_backs_off_then_succeeds() {
         // A read rate limited WITH a usable `Retry-After` waits it out and retries
         // (capped), then decodes the successful second response — mirroring ag-cli's
@@ -682,7 +707,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "w"})))
             .mount(&server)
             .await;
-        let got: Thing = client(&server).get_json("/widgets", &[]).await.unwrap();
+        let got: Thing = retry_client(&server)
+            .get_json("/widgets", &[])
+            .await
+            .unwrap();
         assert_eq!(got, Thing { name: "w".into() });
     }
 
@@ -725,5 +753,231 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("429"), "{err}");
         assert!(err.contains("retry-after=300"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn truncated_201_is_unconfirmed_even_after_receiving_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = AtomgitClient::new(AtomgitConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            user_agent: "atomcode/test".into(),
+            token: Arc::new(StaticToken("fixture-token")),
+        })
+        .unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut buf = [0; 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 70\r\nX-Request-Id: truncated-42\r\nConnection: close\r\n\r\n{\"id\":").await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let error = client
+            .issue_comment_create("o", "r", 1, "test")
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+        for part in [
+            "201",
+            "truncated-42",
+            "unconfirmed",
+            "Query the target first",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn comment_decode_errors_do_not_echo_values_or_secrets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .insert_header("X-Request-ID", "id-tok-123")
+                    .set_body_json(json!({"id":"sentinel-bad-value"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .pr_comment_create("o", "r", 1, "test")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("201") && error.contains("unconfirmed"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("sentinel") && !error.contains("tok-123"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_http_errors_are_bounded_and_redacted_too() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("X-Request-Id", "request-42")
+                    .set_body_string(format!("tok-123\n{}END", "x".repeat(4096))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .issue_comment_edit("o", "r", 77, "test")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("[redacted]")
+                && error.contains("request-42")
+                && error.contains("unconfirmed"),
+            "{error}"
+        );
+        assert!(!error.contains("tok-123") && !error.contains("END") && !error.contains('\n'));
+    }
+
+    // The mock uses real socket I/O on a separate runtime. Disable the HTTP
+    // deadline in this fixture so virtual time advances only the retry sleeps.
+    fn retry_client(server: &MockServer) -> AtomgitClient {
+        let mut c = client(server);
+        c.http = reqwest::Client::builder()
+            .no_proxy()
+            .pool_idle_timeout(None)
+            .build()
+            .unwrap();
+        c
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repeated_read_429_stops_after_two_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("page", "2"))
+            .and(header("authorization", "Bearer tok-123"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let start = tokio::time::Instant::now();
+        let error = retry_client(&server)
+            .get_json::<Thing>("/x", &[("page", "2".into())])
+            .await
+            .unwrap_err();
+        assert!(error.contains("429"), "{error}");
+        assert!(start.elapsed() >= Duration::from_secs(60));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn short_retry_after_never_replays_writes() {
+        let server = MockServer::start().await;
+        for verb in ["POST", "PATCH", "PUT", "DELETE"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = retry_client(&server)
+                .request_raw(verb.parse().unwrap(), "/x", &[], Some(&json!({})))
+                .await
+                .unwrap_err();
+            assert!(error.contains("429"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_writes_reject_2xx_failure_envelopes_even_with_optional_fields() {
+        let server = MockServer::start().await;
+        for verb in ["POST", "PATCH", "DELETE"] {
+            Mock::given(method(verb))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"ok":false, "error":"not saved"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = client(&server);
+        for error in [
+            client
+                .repo_create_tag("o", "r", "v1", "main", "test")
+                .await
+                .unwrap_err(),
+            client.repo_set_labels("o", "r", &[]).await.unwrap_err(),
+            client.pr_comment_delete("o", "r", 77).await.unwrap_err(),
+        ] {
+            assert!(
+                error.contains("failed write") && error.contains("200"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_writes_still_require_a_resource_and_status_only_accepts_empty() {
+        let server = MockServer::start().await;
+        for verb in ["POST", "DELETE"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = client(&server);
+        let error = client
+            .issue_create("o", "r", "title", "text")
+            .await
+            .unwrap_err();
+        assert!(error.contains("unconfirmed"), "{error}");
+        client.issue_comment_delete("o", "r", 77).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusal_is_not_reported_as_missing_and_large_error_pages_are_omitted() {
+        let server = MockServer::start().await;
+        for status in [418, 502] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v5/{status}")))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("X-Request-Id", "request-42")
+                        .set_body_string("gateway page".repeat(4096)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = client(&server)
+                .get_json::<Thing>(&format!("/{status}"), &[])
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("request-42") && !error.contains("gateway page"),
+                "{error}"
+            );
+            if status == 418 {
+                assert!(
+                    error.contains("refused") && error.contains("418"),
+                    "{error}"
+                );
+            } else {
+                assert!(error.contains("omitted"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_accepts_only_bounded_decimal_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in ["+1", "-1", "0", "31", "1.0", "later", ""] {
+            headers.insert("retry-after", value.parse().unwrap());
+            assert_eq!(retry_after_delay(&headers), None, "{value}");
+        }
     }
 }

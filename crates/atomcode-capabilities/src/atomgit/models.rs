@@ -19,7 +19,7 @@ where
         StringOrInt::Int(n) => Ok(n),
         StringOrInt::Str(s) => s
             .parse::<u64>()
-            .map_err(|_| serde::de::Error::custom(format!("not a u64: {s:?}"))),
+            .map_err(|_| serde::de::Error::custom("invalid unsigned integer")),
     }
 }
 
@@ -136,9 +136,14 @@ pub struct Comment {
     pub user: User,
     #[serde(default)]
     pub html_url: String,
-    /// Whether `id` came from the server. A successful write that returns an empty
-    /// body carries no id; callers must not render `id = 0` as a real comment id.
-    /// Set by the client's empty-body-success path, never decoded from the wire.
+    #[serde(default)]
+    pub discussion_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub reply: Option<Vec<Comment>>,
+    /// True for a confirmed write with a usable comment ID, including the
+    /// target of an edit. Never trust this flag from the wire.
     #[serde(skip)]
     pub id_known: bool,
 }
@@ -161,9 +166,8 @@ pub struct CreatedComment {
     pub id: u64,
     #[serde(default)]
     pub html_url: String,
-    /// Whether `id` came from the server. A successful write that returns an empty
-    /// body carries no id; callers must not render `id = 0` as a real comment id.
-    /// Set by the client's empty-body-success path, never decoded from the wire.
+    /// True for a confirmed write with a usable comment ID, including the
+    /// target of an edit. Never trust this flag from the wire.
     #[serde(skip)]
     pub id_known: bool,
 }

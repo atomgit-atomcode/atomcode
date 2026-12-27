@@ -5,6 +5,7 @@
 use serde_json::json;
 
 use super::client::AtomgitClient;
+use super::comments::{CommentQuery, CommentWrite};
 use super::models::{Comment, CreatedComment, PullRequest};
 
 /// Optional filters for [`AtomgitClient::user_pulls`] (`GET /user/pulls`). Every
@@ -207,16 +208,18 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<CreatedComment, String> {
-        let (mut cc, id_known) = self
-            .post_json_empty_ok::<CreatedComment, _>(
+        let comment = self
+            .write_comment(
                 &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-                &json!({ "body": body }),
+                body,
+                CommentWrite::Create,
             )
             .await?;
-        // An empty-body success carries no server id; create has no caller-side id
-        // to backfill, so leave it unknown rather than faking `id = 0`.
-        cc.id_known = id_known;
-        Ok(cc)
+        Ok(CreatedComment {
+            id: comment.id,
+            html_url: comment.html_url,
+            id_known: comment.id_known,
+        })
     }
 
     /// `GET /repos/{o}/{r}/pulls/{number}/comments`.
@@ -226,9 +229,20 @@ impl AtomgitClient {
         repo: &str,
         number: u64,
     ) -> Result<Vec<Comment>, String> {
+        self.pr_comment_page(owner, repo, number, &CommentQuery::default())
+            .await
+    }
+
+    pub(crate) async fn pr_comment_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        query: &CommentQuery,
+    ) -> Result<Vec<Comment>, String> {
         self.get_json(
             &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-            &[],
+            &query.params("direction")?,
         )
         .await
     }
@@ -241,19 +255,12 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        let (mut cm, id_known) = self
-            .patch_json_empty_ok::<Comment, _>(
-                &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
-                &json!({ "body": body }),
-            )
-            .await?;
-        // Editing an existing comment: the id is the one we sent. An empty-body
-        // success still knows it, so backfill and mark it known.
-        cm.id_known = id_known || {
-            cm.id = comment_id;
-            true
-        };
-        Ok(cm)
+        self.write_comment(
+            &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
+            body,
+            CommentWrite::Edit(comment_id),
+        )
+        .await
     }
 
     /// `DELETE /repos/{o}/{r}/pulls/comments/{comment_id}`.
@@ -263,6 +270,9 @@ impl AtomgitClient {
         repo: &str,
         comment_id: u64,
     ) -> Result<(), String> {
+        if comment_id == 0 {
+            return Err("comment_id must be positive".into());
+        }
         self.delete(&format!(
             "/repos/{owner}/{repo}/pulls/comments/{comment_id}"
         ))
@@ -278,16 +288,33 @@ impl AtomgitClient {
         parent_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        let (mut cm, id_known) = self
-            .post_json_empty_ok::<Comment, _>(
-                &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{parent_id}/comments"),
-                &json!({ "body": body }),
-            )
-            .await?;
-        // A reply's new comment id only comes from the server; an empty-body
-        // success carries none, so leave it unknown rather than faking `id = 0`.
-        cm.id_known = id_known;
-        Ok(cm)
+        self.pr_discussion_reply(owner, repo, number, &parent_id.to_string(), body)
+            .await
+    }
+
+    /// The platform supplies an opaque discussion ID in the PR comments list.
+    pub(crate) async fn pr_discussion_reply(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        discussion_id: &str,
+        body: &str,
+    ) -> Result<Comment, String> {
+        if discussion_id.is_empty()
+            || discussion_id == "0"
+            || !discussion_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err("Invalid discussion_id. Use the discussion_id from comment_view.".into());
+        }
+        self.write_comment(
+            &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{discussion_id}/comments"),
+            body,
+            CommentWrite::Reply(discussion_id),
+        )
+        .await
     }
 
     /// `POST /repos/{o}/{r}/pulls/{number}/issues` with a JSON array of issue numbers.

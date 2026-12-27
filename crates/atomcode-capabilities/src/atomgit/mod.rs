@@ -1,13 +1,12 @@
 //! AtomGit REST tools (L1): an async `AtomgitClient` + serde models backing the
-//! `atomgit_repo` / `atomgit_pr` / `atomgit_issue` agent tools.
+//! `atomgit_repo` / `atomgit_pr` / `atomgit_issue` / `atomgit_api` agent tools.
 //!
 //! # Layering & auth
 //!
-//! This is an L1 capability — it depends ONLY on the kernel and cannot reach
-//! `atomcode-core::auth` (L2, compile-enforced). The OAuth token is therefore
-//! **injected** via [`TokenProvider`], which the embedder implements over its own
-//! auth (e.g. `core::auth::get_valid_token`). The token is fetched fresh per request,
-//! so a provider that auto-refreshes keeps long sessions working.
+//! The host injects a [`TokenProvider`]. [`LiveTokenProvider`] uses
+//! `atomcode_auth` to read or refresh the token for each logical request.
+//! [`StaticTokenProvider`] allows the host to prefetch a token off the async
+//! runtime. Credentials stay out of tool arguments.
 //!
 //! # API contract
 //!
@@ -17,6 +16,7 @@
 //! via [`AtomgitConfig::user_agent`].
 
 pub mod client;
+pub(crate) mod comments;
 pub mod issue;
 pub mod models;
 pub mod pr;
@@ -31,8 +31,7 @@ use std::sync::Arc;
 /// AtomGit's production API base. The embedder may override via [`AtomgitConfig`].
 pub const DEFAULT_BASE_URL: &str = "https://api.atomgit.com/api/v5";
 
-/// Supplies a currently-valid OAuth bearer token. Implemented by the embedder (L2),
-/// where the real auth store lives. Kept dyn-compatible (object-safe) so the client
+/// Supplies a currently valid OAuth bearer token. Kept dyn-compatible so the client
 /// can hold `Arc<dyn TokenProvider>`.
 pub trait TokenProvider: Send + Sync {
     /// Return a valid bearer token, refreshing if needed. `Err` is a user-facing

@@ -1,10 +1,10 @@
-//! Issue endpoints (capabilities-local; intentionally separate from
-//! `core::atomgit`, which L1 cannot reach — see spec §7). Paths/bodies mirror
-//! `ag-cli` (pkg/cmd/issue). Comment edit/delete use `/issues/comments/{id}`.
+//! AtomGit Issue endpoints. Paths and request bodies mirror `ag-cli`
+//! (pkg/cmd/issue). Comment edit/delete use `/issues/comments/{id}`.
 
 use serde_json::json;
 
 use super::client::AtomgitClient;
+use super::comments::{CommentQuery, CommentWrite};
 use super::models::{Comment, Issue};
 
 impl AtomgitClient {
@@ -100,16 +100,12 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        let (mut cm, id_known) = self
-            .post_json_empty_ok::<Comment, _>(
-                &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-                &json!({ "body": body }),
-            )
-            .await?;
-        // An empty-body success carries no server id; create has no caller-side id
-        // to backfill, so leave it unknown rather than faking `id = 0`.
-        cm.id_known = id_known;
-        Ok(cm)
+        self.write_comment(
+            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+            body,
+            CommentWrite::Create,
+        )
+        .await
     }
 
     /// `GET /repos/{o}/{r}/issues/{number}/comments`.
@@ -119,9 +115,20 @@ impl AtomgitClient {
         repo: &str,
         number: u64,
     ) -> Result<Vec<Comment>, String> {
+        self.issue_comment_page(owner, repo, number, &CommentQuery::default())
+            .await
+    }
+
+    pub(crate) async fn issue_comment_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        query: &CommentQuery,
+    ) -> Result<Vec<Comment>, String> {
         self.get_json(
             &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-            &[],
+            &query.params("order")?,
         )
         .await
     }
@@ -134,19 +141,12 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        let (mut cm, id_known) = self
-            .patch_json_empty_ok::<Comment, _>(
-                &format!("/repos/{owner}/{repo}/issues/comments/{comment_id}"),
-                &json!({ "body": body }),
-            )
-            .await?;
-        // Editing an existing comment: the id is the one we sent. An empty-body
-        // success still knows it, so backfill and mark it known.
-        cm.id_known = id_known || {
-            cm.id = comment_id;
-            true
-        };
-        Ok(cm)
+        self.write_comment(
+            &format!("/repos/{owner}/{repo}/issues/comments/{comment_id}"),
+            body,
+            CommentWrite::Edit(comment_id),
+        )
+        .await
     }
 
     /// `DELETE /repos/{o}/{r}/issues/comments/{comment_id}`.
@@ -156,6 +156,9 @@ impl AtomgitClient {
         repo: &str,
         comment_id: u64,
     ) -> Result<(), String> {
+        if comment_id == 0 {
+            return Err("comment_id must be positive".into());
+        }
         self.delete(&format!(
             "/repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))
