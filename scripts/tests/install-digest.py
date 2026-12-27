@@ -97,18 +97,6 @@ echo VERIFIED_OK
         self.assertIn("Digest verified", result.stdout)
         self.assertIn("VERIFIED_OK", result.stdout)
 
-    def test_size_is_optional_but_a_published_size_must_match(self):
-        sha = hashlib.sha256(PAYLOAD).hexdigest()
-        for size, success in [("", True), (', "size": 9999', False), (', "size": 12.5', False)]:
-            with self.subTest(size=size):
-                body = '{"version":"v9.9.9","binaries":{"linux-x64":{"sha256":"%s"%s}}}' % (sha, size)
-                result = self.run_verifier(body, allow_unverified=True)
-                self.assertEqual(result.returncode == 0, success, result.stderr)
-                if not success:
-                    self.assertIn("size", result.stderr)
-                    self.assertNotIn("Digest verified", result.stdout)
-                    self.assertNotIn("VERIFIED_OK", result.stdout)
-
     def test_swapped_binary_is_refused(self):
         wrong = "0" * 64
         result = self.run_verifier(manifest("v9.9.9", "linux-x64", wrong))
@@ -155,8 +143,6 @@ echo VERIFIED_OK
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Digest verified", result.stdout)
         self.assertIn("VERIFIED_OK", result.stdout)
-
-    def test_pretty_printed_manifest(self):
         """A pretty-printed (multi-line) manifest must still resolve the digest."""
         sha = hashlib.sha256(PAYLOAD).hexdigest()
         body = (

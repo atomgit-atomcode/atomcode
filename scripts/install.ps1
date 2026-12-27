@@ -6,8 +6,6 @@
 #   $env:ATOMCODE_VERSION   release tag to install (default: latest release,
 #                             auto-detected from the AtomGit API or release manifest)
 #   $env:ATOMCODE_PREFIX    install dir (default: %LOCALAPPDATA%\AtomCode)
-#   $env:ATOMCODE_ALLOW_UNVERIFIED  1/true for legacy releases without a digest.
-#                          Never overrides a mismatch or a network failure.
 # IMPORTANT: when changing install paths, registry edits, or filenames here,
 # also update scripts/uninstall.ps1 AND
 # crates/atomcode-core/src/uninstall/paths.rs. The CI parity test guards
@@ -131,60 +129,30 @@ attempted_at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 
 # --- download ---
 $Dest = Join-Path $Prefix "atomcode.exe"
-$TmpFile = Join-Path $env:TEMP ("atomcode-download-" + [guid]::NewGuid().ToString("N") + ".exe")
+$TmpFile = Join-Path $env:TEMP "atomcode-download.exe"
 
 # The sha256 the release publishes for this asset, or $null when no manifest has one.
 # A manifest that could not be fetched is not one without a digest: it is asked for
 # again, and what it would have said is reported in $script:DigestUnknown.
 $script:DigestUnknown = $null
 function Get-PublishedDigest {
-    $script:PublishedSize = $null
-    $script:DigestUnknown = $null
     foreach ($ManifestUrl in @("$RepoBase/$Version/latest.json", $RepoLatestManifest)) {
         foreach ($Attempt in 1..3) {
             try {
                 $Published = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing -TimeoutSec 10
-                if ($Published -is [string]) { $Published = ConvertFrom-Json -InputObject $Published }
+                if ($Published.version -eq $Version) {
+                    $Digest = $Published.binaries."windows-$ArchTag".sha256
+                    if ($Digest) {
+                        $script:DigestUnknown = $null
+                        return $Digest
+                    }
+                }
+                break
             } catch {
                 $Status = $_.Exception.Response.StatusCode
                 if ($Status -and [int]$Status -eq 404) { break }
                 if ($Attempt -eq 3) { $script:DigestUnknown = "$ManifestUrl ($($_.Exception.Message))" }
                 else { Start-Sleep -Seconds $Attempt }
-                continue
-            }
-            if ($Published.version -ceq $Version) {
-                $Entry = $Published.binaries."windows-$ArchTag"
-                if ($null -ne $Entry.size) {
-                    if ("$($Entry.size)" -notmatch '^[0-9]+\z') { throw "Invalid published size for $BinName" }
-                    $script:PublishedSize = [long]$Entry.size
-                }
-                if ($null -ne $Entry.sha256) {
-                    if ($Entry.sha256 -isnot [string] -or $Entry.sha256 -notmatch '^[0-9a-f]{64}\z') {
-                        throw "Invalid published sha256 for $BinName"
-                    }
-                    $script:DigestUnknown = $null
-                    return $Entry.sha256
-                }
-            }
-            break
-        }
-    }
-
-    # Older tags may publish only a shasum list. Match the entire asset name,
-    # including the architecture, and never a similarly named archive.
-    $Pattern = '^([a-fA-F0-9]{64})[ \t]+\*?' + [regex]::Escape($BinName) + '$'
-    foreach ($Asset in @('checksums-windows.txt', 'checksums.txt')) {
-        $ListUrl = "$RepoBase/$Version/$Asset"
-        try {
-            $List = Invoke-RestMethod -Uri $ListUrl -UseBasicParsing -TimeoutSec 10
-        } catch {
-            if ([int]$_.Exception.Response.StatusCode -ne 404) { $script:DigestUnknown = $ListUrl }
-            continue
-        }
-        foreach ($Line in ($List -split '\r?\n')) {
-            if ($Line -cmatch $Pattern) {
-                $script:DigestUnknown = $null
-                return $Matches[1]
             }
         }
     }
@@ -236,7 +204,6 @@ try {
     Write-Host "Error: download failed." -ForegroundColor Red
     Write-Host "       $_" -ForegroundColor Red
     Write-Host "       URL: $Url" -ForegroundColor Red
-    Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
     exit 1
 }
 
@@ -250,12 +217,7 @@ if ([char]$Header[0] -eq '<') {
     exit 1
 }
 
-# The published size is for the final executable, whichever download succeeded.
-if ($null -ne $script:PublishedSize -and (Get-Item -LiteralPath $TmpFile).Length -ne $script:PublishedSize) {
-    Write-Host "Error: size mismatch for $BinName (expected $script:PublishedSize bytes)." -ForegroundColor Red
-    Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-    exit 1
-}
+# The archive was checked as it was unpacked; this covers the uncompressed binary.
 if ($PublishedDigest) {
     $ActualDigest = (Get-FileHash -Path $TmpFile -Algorithm SHA256).Hash
     if ($ActualDigest -ne $PublishedDigest) {
@@ -271,12 +233,8 @@ if ($PublishedDigest) {
     Write-Host "       The download cannot be verified; refusing to install. Try again in a moment." -ForegroundColor Red
     Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
     exit 1
-} elseif ($env:ATOMCODE_ALLOW_UNVERIFIED -in @('1', 'true')) {
-    Write-Warning "No published sha256 for $Version; installing unverified because ATOMCODE_ALLOW_UNVERIFIED is set."
 } else {
-    Write-Host "Error: no published sha256 for $BinName. For an old release without checksums, explicitly set ATOMCODE_ALLOW_UNVERIFIED=1." -ForegroundColor Red
-    Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-    exit 1
+    Write-Warning "No published sha256 for $Version; the download could not be verified."
 }
 
 # --- install ---

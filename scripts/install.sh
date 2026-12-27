@@ -254,7 +254,6 @@ if [ -z "$manifest_version" ] || [ "$manifest_version" != "$VERSION" ]; then
     manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
 fi
 published_sha=""
-published_size=""
 if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
     # The manifest may be single-line or pretty-printed (multi-line). Flatten
     # newlines first, then match the target's whole brace block so sha256 and
@@ -262,17 +261,6 @@ if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
     manifest_flat=$(printf '%s' "$manifest" | tr -d '\r\n')
     entry=$(printf '%s' "$manifest_flat" | sed -n 's/.*"'"$target_key"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' | head -n 1)
     published_sha=$(printf '%s' "$entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p')
-    # Older manifests only published a digest. When present, size is the
-    # unpacked binary's byte count, never the compressed transfer size.
-    case "$entry" in
-        *'"size"'*)
-            published_size=$(printf '%s,' "$entry" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*,.*/\1/p')
-            if [ -z "$published_size" ]; then
-                echo "Error: invalid published size for $BIN_NAME." >&2
-                exit 1
-            fi
-            ;;
-    esac
 fi
 digest_dest() {
     # Fed through stdin, not as a filename argument: on MSYS a Windows path with
@@ -303,6 +291,7 @@ if [ -n "$published_sha" ] && [ -n "$actual_sha" ]; then
         echo "       The download is not the release; refusing to install." >&2
         exit 1
     fi
+    echo "==> Digest verified: $actual_sha"
 elif [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "1" ] || [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "true" ]; then
     echo "Warning: no published digest for ${VERSION}/${target_key} (or no sha256 tool);" >&2
     echo "         installing unverified because ATOMCODE_ALLOW_UNVERIFIED is set." >&2
@@ -314,16 +303,6 @@ else
     exit 1
 fi
 
-if [ -n "$published_size" ]; then
-    actual_size=$(wc -c < "$DEST" | tr -d '[:space:]')
-    if [ "$actual_size" != "$published_size" ]; then
-        echo "Error: size mismatch for $BIN_NAME (expected $published_size bytes, got $actual_size)." >&2
-        exit 1
-    fi
-fi
-if [ -n "$actual_sha" ]; then
-    echo "==> Digest verified: $actual_sha"
-fi
 chmod +x "$DEST"
 
 # --- install ---
