@@ -653,19 +653,21 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
                 .into(),
         );
     }
-    // A batch/bash polyglot is a checked bash script, not a cmd /C command.
+    // A batch/bash polyglot is a checked bash script, not a cmd /C command. Its first
+    // line hides the bash half from cmd: a heredoc over the batch half, or `:;` lines,
+    // which cmd reads as labels.
     if interpreter.is_none()
         && script
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
     {
         use std::io::Read;
-        let marker = b": << 'CMDBLOCK'";
-        let mut prefix = vec![0; marker.len()];
+        let markers: [&[u8]; 2] = [b": << 'CMDBLOCK'", b":;"];
+        let mut head = Vec::new();
         if std::fs::File::open(&script)
-            .and_then(|mut file| file.read_exact(&mut prefix))
+            .and_then(|file| file.take(64).read_to_end(&mut head))
             .is_ok()
-            && prefix == marker
+            && markers.iter().any(|marker| head.starts_with(marker))
         {
             interpreter = Some("bash".into());
         }
@@ -2436,10 +2438,50 @@ mod tests {
             .to_string_lossy()
             .contains("bash"));
         assert_eq!(command.as_std().get_args().last().unwrap(), "session-start");
-        std::fs::write(root.path().join("ordinary.cmd"), "@echo off\necho no").unwrap();
-        assert!(plugin_hook_command(&plugin_config(root.path(), "ordinary.cmd")).is_err());
+        for ordinary in [
+            "@echo off\necho no",
+            ":start\r\necho no",
+            ":: comment\necho no",
+            ":",
+            "",
+        ] {
+            std::fs::write(root.path().join("ordinary.cmd"), ordinary).unwrap();
+            assert!(
+                plugin_hook_command(&plugin_config(root.path(), "ordinary.cmd")).is_err(),
+                "{ordinary:?}"
+            );
+        }
         let escape = hook.command.replace("run-hook.cmd", "../run-hook.cmd");
         assert!(plugin_hook_command(&plugin_config(root.path(), &escape)).is_err());
+    }
+
+    /// Superpowers 7.1.0 dropped the heredoc from its wrapper: the bash half is now
+    /// lines that start with `:;`, a no-op to bash and a label to cmd.
+    #[test]
+    fn a_label_prefixed_polyglot_batch_file_runs_its_bash_half() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("run-hook.cmd"),
+            ":; [ $# -ge 1 ] || exit 0\n\
+             :; exec bash \"${0%[/\\\\]*}/$1\"\n\
+             @echo off\n\
+             exit /b 1\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("session-start"), "printf started").unwrap();
+        let hook = plugin_config(
+            root.path(),
+            "\"${CLAUDE_PLUGIN_ROOT}/run-hook.cmd\" session-start",
+        );
+        let mut command = plugin_hook_command(&hook).unwrap();
+        assert!(command
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .contains("bash"));
+        assert_eq!(command.as_std().get_args().last().unwrap(), "session-start");
+        #[cfg(unix)]
+        assert_eq!(command.as_std_mut().output().unwrap().stdout, b"started");
     }
 
     #[test]
