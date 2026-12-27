@@ -406,12 +406,17 @@ impl Tool for SearchReplaceTool {
         // The standalone kernel may drop execute on cancellation. Once a write
         // starts, keep polling it and its compensation to completion.
         let report = match tokio::spawn(async move {
-            commit_edits(world.as_ref(), &modified, &cancel).await?;
-            Ok::<_, String>(modified)
+            let targets = commit_edits(world.as_ref(), &modified, &cancel).await?;
+            Ok::<_, String>((modified, targets))
         })
         .await
         {
-            Ok(Ok(edits)) => {
+            Ok(Ok((edits, targets))) => {
+                // Here and not where they are written: that is another task, which
+                // does not know whose call this is.
+                for (edit, target) in edits.iter().zip(&targets) {
+                    super::git_index::note_write(target, edit.after.as_bytes());
+                }
                 // Show at most 8 diffs, and stop judging after 32 files so a
                 // tree of mostly sensitive matches costs no more than that.
                 let sensitive = super::SensitivePaths::of(&self.dirs);
@@ -480,11 +485,12 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<(), String> {
     Ok(())
 }
 
+/// The file each edit was written to, links resolved.
 async fn commit_edits(
     world: &dyn FileSystem,
     edits: &[PlannedEdit],
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     // Verify every original before the first write and remember the world path
     // so a retargeted path cannot be used for compensation.
     let mut targets = Vec::with_capacity(edits.len());
@@ -555,7 +561,7 @@ async fn commit_edits(
             ));
         }
     }
-    Ok(())
+    Ok(targets)
 }
 
 async fn verify_target(world: &dyn FileSystem, path: &Path, target: &Path) -> Result<(), String> {

@@ -508,6 +508,40 @@ async fn result_wrappers_are_bound_to_the_running_dispatch() {
     }
 }
 
+/// Works around the rest of the chain and leaves its result alone.
+struct Beside;
+
+#[async_trait]
+impl Waterfall<Scoped> for Beside {
+    fn keeps_result(&self) -> bool {
+        true
+    }
+    async fn handle(&self, args: &mut Request, next: Next<'_, Scoped>) -> String {
+        args.tags.push("before".into());
+        next.run(args).await
+    }
+}
+
+#[tokio::test]
+async fn a_listener_that_keeps_the_result_is_not_a_result_wrapper() {
+    let app = scoped_app().await;
+    let ctx = app.context();
+    let _beside = ctx.on_waterfall::<Scoped>(Arc::new(Beside), false);
+    for (outer, expected) in [(false, "output"), (true, "policy(output)")] {
+        // It must not hide a wrapper further out either.
+        let _policy = outer.then(|| ctx.on_waterfall::<Scoped>(Arc::new(Tag("policy")), true));
+        let mut req = request();
+        let result = ctx
+            .waterfall_with_result_wrappers::<Scoped, _>(&mut req, |args, wraps| {
+                assert_eq!(wraps, outer);
+                assert_eq!(args.tags, ["before"]);
+                Box::pin(async { "output".into() })
+            })
+            .await;
+        assert_eq!(result, expected);
+    }
+}
+
 async fn dispatch(ctx: &Context) -> String {
     let mut req = request();
     ctx.waterfall::<Scoped, _>(&mut req, |_| Box::pin(async { "core".to_string() }))

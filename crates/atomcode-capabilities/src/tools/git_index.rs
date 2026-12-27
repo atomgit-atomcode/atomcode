@@ -2,7 +2,7 @@
 //! This is an accident-prevention guard for literal shell invocations, not an
 //! OS sandbox for arbitrary programs, aliases, or dynamically generated scripts.
 use super::bash::{bash_invocations, parse_bash};
-use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
+use crate::world::{Chunk, FileSystem, FsErrorKind, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 /// Volatile per-agent evidence, never a claim of authorship. Record the exact
 /// encoded bytes at a successful write, without a racy read-back or a copy of
-/// the source text in the session. The host scopes this to native file tools.
+/// the source text in the session. The host scopes this to native file tools
+/// ([`track`](Self::track)) and to the calls that run other programs
+/// ([`follow`](Self::follow)).
 #[derive(Clone, Default)]
 pub struct WrittenFiles(Arc<Mutex<HashMap<PathBuf, [u8; 32]>>>);
 
@@ -23,6 +25,53 @@ impl WrittenFiles {
         WRITTEN_FILES.scope(self.clone(), work).await
     }
 
+    /// Run `work`, a program this agent started (a command, a delegated agent), and
+    /// keep up with what it does to the files written so far: a formatter, `git
+    /// checkout` or `sed -i` leaves the agent's own content behind, not somebody
+    /// else's. A file that no longer held what was written when `work` began stays
+    /// as recorded, so an edit from outside is still reported.
+    pub async fn follow<T>(
+        &self,
+        world: &dyn FileSystem,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut ours = Vec::new();
+        for (path, expected) in self.files() {
+            if matches!(world.read_bytes(&path).await, Ok(bytes) if digest(&bytes) == expected) {
+                ours.push(path);
+            }
+        }
+        let done = work.await;
+        for path in ours {
+            match world.read_bytes(&path).await {
+                Ok(bytes) => self.record(path, &bytes),
+                Err(e) if e.kind == FsErrorKind::NotFound => self.forget(&path),
+                Err(_) => {}
+            }
+        }
+        done
+    }
+
+    pub(super) fn files(&self) -> Vec<(PathBuf, [u8; 32])> {
+        let files = self.0.lock().expect("write evidence poisoned");
+        files
+            .iter()
+            .map(|(path, seen)| (path.clone(), *seen))
+            .collect()
+    }
+
+    fn record(&self, path: PathBuf, bytes: &[u8]) {
+        let digest = digest(bytes);
+        self.0
+            .lock()
+            .expect("write evidence poisoned")
+            .insert(path, digest);
+    }
+
+    fn forget(&self, path: &Path) {
+        self.0.lock().expect("write evidence poisoned").remove(path);
+    }
+
     fn digest(&self, path: &Path) -> Option<[u8; 32]> {
         self.0
             .lock()
@@ -33,14 +82,18 @@ impl WrittenFiles {
 }
 
 pub(super) fn note_write(path: &Path, bytes: &[u8]) {
-    let _ = WRITTEN_FILES.try_with(|files| {
-        let digest = Sha256::digest(bytes).into();
-        files
-            .0
-            .lock()
-            .expect("write evidence poisoned")
-            .insert(crate::pathnorm::strip_verbatim_path(path), digest);
-    });
+    let _ = WRITTEN_FILES
+        .try_with(|files| files.record(crate::pathnorm::strip_verbatim_path(path), bytes));
+}
+
+/// Content without its line endings: Git stores LF for a CRLF file under `autocrlf`
+/// (what Git for Windows sets) or a `text` attribute, and that is the same content.
+pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for part in bytes.split(|byte| *byte == b'\r') {
+        hash.update(part);
+    }
+    hash.finalize().into()
 }
 
 /// A classification failure contains no arguments, paths or shell text.
@@ -988,9 +1041,7 @@ pub async fn inspect_with_writes(
             continue;
         }
         match probe(shell, plan, cwd, &args(&["cat-file", "blob", oid]), false).await {
-            Ok(bytes) if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected => {
-                different.push(preview_path(path))
-            }
+            Ok(bytes) if digest(&bytes) != expected => different.push(preview_path(path)),
             Ok(_) => {}
             Err(_) => unchecked += 1,
         }
@@ -1030,7 +1081,7 @@ pub async fn inspect_with_writes(
         let names = different[..different.len().min(10)].join(", ");
         warning = format!(
             "Staged content differs from this session's last write in {} file(s): {names}. \
-             Check git diff --cached for concurrent edits, formatting or partial staging before committing. ",
+             Check git diff --cached for concurrent edits or partial staging before committing. ",
             different.len()
         );
     }
