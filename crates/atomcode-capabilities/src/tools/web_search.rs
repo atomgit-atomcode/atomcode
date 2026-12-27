@@ -69,14 +69,20 @@ impl SearchProvider {
 /// many blocks to send, so `max_results: 1` still came back with several. Cap the
 /// returned blocks locally so the parameter means the same thing on both backends
 /// (the DuckDuckGo path already truncates while parsing).
+///
+/// A result starts after a `---` line with its `Title:`. The text of a page has rules of
+/// its own, and to take each for the start of another result dropped most of the list.
 fn cap_exa_results(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
+    let titled = text.lines().any(|line| line.starts_with("Title: "));
     let mut blocks: Vec<String> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        if line.trim() == "---" {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let next = || lines.clone().find(|line| !line.trim().is_empty());
+        if line.trim() == "---" && (!titled || next().is_some_and(|l| l.starts_with("Title: "))) {
             blocks.push(current.join("\n"));
             current.clear();
         } else {
@@ -89,8 +95,8 @@ fn cap_exa_results(text: &str, max: usize) -> String {
     if blocks.len() <= max {
         return text.to_string();
     }
-    blocks.truncate(max);
-    blocks.join("\n\n---\n\n").trim_end().to_string()
+    let kept: Vec<&str> = blocks[..max].iter().map(|block| block.trim()).collect();
+    kept.join("\n\n---\n\n")
 }
 
 /// Search credentials and health are shared by clones of this mounted tool.
@@ -237,6 +243,10 @@ impl Tool for WebSearchTool {
             "required": ["query"]
         })
     }
+    /// Several searches run at once; see `web_fetch` for why this is not `read_only_hint`.
+    fn parallel_safe(&self, _args: &str) -> bool {
+        true
+    }
     // read-only search → Safe.
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let a: Args = match serde_json::from_str(args) {
@@ -328,6 +338,18 @@ impl WebSearchTool {
             Err(e) => return fail(format!("web_search: failed to read response: {e}")),
         };
         let results = parse_ddg_results(&html, max);
+        if results.is_empty() && html.contains("anomaly-modal") {
+            // Not an answer to the query, and not to be read as one.
+            return fail(
+                "web_search: DuckDuckGo asked for a check that the visitor is human instead of \
+                 answering. This says nothing about whether there are results.",
+            );
+        }
+        if results.is_empty() && html.contains("no-results__message") {
+            return ok(format!(
+                "No results for \"{query}\" on DuckDuckGo. Try fewer or other words."
+            ));
+        }
         if results.is_empty() {
             return fail(format!(
                 "web_search: no results for '{query}' ({} bytes received)",
@@ -487,25 +509,20 @@ fn extract_ddg_url(raw: &str) -> String {
 }
 
 fn url_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' => {
-                let hex: String = chars.by_ref().take(2).collect();
-                match u8::from_str_radix(&hex, 16) {
-                    Ok(byte) => out.push(byte as char),
-                    Err(_) => {
-                        out.push('%');
-                        out.push_str(&hex);
-                    }
-                }
-            }
-            '+' => out.push(' '),
-            _ => out.push(c),
-        }
+    // Bytes first: one character of a path that is not English is several of them.
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let hex = |at: usize| (*after.get(at)? as char).to_digit(16);
+        let (decoded, left) = match (byte, hex(0), hex(1)) {
+            (b'%', Some(high), Some(low)) => ((high * 16 + low) as u8, &after[2..]),
+            (b'+', ..) => (b' ', after),
+            _ => (byte, after),
+        };
+        out.push(decoded);
+        rest = left;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn strip_html_tags(s: &str) -> String {
@@ -746,5 +763,23 @@ mod tests {
             "auto flips offline after a web_search transport failure"
         );
         reset_offline_verdict_for_test();
+    }
+
+    #[test]
+    fn a_rule_in_the_text_of_a_page_does_not_end_the_result() {
+        let result = |n: usize| format!("Title: T{n}\nURL: https://x/{n}\none\n\n---\n\ntwo {n}");
+        let all = (1..=5).map(result).collect::<Vec<_>>();
+        let text = all.join("\n\n---\n\n");
+        assert_eq!(cap_exa_results(&text, 5), text);
+        assert_eq!(cap_exa_results(&text, 2), all[..2].join("\n\n---\n\n"));
+    }
+
+    #[test]
+    fn an_encoded_address_is_decoded_as_text() {
+        assert_eq!(
+            url_decode("https%3A%2F%2Fx%2F%E4%BD%A0%E5%A5%BD"),
+            "https://x/你好"
+        );
+        assert_eq!(url_decode("a+b%2Bc%zz%4"), "a b+c%zz%4");
     }
 }

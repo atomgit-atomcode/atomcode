@@ -338,6 +338,17 @@ impl RecallTool {
     }
 
     fn run(&self, args: RecallArgs, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+        // Left out, the filter would be too, and the answer look like one to the question.
+        for (name, bound) in [("after", &args.after), ("before", &args.before)] {
+            if let Some(bound) = bound.as_deref().filter(|bound| !bound.trim().is_empty()) {
+                if parse_date_bound(bound).is_none() {
+                    return Err(format!(
+                        "cannot read `{name}` = {bound:?} as a time. Use YYYY-MM-DD or \
+                         YYYY-MM-DDTHH:MM (local time)."
+                    ));
+                }
+            }
+        }
         if (args.current_session || args.read_turn.is_some()) && args.session.is_some() {
             return Err(
                 "Current-session recall uses the active session; omit the session filter.".into(),
@@ -358,7 +369,10 @@ impl RecallTool {
                 .order
                 .as_deref()
                 .is_some_and(|order| order.trim().eq_ignore_ascii_case("oldest")),
-            limit: args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_SEARCH_RESULTS),
+            limit: args
+                .limit
+                .unwrap_or(DEFAULT_LIMIT)
+                .clamp(1, MAX_SEARCH_RESULTS),
         };
         if args.current_session {
             return Ok(self.search_records(self.current_records()?, &request));
@@ -455,7 +469,7 @@ impl Tool for RecallTool {
         };
         let (content, is_error) = match result {
             Ok(content) => (content, false),
-            Err(error) => (format!("failed to read session transcripts: {error}"), true),
+            Err(error) => (format!("recall: {error}"), true),
         };
         ToolResult {
             call_id: String::new(),
@@ -804,15 +818,25 @@ fn transcript_record(path: &Path, line: &[u8]) -> SessionResult<TurnRecord> {
     })
 }
 
-/// Parse a bound as RFC-3339 datetime first, else `YYYY-MM-DD` at LOCAL midnight; return
-/// UTC epoch milliseconds.
+/// Parse a bound as RFC-3339 datetime first, else as one without an offset, which is LOCAL
+/// time, or `YYYY-MM-DD` at LOCAL midnight; return UTC epoch milliseconds.
 fn parse_date_bound(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.timestamp_millis());
     }
-    let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
-    let naive = date.and_hms_opt(0, 0, 0)?;
+    let naive = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ]
+    .iter()
+    .find_map(|format| chrono::NaiveDateTime::parse_from_str(s, format).ok())
+    .or_else(|| {
+        let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+        date.and_hms_opt(0, 0, 0)
+    })?;
     // `earliest()` (not `single()`) so an AMBIGUOUS local midnight (a fall-back DST
     // overlap) still resolves instead of silently dropping the whole time filter; for a
     // non-existent local midnight (a spring-forward gap) fall back to interpreting the
@@ -1742,5 +1766,34 @@ mod tests {
         assert!(found.contains("Recalled 8 "), "{found}");
         let ranked = index.0.load(std::sync::atomic::Ordering::SeqCst);
         assert!(ranked <= 25, "ranked {ranked} times");
+    }
+
+    #[test]
+    fn a_time_without_an_offset_is_local_and_one_that_cannot_be_read_is_refused() {
+        let midnight = parse_date_bound("2026-12-27").unwrap();
+        for ten in [
+            "2026-12-27T10:00",
+            "2026-12-27 10:00",
+            "2026-12-27T10:00:00",
+            "2026-12-27 10:00:00.000",
+        ] {
+            assert_eq!(
+                parse_date_bound(ten),
+                Some(midnight + 10 * 3_600_000),
+                "{ten}"
+            );
+        }
+        let d = tempfile::tempdir().unwrap();
+        write_jsonl(d.path(), "s.jsonl", &[rec("s", 1, "hello", "world")]);
+        let run = |args: serde_json::Value| {
+            RecallTool::new(d.path()).run(serde_json::from_value(args).unwrap(), &|| false)
+        };
+        let refused = run(serde_json::json!({"after": "yesterday"})).unwrap_err();
+        assert!(refused.contains("cannot read `after`"), "{refused}");
+        let later = run(serde_json::json!({"after": "2026-12-27T10:00"})).unwrap();
+        assert!(later.contains("No matching turns"), "{later}");
+        assert!(run(serde_json::json!({"limit": 0}))
+            .unwrap()
+            .contains("Recalled 1"));
     }
 }
