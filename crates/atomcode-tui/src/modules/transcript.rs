@@ -15,8 +15,8 @@ use atomcode_harness::session::{InjectionOrigin, SessionEvent};
 
 use crate::block::{BlockId, Coord, StreamWriter};
 use crate::content::{
-    ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock, Outcome,
-    SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
+    polled_job, ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock,
+    Outcome, SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
 };
 use crate::module::Producer;
 mod sources;
@@ -42,6 +42,13 @@ struct Open {
     thought: Option<Streaming>,
     /// Tool calls waiting for their result, by `call_id`.
     calls: HashMap<String, (BlockId, ToolCallBlock)>,
+    /// When the redraw beat first saw each of them still waiting. The screen's
+    /// clock, not the log's: the two may be on different machines.
+    waiting: HashMap<String, crate::moment::Timestamp>,
+    /// Background commands this turn started, by job id. The row that started
+    /// one stays open until the command ends, so a later look at it lands there
+    /// instead of on a row of its own.
+    jobs: HashMap<String, (BlockId, ToolCallBlock)>,
     /// The question on the screen waiting for an answer, with the question
     /// itself: the answer says `allow`, and only the question can say what was
     /// being allowed. One at a time — a person answers one thing at a time.
@@ -82,7 +89,31 @@ struct Open {
     ahead: Option<atomcode_harness::session::SeqNo>,
 }
 
+/// How long a step runs before its row says what it is running.
+const SLOW_AFTER_MS: u64 = 1_000;
+
 impl Open {
+    /// Put what a `bash_poll` found on the row that started the job. `false`
+    /// when it has to speak for itself.
+    fn hear_from_job(&mut self, poll: &ToolCallBlock, out: &mut StreamWriter<'_>) -> bool {
+        let Some(job) = polled_job(&poll.name, &poll.args) else {
+            return false;
+        };
+        let Some((id, block)) = self.jobs.get_mut(&job) else {
+            return false;
+        };
+        if !block.hear_from_job(poll) {
+            return false;
+        }
+        let id = *id;
+        out.amend(id, Arc::new(block.clone()));
+        if !block.is_running() {
+            out.settle(id);
+            self.jobs.remove(&job);
+        }
+        true
+    }
+
     fn note_reply(&mut self, text: &str) {
         if !text.trim().is_empty() {
             self.sources.note_reply(text);
@@ -307,6 +338,33 @@ impl Producer for Transcript {
         }
         block.progress = Some(message.to_owned());
         out.amend(*id, Arc::new(block.with(Outcome::Pending)))
+    }
+
+    fn slow_calls(&self, now: crate::moment::Timestamp) -> Vec<String> {
+        let mut open = self.open.lock().expect("transcript poisoned");
+        let Open { calls, waiting, .. } = &mut *open;
+        waiting.retain(|id, _| calls.contains_key(id));
+        calls
+            .iter()
+            .filter(|(_, (_, block))| matches!(block.outcome, Outcome::Pending) && !block.slow)
+            .filter(|(id, _)| {
+                let since = *waiting.entry((*id).clone()).or_insert(now);
+                now.as_millis().saturating_sub(since.as_millis()) >= SLOW_AFTER_MS
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn show_slow(&self, call_id: &str, out: &mut StreamWriter<'_>) -> bool {
+        let mut open = self.open.lock().expect("transcript poisoned");
+        let Some((id, block)) = open.calls.get_mut(call_id) else {
+            return false;
+        };
+        if block.slow || !matches!(block.outcome, Outcome::Pending) {
+            return false;
+        }
+        block.slow = true;
+        out.amend(*id, Arc::new(block.clone()))
     }
 
     fn reset(&self) {
@@ -597,6 +655,8 @@ impl Producer for Transcript {
                     if let Some(dir) = out.dir() {
                         block = block.ran_in(dir);
                     }
+                    block.told = polled_job(&call.name, &call.arguments)
+                        .is_some_and(|job| open.jobs.contains_key(&job));
                     let id = out.open(at, Arc::new(block.with(Outcome::Pending)));
                     open.calls.insert(call.id.clone(), (id, block));
                 }
@@ -670,8 +730,19 @@ impl Producer for Transcript {
                 };
                 match open.calls.remove(call_id) {
                     Some((id, block)) => {
-                        out.amend(id, Arc::new(block.with(outcome)));
-                        out.settle(id);
+                        let mut block = block.with(outcome);
+                        if block.told {
+                            block.told = open.hear_from_job(&block, out);
+                        }
+                        out.amend(id, Arc::new(block.clone()));
+                        match atomcode_capabilities::tools::bash::started_job(content) {
+                            Some(job) if block.is_running() => {
+                                open.jobs.insert(job.to_owned(), (id, block));
+                            }
+                            _ => {
+                                out.settle(id);
+                            }
+                        }
                     }
                     // A result with no call: the log is out of shape, but a
                     // person should still see what came back.
@@ -991,6 +1062,13 @@ impl Producer for Transcript {
                 }
                 for (_, (id, block)) in open.calls.drain() {
                     out.amend(id, Arc::new(block.with(Outcome::Interrupted)));
+                    out.settle(id);
+                }
+                // Still going, and nothing after this turn will come back to
+                // its row: the result is announced on its own when it lands.
+                for (_, (id, mut block)) in open.jobs.drain() {
+                    block.job = Some(crate::content::Job::Left);
+                    out.amend(id, Arc::new(block));
                     out.settle(id);
                 }
                 if let Some(sources) = std::mem::take(&mut open.sources).without_mentioned_links() {
@@ -1411,7 +1489,7 @@ mod tests {
                 .join("\n")
         };
         let pending = tool_text(&facts);
-        assert!(pending.contains("⋯ slow"), "{pending}");
+        assert!(pending.contains("● slow"), "{pending}");
         assert!(pending.contains("✓ fast"), "{pending}");
 
         facts.push(SessionEvent::ToolResultLogged {

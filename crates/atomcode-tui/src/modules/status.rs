@@ -431,7 +431,7 @@ impl View for Status {
                 }),
                 Field::Cache => {
                     cache_indicator(state.session_cached, state.session_prompt).map(|text| Part {
-                        full: vec![(text, theme::fg(Role::Warning))],
+                        full: vec![(text, theme::fg(Role::Muted))],
                         short: None,
                         fit: Fit::Drop(2),
                     })
@@ -2427,7 +2427,8 @@ mod tests {
         assert_eq!(colour("/w"), theme::fg(Role::Muted).fg, "cwd is muted grey");
         // 100/1000 = 10% < 70, so the usage is green.
         assert_eq!(colour("tok"), theme::fg(Role::Success).fg, "usage is green");
-        assert_eq!(colour("缓存"), theme::fg(Role::Warning).fg, "cache is gold");
+        // Yellow is for something to act on, and a cache figure is not.
+        assert_eq!(colour("缓存"), theme::fg(Role::Muted).fg, "cache is grey");
     }
 
     /// The usage is green, shifting to yellow then red as the window fills past

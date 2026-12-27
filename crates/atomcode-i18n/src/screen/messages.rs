@@ -1906,6 +1906,13 @@ pub enum Msg<'a> {
     /// A fetched page with nothing to read in it.
     WebPageUnreadable,
     OutcomeInterrupted,
+    /// A command still running in the background, on the row that started it.
+    StepInBackground,
+    /// The turn ended before that command did.
+    StepLeftInBackground,
+    StepExitCode {
+        code: i32,
+    },
     OutcomeFailedWith {
         first: &'a str,
     },

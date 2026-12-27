@@ -151,6 +151,18 @@ pub trait Producer: Send + Sync {
         false
     }
 
+    /// The pending calls that by `now` have been running long enough to say
+    /// what they are running. Asked on the redraw beat.
+    fn slow_calls(&self, _now: crate::moment::Timestamp) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Say it. Like [`tool_progress`](Self::tool_progress), this amends the
+    /// producer's own live block and nothing else.
+    fn show_slow(&self, _call_id: &str, _out: &mut StreamWriter<'_>) -> bool {
+        false
+    }
+
     /// Forget what is open: the next fact belongs to another session's stream.
     fn reset(&self) {}
     /// Say something first, if this producer has anything to say.

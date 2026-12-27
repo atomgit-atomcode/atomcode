@@ -594,6 +594,39 @@ pub fn started_job(output: &str) -> Option<&str> {
     (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
 }
 
+/// What a `bash_poll` result says about its job. See [`polled_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolledStatus {
+    Running,
+    Exited(i32),
+    Killed,
+}
+
+/// The status a `bash_poll` result reports, and the command's own output above
+/// it. `None` when the text carries no status line.
+///
+/// `is_error` is about the poll, not the job: a command that exited 1 is a
+/// successful poll, so whoever shows how the *command* went asks here.
+pub fn polled_status(output: &str) -> Option<(PolledStatus, &str)> {
+    // The last one: the command may have printed a line of the same shape, and
+    // an execution note may follow ours (see `exit_diagnostic`).
+    let start = output
+        .rmatch_indices("status: ")
+        .map(|(at, _)| at)
+        .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')?;
+    let (body, said) = output.split_at(start);
+    let said = said.lines().next()?.strip_prefix("status: ")?;
+    let status = if said.contains("still running") || said == "running" {
+        PolledStatus::Running
+    } else if said == "killed" {
+        PolledStatus::Killed
+    } else {
+        let code = said.strip_prefix("exited (code ")?.strip_suffix(')')?;
+        PolledStatus::Exited(code.parse().ok()?)
+    };
+    Some((status, body))
+}
+
 /// Make room if ended jobs hold it, then say whether another job fits.
 fn check_capacity() -> Result<(), String> {
     let mut jobs = store().lock().unwrap();
@@ -2468,6 +2501,36 @@ mod tests {
 
     fn out(text: &str) -> Chunk {
         Chunk::Stdout(text.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_polled_status_is_read_back_as_it_was_written() {
+        for (status, left_running, want) in [
+            (Status::Running, false, PolledStatus::Running),
+            (Status::Exited(0), false, PolledStatus::Exited(0)),
+            (Status::Exited(-1), false, PolledStatus::Exited(-1)),
+            (Status::Exited(0), true, PolledStatus::Running),
+            (Status::Killed, false, PolledStatus::Killed),
+        ] {
+            let line = poll_status_line(&PollResult {
+                range: 0..0,
+                archive: None,
+                text: String::new(),
+                status,
+                truncated: false,
+                left_running,
+                stopped_idle: false,
+                exit_status_note: false,
+            });
+            let body = "status: exited (code 9)\nlast\n";
+            assert_eq!(polled_status(&line), Some((want, "")));
+            assert_eq!(polled_status(&format!("{body}{line}")), Some((want, body)));
+            let mut noted = crate::tools::ok(format!("{body}{line}"));
+            super::super::exit_diagnostic::append_note(&mut noted, true);
+            assert_eq!(polled_status(&noted.content), Some((want, body)));
+        }
+        assert_eq!(polled_status("no status: running here"), None);
+        assert_eq!(polled_status(""), None);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -576,6 +576,8 @@ impl Settled {
 enum View {
     Full,
     Folded,
+    Excerpt,
+    Repeated { count: usize },
     Group { count: usize, failed: usize },
 }
 
@@ -742,6 +744,23 @@ impl Slot {
     pub(crate) fn summary_rows(&self, ctx: &RenderCtx) -> Arc<Vec<Line>> {
         self.tool_rows(ctx, View::Folded, || {
             self.block().content.summary_lines(ctx)
+        })
+    }
+
+    /// The first rows of a finished change; `None` for anything else.
+    pub(crate) fn excerpt_rows(&self, ctx: &RenderCtx) -> Option<Arc<Vec<Line>>> {
+        let call = self.block().content.as_tool_call()?;
+        call.has_excerpt()
+            .then(|| self.tool_rows(ctx, View::Excerpt, || call.excerpt_lines(ctx)))
+    }
+
+    /// One step done `count` times over, this being the last of them.
+    pub(crate) fn repeated_rows(&self, ctx: &RenderCtx, count: usize) -> Arc<Vec<Line>> {
+        let Some(call) = self.block().content.as_tool_call() else {
+            return Arc::default();
+        };
+        self.tool_rows(ctx, View::Repeated { count }, || {
+            call.repeated_lines(count, ctx)
         })
     }
 

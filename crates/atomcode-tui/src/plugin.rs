@@ -3623,6 +3623,7 @@ impl UserInterface for Tui {
                         m.tick = m.tick.wrapping_add(1);
                     }
                     self.idle_beat();
+                    self.host.show_slow_calls();
                     stale = true;
                 }
                 // A drag held still at the conversation's edge: one more row.

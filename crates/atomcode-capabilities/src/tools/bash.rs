@@ -161,7 +161,7 @@ pub use background::{
     drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
     BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
-pub use background::{job_finished, started_job};
+pub use background::{job_finished, polled_status, started_job, PolledStatus};
 
 /// `bash`, run in whichever execution world it was handed.
 ///

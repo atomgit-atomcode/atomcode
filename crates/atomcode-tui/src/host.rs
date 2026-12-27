@@ -233,8 +233,6 @@ impl Presentation {
             ("vl_caption", Showing::Folded),
             ("review_assignment", Showing::Folded),
             ("provider_diagnostic", Showing::Folded),
-            // Only clean finishes with recorded stats accept this fold.
-            ("turn_end", Showing::Folded),
             // A slash invocation is the visible request; its expanded SKILL.md
             // remains available under a compact `⎿ Skill: name` lid.
             ("skill", Showing::Folded),
@@ -454,6 +452,20 @@ impl Presentation {
         self.showing(kind) == Showing::Hidden
     }
 
+    /// Whether this block draws nothing: its kind is put away, or it is a step
+    /// another part of the screen already tells of (see
+    /// [`ToolCallBlock::is_told_elsewhere`](crate::content::ToolCallBlock::is_told_elsewhere)).
+    /// The detailed view leaves nothing out — it is where a person looks for
+    /// what the other ones do.
+    pub fn leaves_out(&self, block: &crate::block::Block) -> bool {
+        self.is_hidden(block.kind())
+            || (self.tool_output != ToolOutput::Head
+                && block
+                    .content
+                    .as_tool_call()
+                    .is_some_and(|call| call.is_told_elsewhere()))
+    }
+
     /// Whether one block is folded: what the person said about it, or failing
     /// that what its kind says.
     ///
@@ -635,9 +647,8 @@ impl Presentation {
 /// by default to `● 后台「…」的结果回来了  点击展开`, with the conversation that
 /// started the job answering under it — and, left out of this list, a row that
 /// promised a click and answered none.
-const CLICKABLE: [&str; 10] = [
+const CLICKABLE: [&str; 9] = [
     "provider_diagnostic",
-    "turn_end",
     "tool_call",
     "reasoning",
     "vl_caption",
@@ -680,8 +691,11 @@ type RowOwner = Option<(BlockId, &'static str)>;
 /// `⎿ ok · 12 行` followed by the next sentence has the same problem the other
 /// way round — hence the two-sided test below.
 ///
-/// Ordinary folded calls read as a list. An expanded call, a change or a
-/// failed/interrupted call still needs its own paragraph in every mode.
+/// Folded calls are a row each and read as a list, whatever became of them; a
+/// call that takes more than that — opened, previewed, or a change drawn as its
+/// diff — is a paragraph, with air on both sides in every mode. The rule is the
+/// shape, not the outcome: a step that grew blank rows when it failed or
+/// reported progress moved everything under it each time.
 ///
 /// The turn's closing summary is a separator — `✻ Done · 3 轮 · 2 工具` — and gets
 /// a row of air on both sides unconditionally. It is the one row that is *about*
@@ -760,10 +774,9 @@ fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
 ///
 /// A turn arrives as an interleaving of prose, tool calls and thoughts, and they
 /// all used to begin in the same column: what the model *said* and what it *ran*
-/// were told apart only by reading them. So the answer opens with the same `●` a
-/// call does, and is set in by the width of it — the reply's words land in the
-/// very column a call's `⎿` hangs in, which is what makes them one piece of
-/// work rather than two that happen to sit near each other.
+/// were told apart only by reading them. So the answer opens with a `●` and is
+/// set in by the width of it, and a call starts in the column the answer's words
+/// do — under them, with a mark of its own (`ToolCallBlock::mark`).
 ///
 /// The mark is the colour of the words it opens rather than a colour of its own,
 /// which is why it is uncoloured: body text states no colour by design (see
@@ -786,7 +799,11 @@ fn opener(kind: &str) -> Option<Span> {
             format!("{} ", Caps::default().g(Glyph::ToolMark)),
             Style::new(),
         )),
-        "web_sources" => opener("assistant").map(|mark| Span::raw(" ".repeat(mark.width()))),
+        // Steps hang under the words that announced them, so what the model said
+        // and what it did are told apart by the column before anything is read.
+        "web_sources" | "tool_call" | "tool_image" => {
+            opener("assistant").map(|mark| Span::raw(" ".repeat(mark.width())))
+        }
         _ => None,
     }
 }
@@ -910,11 +927,10 @@ fn window_into(
 
 /// Whether a call may be shown behind the same lid as its neighbours.
 ///
-/// What is out is what `always_open` refuses to fold: a write or an edit, whose
-/// diff while open is the whole of what the row is for, and a question the
-/// person answered, which is not one more step of the agent's work to be
-/// counted. A hidden block is out too, but it is *transparent* rather than a
-/// divider — see [`run_from`].
+/// What is out is a write or an edit, whose diff is the whole of what the row is
+/// for, and what `always_open` refuses to fold: a question the person answered,
+/// which is not one more step of the agent's work to be counted. A hidden block
+/// is out too, but it is *transparent* rather than a divider — see [`run_from`].
 ///
 /// A loaded skill is *in*, and it is the one this rule used to be written
 /// around. With its body folded to a row, a run of calls can put that row behind
@@ -924,10 +940,10 @@ fn window_into(
 fn behind_a_lid(block: &crate::block::Block) -> bool {
     block.kind() == "tool_call"
         && !block.content.always_open()
-        // A refused edit remains its own visible row, so its recovery hint is
-        // not swallowed by the neighbouring calls' group count.
+        // A change is never one of a count, and nor is one refused: its
+        // recovery hint is its own row.
         && !block.content.as_tool_call().is_some_and(|call| {
-            call.edit_text_mismatch()
+            call.is_change()
                 || call.is_interrupted()
                 // A slow call's activity must stay visible even when a later
                 // parallel call would otherwise own the merged run's lid.
@@ -936,10 +952,19 @@ fn behind_a_lid(block: &crate::block::Block) -> bool {
         })
 }
 
+/// Whether a block folds to the first rows of the change it made rather than to
+/// a step. See `ToolCallBlock::excerpt_lines`.
+fn has_excerpt(block: &crate::block::Block) -> bool {
+    block
+        .content
+        .as_tool_call()
+        .is_some_and(|call| call.has_excerpt())
+}
+
 /// Whether this slot is a call the screen actually draws, and so a member of a
 /// run.
 fn drawn_call(slots: &[crate::block::Slot], i: usize, pres: &Presentation) -> bool {
-    !pres.is_hidden(slots[i].block().kind()) && behind_a_lid(slots[i].block())
+    !pres.leaves_out(slots[i].block()) && behind_a_lid(slots[i].block())
 }
 
 fn same_poll_run(a: &crate::block::Block, b: &crate::block::Block) -> bool {
@@ -955,14 +980,24 @@ fn same_poll_run(a: &crate::block::Block, b: &crate::block::Block) -> bool {
 
 /// Drawing and expansion use the same membership rule. Names only select
 /// presentation; the runtime remains responsible for identity and permissions.
-fn same_tool_run(a: &crate::block::Block, b: &crate::block::Block) -> bool {
+///
+/// The grouped mode takes any calls side by side. The others take only the same
+/// step done over: a row each would say one thing several times.
+fn same_tool_run(a: &crate::block::Block, b: &crate::block::Block, pres: &Presentation) -> bool {
     let (Some(first), Some(next)) = (a.content.as_tool_call(), b.content.as_tool_call()) else {
         return false;
     };
     if first.idle_poll_job().is_some() || next.idle_poll_job().is_some() {
         return same_poll_run(a, b);
     }
-    a.at.turn == b.at.turn && first.activity() == next.activity()
+    a.at.turn == b.at.turn
+        && match pres.tool_output {
+            ToolOutput::Group => first.activity() == next.activity(),
+            ToolOutput::Full | ToolOutput::Each => {
+                first.dir == next.dir && first.is_done_over_by(next)
+            }
+            ToolOutput::Head => false,
+        }
 }
 
 /// The run of drawn calls starting at `start`, and the slot the scan stopped on.
@@ -988,14 +1023,14 @@ fn run_from(
     let mut members = vec![start];
     let mut j = start + 1;
     while j < slots.len() {
-        if pres.is_hidden(slots[j].block().kind()) {
+        if pres.leaves_out(slots[j].block()) {
             j += 1;
             continue;
         }
         if !behind_a_lid(slots[j].block()) {
             break;
         }
-        if !same_tool_run(slots[start].block(), slots[j].block()) {
+        if !same_tool_run(slots[start].block(), slots[j].block(), pres) {
             break;
         }
         members.push(j);
@@ -1025,6 +1060,8 @@ struct Run {
     /// stream keeps drawing its last call, finished or not — the collapse is
     /// for history, and history begins when something visible comes after.
     live: bool,
+    /// The calls are one step done over, drawn as that step and how many times.
+    repeat: bool,
 }
 
 /// Which slots a lid answers for.
@@ -1088,16 +1125,17 @@ impl Lids {
         let mut from = dirty.min(slots.len());
         let still_separate = from < slots.len()
             && self.tags.get(from).is_some_and(|m| m.barrier)
-            && !pres.is_hidden(slots[from].block().kind())
+            && !pres.leaves_out(slots[from].block())
             && !behind_a_lid(slots[from].block());
         if !still_separate {
             let end = from;
             for i in (0..end).rev() {
                 let b = slots[i].block();
-                if pres.is_hidden(b.kind()) {
+                if pres.leaves_out(b) {
                     continue;
                 }
-                if !behind_a_lid(b) || (from != end && !same_tool_run(b, slots[from].block())) {
+                if !behind_a_lid(b) || (from != end && !same_tool_run(b, slots[from].block(), pres))
+                {
                     break;
                 }
                 from = i;
@@ -1114,7 +1152,7 @@ impl Lids {
         let mut i = from;
         while i < slots.len() {
             if !drawn_call(slots, i, pres) {
-                self.set(i, None, !pres.is_hidden(slots[i].block().kind()));
+                self.set(i, None, !pres.leaves_out(slots[i].block()));
                 i += 1;
                 continue;
             }
@@ -1132,9 +1170,9 @@ impl Lids {
                     pres.is_block_folded(id, "tool_call")
                 }
             });
-            // Ordinary tool runs follow the selected mode. Unchanged background
-            // checks merge by default in every mode, until the reader opens them.
-            let run = if members.len() > 1 && all_folded && (poll || pres.merges_tool_runs()) {
+            // What makes a run is the selected mode's (`same_tool_run`), and any
+            // run is drawn as one until the reader opens it.
+            let run = if members.len() > 1 && all_folded {
                 let failed = members
                     .iter()
                     .filter(|m| {
@@ -1163,14 +1201,13 @@ impl Lids {
                 // toggles empty↔non-empty — flipping `live` true↔false and re-expanding
                 // an already-folded run every few frames: the tool-output flicker.
                 let live = activity == crate::moment::Activity::Working
-                    && !slots[next..]
-                        .iter()
-                        .any(|s| !pres.is_hidden(s.block().kind()));
+                    && !slots[next..].iter().any(|s| !pres.leaves_out(s.block()));
                 Some(Run {
                     last: *members.last().expect("a run has a first member"),
                     count: members.len(),
                     failed,
                     live,
+                    repeat: !poll && !pres.merges_tool_runs(),
                 })
             } else {
                 None
@@ -1201,7 +1238,7 @@ fn lid_row(
     pres: &Presentation,
 ) -> Option<SlotRows> {
     let kind = b.kind();
-    if pres.is_hidden(kind) {
+    if pres.leaves_out(b) {
         return None;
     }
     // A turn a rewind took back is not drawn at all: the person said it should
@@ -1225,6 +1262,8 @@ fn lid_row(
             rows: slots[i].summary_rows(ctx).len(),
             kind,
             compact_call: false,
+            excerpt: false,
+            repeat: false,
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1237,11 +1276,16 @@ fn lid_row(
         // The last member of a merged run draws the lid, which stands for the
         // whole run.
         Some(run) => Some(SlotRows {
-            rows: slots[i]
-                .group_rows(ctx, run.count, run.failed, run.live)
-                .len(),
+            rows: if run.repeat {
+                slots[i].repeated_rows(ctx, run.count)
+            } else {
+                slots[i].group_rows(ctx, run.count, run.failed, run.live)
+            }
+            .len(),
             kind,
-            compact_call: run.failed == 0 && !pres.calls_apart(),
+            compact_call: true,
+            excerpt: false,
+            repeat: run.repeat,
             lid: Some(run.count),
             lid_failed: run.failed,
             lid_live: run.live,
@@ -1260,6 +1304,8 @@ fn lid_row(
                 rows: head_rows(full),
                 kind,
                 compact_call: false,
+                excerpt: false,
+                repeat: false,
                 lid: None,
                 lid_failed: 0,
                 lid_live: false,
@@ -1268,26 +1314,30 @@ fn lid_row(
                 undone: false,
             })
         }
-        None if !b.content.always_open() && pres.is_block_folded(b.id, kind) => Some(SlotRows {
+        None if !b.content.always_open() && pres.is_block_folded(b.id, kind) => {
             // Measured, not assumed — same reason as the undone branch above:
-            // this is the number `stream_height` sums and the painter scrolls
-            // by, and a folded call the model explained draws two rows.
-            rows: slots[i].summary_rows(ctx).len(),
-            kind,
-            compact_call: b.content.as_tool_call().is_some_and(|call| {
-                !call.is_failed() && !call.is_interrupted() && call.progress.is_none()
-            }),
-            lid: None,
-            lid_failed: 0,
-            lid_live: false,
-            folded: true,
-            preview: false,
-            undone: false,
-        }),
+            // this is the number `stream_height` sums and the painter scrolls by.
+            let change = slots[i].excerpt_rows(ctx);
+            Some(SlotRows {
+                excerpt: change.is_some(),
+                rows: change.unwrap_or_else(|| slots[i].summary_rows(ctx)).len(),
+                kind,
+                compact_call: kind == "tool_call" && !has_excerpt(b),
+                repeat: false,
+                lid: None,
+                lid_failed: 0,
+                lid_live: false,
+                folded: true,
+                preview: false,
+                undone: false,
+            })
+        }
         None => Some(SlotRows {
             rows: slots[i].rows_at(ctx).0,
             kind,
             compact_call: kind == "tool_image" && !pres.calls_apart(),
+            excerpt: false,
+            repeat: false,
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1324,13 +1374,13 @@ fn run_around(
     let mut j = at;
     while j > 0 {
         j -= 1;
-        if pres.is_hidden(slots[j].block().kind()) {
+        if pres.leaves_out(slots[j].block()) {
             continue;
         }
         if !behind_a_lid(slots[j].block()) {
             break;
         }
-        if !same_tool_run(slots[at].block(), slots[j].block()) {
+        if !same_tool_run(slots[at].block(), slots[j].block(), pres) {
             break;
         }
         start = j;
@@ -1793,8 +1843,13 @@ struct SlotRows {
     rows: usize,
     /// The block's kind, kept so the walk does not call `kind()` again.
     kind: &'static str,
-    /// May sit flush against another compact tool row.
+    /// A folded step: a row of a list, flush against the next one and against
+    /// the words above it.
     compact_call: bool,
+    /// Drawn as the first rows of the change it made.
+    excerpt: bool,
+    /// The lid is one step done over ([`Run::repeat`]), not a count of steps.
+    repeat: bool,
     /// Its turn was taken back: drawn as one dim line.
     undone: bool,
     /// The run this slot draws a lid for — its member count — or `None`.
@@ -1818,6 +1873,11 @@ struct SlotRows {
 impl SlotRows {
     fn blank_below(self, below: Option<Self>) -> bool {
         below.is_some_and(|next| {
+            // A step belongs to the words that announced it. Anything taller —
+            // a diff, an opened call — is its own paragraph.
+            if self.kind == "assistant" && next.compact_call {
+                return false;
+            }
             blank_between(
                 self.kind,
                 next.kind,
@@ -2433,6 +2493,22 @@ impl Host {
         taken
     }
 
+    /// Give each step that has been running for a while the row that says what
+    /// is running. Called on the redraw beat.
+    pub fn show_slow_calls(&self) -> bool {
+        let now = self.moment.read().expect("moment poisoned").now;
+        let mut shown = false;
+        for producer in self.modules.producers() {
+            for call_id in producer.slow_calls(now) {
+                self.pinned(true, || {
+                    let mut stream = self.stream.write().expect("stream poisoned");
+                    shown |= producer.show_slow(&call_id, &mut stream.writer(producer.id()));
+                });
+            }
+        }
+        shown
+    }
+
     /// Deliver one committed fact to every module, with no sequence number of
     /// its own — for a caller that has only the event. A producer that needs
     /// the number (an undo naming the turn it went back to) sees zero, which
@@ -3007,7 +3083,18 @@ impl Host {
         while first > room.y && self.block_at(x, first - 1).map(|(at, _)| at) == Some(id) {
             first -= 1;
         }
-        let grew = self.pinned(false, change);
+        // Steps closed into one row open from the first of them, so that is the
+        // one that takes the row they shared.
+        let top = {
+            let stream = self.stream.read().expect("stream poisoned");
+            let pres = self.presentation.read().expect("presentation poisoned");
+            let run = run_around(&stream, &pres, id);
+            match run.first() {
+                Some(first) if pres.is_block_folded(id, "tool_call") => *first,
+                _ => id,
+            }
+        };
+        let grew = self.pinned_at(false, Some(top), change);
         if grew <= 0 || room.is_empty() || first < room.y || first >= room.bottom() {
             return;
         }
@@ -6383,6 +6470,13 @@ impl Host {
     /// Returns how many rows the conversation grew by (negative for shrank),
     /// or 0 when nothing was measured.
     fn pinned(&self, only_when_held: bool, change: impl FnOnce()) -> i64 {
+        self.pinned_at(only_when_held, None, change)
+    }
+
+    /// [`Host::pinned`] on the first row of block `at`. Holding the distance from
+    /// the end holds that row only if all that changed is under it, and a step
+    /// that opens also gains a blank row above.
+    fn pinned_at(&self, only_when_held: bool, at: Option<BlockId>, change: impl FnOnce()) -> i64 {
         let _gate = self.pin_gate.lock().expect("pin gate poisoned");
         let room = *self.last_room.lock().expect("room poisoned");
         if room.is_empty() {
@@ -6398,6 +6492,7 @@ impl Host {
         } else {
             0
         };
+        let before_at = at.filter(|_| held).and_then(|id| self.rows_from(id));
 
         change();
 
@@ -6412,7 +6507,10 @@ impl Host {
         // snapshot could not see it.
         let after = self.moment.read().expect("moment poisoned").clone();
         let after_h = self.stream_height_in(room, &after).0;
-        let grew = after_h as i64 - before_h as i64;
+        let grew = match (before_at, at.and_then(|id| self.rows_from(id))) {
+            (Some(before), Some(after)) => after as i64 - before as i64,
+            _ => after_h as i64 - before_h as i64,
+        };
         if grew == 0 {
             return 0;
         }
@@ -7321,7 +7419,11 @@ impl Host {
                 // the last call, so a click anywhere on the lid folds the run
                 // that drew it — which is the only thing that click could mean.
                 own = Some((block.id, kind));
-                slot.group_rows(&ctx, count, entry.lid_failed, entry.lid_live)
+                if entry.repeat {
+                    slot.repeated_rows(&ctx, count)
+                } else {
+                    slot.group_rows(&ctx, count, entry.lid_failed, entry.lid_live)
+                }
             } else if entry.undone {
                 // Dimmed as well as folded: it is still there to read, and it
                 // is no longer what the model sees.
@@ -7334,6 +7436,8 @@ impl Host {
                         })
                         .collect(),
                 )
+            } else if entry.excerpt {
+                slot.excerpt_rows(&ctx).unwrap_or_default()
             } else if entry.folded {
                 slot.summary_rows(&ctx)
             } else {
@@ -7418,7 +7522,7 @@ impl Host {
             // mark as drawn, so a still frame (tick 0) is the ordinary colour and
             // a lid (its own liveness indicator) is left alone.
             const PULSE_TICKS: u64 = 4; // ~440ms a phase at the ~110ms animation tick
-            let lines = if lid.is_none()
+            let lines = if (lid.is_none() || entry.repeat)
                 && !entry.undone
                 && (tick / PULSE_TICKS) % 2 == 1
                 && block.content.as_tool_call().is_some_and(|c| c.is_running())
@@ -8953,7 +9057,19 @@ impl Host {
         // clicked buried the one asked for among the rest — the person scrolled
         // through every call's output to reach it.
         if let Some(at) = stream.position_of(id) {
-            if kind == "tool_call" && slots[at].block().content.always_open() {
+            let content = &slots[at].block().content;
+            // Two shapes and not three in the detailed view: the first rows of a
+            // change are what that view already shows of it.
+            if kind == "tool_call"
+                && (content.always_open()
+                    || content.as_tool_call().is_some_and(|c| c.is_change())
+                        && self
+                            .presentation
+                            .read()
+                            .expect("presentation poisoned")
+                            .tool_output
+                            == ToolOutput::Head)
+            {
                 let mut pres = self.presentation.write().expect("presentation poisoned");
                 if pres.tool_output == ToolOutput::Head {
                     if !pres.full_open.remove(&id) {
@@ -8963,12 +9079,16 @@ impl Host {
                 }
                 return;
             }
-            if slots[at]
-                .block()
-                .content
-                .as_tool_call()
-                .is_some_and(|c| c.idle_poll_job().is_some())
-            {
+            // One thing on screen in every mode: looks at one job that found
+            // nothing new, and one step done over.
+            let idle = |c: &crate::content::ToolCallBlock| c.idle_poll_job().is_some();
+            let one_row = slots[at].block().content.as_tool_call().is_some_and(idle)
+                || !self
+                    .presentation
+                    .read()
+                    .expect("presentation poisoned")
+                    .merges_tool_runs();
+            if kind == "tool_call" && one_row {
                 let mut pres = self.presentation.write().expect("presentation poisoned");
                 let run = run_around(&stream, &pres, id);
                 if run.len() > 1 {
@@ -9068,6 +9188,33 @@ impl Host {
             .expect("hits poisoned")
             .reasoning_toggle
             .is_some_and(|rect| rect.contains(x, y))
+    }
+
+    /// How many rows of the conversation there are from `id`'s first row to the
+    /// end. `None` before the first frame, and for a block that is not loaded.
+    fn rows_from(&self, id: BlockId) -> Option<usize> {
+        let room = *self.last_room.lock().expect("room poisoned");
+        if room.is_empty() {
+            return None;
+        }
+        let moment = self.moment.read().expect("moment poisoned").clone();
+        let caps = crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff);
+        let ctx = crate::block::RenderCtx {
+            width: room.w,
+            caps,
+        };
+        let stream = self.stream.read().expect("stream poisoned");
+        let pres = self.presentation.read().expect("presentation poisoned");
+        let at = stream.position_of(id)?;
+        let index = self.row_index_window(
+            &ctx,
+            &stream,
+            &pres,
+            moment.activity,
+            self.history_layout_budget(moment.scroll.0, room.h as usize),
+            true,
+        );
+        (at >= index.loaded_start).then(|| index.skip_from(at))
     }
 
     /// Scroll offset that places the original prompt at the top of the pane.
@@ -9977,7 +10124,7 @@ mod tests {
         lines
             .iter()
             .find(|l| l.plain().contains("a.rs"))
-            .and_then(|l| l.spans.first())
+            .and_then(|l| l.spans.iter().find(|s| !s.text.trim().is_empty()))
             .map(|s| s.style.fg)?
     }
 
@@ -12637,59 +12784,62 @@ mod tests {
         Host::new(mods, default_layout())
     }
 
+    /// A step takes a blank row above it when it opens, and that row must not
+    /// push the one the person pointed at: with room under it, it stays put.
     #[test]
     fn opening_a_call_leaves_the_row_that_was_clicked_where_it_was() {
-        // **At the bottom**, which is the common case and the one the old code
-        // skipped: it only pinned while the reader was scrolled back.
-        //
-        // A tool call arrives folded (`Presentation::default_folds`), so the
-        // click *opens* it — and opening grows the block **upward**, which
-        // pushes its own header off the top. The person pointed at that row; it
-        // is the one that has to stay.
         let h = host_with_a_long_call();
-        // Tool calls open by default now; fold so the click under test *opens* one.
-        h.presentation
-            .write()
-            .unwrap()
-            .set_tool_output(crate::host::ToolOutput::Each);
+        for i in 0..12 {
+            h.absorb(&SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 40 + i,
+                text: format!("after {i}"),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
         let size = (80, 24);
-        h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
-        let _ = h.compose(size);
-
-        let frame = h.compose(size);
-        let y_before = anchor_row(&frame, "ReadFile(anchor-line)");
+        let y = anchor_row(&h.compose(size), "ReadFile(anchor-line)");
         let (id, kind) = h
-            .block_at(10, y_before)
+            .block_at(10, y)
             .expect("the call's header is a fold target");
-        assert_eq!(
-            h.moment.read().unwrap().scroll.0,
-            0,
-            "the reader has to be at the bottom for this to be the case it is about"
-        );
-        let folded_h = h.stream_height(size, &h.moment.read().unwrap().clone());
+        let height = || h.stream_height(size, &h.moment.read().unwrap().clone());
+        let folded = height();
 
-        // The click, held.
-        h.held_while(|| {
-            h.toggle_block(id, kind);
-        });
+        h.held_open_while(10, y, id, || h.toggle_block(id, kind));
+        let frame = h.compose(size);
+        assert!(height() > folded, "the click did not open it");
+        assert_eq!(anchor_row(&frame, "ReadFile(anchor-line)"), y, "opened");
 
-        let after = h.compose(size);
-        let opened_h = h.stream_height(size, &h.moment.read().unwrap().clone());
-        assert!(
-            opened_h > folded_h,
-            "the click did not open it ({folded_h} rows before, {opened_h} after), so \
-             there is nothing for the pin to hold"
-        );
-        assert_ne!(
-            h.moment.read().unwrap().scroll.0,
-            0,
-            "nothing was pinned: the reading never moved, so the row had to"
-        );
+        h.held_open_while(10, y, id, || h.toggle_block(id, kind));
+        let frame = h.compose(size);
+        assert_eq!(height(), folded);
         assert_eq!(
-            anchor_row(&after, "ReadFile(anchor-line)"),
-            y_before,
-            "the row that was clicked moved, so the pin did not hold it"
+            anchor_row(&frame, "ReadFile(anchor-line)"),
+            y,
+            "closed again"
         );
+    }
+
+    /// At the bottom there is no room under the step, so the view follows what
+    /// opened: all of it is on screen, the row that was clicked first.
+    #[test]
+    fn a_call_opened_at_the_bottom_is_shown_whole() {
+        let h = host_with_a_long_call();
+        let size = (80, 24);
+        let frame = h.compose(size);
+        let bottom = frame.part("stream").unwrap().rect.bottom();
+        let y = anchor_row(&frame, "ReadFile(anchor-line)");
+        assert_eq!(y, bottom - 1, "the call is the last row");
+        let (id, kind) = h.block_at(10, y).unwrap();
+        h.held_open_while(10, y, id, || h.toggle_block(id, kind));
+        let frame = h.compose(size);
+        let header = anchor_row(&frame, "ReadFile(anchor-line)");
+        let owns = |y: u16| h.block_at(10, y).map(|(at, _)| at) == Some(id);
+        assert!((header..bottom).all(owns), "part of it is below the edge");
+        assert!(h.moment.read().unwrap().scroll.is_at_bottom());
     }
 
     #[test]
@@ -14463,10 +14613,10 @@ mod tests {
                     reasoning_blocks: Vec::new(),
                     meta: None,
                 };
-            for round in 0..30 {
+            for round in 0..40 {
                 h.absorb(&say(round, format!("paragraph {round}"), None));
             }
-            for (round, id) in [(30, "a"), (31, "b"), (32, "c")] {
+            for (round, id) in [(40, "a"), (41, "b"), (42, "c")] {
                 h.absorb(&say(round, String::new(), Some(id)));
                 if id != "c" {
                     h.absorb(&SessionEvent::ToolResultLogged {
@@ -15403,11 +15553,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_call_gets_a_row_of_its_own_above_and_below() {
-        // 「太挤了」. Prose and the `●` header were adjacent rows, so the
-        // sentence read as the tool's own caption and a screenful of both was
-        // one wall of text. `看看那个目录` is the standing case: the model said
-        // it and the very next row was the call it was asking for.
+    fn a_step_hangs_under_the_words_that_announced_it() {
+        // 「太挤了」 put a blank row between prose and the call it asked for, when
+        // the two opened with the same mark in the same column and the sentence
+        // read as the tool's own caption. Now a step is set in and grey, so it
+        // already reads as belonging to the sentence, and the blank row goes
+        // above the *next* sentence — which is what tells one stretch of work
+        // from another (2026-12-27).
         let h = fed();
         let rows: Vec<String> = h
             .compose((80, 40))
@@ -15427,13 +15579,13 @@ mod tests {
             .expect("the call it asked for");
         assert_eq!(
             call,
-            prose + 2,
-            "the prose and the call are not two paragraphs: {:?}",
+            prose + 1,
+            "something came between the words and the step: {:?}",
             &rows[prose..=call]
         );
         assert!(
-            rows[prose + 1].trim().is_empty(),
-            "the one row between them is not blank: {:?}",
+            rows[call].starts_with("  ") && !rows[prose].starts_with(' '),
+            "the step is not set in under the words: {:?}",
             &rows[prose..=call]
         );
     }
@@ -15472,18 +15624,289 @@ mod tests {
             h.toggle_block(first.0, first.1);
             assert_eq!(h.stream_height(size, &moment), 2);
 
-            // The conformance pair ends in a failure. Keep the air before it.
+            // A failure is one row like the rest and sits with them: its mark and
+            // its cause say what it is.
             let h = fed();
             h.presentation.write().unwrap().set_tool_output(mode);
             let rows = stream_rows(&h, (80, 60));
             let failed = rows.iter().position(|r| r.contains("b.rs")).unwrap();
             assert!(
-                rows[failed].contains("失败")
-                    && rows[failed - 1].trim().is_empty()
-                    && rows[failed - 2].contains("a.rs"),
+                rows[failed].contains("失败") && rows[failed - 1].contains("a.rs"),
                 "{rows:?}"
             );
         }
+    }
+
+    /// One round of the log: what the model said, the calls it made, and what
+    /// came back (`None` = still running).
+    fn round(
+        h: &Host,
+        round: u32,
+        text: &str,
+        calls: &[(&str, &str, serde_json::Value, Option<(&str, bool)>)],
+    ) {
+        h.absorb(&SessionEvent::AssistantMessage {
+            turn: 1,
+            round,
+            text: text.into(),
+            reasoning: String::new(),
+            tool_calls: calls
+                .iter()
+                .map(|(id, name, args, _)| atomcode_kernel::tool::ToolCall {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    arguments: args.to_string(),
+                })
+                .collect(),
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        });
+        for (id, _, _, result) in calls {
+            if let Some((content, is_error)) = result {
+                h.absorb(&SessionEvent::ToolResultLogged {
+                    turn: 1,
+                    round,
+                    call_id: (*id).into(),
+                    content: (*content).into(),
+                    is_error: *is_error,
+                    images: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn written(h: &Host) -> Vec<String> {
+        let mut rows = stream_rows(h, (100, 60));
+        while rows.last().is_some_and(|r| r.trim().is_empty()) {
+            rows.pop();
+        }
+        rows.iter().map(|r| r.trim_end().to_string()).collect()
+    }
+
+    const STARTED: &str = "Started background job bg-1. Collect output with bash_poll {}";
+
+    #[test]
+    fn a_background_command_and_the_looks_at_it_are_one_row() {
+        let _locale = crate::i18n::test_lock();
+        let start = serde_json::json!({"command": "npm run e2e", "intent": "跑端到端测试"});
+        let poll = serde_json::json!({"job_id": "bg-1", "wait_ms": 1000});
+        for (end, row) in [
+            ("ok\nstatus: exited (code 0)", "  ✓ 跑端到端测试"),
+            (
+                "boom\nstatus: exited (code 1)",
+                "  ✗ 跑端到端测试 · 退出码 1",
+            ),
+        ] {
+            let h = host();
+            round(
+                &h,
+                1,
+                "",
+                &[("a", "bash_start", start.clone(), Some((STARTED, false)))],
+            );
+            assert_eq!(written(&h), ["  ● 跑端到端测试 · 后台运行中"]);
+            round(
+                &h,
+                2,
+                "",
+                &[(
+                    "b",
+                    "bash_poll",
+                    poll.clone(),
+                    Some(("status: running", false)),
+                )],
+            );
+            assert_eq!(written(&h), ["  ● 跑端到端测试 · 后台运行中"]);
+            round(
+                &h,
+                3,
+                "",
+                &[("c", "bash_poll", poll.clone(), Some((end, false)))],
+            );
+            assert_eq!(written(&h), [row]);
+        }
+    }
+
+    #[test]
+    fn a_look_at_a_background_command_that_failed_is_drawn() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        let start = serde_json::json!({"command": "npm run e2e", "intent": "跑端到端测试"});
+        let poll = serde_json::json!({"job_id": "bg-1"});
+        round(
+            &h,
+            1,
+            "",
+            &[("a", "bash_start", start, Some((STARTED, false)))],
+        );
+        round(
+            &h,
+            2,
+            "",
+            &[("b", "bash_poll", poll, Some(("no such job", true)))],
+        );
+        let rows = written(&h);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("no such job"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_task_list_update_is_drawn_only_when_it_failed_or_everything_is_asked_for() {
+        let _locale = crate::i18n::test_lock();
+        let update = serde_json::json!({"action":"update","id":1,"status":"completed","intent":"勾掉第一项"});
+        let h = host();
+        round(
+            &h,
+            1,
+            "",
+            &[("a", "todowrite", update.clone(), Some(("ok", false)))],
+        );
+        assert!(written(&h).is_empty(), "{:?}", written(&h));
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Head);
+        assert!(
+            !written(&h).is_empty(),
+            "the detailed view leaves nothing out"
+        );
+
+        let h = host();
+        round(
+            &h,
+            1,
+            "",
+            &[("a", "todowrite", update, Some(("no item 1", true)))],
+        );
+        assert!(written(&h)[0].contains("no item 1"), "{:?}", written(&h));
+    }
+
+    #[test]
+    fn the_same_step_done_over_is_one_row_until_it_is_opened() {
+        let _locale = crate::i18n::test_lock();
+        let status = serde_json::json!({"command": "git status", "intent": "看工作区"});
+        let test = serde_json::json!({"command": "cargo test", "intent": "跑测试"});
+        let h = host();
+        round(
+            &h,
+            1,
+            "",
+            &[("a", "bash", status.clone(), Some(("clean", false)))],
+        );
+        round(
+            &h,
+            2,
+            "",
+            &[("b", "bash", status.clone(), Some(("clean", false)))],
+        );
+        round(
+            &h,
+            3,
+            "",
+            &[("c", "bash", test.clone(), Some(("2 failed", true)))],
+        );
+        round(
+            &h,
+            4,
+            "",
+            &[("d", "bash", test.clone(), Some(("ok", false)))],
+        );
+        round(&h, 5, "", &[("e", "bash", status, Some(("clean", false)))]);
+        // The retry went differently and the last look is not next to the others,
+        // so each of them is something new.
+        assert_eq!(
+            written(&h),
+            [
+                "  ✓ 看工作区 ×2",
+                "  ✗ 跑测试 · 失败 · 2 failed",
+                "  ✓ 跑测试",
+                "  ✓ 看工作区",
+            ]
+        );
+        let size = (100, 60);
+        let top = h.compose(size).part("stream").unwrap().rect.y;
+        let (id, kind) = h.block_at(4, top).unwrap();
+        h.toggle_block(id, kind);
+        let open = written(&h);
+        assert_eq!(
+            open.iter().filter(|r| r.contains("$ git status")).count(),
+            2,
+            "both are there to read: {open:?}"
+        );
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Head);
+        assert!(
+            !written(&h).iter().any(|r| r.contains('×')),
+            "{:?}",
+            written(&h)
+        );
+    }
+
+    #[test]
+    fn a_step_running_for_a_while_says_what_it_runs_without_moving_the_reader() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        for i in 0..30 {
+            round(&h, i, &format!("paragraph {i}"), &[]);
+        }
+        let test = serde_json::json!({"command": "cargo test", "intent": "跑测试"});
+        round(&h, 30, "", &[("a", "bash", test, None)]);
+        let at = |ms| h.moment.write().unwrap().now = crate::moment::Timestamp::millis(ms);
+        at(5_000);
+        assert!(!h.show_slow_calls(), "it has only just been seen");
+        at(5_900);
+        assert!(!h.show_slow_calls());
+        let size = (80, 12);
+        let _ = h.compose(size);
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(9);
+        let before = stream_rows(&h, size);
+        at(6_000);
+        assert!(h.show_slow_calls());
+        assert_eq!(stream_rows(&h, size), before, "the page slid");
+        assert!(!h.show_slow_calls(), "once is enough");
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+        let rows = stream_rows(&h, size);
+        assert!(
+            rows.iter().any(|r| r.contains("⎿ $ cargo test")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_change_shows_its_first_rows_and_the_rest_on_a_click() {
+        let _locale = crate::i18n::test_lock();
+        let body = (1..=40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let write = serde_json::json!({"file_path": "a.txt", "content": body, "intent": "写清单"});
+        let h = host();
+        round(
+            &h,
+            1,
+            "",
+            &[(
+                "a",
+                "write_file",
+                write,
+                Some(("Created a.txt (300 bytes, 40 lines)", false)),
+            )],
+        );
+        let rows = written(&h);
+        assert!(rows.iter().any(|r| r.contains("line 10")), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("line 11")), "{rows:?}");
+        assert!(rows.last().unwrap().contains("30"), "{rows:?}");
+        let size = (100, 60);
+        let top = h.compose(size).part("stream").unwrap().rect.y;
+        let (id, kind) = h.block_at(6, top + rows.len() as u16 - 1).unwrap();
+        h.toggle_block(id, kind);
+        assert!(
+            written(&h).iter().any(|r| r.contains("line 40")),
+            "{:?}",
+            written(&h)
+        );
     }
 
     #[test]
@@ -16709,8 +17132,8 @@ mod tests {
         );
     }
 
-    /// A folded call the model explained draws TWO rows, and the scroll counts
-    /// both.
+    /// A folded call the model explained draws the reason and nothing else, and
+    /// the scroll counts that one row.
     ///
     /// The pair of facts is the point. The painter and `stream_height` are
     /// different walks over the same slots, and the count was a constant `1` while
@@ -16723,7 +17146,7 @@ mod tests {
     /// fixture that changed size: the only difference between the two measurements
     /// is which call it holds.
     #[test]
-    fn a_folded_call_that_states_its_reason_is_counted_at_two_rows() {
+    fn a_folded_call_that_states_its_reason_is_counted_at_the_row_it_draws() {
         let explained =
             || host_with_one_call(r#"{"file_path":"a.rs","intent":"checking what main does"}"#);
         let silent = || host_with_one_call(r#"{"file_path":"a.rs"}"#);
@@ -16754,31 +17177,26 @@ mod tests {
             .collect();
         assert_eq!(
             written.len(),
-            2,
-            "a folded call with a reason draws two rows: {written:#?}"
+            1,
+            "a folded call with a reason draws one row: {written:#?}"
         );
         assert!(
             written[0].contains("checking what main does"),
             "the reason is the first: {written:#?}"
         );
-        assert!(
-            written[1].contains("ReadFile(a.rs)"),
-            "the call itself is the second: {written:#?}"
-        );
 
-        // And the sum agrees with the picture. Asserted as the DIFFERENCE the
-        // reason makes, not as an absolute row count: an absolute number here
-        // would be a second copy of the block's height, and it would keep passing
-        // if the reason stopped being counted and the fixture were nudged.
+        // And the sum agrees with the picture. Asserted against the silent call
+        // rather than as an absolute row count: a number here would be a second
+        // copy of the block's height.
         //
         // A row the count misses is a row out of reach at the bottom of the
         // scroll — the thing this file's `stream_height` notes go on about.
         let quiet = silent();
         assert_eq!(
-            height(&h) - height(&quiet),
-            1,
-            "the reason adds a row to the picture but not to the sum: {} explained \
-             vs {} silent",
+            height(&h),
+            height(&quiet),
+            "the reason takes the row the name had, and the sum says otherwise: {} \
+             explained vs {} silent",
             height(&h),
             height(&quiet)
         );
@@ -17089,7 +17507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reply_is_set_in_and_the_work_that_produced_it_is_not() {
+    fn the_work_hangs_from_the_reply_that_asked_for_it() {
         // A turn is prose, calls and notices stacked in one column, and they
         // used to be told apart only by being read. The reply opens with the
         // same `●` a call does, which puts its words in the column a call's
@@ -17135,15 +17553,15 @@ mod tests {
         // Against the tool call's own gutter rather than against `2`: what is
         // being claimed is that the two line up, and a bare number here would
         // keep passing if both moved apart together.
-        let gutter = rows
+        let step = rows
             .iter()
-            .find(|r| r.contains('⎿'))
-            .expect("a tool result hanging in its gutter");
+            .find(|r| r.contains("ReadFile(a.rs)"))
+            .expect("the step the reply came from");
+        let set_in = leading(step);
         assert_eq!(
             words(prose),
-            words(gutter),
-            "the reply and the tool result do not start in the same column: \
-             {prose:?} vs {gutter:?}"
+            set_in,
+            "the step does not hang from the reply's words: {prose:?} vs {step:?}"
         );
         assert!(
             words(prose) > 0,
@@ -17154,10 +17572,9 @@ mod tests {
             .iter()
             .find(|r| r.contains("cd /Users"))
             .expect("a tool call");
-        // A folded call opens with its status dot at the margin (the dot is
-        // content, so the line's own leading whitespace is 0) — the work is not
-        // set in, only its reply is.
-        assert_eq!(leading(call), 0, "the call was set in too: {call:?}");
+        // The work is set in under the reply, folded or open: the margin belongs
+        // to what the model says.
+        assert_eq!(leading(call), set_in, "the call sits elsewhere: {call:?}");
 
         let notice = rows
             .iter()
@@ -17394,39 +17811,17 @@ mod tests {
         );
     }
 
+    /// What a turn cost is on the line that closes it, not behind a click
+    /// (2026-12-27, the user's call).
     #[test]
-    fn a_clean_turn_opens_its_usage_on_click_and_in_the_reader() {
+    fn a_clean_turn_says_its_whole_cost_without_a_click() {
         let h = fed();
-        let size = (110, 60);
-        let frame = h.compose(size);
-        let part = frame.part("stream").unwrap();
-        let index = part
-            .lines
-            .iter()
-            .position(|r| r.plain().contains("✻ Done"))
-            .unwrap();
-        let summary = part.lines[index].plain();
-        assert!(
-            summary.contains("0ms") && summary.contains("2 工具"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("点击展开")
-                && !summary.contains("tokens")
-                && !summary.contains("缓存"),
-            "{summary}"
-        );
-        assert!(h.reading_text(&Moment::default()).contains("880 tokens"));
-        let (id, kind) = h.block_at(2, part.rect.y + index as u16).unwrap();
-        assert_eq!(kind, "turn_end");
-        h.toggle_block(id, kind);
-        let open = stream_rows(&h, size).join("\n");
-        assert!(
-            open.contains("1 轮") && open.contains("880 tokens") && open.contains("本轮缓存 33%"),
-            "{open}"
-        );
-        h.toggle_block(id, kind);
-        assert_eq!(stream_rows(&h, size)[index], summary);
+        let rows = stream_rows(&h, (110, 60));
+        let done = rows.iter().find(|r| r.contains("✻ Done")).unwrap();
+        for want in ["1 轮", "2 工具", "880 tokens", "本轮缓存 33%"] {
+            assert!(done.contains(want), "{want} missing from {done:?}");
+        }
+        assert!(!done.contains("点击展开"), "{done:?}");
     }
 
     #[test]
@@ -18098,7 +18493,6 @@ mod tests {
                 *k,
                 "tool_call"
                     | "reasoning"
-                    | "turn_end"
                     | "vl_caption"
                     | "injected:background"
                     | "injected:peer"
@@ -18113,11 +18507,6 @@ mod tests {
         assert!(
             kinds.contains(&"tool_call"),
             "a tool call is a lid: {kinds:?}"
-        );
-        assert_eq!(
-            kinds.iter().filter(|&&kind| kind == "turn_end").count(),
-            1,
-            "only the clean finish offers usage details: {kinds:?}"
         );
     }
 
