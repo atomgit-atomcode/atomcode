@@ -24,6 +24,12 @@ use sources::Sources;
 
 pub const ID: &str = "transcript";
 
+struct Streaming {
+    id: BlockId,
+    at: Coord,
+    text: String,
+}
+
 #[derive(Default)]
 struct Open {
     /// Number tool pictures in log order across calls and turns, rebuilt on replay.
@@ -31,9 +37,9 @@ struct Open {
     retry_block: Option<BlockId>,
     retry_details: String,
     /// The assistant text block currently accumulating chunks.
-    text: Option<(BlockId, String)>,
+    text: Option<Streaming>,
     /// The reasoning block currently accumulating chunks.
-    thought: Option<(BlockId, String)>,
+    thought: Option<Streaming>,
     /// Tool calls waiting for their result, by `call_id`.
     calls: HashMap<String, (BlockId, ToolCallBlock)>,
     /// The question on the screen waiting for an answer, with the question
@@ -74,6 +80,59 @@ struct Open {
     skill_notices: Vec<String>,
     /// Where the injections just folded began, while nothing else came since.
     ahead: Option<atomcode_harness::session::SeqNo>,
+}
+
+impl Open {
+    fn note_reply(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.sources.note_reply(text);
+            text.clone_into(&mut self.last_reply);
+        }
+    }
+
+    fn note_skill(
+        &mut self,
+        seq: atomcode_harness::session::SeqNo,
+        turn: u64,
+        name: &str,
+        text: &str,
+    ) {
+        let mut names = Vec::new();
+        for skill in name.split(" · ") {
+            let previous = self
+                .skill_uses
+                .iter()
+                .rev()
+                .find_map(|(_, used, name)| (name == skill && *used != turn).then_some(*used));
+            if !skill.starts_with("[command] ") {
+                self.skill_uses.push((seq, turn, skill.into()));
+            }
+            // A bounded history seed carries names without bodies.
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(turn) = previous {
+                let notice = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
+                    name: skill,
+                    turn,
+                })
+                .into_owned();
+                if !self.skill_notices.contains(&notice) {
+                    self.skill_notices.push(notice);
+                }
+            } else if !names.contains(&skill)
+                && !self
+                    .skills
+                    .iter()
+                    .any(|(shown, _)| shown.split(" · ").any(|s| s == skill))
+            {
+                names.push(skill);
+            }
+        }
+        if !text.is_empty() {
+            self.skills.push((names.join(" · "), text.into()));
+        }
+    }
 }
 
 /// Turns session facts into what a person reads.
@@ -411,33 +470,13 @@ impl Producer for Transcript {
                         }),
                     );
                 }
-                if !open.skills.is_empty() {
-                    let names = open
-                        .skills
-                        .iter()
-                        .map(|(name, _)| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                // The clickable lid names newly loaded skills. Only reloads
+                // have something extra to say, including the previous turn.
+                if !open.skill_notices.is_empty() {
                     out.emit(
                         at,
                         Arc::new(CommandSaid {
-                            text: {
-                                // Upstream's notices (a skill that was reloaded
-                                // from an earlier turn) ride along with the
-                                // opening line. The line itself stays in the
-                                // word table: this branch's i18n gate counts
-                                // hard-coded CJK in the renderer, and upstream's
-                                // version spends three of them here.
-                                let base =
-                                    t(Msg::TranscriptSkillsStarted { names: &names }).into_owned();
-                                let notice =
-                                    open.skill_notices.drain(..).collect::<Vec<_>>().join("\n");
-                                if notice.is_empty() {
-                                    base
-                                } else {
-                                    format!("{base}\n{notice}")
-                                }
-                            },
+                            text: std::mem::take(&mut open.skill_notices).join("\n"),
                             refused: false,
                         }),
                     );
@@ -451,7 +490,7 @@ impl Producer for Transcript {
             // token: the model said one thing, and the transcript should show
             // one thing being said.
             SessionEvent::ReasoningDiscarded { .. } => {
-                if let Some((id, _)) = open.thought.take() {
+                if let Some(Streaming { id, .. }) = open.thought.take() {
                     out.amend(
                         id,
                         Arc::new(ModelThought("[推理复读，此次推理已丢弃]".into())),
@@ -472,20 +511,23 @@ impl Producer for Transcript {
                 } else {
                     &mut open.text
                 };
+                if let Some(previous) = slot.take_if(|s| s.at != at) {
+                    out.settle(previous.id);
+                }
                 match slot {
-                    Some((id, acc)) => {
-                        acc.push_str(delta);
+                    Some(live) => {
+                        live.text.push_str(delta);
                         // Append in place while the block still owns its
                         // content. A rebuild is the fallback: a frame (or any
                         // other holder) may have taken a handle since the last
                         // fold, and then only a new Arc can change it.
-                        if !out.append(*id, delta) {
+                        if !out.append(live.id, delta) {
                             let content: Arc<dyn crate::block::Content> = if *reasoning {
-                                Arc::new(ModelThought(acc.clone()))
+                                Arc::new(ModelThought(live.text.clone()))
                             } else {
-                                Arc::new(ModelSaid(acc.clone()))
+                                Arc::new(ModelSaid(live.text.clone()))
                             };
-                            out.amend(*id, content);
+                            out.amend(live.id, content);
                         }
                     }
                     None => {
@@ -495,7 +537,11 @@ impl Producer for Transcript {
                         } else {
                             Arc::new(ModelSaid(acc.clone()))
                         };
-                        *slot = Some((out.open(at, content), acc));
+                        *slot = Some(Streaming {
+                            id: out.open(at, content),
+                            at,
+                            text: acc,
+                        });
                     }
                 }
             }
@@ -518,21 +564,26 @@ impl Producer for Transcript {
                 {
                     open.touched_plan = true;
                 }
-                if !text.trim().is_empty() {
-                    open.last_reply = text.clone();
-                }
+                open.note_reply(text);
                 match open.thought.take() {
-                    Some((id, _)) => {
-                        out.settle(id);
+                    Some(live) => {
+                        out.settle(live.id);
                     }
                     None if !reasoning.is_empty() => {
                         out.emit(at, Arc::new(ModelThought(reasoning.clone())));
                     }
                     None => {}
                 }
+                if let Some(previous) = open.text.take_if(|s| s.at != at) {
+                    out.settle(previous.id);
+                }
                 match open.text.take() {
-                    Some((id, _)) => {
-                        out.settle(id);
+                    Some(live) => {
+                        // The harness can cut a repeated tail after streaming it.
+                        if live.text != *text {
+                            out.amend(live.id, Arc::new(ModelSaid(text.clone())));
+                        }
+                        out.settle(live.id);
                     }
                     // No chunks arrived (a non-streaming provider, or a
                     // recovered partial): the finished text is still a fact.
@@ -561,12 +612,10 @@ impl Producer for Transcript {
                 round,
             } => {
                 let at = Coord::new(*turn, *round);
-                if !text.trim().is_empty() {
-                    open.last_reply = text.clone();
-                }
+                open.note_reply(text);
                 match open.thought.take() {
-                    Some((id, _)) => {
-                        out.settle(id);
+                    Some(live) => {
+                        out.settle(live.id);
                     }
                     None if !reasoning.is_empty() => {
                         out.emit(at, Arc::new(ModelThought(reasoning.clone())));
@@ -574,8 +623,8 @@ impl Producer for Transcript {
                     None => {}
                 }
                 match open.text.take() {
-                    Some((id, _)) => {
-                        out.settle(id);
+                    Some(live) => {
+                        out.settle(live.id);
                     }
                     None if !text.is_empty() => {
                         out.emit(at, Arc::new(ModelSaid(text.clone())));
@@ -783,32 +832,7 @@ impl Producer for Transcript {
                 // accompanies. Keep that authority and only reorder its visual
                 // projection: `/name args`, then a folded, inspectable body.
                 if let InjectionOrigin::Skill { name } = origin {
-                    for skill in name
-                        .split(" · ")
-                        .filter(|name| !name.starts_with("[command] "))
-                    {
-                        if let Some((_, last_turn, _)) =
-                            open.skill_uses
-                                .iter()
-                                .rev()
-                                .find(|(_, used_turn, used_name)| {
-                                    used_name == skill && used_turn != turn
-                                })
-                        {
-                            let notice = crate::i18n::product::t(
-                                crate::i18n::product::Msg::CmdSkillReload {
-                                    name: skill,
-                                    turn: *last_turn,
-                                },
-                            )
-                            .into_owned();
-                            if !open.skill_notices.contains(&notice) {
-                                open.skill_notices.push(notice);
-                            }
-                        }
-                        open.skill_uses.push((logged.seq, *turn, skill.into()));
-                    }
-                    open.skills.push((name.clone(), text.clone()));
+                    open.note_skill(logged.seq, *turn, name, text);
                     return;
                 }
                 // A member's report is drawn the way a background result is: a
@@ -942,11 +966,11 @@ impl Producer for Transcript {
             SessionEvent::TurnEnd { stop, error, .. } => {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
-                if let Some((id, _)) = open.text.take() {
-                    out.settle(id);
+                if let Some(live) = open.text.take() {
+                    out.settle(live.id);
                 }
-                if let Some((id, _)) = open.thought.take() {
-                    out.settle(id);
+                if let Some(live) = open.thought.take() {
+                    out.settle(live.id);
                 }
                 // A question the turn ended on top of is a refusal by the seam's
                 // own contract — every caller reads a missing answer as one —
@@ -969,9 +993,7 @@ impl Producer for Transcript {
                     out.amend(id, Arc::new(block.with(Outcome::Interrupted)));
                     out.settle(id);
                 }
-                if let Some(sources) =
-                    std::mem::take(&mut open.sources).without_mentioned_links(&open.last_reply)
-                {
+                if let Some(sources) = std::mem::take(&mut open.sources).without_mentioned_links() {
                     out.emit(at, Arc::new(sources));
                 }
                 // The turn's duration: the gap between this reading and the one
@@ -1311,9 +1333,9 @@ mod tests {
 
     #[test]
     fn web_sources_follow_the_reply_and_skip_links_already_present() {
-        let message = |text: &str, tool_calls| SessionEvent::AssistantMessage {
+        let message = |round, text: &str, tool_calls| SessionEvent::AssistantMessage {
             turn: 1,
-            round: 1,
+            round,
             text: text.into(),
             reasoning: String::new(),
             tool_calls,
@@ -1322,14 +1344,14 @@ mod tests {
         };
         let stream = fold(&[
             SessionEvent::TurnStart { turn: 1 },
-            message("", vec![atomcode_kernel::tool::ToolCall {
+            message(1, "见 https://example.com/earlier，然后继续。", vec![atomcode_kernel::tool::ToolCall {
                 id: "search".into(), name: "web_search".into(), arguments: "{}".into()
             }]),
             SessionEvent::ToolResultLogged {
                 turn: 1, round: 1, call_id: "search".into(), is_error: false, images: Vec::new(),
-                content: "Title: Already linked\nURL: https://example.com/cited\n\nTitle: Additional reading\nURL: https://example.org/read".into(),
+                content: "Title: Already linked\nURL: https://example.com/cited\n\nTitle: Earlier\nURL: https://example.com/earlier\n\nTitle: Additional reading\nURL: https://example.org/read".into(),
             },
-            message("See [the cited page](https://example.com/cited).", vec![]),
+            message(2, "See [the cited page](https://example.com/cited).", vec![]),
             SessionEvent::TurnEnd {
                 turn: 1, stop: atomcode_harness::seams::StopReason::Stopped, error: None,
             },
@@ -1825,9 +1847,13 @@ mod tests {
         let shown = said(&stream);
         assert!(shown.contains("/review this patch"), "{shown}");
         assert!(shown.contains("⎿ Skill: review"), "{shown}");
-        assert_eq!(kinds(&stream), vec!["user", "command", "skill"]);
-        assert!(shown.contains("按 review 开始"), "{shown}");
-        let skill = stream.slots()[2].block();
+        assert_eq!(kinds(&stream), vec!["user", "skill"]);
+        assert_eq!(
+            shown.matches("review").count(),
+            2,
+            "invocation and lid: {shown}"
+        );
+        let skill = stream.slots()[1].block();
         let folded = skill
             .content
             .summary(&crate::block::RenderCtx::bare(80))
@@ -1835,6 +1861,48 @@ mod tests {
         assert!(folded.contains("⎿ Skill: review"), "{folded}");
         assert!(!folded.contains("SKILL.md body"), "{folded}");
         assert!(shown.contains("SKILL.md body"), "{shown}");
+        let narrow = skill.content.lines(&crate::block::RenderCtx::bare(12));
+        assert!(narrow.iter().all(|line| line.width() <= 12));
+        assert!(narrow.iter().any(|line| line.plain().contains("review")));
+    }
+
+    #[test]
+    fn a_seeded_skill_only_names_the_reload_once_and_keeps_the_new_body() {
+        let _locale = crate::i18n::test_lock();
+        let skill = |turn, text: &str| SessionEvent::Injected {
+            turn,
+            text: text.into(),
+            origin: InjectionOrigin::Skill {
+                name: "review".into(),
+            },
+        };
+        let stream = fold(&[
+            skill(1, ""),
+            skill(2, "new instructions"),
+            SessionEvent::UserMessage {
+                turn: 2,
+                text: "/review".into(),
+                images: Vec::new(),
+            },
+        ]);
+        let shown = said(&stream);
+        assert_eq!(kinds(&stream), ["user", "command", "skill"]);
+        assert_eq!(shown.matches("review").count(), 2, "{shown}");
+        let reload = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
+            name: "review",
+            turn: 1,
+        });
+        assert!(shown.contains(reload.as_ref()), "{shown}");
+        assert!(shown.contains("new instructions"), "{shown}");
+        let folded = stream.slots()[2]
+            .block()
+            .content
+            .summary(&crate::block::RenderCtx::bare(80))
+            .plain();
+        assert!(
+            folded.contains("⎿ Skill") && !folded.contains("new instructions"),
+            "{folded}"
+        );
     }
 
     #[test]
@@ -1852,18 +1920,18 @@ mod tests {
             text: "/skills review task".into(),
             images: Vec::new(),
         };
-        let last_command = |facts: &[SessionEvent]| {
+        let last_load = |facts: &[SessionEvent]| {
             let stream = fold(facts);
             stream
                 .slots()
                 .iter()
                 .rev()
-                .find(|slot| slot.block().kind() == "command")
-                .unwrap()
-                .block()
-                .content
-                .lines(&crate::block::RenderCtx::bare(200))
-                .iter()
+                .take_while(|slot| slot.block().kind() != "user")
+                .flat_map(|slot| {
+                    slot.block()
+                        .content
+                        .lines(&crate::block::RenderCtx::bare(200))
+                })
                 .map(|line| line.plain())
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1873,14 +1941,18 @@ mod tests {
             skill(1, "review"),
             user(1),
             SessionEvent::TurnStart { turn: 2 },
-            skill(2, "review · plan"),
+            skill(2, "review · plan · plan"),
             user(2),
         ];
         let notice = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
             name: "review",
             turn: 1,
         });
-        assert!(last_command(&facts).contains(notice.as_ref()));
+        let loaded = last_load(&facts);
+        assert!(loaded.contains(notice.as_ref()), "{loaded}");
+        assert!(loaded.contains("Skill: plan"), "{loaded}");
+        assert_eq!(loaded.matches("review").count(), 1, "{loaded}");
+        assert_eq!(loaded.matches("plan").count(), 1, "{loaded}");
         facts.push(SessionEvent::Rewound {
             turn: 2,
             to: 1,
@@ -1891,17 +1963,20 @@ mod tests {
             skill(3, "review"),
             user(3),
         ]);
-        assert!(!last_command(&facts).contains("再次注入"));
+        let after_rewind = last_load(&facts);
+        assert!(after_rewind.contains("Skill: review"), "{after_rewind}");
+        assert!(!after_rewind.contains("再次注入"));
         // A custom command with the same name never establishes skill history.
-        assert!(!last_command(&[
+        let after_command = last_load(&[
             SessionEvent::TurnStart { turn: 1 },
             skill(1, "[command] review"),
             user(1),
             SessionEvent::TurnStart { turn: 2 },
             skill(2, "review"),
-            user(2)
-        ])
-        .contains("再次注入"));
+            user(2),
+        ]);
+        assert!(after_command.contains("Skill: review"), "{after_command}");
+        assert!(!after_command.contains("再次注入"));
     }
 
     #[test]
@@ -2776,6 +2851,86 @@ mod tests {
             s.slots().iter().all(|x| x.is_settled()),
             "a turn that ended leaves nothing open"
         );
+    }
+
+    #[test]
+    fn the_final_reply_replaces_a_streamed_repetition_in_the_same_block() {
+        let chunk = |delta: &str| SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 2,
+            delta: delta.into(),
+            reasoning: false,
+        };
+        let notice = SessionEvent::Notice {
+            turn: 1,
+            notice: atomcode_harness::session::NoticeKind::OutputLeftCutOff,
+            detail: "Repetition stopped".into(),
+            retry: None,
+        };
+        let message = SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 2,
+            text: "Done.".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        };
+        let mut stream = Stream::new();
+        let transcript = Transcript::default();
+        let ctx = crate::block::RenderCtx::bare(80);
+        for (i, fact) in [chunk("Done."), chunk("\nDone.\nDone."), notice]
+            .iter()
+            .enumerate()
+        {
+            transcript.absorb(&conformance::logged(i, fact), &mut stream.writer(ID));
+        }
+        let live = &stream.slots()[0];
+        let id = live.block().id;
+        assert!(live.is_live());
+        assert_eq!(live.rows_at(&ctx).0, 3);
+        assert_eq!(
+            live.block().content.reading_text(&ctx),
+            "Done.\nDone.\nDone."
+        );
+
+        transcript.absorb(&conformance::logged(3, &message), &mut stream.writer(ID));
+        assert_eq!(kinds(&stream), ["assistant", "notice"]);
+        let settled = &stream.slots()[0];
+        assert!(settled.is_settled());
+        assert_eq!(settled.block().id, id);
+        assert_eq!(settled.block().content.reading_text(&ctx), "Done.");
+        assert_eq!(settled.rows_at(&ctx).0, 1);
+        assert!(said(&stream).contains("Repetition stopped"));
+        assert_eq!(
+            settled.block().content_hash(),
+            fold(&[message]).slots()[0].block().content_hash()
+        );
+    }
+
+    #[test]
+    fn a_final_reply_does_not_replace_another_rounds_text() {
+        for (turn, round) in [(1, 2), (2, 1)] {
+            let stream = fold(&[
+                SessionEvent::AssistantChunk {
+                    turn: 1,
+                    round: 1,
+                    delta: "Earlier".into(),
+                    reasoning: false,
+                },
+                SessionEvent::AssistantMessage {
+                    turn,
+                    round,
+                    text: "Later".into(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                },
+            ]);
+            assert_eq!(said(&stream), "Earlier\nLater");
+            assert!(stream.slots().iter().all(Slot::is_settled));
+        }
     }
 
     /// A reply the person stopped: live, the chunks drew it and the fact only

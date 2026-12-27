@@ -9575,6 +9575,10 @@ mod tests {
             Outcome::Do(Action::ToggleFold("injected:reminder"))
         );
         assert_eq!(
+            c.dispatch("/showinject nudge", &app.context()).await,
+            Outcome::Do(Action::ToggleFold("injected:nudge"))
+        );
+        assert_eq!(
             c.dispatch("/showinject injected:reminder", &app.context())
                 .await,
             Outcome::Do(Action::ToggleFold("injected:reminder"))

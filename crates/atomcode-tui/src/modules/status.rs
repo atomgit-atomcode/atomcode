@@ -186,12 +186,24 @@ impl View for Status {
                     Part::kept(name, theme::fg(Role::Accent))
                 });
 
-        // The cat while a turn runs, or a goal is judged after one, in the
-        // warning gold so "it is still going" reads at a glance. The phase comes
-        // from the injected tick, never a clock (docs/adr/0008). The live line
-        // already says a turn is stopping.
-        let activity = cat_running(vp.moment)
-            .then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
+        // The live line carries the emphasis during an ordinary turn. Keep the
+        // cat prominent while reading history, answering or evaluating a goal.
+        let activity = cat_running(vp.moment).then(|| {
+            let m = vp.moment;
+            let role = if footer.is_built_in()
+                && m.activity == Activity::Working
+                && m.turn_open
+                && m.scroll.is_at_bottom()
+                && m.asking.is_none()
+                && m.fallback_approval.is_none()
+                && m.secret.is_none()
+            {
+                Role::Muted
+            } else {
+                Role::Warning
+            };
+            Part::kept(working_indicator(m), theme::fg(role))
+        });
         // A repeating `/loop` still reports here. `/goal` deliberately does not:
         // its compact `Goal active` badge lives on the tip row above the
         // composer, where autonomous goal state is visible without squeezing
@@ -324,7 +336,7 @@ impl View for Status {
                         .into_owned();
                     if merged {
                         let label = format!("{project} [{branch}]");
-                        (label.clone(), label, project, Some(branch))
+                        (label, project.clone(), project, Some(branch))
                     } else {
                         let base = path_basename(&cwd_full).to_owned();
                         (cwd_full, base, project, Some(branch))
@@ -2369,6 +2381,19 @@ mod tests {
         assert!(
             line.contains("atomcode") && !line.contains("workspace"),
             "the cwd shrank to its project name: {line:?}"
+        );
+        let (_temp, src) = checkout("feature/a-branch-too-long-for-this-row");
+        let m = Moment { cwd: src, ..m };
+        let narrow = draw::<Status>(&st, 40, &m);
+        assert!(
+            narrow.contains("glm5.3-flash-pro") && narrow.contains("project"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("feature/"), "{narrow}");
+        let wide = draw::<Status>(&st, 160, &m);
+        assert!(
+            wide.contains("project [feature/a-branch-too-long-for-this-row]"),
+            "{wide}"
         );
     }
 

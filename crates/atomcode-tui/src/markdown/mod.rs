@@ -572,7 +572,7 @@ fn next_url(s: &str) -> Option<(usize, usize)> {
 /// letters a URL does carry unencoded — the iteration mark `々` and `〇` in
 /// `…/wiki/佐々木` or `…/二〇二六年`, the half-width katakana in `…/wiki/ｶﾀｶﾅ` —
 /// and a block-wide stop cut those links short.
-fn ends_a_url(c: char) -> bool {
+pub(crate) fn ends_a_url(c: char) -> bool {
     matches!(
         c,
         // 、。〃 — then 〈〉《》「」『』【】 — then 〔〕〖〗〘〙〚〛〜〝〞〟

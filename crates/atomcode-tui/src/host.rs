@@ -230,6 +230,8 @@ impl Presentation {
             ("vl_caption", Showing::Folded),
             ("review_assignment", Showing::Folded),
             ("provider_diagnostic", Showing::Folded),
+            // Only clean finishes with recorded stats accept this fold.
+            ("turn_end", Showing::Folded),
             // A slash invocation is the visible request; its expanded SKILL.md
             // remains available under a compact `⎿ Skill: name` lid.
             ("skill", Showing::Folded),
@@ -417,8 +419,8 @@ impl Presentation {
         self.tool_output
     }
 
-    /// Whether two calls in a row get a blank row between them — the drawn-in-
-    /// full modes, where a call is a paragraph; see [`blank_between`].
+    /// Default spacing for tool images and merged runs. Individual calls
+    /// use their actual fold and outcome (see [`SlotRows::blank_below`]).
     pub fn calls_apart(&self) -> bool {
         matches!(self.tool_output, ToolOutput::Full | ToolOutput::Head)
     }
@@ -614,8 +616,9 @@ impl Presentation {
 /// by default to `● 后台「…」的结果回来了  点击展开`, with the conversation that
 /// started the job answering under it — and, left out of this list, a row that
 /// promised a click and answered none.
-const CLICKABLE: [&str; 9] = [
+const CLICKABLE: [&str; 10] = [
     "provider_diagnostic",
+    "turn_end",
     "tool_call",
     "reasoning",
     "vl_caption",
@@ -658,14 +661,8 @@ type RowOwner = Option<(BlockId, &'static str)>;
 /// `⎿ ok · 12 行` followed by the next sentence has the same problem the other
 /// way round — hence the two-sided test below.
 ///
-/// Between two tool calls it depends on how the calls are drawn
-/// (`calls_apart`). Drawn in full — each a `●` reason over a `⎿` call, or a
-/// preview of what it printed — two calls pressed together read as one block
-/// of grey, and the eye cannot find where the next step starts; a blank row
-/// gives each its own paragraph, the way a reader sees it elsewhere
-/// (2026-10-09, the user's call). In the compact modes (`Each`, `Group`) a
-/// call is one row, a list of them reads as a list, and a gap under every row
-/// would double the screen they were chosen to save.
+/// Ordinary folded calls read as a list. An expanded call, a change or a
+/// failed/interrupted call still needs its own paragraph in every mode.
 ///
 /// The turn's closing summary is a separator — `✻ Done · 3 轮 · 2 工具` — and gets
 /// a row of air on both sides unconditionally. It is the one row that is *about*
@@ -1162,6 +1159,7 @@ fn lid_row(
             // counting one row under a block that wrote two.
             rows: b.content.summary_lines(ctx).len(),
             kind,
+            compact_call: false,
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1176,6 +1174,7 @@ fn lid_row(
         Some(run) => Some(SlotRows {
             rows: lid_lines(slots, i, run.count, run.failed, run.live, room).len(),
             kind,
+            compact_call: run.failed == 0 && !pres.calls_apart(),
             lid: Some(run.count),
             lid_failed: run.failed,
             lid_live: run.live,
@@ -1193,6 +1192,7 @@ fn lid_row(
             Some(SlotRows {
                 rows: head_rows(full),
                 kind,
+                compact_call: false,
                 lid: None,
                 lid_failed: 0,
                 lid_live: false,
@@ -1207,6 +1207,9 @@ fn lid_row(
             // by, and a folded call the model explained draws two rows.
             rows: b.content.summary_lines(ctx).len(),
             kind,
+            compact_call: b.content.as_tool_call().is_some_and(|call| {
+                !call.is_failed() && !call.is_interrupted() && call.progress.is_none()
+            }),
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1217,6 +1220,7 @@ fn lid_row(
         None => Some(SlotRows {
             rows: slots[i].rows_at(ctx).0,
             kind,
+            compact_call: kind == "tool_image" && !pres.calls_apart(),
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1756,6 +1760,8 @@ struct SlotRows {
     rows: usize,
     /// The block's kind, kept so the walk does not call `kind()` again.
     kind: &'static str,
+    /// May sit flush against another compact tool row.
+    compact_call: bool,
     /// Its turn was taken back: drawn as one dim line.
     undone: bool,
     /// The run this slot draws a lid for — its member count — or `None`.
@@ -1776,12 +1782,24 @@ struct SlotRows {
     folded: bool,
 }
 
+impl SlotRows {
+    fn blank_below(self, below: Option<Self>) -> bool {
+        below.is_some_and(|next| {
+            blank_between(
+                self.kind,
+                next.kind,
+                !(self.compact_call && next.compact_call),
+            )
+        })
+    }
+}
+
 impl RowIndex {
     /// Where a newest-first walk may start, and the state it should start in.
     ///
     /// Returns `(start, skipped, below)`: the index to begin at, the rows a walk
-    /// would have skipped by the time it got there, and the kind of the block
-    /// below the window it would be carrying.
+    /// would have skipped by the time it got there, and the block
+    /// below the window whose spacing it would be carrying.
     ///
     /// **The arithmetic.** `total - before[i]` is the rows at or after slot `i`,
     /// which falls as `i` rises — so it is sorted, and the boundary between
@@ -1796,7 +1814,7 @@ impl RowIndex {
     /// from the newest block. On a 1570-slot session that was 5.25 of the 5.37ms
     /// a frame cost at the top of the scroll (release; 20 of 20.4ms in debug),
     /// for a window 24 rows tall.
-    fn jump_to(&self, scroll: usize) -> (usize, usize, Option<&'static str>) {
+    fn jump_to(&self, scroll: usize) -> (usize, usize, Option<SlotRows>) {
         let n = self.rows.len();
         if n == 0 {
             return (0, 0, None);
@@ -1820,14 +1838,8 @@ impl RowIndex {
         // What the walk would carry in `below`: the nearest slot above the
         // starting one that drew rows. A slot that draws nothing is not a
         // neighbour, so it is not an answer.
-        let below = (start + 1..n).find_map(|i| {
-            self.rows
-                .get(i)
-                .copied()
-                .flatten()
-                .filter(|e| e.rows > 0)
-                .map(|e| e.kind)
-        });
+        let below =
+            (start + 1..n).find_map(|i| self.rows.get(i).copied().flatten().filter(|e| e.rows > 0));
         (start, skipped, below)
     }
 }
@@ -2082,7 +2094,7 @@ impl Host {
         let Some(rect) = self.hits.lock().expect("hits poisoned").todo else {
             return false;
         };
-        let header = rect.y + u16::from(rect.h >= 2);
+        let header = rect.y + crate::modules::todo::top_margin(rect.h);
         let mut moment = self.moment.write().expect("moment poisoned");
         let hit = rect.contains(x, y)
             && if moment.todo_expanded {
@@ -2110,7 +2122,10 @@ impl Host {
         if !rect.contains(x, y) || !moment.todo_expanded {
             return false;
         }
-        let visible = usize::from(rect.h).saturating_sub(1 + usize::from(rect.h >= 2));
+        let visible = usize::from(
+            rect.h
+                .saturating_sub(1 + crate::modules::todo::top_margin(rect.h)),
+        );
         moment.todo_offset = moment
             .todo_offset
             .saturating_add_signed(by as isize)
@@ -2883,7 +2898,7 @@ impl Host {
         // activate the header. Keep the opened lid below that reserved row.
         let mut projected = self.moment.read().expect("moment poisoned").clone();
         projected.scroll.0 = (projected.scroll.0 as i64 - down).max(0) as usize;
-        let heights = self.tail_heights(room.w, &projected);
+        let heights = self.tail_heights(room, &projected);
         let pane = Self::pane_geometry(room, projected.scroll.0, &heights);
         let reserved = i64::from(self.prompt_header(&pane, &projected).is_some());
         down = down.min((row - reserved).max(0));
@@ -7064,7 +7079,6 @@ impl Host {
         let tick = moment.tick;
         let stream = self.stream.read().expect("stream poisoned");
         let pres = self.presentation.read().expect("presentation poisoned");
-        let calls_apart = pres.calls_apart();
         let mut drawn = self.drawn_rows.lock().expect("drawn rows poisoned");
         drawn.begin_frame();
         let mut out: Vec<Line> = Vec::new();
@@ -7127,7 +7141,7 @@ impl Host {
             (
                 stream.slots().len().saturating_sub(1),
                 0usize,
-                None::<&'static str>,
+                None::<SlotRows>,
             )
         } else {
             index.jump_to(scroll)
@@ -7158,7 +7172,9 @@ impl Host {
             // it happens to be folded right now. Conflating the two made an
             // already-folded block refuse a click that had just folded it: the
             // click worked once and then the row stopped answering.
-            let foldable = !block.content.always_open();
+            // A Head preview can still open even if the call refuses a one-row fold.
+            let foldable =
+                !block.content.always_open() || entry.preview || pres.full_open.contains(&block.id);
             // A block that carries a picture is clickable too — clicking its
             // attachment marker or result-image row opens the picture, even
             // though neither folds. Without this the row never enters
@@ -7236,10 +7252,10 @@ impl Host {
                 // the guard proved both fit — counting only `n` let the seam
                 // push `skipped` one past `scroll`, and the window then started
                 // a row higher than the scroll said.
-                let seam = usize::from(below.is_some_and(|b| blank_between(kind, b, calls_apart)));
+                let seam = usize::from(entry.blank_below(below));
                 if n + seam <= scroll.saturating_sub(skipped) {
                     skipped += n + seam;
-                    below = Some(kind);
+                    below = Some(entry);
                     continue;
                 }
                 // Rendered only now, because the count above proved the reader
@@ -7312,14 +7328,14 @@ impl Host {
             if out.len() >= want {
                 break;
             }
-            let seam = usize::from(below.is_some_and(|b| blank_between(kind, b, calls_apart)));
+            let blank = entry.blank_below(below);
+            let seam = usize::from(blank);
             if n + seam <= scroll.saturating_sub(skipped) {
                 skipped += n + seam;
-                below = Some(kind);
+                below = Some(entry);
                 continue;
             }
-            let blank = below.is_some_and(|b| blank_between(kind, b, calls_apart));
-            below = Some(kind);
+            below = Some(entry);
             // The blank belongs to the seam between this block and the one
             // below it, so it goes into the buffer first: rows go in
             // bottom-to-top, and a row pushed before this block's own rows ends
@@ -7470,7 +7486,7 @@ impl Host {
             return (ids, newest);
         }
         let room = *self.last_room.lock().expect("room poisoned");
-        let pane = Self::pane_geometry(room, moment.scroll.0, &self.tail_heights(room.w, moment));
+        let pane = Self::pane_geometry(room, moment.scroll.0, &self.tail_heights(room, moment));
         let ctx = crate::block::RenderCtx {
             width: room.w,
             caps: crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff),
@@ -7642,7 +7658,7 @@ impl Host {
                     // is the identity — one rect, the offset unchanged — which
                     // is why every layout in this build still composes the same
                     // frame it did before the split existed.
-                    let heights = self.tail_heights_of(&tail, rect.w, &moment);
+                    let heights = self.tail_heights_of(&tail, rect, &moment);
                     let (pane_room, scroll) = self.browse_pane_room(rect, &heights, &moment);
                     moment.scroll.0 = scroll;
                     let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
@@ -8037,7 +8053,7 @@ impl Host {
     /// reads as the conversation having been lost.
     pub fn stream_rows(&self, size: (u16, u16), moment: &Moment) -> u16 {
         let room = self.stream_room(size, moment);
-        let heights = self.tail_heights(room.w, moment);
+        let heights = self.tail_heights(room, moment);
         let (room, scroll) = self.browse_pane_room(room, &heights, moment);
         let pane = Self::pane_geometry(room, scroll, &heights);
         room.h
@@ -8373,7 +8389,7 @@ impl Host {
             idx.rows.push(None);
         }
         let mut measured_rows = 0usize;
-        let mut measured_below: Option<&'static str> = None;
+        let mut measured_below = None;
         for i in (0..slots.len()).rev() {
             if measured_rows >= budget && i < loaded_start {
                 break;
@@ -8397,12 +8413,11 @@ impl Host {
                     .is_some_and(|m| m.settled && m.id == b.id && m.run == run);
             if reusable {
                 if let Some(entry) = idx.rows[i].filter(|entry| entry.rows > 0) {
-                    let seam = measured_below
-                        .is_some_and(|below| blank_between(entry.kind, below, pres.calls_apart()));
+                    let seam = entry.blank_below(measured_below);
                     measured_rows = measured_rows
                         .saturating_add(entry.rows)
                         .saturating_add(usize::from(seam));
-                    measured_below = Some(entry.kind);
+                    measured_below = Some(entry);
                 }
                 continue;
             }
@@ -8431,12 +8446,11 @@ impl Host {
                 pres,
             );
             if let Some(entry) = entry.filter(|entry| entry.rows > 0) {
-                let seam = measured_below
-                    .is_some_and(|below| blank_between(entry.kind, below, pres.calls_apart()));
+                let seam = entry.blank_below(measured_below);
                 measured_rows = measured_rows
                     .saturating_add(entry.rows)
                     .saturating_add(usize::from(seam));
-                measured_below = Some(entry.kind);
+                measured_below = Some(entry);
             }
             let m = Measured {
                 id: b.id,
@@ -8453,17 +8467,16 @@ impl Host {
         // The suffix sum, in the walk's terms — see `skip_from`. Backwards, so
         // the slot seen last is the one *below* the current one, which is the
         // seam the newest-first walk charges to this slot.
-        let mut below: Option<&'static str> = None;
+        let mut below = None;
         let mut acc = 0usize;
-        let calls_apart = pres.calls_apart();
         idx.skip_from.clear();
         idx.skip_from.resize(slots.len() + 1, 0);
         for i in (0..slots.len()).rev() {
             if let Some(entry) = idx.rows.get(i).copied().flatten() {
                 if entry.rows > 0 {
-                    let seam = below.is_some_and(|b| blank_between(entry.kind, b, calls_apart));
+                    let seam = entry.blank_below(below);
                     acc += entry.rows + usize::from(seam);
-                    below = Some(entry.kind);
+                    below = Some(entry);
                 }
             }
             idx.skip_from[i] = acc;
@@ -8501,7 +8514,7 @@ impl Host {
                 }
                 _ => None,
             })?;
-        let heights = self.tail_heights_of(&tail, rect.w, moment);
+        let heights = self.tail_heights_of(&tail, rect, moment);
         let (pane_room, scroll) = self.browse_pane_room(rect, &heights, moment);
         let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
         self.reserve_prompt_header(&mut pane, moment);
@@ -8746,7 +8759,7 @@ impl Host {
         // This is the one place that would otherwise count rows the frame
         // declined to draw, putting them out of reach at the bottom of the
         // scroll.
-        let tail: usize = Self::cap_tail(self.tail_heights(width, moment), room.h)
+        let tail: usize = Self::cap_tail(self.tail_heights(room, moment), room.h)
             .iter()
             .map(|(_, h)| *h as usize)
             .sum();
@@ -8778,7 +8791,7 @@ impl Host {
     }
 
     /// The view modules riding the stream's tail, with the height each asks for
-    /// at this width — the declaration order of the layout, top to bottom.
+    /// in this pane — the declaration order of the layout, top to bottom.
     ///
     /// Empty when the layout declares no tail, which is every layout in this
     /// build until ADR 0020's Step 3: the pane is then the blocks' alone and the
@@ -8787,9 +8800,9 @@ impl Host {
     /// The height comes from [`ViewObject::height`](crate::module::ViewObject::height),
     /// which is a number the module computes rather than a render it does — a
     /// tail costs an arithmetic call per frame, not a second render of itself.
-    fn tail_heights(&self, width: u16, moment: &Moment) -> Vec<(String, u16)> {
+    fn tail_heights(&self, room: Rect, moment: &Moment) -> Vec<(String, u16)> {
         let ids = self.layout.tree().tail().to_vec();
-        self.tail_heights_of(&ids, width, moment)
+        self.tail_heights_of(&ids, room, moment)
     }
 
     /// [`Host::tail_heights`] for a caller that already holds the ids.
@@ -8799,7 +8812,7 @@ impl Host {
     /// can differ: a panel row mounting on another thread between the layout
     /// and the compose would have this frame draw the old arrangement's tail
     /// while the flex above placed the new one's.
-    fn tail_heights_of(&self, ids: &[String], width: u16, moment: &Moment) -> Vec<(String, u16)> {
+    fn tail_heights_of(&self, ids: &[String], room: Rect, moment: &Moment) -> Vec<(String, u16)> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(view) = self.modules.view(id) else {
@@ -8807,10 +8820,13 @@ impl Host {
                 // tail id that is not mounted is not a row of anything.
                 continue;
             };
-            let h = match view.height(moment, width) {
+            let mut h = match view.height(moment, room.w) {
                 Height::Fixed(n) | Height::Hug(n) => n,
                 Height::Fill => 1,
             };
+            if id == crate::modules::todo::ID && !moment.todo_expanded && room.h <= 18 {
+                h = h.min(crate::modules::todo::COMPACT_HEIGHT);
+            }
             out.push((id.clone(), h));
         }
         out
@@ -8872,6 +8888,16 @@ impl Host {
         // clicked buried the one asked for among the rest — the person scrolled
         // through every call's output to reach it.
         if let Some(at) = slots.iter().position(|s| s.block().id == id) {
+            if kind == "tool_call" && slots[at].block().content.always_open() {
+                let mut pres = self.presentation.write().expect("presentation poisoned");
+                if pres.tool_output == ToolOutput::Head {
+                    if !pres.full_open.remove(&id) {
+                        pres.full_open.insert(id);
+                    }
+                    pres.bump();
+                }
+                return;
+            }
             if slots[at]
                 .block()
                 .content
@@ -9011,7 +9037,7 @@ impl Host {
             index.skip_from[at]
         };
 
-        let heights = self.tail_heights(room.w, moment);
+        let heights = self.tail_heights(room, moment);
         let at_bottom = Self::pane_geometry(room, 0, &heights);
         let question_rows = if self.ask_panel_mounted() {
             0
@@ -12345,6 +12371,48 @@ mod tests {
     }
 
     #[test]
+    fn a_short_or_narrow_pane_folds_todos_to_the_current_item_and_remaining_count() {
+        let h = host_with_real_todo();
+        h.absorb(&SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                id: "plan".into(),
+                name: "todowrite".into(),
+                arguments: serde_json::json!({"todos": [
+                    {"content": "done", "status": "completed"},
+                    {"content": "next", "status": "pending"},
+                    {"content": "working", "status": "in_progress"},
+                    {"content": "later", "status": "pending"},
+                    {"content": "last", "status": "pending"}
+                ]})
+                .to_string(),
+            }],
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        });
+        for size in [(80, 18), (48, 40)] {
+            let frame = h.compose(size);
+            let todo = frame.part("todo").unwrap();
+            assert_eq!(todo.rect.h, 3);
+            assert!(todo.lines[1].plain().contains("+3"));
+            assert!(todo.lines[2].plain().contains("#3  working"));
+            let m = h.moment.read().unwrap().clone();
+            assert_eq!(h.stream_height_in(h.stream_room(size, &m), &m).1, 3);
+            assert!(h.toggle_todo_at(todo.rect.x, todo.rect.y + 1));
+            let opened = h.compose(size);
+            let all = opened.part("todo").unwrap();
+            assert_eq!(all.rect.h, 7);
+            assert!(all.lines[2].plain().contains("#1  done"));
+            assert!(all.lines[6].plain().contains("#5  last"));
+            assert!(h.toggle_todo_at(all.rect.x, all.rect.y + 1));
+        }
+        assert_eq!(h.compose((80, 40)).part("todo").unwrap().rect.h, 6);
+    }
+
+    #[test]
     fn a_planned_todo_list_scrolls_with_the_conversation() {
         // The point of the whole change, and the one thing an assertion on
         // `part("todo")` cannot tell: a panel that is *placed* is placed whether
@@ -12446,6 +12514,12 @@ mod tests {
         assert_eq!(h.moment.read().unwrap().todo_offset, 0);
         assert!(h.toggle_todo_at(3, 4));
         assert!(!h.todo_wheel(3, 6, 1));
+
+        h.hits.lock().unwrap().todo = Some(Rect::new(2, 3, 60, 2));
+        assert!(h.toggle_todo_at(3, 3), "no margin in two rows");
+        assert!(h.todo_wheel(3, 4, 100));
+        assert_eq!(h.moment.read().unwrap().todo_offset, 19);
+        assert!(h.toggle_todo_at(3, 3));
     }
 
     /// Folded, the `+N 更多` row (and any item) opens the list; open, a press on
@@ -12997,7 +13071,7 @@ mod tests {
         // fixture never reaches — which is how its first version passed against
         // a `stream_height` that had no cap at all.
         let uncapped: usize = h
-            .tail_heights(size.0, &h.moment.read().unwrap().clone())
+            .tail_heights(Rect::sized(size.0, rows), &h.moment.read().unwrap().clone())
             .iter()
             .map(|(_, h)| *h as usize)
             .sum();
@@ -15064,44 +15138,82 @@ mod tests {
         );
     }
 
-    /// Drawn in full, two calls in a row are two paragraphs: a blank row between
-    /// them, so the next step's `●` is easy to find. In the compact modes a call
-    /// is one row and the list stays a list.
     #[test]
-    fn two_calls_drawn_in_full_have_a_row_of_air_between_them() {
-        let rows = |mode: Option<crate::host::ToolOutput>| -> Vec<String> {
-            let h = fed();
-            if let Some(mode) = mode {
+    fn folded_calls_are_adjacent_until_one_opens_or_fails() {
+        let size = (80, 24);
+        for mode in [ToolOutput::Full, ToolOutput::Each] {
+            let h = parallel_reads(false);
+            if mode != ToolOutput::Full {
                 h.presentation.write().unwrap().set_tool_output(mode);
             }
-            h.compose((80, 60))
-                .part("stream")
-                .expect("the conversation")
-                .lines
-                .iter()
-                .map(|l| l.plain())
-                .collect()
-        };
-        let full = rows(None);
-        let second = full
-            .iter()
-            .position(|r| r.contains("b.rs"))
-            .expect("the second call");
-        assert!(
-            full[second - 1].trim().is_empty() && full[second - 2].contains("a.rs"),
-            "no blank row between the two calls: {:?}",
-            &full[second.saturating_sub(3)..=second]
-        );
-        let each = rows(Some(crate::host::ToolOutput::Each));
-        let second = each
-            .iter()
-            .position(|r| r.contains("b.rs"))
-            .expect("the second call");
-        assert!(
-            each[second - 1].contains("a.rs"),
-            "a compact list grew a gap: {:?}",
-            &each[second.saturating_sub(3)..=second]
-        );
+            let frame = h.compose(size);
+            let part = frame.part("stream").unwrap();
+            assert!(part.lines[0].plain().contains("c1.rs"));
+            assert!(part.lines[1].plain().contains("c2.rs"));
+            let first = h.block_at(2, part.rect.y).unwrap();
+            let second = h.block_at(2, part.rect.y + 1).unwrap();
+            assert_ne!(first.0, second.0);
+            let moment = Moment::default();
+            assert_eq!(h.stream_height(size, &moment), 2);
+            let caps = crate::block::ShapeCaps::of(&moment.caps);
+            let (scrolled, owners) = h.stream_lines(Rect::sized(80, 1), 1, caps, &moment);
+            assert!(scrolled[0].plain().contains("c1.rs"));
+            assert_eq!(owners, [Some(first)]);
+
+            h.toggle_block(first.0, first.1);
+            let open = stream_rows(&h, size);
+            assert!(
+                open[1].contains("ok") && open[2].trim().is_empty() && open[3].contains("c2.rs"),
+                "{open:?}"
+            );
+            assert_eq!(h.stream_height(size, &moment), 4);
+            assert_eq!(h.block_at(2, part.rect.y + 2), None);
+            assert_eq!(h.block_at(2, part.rect.y + 3), Some(second));
+            h.toggle_block(first.0, first.1);
+            assert_eq!(h.stream_height(size, &moment), 2);
+
+            // The conformance pair ends in a failure. Keep the air before it.
+            let h = fed();
+            h.presentation.write().unwrap().set_tool_output(mode);
+            let rows = stream_rows(&h, (80, 60));
+            let failed = rows.iter().position(|r| r.contains("b.rs")).unwrap();
+            assert!(
+                rows[failed].contains("失败")
+                    && rows[failed - 1].trim().is_empty()
+                    && rows[failed - 2].contains("a.rs"),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_diff_still_has_space_on_both_sides_in_each_mode() {
+        let h = host();
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Each);
+        emit_call(&h, Some(crate::content::Outcome::Ok("ok".into())));
+        let write = crate::content::ToolCallBlock::pending(
+            "w",
+            "write_file",
+            r#"{"file_path":"z.rs","content":"fn fresh() {}"}"#,
+        )
+        .with(crate::content::Outcome::Ok(
+            "Created z.rs (13 bytes, 1 lines)".into(),
+        ));
+        h.stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .emit(crate::block::Coord::default(), Arc::new(write));
+        emit_call(&h, Some(crate::content::Outcome::Ok("ok".into())));
+        let rows = h.transcript_lines(80, &Moment::default());
+        assert!(rows[0].plain().contains("a.rs") && rows[1].plain().trim().is_empty());
+        assert!(rows[2].plain().contains("WriteFile"));
+        let last = rows.len() - 1;
+        assert!(rows[last - 2].plain().contains("fn fresh"));
+        assert!(rows[last - 1].plain().trim().is_empty() && rows[last].plain().contains("a.rs"));
     }
 
     #[test]
@@ -15912,6 +16024,57 @@ mod tests {
     }
 
     #[test]
+    fn a_head_preview_of_a_write_opens_without_folding_away_the_diff() {
+        let h = host();
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Head);
+        let source: String = (0..405).map(|n| format!("line-{n}\n")).collect();
+        let write = crate::content::ToolCallBlock::pending(
+            "c",
+            "write_file",
+            serde_json::json!({"file_path": "big.rs", "content": source}).to_string(),
+        )
+        .with(crate::content::Outcome::Ok(
+            "Overwrote big.rs (was 1000 lines, now 405 lines, -595)\n\
+             ⚠ WARNING: file shrank by 60%."
+                .into(),
+        ));
+        h.stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .emit(crate::block::Coord::default(), Arc::new(write));
+        let size = (80, 60);
+        let frame = h.compose(size);
+        let stream = frame.part("stream").unwrap();
+        assert!(stream
+            .lines
+            .iter()
+            .any(|l| l.plain().contains("WARNING: file shrank")));
+        let seam = stream
+            .lines
+            .iter()
+            .position(|l| l.plain().contains("点击展开"))
+            .unwrap();
+        let (id, kind) = h.block_at(2, stream.rect.y + seam as u16).unwrap();
+        let rows = || {
+            h.transcript_lines(80, &Moment::default())
+                .into_iter()
+                .map(|r| r.plain())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!rows().contains("line-212"));
+        h.toggle_block(id, kind);
+        assert!(rows().contains("line-212"));
+        assert!(h.reading_text(&Moment::default()).contains(&source));
+        h.toggle_block(id, kind);
+        assert!(rows().contains("点击展开") && rows().contains("line-399"));
+    }
+
+    #[test]
     fn each_draws_one_row_a_call_and_merges_nothing() {
         // The mode that used to be unspellable. `Folded` meant both "one row
         // each" and "one lid for the run", so asking for the first got the
@@ -15987,44 +16150,55 @@ mod tests {
         assert!(broken.contains("1 失败"), "{broken}");
     }
 
-    #[test]
-    fn a_lid_says_how_many_of_the_run_failed_not_only_the_last() {
-        // The lid draws the *last* call's result and nothing else, so a run
-        // whose first call failed and whose second succeeded would read as one
-        // that never failed — and the red on a failed call is the one thing a
-        // fold has to keep. Built by hand rather than taken from the corpus,
-        // which fails the call it also shows last.
+    fn parallel_reads(first_fails: bool) -> Host {
         let h = host();
-        h.presentation
-            .write()
-            .unwrap()
-            .set_tool_output(crate::host::ToolOutput::Group);
-        let call = |id: &str| SessionEvent::AssistantMessage {
+        h.absorb(&SessionEvent::AssistantMessage {
             turn: 1,
             round: 1,
             text: String::new(),
             reasoning: String::new(),
-            tool_calls: vec![atomcode_kernel::tool::ToolCall {
-                id: id.into(),
-                name: "read_file".into(),
-                arguments: format!(r#"{{"file_path":"{id}.rs"}}"#),
-            }],
+            tool_calls: ["c1", "c2"]
+                .into_iter()
+                .map(|id| atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"file_path":"{id}.rs"}}"#),
+                })
+                .collect(),
             reasoning_blocks: Vec::new(),
             meta: None,
-        };
-        let result = |id: &str, is_error: bool| SessionEvent::ToolResultLogged {
-            turn: 1,
-            round: 1,
-            call_id: id.into(),
-            content: if is_error { "boom" } else { "ok" }.into(),
-            is_error,
-            images: Vec::new(),
-        };
-        h.absorb(&call("c1"));
-        h.absorb(&result("c1", true)); // fails
-        h.absorb(&call("c2"));
-        h.absorb(&result("c2", false)); // and the one the lid shows succeeds
+        });
+        for (id, is_error) in [("c1", first_fails), ("c2", false)] {
+            h.absorb(&SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: id.into(),
+                content: if is_error { "boom" } else { "ok" }.into(),
+                is_error,
+                images: Vec::new(),
+            });
+        }
+        h
+    }
 
+    #[test]
+    fn a_lid_says_how_many_of_the_run_failed_not_only_the_last() {
+        // The first call failed and the one the live lid shows succeeded.
+        let h = parallel_reads(true);
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Group);
+        h.set_activity(crate::moment::Activity::Working);
+        let live = stream_rows(&h, (80, 40)).join("\n");
+        assert!(
+            live.contains("ReadFile(c2.rs)") && live.contains("ok") && live.contains("1 失败"),
+            "{live}"
+        );
+        assert!(stream_rows(&h, (12, 40)).join("\n").contains("1 失败"));
+
+        h.set_activity(crate::moment::Activity::Idle);
+        assert!(stream_rows(&h, (12, 40)).join("\n").contains("1 失败"));
         let rows: Vec<String> = h
             .compose((80, 40))
             .part("stream")
@@ -16921,6 +17095,41 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_turn_opens_its_usage_on_click_and_in_the_reader() {
+        let h = fed();
+        let size = (110, 60);
+        let frame = h.compose(size);
+        let part = frame.part("stream").unwrap();
+        let index = part
+            .lines
+            .iter()
+            .position(|r| r.plain().contains("✻ Done"))
+            .unwrap();
+        let summary = part.lines[index].plain();
+        assert!(
+            summary.contains("0ms") && summary.contains("2 工具"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("点击展开")
+                && !summary.contains("tokens")
+                && !summary.contains("缓存"),
+            "{summary}"
+        );
+        assert!(h.reading_text(&Moment::default()).contains("880 tokens"));
+        let (id, kind) = h.block_at(2, part.rect.y + index as u16).unwrap();
+        assert_eq!(kind, "turn_end");
+        h.toggle_block(id, kind);
+        let open = stream_rows(&h, size).join("\n");
+        assert!(
+            open.contains("1 轮") && open.contains("880 tokens") && open.contains("本轮缓存 33%"),
+            "{open}"
+        );
+        h.toggle_block(id, kind);
+        assert_eq!(stream_rows(&h, size)[index], summary);
+    }
+
+    #[test]
     fn the_closing_summary_has_a_row_of_air_on_both_sides() {
         // The summary is the one row that is *about* the transcript: pressed
         // against the prose above and the next question below, it reads as one
@@ -17589,6 +17798,7 @@ mod tests {
                 *k,
                 "tool_call"
                     | "reasoning"
+                    | "turn_end"
                     | "vl_caption"
                     | "injected:background"
                     | "injected:peer"
@@ -17603,6 +17813,11 @@ mod tests {
         assert!(
             kinds.contains(&"tool_call"),
             "a tool call is a lid: {kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|&&kind| kind == "turn_end").count(),
+            1,
+            "only the clean finish offers usage details: {kinds:?}"
         );
     }
 
@@ -18367,7 +18582,7 @@ mod tests {
         let m = h.moment.read().unwrap().clone();
         let rows = h.stream_rows(size, &m) as usize;
         let uncapped: usize = h
-            .tail_heights(size.0, &m)
+            .tail_heights(h.stream_room(size, &m), &m)
             .iter()
             .map(|(_, h)| *h as usize)
             .sum();
@@ -18622,6 +18837,33 @@ mod tests {
             lid.iter().any(|r| r.contains("fix the build")),
             "shown: scrolled to the limit and the first thing said is gone: {lid:?}"
         );
+    }
+
+    #[test]
+    fn a_hidden_nudge_can_be_read_without_hiding_the_budget_stop() {
+        let h = host();
+        let original = "Tools are disabled for this closing request.";
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            origin: atomcode_harness::session::InjectionOrigin::InternalNudge,
+            text: original.into(),
+        });
+        h.absorb(&SessionEvent::TurnEnd {
+            turn: 1,
+            stop: atomcode_harness::seams::StopReason::MaxRounds,
+            error: None,
+        });
+        let screen = || stream_rows(&h, (80, 24)).join("\n");
+        let hidden = screen();
+        assert!(!hidden.contains(original) && !hidden.contains("[nudge]"));
+        assert!(hidden.contains(&*crate::i18n::t(crate::i18n::Msg::StopMaxRounds)));
+        let toggle = || h.presentation.write().unwrap().toggle("injected:nudge");
+        toggle();
+        assert!(screen().contains("[nudge]") && !screen().contains(original));
+        toggle();
+        assert!(screen().contains(original));
+        toggle();
+        assert_eq!(screen(), hidden);
     }
 
     #[test]

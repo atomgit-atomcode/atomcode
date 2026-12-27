@@ -267,16 +267,13 @@ impl View for Todo {
             return Vec::new();
         }
 
-        let margin = if vp.rect.h >= ROWS {
-            MARGIN as usize
-        } else {
-            0
-        };
+        let margin = usize::from(top_margin(vp.rect.h));
         // The window is told what is left once the margin has been taken off the
         // rect — it counts the header itself, so handing it the full height
         // would push one item below the fold to make room for a blank row.
         let budget = (vp.rect.h as usize).saturating_sub(margin);
-        let compact_rows = compact(items, budget);
+        let compact_budget = if w < NARROW { budget.min(2) } else { budget };
+        let compact_rows = compact(items, compact_budget);
         // A disclosure hint promises more content. Do not advertise it when
         // the compact panel already shows every item (including completed ones).
         let can_expand = compact_rows
@@ -291,6 +288,17 @@ impl View for Todo {
         };
         let (completed, in_progress, total) = todo_counts(items);
         let open = total.saturating_sub(completed + in_progress);
+        // One body row: put the remaining open count on the header itself.
+        let remaining = total.saturating_sub(completed + 1);
+        let summary = if !vp.moment.todo_expanded && compact_budget == 2 && remaining > 0 {
+            crate::i18n::product::t(crate::i18n::product::Msg::TodoPanelMore { n: remaining })
+        } else {
+            t(Msg::TodoCounts {
+                completed,
+                in_progress,
+                open,
+            })
+        };
         let unicode = vp.moment.caps.unicode;
         let label = theme::fg(Role::Secondary).bold();
         let counts = theme::fg(Role::Muted);
@@ -301,14 +309,14 @@ impl View for Todo {
         let done = theme::fg(Role::Muted);
         let plain = theme::fg(Role::Secondary);
 
-        // The margin, only when the rect can seat it as well as the header —
+        // The margin, only when the rect can seat the header and a task —
         // the same bargain `live` strikes, and for the same reason: the host
         // clips to `height`, so emitting a blank row it would keep in place of
         // the header is the one way this could draw a plan panel that says
         // nothing. Above the header only: below the last item is the
         // conversation's own edge, and a margin there would be a second row of
         // nothing between the panel and whatever the reader scrolled to.
-        let mut out: Vec<Line> = Vec::with_capacity(ROWS as usize);
+        let mut out: Vec<Line> = Vec::with_capacity(COMPACT_HEIGHT as usize);
         for _ in 0..margin {
             out.push(Line::empty());
         }
@@ -325,15 +333,7 @@ impl View for Todo {
                     ),
                     label,
                 ),
-                El::styled(
-                    t(Msg::TodoCounts {
-                        completed,
-                        in_progress,
-                        open,
-                    })
-                    .into_owned(),
-                    counts,
-                ),
+                El::styled(summary.into_owned(), counts),
                 El::styled(
                     if w >= 60 && state.plan.has_sources(&vp.moment.undone) {
                         " · /todo source".to_string()
@@ -426,10 +426,12 @@ impl View for Todo {
     /// leaving a blank row of chrome over the conversation between plans. Asked
     /// for here, it arrives and leaves with the panel, from the same predicate
     /// `render` draws from. See `live.rs` for the same bargain.
-    fn height(state: &State, moment: &Moment, _: u16) -> Height {
+    fn height(state: &State, moment: &Moment, width: u16) -> Height {
         let plan = shown(state, moment);
         let items = if moment.todo_expanded {
             plan.len()
+        } else if width < NARROW {
+            usize::from(!plan.is_empty())
         } else {
             let open = plan
                 .iter()
@@ -453,9 +455,18 @@ impl View for Todo {
 /// of nothing claimed from the conversation to say the same thing twice.
 const MARGIN: u16 = 1;
 
-/// What the panel asks for when it is up: the margin, the header, and at least
-/// one item. The threshold `render` uses to decide whether the margin fits.
-const ROWS: u16 = 1 + MARGIN;
+/// One task plus the header and its margin, also used on short panes.
+pub(crate) const COMPACT_HEIGHT: u16 = MARGIN + 2;
+const NARROW: u16 = 60;
+
+/// Leave room for one item before spending a row on the margin.
+pub(crate) fn top_margin(height: u16) -> u16 {
+    if height >= COMPACT_HEIGHT {
+        MARGIN
+    } else {
+        0
+    }
+}
 
 /// One line of the body, after the fold and before the styles.
 enum Row {
@@ -625,6 +636,27 @@ mod tests {
             },
             80,
         )
+    }
+
+    #[test]
+    fn two_rows_keep_the_current_task_and_one_row_keeps_the_header() {
+        let state = fold(&[plan(
+            r#"{"todos":[{"content":"next","status":"pending"},{"content":"working","status":"in_progress"}]}"#,
+        )]);
+        let moment = Moment::default();
+        assert_eq!(Todo::height(&state, &moment, 48), Height::Hug(3));
+        let draw =
+            |state: &State, h| Todo::render(state, &Viewport::new(Rect::sized(48, h), &moment));
+        assert!(draw(&state, 0).is_empty());
+        assert!(draw(&State::default(), 2).is_empty());
+        let one = draw(&state, 1);
+        assert_eq!(one.len(), 1);
+        let title = crate::i18n::product::t(crate::i18n::product::Msg::TodoPanelTitle);
+        assert!(one[0].plain().starts_with(title.as_ref()));
+        let two = draw(&state, 2);
+        assert_eq!(two.len(), 2);
+        assert!(two[0].plain().contains("+1"));
+        assert!(two[1].plain().contains("#2  working"));
     }
 
     #[test]

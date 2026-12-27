@@ -1112,6 +1112,53 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wait_keeps_the_clock_and_progress_while_the_footer_stays_quiet() {
+        use crate::modules::status::{Status, WORKING_FRAMES};
+
+        let _locale = crate::i18n::test_lock();
+        let facts = a_turn();
+        let state = fold(&facts);
+        let mut status = crate::modules::status::State::default();
+        for fact in &facts {
+            Status::absorb(&mut status, fact);
+        }
+        let mut moment = Moment {
+            turn_open: true,
+            now: Timestamp::millis(12_000),
+            quiet_since: Some(Timestamp::millis(0)),
+            turn_started: Some(Timestamp::millis(0)),
+            ..Moment::default().working()
+        };
+        moment.caps.unicode = true;
+        let live = line_at(&state, &moment, 120);
+        let waiting = t(Msg::LiveWaitingLong);
+        let elapsed = t(Msg::LiveElapsed { took: "12s" });
+        assert!(
+            live.contains(waiting.as_ref()) && live.contains(elapsed.as_ref()),
+            "{live}"
+        );
+        assert!(live.contains("↑ 1.2K") && live.contains("↓ 80"), "{live}");
+        let footer =
+            |m: &Moment| Status::render(&status, &Viewport::new(Rect::sized(120, 1), m)).remove(0);
+        let line = footer(&moment);
+        assert!(!line.plain().contains(waiting.as_ref()));
+        assert!(!line.plain().contains(elapsed.as_ref()));
+        let cat_style = |line: &Line| {
+            line.spans
+                .iter()
+                .find(|s| s.text == WORKING_FRAMES[0])
+                .unwrap()
+                .style
+        };
+        assert_eq!(cat_style(&line), theme::fg(Role::Muted));
+        moment.scroll = crate::moment::ScrollPos(10);
+        assert_eq!(cat_style(&footer(&moment)), theme::fg(Role::Warning));
+        moment.scroll = crate::moment::ScrollPos::BOTTOM;
+        moment.footer = crate::footer::Footer::read("activity,model", "activity=accent").0;
+        assert_eq!(cat_style(&footer(&moment)), theme::fg(Role::Accent));
+    }
+
+    #[test]
     fn a_quiet_turn_keeps_normal_status_and_elapsed_clock() {
         let state = fold(&[
             SessionEvent::TurnStart { turn: 1 },
