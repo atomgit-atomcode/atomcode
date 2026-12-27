@@ -2702,16 +2702,18 @@ struct CodingCompaction {
     token_limit: Option<u32>,
     stub_recent_budget: Option<u32>,
     provider: crate::on_harness::SharedCompactionProviders,
-    /// `[compaction].summary_model`, as a model selection id. Resolved per call
-    /// (like the side provider) so a config edit or a `/model` swap is honoured
-    /// by the next compaction without remounting this row. `None` keeps the
-    /// side-provider default.
+    /// `[compaction].summary_model`, as a model selection id. Assembled once at
+    /// `apply()` from the plugin (which `compose_hosted` builds at mount), so a
+    /// config edit reaches the next compaction only after the agent is rebuilt —
+    /// the same lifetime as every other `[compaction]` setting. `None` keeps the
+    /// conversation model.
     summary_model: Option<String>,
     /// The host-injected `SubagentModelProviders` the selection id builds
     /// through — the SAME chain the subagent tiers use, so signing, product
     /// dirs, usage recording and telemetry are handled once, not re-resolved
-    /// here. `None` when the host built no subagent chain (a bare factory
-    /// then stands in, unmetered).
+    /// here. `None` when the host built no subagent chain: the configured rung
+    /// then yields nothing and the conversation model stands in — there is no
+    /// in-row bare factory (that would re-resolve the environment in the row).
     summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 

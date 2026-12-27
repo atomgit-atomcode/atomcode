@@ -580,6 +580,16 @@ theme = "auto"
 # model = "your-fast-model"
 # context_window = 64000
 # capable_model = 0
+# A dedicated cheap summariser is its own account + model entry; point
+# `summary_model` below at it (any id defined under [models.<id>]).
+# [provider_accounts.cheap]
+# provider = "openai"
+# base_url = "https://your-gateway.example/v1"
+# api_key = "${MY_GATEWAY_API_KEY}"
+# [models.cheap/summary]
+# account = "cheap"
+# model = "your-cheap-summary-model"
+# context_window = 128000
 
 # =============================================================================
 # Context compaction (optional)
@@ -594,7 +604,9 @@ theme = "auto"
 #                             # stored history at the cold rate; this is the one moment to act on it.
 # summary_model = "cheap/summary" # Optional model-selection id that writes the compaction summaries,
 #                                 # so the drain bill lands on a cheap account instead of the
-#                                 # conversation's paid one. Omitted: the conversation model,
+#                                 # conversation's paid one. The id must exist under [models.<id>]
+#                                 # (see the cheap/summary entry above); an unknown id falls back to
+#                                 # the conversation model. Omitted: the conversation model,
 #                                 # exactly as before this setting existed. ADR 0015 warns
 #                                 # the summary model must not be *too* cheap — a bad summary makes
 #                                 # the main conversation carry wrong memory from then on.
