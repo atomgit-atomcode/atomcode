@@ -52,6 +52,10 @@ test('copy ranges include every segment and transparent notice, stopping at real
   ];
   assert.deepEqual(assistantTurnRange(messages, 3), { start: 1, end: 4 });
   assert.deepEqual(assistantTurnRange(messages, 5), { start: 5, end: 6 });
+  const woken: TimelineMessage[] = [{ role: 'user', parts: [] }, { role: 'assistant', parts: [tool(1)], ts: 1 },
+    { role: 'assistant', parts: [tool(2)], ts: 2 }];
+  assert.deepEqual(assistantTurnRange(woken, 1), { start: 1, end: 2 });
+  assert.deepEqual(assistantTurnRange(woken, 2), { start: 2, end: 3 }, 'a turn that started by itself is copied alone');
 });
 
 test('session cache eviction retains latest sessions and never modifies payloads', () => {

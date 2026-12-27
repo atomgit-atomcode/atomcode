@@ -6,6 +6,7 @@
 // rule turns it into the same bottom drawer as every other panel.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { repositoryMoved } from '../lib/gitTarget';
 import {
   ApiCallError,
   gitStatus,
@@ -97,7 +98,7 @@ export function SourceControl({ sessionId, onClose, onPick }: SourceControlProps
       const next = await gitStatus(sessionId);
       if (closed.current) return;
       const supported = !!next.working_dir && (!next.repo || !!next.root);
-      const moved = status && (status.root || status.working_dir) !== (next.root || next.working_dir);
+      const moved = status && repositoryMoved(status, next);
       if (moved || !supported) {
         setMessage('');
         setCloneUrl('');

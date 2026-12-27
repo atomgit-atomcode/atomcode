@@ -149,3 +149,39 @@ test('retry details collect across assistant rounds but stop at the next turn', 
   assert.deepEqual(processes.get(5)?.retryDiagnostics, ['current']);
   assert.deepEqual(messages[1].retryDiagnostics, ['first', 'second']);
 });
+test('a turn that started by itself neither folds the answer before it nor counts from its message', () => {
+  const step = (id: string): MsgPart => ({ kind: 'tool', tool: { id, name: 'bash', args: '{}', status: 'done' } });
+  const answer = (text: string): MsgPart => ({ kind: 'text', text });
+  const asked: ProcessMessage[] = [
+    { role: 'user', ts: 1000, turnAnchorId: 'mine', parts: [answer('build in the background')] },
+    { role: 'assistant', replyId: 'r1', ts: 4000, parts: [step('a'), answer('started, here is the full answer')] },
+  ];
+  const woken: ProcessMessage = { role: 'assistant', replyId: 'r2', parts: [step('b'), answer('the build passed')] };
+  const running = turnProcesses([...asked, woken], true);
+  assert.equal(running.get(1)!.last, 1);
+  assert.equal(running.get(1)!.foldable, true, 'its steps fold, its answer stays');
+  assert.deepEqual(running.get(1)!.finalParts, [answer('started, here is the full answer')]);
+  assert.equal(running.get(1)!.duration, 3000);
+  assert.equal(running.get(2)!.foldable, false);
+  const done = turnProcesses([...asked, { ...woken, ts: 99_000, turnDuration: 5000 }]);
+  assert.equal(done.get(2)!.duration, 5000);
+  assert.equal(done.get(2)!.key, running.get(2)!.key, 'what the reader opened stays open when it ends');
+  assert.notEqual(done.get(1)!.key, done.get(2)!.key);
+  const stored = turnProcesses([...asked, { ...woken, replyId: undefined, ts: 99_000 }]);
+  assert.equal(stored.get(2)!.duration, undefined, 'no start is known: no time is claimed');
+});
+test('turns without any clock keep their keys when earlier pages arrive', () => {
+  const turn = (id: string, ts?: number): ProcessMessage[] => [
+    { role: 'user', parts: [{ kind: 'text', text: 'go' }] },
+    { role: 'assistant', parts: [{ kind: 'tool', tool: { id, name: 'bash', args: '{}', status: 'done' } }] },
+    { role: 'assistant', ts, parts: [{ kind: 'text', text: 'done' }] },
+  ];
+  for (const ts of [undefined, 9000]) {
+    const key = turnProcesses(turn('recent', ts)).get(1)!.key;
+    const longer = turnProcesses([...turn('older'), ...turn('recent', ts)]);
+    assert.equal(longer.get(4)!.key, key);
+    assert.notEqual(longer.get(1)!.key, key);
+  }
+  const reused = turnProcesses([...turn('call_0'), ...turn('call_0')]);
+  assert.notEqual(reused.get(1)!.key, reused.get(4)!.key, 'even when call ids repeat');
+});

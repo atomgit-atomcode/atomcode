@@ -1,5 +1,6 @@
 import type { MsgPart } from './toolRows.ts';
 import { stepFailed } from './toolRuns.ts';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 export interface ProcessMessage {
   role: 'user' | 'assistant' | 'system';
@@ -9,6 +10,11 @@ export interface ProcessMessage {
   turnId?: number;
   turnAnchorId?: string;
   turnStop?: string;
+  /** The browser-local id of a reply streamed here. */
+  replyId?: string;
+  selfStarted?: boolean;
+  /** How long a turn without a message of its own ran. */
+  turnDuration?: number;
   retryDiagnostics?: string[];
   archiveKey?: string;
   retainedHistory?: boolean;
@@ -56,11 +62,15 @@ export interface TurnProcess {
   foldable: boolean;
 }
 
-function turnIdentity(user: ProcessMessage | undefined, start: number, timestamps: Map<number, number>) {
+/** Never a row number: earlier pages arriving would rename every turn, and
+ * whatever the reader had opened in one would close. */
+function turnIdentity(user: ProcessMessage | undefined, timestamps: Map<number, number>,
+  selfStarted?: ProcessMessage, end?: number) {
+  if (selfStarted) return `self-${selfStarted.replyId ?? end ?? ''}`;
   if (user?.sourceSeq != null) return `seq-${user.sourceSeq}`;
   if (user?.turnAnchorId) return user.turnAnchorId;
   if (user?.turnId != null) return `turn-${user.turnId}`;
-  if (user?.ts == null) return `index-${start}`;
+  if (user?.ts == null) return `until-${end ?? ''}`;
   // Older history may only have a timestamp. Keep that anchor stable when
   // earlier pages arrive, while distinguishing turns with the same clock.
   const occurrence = timestamps.get(user.ts) ?? 0;
@@ -73,14 +83,14 @@ function turnIdentity(user: ProcessMessage | undefined, start: number, timestamp
 export function turnProcesses(messages: readonly ProcessMessage[], running = false): Map<number, TurnProcess> {
   const result = new Map<number, TurnProcess>();
   const timestamps = new Map<number, number>();
+  const names = new Map<string, number>();
+  const selfStarted = selfStartedTurns(messages);
   let start = 0;
   while (start < messages.length) {
     let end = start + 1;
-    while (end < messages.length && (messages[end].role !== 'user' || messages[end].retainedHistory)) end++;
+    while (end < messages.length && !selfStarted.has(end)
+      && (messages[end].role !== 'user' || messages[end].retainedHistory)) end++;
     const user = messages[start].role === 'user' ? messages[start] : undefined;
-    // Every turn consumes a timestamp occurrence, process or not, so a later
-    // same-clock key cannot shift when an earlier turn gains its first tool.
-    const identity = turnIdentity(user, start, timestamps);
     const indexes: number[] = [];
     let tools = 0;
     let failed = 0;
@@ -105,6 +115,10 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
       unsafe ||= summary.unsafe;
     }
     const last = indexes[indexes.length - 1];
+    // Every turn consumes a timestamp occurrence, process or not, so a later
+    // same-clock key cannot shift when an earlier turn gains its first tool.
+    const identity = turnIdentity(user, timestamps, selfStarted.has(start) ? messages[start] : undefined,
+      last != null ? messages[last].ts : undefined);
     if (last != null && tailSummary) {
       const tail = messages[last];
       const finalStart = tailSummary.finalStart;
@@ -112,10 +126,13 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
       const hasAnswer = tailSummary.hasAnswer && (!tail.archiveKey || Boolean(tail.processSummary));
       const hasProcess = indexes.length > 1 || finalStart > 0;
       if (hasProcess) {
+        const name = `${identity}/${firstTool ?? 'text'}`;
+        const same = names.get(name) ?? 0;
+        names.set(name, same + 1);
         const group: TurnProcess = {
-          key: `${identity}/${firstTool ?? 'text'}`,
+          key: same ? `${name}/${same}` : name,
           first: indexes[0], last, finalParts, tools, failed, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
-          duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : undefined,
+          duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
           foldable: hasAnswer && !unsafe && !(running && (end === messages.length || tail.ts == null)),
         };
         for (const index of indexes) result.set(index, group);

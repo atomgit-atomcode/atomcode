@@ -1,5 +1,6 @@
 import { boundedTimelineRange, type TimelineMessage } from './timelineMemory.ts';
 import type { TurnProcess } from './turnProcess.ts';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 /** Outer pages never cut a collapsed conversation in half. Expanded processes
  * retain a bounded inner window; only their user prompt and final answer are
@@ -11,9 +12,10 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
   // window so an earlier collapsed process cannot evict newer conversations.
   const windowStart = range.start;
   const groups: { start: number; end: number }[] = [];
+  const selfStarted = selfStartedTurns(messages);
   for (let index = 0; index < messages.length;) {
     let end = index + 1;
-    while (end < messages.length && (messages[end].role !== 'user'
+    while (end < messages.length && !selfStarted.has(end) && (messages[end].role !== 'user'
       || (messages[end] as TimelineMessage & { retainedHistory?: boolean }).retainedHistory)) end++;
     groups.push({ start: index, end }); index = end;
   }

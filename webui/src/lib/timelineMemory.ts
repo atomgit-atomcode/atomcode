@@ -1,10 +1,13 @@
 import type { MsgPart } from './toolRows';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 /** Display segments, not runtime messages. Splitting never changes the session log. */
 export interface TimelineMessage {
   role: 'user' | 'assistant' | 'system';
   parts: MsgPart[];
   ts?: number;
+  replyId?: string;
+  selfStarted?: boolean;
   pendingSteerId?: string;
   retryDiagnostics?: string[];
   archiveKey?: string;
@@ -53,10 +56,11 @@ export function timelineRange(count: number, size: number, start: number | null)
 }
 
 export function assistantTurnRange(messages: readonly TimelineMessage[], index: number) {
+  const selfStarted = selfStartedTurns(messages);
   let start = index;
-  while (start > 0 && messages[start - 1].role !== 'user') start -= 1;
+  while (start > 0 && messages[start - 1].role !== 'user' && !selfStarted.has(start)) start -= 1;
   let end = index + 1;
-  while (end < messages.length && messages[end].role !== 'user') end += 1;
+  while (end < messages.length && messages[end].role !== 'user' && !selfStarted.has(end)) end += 1;
   return { start, end };
 }
 

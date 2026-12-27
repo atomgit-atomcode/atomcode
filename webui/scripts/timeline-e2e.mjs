@@ -155,7 +155,12 @@ try {
     await page.locator('.msg-search-close').click();
     await page.locator('.jump-to-bottom').click();
     await page.evaluate(() => navigator.clipboard.writeText('before-copy'));
+    // The two live turns had no message of their own: each is copied alone, and
+    // the recorded turn above them still whole.
     await page.locator('.msg-copy-btn').last().click();
+    await until(() => page.evaluate(async () => (await navigator.clipboard.readText()).includes('new-live-text')));
+    assert.ok(!(await page.evaluate(() => navigator.clipboard.readText())).includes('output-999'));
+    await page.locator('.msg-copy-btn').nth(await page.locator('.msg-copy-btn').count() - 3).click();
     await until(() => page.evaluate(async () => { const text = await navigator.clipboard.readText(); return text.includes('output-0') && text.includes('needle-5') && text.includes('output-999'); }));
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     assert.ok(copied.includes('output-0') && copied.includes('needle-5') && copied.includes('output-999'));

@@ -111,6 +111,7 @@ try{
   if (pending) await confirm();
   assert.equal(await trigger.locator('.model-selector-label').innerText(),'Auto');
   assert.equal(modeInputs.at(-1)?.persist,false,'Auto mode stays scoped to the conversation');
+  assert.equal(await page.getByText('saved it as the default',{exact:false}).count(),0);
   await page.locator('.message-input').fill('First turn after switching');
   await page.locator('.message-input').press('Enter');
   await page.getByText('Turn reply 1',{exact:true}).waitFor();
@@ -190,6 +191,7 @@ try{
   await selectMode('Plan');
   await page.waitForFunction(()=>document.querySelector('.mode-selector .model-selector-label')?.textContent==='Plan');
   assert.equal(modeInputs.at(-1)?.persist,true,'Plan saves as the startup default');
+  await page.locator('.session-switch-notice').getByText('Switched to Plan and saved it as the default',{exact:false}).waitFor();
   assert.match(await page.locator('.model-selector-trigger').last().innerText(),/fast-wire/);
   await selectMode('Build');
   await page.locator('.message-input').focus();

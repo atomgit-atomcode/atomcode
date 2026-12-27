@@ -79,6 +79,7 @@ const zh = {
   'modeBindings.changed': '已进入 {mode} · {model} · 思考强度 {effort}',
   'modeBindings.temporaryNotice': '临时使用所选模型；下次切换模式时恢复配置绑定。',
   'modeBindings.notKept': '模式已切换，但未能保存为默认模式，重启后会恢复旧值：{error}',
+  'modeBindings.savedAsDefault': '已切换到 {mode}，并设为默认模式：终端、atomcode -p 和编辑器下次启动时也会用它。',
   'modeBindings.autoSessionOnly': '自动模式不会保存为启动默认模式；如需长期使用请在设置中修改。',
   'cmd.model.notKept': '模型已切换，但未能保存为默认模型，重启后会恢复旧值：{error}',
 
@@ -1495,6 +1496,7 @@ const en: Record<MsgKey, string> = {
   'modeBindings.changed': '{mode} · {model} · reasoning effort {effort}',
   'modeBindings.temporaryNotice': 'Temporary model selection; switching modes reapplies the configured binding.',
   'modeBindings.notKept': 'Mode switched, but saving it as the default failed; it will revert after restart: {error}',
+  'modeBindings.savedAsDefault': 'Switched to {mode} and saved it as the default: the terminal, atomcode -p and editors will start in it too.',
   'modeBindings.autoSessionOnly': 'Auto is not saved as the startup default; change it in settings to make it permanent.',
   'cmd.model.notKept': 'Model switched, but saving it as the default failed; it will revert after restart: {error}',
 

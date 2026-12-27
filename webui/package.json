@@ -19,6 +19,7 @@
     "test:session-fork": "node scripts/session-fork-e2e.mjs",
     "test:session-browse": "node scripts/session-browse-e2e.mjs",
     "test:parallel-session-stream": "node scripts/parallel-session-stream-e2e.mjs",
+    "test:live-turn-continuity": "node scripts/live-turn-continuity-e2e.mjs",
     "test:terminal-follow": "node scripts/terminal-follow-e2e.mjs",
     "test:team-members": "node scripts/team-members-e2e.mjs",
     "test:attach-menu": "node scripts/attach-menu-e2e.mjs",
