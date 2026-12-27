@@ -12,7 +12,7 @@ use crate::i18n::product::{t as pt, Msg as PMsg};
 use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
-use atomcode_capabilities::tools::bash::{polled_status, started_job, PolledStatus};
+use atomcode_capabilities::tools::bash::{failed_exit, polled_status, started_job, PolledStatus};
 use atomcode_capabilities::tools::request_user_input::{
     parse_batch, read_result, ReadAnswer, REQUEST_USER_INPUT_KIND,
 };
@@ -1407,7 +1407,8 @@ const WRITE_EXCERPT: usize = 10;
 /// How much of an edit's diff, or of the list of files a replace touched.
 const EDIT_EXCERPT: usize = 30;
 
-/// How a command that went to the background is getting on.
+/// How a command is getting on where its result alone does not say: one that
+/// went to the background, or one that ran to its end and failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
     Running,
@@ -1817,7 +1818,12 @@ impl ToolCallBlock {
         // agrees about the job.
         let job = match &outcome {
             Outcome::Ok(text) | Outcome::Failed(text) if self.name != "bash_poll" => {
-                started_job(text).map(|_| Job::Running)
+                started_job(text).map(|_| Job::Running).or_else(|| {
+                    // The tool ran it, so the result is no error; the command failed.
+                    let ran = matches!(outcome, Outcome::Ok(_))
+                        && matches!(self.name.as_str(), "bash" | "pwsh");
+                    ran.then(|| failed_exit(text))?.map(Job::Exited)
+                })
             }
             // A look at a job that is still going has no news to mark.
             Outcome::Ok(text) => polled_status(text)
@@ -2081,13 +2087,15 @@ impl ToolCallBlock {
         .truncate(w as usize)
     }
 
-    /// What a background command is doing, in a word. Nothing for one that
-    /// ended well: its mark says that, like any other step's.
+    /// What a command is doing, or how it failed, in a word. Nothing for one
+    /// that ended well: its mark says that, like any other step's.
     fn job_note(&self) -> Option<(String, Style)> {
         let (said, style) = match self.job? {
             Job::Running => (t(Msg::StepInBackground), muted()),
             Job::Left => (t(Msg::StepLeftInBackground), muted()),
             Job::Exited(0) => return None,
+            // No code to give: a signal ended it.
+            Job::Exited(-1) => (pt(PMsg::SubagentStatusFailed), bad()),
             Job::Exited(code) => (t(Msg::StepExitCode { code }), bad()),
             Job::Killed => (pt(PMsg::SubagentStatusStopped), muted()),
         };
@@ -2966,15 +2974,16 @@ impl ToolCallBlock {
     /// Whether `next` is this step again: the same call, or another one made for
     /// a reason given in the same words. Not when it went differently — a retry
     /// that worked, or that broke, is news — nor while it runs, and not a
-    /// background command: those rows have a state of their own to show.
+    /// background command, whose row has a state of its own to show, unless both
+    /// failed the same way.
     pub(crate) fn is_done_over_by(&self, next: &Self) -> bool {
         let went_alike = matches!(
             (&self.outcome, &next.outcome),
             (Outcome::Ok(_), Outcome::Ok(_)) | (Outcome::Failed(_), Outcome::Failed(_))
         );
         went_alike
-            && self.job.is_none()
-            && next.job.is_none()
+            && self.job == next.job
+            && (self.job.is_none() || self.is_failed())
             && (self.reason().is_some_and(|why| next.reason() == Some(why))
                 || self.name == next.name
                     && self.args_without_reason() == next.args_without_reason())
@@ -4992,6 +5001,43 @@ mod tests {
             words(&slow[1], "⎿").iter().all(|s| *s == fold()),
             "{slow:?}"
         );
+    }
+
+    /// The tool that ran it has nothing to report, so the row does.
+    #[test]
+    fn a_command_that_failed_is_red_and_says_how_wherever_it_ran() {
+        let _locale = crate::i18n::test_lock();
+        let ctx = crate::block::RenderCtx::bare(100);
+        let ran = |name: &str, output: &str| {
+            ToolCallBlock::pending("c", name, r#"{"command":"make","intent":"构建"}"#)
+                .with(Outcome::Ok(output.into()))
+        };
+        for (output, said) in [
+            ("FAILED_OUTPUT\n[exit code 7]", "退出码 7"),
+            ("[process terminated by signal]", "失败"),
+        ] {
+            let step = ran("bash", output);
+            assert!(step.is_failed());
+            let row = &step.summary_lines(&ctx)[0];
+            assert_eq!(row.spans[0].style, bad());
+            assert!(row.plain().contains(said), "{}", row.plain());
+            assert!(step.reading_text(&ctx).starts_with('✗'));
+            let mut tally = Tally::default();
+            tally.add(&step);
+            assert!(tally.line(false, 100).plain().contains("1 步失败"));
+        }
+        let failed = ran("bash", "[exit code 7]");
+        assert!(failed.is_done_over_by(&failed), "the same again");
+        assert!(!failed.is_done_over_by(&ran("bash", "ok")), "it worked");
+        assert!(!failed.is_done_over_by(&ran("bash", "[exit code 8]")));
+        // Not a failure, and not a command.
+        for fine in [
+            ran("bash", "[exit code 1: no match or false, not a failure]"),
+            ran("read_file", "[exit code 7]"),
+        ] {
+            assert!(!fine.is_failed());
+            assert_eq!(fine.summary_lines(&ctx)[0].spans[0].style, ok());
+        }
     }
 
     /// How a step went is a colour, the same on its own row and on the row of the

@@ -206,6 +206,17 @@ try {
   emit({type:'text',content:'LOOK_FINAL'});emit({type:'state',running:false,stop_reason:'stopped'});
   await page.getByText('LOOK_FINAL',{exact:true}).waitFor();
 
+  // The tool ran the command, and the command failed: the row says so.
+  emit({type:'user',text:'EXIT_REQUEST'});emit({type:'state',running:true});
+  emit({type:'tool_start',id:'exit',name:'bash',arguments:'{"command":"make"}'});
+  emit({type:'tool_result',id:'exit',name:'bash',output:'FAILED_OUTPUT\n[exit code 7]',success:true,duration_ms:1});
+  emit({type:'text',content:'EXIT_FINAL'});emit({type:'state',running:false,stop_reason:'stopped'});
+  await page.getByText('EXIT_FINAL',{exact:true}).waitFor();
+  const exited=page.locator('.turn-process-toggle').last();
+  await exited.filter({hasText:/1 step failed/}).waitFor();
+  await exited.click();
+  await page.locator('.tool-header .tool-annotation.error').filter({hasText:'Exit code 7'}).waitFor();
+
   // Cut off in a round of its own: what was said before it can still be copied.
   const complete=full.length;
   full.push({role:'user',content:'CUT_REQUEST',source_seq:20,created_at:1700000100000},

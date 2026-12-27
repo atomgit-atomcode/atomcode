@@ -107,10 +107,11 @@ export function shouldShowToolRow(tool: ToolRow): boolean {
   return !isTodoTool(tool.name) || tool.status === 'error' || tool.status === 'incomplete';
 }
 
-/** A successful poll can report an unsuccessful process. Leave its actual status intact. */
+/** A command that ran, or a look at one, can report that it failed. The status of
+ * the call itself stays as it is. */
 export function stepFailed(tool: ToolRow): boolean {
   return tool.status === 'error' || tool.status === 'incomplete'
-    || (tool.name === 'bash_poll' && backgroundPresentation(tool)?.cls === 'error');
+    || (['bash', 'pwsh', 'bash_poll'].includes(tool.name) && backgroundPresentation(tool)?.cls === 'error');
 }
 
 /** Manual choices survive window eviction and rehydration, which replace row objects. */

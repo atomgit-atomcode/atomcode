@@ -26,6 +26,18 @@ function startedJob(tool: ToolRow): string | undefined {
   return /^Started background job ([a-zA-Z0-9._-]+)\. Collect output with bash_poll /.exec(tool.output ?? '')?.[1];
 }
 
+/** How a finished command failed: the code it exited with, or -1 when a signal
+ * ended it. The tool did its job by running it, so the call itself is `done`.
+ * The same reading as `failed_exit` in the bash tool, which writes the line:
+ * the last one, with nothing or only the tool's notes under it. */
+function failedExit(tool: ToolRow): number | undefined {
+  // Asked of every step of a conversation: a long output is not searched whole.
+  const said = [...(tool.output ?? '').slice(-8192)
+    .matchAll(/(?:^|\n)\[(?:exit code (-?\d+)|process terminated by signal)\](?=$|\n\n|\n\[hint\] )/g)].pop();
+  const code = said && Number(said[1] ?? -1);
+  return code || undefined;
+}
+
 /** Presentation only: a successful status read is not a successful process exit.
  * Inspect the final status line only for our known poll tool, never arbitrary
  * output from file reads, shell commands or MCP tools. Unknown formats stay neutral. */
@@ -35,6 +47,9 @@ export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | 
   // must not read as one that finished.
   if (tool.name === 'bash' || tool.name === 'pwsh') {
     const kept = tool.status === 'done' ? startedJob(tool) : undefined;
+    const failed = tool.status === 'done' && !kept ? failedExit(tool) : undefined;
+    if (failed != null) return failed === -1 ? { cls: 'error', label: 'tool.failed' }
+      : { cls: 'error', label: 'tool.exitCode', params: { code: failed } };
     return kept ? { title: tool.name === 'pwsh' ? 'tool.backgroundPowerShell' : 'tool.backgroundBash',
       detail: `${kept} · ${typeof argsOf(tool)?.command === 'string' ? argsOf(tool)!.command : ''}`.trim(),
       cls: 'neutral', label: 'tool.jobStarted' } : undefined;

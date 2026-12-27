@@ -496,9 +496,16 @@ impl Tool for BashTool {
                         });
                     }
                     let mut result = format_output(&stdout, &stderr, collected.exit.code);
+                    let mut status = status_line(collected.exit.code);
+                    if collected.exit.code == Some(1) && stderr.trim().is_empty()
+                        && exit_diagnostic::answers_no(&a.command)
+                    {
+                        if let Some(body) = result.content.strip_suffix(status.as_str()) {
+                            result.content = format!("{body}{ANSWERED_NO}");
+                            status = ANSWERED_NO.into();
+                        }
+                    }
                     if let (Some(lines), Some(preview)) = (preview_lines, &output_preview) {
-                        let status = collected.exit.code.map(|code| format!("[exit code {code}]"))
-                            .unwrap_or_else(|| "[process terminated by signal]".into());
                         preview.shell_tail(&mut result, lines, &status, collected.exit.code != Some(0), "");
                     }
                     if self.label == "bash" && collected.exit.code == Some(0) && exit_diagnostic::may_mask_status(&a.command) {
@@ -2067,6 +2074,48 @@ fn sanitize_terminal_output(s: &str) -> String {
         .collect()
 }
 
+/// A command that a signal ended has no code to give.
+const SIGNALLED: &str = "[process terminated by signal]";
+
+/// The status of a command whose `1` is an answer, not a failure; see
+/// [`exit_diagnostic::answers_no`]. Not of the shape [`failed_exit`] reads.
+const ANSWERED_NO: &str = "[exit code 1: no match or false, not a failure]";
+
+/// The line a command's status is written on, under its output.
+fn status_line(code: Option<i32>) -> String {
+    code.map_or_else(|| SIGNALLED.into(), |code| format!("[exit code {code}]"))
+}
+
+/// How a finished command failed, read back from its result: the code it exited
+/// with, or `-1` when a signal ended it. `None` for one that did not fail.
+///
+/// `is_error` is about the tool, which did its job by running the command, so
+/// whoever shows how the *command* went asks here. [`polled_status`] is the same
+/// question about one in the background.
+pub fn failed_exit(output: &str) -> Option<i32> {
+    let line_at = |start: &str| {
+        output
+            .rmatch_indices(start)
+            .map(|(at, _)| at)
+            .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')
+    };
+    let said = &output[line_at("[exit code ").max(line_at(SIGNALLED))?..];
+    let (line, after) = match said.split_once('\n') {
+        Some((line, after)) => (line, Some(after)),
+        None => (said, None),
+    };
+    // Ours ends the result, or has only notes under it. A command that worked
+    // may have printed such a line itself, which its own output then goes on from.
+    if after.is_some_and(|after| !after.starts_with('\n') && !after.starts_with("[hint] ")) {
+        return None;
+    }
+    if line == SIGNALLED {
+        return Some(-1);
+    }
+    let code = line.strip_prefix("[exit code ")?.strip_suffix(']')?;
+    code.parse::<i32>().ok().filter(|code| *code != 0)
+}
+
 /// Frame a finished command for the model.
 ///
 /// Takes text, not bytes: decoding is the *world's* answer (see
@@ -2093,19 +2142,13 @@ fn format_output(stdout: &str, stderr: &str, code: Option<i32>) -> ToolResult {
                 s = "(no output)".to_string();
             }
         }
-        Some(code) => {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
-            }
-            s.push_str(&format!("[exit code {code}]"));
-        }
         // On Unix, code()==None means the child was terminated by a signal (NOT our
         // cancel/timeout paths, which return early before reaching here).
-        None => {
+        failed => {
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
             }
-            s.push_str("[process terminated by signal]");
+            s.push_str(&status_line(failed));
         }
     }
     append_git_auth_hint(&mut s, code, is_git_auth_failure(&stderr));
@@ -6661,6 +6704,46 @@ mod tests {
             )
             .await;
         assert_eq!(query.content, "y\n");
+    }
+
+    /// What whoever shows the step reads back, from what the tool really wrote.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn how_a_command_failed_can_be_read_back_from_its_result() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "hay\n").unwrap();
+        let store = Arc::new(super::super::ArtifactStore::new(d.path().join("artifacts")));
+        let tool = BashTool::default().with_output_preview(store);
+        for (args, failed) in [
+            (json!({"command":"echo fine"}), None),
+            (json!({"command":"printf FAILED_OUTPUT && exit 7"}), Some(7)),
+            (json!({"command":"exit 1"}), Some(1)),
+            (
+                json!({"command":"echo a; echo b; exit 7","output_tail_lines":1}),
+                Some(7),
+            ),
+            // A note under the status does not hide it.
+            (json!({"command":"exit 7","timeout":999}), Some(7)),
+            (json!({"command":"kill -9 $$"}), Some(-1)),
+            (json!({"command":"grep needle a.txt"}), None),
+            (
+                json!({"command":"echo look; grep needle a.txt","output_tail_lines":1}),
+                None,
+            ),
+            // Asked wrongly, it says so and has failed.
+            (json!({"command":"grep needle missing.txt"}), Some(2)),
+            // Printed by a command that worked.
+            (json!({"command":"echo '[exit code 3]'"}), None),
+            (json!({"command":"echo '[exit code 3]'; echo more"}), None),
+        ] {
+            let result = tool.execute(&args.to_string(), &ctx(d.path())).await;
+            assert!(!result.is_error, "{args}");
+            assert_eq!(failed_exit(&result.content), failed, "{}", result.content);
+        }
+        let none = tool
+            .execute(r#"{"command":"grep needle a.txt"}"#, &ctx(d.path()))
+            .await;
+        assert_eq!(none.content, ANSWERED_NO, "the model is told as well");
     }
 
     #[cfg(unix)]

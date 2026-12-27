@@ -35,6 +35,68 @@ pub(super) fn may_mask_status(source: &str) -> bool {
     !root.has_error() && scan(root, source.as_bytes(), false, 0)
 }
 
+/// Whether this script exiting 1 is an answer rather than a failure: `grep` found
+/// nothing, `diff` found a difference, `test` was false. Asked only of a script
+/// that wrote nothing to stderr.
+pub(super) fn answers_no(source: &str) -> bool {
+    // With either option set the status may be that of an earlier command.
+    if source.len() > 64 * 1024 || source.contains("set -") || source.contains("pipefail") {
+        return false;
+    }
+    let Some(tree) = super::parse_bash(source) else {
+        return false;
+    };
+    let root = tree.root_node();
+    !root.has_error() && asks(root, source.as_bytes(), 0) == Some(true)
+}
+
+/// Whether the command that gave the status asks a question. `Some(false)` for
+/// one that does not, but says why on stderr when it fails; `None` for any other,
+/// and for a script where that cannot be told.
+fn asks(node: Node<'_>, source: &[u8], depth: usize) -> Option<bool> {
+    if depth >= 64 {
+        return None;
+    }
+    let nodes = children(node);
+    let last = |nodes: &[Node<'_>]| asks(*nodes.last()?, source, depth + 1);
+    match node.kind() {
+        "program" | "subshell" | "compound_statement" | "pipeline" => last(&nodes),
+        "redirected_statement" => asks(node.child_by_field_name("body")?, source, depth + 1),
+        "test_command" => Some(true),
+        "list" => {
+            let mut cursor = node.walk();
+            let both = node.children(&mut cursor).any(|n| n.kind() == "&&");
+            let right = last(&nodes)?;
+            // Either side of `&&` can be the one that ended it.
+            Some(right | (both && asks(*nodes.first()?, source, depth + 1)?))
+        }
+        "command" => {
+            let (name, args) = invocation(node, source)?;
+            match name {
+                "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "findstr" | "diff" | "cmp"
+                | "test" | "pgrep" | "which" => Some(true),
+                "command" => (args.first() == Some(&"-v")).then_some(true),
+                "git" => {
+                    let mut args = args.into_iter();
+                    let verb = loop {
+                        match args.next()? {
+                            "-C" | "-c" => {
+                                args.next();
+                            }
+                            flag if flag.starts_with('-') => {}
+                            verb => break verb,
+                        }
+                    };
+                    matches!(verb, "grep" | "diff").then_some(true)
+                }
+                "cd" | "echo" | "printf" | "pwd" | "true" | "ls" | "cat" => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
@@ -228,6 +290,42 @@ mod tests {
         )));
         let nested = format!("{}cargo test | tail{}", "(".repeat(256), ")".repeat(256));
         assert!(!may_mask_status(&nested));
+    }
+
+    #[test]
+    fn a_one_is_an_answer_only_from_a_command_that_asks() {
+        for command in [
+            "grep -rn needle src",
+            "cat build.log | grep ERROR",
+            "cd app && rg needle",
+            "cargo test 2>&1 | grep FAILED",
+            "echo looking; grep needle a.txt > out.txt",
+            "git -C app diff --quiet",
+            "git grep needle",
+            "diff a b",
+            "[ -f missing ]",
+            "test -f missing && echo there",
+            "command -v node",
+        ] {
+            assert!(answers_no(command), "missed: {command}");
+        }
+        for command in [
+            "cargo test",
+            "false",
+            "exit 1",
+            "grep needle a.txt; pytest",
+            "pytest && grep needle a.txt",
+            "grep needle a.txt || pytest",
+            "set -o pipefail; pytest | grep FAILED",
+            "set -e; pytest; grep needle a.txt",
+            "git commit -m 'grep diff'",
+            "cd app && echo done",
+            "if grep needle a.txt; then exit 1; fi",
+            "sh -c 'grep needle a.txt'",
+            "grep needle 'unterminated",
+        ] {
+            assert!(!answers_no(command), "taken for an answer: {command}");
+        }
     }
 
     #[test]
