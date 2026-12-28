@@ -46,6 +46,28 @@ fn range(value: &str, sign: char) -> Result<(usize, usize), String> {
     Ok((start, count))
 }
 
+/// Why the line where a file's `--- ` header belongs is not one, and what to do about it.
+fn not_a_header(line: &str, number: usize) -> String {
+    const OTHER_CHANGES: &[&str] = &[
+        "new file mode ",
+        "deleted file mode ",
+        "old mode ",
+        "new mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename ",
+        "copy ",
+        "Binary files ",
+        "GIT binary patch",
+    ];
+    let shown: String = line.trim_end().chars().take(80).collect();
+    if OTHER_CHANGES.iter().any(|kind| line.starts_with(kind)) {
+        format!("line {number}: `{shown}`: additions, deletions, renames, mode changes and binary patches are not supported")
+    } else {
+        format!("line {number}: missing file header: expected `--- a/<path>`, found `{shown}`. Give only the diff, without mail or commit text around it")
+    }
+}
+
 pub(crate) fn parse(source: &str) -> Result<Vec<FilePatch>, String> {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut files = Vec::new();
@@ -55,6 +77,9 @@ pub(crate) fn parse(source: &str) -> Result<Vec<FilePatch>, String> {
         if lines[i].starts_with("diff --git ") || lines[i].starts_with("index ") {
             i += 1;
             continue;
+        }
+        if !lines[i].starts_with("--- ") {
+            return Err(not_a_header(lines[i], i + 1));
         }
         let file_path = path(lines[i], "--- ")?;
         i += 1;
@@ -233,6 +258,21 @@ mod tests {
         assert!(parse("--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n-a\n+b\n").is_err());
         assert!(parse("not a diff").is_err());
     }
+    #[test]
+    fn a_line_that_is_not_a_header_is_named() {
+        let error = parse("From 1a2b Mon Sep 17\nSubject: x\n").unwrap_err();
+        assert!(
+            error.starts_with("line 1: missing file header") && error.contains("From 1a2b"),
+            "{error}"
+        );
+        let new = "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n";
+        let error = parse(new).unwrap_err();
+        assert!(
+            error.starts_with("line 2: `new file mode 100644`") && error.contains("not supported"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn exact_multiple_hunks() {
         let patch = parse("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-c\n+C\n").unwrap();

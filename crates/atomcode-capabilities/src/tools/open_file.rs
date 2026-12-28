@@ -36,6 +36,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// What the person is being shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,7 +401,7 @@ impl Tool for OpenFileTool {
         let target = if lower.starts_with("http://") || lower.starts_with("https://") {
             OpenTarget::Url(fp.to_string())
         } else {
-            let path = resolve_path(fp, &ctx.working_dir);
+            let path = local_path(fp, &ctx.working_dir);
             // Strip the Windows `\\?\` verbatim prefix: Explorer doesn't
             // accept extended-length paths, and it would leak into the messages below.
             OpenTarget::Path(crate::pathnorm::canonicalize(&path).unwrap_or(path))
@@ -410,6 +411,161 @@ impl Tool for OpenFileTool {
             Err(message) => err(message),
         }
     }
+}
+
+/// The local path an argument names: a path, or a `file://` URL of one.
+fn local_path(arg: &str, working_dir: &Path) -> PathBuf {
+    let arg = arg.trim();
+    let is_file_url = arg
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
+    if !is_file_url {
+        return resolve_path(arg, working_dir);
+    }
+    let path = &arg[7..];
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decoded(path);
+    // `file:///C:/x`: the slash in front of the drive is the URL's, not the path's.
+    let path = decoded
+        .strip_prefix('/')
+        .filter(|rest| cfg!(windows) && rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&decoded);
+    resolve_path(path, working_dir)
+}
+
+/// `%20` and the like as the bytes they stand for. Anything else is left as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |i: usize| (*bytes.get(i)? as char).to_digit(16);
+        match (bytes[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Whether the desktop runs this instead of showing it. Opening a `.command` or a `.bat`
+/// runs it, so a file being in the workspace is no reason to skip the question there.
+fn runs_when_opened(path: &Path) -> bool {
+    const KINDS: &[&str] = &[
+        // macOS
+        "action",
+        "app",
+        "command",
+        "fileloc",
+        "inetloc",
+        "mpkg",
+        "pkg",
+        "prefpane",
+        "scpt",
+        "terminal",
+        "tool",
+        "webloc",
+        "workflow",
+        // Linux
+        "appimage",
+        "desktop",
+        "run",
+        // Windows
+        "appref-ms",
+        "application",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "cpl",
+        "exe",
+        "hta",
+        "js",
+        "jse",
+        "lnk",
+        "msc",
+        "msi",
+        "msp",
+        "pif",
+        "ps1",
+        "reg",
+        "scr",
+        "settingcontent-ms",
+        "url",
+        "vbe",
+        "vbs",
+        "wsf",
+        "wsh",
+        // Anywhere
+        "jar",
+        "sh",
+    ];
+    match path.extension() {
+        Some(kind) => {
+            let kind = kind.to_string_lossy().to_ascii_lowercase();
+            KINDS.contains(&kind.as_str())
+        }
+        // macOS runs an executable without an extension in a terminal.
+        None => is_program(path),
+    }
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(_path: &Path) -> bool {
+    false
+}
+
+/// How long a launcher is watched for a failure.
+const LAUNCH_WATCH: Duration = Duration::from_secs(2);
+
+/// Start the launcher, and see whether it fails. It hands the file over and exits, so one
+/// that finds no application for it says so at once, and "Opened" would not be true. One
+/// still running after a moment is the viewer itself.
+fn launch(mut cmd: Command, strategy: &OpenStrategy) -> Result<(), String> {
+    let name = strategy_command_name(strategy);
+    // A chatty launcher must not write into the terminal.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Suppress the launcher's own console-window flash (e.g. `explorer.exe`) when
+    // spawned from a console-less daemon; the GUI app it hands off to is unaffected.
+    crate::process_utils::suppress_console_window_sync(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch `{name}`: {e}"))?;
+    // `explorer.exe` exits with 1 when it worked, and `wslview` ends in such a process.
+    let exit_code_tells = !matches!(strategy, OpenStrategy::WindowsStart | OpenStrategy::Wslview);
+    let started = Instant::now();
+    while started.elapsed() < LAUNCH_WATCH {
+        match child.try_wait() {
+            Ok(Some(status)) if exit_code_tells && !status.success() => {
+                return Err(format!(
+                    "`{name}` could not open it ({status}); there may be no application for it"
+                ));
+            }
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    // Waited for, or it stays behind as a zombie for as long as we run.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Open an already-resolved local path with the same cross-platform behavior as
@@ -476,26 +632,14 @@ pub async fn open_local_path(target: &Path) -> Result<String, String> {
         }
     };
 
-    // Detached spawn: the opener hands off to the real GUI app and exits immediately,
-    // so we don't block on the app's lifetime. Stdio null'd so a chatty launcher can't
-    // spew into the terminal.
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // Suppress the launcher's own console-window flash (e.g. `explorer.exe`) when
-    // spawned from a console-less daemon; the GUI app it hands off to is unaffected.
-    crate::process_utils::suppress_console_window_sync(&mut cmd);
-    match cmd.spawn() {
-        Ok(_child) => Ok(format!(
-            "Opened {} via `{}`.",
-            crate::pathnorm::to_display(&target),
-            strategy_command_name(&strategy)
+    let shown = crate::pathnorm::to_display(&target);
+    let name = strategy_command_name(&strategy);
+    match tokio::task::spawn_blocking(move || launch(cmd, &strategy)).await {
+        Ok(Ok(())) => Ok(format!("Opened {shown} via `{name}`.")),
+        Ok(Err(e)) => Err(format!(
+            "open_file: {e}.\n\nFile path for manual viewing:\n  {shown}"
         )),
-        Err(e) => Err(format!(
-            "open_file: failed to launch `{}`: {e}.\n\nFile path for manual viewing:\n  {}",
-            strategy_command_name(&strategy),
-            crate::pathnorm::to_display(&target)
-        )),
+        Err(e) => Err(format!("open_file: {e}")),
     }
 }
 
@@ -562,18 +706,13 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
             ));
         }
     };
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::process_utils::suppress_console_window_sync(&mut cmd);
-    match cmd.spawn() {
-        Ok(_child) => Ok(format!(
+    match launch(cmd, &strategy) {
+        Ok(()) => Ok(format!(
             "Opened URL `{url}` via `{}`.",
             strategy_command_name(&strategy)
         )),
         Err(e) => Err(format!(
-            "open_file: failed to launch `{}` to open URL: {e}.\n\nURL for manual access:\n  {url}",
-            strategy_command_name(&strategy),
+            "open_file: {e}.\n\nURL for manual access:\n  {url}"
         )),
     }
 }
@@ -591,8 +730,9 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
 /// for a Risky open of an in-workspace path).
 ///
 /// It force-[`Allow`](BeforeOutcome::Allow)s an in-workspace `open_file` so the call
-/// bypasses the approval round-trip; any out-of-workspace path falls through
-/// ([`Proceed`](BeforeOutcome::Proceed)) and still prompts. **Register it BEFORE
+/// bypasses the approval round-trip; any out-of-workspace path, and any file the desktop
+/// would run rather than show, falls through ([`Proceed`](BeforeOutcome::Proceed)) and
+/// still prompts. **Register it BEFORE
 /// [`ApprovalMiddleware`]** so its `Allow` short-circuits the `before` chain.
 ///
 /// The workspace boundary is read from the SAME live cwd handle the kernel uses to build
@@ -639,11 +779,11 @@ impl OpenFileWorkspaceGate {
         let Ok(root) = std::fs::canonicalize(working_dir) else {
             return false;
         };
-        let target = resolve_path(&parsed.file_path, working_dir);
+        let target = local_path(fp, working_dir);
         let Ok(canon) = std::fs::canonicalize(&target) else {
             return false; // missing / unreadable file → let approval handle it
         };
-        canon.starts_with(&root)
+        canon.starts_with(&root) && !runs_when_opened(&canon)
     }
 }
 
@@ -1040,6 +1180,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_launcher_that_fails_is_not_reported_as_opened() {
+        let run = |code: &str, strategy: OpenStrategy| {
+            let (shell, flag) = if cfg!(windows) {
+                ("cmd", "/C")
+            } else {
+                ("sh", "-c")
+            };
+            let mut cmd = Command::new(shell);
+            cmd.arg(flag).arg(format!("exit {code}"));
+            launch(cmd, &strategy)
+        };
+        assert_eq!(run("0", OpenStrategy::XdgOpen), Ok(()));
+        let error = run("3", OpenStrategy::XdgOpen).unwrap_err();
+        assert!(error.contains("`xdg-open` could not open it"), "{error}");
+        // Its exit code says nothing.
+        assert_eq!(run("1", OpenStrategy::WindowsStart), Ok(()));
+
+        let missing = Command::new("no-such-launcher-here");
+        let error = launch(missing, &OpenStrategy::MacOpen).unwrap_err();
+        assert!(error.contains("failed to launch `open`"), "{error}");
+    }
+
+    #[test]
+    fn a_file_url_names_a_local_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let path = cwd.path().join("说明 #1.html");
+        let plain = path.to_string_lossy().replace('\\', "/");
+        let escaped = plain.replace(' ', "%20").replace('#', "%23");
+        let slash = if escaped.starts_with('/') { "" } else { "/" };
+        for url in [
+            format!("file://{slash}{escaped}"),
+            format!(" FILE://localhost{slash}{escaped}#top "),
+        ] {
+            assert_eq!(local_path(&url, cwd.path()), path, "{url}");
+        }
+        // Not URLs: left as they were written.
+        assert_eq!(local_path("a%20b", cwd.path()), cwd.path().join("a%20b"));
+        assert_eq!(percent_decoded("100%/%zz/%e4%bd%a0"), "100%/%zz/你");
+    }
+
     #[tokio::test]
     async fn missing_file_errors() {
         let d = tempfile::tempdir().unwrap();
@@ -1159,6 +1340,40 @@ mod gate_tests {
             BeforeOutcome::Proceed,
             "out-of-workspace open_file must still prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_the_desktop_would_run_is_asked_about() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(d.path()).unwrap();
+        for name in ["run.command", "Setup.BAT", "page.html", "README"] {
+            std::fs::write(cwd.join(name), "x").unwrap();
+        }
+        std::fs::create_dir(cwd.join("Tool.app")).unwrap();
+        let gate = OpenFileWorkspaceGate::pinned(cwd.clone());
+        let allowed = |path: &'static str| {
+            let gate = &gate;
+            async move {
+                let call = open_call(path);
+                gate.authorizes(&call.name, &call.arguments).await
+            }
+        };
+        assert!(allowed("page.html").await);
+        assert!(allowed("README").await);
+        assert!(!allowed("run.command").await);
+        assert!(!allowed("Setup.BAT").await);
+        assert!(!allowed("Tool.app").await);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = cwd.join("program");
+            std::fs::write(&program, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!allowed("program").await);
+            // The name it is asked for by does not matter, only what it is.
+            std::os::unix::fs::symlink("run.command", cwd.join("safe.html")).unwrap();
+            assert!(!allowed("safe.html").await);
+        }
     }
 
     #[tokio::test]
