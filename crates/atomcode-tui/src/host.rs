@@ -78,16 +78,8 @@ fn tells_of_the_turn(kind: &str) -> bool {
 /// merged (one lid for the lot) or not (one row each).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolOutput {
-    /// The steps between two things the model said have a row each while they
-    /// are being done. Once they are over they close into what they were for —
-    /// the words the model said before them, or else the reason of the first
-    /// one — and, under that, what they came to (`content::Tally`). A click
-    /// lists them again.
-    ///
-    /// A row per step throughout was the default until 2026-12-28. A turn of
-    /// forty steps was forty rows of grey around a few lines of answer, and
-    /// looked the same finished as it had while it ran: what is worth watching
-    /// happen is not worth reading afterwards.
+    /// Show each step as it runs. Completed stretches of work become a single
+    /// tally. Clicking it swaps the tally for the full calls in log order.
     #[default]
     Group,
     /// Expanded, but only just: the first and last twenty rows of each call,
@@ -102,12 +94,7 @@ pub enum ToolOutput {
 /// Up to how many steps of no particular sort are named rather than counted.
 const NAMED_STEPS: usize = 3;
 
-/// How far the steps listed under a run's row are set in from it.
-const NEST: u16 = 2;
-
-/// What a click on the row that stands for a run of steps lands on. Not the kind
-/// of the step it is drawn at: the row above an open list and the first step in
-/// it are the same block, and fold different things.
+/// Both the tally and each expanded tool header toggle the whole run.
 const STEPS_ROW: &str = "steps";
 
 /// How many rows of an expanded call [`ToolOutput::Head`] keeps at each end.
@@ -937,21 +924,17 @@ fn window_into(
 /// which is not one more step of the agent's work to be counted. A hidden block
 /// is out too, but it is *transparent* rather than a divider — see [`run_from`].
 ///
-/// A loaded skill is *in*, and it is the one this rule used to be written
-/// around. With its body folded to a row, a run of calls can put that row behind
-/// its lid in the compact modes. That is the trade the row's content asks for:
-/// the skill is named on the summary row, and what recedes is a document the
-/// agent fetched, not a change it made — see `Look::always_open`.
+/// Keep skills, interrupted tools and completed job reports on their own rows.
 fn behind_a_lid(block: &crate::block::Block) -> bool {
     block.kind() == "tool_call"
         && !block.content.always_open()
         // A change is never one of a count, and nor is one refused: its
         // recovery hint is its own row.
-        && !block.content.as_tool_call().is_some_and(|call| {
-            call.changes_files()
+        && block.content.as_tool_call().is_some_and(|call| {
+            !(call.changes_files()
                 || call.loads_skill()
                 || call.is_interrupted()
-                || (call.name == "bash_poll" && call.idle_poll_job().is_none())
+                || (call.name == "bash_poll" && call.idle_poll_job().is_none()))
         })
 }
 
@@ -1012,10 +995,7 @@ fn same_tool_run(a: &crate::block::Block, b: &crate::block::Block, pres: &Presen
 /// that each said `1`.
 ///
 /// Anything the reader *can* see ends the run, and the model's own words
-/// between two calls are the common one. A lid is drawn at the run's last
-/// call, so a run drawn over its prose would put those words above the lid —
-/// said, to all appearances, before any of the work the lid stands for. The
-/// prose breaks the run precisely so it stays in the order it happened in.
+/// between two calls are the common one. Never group across those words.
 fn run_from(
     slots: &[crate::block::Slot],
     start: usize,
@@ -1040,78 +1020,23 @@ fn run_from(
     (members, j)
 }
 
-/// Where the rows of a run go, at the slot they are drawn at.
+/// A completed run, a repeated live step, or unchanged polls of one job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Place {
-    /// In place of the step there: none is listed.
-    Instead,
-    /// Above it, the first one listed.
-    Over,
-    /// Under it: it is the run's first, and heads the run as itself. Its words
-    /// would otherwise be on the screen twice, two rows apart.
-    Under,
-}
-
-/// What says what a run of steps is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Heading {
-    /// The model's own words, right above it.
-    Words,
-    /// The reason of its first step, in this slot.
-    Step(usize),
-    /// Nothing does: the model gave neither.
-    Missing,
-}
-
-/// The rows that stand for a run of steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Lid {
-    /// How many calls the run has. A count of *calls*, not the width of the
-    /// span: a hidden block inside a run takes a slot and is not one of them.
-    count: usize,
-    /// What they came to.
-    tally: crate::content::Tally,
-    /// The calls are one step done over, drawn as that step and how many times.
-    repeat: bool,
-    heading: Heading,
-    place: Place,
-    /// The reader opened the run: every step is listed.
-    open: bool,
-    /// A click opens the run, rather than the step the row is drawn for.
-    opens_run: bool,
-}
-
-impl Lid {
-    /// One row for `count` calls that is still the step it is drawn at: looks at
-    /// one background command, or one step done over.
-    fn same_step(count: usize, repeat: bool) -> Self {
-        Self {
-            count,
-            tally: Default::default(),
-            repeat,
-            heading: Heading::Missing,
-            place: Place::Instead,
-            open: false,
-            opens_run: false,
-        }
-    }
+enum Lid {
+    Totals(crate::content::Tally),
+    Repeated(usize),
+    Polls(usize),
 }
 
 /// The run a slot belongs to, when the run has a row of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Run {
-    /// The slot the row is drawn at: the first step listed, or the last of the
-    /// run when none is. The other members that carry a run are not drawn.
+    /// The slot that draws the shared row. Other members contribute no rows.
     at: usize,
     lid: Lid,
 }
 
 /// Which slots a lid answers for.
-///
-/// A run of calls is one piece of work — four calls that each said nothing are
-/// four rows of noise, and the transcript is read for what was done, not for
-/// how many round trips it took. So a run of consecutive folded calls is drawn
-/// as one lid: how many there were, the last command, and its result.
 ///
 /// Ordinary runs merge only when folded. Unchanged background polls merge by
 /// default in every mode, but both forms respect a call opened by the reader.
@@ -1139,17 +1064,12 @@ impl Lids {
             .is_some_and(|r| r.at != i)
     }
 
-    /// Whether this slot is a step listed under its run's row.
-    fn nested(&self, i: usize) -> bool {
-        self.tags.get(i).is_some_and(|tag| tag.nested)
-    }
-
-    fn set(&mut self, i: usize, run: Option<Run>, nested: bool, barrier: bool) {
+    fn set(&mut self, i: usize, run: Option<Run>, flat: bool, barrier: bool) {
         let tag = &mut self.tags[i];
-        if tag.run != run || tag.nested != nested {
+        if tag.run != run || tag.flat != flat {
             tag.reusable = false;
             tag.run = run;
-            tag.nested = nested;
+            tag.flat = flat;
         }
         tag.barrier = barrier;
     }
@@ -1189,7 +1109,7 @@ impl Lids {
             .extend(slots[self.tags.len()..].iter().map(|slot| Measured {
                 id: slot.block().id,
                 run: None,
-                nested: false,
+                flat: false,
                 reusable: false,
                 barrier: false,
             }));
@@ -1216,66 +1136,81 @@ impl Lids {
             let live = activity == crate::moment::Activity::Working
                 && !slots[next..].iter().any(|s| !pres.leaves_out(s.block()));
             let grouped = !poll && pres.tool_output == ToolOutput::Group;
-            // While they are being done every step has a row, as it does where
-            // steps are not grouped at all.
-            let watched =
-                grouped && live && !pres.open_runs.contains(&slots[members[0]].block().id);
-            let parts = if watched {
-                done_over(slots, members)
-            } else {
-                vec![members]
-            };
-            for (n, members) in parts.iter().enumerate() {
-                let shown = if members.len() < 2 {
-                    Shown::default()
-                } else if grouped && !watched {
-                    steps_shown(slots, members, pres)
-                } else {
-                    let folded = members.iter().all(|m| {
-                        let id = slots[*m].block().id;
-                        if poll {
-                            pres.look_is_closed(id)
-                        } else {
-                            pres.is_block_folded(id, "tool_call")
-                        }
-                    });
-                    Shown {
-                        run: folded.then(|| Lid::same_step(members.len(), !poll)),
-                        listed: Vec::new(),
-                    }
-                };
-                let at = shown
-                    .listed
-                    .first()
-                    .copied()
-                    .unwrap_or(*members.last().expect("a run has a first member"));
-                let under = shown.run.is_some_and(|lid| lid.place == Place::Under);
-                // Also clear stale membership on hidden slots between calls.
+            let open = grouped && pres.open_runs.contains(&slots[i].block().id);
+            if open {
                 let mut calls = members.iter().copied().peekable();
-                let end = parts.get(n + 1).map_or(next, |part| part[0]);
-                for j in members[0]..end {
-                    // A step listed under the row is drawn as itself.
-                    let nested = shown.listed.contains(&j) && !(under && j == at);
-                    let run = calls
-                        .next_if_eq(&j)
-                        .and(shown.run)
-                        .map(|lid| Run { at, lid })
-                        .filter(|_| j == at || !nested);
-                    self.set(j, run, nested, false);
+                for j in i..next {
+                    let flat = calls.next_if_eq(&j).is_some() && !call_at(slots, j).is_running();
+                    self.set(j, None, flat, false);
+                }
+            } else if grouped && !live {
+                // Keep running and hand-opened steps visible. Only count the
+                // calls that the tally actually replaces.
+                let mut folded = members
+                    .iter()
+                    .copied()
+                    .filter(|&m| {
+                        !call_at(slots, m).is_running()
+                            && pres.is_block_folded(slots[m].block().id, "tool_call")
+                    })
+                    .peekable();
+                let mut tally = crate::content::Tally::default();
+                let mut count = 0;
+                for m in folded.clone() {
+                    tally.add(call_at(slots, m));
+                    count += 1;
+                }
+                let run = folded
+                    .peek()
+                    .copied()
+                    .filter(|&m| {
+                        (count > NAMED_STEPS || !tally.is_only_a_count())
+                            && (members.len() > 1 || call_at(slots, m).summarize_alone())
+                    })
+                    .map(|at| Run {
+                        at,
+                        lid: Lid::Totals(tally),
+                    });
+                for j in i..next {
+                    self.set(j, folded.next_if_eq(&j).and(run), false, false);
+                }
+            } else {
+                // Live steps can still merge identical repetitions. Polls and
+                // the other output modes keep their existing click behaviour.
+                let parts = if grouped {
+                    done_over(slots, members)
+                } else {
+                    vec![members]
+                };
+                for (n, part) in parts.iter().enumerate() {
+                    let folded = part.len() > 1
+                        && part.iter().all(|m| {
+                            let id = slots[*m].block().id;
+                            if poll {
+                                pres.look_is_closed(id)
+                            } else {
+                                pres.is_block_folded(id, "tool_call")
+                            }
+                        });
+                    let run = folded.then(|| Run {
+                        at: *part.last().unwrap(),
+                        lid: if poll {
+                            Lid::Polls(part.len())
+                        } else {
+                            Lid::Repeated(part.len())
+                        },
+                    });
+                    let mut calls = part.iter().copied().peekable();
+                    let end = parts.get(n + 1).map_or(next, |part| part[0]);
+                    for j in part[0]..end {
+                        self.set(j, calls.next_if_eq(&j).and(run), false, false);
+                    }
                 }
             }
             i = next;
         }
         from
     }
-}
-
-/// How a run is drawn: the row that stands for it, and the steps listed under
-/// that. Neither means each step is a row of its own and nothing is left out.
-#[derive(Default)]
-struct Shown {
-    run: Option<Lid>,
-    listed: Vec<usize>,
 }
 
 /// The call in a slot known to hold one.
@@ -1301,78 +1236,6 @@ fn done_over(slots: &[crate::block::Slot], members: Vec<usize>) -> Vec<Vec<usize
         }
     }
     parts
-}
-
-/// Whether the model's own words are what is right above this slot. They say
-/// what the steps under them are for, so those need no heading of their own.
-fn words_above(slots: &[crate::block::Slot], first: usize, pres: &Presentation) -> bool {
-    let turn = slots[first].block().at.turn;
-    slots[..first]
-        .iter()
-        .rev()
-        .map(|slot| slot.block())
-        .find(|b| {
-            // What draws nothing is not above anything, and a thought is chrome.
-            let empty = b.kind() == "assistant" && b.content.growing_text().is_none();
-            !pres.leaves_out(b) && b.kind() != "reasoning" && !empty
-        })
-        .is_some_and(|b| b.kind() == "assistant" && b.at.turn == turn)
-}
-
-/// What is drawn of a run of steps in the default view, once it is over.
-///
-/// All of it when the reader opened it. Otherwise the steps they opened one at a
-/// time, and the ones that are not over. Everything else is the row's.
-fn steps_shown(slots: &[crate::block::Slot], members: &[usize], pres: &Presentation) -> Shown {
-    let call = |m: usize| call_at(slots, m);
-    let mut tally = crate::content::Tally::default();
-    for &m in members {
-        tally.add(call(m));
-    }
-    let open = pres.open_runs.contains(&slots[members[0]].block().id);
-    let listed: Vec<usize> = members
-        .iter()
-        .copied()
-        .filter(|&m| {
-            open || !pres.is_block_folded(slots[m].block().id, "tool_call") || call(m).is_running()
-        })
-        .collect();
-    // One step done over is that step and how many times.
-    let same = members
-        .windows(2)
-        .all(|pair| call(pair[0]).is_done_over_by(call(pair[1])));
-    // `执行了 2 步` would say less than the two of them do.
-    if !open && !same && members.len() <= NAMED_STEPS && tally.is_only_a_count() {
-        return Shown::default();
-    }
-    // Nothing left for the row to stand for.
-    if !open && listed.len() == members.len() {
-        return Shown::default();
-    }
-    let heading = if words_above(slots, members[0], pres) {
-        Heading::Words
-    } else if call(members[0]).says_why() {
-        Heading::Step(members[0])
-    } else {
-        Heading::Missing
-    };
-    let place = match listed.first() {
-        None => Place::Instead,
-        Some(&first) if heading == Heading::Step(first) => Place::Under,
-        Some(_) => Place::Over,
-    };
-    Shown {
-        run: Some(Lid {
-            count: members.len(),
-            tally,
-            repeat: same && listed.is_empty(),
-            heading,
-            place,
-            open,
-            opens_run: true,
-        }),
-        listed,
-    }
 }
 
 /// How many rows slot `i` contributes, in the terms the frame counts.
@@ -1404,58 +1267,41 @@ fn lid_row(
     // A block of a turn the person cancelled is one dim line, whatever its kind
     // does: what it said happened, and the model no longer sees it.
     let undone = pres.is_undone(b.at.turn) && !tells_of_the_turn(kind);
-    let lid = lids.at(i);
-    match lid {
-        Some(lid) if lid.place == Place::Instead => {
-            return Some(SlotRows {
-                rows: lid_lines(slots, i, ctx, lid).len(),
-                kind,
-                compact_call: true,
-                excerpt: false,
-                lid: Some(lid),
-                nested: false,
-                preview: false,
-                folded: false,
-                undone,
-            })
-        }
-        // Another row stands for this one.
-        None if lids.covers(i) => return None,
-        _ => {}
+    if let Some(lid) = lids.at(i) {
+        return Some(SlotRows {
+            rows: lid_lines(slots, i, ctx, lid).len(),
+            kind,
+            compact_call: true,
+            excerpt: false,
+            lid: Some(lid),
+            flat: false,
+            preview: false,
+            folded: false,
+            undone,
+        });
     }
-    let nested = lids.nested(i);
-    let own_ctx = set_in(ctx, nested);
-    let mut own = if undone {
+    if lids.covers(i) {
+        return None;
+    }
+    let flat = lids.tags[i].flat;
+    let own = if undone {
         SlotRows {
             // Asked of the content, not assumed: the count and the picture have
             // to be the same answer, and a folded block may draw two rows.
-            rows: slots[i].summary_rows(&own_ctx).len(),
+            rows: slots[i].summary_rows(ctx).len(),
             kind,
             compact_call: false,
             excerpt: false,
             lid: None,
-            nested: false,
+            flat,
             preview: false,
             folded: true,
             undone,
         }
     } else {
-        own_row(slots, i, &own_ctx, b, pres)
+        own_row(slots, i, ctx, b, pres, flat)
     };
-    own.nested = nested;
-    if let Some(lid) = lid {
-        own.rows += lid_lines(slots, i, ctx, lid).len();
-        own.lid = Some(lid);
-    }
     Some(own)
-}
-
-/// The room a slot has, which is less for a step listed under a row.
-fn set_in(ctx: &crate::block::RenderCtx, nested: bool) -> crate::block::RenderCtx {
-    crate::block::RenderCtx {
-        width: ctx.width.saturating_sub(if nested { NEST } else { 0 }),
-        ..*ctx
-    }
 }
 
 /// The rows that stand for a run of steps at this slot.
@@ -1465,33 +1311,16 @@ fn lid_lines(
     ctx: &crate::block::RenderCtx,
     lid: Lid,
 ) -> Arc<Vec<Line>> {
-    if lid.repeat {
-        return slots[i].repeated_rows(ctx, lid.count);
+    match lid {
+        Lid::Repeated(count) => slots[i].repeated_rows(ctx, count),
+        Lid::Polls(count) => Arc::new(
+            call_at(slots, i)
+                .polls_line(count, ctx.width)
+                .into_iter()
+                .collect(),
+        ),
+        Lid::Totals(tally) => Arc::new(vec![tally.line(ctx.width)]),
     }
-    let polls = slots[i]
-        .block()
-        .content
-        .as_tool_call()
-        .and_then(|call| call.polls_line(lid.count, ctx.width));
-    if let Some(polls) = polls {
-        return Arc::new(vec![polls]);
-    }
-    let dot = lid.tally.dot();
-    // In line with the words that head it, which have a mark already.
-    let (heading, lead) = match lid.heading {
-        Heading::Words => (None, Span::raw("")),
-        Heading::Step(first) => {
-            let room = Span::raw(" ".repeat(dot.width()));
-            // Under the step itself, that step is the heading.
-            let row = (lid.place != Place::Under)
-                .then(|| call_at(slots, first).heading_line(dot, ctx.width));
-            // Set apart from it, as it is from the model's own words.
-            (Some(row.into_iter().chain([Line::empty()])), room)
-        }
-        Heading::Missing => (None, dot),
-    };
-    let counts = lid.tally.line(lead, lid.open, ctx.width);
-    Arc::new(heading.into_iter().flatten().chain([counts]).collect())
 }
 
 /// What a slot draws of its own block.
@@ -1501,6 +1330,7 @@ fn own_row(
     ctx: &crate::block::RenderCtx,
     b: &crate::block::Block,
     pres: &Presentation,
+    flat: bool,
 ) -> SlotRows {
     let kind = b.kind();
     match () {
@@ -1515,13 +1345,13 @@ fn own_row(
                 compact_call: false,
                 excerpt: false,
                 lid: None,
-                nested: false,
+                flat,
                 folded: false,
                 preview: full > HEAD_TOTAL,
                 undone: false,
             }
         }
-        () if !b.content.always_open() && pres.is_block_folded(b.id, kind) => {
+        () if !flat && !b.content.always_open() && pres.is_block_folded(b.id, kind) => {
             // Measured, not assumed — same reason as the undone branch above:
             // this is the number `stream_height` sums and the painter scrolls by.
             let change = slots[i].excerpt_rows(ctx);
@@ -1531,19 +1361,23 @@ fn own_row(
                 kind,
                 compact_call: kind == "tool_call" && !has_excerpt(b),
                 lid: None,
-                nested: false,
+                flat,
                 folded: true,
                 preview: false,
                 undone: false,
             }
         }
         () => SlotRows {
-            rows: slots[i].rows_at(ctx).0,
+            rows: if flat {
+                slots[i].flat_rows(ctx).len()
+            } else {
+                slots[i].rows_at(ctx).0
+            },
             kind,
             compact_call: kind == "tool_image" && !pres.calls_apart(),
             excerpt: false,
             lid: None,
-            nested: false,
+            flat,
             folded: false,
             preview: false,
             undone: false,
@@ -2020,8 +1854,8 @@ struct RowIndex {
 /// the tag, a rebuild re-measures the slot that changed and reuses the rest.
 struct Measured {
     run: Option<Run>,
-    /// Listed under the row of the run it is in.
-    nested: bool,
+    /// A full call replacing its run's tally.
+    flat: bool,
     /// The block this was measured for, so a slot reused for a different block
     /// is not mistaken for the same one.
     id: crate::block::BlockId,
@@ -2059,8 +1893,8 @@ struct SlotRows {
     /// the walk draws from this table, and what it puts on the screen has to be
     /// what was measured.
     lid: Option<Lid>,
-    /// Set in under the row of its run ([`NEST`]).
-    nested: bool,
+    /// A full call with its header acting as the run toggle.
+    flat: bool,
     /// Whether this slot is drawn as a Head preview — `rows` is the clipped
     /// count and the painter has to clip the drawing the same way. `false`
     /// when the whole call fits, so no note is drawn for it.
@@ -2071,17 +1905,12 @@ struct SlotRows {
 
 impl SlotRows {
     fn blank_below(self, below: Option<Self>) -> bool {
-        // Whatever the step above it takes, what a run came to is one row.
-        let counts = self.lid.is_some_and(|lid| lid.place == Place::Under);
-        // A run that has closed is a paragraph, not one more step of a list.
-        // What is listed in it is, down to its last step.
-        let in_run =
-            |row: Self| row.nested || row.lid.is_some_and(|lid| lid.opens_run && !lid.repeat);
         below.is_some_and(|next| {
-            let within = next.nested && next.lid.is_none();
-            let list = (self.compact_call || counts) && next.compact_call;
-            let flush = list && (within || !in_run(self) && !in_run(next));
-            blank_between(self.kind, next.kind, !flush)
+            let list = self.compact_call
+                && next.compact_call
+                && !matches!(self.lid, Some(Lid::Totals(_)))
+                && !matches!(next.lid, Some(Lid::Totals(_)));
+            blank_between(self.kind, next.kind, !list)
         })
     }
 }
@@ -2140,7 +1969,11 @@ impl RowIndex {
         {
             self.measurements += 1;
         }
-        let room = ctx.width.saturating_sub(inset(block.kind()));
+        let room = if tag.flat {
+            ctx.width
+        } else {
+            ctx.width.saturating_sub(inset(block.kind()))
+        };
         self.rows[i] = lid_row(
             &self.lids,
             slots,
@@ -7623,7 +7456,7 @@ impl Host {
             // never `rect.w` — content wrapped to the full width and then set in
             // would overflow, and the cut in `set_in_row` would eat its last
             // cells.
-            let pad = inset(kind);
+            let pad = if entry.flat { 0 } else { inset(kind) };
             let room = rect.w.saturating_sub(pad);
             // One ctx for this block, at the width it is drawn at and the
             // capabilities this frame was composed against. The same two values
@@ -7642,14 +7475,15 @@ impl Host {
                     rows
                 }
             };
-            let beside = lid
-                .filter(|lid| lid.place != Place::Instead)
-                .map(|lid| (lid.place, dim(lid_lines(stream.slots(), i, &ctx, lid))));
-            let ctx = set_in(&ctx, entry.nested);
-            let room = ctx.width;
-            let closed = lid.filter(|lid| lid.place == Place::Instead);
-            let lines: Arc<Vec<Line>> = if let Some(lid) = closed {
-                own = Some((block.id, if lid.opens_run { STEPS_ROW } else { kind }));
+            let lines: Arc<Vec<Line>> = if let Some(lid) = lid {
+                own = Some((
+                    block.id,
+                    if matches!(lid, Lid::Totals(_)) {
+                        STEPS_ROW
+                    } else {
+                        kind
+                    },
+                ));
                 dim(lid_lines(stream.slots(), i, &ctx, lid))
             } else if entry.undone {
                 dim(slot.summary_rows(&ctx))
@@ -7696,7 +7530,11 @@ impl Host {
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let mut lines = drawn.rows_of(slot, &ctx);
+                let mut lines = if entry.flat {
+                    slot.flat_rows(&ctx)
+                } else {
+                    drawn.rows_of(slot, &ctx)
+                };
                 if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
                     let elapsed = moment.now.0.saturating_sub(since.0);
                     block.content.animate_opening(
@@ -7739,7 +7577,7 @@ impl Host {
             // a still frame (tick 0) has it, and a lid (its own liveness
             // indicator) is left alone.
             const PULSE_TICKS: u64 = 4; // ~440ms a phase at the ~110ms animation tick
-            let lines = if lid.is_none_or(|lid| lid.place != Place::Instead)
+            let lines = if lid.is_none()
                 && !entry.undone
                 && (tick / PULSE_TICKS) % 2 == 1
                 && block.content.as_tool_call().is_some_and(|c| c.is_running())
@@ -7763,7 +7601,7 @@ impl Host {
             // A lid's rows are a run's, not one block's, so `rows_at` cannot
             // measure them and the same skip is decided here instead — same
             // arithmetic, same reason.
-            let n = lines.len() + beside.as_ref().map_or(0, |(_, rows)| rows.len());
+            let n = lines.len();
             if out.len() >= want {
                 break;
             }
@@ -7804,24 +7642,23 @@ impl Host {
             let take = want.saturating_sub(out.len()).min(n - from_bottom);
             skipped += from_bottom;
             let (from, to) = (n - from_bottom - take, n - from_bottom);
-            let lead = if entry.nested {
-                Some(Span::raw(" ".repeat(usize::from(pad + NEST))))
+            if entry.flat {
+                // Only a visible header closes the group. Selecting or clicking
+                // output (even when scrolled past the header) leaves it open.
+                window_into(&mut out, &mut owner, &lines, from..to, None, rect.w, None);
+                if from == 0 && take > 0 {
+                    *owner.last_mut().unwrap() = Some((block.id, STEPS_ROW));
+                }
             } else {
-                opener(kind)
-            };
-            // Top to bottom: the step, and the rows of its run on the side of it
-            // they belong.
-            let mut parts = vec![(&lines, lead, own)];
-            if let Some((place, rows)) = &beside {
-                let run = (rows, opener(kind), Some((block.id, STEPS_ROW)));
-                parts.insert(usize::from(*place == Place::Under), run);
-            }
-            let mut foot = n;
-            for (rows, lead, own) in parts.into_iter().rev() {
-                let head = foot - rows.len();
-                let window = from.clamp(head, foot) - head..to.clamp(head, foot) - head;
-                window_into(&mut out, &mut owner, rows, window, lead, rect.w, own);
-                foot = head;
+                window_into(
+                    &mut out,
+                    &mut owner,
+                    &lines,
+                    from..to,
+                    opener(kind),
+                    rect.w,
+                    own,
+                );
             }
             if out.len() >= want {
                 break;
@@ -8695,7 +8532,11 @@ impl Host {
         (0..slots.len())
             .map(|i| {
                 let b = slots[i].block();
-                let room = ctx.width.saturating_sub(inset(b.kind()));
+                let room = if lids.tags[i].flat {
+                    ctx.width
+                } else {
+                    ctx.width.saturating_sub(inset(b.kind()))
+                };
                 lid_row(
                     &lids,
                     slots,
@@ -13042,7 +12883,7 @@ mod tests {
             });
         }
         let size = (80, 24);
-        let y = anchor_row(&h.compose(size), "ReadFile(anchor-line)");
+        let y = anchor_row(&h.compose(size), "查看文件 1 次");
         let (id, kind) = h
             .block_at(10, y)
             .expect("the call's header is a fold target");
@@ -13057,11 +12898,7 @@ mod tests {
         h.held_open_while(10, y, id, || h.toggle_block(id, kind));
         let frame = h.compose(size);
         assert_eq!(height(), folded);
-        assert_eq!(
-            anchor_row(&frame, "ReadFile(anchor-line)"),
-            y,
-            "closed again"
-        );
+        assert_eq!(anchor_row(&frame, "查看文件 1 次"), y, "closed again");
     }
 
     /// At the bottom there is no room under the step, so the view follows what
@@ -13072,14 +12909,15 @@ mod tests {
         let size = (80, 24);
         let frame = h.compose(size);
         let bottom = frame.part("stream").unwrap().rect.bottom();
-        let y = anchor_row(&frame, "ReadFile(anchor-line)");
+        let y = anchor_row(&frame, "查看文件 1 次");
         assert_eq!(y, bottom - 1, "the call is the last row");
         let (id, kind) = h.block_at(10, y).unwrap();
         h.held_open_while(10, y, id, || h.toggle_block(id, kind));
         let frame = h.compose(size);
         let header = anchor_row(&frame, "ReadFile(anchor-line)");
-        let owns = |y: u16| h.block_at(10, y).map(|(at, _)| at) == Some(id);
-        assert!((header..bottom).all(owns), "part of it is below the edge");
+        assert_eq!(h.block_at(10, header), Some((id, STEPS_ROW)));
+        assert_eq!(anchor_row(&frame, "result row 5"), bottom - 1);
+        assert!((header + 1..bottom).all(|y| h.block_at(10, y).is_none()));
         assert!(h.moment.read().unwrap().scroll.is_at_bottom());
     }
 
@@ -13790,12 +13628,16 @@ mod tests {
                 .rows
                 .iter()
                 .flatten()
-                .find_map(|r| r.lid.map(|lid| (lid.count, lid.open)));
+                .filter_map(|r| match r.lid {
+                    Some(Lid::Totals(tally)) => Some(tally.line(80).plain()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             (idx.loaded_start, idx.measurements, idx.grouped_slots, lid)
         };
         let (start, measured, grouped, lid) = inspect(12, Idle);
         assert!(start > 0);
-        assert_eq!(lid, Some((2, false)));
+        assert_eq!(lid, ["查看文件 2 次"]);
         let (older, expanded, visits, _) = inspect(80, Idle);
         assert!(older < start && older > 0);
         assert_eq!(expanded - measured, start - older);
@@ -13804,11 +13646,11 @@ mod tests {
         h.toggle_block(last, STEPS_ROW);
         let (_, opened, visits, lid) = inspect(80, Idle);
         assert!(opened - expanded <= 3 && visits - grouped <= 3);
-        assert_eq!(lid, Some((2, true)));
+        assert!(lid.is_empty());
         h.toggle_block(last, STEPS_ROW);
-        assert_eq!(inspect(80, Idle).3, Some((2, false)));
+        assert_eq!(inspect(80, Idle).3, ["查看文件 2 次"]);
         // While they are being done, both are listed and there is no row.
-        assert_eq!(inspect(80, Working).3, None);
+        assert!(inspect(80, Working).3.is_empty());
 
         // Splitting a run and changing the activity in one read must
         // refresh both sides, even though neither call changed its content.
@@ -13818,35 +13660,35 @@ mod tests {
             .unwrap()
             .writer("bench")
             .amend(middle, block("assistant")));
-        assert_eq!(inspect(80, Working).3, None);
+        assert_eq!(inspect(80, Working).3, ["查看文件 1 次"]);
         assert!(h
             .stream
             .write()
             .unwrap()
             .writer("bench")
             .amend(middle, block("assistant")));
-        assert_eq!(inspect(80, Idle).3, None);
+        assert_eq!(inspect(80, Idle).3, ["查看文件 1 次", "查看文件 1 次"]);
         assert!(h
             .stream
             .write()
             .unwrap()
             .writer("bench")
             .amend(middle, block("reasoning")));
-        assert_eq!(inspect(80, Working).3, None);
+        assert!(inspect(80, Working).3.is_empty());
         let tail = h
             .stream
             .write()
             .unwrap()
             .writer("bench")
             .open(crate::block::Coord::default(), block("assistant"));
-        assert_eq!(inspect(80, Working).3, Some((2, false)));
+        assert_eq!(inspect(80, Working).3, ["查看文件 2 次"]);
         assert!(h
             .stream
             .write()
             .unwrap()
             .writer("bench")
             .amend(tail, block("assistant")));
-        assert_eq!(inspect(80, Idle).3, Some((2, false)));
+        assert_eq!(inspect(80, Idle).3, ["查看文件 2 次"]);
         assert_eq!(inspect(usize::MAX, Working).0, 0);
     }
 
@@ -15823,7 +15665,7 @@ mod tests {
             .expect("the model's words are on screen");
         let call = rows
             .iter()
-            .position(|r| r.contains("$ "))
+            .position(|r| r.contains("运行命令 1 次"))
             .expect("the call it asked for");
         assert_eq!(
             call,
@@ -16282,7 +16124,7 @@ mod tests {
                     h.toggle_block(ids[0], "tool_call");
                 }
                 let whole = written(&h);
-                let size = (100, 7);
+                let size = (100, 6);
                 h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
                 let room = stream_rows(&h, size).len();
                 assert!(room < whole.len(), "nothing is cut: {whole:?}");
@@ -16427,10 +16269,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_row_of_a_run_lists_its_steps_and_clicking_one_opens_it() {
-        // One row stands for several steps, so the click has to hand back all of
-        // them — as the rows they are, not with every output poured out at once:
-        // the reader is looking for one of them.
+    fn a_tally_is_replaced_by_flat_calls_and_either_header_closes_them() {
         let _locale = crate::i18n::test_lock();
         let h = fed();
         let size = (80, 40);
@@ -16441,46 +16280,37 @@ mod tests {
             let y = part.rect.y + row as u16;
             Some((y, h.block_at(6, y)?))
         };
-        let (at, (id, kind)) = find("查看文件 2 次 · 1 步失败 ▸").expect("the run's row");
-        assert!(find("ReadFile").is_none(), "its steps are behind it");
-
-        h.held_open_while(6, at, id, || h.toggle_block(id, kind));
-        let (row, _) = find("查看文件 2 次 · 1 步失败 ▾").expect("the row stays, to close it");
-        assert_eq!(row, at, "and stays where it was clicked");
-        let (first, (id, kind)) = find("ReadFile(a.rs)").expect("the first step");
-        let (second, _) = find("ReadFile(b.rs)").expect("the second");
-        assert_eq!((first, second), (at + 1, at + 2), "a row each");
-        let rows = stream_rows(&h, size);
-        let indent = |what: &str| {
-            let row = rows.iter().find(|r| r.contains(what)).unwrap();
-            row.len() - row.trim_start().len()
-        };
-        assert!(indent("a.rs") > indent("查看文件"), "set in under the row");
-
-        h.held_open_while(6, first, id, || h.toggle_block(id, kind));
-        let rows = stream_rows(&h, size);
-        let head = rows.iter().position(|r| r.contains("ReadFile(a.rs)"));
-        assert!(
-            rows[head.unwrap() + 1].contains("fn main() {}"),
-            "{rows:#?}"
-        );
-        let second = rows.iter().position(|r| r.contains("ReadFile(b.rs)"));
-        assert!(
-            !rows[second.unwrap() + 1].contains("no such file"),
-            "only the step that was clicked: {rows:#?}"
-        );
-
-        let (_, (id, kind)) = find("查看文件 2 次").unwrap();
-        h.toggle_block(id, kind);
-        assert!(find("ReadFile").is_none(), "one click puts all of it away");
-        assert!(find("查看文件 2 次 · 1 步失败 ▸").is_some());
+        for header in ["ReadFile(a.rs)", "ReadFile(b.rs)"] {
+            let (at, (id, kind)) = find("查看文件 2 次 · 1 步失败").unwrap();
+            assert_eq!(kind, STEPS_ROW);
+            h.held_open_while(6, at, id, || h.toggle_block(id, kind));
+            let rows = stream_rows(&h, size);
+            assert!(!rows.iter().any(|r| r.contains("查看文件")));
+            assert_eq!(find("ReadFile(a.rs)").unwrap().0, at);
+            for (title, output) in [
+                ("ReadFile(a.rs)", "fn main() {}"),
+                ("ReadFile(b.rs)", "no such file"),
+            ] {
+                let row = rows
+                    .iter()
+                    .position(|r| r.starts_with(&format!("● {title}")))
+                    .unwrap();
+                assert!(rows[row + 1].contains(output), "{rows:?}");
+                assert!(
+                    find(output).is_none(),
+                    "copying output must not close the run"
+                );
+            }
+            let (y, (id, kind)) = find(header).unwrap();
+            assert_eq!(kind, STEPS_ROW);
+            h.held_open_while(6, y, id, || h.toggle_block(id, kind));
+            assert!(find("ReadFile").is_none());
+            assert!(find("查看文件 2 次 · 1 步失败").is_some());
+        }
     }
 
     #[test]
     fn only_consecutive_calls_share_a_lid() {
-        // The corpus's turns are the seam: turn 1's two calls are one lid, and
-        // turn 2's lone call is drawn as itself — a lid that swallowed it would
-        // report three steps over two turns' work.
         let h = fed();
         let rows: Vec<String> = h
             .compose((80, 40))
@@ -16494,24 +16324,18 @@ mod tests {
             rows.iter().any(|r| r.contains("查看文件 2 次")),
             "turn 1's two calls are not one lid:\n{rows:#?}"
         );
-        assert!(
-            rows.iter().filter(|r| r.contains('▸')).count() == 1,
-            "a lid swallowed a call from another turn:\n{rows:#?}"
+        assert_eq!(
+            rows.iter().filter(|r| r.contains("运行命令 1 次")).count(),
+            1
         );
-        // The lone call is drawn as itself, with no count over it.
-        assert!(
-            rows.iter().any(|r| r.contains("$ ")),
-            "the second turn's call is missing:\n{rows:#?}"
-        );
+        assert!(!rows
+            .iter()
+            .any(|r| r.contains("查看文件") && r.contains("运行命令")));
     }
 
     #[test]
     fn prose_between_calls_ends_the_run_and_keeps_its_place() {
-        // A lid is drawn at the run's last call, so a run drawn across the
-        // model's own words would lift them above the lid — said, to all
-        // appearances, before any of the work around them. The prose ends the
-        // run precisely so it stays in the order it happened in: call, words,
-        // call — each side its own lid.
+        // Never pull a later action ahead of the words that introduced it.
         let h = fed();
         let rows: Vec<String> = h
             .compose((80, 40))
@@ -16617,7 +16441,7 @@ mod tests {
     fn a_run_lists_every_step_while_it_is_being_done_and_closes_after() {
         // What is worth watching happen is not worth reading afterwards. While
         // the turn runs every step has a row; when it ends, or something is
-        // said, what is left is what the steps were for and what they came to.
+        // said, what is left is the tally.
         let _locale = crate::i18n::test_lock();
         let h = host();
         h.set_activity(crate::moment::Activity::Working);
@@ -16628,27 +16452,18 @@ mod tests {
             assert_eq!(written(&h), all, "a row more, and none of them moves");
         }
         h.set_activity(crate::moment::Activity::Idle);
-        assert_eq!(written(&h), ["  ● 看第1个", "", "    查看文件 9 次 ▸"]);
+        assert_eq!(written(&h), ["  查看文件 9 次"]);
 
         // The same when the model says something, with the turn still running.
         h.set_activity(crate::moment::Activity::Working);
         look(&h, 10);
         assert_eq!(written(&h).len(), 10);
         round(&h, 11, "原因找到了。", &[]);
-        assert_eq!(
-            written(&h),
-            [
-                "  ● 看第1个",
-                "",
-                "    查看文件 10 次 ▸",
-                "",
-                "● 原因找到了。"
-            ]
-        );
+        assert_eq!(written(&h), ["  查看文件 10 次", "", "● 原因找到了。"]);
     }
 
     #[test]
-    fn a_run_is_headed_by_what_was_said_before_it_or_by_its_first_step() {
+    fn a_tally_never_repeats_the_first_intent_and_keeps_failures_red() {
         let _locale = crate::i18n::test_lock();
         let h = host();
         let read = |id: &'static str, failed: bool| {
@@ -16672,66 +16487,49 @@ mod tests {
             [
                 "● 先看两个。",
                 "",
-                "  查看文件 2 次 ▸",
+                "  查看文件 2 次",
                 "",
                 "  ● 改三个文件",
                 "",
-                "  ● 看 c",
-                "",
-                "    查看文件 2 次 · 1 步失败 ▸",
+                "  查看文件 2 次 · 1 步失败",
             ]
         );
-        // The dot is the run's: red for the step behind it that failed.
         let frame = h.compose((100, 60));
-        let part = frame.part("stream").unwrap();
-        let dot = |what: &str| {
-            let row = part.lines.iter().find(|l| l.plain().contains(what));
-            let spans = &row.unwrap().spans;
-            spans.iter().find(|s| s.text.contains('●')).unwrap().style
-        };
-        assert_eq!(
-            dot("看 c"),
-            crate::theme::fg(crate::theme::Role::Error),
-            "its first step worked, but the run did not"
-        );
+        let row = frame
+            .part("stream")
+            .unwrap()
+            .lines
+            .iter()
+            .find(|l| l.plain().contains("1 步失败"))
+            .unwrap();
+        assert!(row.spans.iter().any(|s| s.text.contains("1 步失败")
+            && s.style == crate::theme::fg(crate::theme::Role::Error)));
     }
 
     #[test]
-    fn opening_a_run_headed_by_its_first_step_says_that_step_once() {
+    fn the_full_command_replaces_the_intent_even_for_one_call() {
         let _locale = crate::i18n::test_lock();
         let h = host();
-        for n in 1..=3 {
-            look(&h, n);
-        }
-        let size = (100, 60);
-        let closed = ["  ● 看第1个", "", "    查看文件 3 次 ▸"];
-        let open = [
-            "  ● 看第1个",
-            "",
-            "    查看文件 3 次 ▾",
-            "    ● 看第2个",
-            "    ● 看第3个",
-        ];
+        let args = serde_json::json!({"command":"printf demo","intent":"查看示例"});
+        round(
+            &h,
+            1,
+            "先试一下。",
+            &[("cmd", "bash", args, Some(("demo result", false)))],
+        );
+        let closed = ["● 先试一下。", "", "  运行命令 1 次"];
         assert_eq!(written(&h), closed);
-        let click = |row: u16| {
-            let y = h.compose(size).part("stream").unwrap().rect.y + row;
-            let (id, kind) = h.block_at(6, y).unwrap();
-            h.held_open_while(6, y, id, || h.toggle_block(id, kind));
-        };
-        // Either row of a closed run opens it; the row with the arrow closes it.
-        for row in [0, 2] {
-            click(row);
-            assert_eq!(written(&h), open);
-            click(2);
-            assert_eq!(written(&h), closed);
-        }
-        // Open, the heading is that step, and answers like the ones under it.
-        click(0);
-        click(0);
-        let rows = written(&h);
-        assert_eq!(rows[0], open[0]);
-        assert!(rows[1].contains("ReadFile(1.rs)"), "{rows:?}");
-        assert_eq!(rows[rows.len() - 4..], open[1..], "{rows:?}");
+        let y = h.compose((100, 60)).part("stream").unwrap().rect.y + 2;
+        let (id, kind) = h.block_at(6, y).unwrap();
+        h.toggle_block(id, kind);
+        assert_eq!(
+            written(&h),
+            ["● 先试一下。", "", "● Bash(printf demo)", "  ⎿ demo result"]
+        );
+        assert_eq!(h.block_at(6, y), Some((id, STEPS_ROW)));
+        assert_eq!(h.block_at(6, y + 1), None);
+        h.toggle_block(id, kind);
+        assert_eq!(written(&h), closed);
     }
 
     #[test]
@@ -16757,10 +16555,7 @@ mod tests {
         h.toggle_block(id, kind);
         assert_eq!(written(&h), rows);
         h.set_activity(crate::moment::Activity::Idle);
-        assert_eq!(
-            written(&h),
-            ["  ● 看第1个", "", "    查看文件 2 次 · 运行命令 3 次 ▸"]
-        );
+        assert_eq!(written(&h), ["  查看文件 2 次 · 运行命令 3 次"]);
     }
 
     #[test]
@@ -16803,7 +16598,7 @@ mod tests {
                 "  ● 第0步 · 2s",
                 "    ⎿ $ make 0",
                 "",
-                "    运行命令 6 次 ▸",
+                "  运行命令 5 次",
                 "",
                 "● 先说一句。",
             ]
@@ -16838,10 +16633,10 @@ mod tests {
             written(&h),
             [
                 "  ● 启动服务1 · 后台运行中",
+                "  ● 启动服务2 · 后台运行中",
+                "  ● 启动服务3 · 后台运行中",
                 "",
-                "    运行命令 9 次 ▸",
-                "    ● 启动服务2 · 后台运行中",
-                "    ● 启动服务3 · 后台运行中",
+                "  运行命令 6 次",
                 "",
                 "● 都好了。",
             ]
@@ -16861,7 +16656,7 @@ mod tests {
             .write()
             .unwrap()
             .set_undone([1].into(), Default::default());
-        assert_eq!(written(&h).last().unwrap(), "  查看文件 3 次 ▸");
+        assert_eq!(written(&h).last().unwrap(), "  查看文件 3 次");
         let frame = h.compose((100, 60));
         let part = frame.part("stream").unwrap();
         let row = part.lines.iter().find(|l| l.plain().contains("查看文件"));
@@ -16907,7 +16702,7 @@ mod tests {
         let rows = written(&h);
         assert_eq!(rows.first().unwrap(), "  ● 第1步", "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("output 1")), "{rows:?}");
-        assert_eq!(rows.last().unwrap(), "    运行命令 9 次 ▸", "{rows:?}");
+        assert_eq!(rows.last().unwrap(), "  运行命令 8 次", "{rows:?}");
         assert!(!rows.iter().any(|r| r.contains("第2步")), "{rows:?}");
     }
 
@@ -16935,15 +16730,11 @@ mod tests {
         assert_eq!(
             written(&h),
             [
-                "  ● 看 a.rs",
-                "",
-                "    查看文件 2 次 ▸",
+                "  查看文件 2 次",
                 "",
                 "  ● 改三个文件",
                 "",
-                "  ● 看 c.rs",
-                "",
-                "    查看文件 2 次 ▸"
+                "  查看文件 2 次"
             ]
         );
     }
@@ -17100,13 +16891,8 @@ mod tests {
 
     #[test]
     fn a_call_added_to_a_run_takes_the_lid_with_it() {
-        // The row index keeps a settled slot's measurement across frames —
-        // that is what makes scrolling cheap — and a lid's slot used to ride
-        // that cache: the run grew, the lid moved to the new last call, and
-        // the old slot kept drawing the lid it had been measured with. The
-        // screen showed two rows, for two steps and for three, over one run. The index
-        // reuses a run only while its geometry matches, so the lid must land on the new last
-        // call alone — after a compose has already drawn the shorter run.
+        // Extending a settled run must invalidate its cached count without
+        // painting a second summary for the extra call.
         let h = host();
         let call = |id: &str| SessionEvent::AssistantMessage {
             turn: 1,
@@ -17145,7 +16931,7 @@ mod tests {
             "an unchanged settled tool group must reuse its measured geometry"
         );
 
-        // The run grows by one call — the exact mutation the reuse missed.
+        // The run grows by one call.
         h.absorb(&call("c3"));
         h.absorb(&result("c3"));
 
@@ -17165,7 +16951,7 @@ mod tests {
         );
         assert!(
             lids[0].contains("查看文件 3 次"),
-            "the lid is not the run's new shape: {rows:?}"
+            "the count did not update: {rows:?}"
         );
     }
 
@@ -17233,9 +17019,9 @@ mod tests {
             !rows.iter().any(|r| r.contains("思考")),
             "reasoning is on screen, so this is not the case under test:\n{rows:#?}"
         );
-        let drawn: Vec<&String> = rows.iter().filter(|r| r.contains("$ ls")).collect();
+        let drawn: Vec<&String> = rows.iter().filter(|r| r.contains("运行命令")).collect();
         assert!(
-            drawn.len() == 1 && drawn[0].contains("×2"),
+            drawn.len() == 1 && drawn[0].contains("2 次"),
             "the run was cut in two by a block nobody can see:\n{rows:#?}"
         );
     }
@@ -17617,12 +17403,10 @@ mod tests {
             "{rows}"
         );
         h.toggle_block(ids[5], STEPS_ROW);
-        h.toggle_block(ids[0], "tool_call");
-        h.toggle_block(ids[1], "tool_call");
         let expanded = h.compose((100, 80)).rows().join("\n");
         assert!(expanded.contains("detail-0"), "{expanded}");
         assert!(expanded.contains("detail-1"), "{expanded}");
-        assert!(!expanded.contains("⎿ detail-5"), "{expanded}");
+        assert!(expanded.contains("⎿ detail-5"), "{expanded}");
     }
 
     #[test]
@@ -17664,15 +17448,17 @@ mod tests {
     }
 
     #[test]
-    fn a_single_call_is_not_a_run_of_one() {
-        // `运行命令 1 次` says less than the step does. The count only exists where
-        // there is something to count.
-        let h = fed();
-        let rows = h.compose((80, 40)).rows().join("\n");
-        assert!(
-            rows.contains("$ ") && !rows.contains("运行命令"),
-            "a count over a single call:\n{rows}"
+    fn a_failed_single_call_keeps_its_specific_error_visible() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        let args = serde_json::json!({"command":"exit 7", "intent":"运行测试"});
+        round(
+            &h,
+            1,
+            "",
+            &[("c", "bash", args, Some(("[exit code 7]", false)))],
         );
+        assert!(written(&h)[0].contains("退出码 7"));
     }
 
     /// A call is its one-row lid from the moment it opens, and the result lands
@@ -17716,7 +17502,7 @@ mod tests {
         );
         let running_height = h.stream_height(size, &h.moment.read().unwrap().clone());
 
-        // The result lands — on the row that was already there.
+        // The result lands on the same row as a count.
         h.absorb(&SessionEvent::ToolResultLogged {
             turn: 1,
             round: 1,
@@ -17732,7 +17518,7 @@ mod tests {
         );
         assert!(
             done.iter()
-                .any(|r| r.contains("ReadFile(a.rs)") && r.contains("fn main")),
+                .any(|r| r.contains("查看文件 1 次") && !r.contains("fn main")),
             "it lands on the same row, which now carries it:\n{done:#?}"
         );
         assert_eq!(
@@ -17766,6 +17552,7 @@ mod tests {
         // The control first: with no reason the call is one row, which is what it
         // was before any of this existed.
         let h = silent();
+        h.set_activity(crate::moment::Activity::Working);
         let quiet = h.compose(size).rows();
         assert_eq!(
             quiet.iter().filter(|r| r.contains("ReadFile")).count(),
@@ -17774,6 +17561,7 @@ mod tests {
         );
 
         let h = explained();
+        h.set_activity(crate::moment::Activity::Working);
         // The stream region, not `rows()`: `rows()` is the whole frame, and the
         // status bar and the input box are not part of the call.
         let frame = h.compose(size);
@@ -17802,6 +17590,7 @@ mod tests {
         // A row the count misses is a row out of reach at the bottom of the
         // scroll — the thing this file's `stream_height` notes go on about.
         let quiet = silent();
+        quiet.set_activity(crate::moment::Activity::Working);
         assert_eq!(
             height(&h),
             height(&quiet),
@@ -18175,8 +17964,8 @@ mod tests {
             .expect("the step opened by hand");
         assert_eq!(
             leading(step),
-            set_in + NEST as usize,
-            "the step does not hang from its run: {step:?}"
+            set_in,
+            "the hand-opened step moved into a sublist: {step:?}"
         );
         assert!(
             words(prose) > 0,
@@ -18185,10 +17974,9 @@ mod tests {
 
         let call = rows
             .iter()
-            .find(|r| r.contains("cd /Users"))
+            .find(|r| r.contains("运行命令 1 次"))
             .expect("a tool call");
-        // The work is set in under the reply, folded or open: the margin belongs
-        // to what the model says.
+        // Both tallies align with the text of the reply.
         assert!(leading(call) >= set_in, "the call sits elsewhere: {call:?}");
 
         let notice = rows
@@ -18789,6 +18577,10 @@ mod tests {
         // from a re-derived one: the two would drift the moment anything
         // scrolled between the paint and the press.
         let h = fed();
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Each);
         let size = (80, 24);
         let frame = h.compose(size);
         let stream = frame.part("stream").expect("a conversation");
@@ -19121,8 +18913,8 @@ mod tests {
             "a thought is a lid: {kinds:?}"
         );
         assert!(
-            kinds.contains(&"tool_call"),
-            "a tool call is a lid: {kinds:?}"
+            kinds.contains(&STEPS_ROW),
+            "a group answers a click: {kinds:?}"
         );
     }
 
@@ -19924,17 +19716,19 @@ mod tests {
                 [
                     "● 先看两个。",
                     "",
-                    "  查看文件 2 次 ▾",
-                    "    ● 看 a",
-                    "    ● 看 b",
+                    "● ReadFile(a)",
+                    "  ⎿ ok",
+                    "",
+                    "● ReadFile(b)",
+                    "  ⎿ ok",
                     "",
                     "● 再看两个。",
                     "",
-                    "  查看文件 2 次 ▸",
+                    "  查看文件 2 次",
                 ]
             );
             h.toggle_block(step, STEPS_ROW);
-            assert_eq!(written(&h)[2..5], ["  查看文件 2 次 ▸", "", "● 再看两个。"]);
+            assert_eq!(written(&h)[2..5], ["  查看文件 2 次", "", "● 再看两个。"]);
         }
     }
 

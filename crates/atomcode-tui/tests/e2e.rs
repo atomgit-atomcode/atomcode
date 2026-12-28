@@ -1219,7 +1219,41 @@ async fn a_person_types_a_question_and_reads_the_answer() {
         screen.contains("what is in a.rs?"),
         "the question:\n{screen}"
     );
-    assert!(screen.contains("ReadFile"), "the tool it used:\n{screen}");
+    let tally = "查看文件 1 次";
+    assert!(
+        screen.contains(tally) && !screen.contains("ReadFile"),
+        "{screen}"
+    );
+    // Use different cells for two single clicks. Two quick presses at
+    // exactly the same spot select a word in the terminal.
+    let click = |text: &str, column: u16| {
+        use atomcode_tui::surface::Click;
+        let frame = s.term.last().unwrap();
+        let part = frame.part("stream").unwrap();
+        let row = part
+            .lines
+            .iter()
+            .position(|l| l.plain().contains(text))
+            .unwrap();
+        for gesture in [Click::Press, Click::Release] {
+            s.term
+                .pointer(gesture, part.rect.x + column, part.rect.y + row as u16);
+        }
+    };
+    click(tally, 4);
+    until(&s, "ReadFile(a.rs)").await;
+    let open = s.screen();
+    assert!(
+        open.contains("fn main() {}") && !open.contains(tally),
+        "{open}"
+    );
+    click("ReadFile(a.rs)", 9);
+    until(&s, tally).await;
+    let screen = s.screen();
+    assert!(
+        !screen.contains("fn main() {}") && !screen.contains("ReadFile"),
+        "{screen}"
+    );
     assert!(
         screen.contains("It is an empty main"),
         "the answer:\n{screen}"

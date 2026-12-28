@@ -575,6 +575,7 @@ impl Settled {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Full,
+    Flat,
     Folded,
     Excerpt,
     Repeated { count: usize },
@@ -761,6 +762,15 @@ impl Slot {
         self.tool_rows(ctx, View::Repeated { count }, || {
             call.repeated_lines(count, ctx)
         })
+    }
+
+    pub(crate) fn flat_rows(&self, ctx: &RenderCtx) -> Arc<Vec<Line>> {
+        let call = self
+            .block()
+            .content
+            .as_tool_call()
+            .expect("a flat run contains only tools");
+        self.tool_rows(ctx, View::Flat, || call.flat_lines(ctx))
     }
 
     fn tool_rows(

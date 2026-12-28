@@ -1566,6 +1566,13 @@ pub(crate) enum ToolActivity {
     Browser,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallView {
+    Full,
+    Excerpt,
+    Flat,
+}
+
 impl ToolCallBlock {
     pub(crate) fn activity(&self) -> ToolActivity {
         if self
@@ -2247,16 +2254,14 @@ impl ToolCallBlock {
         )
     }
 
-    /// Whether this step was given a reason, and so can head a run of them.
-    pub(crate) fn says_why(&self) -> bool {
-        self.reason().is_some()
-    }
-
-    /// `● 查看项目顶层结构` over a run that began with this step, one row. The
-    /// dot is the run's and not the step's ([`Tally::dot`]).
-    pub(crate) fn heading_line(&self, dot: Span, w: u16) -> Line {
-        let said = Span::styled(self.reason().unwrap_or_default(), fold());
-        fitted(Line::from_spans(vec![dot, said]), w as usize)
+    /// Keep a lone error, job status or specialised tool identifiable.
+    pub(crate) fn summarize_alone(&self) -> bool {
+        !self.is_failed()
+            && self.job.is_none()
+            && matches!(
+                self.sort(),
+                StepSort::File | StepSort::Command | StepSort::Search
+            )
     }
 
     /// Which kind of step this is, for the row a run of them closes into.
@@ -2320,20 +2325,9 @@ impl Tally {
             .all(|n| *n == 0)
     }
 
-    /// The mark of a run: the one a step has, red when any of them failed.
-    pub(crate) fn dot(&self) -> Span {
-        let style = if self.failed > 0 { bad() } else { ok() };
-        Span::styled(format!("{} ", Caps::default().g(Glyph::ToolMark)), style)
-    }
-
-    /// `查看文件 6 次 · 搜索 2 次 · 运行命令 4 次 ▸` after `lead`, the arrow turned
-    /// down while the steps are listed under it.
-    ///
-    /// When any of them failed the row says how many — a failure is the one
-    /// thing closing them must not hide.
-    pub(crate) fn line(&self, lead: Span, open: bool, w: u16) -> Line {
+    /// One muted action count with the failure count reserved in red.
+    pub(crate) fn line(&self, w: u16) -> Line {
         let w = w as usize;
-        let caps = Caps::default();
         let of = |sort: StepSort| self.sorts[sort as usize] as usize;
         let counted = |sort, said: fn(usize) -> Msg<'static>| {
             Some(of(sort)).filter(|n| *n > 0).map(|n| t(said(n)))
@@ -2358,7 +2352,7 @@ impl Tally {
             },
         );
         said.extend(rest);
-        let mut line = Line::from_spans(vec![lead]);
+        let mut line = Line::empty();
         // The figures are what the eye goes to the row for.
         let said = said.join(" · ");
         let mut rest = said.as_str();
@@ -2379,10 +2373,6 @@ impl Tally {
                 return Line::styled(width::take_width(&pt(PMsg::SubagentStatusFailed), w), bad());
             }
             reserve_status(&mut line, &failed, bad(), w);
-        }
-        if line.width() + 2 <= w {
-            let arrow = if open { Glyph::Opened } else { Glyph::Pointer };
-            line.push(Span::styled(format!(" {}", caps.g(arrow)), fold()));
         }
         line.truncate(w)
     }
@@ -2889,7 +2879,7 @@ impl Content for ToolCallBlock {
     /// to that question — so the whole subject goes on the screen, over as many
     /// rows as it takes, hanging under the marker.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        self.draw(ctx, false)
+        self.draw(ctx, CallView::Full)
     }
 
     /// The folded call: a step, on one row.
@@ -3148,10 +3138,17 @@ impl ToolCallBlock {
 
     /// Those rows.
     pub(crate) fn excerpt_lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        self.draw(ctx, true)
+        self.draw(ctx, CallView::Excerpt)
     }
 
-    fn draw(&self, ctx: &RenderCtx, excerpt: bool) -> Vec<Line> {
+    /// The command replaces the summary directly. Do not repeat the intent
+    /// above it or nest a second control between the call and its result.
+    pub(crate) fn flat_lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+        self.draw(ctx, CallView::Flat)
+    }
+
+    fn draw(&self, ctx: &RenderCtx, view: CallView) -> Vec<Line> {
+        let excerpt = view == CallView::Excerpt;
         let w = ctx.width;
         if w == 0 {
             return Vec::new();
@@ -3180,7 +3177,17 @@ impl ToolCallBlock {
         {
             return self.head(w, &lead, mark_style, self.name_style());
         }
-        let mut out = self.opening_rows(w, &lead, mark_style, self.name_style());
+        let mut out = if view == CallView::Flat {
+            let name = display_tool_name(&self.name);
+            let mut spans = vec![Span::styled(name, self.name_style().bold())];
+            let subject = self.subject();
+            if !subject.is_empty() {
+                spans.push(Span::styled(format!("({subject})"), self.name_style()));
+            }
+            crate::markdown::wrap_spans(&spans, w, &lead, mark_style)
+        } else {
+            self.opening_rows(w, &lead, mark_style, self.name_style())
+        };
         let opening = out.len();
         let folded_note = |hidden, indent: &str| {
             Line::styled(
@@ -5160,10 +5167,7 @@ mod tests {
             assert!(step.reading_text(&ctx).starts_with('✗'));
             let mut tally = Tally::default();
             tally.add(&step);
-            assert!(tally
-                .line(tally.dot(), false, 100)
-                .plain()
-                .contains("1 步失败"));
+            assert!(tally.line(100).plain().contains("1 步失败"));
         }
         let failed = ran("bash", "[exit code 7]");
         assert!(failed.is_done_over_by(&failed), "the same again");
@@ -5213,23 +5217,20 @@ mod tests {
         for _ in 0..3 {
             tally.add(&worked);
         }
-        let row = tally.line(tally.dot(), false, 100);
-        assert_eq!(row.plain(), "● 查看文件 3 次 ▸");
-        assert_eq!(row.spans[0].style, ok());
+        let row = tally.line(100);
+        assert_eq!(row.plain(), "查看文件 3 次");
+        assert_eq!(row.spans[0].style, fold());
         tally.add(&failed);
         tally.add(&call("grep", Outcome::Ok("fine".into())));
         tally.add(&call("something_else", Outcome::Ok("fine".into())));
-        let row = tally.line(tally.dot(), true, 100);
+        let row = tally.line(100);
         assert_eq!(
             row.plain(),
-            "● 查看文件 3 次 · 搜索 1 次 · 运行命令 1 次 · 其他 1 步 · 1 步失败 ▾"
+            "查看文件 3 次 · 搜索 1 次 · 运行命令 1 次 · 其他 1 步 · 1 步失败"
         );
-        assert_eq!(row.spans[0].style, bad());
+        assert_eq!(row.spans.last().unwrap().style, bad());
         for w in 0..60 {
-            assert!(
-                tally.line(tally.dot(), false, w).width() <= w as usize,
-                "{w}"
-            );
+            assert!(tally.line(w).width() <= w as usize, "{w}");
         }
     }
 
@@ -8431,8 +8432,8 @@ mod tests {
         for _ in 0..12 {
             tally.add(&failed);
         }
-        assert_eq!(tally.line(tally.dot(), false, 8).plain(), "失败");
-        assert_eq!(tally.line(tally.dot(), false, 9).plain(), "12 步失败");
+        assert_eq!(tally.line(8).plain(), "失败");
+        assert_eq!(tally.line(9).plain(), "12 步失败");
     }
 
     #[test]
