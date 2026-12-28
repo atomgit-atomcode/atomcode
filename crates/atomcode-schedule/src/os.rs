@@ -33,6 +33,64 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
     Ok(current)
 }
 
+/// What a background job is told of the person's environment. launchd and systemd start it
+/// with a bare `PATH`, where its shell finds neither their tools nor `node`, and without
+/// the product directory it would run with another configuration than it was made with.
+/// No proxy variables: the job's definition is a file others may read.
+pub const PASSED_ENV: &[&str] = &["PATH", "LANG", "LC_ALL"];
+
+#[cfg(any(test, not(target_os = "windows")))]
+fn environment() -> Vec<(String, String)> {
+    PASSED_ENV
+        .iter()
+        .chain([&atomcode_config::distribution::HOME_ENV])
+        .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
+        .filter(|(_, value)| !value.is_empty() && !value.contains('\n'))
+        .collect()
+}
+
+/// The entries of a launchd `EnvironmentVariables` dictionary.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_environment(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(key, value)| {
+            format!(
+                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
+                xml_escape(key),
+                xml_escape(value)
+            )
+        })
+        .collect()
+}
+
+/// The `Environment=` lines of a systemd unit.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+pub(crate) fn systemd_environment(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(key, value)| {
+            // `Environment=` takes no `$` expansion, only `%` specifiers.
+            let assignment = format!("{key}={value}")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            format!("Environment=\"{assignment}\"\n")
+        })
+        .collect()
+}
+
+/// A plist without the environment it passes on: that is the terminal's it was written
+/// from, and no part of what the task is.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn without_environment(plist: &str) -> String {
+    let Some((before, rest)) = plist.split_once("\t<key>EnvironmentVariables</key>\n") else {
+        return plist.to_string();
+    };
+    match rest.split_once("\t</dict>\n") {
+        Some((_, after)) => format!("{before}{after}"),
+        None => plist.to_string(),
+    }
+}
+
 // ---- InstallState ----
 
 #[derive(Debug, PartialEq, Eq)]
@@ -175,6 +233,7 @@ impl Launchd {
         let label = xml_escape(&Self::label(id));
         let exe = xml_escape(exe);
         let id_esc = xml_escape(id);
+        let env = launchd_environment(&environment());
         let trigger_xml = match trigger {
             LaunchdTrigger::Calendar {
                 hour,
@@ -218,6 +277,9 @@ impl Launchd {
 		<string>run</string>
 		<string>{id_esc}</string>
 	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+{env}	</dict>
 {trigger_xml}
 	<key>RunAtLoad</key>
 	<false/>
@@ -332,7 +394,8 @@ impl SystemdTimer {
     fn render_service(id: &str, exe: &str) -> String {
         format!(
             "[Unit]\nDescription=Atomcode scheduled task: {id}\n\n\
-             [Service]\nType=oneshot\nExecStart=\"{exe}\" schedule run {id}\n"
+             [Service]\nType=oneshot\n{env}ExecStart=\"{exe}\" schedule run {id}\n",
+            env = systemd_environment(&environment()),
         )
     }
 
@@ -1360,6 +1423,13 @@ mod tests {
             args.iter().any(|x| x == "DAILY"),
             "DAILY flag missing: {args:?}"
         );
+        // A laptop on battery runs it too.
+        let (program, args) = calls.last().unwrap();
+        assert_eq!(program, "powershell");
+        assert!(
+            args[3].contains("-TaskName 'ws1'") && args[3].contains("-AllowStartIfOnBatteries"),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -1458,6 +1528,12 @@ mod tests {
                 .unwrap();
             let plist = std::fs::read_to_string(launchd.plist_path("root-test")).unwrap();
             assert!(plist.contains("<string>--store</string>"));
+            // Its shell finds the person's tools.
+            let path = xml_escape(&std::env::var("PATH").unwrap());
+            assert!(plist.contains(&format!("<key>PATH</key>\n\t\t<string>{path}</string>")));
+            let bare = without_environment(&plist);
+            assert!(!bare.contains("PATH") && bare.contains("--store"), "{bare}");
+            assert_eq!(without_environment(&bare), bare);
             assert!(plist.contains("profile &amp; spaces"));
         }
         let systemd = SystemdTimer {
@@ -1470,6 +1546,7 @@ mod tests {
         let service = std::fs::read_to_string(systemd.service_path("root-test")).unwrap();
         assert!(service.contains("--store \""));
         assert!(service.contains("profile & spaces"));
+        assert!(service.contains("\nEnvironment=\"PATH="), "{service}");
         let runner = FakeRunner::new();
         let windows = TaskSched {
             runner: runner.clone(),
@@ -1535,7 +1612,9 @@ impl Launchd {
             std::fs::create_dir_all(&self.root)?;
             let path = self.plist_path(&task.id);
             if self.is_running(&task.id) {
-                if std::fs::read_to_string(&path).is_ok_and(|saved| saved == plist_content) {
+                if std::fs::read_to_string(&path).is_ok_and(|saved| {
+                    without_environment(&saved) == without_environment(&plist_content)
+                }) {
                     return Ok(());
                 }
                 anyhow::bail!(
@@ -1640,6 +1719,23 @@ impl TaskSched {
         ];
         args.extend(sched_args);
         run_checked(self.runner.as_ref(), "schtasks", &args)?;
+        // Windows' own defaults: never on battery, stopped when the plug is pulled, and a
+        // time the computer slept through is skipped. `schtasks` has no options for them.
+        // Best effort: without this the task is there, as it always was.
+        let _ = self.runner.run(
+            "powershell",
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "Set-ScheduledTask -TaskPath '\\atomcode\\schedule\\' -TaskName '{}' -Settings \
+                     (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
+                     -DontStopIfGoingOnBatteries -StartWhenAvailable)",
+                    task.id.replace('\'', "''")
+                ),
+            ],
+        );
         Ok(())
     }
 }

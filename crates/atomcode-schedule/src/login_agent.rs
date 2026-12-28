@@ -86,14 +86,7 @@ impl LaunchAgent {
         for arg in &spec.args {
             args.push_str(&format!("\t\t<string>{}</string>\n", xml_escape(arg)));
         }
-        let mut env = String::new();
-        for (key, value) in &spec.env {
-            env.push_str(&format!(
-                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
-                xml_escape(key),
-                xml_escape(value)
-            ));
-        }
+        let env = crate::os::launchd_environment(&spec.env);
         let log = xml_escape(&spec.log.to_string_lossy());
         let cwd = xml_escape(&spec.working_dir.to_string_lossy());
         let label = xml_escape(label);
@@ -254,15 +247,7 @@ impl SystemdUserService {
             exec.push(' ');
             exec.push_str(&Self::quoted(arg));
         }
-        let mut env = String::new();
-        for (key, value) in &spec.env {
-            // `Environment=` takes no `$` expansion, only `%` specifiers.
-            let assignment = format!("{key}={value}")
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
-            env.push_str(&format!("Environment=\"{assignment}\"\n"));
-        }
+        let env = crate::os::systemd_environment(&spec.env);
         let log = spec.log.to_string_lossy().replace('%', "%%");
         // A path, not a command word: taken whole, only specifiers expand.
         let cwd = spec.working_dir.to_string_lossy().replace('%', "%%");
