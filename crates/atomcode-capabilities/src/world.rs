@@ -1545,36 +1545,10 @@ impl LocalFs {
         Ok(full)
     }
 
-    /// The real path of something that may not exist yet: the deepest existing
-    /// ancestor is canonicalized (so a symlink out of the tree is caught) and
-    /// the rest is re-attached, so a write to a not-yet-existing file still gets
-    /// a real-path check.
+    /// The real path of something that may not exist yet, so that a write to it gets a
+    /// real-path check like any other: see [`crate::pathutil::landing_path`].
     fn real_path(joined: &Path) -> Result<PathBuf, FsError> {
-        let mut existing = joined;
-        let mut trailing = PathBuf::new();
-        loop {
-            if existing.exists() {
-                break;
-            }
-            let Some(parent) = existing.parent() else {
-                return Err(FsError::denied("path has no resolvable ancestor"));
-            };
-            let name = existing
-                .file_name()
-                .ok_or_else(|| FsError::denied("path has no file name"))?;
-            trailing = if trailing.as_os_str().is_empty() {
-                PathBuf::from(name)
-            } else {
-                PathBuf::from(name).join(&trailing)
-            };
-            existing = parent;
-        }
-        let real = existing.canonicalize().map_err(FsError::io)?;
-        Ok(if trailing.as_os_str().is_empty() {
-            real
-        } else {
-            real.join(&trailing)
-        })
+        crate::pathutil::landing_path(joined).map_err(|error| FsError::denied(error.to_string()))
     }
 
     fn deny_write(&self) -> Result<(), FsError> {
@@ -3585,6 +3559,36 @@ mod tests {
         assert_eq!(
             fs.read_bytes(Path::new("a.txt")).await.unwrap(),
             "héllo".as_bytes()
+        );
+    }
+
+    /// Writing through a link makes the file it leads to, so that is where the fence has
+    /// to look when the file is not there yet.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_missing_file_outside_is_outside() {
+        let dir = scratch("dangling");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        for (name, target) in [
+            ("out", "../made.txt"),
+            ("in", "made.txt"),
+            ("round", "round"),
+        ] {
+            std::os::unix::fs::symlink(target, inner.join(name)).unwrap();
+            let expected = name == "in";
+            assert_eq!(
+                crate::tools::write_approval::path_in_workspace(name, &inner),
+                expected,
+                "{name}"
+            );
+            let wrote = LocalFs::new(&inner).write_text(Path::new(name), "x").await;
+            assert_eq!(wrote.is_ok(), expected, "{name}: {wrote:?}");
+        }
+        assert!(!dir.join("made.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(inner.join("made.txt")).unwrap(),
+            "x"
         );
     }
 

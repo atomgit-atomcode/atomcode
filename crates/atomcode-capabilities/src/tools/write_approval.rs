@@ -140,23 +140,15 @@ static TEMP_ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
 // Threading a world through these would duplicate the world's own check in a
 // second place, which is how two containment rules start disagreeing.
 
-/// True if `raw` (resolved against `cwd`) lands inside ANY of `roots`. Walks the target's
-/// ancestors, canonicalizing the deepest one that EXISTS (so a not-yet-created leaf is
-/// classified by its parent) — canonicalization resolves `..` traversal and symlinks, so a
-/// path that escapes every root via `..` or a symlink is correctly NOT matched.
+/// True if `raw` (resolved against `cwd`) lands inside ANY of `roots`: judged by its real
+/// path, a file still to be made by where it would be made, so a path that escapes every
+/// root via `..` or a symlink is correctly NOT matched.
 fn path_under_any(raw: &str, cwd: &Path, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return false;
     }
-    let target = resolve_path(raw, cwd);
-    let mut cur: Option<&Path> = Some(target.as_path());
-    while let Some(p) = cur {
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            return roots.iter().any(|r| canon.starts_with(r));
-        }
-        cur = p.parent();
-    }
-    false
+    crate::pathutil::landing_path(&resolve_path(raw, cwd))
+        .is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
 }
 
 /// True iff `raw` (resolved against `cwd`) lands INSIDE the workspace. Handles a not-yet-created

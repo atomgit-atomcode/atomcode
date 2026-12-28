@@ -532,7 +532,9 @@ impl Plugin for DelegationBoundsPlugin {
                     ctx,
                 )?),
             }),
-            false,
+            // Before the rows that ask: a person was asked about a member's write that
+            // was then refused whatever they answered.
+            true,
         );
         Ok(())
     }

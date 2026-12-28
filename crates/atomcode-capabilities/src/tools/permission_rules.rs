@@ -232,6 +232,22 @@ impl PermissionRule {
     }
 
     fn matches(&self, tool: &str, targets: &[String]) -> bool {
+        self.matches_by(tool, targets, wildcard_match)
+    }
+
+    /// PowerShell reads `remove-item` as `Remove-Item`.
+    fn matches_any_case(&self, tool: &str, targets: &[String]) -> bool {
+        self.matches_by(tool, targets, |pattern, text| {
+            wildcard_match(&pattern.to_lowercase(), &text.to_lowercase())
+        })
+    }
+
+    fn matches_by(
+        &self,
+        tool: &str,
+        targets: &[String],
+        same: impl Fn(&str, &str) -> bool,
+    ) -> bool {
         if self.exact_command.is_some() {
             return false;
         }
@@ -247,7 +263,7 @@ impl PermissionRule {
             Some(prefix) => format!("{prefix}*"),
             None => pattern.clone(),
         };
-        targets.iter().any(|t| wildcard_match(&pattern, t))
+        targets.iter().any(|t| same(&pattern, t))
     }
 }
 
@@ -470,17 +486,27 @@ impl PermissionRules {
                 targets.extend(nested_command_targets(command));
             }
         }
+        let powershell = super::powershell::is_powershell_tool(tool);
+        if powershell {
+            targets.extend(command.iter().flat_map(|command| powershell_parts(command)));
+        }
+        let matches = |r: &PermissionRule, tool: &str| {
+            if powershell {
+                r.matches_any_case(tool, &targets)
+            } else {
+                r.matches(tool, &targets)
+            }
+        };
         let paths = PathCall::of(tool, args, cwd);
         let twin = foreground_twin(tool);
         self.deny.iter().find(|r| {
             r.matches_exact(tool, command.as_deref())
-                || r.matches(tool, &targets)
+                || matches(r, tool)
                 || twin.is_some_and(|twin| {
-                    r.matches_exact(twin, command.as_deref()) || r.matches(twin, &targets)
+                    r.matches_exact(twin, command.as_deref()) || matches(r, twin)
                 })
-                || (super::powershell::is_powershell_tool(tool)
-                    && (r.matches("bash", &targets)
-                        || (tool == "pwsh_start" && r.matches("bash_start", &targets))))
+                || (powershell
+                    && (matches(r, "bash") || (tool == "pwsh_start" && matches(r, "bash_start"))))
                 || paths
                     .as_ref()
                     .is_some_and(|paths| paths.reached_by(r, cwd, self.searched))
@@ -575,6 +601,28 @@ impl PermissionRules {
         }
         RuleDecision::NoMatch
     }
+}
+
+/// The commands of a PowerShell line, for a deny rule to look at each: PowerShell is not
+/// parsed, so they are what lies between its separators and brackets outside quotes. A
+/// piece too many only denies more.
+fn powershell_parts(command: &str) -> Vec<String> {
+    let mut quote = None;
+    command
+        .split(|c| {
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => {}
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None => return matches!(c, ';' | '|' | '&' | '\n' | '{' | '}' | '(' | ')'),
+            }
+            false
+        })
+        .map(|part| {
+            let part = part.trim();
+            part.strip_prefix(". ").unwrap_or(part).trim_start().into()
+        })
+        .collect()
 }
 
 /// The strings a rule pattern is matched against for this call. `bash` matches on its
@@ -1779,6 +1827,26 @@ mod tests {
             decide(&push, "pwsh_start", "Remove-Item x"),
             RuleDecision::Deny
         );
+        // In PowerShell too, wherever it stands and however it is written.
+        for command in [
+            "Set-Location sub; git push",
+            "& git push",
+            "if ($ok) { Git Push origin }",
+            "Get-ChildItem x | remove-item -Recurse",
+        ] {
+            assert_eq!(
+                decide(&push, "pwsh", command),
+                RuleDecision::Deny,
+                "{command}"
+            );
+        }
+        for command in ["git status", "Write-Output 'then; git push'"] {
+            assert_eq!(
+                decide(&push, "pwsh", command),
+                RuleDecision::NoMatch,
+                "{command}"
+            );
+        }
         let bare = rules(&[], &["Bash"]);
         assert!(bare.denies_tool("bash_start"));
         assert_eq!(decide(&bare, "bash_start", "ls"), RuleDecision::Deny);

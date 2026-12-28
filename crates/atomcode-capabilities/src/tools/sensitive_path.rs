@@ -339,7 +339,7 @@ impl SensitivePaths {
     /// the READ-side policy. The write-side [`Self::path_is_sensitive`] includes
     /// system prefixes and secret extensions; a plain `cat /etc/hosts` must stay
     /// as quiet through bash as it is through `read_file`.
-    fn read_target_is_sensitive(&self, path: &Path) -> bool {
+    pub(crate) fn read_target_is_sensitive(&self, path: &Path) -> bool {
         self.references(&serde_json::json!({ "path": path }).to_string())
             || is_credential_path(path, &self.user_dir)
     }
@@ -587,6 +587,15 @@ impl SensitivePaths {
         ];
         #[cfg(target_os = "windows")]
         const SYSTEM_PROTECTED_EXCEPTIONS: &[&str] = &[];
+        let under = |prefixes: &[&str]| prefixes.iter().any(|prefix| path.starts_with(prefix));
+        (under(SYSTEM_PROTECTED_PREFIXES) && !under(SYSTEM_PROTECTED_EXCEPTIONS))
+            || self.holds_a_secret(path)
+    }
+
+    /// The part of [`Self::path_is_sensitive`] that goes by what the file is — a key, a
+    /// credential store, a shell profile — and not by where it lies: under `/root` or
+    /// `/var/www` that says "sensitive" of a whole project.
+    pub(crate) fn holds_a_secret(&self, path: &Path) -> bool {
         const SECRET_HOME_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
         const SECRET_FILE_NAMES: &[&str] = &[
             ".bashrc",
@@ -605,16 +614,6 @@ impl SensitivePaths {
             "id_ed25519",
         ];
         const SECRET_EXTS: &[&str] = &["pem", "key", "p12", "pfx", "der", "crt", "cer"];
-
-        let has_protected_prefix = SYSTEM_PROTECTED_PREFIXES
-            .iter()
-            .any(|p| path == Path::new(p) || path.starts_with(p));
-        let has_exception_prefix = SYSTEM_PROTECTED_EXCEPTIONS
-            .iter()
-            .any(|p| path == Path::new(p) || path.starts_with(p));
-        if has_protected_prefix && !has_exception_prefix {
-            return true;
-        }
 
         if self.is_credential_path(path) {
             return true;

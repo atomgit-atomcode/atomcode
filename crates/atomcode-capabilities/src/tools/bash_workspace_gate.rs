@@ -128,6 +128,54 @@ pub(crate) fn any_target_sensitive(
     }
 }
 
+/// What the gate has to judge in `command`, and whether it is only read. Destructive
+/// first: a redirect write in an otherwise harmless command is already a mutation. Only
+/// when nothing is mutated do the read commands matter — reading outside the workspace is
+/// the same scope question, and the agent runs with the host's ambient authority.
+fn scan_bash(command: &str) -> (BashScan, bool) {
+    match scan_destructive_bash(command) {
+        BashScan::NotDestructive => (scan_read_bash(command), true),
+        changes => (changes, false),
+    }
+}
+
+/// [`any_target_sensitive`] for what a command only reads. Where a file lies is no
+/// reason to ask every time here: `/etc` and `/usr` are outside the workspace like
+/// anything else, and inside one under `/root` a read is a read of the project.
+fn any_read_sensitive(sensitive: &SensitivePaths, targets: &[String], cwd: Option<&Path>) -> bool {
+    targets.iter().any(|target| {
+        let path = match cwd {
+            Some(cwd) => resolve_path(target, cwd),
+            None => PathBuf::from(target),
+        };
+        sensitive.read_target_is_sensitive(&path) || sensitive.holds_a_secret(&path)
+    })
+}
+
+/// Whether the call deletes or overwrites a key, a credential store or a shell profile:
+/// what an `allow` rule or a hook, written before this call was made, does not cover.
+pub fn changes_a_secret(
+    sensitive: &SensitivePaths,
+    tool_name: &str,
+    arguments: &str,
+    cwd: &Path,
+) -> bool {
+    if !super::is_command_shell_tool(tool_name) || super::powershell::is_powershell_tool(tool_name)
+    {
+        return false;
+    }
+    let Some(command) = bash_command(arguments) else {
+        return false;
+    };
+    match scan_destructive_bash(&command) {
+        BashScan::NotDestructive => false,
+        BashScan::Unresolvable => sensitive.references(arguments),
+        BashScan::Targets(targets) => targets
+            .iter()
+            .any(|target| sensitive.holds_a_secret(&resolve_path(target, cwd))),
+    }
+}
+
 /// True iff a destructive command in `args` names a sensitive target, classified without
 /// a cwd. [`crate::tools::bash::BashTool::allow_all_group`] calls this so the blanket
 /// withholds "allow all bash" for exactly the destructive commands [`bash_workspace_verdict`]
@@ -1177,14 +1225,13 @@ pub async fn bash_workspace_verdict(
     let Some(command) = bash_command(arguments) else {
         return BashWorkspaceVerdict::Defer; // unparseable — the bash tool / risk flow handles it
     };
-    // Destructive first: a redirect write in an otherwise harmless command is
-    // already a mutation. Only when nothing is mutated do the read commands
-    // matter — reading outside the workspace is the same scope question.
-    let targets = match scan_destructive_bash(&command) {
-        BashScan::NotDestructive => scan_read_bash(&command),
-        other => other,
+    let (scan, only_read) = scan_bash(&command);
+    let any_target_sensitive = if only_read {
+        any_read_sensitive
+    } else {
+        any_target_sensitive
     };
-    let targets = match targets {
+    let targets = match scan {
         BashScan::NotDestructive => return BashWorkspaceVerdict::Defer,
         BashScan::Unresolvable => {
             return if sensitive.references(arguments) {
@@ -1282,15 +1329,13 @@ impl ToolMiddleware for BashWorkspaceGate {
             return BeforeOutcome::Proceed; // unparseable args — bash tool / risk flow handles it
         };
 
-        // Destructive first (a redirect write in an otherwise harmless command is
-        // already a mutation), then the read commands: reading outside the
-        // workspace is the same scope question, and the agent runs with the
-        // host's ambient authority.
-        let targets = match scan_destructive_bash(&command) {
-            BashScan::NotDestructive => scan_read_bash(&command),
-            other => other,
+        let (scan, only_read) = scan_bash(&command);
+        let any_target_sensitive = if only_read {
+            any_read_sensitive
+        } else {
+            any_target_sensitive
         };
-        let targets = match targets {
+        let targets = match scan {
             BashScan::NotDestructive => return BeforeOutcome::Proceed,
             BashScan::Unresolvable => return self.prompt_unresolvable(call, tool, rt).await,
             BashScan::Targets(t) => t,
@@ -2504,6 +2549,28 @@ mod tests {
                 BashScan::NotDestructive,
                 "{command}"
             );
+        }
+    }
+
+    /// Reading a system file is a question of scope, answered once for its directory, and
+    /// inside a project that lies under such a directory it is none at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_is_judged_by_what_the_file_is() {
+        let guard = crate::tools::sensitive_path::test_guard();
+        let project = tempfile::tempdir().unwrap();
+        for (command, cwd, expected) in [
+            ("cat /etc/hosts", project.path(), Some(true)),
+            ("ls lib", Path::new("/usr"), None),
+            ("cat server.key", project.path(), Some(false)),
+            ("rm /etc/hosts", project.path(), Some(false)),
+        ] {
+            let args = serde_json::json!({ "command": command }).to_string();
+            let asks = match bash_workspace_verdict(&guard, "bash", &args, Some(cwd), "x").await {
+                BashWorkspaceVerdict::Defer => None,
+                BashWorkspaceVerdict::Ask { grantable, .. } => Some(grantable),
+            };
+            assert_eq!(asks, expected, "{command}");
         }
     }
 }

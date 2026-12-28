@@ -527,3 +527,20 @@ async fn allow_does_not_cover_a_sensitive_target() {
         "a sensitive target must still reach an approval prompt despite `allow = [\"Bash\"]`"
     );
 }
+
+/// Named anywhere in the command, and also by a name only the write side knows.
+#[tokio::test]
+async fn allow_does_not_cover_deleting_a_secret_beside_other_files() {
+    for (command, asks) in [
+        ("rm -rf .env build", true),
+        ("rm server.key", true),
+        ("rm -rf build", false),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        for name in [".env", "server.key", "build"] {
+            std::fs::write(project.path().join(name), "x").unwrap();
+        }
+        let out = run_turn(project.path(), command, rules(&["Bash(rm *)"], &[])).await;
+        assert_eq!(out.prompted, asks, "{command}");
+    }
+}

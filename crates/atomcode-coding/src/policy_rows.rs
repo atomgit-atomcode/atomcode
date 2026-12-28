@@ -394,13 +394,21 @@ struct BashWorkspace {
 impl BeforeWaterfall<ToolsExecute> for BashWorkspace {
     async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         use atomcode_capabilities::tools::bash_workspace_gate::{
-            bash_workspace_verdict, BashWorkspaceVerdict,
+            bash_workspace_verdict, changes_a_secret, BashWorkspaceVerdict,
         };
-        // A convenience: leaving the workspace is worth a prompt, not a
-        // boundary — so any settled answer ends it. The destructive/sensitive
-        // commands this would otherwise catch are a boundary, and they are
-        // caught above by `sensitive-paths` and `tool-credential-shell`.
-        if exec.authorization.settled() {
+        // Both a boundary and a convenience, like `WriteApproval`. Leaving the
+        // workspace is worth a prompt that any settled answer ends. Deleting or
+        // overwriting a key or a `.env` is a boundary, which `Bash(rm *)` does
+        // not lift, and nobody but this row looks at it.
+        if exec.authorization.by_person()
+            || (exec.authorization.settled()
+                && !changes_a_secret(
+                    &self.sensitive,
+                    &exec.call.name,
+                    &exec.call.arguments,
+                    &self.working_dir,
+                ))
+        {
             return None;
         }
         let (Some(policy), Some(toolbox)) = (

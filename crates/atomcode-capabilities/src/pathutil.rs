@@ -13,6 +13,47 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// The real path that writing to `path` would create or change, `path` not having to
+/// exist: what is there of it is resolved, and the rest put behind that. A link to
+/// something that is not there is followed too, since creating a file through it creates
+/// it at the other end — taken for a file yet to be made, a link was a way out of the
+/// project.
+pub(crate) fn landing_path(path: &Path) -> std::io::Result<PathBuf> {
+    let refuse = |why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+    let mut existing = path.to_path_buf();
+    let mut trailing = PathBuf::new();
+    let mut links = 0;
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return Ok(if trailing.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(&trailing)
+            });
+        }
+        let parent = existing
+            .parent()
+            .ok_or_else(|| refuse("path has no resolvable ancestor"))?;
+        if let Ok(target) = std::fs::read_link(&existing) {
+            links += 1;
+            if links > 40 {
+                return Err(refuse("too many symbolic links"));
+            }
+            existing = parent.join(target);
+            continue;
+        }
+        let name = existing
+            .file_name()
+            .ok_or_else(|| refuse("path has no file name"))?;
+        trailing = if trailing.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(name).join(&trailing)
+        };
+        existing = parent.to_path_buf();
+    }
+}
+
 /// Directories never descended into during a walk (build artifacts / VCS / caches /
 /// temp). Shared by the `tools` walkers (grep/glob/list/search_replace) AND the
 /// `codeintel` index walk — one list so they can never drift. Lives here (ungated)
