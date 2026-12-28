@@ -10,7 +10,6 @@ use zeroize::Zeroizing;
 /// Forwarded to the TUI event loop so it can show a password modal and reply.
 pub struct AskpassPrompt {
     pub prompt: String,
-    pub key: String,
     pub reply: tokio::sync::oneshot::Sender<Option<String>>,
 }
 
@@ -92,23 +91,23 @@ fn gen_token() -> io::Result<String> {
 
 // ── public API ────────────────────────────────────────────────────────────────
 
-/// Map a password prompt string to a stable cache key.
+/// The key an answer to `prompt` is remembered under, `None` for one that is asked
+/// every time.
 ///
-/// - `[sudo]` or `Password:` prefix → `"sudo"`
-/// - `<user>@<host>'s password:` → `"ssh:<host>"`
-/// - anything else → `"generic"`
-pub fn key_for_prompt(prompt: &str) -> String {
-    if prompt.contains("[sudo]") || prompt.starts_with("Password:") {
-        return "sudo".to_string();
-    }
-    if let Some(at_pos) = prompt.rfind('@') {
-        let rest = &prompt[at_pos + 1..];
-        if let Some(apos) = rest.find("'s password:") {
-            let host = &rest[..apos];
-            return format!("ssh:{}", host);
-        }
-    }
-    "generic".to_string()
+/// Only a question that names whose password it wants is remembered, under all of
+/// its text: sudo's, and ssh's `<user>@<host>'s password:`. The rest used to share
+/// one entry, so git was given the user name typed a moment before as its password,
+/// and one server what had been typed for another. A server writes its own
+/// questions, which ssh puts behind `(<user>@<host>)`: `[sudo]` counts only as the
+/// beginning.
+pub fn key_for_prompt(prompt: &str) -> Option<&str> {
+    let prompt = prompt.trim();
+    // macOS sudo names nobody.
+    let sudo = prompt.starts_with("[sudo]") || (cfg!(target_os = "macos") && prompt == "Password:");
+    let ssh = prompt
+        .strip_suffix("'s password:")
+        .is_some_and(|account| account.contains('@'));
+    (sudo || ssh).then_some(prompt)
 }
 
 /// Handle a single client connection inside the accept loop.
@@ -142,7 +141,7 @@ async fn handle_connection(
     let now = Instant::now();
 
     // Cache hit: respond immediately without queuing a prompt.
-    if let Some(pw) = cache.get(&key, now) {
+    if let Some(pw) = key.and_then(|key| cache.get(key, req.asker, now)) {
         let resp = super::protocol::Response {
             password: Some(pw.as_str().to_string()),
         };
@@ -156,8 +155,7 @@ async fn handle_connection(
     // Cache miss: forward the prompt to the event loop via mpsc.
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let prompt_msg = AskpassPrompt {
-        prompt: req.prompt,
-        key: key.clone(),
+        prompt: req.prompt.clone(),
         reply: reply_tx,
     };
 
@@ -174,8 +172,8 @@ async fn handle_connection(
     // Await the modal reply.
     let password = reply_rx.await.ok().flatten();
 
-    if let Some(ref pw) = password {
-        cache.put(&key, Zeroizing::new(pw.clone()), Instant::now());
+    if let (Some(key), Some(pw)) = (key, &password) {
+        cache.put(key, req.asker, Zeroizing::new(pw.clone()), Instant::now());
     }
 
     let resp = super::protocol::Response { password };
@@ -261,15 +259,26 @@ mod tests {
     }
 
     #[test]
-    fn key_for_prompt_classifies_sudo_and_ssh() {
-        assert_eq!(key_for_prompt("[sudo] password for alice:"), "sudo");
-        assert_eq!(
-            key_for_prompt("alice@host.example.com's password:"),
-            "ssh:host.example.com"
-        );
-        assert_eq!(key_for_prompt("Enter passphrase for key '/x':"), "generic");
-        // multi-@ (e.g. user@proxy@host): host must be the segment after the LAST '@'
-        assert_eq!(key_for_prompt("user@proxy@host's password:"), "ssh:host");
+    fn only_a_question_that_names_its_account_is_remembered() {
+        for remembered in [
+            "[sudo] password for alice: ",
+            "[sudo] alice 的密码：",
+            "alice@host.example.com's password: ",
+            "user@proxy@host's password:",
+        ] {
+            assert_eq!(key_for_prompt(remembered), Some(remembered.trim()));
+        }
+        for asked in [
+            "Enter passphrase for key '/x':",
+            "Username for 'https://example.com': ",
+            "Password for 'https://alice@example.com': ",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+            // Written by the server.
+            "(alice@host) [sudo] password for alice: ",
+            "(alice@host) Password: ",
+        ] {
+            assert_eq!(key_for_prompt(asked), None, "{asked}");
+        }
     }
 
     #[tokio::test]
@@ -292,15 +301,18 @@ mod tests {
         });
 
         // Client #1: miss → prompt → "secret".
-        let pw1 = client_ask(&env, "[sudo] password for x:").await;
+        let pw1 = client_ask(&env, "[sudo] password for x:", 1).await;
         assert_eq!(pw1.as_deref(), Some("secret"));
         // Client #2: same sudo key → cache hit, no prompt.
-        let pw2 = client_ask(&env, "[sudo] password for x:").await;
+        let pw2 = client_ask(&env, "[sudo] password for x:", 2).await;
         assert_eq!(pw2.as_deref(), Some("secret"));
+        // The first one again: its sudo refused that, so the person is asked.
+        let again = client_ask(&env, "[sudo] password for x:", 1).await;
+        assert_eq!(again, None);
     }
 
     // Minimal in-test client mirroring the `__askpass` helper.
-    async fn client_ask(env: &AskpassEnv, prompt: &str) -> Option<String> {
+    async fn client_ask(env: &AskpassEnv, prompt: &str, asker: u32) -> Option<String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let stream = tokio::net::UnixStream::connect(&env.sock_path)
             .await
@@ -309,6 +321,7 @@ mod tests {
         let req = serde_json::to_string(&crate::askpass::protocol::Request {
             token: env.token.clone(),
             prompt: prompt.to_string(),
+            asker: Some(asker),
         })
         .unwrap();
         w.write_all(req.as_bytes()).await.unwrap();

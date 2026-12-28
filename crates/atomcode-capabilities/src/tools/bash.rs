@@ -618,8 +618,14 @@ async fn collect_with_live_output(
     let mut stdout = LivePipe::default();
     let mut stderr = LivePipe::default();
     let mut remaining = 128;
-    let mut emit = |mut text: String| {
-        if live && !text.is_empty() && remaining > 0 {
+    // Nothing is made ready to show once nothing more is shown: it takes longer than
+    // keeping the output does.
+    let mut emit = |pipe: &mut LivePipe, bytes: &[u8], eof, is_stderr| {
+        if !live || remaining == 0 {
+            return;
+        }
+        let mut text = pipe.push(bytes, eof, is_stderr);
+        if !text.is_empty() {
             const MAX_CHUNK_BYTES: usize = 16 * 1024;
             if text.len() > MAX_CHUNK_BYTES {
                 text.truncate(text.floor_char_boundary(MAX_CHUNK_BYTES));
@@ -640,18 +646,15 @@ async fn collect_with_live_output(
                 if let Some((early, world)) = early.as_mut() {
                     early.push(chunk, *world);
                 }
-                if !live {
-                    return;
-                }
                 match chunk {
-                    Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
-                    Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+                    Chunk::Stdout(bytes) => emit(&mut stdout, bytes, false, false),
+                    Chunk::Stderr(bytes) => emit(&mut stderr, bytes, false, true),
                 }
             }),
         )
         .await;
-    emit(stdout.push(&[], true, false));
-    emit(stderr.push(&[], true, true));
+    emit(&mut stdout, &[], true, false);
+    emit(&mut stderr, &[], true, true);
     result
 }
 
@@ -971,18 +974,28 @@ fn apply_askpass_env(cmd: &mut tokio::process::Command, env: &crate::askpass::se
 /// without this they hit "sudo: a terminal is required to read the password". Only called
 /// when the askpass helper is active (`current_env()` is `Some`).
 ///
+/// A heredoc is text for whoever reads it, a file or another machine, and is left as it
+/// was written — unless a shell here runs it.
+///
 /// `sudo` is matched only in COMMAND POSITION (string start, or after a shell separator
 /// `; | & ( { \n`), never inside quotes or as an argument. `-A` is skipped when the sudo
 /// invocation already carries `-A`/`--askpass`, `-n`/`--non-interactive` (explicit
 /// no-prompt — adding `-A` would wrongly make it prompt), or `-S`/`--stdin`.
 #[cfg(unix)]
 fn rewrite_sudo_for_askpass(command: &str) -> String {
+    let texts = heredoc_texts(command);
     let mut out = String::with_capacity(command.len() + 8);
     let mut in_single = false;
     let mut in_double = false;
     let mut cmd_start = true;
     let mut i = 0;
     while i < command.len() {
+        if let Some(text) = texts.iter().find(|text| text.contains(&i)) {
+            out.push_str(&command[i..text.end]);
+            i = text.end;
+            (in_single, in_double, cmd_start) = (false, false, true);
+            continue;
+        }
         let c = command[i..].chars().next().unwrap();
         let clen = c.len_utf8();
         if in_single {
@@ -1042,6 +1055,36 @@ fn rewrite_sudo_for_askpass(command: &str) -> String {
         i += clen;
     }
     out
+}
+
+/// Where the heredocs of `command` are that no shell started here reads.
+#[cfg(unix)]
+fn heredoc_texts(command: &str) -> Vec<std::ops::Range<usize>> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let Some(tree) = parse_bash(command) else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "heredoc_body" {
+            let statement = std::iter::successors(node.parent(), |node| node.parent())
+                .find(|node| node.kind() == "redirected_statement");
+            let reader = statement
+                .and_then(|statement| statement.child_by_field_name("body"))
+                .and_then(|body| body.child_by_field_name("name"))
+                .and_then(|name| command.get(name.byte_range()));
+            if !matches!(reader, Some("bash" | "sh" | "zsh" | "dash" | "ksh")) {
+                texts.push(node.byte_range());
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.children(&mut cursor));
+    }
+    texts
 }
 
 /// True if the option run immediately after `sudo` already contains `-A`/`--askpass`,
@@ -1693,6 +1736,37 @@ pub(crate) fn decode_output(bytes: &[u8]) -> String {
         Err(_) => {}
     }
     decode_oem(bytes, console_codepage())
+}
+
+/// [`decode_output`] for a piece out of the middle of a stream (see
+/// [`Shell::decode_piece`](crate::world::Shell::decode_piece)). The rest of a
+/// character it was cut in makes all of it invalid UTF-8, and a whole page of
+/// Chinese was then read in a legacy encoding. Those same bytes also begin a line in
+/// one, so they are skipped only when they complete `before`, or when that is gone
+/// and there is other text to tell by.
+pub(super) fn decode_piece(before: &[u8], bytes: &[u8]) -> String {
+    let cut = bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| **byte & 0xC0 == 0x80)
+        .count();
+    let (end, rest) = bytes.split_at(cut);
+    let text = match std::str::from_utf8(rest) {
+        Err(error) if error.error_len().is_some() => return decode_output(bytes),
+        _ if cut == 0 => return decode_output(bytes),
+        _ => String::from_utf8_lossy(rest),
+    };
+    let whole = (1..=before.len().min(3)).find_map(|taken| {
+        let bytes = [&before[before.len() - taken..], end].concat();
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|whole| whole.chars().count() == 1)
+    });
+    match whole {
+        Some(whole) => whole + &text,
+        None if before.is_empty() && !rest.is_ascii() => text.into_owned(),
+        None => decode_output(bytes),
+    }
 }
 
 pub(super) fn decode_captured_output(output: crate::world::CapturedOutput) -> String {
@@ -3767,7 +3841,7 @@ struct ChildState {
 async fn pump<R>(
     mut pipe: R,
     tx: tokio::sync::mpsc::UnboundedSender<PipeChunk>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    slots: Arc<tokio::sync::Semaphore>,
     wrap: fn(Vec<u8>) -> crate::world::Chunk,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -3782,10 +3856,7 @@ async fn pump<R>(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Some(sender) = &tx {
-                    let slot = match &slots {
-                        Some(slots) => slots.clone().acquire_owned().await.ok(),
-                        None => None,
-                    };
+                    let slot = slots.clone().acquire_owned().await.ok();
                     if sender.send((wrap(buf[..n].to_vec()), slot)).is_err() {
                         tx = None;
                     }
@@ -3844,6 +3915,10 @@ impl crate::world::Shell for LocalShell {
 
     fn decode(&self, bytes: &[u8]) -> String {
         decode_output(bytes)
+    }
+
+    fn decode_piece(&self, before: &[u8], bytes: &[u8]) -> String {
+        decode_piece(before, bytes)
     }
 
     fn decode_capture(&self, output: crate::world::CapturedOutput) -> String {
@@ -3928,7 +4003,7 @@ pub(crate) async fn spawn_local_command(
     if let Some(env) = crate::askpass::current_env() {
         apply_askpass_env(&mut cmd, env);
     }
-    spawn_child(cmd, options, None, None).await
+    spawn_child(cmd, options, None, false).await
 }
 
 pub(crate) async fn spawn_local_batch(
@@ -3938,20 +4013,14 @@ pub(crate) async fn spawn_local_batch(
 ) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
     cmd.env_clear()
         .envs(options.env.iter().map(|(k, v)| (k, v)));
-    spawn_child(
-        cmd,
-        options,
-        stdin,
-        Some(Arc::new(tokio::sync::Semaphore::new(16))),
-    )
-    .await
+    spawn_child(cmd, options, stdin, true).await
 }
 
 async fn spawn_child(
     mut cmd: tokio::process::Command,
     options: &crate::world::SpawnOptions,
     stdin: Option<Vec<u8>>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    batch: bool,
 ) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
     // No console-window flash per command on Windows: in headless/daemon mode (e.g.
     // the WeChat clawbot bridge) there's no console to inherit, so each cmd.exe would
@@ -3984,7 +4053,7 @@ async fn spawn_child(
 
     let spawn_error = |e| crate::world::SpawnError::Failed(format!("failed to spawn shell: {e}"));
     #[cfg(windows)]
-    let (mut child, job) = if slots.is_some() {
+    let (mut child, job) = if batch {
         let (child, job) =
             crate::process_utils::spawn_batch_in_job(&mut cmd).map_err(spawn_error)?;
         (child, Some(job))
@@ -4011,6 +4080,11 @@ async fn spawn_child(
         })
     });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // What was read and nobody has taken yet, at most 64 KB each. A program that prints
+    // without end (`yes`, a menu that finds its input closed) is faster than its reader
+    // and has to wait for it, or all of it is kept in memory. Far more than a command
+    // that is waited for before its output is read prints.
+    let slots = Arc::new(tokio::sync::Semaphore::new(if batch { 16 } else { 1024 }));
     let mut pumps = Vec::with_capacity(2);
     if let Some(out) = child.stdout.take() {
         pumps.push(tokio::spawn(pump(
@@ -5826,6 +5900,28 @@ mod tests {
     // rewrite `sudo` command words to `sudo -A` so a plain `sudo` pops our password modal.
     #[cfg(unix)]
     #[test]
+    fn rewrite_sudo_leaves_a_heredoc_as_it_was_written() {
+        for (command, expected) in [
+            (
+                "sudo true && cat > install.sh <<'EOF'\n#!/bin/bash\nsudo apt install it's\nEOF\nsudo sh install.sh",
+                "sudo -A true && cat > install.sh <<'EOF'\n#!/bin/bash\nsudo apt install it's\nEOF\nsudo -A sh install.sh",
+            ),
+            (
+                "ssh host 'bash -s' <<EOF\nsudo reboot\nEOF",
+                "ssh host 'bash -s' <<EOF\nsudo reboot\nEOF",
+            ),
+            // Run here, by a shell that was given no options for sudo either.
+            (
+                "bash <<'EOF'\nsudo true\nEOF",
+                "bash <<'EOF'\nsudo -A true\nEOF",
+            ),
+        ] {
+            assert_eq!(rewrite_sudo_for_askpass(command), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rewrite_sudo_inserts_dash_a_only_when_appropriate() {
         // bare sudo in command position → gets -A
         assert_eq!(
@@ -6601,6 +6697,26 @@ mod tests {
     #[test]
     fn decode_output_passes_utf8_through_and_detects_legacy_encoding() {
         assert_eq!(decode_output("héllo".as_bytes()), "héllo");
+
+        // Cut anywhere, it is still UTF-8: the character it was cut in is whole again when
+        // its beginning is known, and left out when not.
+        let text = "héllo，构建完成\n第二行";
+        for at in 1..text.len() {
+            let (before, piece) = text.as_bytes().split_at(at);
+            let whole = (0..=at)
+                .rev()
+                .find(|at| text.is_char_boundary(*at))
+                .unwrap();
+            let next = (at..).find(|at| text.is_char_boundary(*at)).unwrap();
+            assert_eq!(decode_piece(before, piece), &text[whole..], "{at}");
+            // Two or three bytes on their own could be anything.
+            if next < text.len() {
+                assert_eq!(decode_piece(&[], piece), &text[next..], "{at}");
+            }
+        }
+        // GBK has the same bytes at the beginning of a character.
+        let gbk = encoding_rs::GBK.encode("啊模\n").0;
+        assert_eq!(decode_piece(b"ok\n", &gbk), decode_output(&gbk));
 
         let source = "<html><meta charset=\"gb2312\">福建省新闻正文，已移送司法机关处理。</html>";
         let (gbk, _, had_errors) = encoding_rs::GBK.encode(source);

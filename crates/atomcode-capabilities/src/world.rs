@@ -1316,6 +1316,13 @@ pub trait Shell: Send + Sync {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    /// Decode output that begins in the middle of a stream, and so perhaps in the
+    /// middle of a character. `before` is what came right before it, as much of it
+    /// as is needed to complete one, and empty when that is gone.
+    fn decode_piece(&self, _before: &[u8], bytes: &[u8]) -> String {
+        self.decode(bytes)
+    }
+
     /// Decode captured output and render any gap as text. Shells that detect
     /// encoding from a stream header can reuse that encoding for the tail.
     fn decode_capture(&self, output: CapturedOutput) -> String {

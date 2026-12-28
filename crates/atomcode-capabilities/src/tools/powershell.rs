@@ -98,6 +98,10 @@ impl Shell for PowerShell {
         super::bash::decode_output(bytes)
     }
 
+    fn decode_piece(&self, before: &[u8], bytes: &[u8]) -> String {
+        super::bash::decode_piece(before, bytes)
+    }
+
     fn decode_capture(&self, output: crate::world::CapturedOutput) -> String {
         super::bash::decode_captured_output(output)
     }

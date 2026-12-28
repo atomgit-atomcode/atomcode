@@ -15622,7 +15622,6 @@ mod askpass_tests {
         asking
             .send(AskpassPrompt {
                 prompt: "[sudo] password for lichao:".into(),
-                key: "sudo".into(),
                 reply,
             })
             .await
@@ -15680,7 +15679,6 @@ mod askpass_tests {
         asking
             .send(AskpassPrompt {
                 prompt: "password:".into(),
-                key: "sudo".into(),
                 reply,
             })
             .await
