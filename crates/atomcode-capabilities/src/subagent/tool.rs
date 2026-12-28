@@ -63,7 +63,7 @@ pub fn build_backend(profile: &ExternalSubagentProfile) -> Box<dyn SubagentBacke
 /// Whether an EXECUTABLE named `bin` is found on `PATH`. Bare probe (no spawn), by the
 /// same lookup that starts it, so a tool is never mounted for a program that cannot run.
 pub fn binary_on_path(bin: &str) -> bool {
-    super::proc::find_on_path(bin).is_some()
+    crate::process_utils::find_on_path(bin).is_some()
 }
 
 /// Serialize writable external CLIs across sessions/processes sharing a

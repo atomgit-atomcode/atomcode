@@ -279,8 +279,9 @@ fn render_matches(matches: &[AstMatch], max: usize) -> String {
 /// spawn error falls through to the next; if none are found, return an install hint.
 async fn run_ast_grep(argv: &[String], cwd: &Path) -> Result<std::process::Output, String> {
     for bin in BINARIES {
+        let program = crate::process_utils::program_to_start(bin, None);
         let command = |args: &[String]| {
-            let mut cmd = tokio::process::Command::new(bin);
+            let mut cmd = tokio::process::Command::new(&program);
             cmd.args(args)
                 .current_dir(cwd)
                 .stdin(std::process::Stdio::null())

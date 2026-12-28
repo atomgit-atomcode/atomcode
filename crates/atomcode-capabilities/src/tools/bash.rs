@@ -3115,6 +3115,23 @@ fn classify_command_text(command: &str) -> Option<String> {
         if cmd.contains("net.sockets.tcpclient") {
             return Some("PowerShell TCPClient reverse shell".to_string());
         }
+        if let Some(script) = powershell_script(&cmd) {
+            if script
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|word| POWERSHELL_DELETES.contains(&word))
+            {
+                return Some("deleting through PowerShell".to_string());
+            }
+            if script
+                .split_whitespace()
+                .any(|word| word.starts_with("-enc") || word == "-e" || word == "-ec")
+            {
+                return Some("encoded PowerShell command".to_string());
+            }
+        }
+    }
+    if let Some(verb) = cmd_recursive_delete(&cmd) {
+        return Some(format!("recursive delete ({verb} /s)"));
     }
     if cmd.contains("netsh ") && cmd.contains("portproxy") {
         return Some("netsh port forwarding".to_string());
@@ -3124,9 +3141,6 @@ fn classify_command_text(command: &str) -> Option<String> {
         ("takeown ", "ownership change (takeown)"),
         ("icacls ", "ACL change (icacls)"),
         ("diskpart", "disk partition operation (diskpart)"),
-        ("rmdir /s", "recursive directory removal (rmdir /s)"),
-        ("rd /s", "recursive directory removal (rd /s)"),
-        ("del /s", "recursive delete (del /s)"),
     ] {
         if cmd.contains(pat) {
             return Some(reason.to_string());
@@ -3174,6 +3188,66 @@ fn classify_command_text(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// What deletes or empties a file in PowerShell, and the aliases for it.
+const POWERSHELL_DELETES: &[&str] = &[
+    "remove-item",
+    "ri",
+    "rm",
+    "rd",
+    "rmdir",
+    "del",
+    "erase",
+    "clear-content",
+    "format-volume",
+];
+
+/// What `cmd` (lowercased) hands to a PowerShell it starts. One that is only mentioned, as
+/// in a search for the word, is not started.
+fn powershell_script(cmd: &str) -> Option<&str> {
+    ["powershell", "pwsh"].into_iter().find_map(|name| {
+        cmd.match_indices(name).find_map(|(at, _)| {
+            let script = &cmd[at + name.len()..];
+            let script = script.strip_prefix(".exe").unwrap_or(script);
+            if !script.starts_with([' ', '\t', '"', '\'']) {
+                return None;
+            }
+            // Up to where its own path begins, then what stands before it.
+            let before = cmd[..at]
+                .trim_end_matches(|c: char| !c.is_whitespace() && !"\"'&|;(".contains(c))
+                .trim_end();
+            let starts = before.is_empty()
+                || before.ends_with(['&', '|', ';', '(', '"', '\'', '\n'])
+                || [
+                    "/c", "/k", "start", "exec", "call", "sudo", "env", "time", "then", "do",
+                ]
+                .into_iter()
+                .any(|word| before.split_whitespace().next_back() == Some(word));
+            starts.then_some(script)
+        })
+    })
+}
+
+/// The `cmd.exe` command in `cmd` (lowercased) that deletes a whole tree: its `/s` may come
+/// after other switches, or be written together with them (`/f/s/q`).
+fn cmd_recursive_delete(cmd: &str) -> Option<&'static str> {
+    cmd.split(['&', '|', ';', '\n', '(', ')']).find_map(|part| {
+        let mut words = part.split([' ', '\t', '"', '\'', '@', ',', '=']);
+        let verb = words.find_map(|word| {
+            // `del/s x` is one word as well.
+            let word = word.split('/').next()?;
+            ["del", "erase", "rd", "rmdir"]
+                .into_iter()
+                .find(|verb| *verb == word)
+        })?;
+        let after = &part[part.find(verb)? + verb.len()..];
+        after
+            .split([' ', '\t', '"', '\'', ','])
+            .filter(|word| word.starts_with('/'))
+            .any(|word| word.split('/').any(|switch| switch == "s"))
+            .then_some(verb)
+    })
 }
 
 /// The strict read-only command allowlist: the FIRST word of every pipeline
@@ -6526,6 +6600,40 @@ mod tests {
                 check_destructive_command(c).is_some(),
                 "must flag worktree-discarding git: {c}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_deletes_are_flagged_however_the_switches_are_written() {
+        for c in [
+            "del /f /s /q build",
+            "DEL /F/S/Q build",
+            "del/s x",
+            "rd /q /s node_modules",
+            "rmdir build /s /q",
+            "erase /s *.log",
+            r#"cmd /c "rd /s /q build""#,
+            "echo x & rd /q /s y",
+            r#"powershell -Command "Remove-Item -Recurse -Force build""#,
+            r#"pwsh -c "gci x | ri -r""#,
+            "powershell -EncodedCommand AAAA",
+            r#"cd x && powershell.exe -c "del a.txt""#,
+            r#"cmd /c powershell -c "rm a.txt""#,
+            r#""/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" -c "rm a""#,
+        ] {
+            assert!(check_destructive_command(c).is_some(), "must flag: {c}");
+        }
+        for c in [
+            "ls /s",
+            "grep -rn 'del /src' .",
+            "echo del a/s",
+            "cargo build --model-dir /srv/s",
+            r#"powershell -Command "Get-ChildItem -Recurse""#,
+            "grep -rn -e powershell -e del src",
+            "rg pwsh docs/rm.md",
+            "cat powershell.rs | grep del",
+        ] {
+            assert!(check_destructive_command(c).is_none(), "must not flag: {c}");
         }
     }
 

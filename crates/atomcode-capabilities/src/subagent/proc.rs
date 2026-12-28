@@ -16,7 +16,7 @@
 //! it.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
 use super::SubagentError;
+#[cfg(windows)]
+use crate::process_utils::find_on_path;
 
 /// Keep at most this many bytes of stderr for a failure message.
 pub const STDERR_TAIL_CAP: usize = 2000;
@@ -54,54 +56,6 @@ pub enum StdinMode {
     Null,
     /// stdin is a pipe (for a JSON-RPC / streaming protocol).
     Piped,
-}
-
-/// What a program's file may be called on Windows. An npm install puts `codex.cmd`
-/// on `PATH`, beside a `codex` without an extension that only a Unix shell can run.
-const WINDOWS_EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
-
-/// The file that running `bin` by its bare name starts, `None` when `PATH` has none.
-///
-/// On Unix the file must have an execute bit: a plain data file named `codex` (a
-/// download nobody `chmod`ed) is not a runnable agent.
-pub(super) fn find_on_path(bin: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let dirs = std::env::split_paths(&path);
-    if cfg!(windows) {
-        // A relative entry would start whatever the opened project calls itself.
-        find_in(
-            dirs.filter(|dir| dir.is_absolute()),
-            bin,
-            WINDOWS_EXTENSIONS,
-        )
-    } else {
-        find_in(dirs, bin, &[""])
-    }
-}
-
-/// The first directory that has the program wins, then the first extension.
-fn find_in(dirs: impl Iterator<Item = PathBuf>, bin: &str, extensions: &[&str]) -> Option<PathBuf> {
-    dirs.flat_map(|dir| {
-        extensions.iter().map(move |ext| match *ext {
-            "" => dir.join(bin),
-            ext => dir.join(format!("{bin}.{ext}")),
-        })
-    })
-    .find(|file| is_executable_file(file))
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    // On Windows executability is implied by the extension (probed above).
-    path.is_file()
 }
 
 /// Windows completes a bare name with `.exe` only, so a `.cmd` has to be named in
@@ -595,6 +549,8 @@ const SIGKILL: i32 = 9;
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use crate::process_utils::{find_in, WINDOWS_EXTENSIONS};
+    use std::path::Path;
 
     /// npm on Windows leaves `codex`, `codex.cmd` and `codex.ps1` in one directory.
     #[test]

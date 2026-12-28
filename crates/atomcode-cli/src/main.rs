@@ -169,7 +169,7 @@ fn restore_terminal_if_tui() {
 /// remains a TUI picker convenience only; it must never override cwd.
 fn resolve_working_dir(cli_dir: Option<PathBuf>) -> PathBuf {
     if let Some(d) = cli_dir {
-        std::fs::canonicalize(&d).unwrap_or(d)
+        atomcode_capabilities::pathnorm::canonicalize(&d).unwrap_or(d)
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
@@ -7406,7 +7406,7 @@ mod tests {
     #[test]
     fn resolve_working_dir_honors_cli_dir() {
         let temp = std::env::temp_dir();
-        let canon = std::fs::canonicalize(&temp).unwrap_or(temp.clone());
+        let canon = atomcode_capabilities::pathnorm::canonicalize(&temp).unwrap_or(temp.clone());
         assert_eq!(resolve_working_dir(Some(temp)), canon);
     }
 

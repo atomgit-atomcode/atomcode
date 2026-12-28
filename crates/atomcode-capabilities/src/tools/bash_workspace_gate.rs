@@ -65,6 +65,34 @@ const DESTRUCTIVE_CMDS: &[&str] = &[
     "rm", "rmdir", "unlink", "mv", "cp", "shred", "truncate", "dd",
 ];
 
+/// The same in `cmd.exe`, which runs the command where Windows has no bash. (`rmdir` is
+/// above.)
+const CMD_DESTRUCTIVE: &[&str] = &["del", "erase", "rd", "move", "copy", "ren"];
+
+/// What a [`CMD_DESTRUCTIVE`] command changes, or `None` when its paths cannot be told: the
+/// scanner reads `\\` as bash does, so a Windows path does not come through it whole.
+fn cmd_targets(verb: &str, segment: &str, args: &[String]) -> Option<Vec<String>> {
+    if segment.contains(['\\', ':', '%']) || segment.contains("..") {
+        return None;
+    }
+    let is_switch = |arg: &str| {
+        arg.strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|switch| switch.len() <= 2))
+    };
+    let paths: Vec<String> = args
+        .iter()
+        .map(|arg| strip_quotes(arg).to_string())
+        .filter(|arg| !is_switch(arg))
+        .collect();
+    if paths.iter().any(|path| has_dynamic_token(path)) {
+        return None;
+    }
+    Some(match verb {
+        "copy" => paths.last().cloned().into_iter().collect(),
+        _ => paths,
+    })
+}
+
 /// Leading wrapper commands to skip when finding a segment's effective command. Conservative:
 /// unknown wrappers just mean we don't recognize the destructive command (→ `Proceed`, and
 /// `ApprovalMiddleware` still catches the wrapped-Risky forms like `sudo`).
@@ -800,8 +828,19 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
             // it stays classifiable (e.g. `cd ws && cargo build > /tmp/log` is not ambiguous).
             if matches!(effcmd, "cd" | "pushd" | "popd") {
                 saw_cd = true;
-            } else if DESTRUCTIVE_CMDS.contains(&effcmd) {
-                match extract_targets(effcmd, &toks[ci + 1..]) {
+                continue;
+            }
+            let verb = effcmd.to_ascii_lowercase();
+            let args = &toks[ci + 1..];
+            let changed = if DESTRUCTIVE_CMDS.contains(&effcmd) {
+                Some(extract_targets(effcmd, args))
+            } else if CMD_DESTRUCTIVE.contains(&verb.as_str()) {
+                Some(cmd_targets(&verb, &seg, args))
+            } else {
+                None
+            };
+            if let Some(changed) = changed {
+                match changed {
                     Some(ts) if ts.is_empty() => {} // recognized but writes no path → not destructive
                     Some(mut ts) => {
                         any_destructive = true;
@@ -1996,7 +2035,9 @@ mod tests {
             crate::tools::sensitive_path::test_guard(),
         );
         let tool = bash_tool();
-        let mut call = bash_call(&format!("rm {}", secret.to_str().unwrap()));
+        // As bash is given a Windows path: it would take the backslashes out.
+        let written = secret.to_str().unwrap().replace('\\', "/");
+        let mut call = bash_call(&format!("rm {written}"));
         let out = gate.before(&mut call, &tool, &silent_rt()).await;
         assert!(
             out.is_deny(),
@@ -2404,6 +2445,26 @@ mod tests {
             out.is_deny(),
             "sensitive unresolvable bash must still prompt even with allow-all grant, got {out:?}"
         );
+    }
+
+    #[test]
+    fn deletes_in_cmd_are_judged_by_what_they_delete() {
+        for (command, target) in [
+            ("del /q old.txt", "old.txt"),
+            ("copy a.txt b.txt", "b.txt"),
+            ("ERASE a.txt", "a.txt"),
+        ] {
+            assert_eq!(scan(command), BashScan::Targets(vec![target.into()]));
+        }
+        // Windows paths do not come through a scanner that reads `\` as bash does.
+        for outside in [
+            r"del C:\Users\me\notes.txt",
+            r"rd ..\other",
+            "del %USERPROFILE%/x",
+        ] {
+            assert_eq!(scan(outside), BashScan::Unresolvable, "{outside}");
+        }
+        assert_eq!(scan("echo del x"), BashScan::NotDestructive);
     }
 
     fn read_scan(command: &str) -> BashScan {

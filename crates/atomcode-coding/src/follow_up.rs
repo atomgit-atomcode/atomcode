@@ -48,7 +48,7 @@ impl NewSession {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err("follow-up cwd must be an existing absolute directory".into());
         }
-        let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+        let cwd = atomcode_capabilities::pathnorm::canonicalize(cwd).map_err(|e| e.to_string())?;
         if cwd.to_str().is_none() {
             return Err("follow-up cwd must be valid Unicode; refusing a lossy path".into());
         }

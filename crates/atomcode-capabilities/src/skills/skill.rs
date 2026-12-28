@@ -330,6 +330,38 @@ fn expand_shell_injections(
 /// How long one `` !`command` `` may hold up the message it is part of.
 const SNIPPET_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The shell a snippet runs in: on Windows the bash the bash tool uses, which is rarely
+/// on `PATH`, or `cmd.exe` without one.
+fn snippet_shell(cmd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "tools")]
+        if let Some(bash) = crate::tools::bash::detect_windows_bash() {
+            let mut command = Command::new(bash);
+            command.arg("-c").arg(cmd);
+            return command;
+        }
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd.exe");
+        command.arg("/C").raw_arg(cmd);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(cmd);
+        command
+    }
+}
+
+/// What a snippet printed. A Windows program may write in the console's own encoding.
+fn printed(bytes: &[u8]) -> String {
+    #[cfg(all(windows, feature = "tools"))]
+    return crate::tools::bash::decode_output(bytes);
+    #[cfg(not(all(windows, feature = "tools")))]
+    return String::from_utf8_lossy(bytes).into_owned();
+}
+
 fn run_shell_command(cmd: &str, project: Option<&Path>) -> String {
     run_shell_command_within(cmd, project, SNIPPET_LIMIT)
 }
@@ -339,10 +371,9 @@ fn run_shell_command_within(
     project: Option<&Path>,
     limit: std::time::Duration,
 ) -> String {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd);
+    let mut command = snippet_shell(cmd);
     if let Some(project) = project {
-        command.current_dir(project);
+        command.current_dir(crate::pathnorm::strip_verbatim_path(project));
     }
     #[cfg(unix)]
     crate::process_utils::apply_utf8_locale_env_sync(&mut command);
@@ -359,7 +390,7 @@ fn run_shell_command_within(
         Ok(child) => child,
         Err(e) => return format!("[error: {e}]"),
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let group = child.id();
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -374,14 +405,16 @@ fn run_shell_command_within(
             unsafe {
                 libc::killpg(group as i32, libc::SIGKILL)
             };
+            #[cfg(windows)]
+            crate::process_utils::taskkill_tree(group);
             return format!("[stopped: still running after {} s]", limit.as_secs());
         }
     };
     match output {
         Ok(out) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut s = printed(&out.stdout);
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr = printed(&out.stderr);
                 if !stderr.trim().is_empty() {
                     s.push('\n');
                     s.push_str(stderr.trim());
