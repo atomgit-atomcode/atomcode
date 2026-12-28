@@ -6,7 +6,7 @@
 use super::graph::{CodeGraph, SymbolId, SymbolKind, SymbolNode};
 use super::lang::Lang;
 use super::symbols::Symbol;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Tree};
@@ -311,11 +311,14 @@ pub(super) fn owners(
         .collect()
 }
 
-/// The text of a file's `use` and `import` statements.
-/// And the names of the modules written in it.
-fn imports(tree: &Tree, source: &str) -> (String, String) {
-    type Ranges = Vec<std::ops::Range<usize>>;
-    fn collect(node: Node, depth: usize, found: &mut Ranges, modules: &mut Ranges) {
+/// The `use` and `import` statements of a file, and the names of the modules written in it.
+fn imports(tree: &Tree) -> (Vec<Node<'_>>, Vec<Node<'_>>) {
+    fn collect<'t>(
+        node: Node<'t>,
+        depth: usize,
+        found: &mut Vec<Node<'t>>,
+        modules: &mut Vec<Node<'t>>,
+    ) {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             match child.kind() {
@@ -324,10 +327,10 @@ fn imports(tree: &Tree, source: &str) -> (String, String) {
                 | "import_from_statement"
                 | "import_declaration"
                 | "import_header"
-                | "import_list" => found.push(child.byte_range()),
+                | "import_list" => found.push(child),
                 "mod_item" | "declaration_list" if depth < 4 => {
                     if let Some(name) = child.child_by_field_name("name") {
-                        modules.push(name.byte_range());
+                        modules.push(name);
                     }
                     collect(child, depth + 1, found, modules)
                 }
@@ -337,11 +340,231 @@ fn imports(tree: &Tree, source: &str) -> (String, String) {
     }
     let (mut found, mut modules) = (Vec::new(), Vec::new());
     collect(tree.root_node(), 0, &mut found, &mut modules);
-    let text = |ranges: Ranges| {
-        let text: Vec<&str> = ranges.into_iter().map(|range| &source[range]).collect();
-        text.join("\n")
-    };
-    (text(found), text(modules))
+    (found, modules)
+}
+
+const SCRIPT_ENDINGS: [&str; 9] = [
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue",
+];
+
+/// Where a file says that an imported name is from.
+#[derive(Debug, PartialEq)]
+struct Source {
+    /// How many directories up from the file it starts; `None` when it is named from the
+    /// top of a package.
+    up: Option<usize>,
+    /// The directories and the file, as [`Part::whole`].
+    parts: Vec<u32>,
+    /// What the directory of the package it names first may be called: `my_app_core` is in
+    /// `core` as often as in `my-app-core`.
+    package: Vec<u32>,
+    /// The package it names first, when nothing says that it is this one.
+    foreign: Option<u32>,
+    /// Whether it is the standard library's.
+    std: bool,
+}
+
+/// What a file is to the source of an imported name: how much of that is in its path, the
+/// last part first, as that tells the most.
+type Fit = (bool, usize);
+
+impl Source {
+    /// `../lib/date.js`, `@/lib/date` or `react-dom`.
+    fn of_script(path: &str) -> Self {
+        let relative = path.starts_with('.');
+        let mut up = 0;
+        let mut parts = Vec::new();
+        let plain = SCRIPT_ENDINGS.iter().find_map(|end| path.strip_suffix(end));
+        for part in plain.unwrap_or(path).split('/') {
+            match part.trim_start_matches(['@', '$', '#', '~']) {
+                "" | "." => {}
+                ".." => up += 1,
+                part => parts.push(hash(&part_name(part))),
+            }
+        }
+        // `@scope/package/file`
+        let scoped = path.starts_with('@') && !path.starts_with("@/");
+        let package = parts.get(usize::from(scoped && parts.len() > 1)).copied();
+        Self {
+            up: relative.then_some(up),
+            parts,
+            package: Vec::new(),
+            foreign: package.filter(|_| !relative),
+            std: path.starts_with("node:"),
+        }
+    }
+
+    /// `..lib.date` or `lib.date`.
+    fn of_python(module: &str) -> Self {
+        let name = module.trim_start_matches('.');
+        let dots = module.len() - name.len();
+        Self {
+            up: dots.checked_sub(1),
+            parts: name
+                .split('.')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(hash)
+                .collect(),
+            package: Vec::new(),
+            foreign: name.split('.').next().filter(|_| dots == 0).map(hash),
+            std: false,
+        }
+    }
+
+    /// The path in front of a name in a `use`; `None` when that says nothing about files.
+    fn of_rust(path: &[&str], modules: &Words) -> Option<Self> {
+        let first = path.first()?;
+        let own = ["crate", "self", "super"];
+        let parts: Vec<u32> = path
+            .iter()
+            .filter(|part| !own.contains(part))
+            .map(|part| hash(part))
+            .collect();
+        let foreign = !own.contains(first) && !modules.have(hash(first));
+        let foreign = foreign.then(|| hash(first));
+        let endings = first
+            .match_indices('_')
+            .map(|(at, _)| hash(&first[at + 1..]));
+        (!parts.is_empty()).then(|| Self {
+            up: None,
+            parts,
+            package: endings.filter(|_| foreign.is_some()).collect(),
+            foreign,
+            std: ["std", "core", "alloc"].contains(first),
+        })
+    }
+
+    fn fit(&self, here: &Place, place: &Place) -> Fit {
+        if let Some(up) = self.up {
+            // From the directory of the file; what is there may pass on what is further in.
+            let Some(base) = (here.parts.len()).checked_sub(up + 1) else {
+                return (false, 0);
+            };
+            let wanted = here.parts[..base].iter().map(|part| part.whole);
+            let wanted: Vec<u32> = wanted.chain(self.parts.iter().copied()).collect();
+            let there = place.parts.iter().map(|part| part.whole);
+            let fits =
+                place.parts.len() >= wanted.len() && there.zip(&wanted).all(|(a, b)| a == *b);
+            return (fits, usize::from(fits) * wanted.len());
+        }
+        let mut rest = &place.parts[..];
+        let mut found = 0;
+        let mut last = false;
+        for (i, wanted) in self.parts.iter().enumerate().rev() {
+            if let Some(at) = rest.iter().rposition(|part| part.whole == *wanted) {
+                rest = &rest[..at];
+                found += 1;
+                last |= i + 1 == self.parts.len();
+            }
+        }
+        if found == 0 {
+            let named = |part: &Part| self.package.contains(&part.whole);
+            found = usize::from(place.parts.iter().any(named));
+        }
+        (last, found)
+    }
+}
+
+/// What the imports of a file say about where each name is from.
+fn sources(found: &[Node], source: &str, lang: Lang, modules: &Words) -> HashMap<u32, Source> {
+    let mut sources = HashMap::new();
+    let text = |node: Node| &source[node.byte_range()];
+    for statement in found {
+        match statement.kind() {
+            "import_statement" if is_script(lang) => {
+                let Some(from) = statement.child_by_field_name("source") else {
+                    continue;
+                };
+                let from = text(from).trim_matches(['"', '\'', '`']);
+                let mut inside = vec![*statement];
+                while let Some(node) = inside.pop() {
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        let name = match child.kind() {
+                            "import_clause" | "named_imports" => {
+                                inside.push(child);
+                                continue;
+                            }
+                            // Of a whole module: `import page from './page'`.
+                            "identifier" => Some(child),
+                            // Under another name nothing is found by it.
+                            "import_specifier" if child.child_by_field_name("alias").is_none() => {
+                                child.child_by_field_name("name")
+                            }
+                            _ => None,
+                        };
+                        if let Some(name) = name {
+                            sources.insert(hash(text(name)), Source::of_script(from));
+                        }
+                    }
+                }
+            }
+            "import_from_statement" => {
+                let Some(from) = statement.child_by_field_name("module_name") else {
+                    continue;
+                };
+                let mut cursor = statement.walk();
+                for name in statement.children_by_field_name("name", &mut cursor) {
+                    if name.kind() == "dotted_name" {
+                        sources.insert(hash(text(name)), Source::of_python(text(from)));
+                    }
+                }
+            }
+            "use_declaration" if lang == Lang::Rust => {
+                if let Some(used) = statement.child_by_field_name("argument") {
+                    let mut add = |path: &[&str], name: &str| {
+                        if let Some(from) = Source::of_rust(path, modules) {
+                            sources.insert(hash(name), from);
+                        }
+                    };
+                    each_used(used, &mut Vec::new(), source, &mut add);
+                }
+            }
+            _ => {}
+        }
+    }
+    sources
+}
+
+/// Call `add` with every name of a `use` and the path in front of it.
+fn each_used<'s>(
+    node: Node,
+    path: &mut Vec<&'s str>,
+    source: &'s str,
+    add: &mut impl FnMut(&[&str], &str),
+) {
+    let text = |node: Node| &source[node.byte_range()];
+    let outer = path.len();
+    match node.kind() {
+        "identifier" => add(path, text(node)),
+        // `use std::fs::{self}`
+        "self" => {
+            if let Some((name, before)) = path.split_last() {
+                add(before, name);
+            }
+        }
+        "scoped_identifier" => {
+            if let Some(before) = node.child_by_field_name("path") {
+                path.extend(text(before).split("::").map(str::trim));
+            }
+            if let Some(name) = node.child_by_field_name("name") {
+                add(path, text(name));
+            }
+        }
+        "scoped_use_list" | "use_list" => {
+            if let Some(before) = node.child_by_field_name("path") {
+                path.extend(text(before).split("::").map(str::trim));
+            }
+            let list = node.child_by_field_name("list").unwrap_or(node);
+            let mut cursor = list.walk();
+            for used in list.named_children(&mut cursor) {
+                each_used(used, path, source, add);
+            }
+        }
+        _ => {}
+    }
+    path.truncate(outer);
 }
 
 fn is_script(lang: Lang) -> bool {
@@ -350,14 +573,98 @@ fn is_script(lang: Lang) -> bool {
 
 impl Said {
     pub(super) fn of(tree: &Tree, source: &str, lang: Lang) -> Self {
-        let (imports, modules) = imports(tree, source);
+        let (mut found, modules) = imports(tree);
+        let text = |nodes: &[Node]| {
+            let text: Vec<&str> = nodes
+                .iter()
+                .map(|node| &source[node.byte_range()])
+                .collect();
+            text.join("\n")
+        };
+        // `import * as React` is one name. One in a function is for that function.
+        let imports_all = !is_script(lang) && text(&found).contains('*');
+        let sees_dir = match lang {
+            Lang::Python => false,
+            // Without any it is a script of a page, and shares all there is on it.
+            _ => !is_script(lang) || found.is_empty(),
+        };
+        let inner = imports_inside(tree, source, lang, &found);
+        found.extend(inner);
+        let imports = text(&found);
+        let mut mentions = imports.clone();
+        if is_script(lang) {
+            for line in source.lines().filter(|line| loads_a_file(line)) {
+                mentions.push('\n');
+                mentions.push_str(line);
+            }
+        }
+        let modules = Words::of(&text(&modules));
         Self {
             words: Words::of(source),
+            imports_all,
+            sees_dir,
+            sources: sources(&found, source, lang, &modules),
             imports: Words::of(&imports),
-            // `import * as React` is one name.
-            imports_all: !is_script(lang) && imports.contains('*'),
-            modules: Words::of(&modules),
+            mentions: Words::of(&mentions),
+            modules,
         }
+    }
+}
+
+/// The imports written in a function, which are not among `found`.
+fn imports_inside<'t>(
+    tree: &'t Tree,
+    source: &str,
+    lang: Lang,
+    found: &[Node<'t>],
+) -> Vec<Node<'t>> {
+    let (starts, kinds): (&[&str], &[&str]) = match lang {
+        Lang::Rust => (&["use "], &["use_declaration"]),
+        Lang::Python => (
+            &["from ", "import "],
+            &["import_from_statement", "import_statement"],
+        ),
+        _ => return Vec::new(),
+    };
+    let mut line_start = 0;
+    let mut inside = Vec::new();
+    for line in source.split_inclusive('\n') {
+        let code = line.trim_start();
+        let at = line_start + line.len() - code.len();
+        line_start += line.len();
+        if !starts.iter().any(|start| code.starts_with(start))
+            || found.iter().any(|node| node.byte_range().contains(&at))
+        {
+            continue;
+        }
+        let word = tree.root_node().descendant_for_byte_range(at, at + 1);
+        let statement = word.and_then(|word| word.parent());
+        inside.extend(statement.filter(|node| kinds.contains(&node.kind())));
+    }
+    inside
+}
+
+/// Whether a line of a script says which file it takes something from:
+/// `await import('./a')`, `require('./a')`, `loadModule('/src/page.tsx')`.
+fn loads_a_file(line: &str) -> bool {
+    line.contains("import(")
+        || line.contains("require(")
+        || SCRIPT_ENDINGS.iter().any(|ending| {
+            line.match_indices(ending)
+                .any(|(at, _)| line[at + ending.len()..].starts_with(['"', '\'', '`']))
+        })
+}
+
+impl Said {
+    /// Whether a mention of `parts`, which lead to a file of `lang`, makes what is in it
+    /// known here by its name alone. Where each such name has to be imported, an import has
+    /// to be what mentions them: `const { load } = useStore()`, with that from `./store`.
+    fn makes_known(&self, lang: Lang, parts: &[Part]) -> bool {
+        let has_to = match lang {
+            Lang::Rust | Lang::Python => true,
+            _ => is_script(lang) && !self.sees_dir,
+        };
+        !has_to || self.mentions.name_one_of(parts)
     }
 }
 
@@ -387,6 +694,15 @@ impl Words {
     fn have(&self, word: u32) -> bool {
         self.0.binary_search(&word).is_ok()
     }
+
+    /// Whether they name one of these files and directories, in one word or in its pieces.
+    fn name_one_of(&self, parts: &[Part]) -> bool {
+        parts.iter().any(|part| {
+            !NO_NAMES.contains(&part.name.as_str())
+                && (self.have(part.whole)
+                    || part.pieces.len() > 1 && part.pieces.iter().all(|piece| self.have(*piece)))
+        })
+    }
 }
 
 /// Names of files and directories that say nothing about what is in them.
@@ -413,13 +729,25 @@ struct Place {
     parts: Vec<Part>,
 }
 
+/// `my-lib` and `date.utils` as they are compared.
+fn part_name(name: &str) -> String {
+    name.replace(['-', '.'], "_")
+}
+
 impl Place {
+    /// Whether a file here may call the package it is in by its name, which need not be
+    /// that of the directory: a test of a Rust library does, and so does its program.
+    fn names_its_package(&self) -> bool {
+        let has = |name: &str| self.parts.iter().any(|part| part.name == name);
+        self.lang == Lang::Rust && (!has("src") || has("main") || has("bin"))
+    }
+
     fn of(file: &Path, root: &Path, packages: &mut HashMap<PathBuf, PathBuf>) -> Option<Self> {
         let dir = file.parent()?.to_path_buf();
         let package = package_of(&dir, root, packages);
         let inside = file.strip_prefix(root).unwrap_or(file).with_extension("");
         let parts = inside.components().map(|part| {
-            let name = part.as_os_str().to_string_lossy().replace(['-', '.'], "_");
+            let name = part_name(&part.as_os_str().to_string_lossy());
             Part {
                 whole: hash(&name),
                 pieces: name
@@ -469,8 +797,19 @@ fn package_of(dir: &Path, root: &Path, known: &mut HashMap<PathBuf, PathBuf>) ->
     package
 }
 
+/// Where a function can be called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Known {
+    Everywhere,
+    /// Only in the function it is written in.
+    Inside,
+    /// There, and on what that function returns: `return { load }`, then `store.load()`.
+    HandedOut,
+}
+
 struct Candidate<'a> {
     node: &'a SymbolNode,
+    handed_out: bool,
     owner: Option<(&'a Owner, u32)>,
     place: usize,
 }
@@ -479,8 +818,14 @@ struct Candidate<'a> {
 pub(super) struct Said {
     words: Words,
     imports: Words,
+    /// The same with those that stand in a function: `const { load } = await import('./a')`.
+    mentions: Words,
+    /// Where the imported names are from.
+    sources: HashMap<u32, Source>,
     /// `use super::*`: names come from where it does not say.
     imports_all: bool,
+    /// Whether what is in the files next to this one is known in it by its name alone.
+    sees_dir: bool,
     /// `mod tests { … }`.
     modules: Words,
 }
@@ -489,28 +834,39 @@ pub(super) struct Said {
 pub(super) struct Resolver<'a> {
     by_name: HashMap<&'a str, Vec<Candidate<'a>>>,
     places: Vec<Option<Place>>,
+    /// What the files and directories of the project are called.
+    names: HashSet<u32>,
 }
 
 impl<'a> Resolver<'a> {
-    /// `files` are the path, the symbols and their owners of every file.
+    /// `files` are the path, the symbols, their owners and how far each is known, of every
+    /// file.
     pub(super) fn new(
         root: &Path,
-        files: impl Iterator<Item = (&'a Path, &'a [SymbolNode], &'a [Option<Owner>])>,
+        files: impl Iterator<Item = (&'a Path, &'a [SymbolNode], &'a [Option<Owner>], &'a [Known])>,
     ) -> Self {
         let mut by_name: HashMap<&str, Vec<Candidate>> = HashMap::new();
         let mut places = Vec::new();
         let mut packages = HashMap::new();
-        for (path, nodes, owners) in files {
-            for (node, owner) in nodes.iter().zip(owners) {
+        for (path, nodes, owners, known) in files {
+            let symbols = nodes.iter().zip(owners).zip(known);
+            for ((node, owner), known) in symbols.filter(|(_, known)| **known != Known::Inside) {
                 by_name.entry(&node.name).or_default().push(Candidate {
                     node,
                     owner: owner.as_ref().map(|owner| (owner, hash(&owner.name))),
+                    handed_out: *known == Known::HandedOut,
                     place: places.len(),
                 });
             }
             places.push(Place::of(path, root, &mut packages));
         }
-        Self { by_name, places }
+        let parts = places.iter().flatten().flat_map(|place| &place.parts);
+        let names = parts.map(|part| part.whole).collect();
+        Self {
+            by_name,
+            places,
+            names,
+        }
     }
 
     /// The definition that a call of `name` in the file numbered `from` means; `None` when
@@ -527,6 +883,12 @@ impl<'a> Resolver<'a> {
         let words = &said.words;
         let imported = said.imports.have(hash(name));
         let common = COMMON.contains(&name);
+        // Where the file says that it has the name from, or the type or module before it.
+        let source = match via {
+            Via::Name => said.sources.get(&hash(name)),
+            Via::Path(path) => said.sources.get(&hash(path)),
+            _ => None,
+        };
         // A C function can be called from any file it is linked with.
         let by_linking = matches!(here.lang, Lang::C | Lang::Cpp);
         // `run()` can be a method of the class it is written in.
@@ -542,19 +904,36 @@ impl<'a> Resolver<'a> {
             }
             let same_file = candidate.place == from;
             let shared = here.shared(place);
-            let mentioned = place.parts[shared.min(place.parts.len())..]
-                .iter()
-                .any(|part| {
-                    !NO_NAMES.contains(&part.name.as_str())
-                        && (words.have(part.whole)
-                            || part.pieces.len() > 1 && part.pieces.iter().all(|p| words.have(*p)))
-                });
+            let apart = &place.parts[shared.min(place.parts.len())..];
+            let mentioned = words.name_one_of(apart);
             let same_package = here.package == place.package;
+            // What the file defines itself, it need not import: another part of it does. Of
+            // a function in a function that is not said: where it is written it has been
+            // found already, and elsewhere it can only be what that one returned.
+            let defined_here = same_file
+                && !candidate.handed_out
+                && (*via == Via::Name || candidate.owner.is_some());
+            let fit = match source {
+                _ if defined_here => (true, usize::MAX),
+                Some(source) => source.fit(here, place),
+                None => (false, 0),
+            };
+            if let Some(source) = source.filter(|_| !defined_here) {
+                // What is here has the name by chance, unless the package is one of the
+                // project, which may pass on what another one has.
+                let own = same_package && here.names_its_package();
+                let outside = |package| !own && !self.names.contains(&package);
+                if source.std || fit.1 == 0 && source.foreign.is_some_and(outside) {
+                    continue;
+                }
+            }
+            let next_to = said.sees_dir && here.dir == place.dir;
             let near = same_file
-                || here.dir == place.dir
+                || next_to
                 // `super::run()`: `a/b.rs` is what `a/b/c.rs` is in, and so is `a/mod.rs`.
-                || shared == place.parts.len()
-                || here.dir.starts_with(&place.dir)
+                || said.sees_dir && shared == place.parts.len()
+                || said.sees_dir
+                    && here.dir.starts_with(&place.dir)
                     && place.parts.last().is_some_and(|file| NO_NAMES.contains(&file.name.as_str()))
                 || same_package && (said.imports_all || by_linking);
             let attested = same_package || mentioned;
@@ -601,18 +980,14 @@ impl<'a> Resolver<'a> {
                     }
                 },
                 (Via::Name, Some(of)) => bare_methods && owned(of),
-                (Via::Name, None) => near || mentioned || imported,
+                (Via::Name, None) => {
+                    near || imported || mentioned && said.makes_known(place.lang, apart)
+                }
             };
             if !fits {
                 continue;
             }
-            let score = (
-                same_type,
-                same_file,
-                here.dir == place.dir,
-                mentioned,
-                shared,
-            );
+            let score = (fit, same_type, same_file, next_to, mentioned, shared);
             let first = |a: &SymbolNode, b: &SymbolNode| {
                 (a.file.as_path(), a.start_line) < (b.file.as_path(), b.start_line)
             };

@@ -321,8 +321,10 @@ pub(crate) fn find_symbols<'a>(
 }
 
 fn belongs_to(g: &CodeGraph, node: &graph::SymbolNode, owner: &str) -> bool {
-    // A C++ method is defined outside of its class, where nothing here says which.
-    let elsewhere = || matches!(Lang::detect(&node.file), Some(Lang::C | Lang::Cpp));
+    let known = g.owners.get(&node.id);
+    // In a namespace, which nothing here says.
+    let elsewhere =
+        || known.is_none() && matches!(Lang::detect(&node.file), Some(Lang::C | Lang::Cpp));
     let in_path = || {
         node.file.components().any(|part| {
             let part = Path::new(part.as_os_str());
@@ -338,7 +340,7 @@ fn belongs_to(g: &CodeGraph, node: &graph::SymbolNode, owner: &str) -> bool {
                 && node.end_line <= outer.end_line
         })
     };
-    in_type() || in_path() || elsewhere()
+    known.is_some_and(|known| known == owner) || in_type() || in_path() || elsewhere()
 }
 
 /// Whether `file` is what tells them apart. Several of one file are all shown instead:

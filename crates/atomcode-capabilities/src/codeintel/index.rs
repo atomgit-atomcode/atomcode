@@ -5,7 +5,7 @@
 
 use super::graph::{CodeGraph, Edge, EdgeKind, SymbolId, SymbolKind, SymbolNode, Visibility};
 use super::lang::Lang;
-use super::resolve::{bare, is_type, owners, Owner, Resolver, Said, Via};
+use super::resolve::{bare, is_type, owners, Known, Owner, Resolver, Said, Via};
 use super::symbols::{parse, symbols_in, Symbol};
 use crate::pathutil::PassedOver;
 use ignore::{DirEntry, WalkBuilder};
@@ -65,7 +65,111 @@ struct RawCall {
     caller: SymbolId,
     callee_name: String,
     via: Via,
+    /// What it means, when that is a function written in the one that calls it.
+    local: Option<SymbolId>,
     line: usize,
+}
+
+/// The functions of a file that are written in another one.
+struct Locals<'a> {
+    /// With the bytes of the function each is in, by name.
+    by_name: HashMap<&'a str, Vec<(std::ops::Range<usize>, SymbolId)>>,
+    /// How far each symbol of the file is known.
+    known: Vec<Known>,
+}
+
+impl<'a> Locals<'a> {
+    fn of(
+        raw: &[Symbol],
+        nodes: &'a [SymbolNode],
+        owners: &[Option<Owner>],
+        scopes: &Scopes,
+        lang: Lang,
+    ) -> Self {
+        let mut by_name: HashMap<&str, Vec<_>> = HashMap::new();
+        let mut known = vec![Known::Everywhere; raw.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            // A method can only be called on something, whatever it is written in.
+            if node.kind != SymbolKind::Function {
+                continue;
+            }
+            let outer = scopes
+                .around(raw[i].start_byte)
+                .find_map(|scope| match scope {
+                    Scope::Function(outer) if *outer != i => {
+                        Some(Some(raw[*outer].start_byte..raw[*outer].end_byte))
+                    }
+                    Scope::Unnamed { function, .. } => Some(Some(function.byte_range())),
+                    Scope::Holder(outer) if is_type(&nodes[*outer].kind) => Some(None),
+                    _ => None,
+                });
+            let Some(within) = outer.flatten() else {
+                continue;
+            };
+            by_name
+                .entry(&node.name)
+                .or_default()
+                .push((within, node.id));
+            known[i] = match lang {
+                Lang::Rust | Lang::Python => Known::Inside,
+                Lang::JavaScript | Lang::TypeScript | Lang::Tsx if owners[i].is_none() => {
+                    Known::HandedOut
+                }
+                Lang::JavaScript | Lang::TypeScript | Lang::Tsx => Known::Inside,
+                _ => Known::Everywhere,
+            };
+        }
+        Self { by_name, known }
+    }
+
+    /// The function that `name` means at the byte `at`: the one written closest around it.
+    fn at(&self, name: &str, at: usize) -> Option<SymbolId> {
+        let known = self.by_name.get(name)?.iter();
+        known
+            .filter(|(within, _)| within.contains(&at))
+            .max_by_key(|(within, _)| within.start)
+            .map(|(_, id)| *id)
+    }
+}
+
+/// What stands before a name in a macro, where it is called with what is in the brackets
+/// after it: on what, and by which path. `None` when it is no call.
+fn called_in_macro<'s>(
+    callee: Node,
+    args: Node,
+    source: &'s str,
+) -> Option<(Option<&'s str>, Option<&'s str>)> {
+    let between = &source[callee.end_byte()..args.start_byte()];
+    if !between.trim().is_empty() || !source[args.byte_range()].starts_with('(') {
+        return None;
+    }
+    // `#[cfg(any(test))]` is no code.
+    let mut around = callee.parent()?;
+    let from = around.start_byte() + 1;
+    while around.kind() == "token_tree" {
+        around = around.parent()?;
+    }
+    if around.kind() == "attribute" {
+        return None;
+    }
+    let before = source[from..callee.start_byte()].trim_end();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if let Some(path) = before.strip_suffix("::") {
+        let start = path
+            .rfind(|c: char| !is_word(c) && c != ':')
+            .map_or(0, |at| {
+                at + path[at..].chars().next().map_or(1, char::len_utf8)
+            });
+        let path = path[start..].trim_start_matches(':');
+        // `Vec::<u8>::new()`
+        return (!path.is_empty()).then_some((None, Some(path)));
+    }
+    let last_word = |text: &'s str| text.rsplit(|c| !is_word(c)).next();
+    match before.strip_suffix('.') {
+        Some(on) if last_word(on) == Some("self") => Some((Some("self"), None)),
+        Some(on) if !on.ends_with('.') => Some((Some(on), None)),
+        _ => (last_word(before) != Some("fn")).then_some((None, None)),
+    }
 }
 
 /// A part of a file that a call can stand in.
@@ -209,6 +313,7 @@ fn extract_calls(
     source: &str,
     lang: Lang,
     (found, nodes, owners): (&[Symbol], &[SymbolNode], &[Option<Owner>]),
+    (scopes, locals): (&Scopes, &Locals),
 ) -> (Vec<RawCall>, HashMap<SymbolId, SymbolNode>) {
     let mut calls = Vec::new();
     let mut unnamed: HashMap<SymbolId, SymbolNode> = HashMap::new();
@@ -220,19 +325,26 @@ fn extract_calls(
     };
     let on_idx = query.capture_index_for_name("on");
     let path_idx = query.capture_index_for_name("path");
-    let scopes = scopes(tree, source, lang, found);
-
+    let args_idx = query.capture_index_for_name("args");
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     while let Some(m) = matches.next() {
-        let text = |index: Option<u32>| {
+        let node = |index: Option<u32>| {
             let found = m.captures.iter().find(|cap| Some(cap.index) == index)?;
-            Some(&source[found.node.byte_range()])
+            Some(found.node)
         };
+        let text = |index: Option<u32>| Some(&source[node(index)?.byte_range()]);
         for cap in m.captures {
             if cap.index != callee_idx {
                 continue;
             }
+            let (on, path_before) = match node(args_idx) {
+                Some(args) => match called_in_macro(cap.node, args, source) {
+                    Some(before) => before,
+                    None => continue,
+                },
+                None => (text(on_idx), text(path_idx)),
+            };
             let callee_name = &source[cap.node.byte_range()];
             let line = cap.node.start_position().row + 1;
             let at = cap.node.start_byte();
@@ -253,7 +365,7 @@ fn extract_calls(
                 Some(Scope::Holder(i)) => owners[*i].as_ref().map(|owner| owner.name.as_str()),
                 _ => None,
             };
-            let via = Via::of(text(on_idx), text(path_idx), owner);
+            let via = Via::of(on, path_before, owner);
             let caller = match scope {
                 Some(Scope::Function(i) | Scope::Holder(i)) => {
                     // `Inner::new()` in `new` is a call of another one; so may others be,
@@ -293,10 +405,12 @@ fn extract_calls(
                     id
                 }
             };
+            let written_bare = on.is_none() && path_before.is_none();
             calls.push(RawCall {
                 caller,
                 callee_name: callee_name.to_string(),
                 via,
+                local: written_bare.then(|| locals.at(callee_name, at)).flatten(),
                 line,
             });
         }
@@ -330,10 +444,14 @@ fn parse_file(path: &Path, source: &str) -> Option<Found> {
     for s in &mut raw {
         s.name = short(&s.name);
     }
-    let (calls, unnamed) = extract_calls(path, &tree, source, lang, (&raw, &nodes, &owners));
+    let scopes = scopes(&tree, source, lang, &raw);
+    let locals = Locals::of(&raw, &nodes, &owners, &scopes, lang);
+    let symbols = (&raw[..], &nodes[..], &owners[..]);
+    let (calls, unnamed) = extract_calls(path, &tree, source, lang, symbols, (&scopes, &locals));
     Some(Found {
         calls,
         unnamed,
+        known: locals.known,
         said: Said::of(&tree, source, lang),
         owners,
         nodes,
@@ -529,6 +647,8 @@ struct Found {
     nodes: Vec<SymbolNode>,
     /// The type each of `nodes` is a member of.
     owners: Vec<Option<Owner>>,
+    /// How far each of `nodes` is known.
+    known: Vec<Known>,
     calls: Vec<RawCall>,
     /// The callers in `calls` that are none of `nodes`. Nobody asks for these by name: they
     /// are in the graph as far as they call something in it.
@@ -603,8 +723,11 @@ fn assemble(root: &Path, files: &[Walked], parsed: &[Arc<ParsedFile>]) -> CodeGr
             .filter_map(|(w, p)| Some((w, p.found.as_ref()?)))
     };
     for (w, file) in found() {
-        for n in &file.nodes {
+        for (n, owner) in file.nodes.iter().zip(&file.owners) {
             g.add_symbol(n.clone());
+            if let Some(owner) = owner {
+                g.owners.insert(n.id, owner.name.clone());
+            }
         }
         g.file_mtimes
             .insert(w.path.clone(), (w.mtime_ns / 1_000_000_000) as u64);
@@ -612,16 +735,21 @@ fn assemble(root: &Path, files: &[Walked], parsed: &[Arc<ParsedFile>]) -> CodeGr
     // Resolve after ALL symbols are inserted (a call may target a not-yet-seen file).
     let resolver = Resolver::new(
         root,
-        found().map(|(w, file)| (w.path.as_path(), &file.nodes[..], &file.owners[..])),
+        found().map(|(w, file)| {
+            let path = w.path.as_path();
+            (path, &file.nodes[..], &file.owners[..], &file.known[..])
+        }),
     );
     for (from, (_, file)) in found().enumerate() {
         // Written the same way it means the same symbol all through a file, and a common
         // one (`new`) has thousands of candidates to choose from.
         let mut callees: HashMap<(&str, &Via), Option<SymbolId>> = HashMap::new();
         for rc in &file.calls {
-            let callee = *callees
-                .entry((&rc.callee_name, &rc.via))
-                .or_insert_with(|| resolver.resolve(&rc.callee_name, &rc.via, from, &file.said));
+            let callee = rc.local.or_else(|| {
+                *callees
+                    .entry((&rc.callee_name, &rc.via))
+                    .or_insert_with(|| resolver.resolve(&rc.callee_name, &rc.via, from, &file.said))
+            });
             if let Some(callee) = callee.filter(|callee| *callee != rc.caller) {
                 let unnamed = file.unnamed.get(&rc.caller);
                 if let Some(unnamed) = unnamed.filter(|_| g.node(rc.caller).is_none()) {
@@ -1323,6 +1451,206 @@ mod tests {
             ),
         ];
         assert_eq!(links(&files), ["one -> crates/my-kit/src/tool.rs:open_all"]);
+    }
+
+    #[test]
+    fn a_function_in_a_function_is_called_there() {
+        let files = [
+            ("Cargo.toml", ""),
+            (
+                "a.rs",
+                "struct A;\nimpl A {\n    fn run(&self) {\n        fn step() {}\n        step();\n    }\n    \
+                 fn walk(&self) {\n        fn step() {}\n        if true { step(); }\n    }\n}\n\
+                 fn other() { step(); }\n",
+            ),
+            ("b.rs", "use crate::a::*;\nfn elsewhere() { step(); }\n"),
+            (
+                "a.py",
+                "class A:\n    def go(self):\n        def step():\n            pass\n        step()\n",
+            ),
+            (
+                "a.ts",
+                "class A {\n  load() {\n    const step = () => {};\n    step();\n  }\n}\n",
+            ),
+            // Handed out, it is called from anywhere.
+            ("store.ts", "export function useStore() {\n  function fill() {}\n  return { fill };\n}\n"),
+            (
+                "page.ts",
+                "import { useStore } from './store';\nfunction page() { const store = useStore(); store.fill(); }\n",
+            ),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "go -> a.py:step",
+                "load -> a.ts:step",
+                "page -> store.ts:fill",
+                "page -> store.ts:useStore",
+                "run -> a.rs:step",
+                "walk -> a.rs:step",
+            ]
+        );
+        // Each its own one.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), files[1].1).unwrap();
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let lines: Vec<usize> = ["run", "walk"]
+            .iter()
+            .map(|name| {
+                let caller = g.find_by_name(name)[0].id;
+                g.node(g.callees(caller).unwrap()[0].to).unwrap().start_line
+            })
+            .collect();
+        assert_eq!(lines, [4, 8]);
+    }
+
+    #[test]
+    fn an_imported_name_is_the_one_from_there() {
+        let sibling = "function format() {}\nfunction render() {}\nfunction extra() {}\n";
+        let files = [
+            ("package.json", ""),
+            (
+                "ui/page.ts",
+                "import { format } from '../lib/date';\nimport { render } from 'react-dom';\n\
+                 import pick from '@/lib/pick.js';\n\
+                 export function page() { format(); render(); pick(); extra(); }\n",
+            ),
+            ("ui/other.ts", sibling),
+            ("lib/date.ts", "export function format() {}\n"),
+            ("lib/pick.ts", "export default function pick() {}\n"),
+            ("ui/pick.ts", "function pick() {}\n"),
+            // An index passes on what is in the files next to it.
+            (
+                "app/main.ts",
+                "import { sum } from '../math';\nfunction main() { sum(); }\n",
+            ),
+            ("app/sum.ts", "function sum() {}\n"),
+            ("math/adding.ts", "export function sum() {}\n"),
+            // The name of a file is a word like any other, unless it is imported.
+            (
+                "app/late.ts",
+                "import { sum } from '../math';\nasync function late(run: any) {\n  const queue = run();\n  \
+                 const { flush } = await import('./worker');\n  flush();\n}\n",
+            ),
+            ("lib/queue.ts", "export function run() {}\n"),
+            ("app/worker.ts", "export function flush() {}\n"),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "late -> app/worker.ts:flush",
+                "main -> math/adding.ts:sum",
+                "page -> lib/date.ts:format",
+                "page -> lib/pick.ts:pick",
+            ]
+        );
+        let files = [
+            ("setup.py", ""),
+            ("web/page.py", "from lib.date import render\nfrom ..lib.text import trim_all\nfrom numpy import array\ndef page():\n    render()\n    trim_all()\n    array()\n"),
+            ("web/date.py", "def render(): pass\ndef trim_all(): pass\ndef array(): pass\n"),
+            ("lib/date.py", "def render(): pass\n"),
+            ("lib/text.py", "def trim_all(): pass\n"),
+        ];
+        assert_eq!(
+            links(&files),
+            ["page -> lib/date.py:render", "page -> lib/text.py:trim_all"]
+        );
+        let client = "pub struct Client;\nimpl Client {\n    pub fn build() {}\n}\npub fn level() {}\npub fn write() {}\n";
+        let files = [
+            ("Cargo.toml", ""),
+            (
+                "src/ui/page.rs",
+                "use crate::net::{client::Client, util::level};\nuse std::fs::{self, write};\n\
+                 fn page() { Client::build(); level(); write(); fs::write(); }\n",
+            ),
+            ("src/ui/client.rs", client),
+            ("src/ui/fs.rs", "pub fn write() {}\n"),
+            ("src/net/client.rs", client),
+            ("src/net/util.rs", "pub fn level() {}\n"),
+            // One package passes on what another has.
+            ("facade/Cargo.toml", ""),
+            ("facade/src/words.rs", "pub use shown::tell;\n"),
+            ("shown/Cargo.toml", ""),
+            ("shown/src/text.rs", "pub fn tell() {}\n"),
+            (
+                "src/say.rs",
+                "fn say() {\n    use facade::words::tell;\n    tell();\n}\n",
+            ),
+            // A test names the package it belongs to.
+            (
+                "tests/it.rs",
+                "use renamed::level;\nfn check() { level(); }\n",
+            ),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "check -> src/net/client.rs:level",
+                "page -> src/net/client.rs:build",
+                "page -> src/net/util.rs:level",
+                "say -> shown/src/text.rs:tell",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_file_defines_comes_before_what_it_imports() {
+        let files = [
+            ("Cargo.toml", ""),
+            (
+                "src/a.rs",
+                "fn start() { git(); }\nfn git() {}\nmod later {\n    use super::tools::git;\n}\n",
+            ),
+            ("src/tools.rs", "pub fn git() {}\n"),
+            ("package.json", ""),
+            (
+                "web/a.test.ts",
+                "import { prepare } from './prepare';\ntest('one', () => { prepare(); });\n\
+                 test('two', () => {\n  const prepare = () => {};\n  prepare();\n});\n",
+            ),
+            ("web/prepare.ts", "export function prepare() {}\n"),
+            (
+                "web/b.ts",
+                "import { prepare } from './prepare';\nfunction setup() {\n  const emit = () => {};\n  \
+                 return { emit };\n}\nfunction use() {\n  const { emit } = setup();\n  emit();\n}\n",
+            ),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "start -> src/a.rs:git",
+                "test('one') callback -> web/prepare.ts:prepare",
+                "test('two') callback -> web/a.test.ts:prepare",
+                "use -> web/b.ts:emit",
+                "use -> web/b.ts:setup",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_in_a_macro_is_one_too() {
+        let files = [
+            ("Cargo.toml", ""),
+            (
+                "src/a.rs",
+                "pub struct Kit;\nimpl Kit {\n    pub fn new() -> Self { Kit }\n    pub fn rows(&self) -> u8 { 1 }\n    \
+                 fn check(&self) { assert!(self.rows() == 1, \"{}\", target()); }\n}\n\
+                 fn target() -> u8 { 1 }\nfn any() {}\nfn name() {}\n#[cfg(any(test, unix))]\n\
+                 fn run(kit: Kit) {\n    assert_eq!(vec![crate::a::target()], [kit.rows()]);\n    \
+                 println!(\"{:?}\", Kit::new());\n    make!(fn name() {} name (x), name [1]);\n}\n",
+            ),
+        ];
+        assert_eq!(
+            links(&files),
+            [
+                "check -> src/a.rs:rows",
+                "check -> src/a.rs:target",
+                "run -> src/a.rs:name",
+                "run -> src/a.rs:new",
+                "run -> src/a.rs:rows",
+                "run -> src/a.rs:target",
+            ]
+        );
     }
 
     #[test]

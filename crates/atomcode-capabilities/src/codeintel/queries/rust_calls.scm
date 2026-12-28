@@ -26,3 +26,9 @@
     function: (field_expression
       value: (_) @on
       field: (field_identifier) @callee)))
+; A macro has only words and brackets: `assert_eq!(target(), 1)`. What stands around them
+; says whether it is a call.
+(token_tree
+  (identifier) @callee
+  .
+  (token_tree) @args)
