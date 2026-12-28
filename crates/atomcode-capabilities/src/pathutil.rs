@@ -86,14 +86,11 @@ impl PassedOver {
         })
     }
 
-    /// The line to end an answer with, each directory as seen from the first of `bases` it
-    /// is under. Empty when there is nothing to say.
-    pub(crate) fn note(&self, bases: &[PathBuf]) -> String {
+    /// Those of interest, each as seen from the first of `bases` it is under; `None` when
+    /// there is nothing to say.
+    pub(crate) fn named(&self, bases: &[PathBuf]) -> Option<String> {
         const SHOWN: usize = 5;
         let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.is_empty() {
-            return String::new();
-        }
         let shown: Vec<_> = seen
             .iter()
             .take(SHOWN)
@@ -106,11 +103,17 @@ impl PassedOver {
             0 => String::new(),
             more => format!(" and {more} more"),
         };
-        format!(
-            "\nNot searched, as their names are usual for build output, dependencies or logs: \
-             {}{more}. To search one, name it in `path`.",
-            shown.join(", ")
-        )
+        (!shown.is_empty()).then(|| format!("{}{more}", shown.join(", ")))
+    }
+
+    /// The line a search ends its answer with, empty when there is nothing to say.
+    pub(crate) fn note(&self, bases: &[PathBuf]) -> String {
+        self.named(bases).map_or_else(String::new, |dirs| {
+            format!(
+                "\nNot searched, as their names are usual for build output, dependencies or \
+                 logs: {dirs}. To search one, name it in `path`."
+            )
+        })
     }
 }
 

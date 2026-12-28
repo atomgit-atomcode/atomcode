@@ -1,8 +1,9 @@
 //! `trace_callers` — reverse call graph (who calls a symbol), BFS to a depth. `Safe`.
 
-use super::index::{CodeIndex, IndexLimits};
+use super::graph::CodeGraph;
+use super::index::CodeIndex;
 use super::{
-    ambiguous_symbols, canonical, display_path, err, find_symbols, in_several_files, not_indexed,
+    ambiguous_symbols, display_path, err, find_symbols, from_graph, in_several_files, not_indexed,
     ok, CALLS_NOTE,
 };
 use async_trait::async_trait;
@@ -71,27 +72,25 @@ impl Tool for TraceCallersTool {
         let root = ctx.working_dir.clone();
         let symbol = a.symbol.clone();
         let file = a.file.clone();
-        tokio::task::spawn_blocking(move || render(&index, &root, &symbol, file.as_deref(), depth))
-            .await
-            .unwrap_or_else(|_| err("trace_callers: task failed"))
+        tokio::task::spawn_blocking(move || {
+            from_graph("trace_callers", &index, &root, |g, root| {
+                render(g, root, &symbol, file.as_deref(), depth)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| err("trace_callers: task failed"))
     }
 }
 
 fn render(
-    index: &CodeIndex,
+    g: &CodeGraph,
     root: &Path,
     symbol: &str,
     file: Option<&str>,
     depth: usize,
 ) -> ToolResult {
-    let g = match index.get_limited(root, &IndexLimits::default()) {
-        Ok(g) => g,
-        Err(e) => return err(format!("trace_callers: {}", e)),
-    };
-    let croot = canonical(root);
-    let root: &Path = &croot;
     let filter = file.map(str::trim).filter(|f| !f.is_empty());
-    let matches = find_symbols(&g, symbol, filter);
+    let matches = find_symbols(g, symbol, filter);
     if matches.is_empty() {
         return err(match filter {
             Some(f) => format!(

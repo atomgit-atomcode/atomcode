@@ -265,6 +265,31 @@ pub(crate) fn narrow_by_file<'a>(
         .collect()
 }
 
+/// What `answer` makes of the call graph of `root`, which it is given with the canonical
+/// root. The end says what is not in the graph for the name of its directory: "no callers
+/// found" is no more than the truth about the rest.
+pub(crate) fn from_graph(
+    tool: &str,
+    index: &CodeIndex,
+    root: &Path,
+    answer: impl FnOnce(&CodeGraph, &Path) -> ToolResult,
+) -> ToolResult {
+    let (graph, passed_over) = match index.get_noting(root) {
+        Ok(found) => found,
+        Err(e) => return err(format!("{tool}: {e}")),
+    };
+    let root = canonical(root);
+    let mut result = answer(&graph, &root);
+    if let Some(dirs) = passed_over.named(&[root]) {
+        result.content.truncate(result.content.trim_end().len());
+        result.content.push_str(&format!(
+            "\n[Not indexed, as their names are usual for build output, dependencies or logs: \
+             {dirs}. For code in one of them, use find_references with it as `path`.]\n"
+        ));
+    }
+    result
+}
+
 /// What the graph does not know, for an answer that would otherwise read as everybody.
 pub(crate) const CALLS_NOTE: &str =
     "[Calls are found from the text, without types: one on a value whose type its file does not \
@@ -427,5 +452,56 @@ mod tests {
             let tool = mounted.get(name).expect(name);
             assert!(tool.read_only_hint(), "{name}");
         }
+    }
+
+    /// "No callers found" is not the truth when the caller is in a `log` that was not
+    /// looked at: every tool that answers from the graph says so, and what helps does.
+    #[tokio::test]
+    async fn answers_from_the_graph_name_the_directories_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let file = d.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("src/a.rs", "pub fn target() {}\npub fn other() {}\n");
+        let mut reg = ToolRegistry::new();
+        register_codeintel_tools(&mut reg, &crate::product_dirs::test_dirs());
+        let mounted = reg.mount(codeintel_tool_names());
+        let ctx = atomcode_kernel::tool::ToolContext {
+            working_dir: d.path().to_path_buf(),
+            cancel: Default::default(),
+            progress: atomcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let ask = |name: &'static str, args: &'static str| {
+            let (tool, ctx) = (mounted.get(name).unwrap(), &ctx);
+            async move { tool.execute(args, ctx).await.content }
+        };
+        let calls = [
+            ("trace_callers", r#"{"symbol":"target"}"#),
+            ("trace_callers", r#"{"symbol":"write_line"}"#),
+            ("trace_callees", r#"{"symbol":"target"}"#),
+            ("trace_chain", r#"{"from":"target","to":"other"}"#),
+            ("blast_radius", r#"{"file":"src/a.rs"}"#),
+            ("file_dependencies", r#"{"file":"src/a.rs"}"#),
+        ];
+        for (name, args) in calls {
+            let said = ask(name, args).await;
+            assert!(!said.contains("Not indexed"), "{name}: {said}");
+        }
+        // It appears once the graph is there, and none of what is in that changes.
+        write("src/log/b.rs", "pub fn write_line() { target(); }\n");
+        write("node_modules/x/c.js", "function c() {}\n");
+        for (name, args) in calls {
+            let said = ask(name, args).await;
+            assert!(
+                said.contains(" or logs: src/log. For code"),
+                "{name}: {said}"
+            );
+        }
+        let there = ask("find_references", r#"{"symbol":"target","path":"src/log"}"#);
+        let there = there.await;
+        assert!(there.contains("b.rs:1:"), "{there}");
     }
 }

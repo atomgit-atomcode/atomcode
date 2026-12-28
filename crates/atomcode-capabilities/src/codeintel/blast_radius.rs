@@ -1,8 +1,9 @@
 //! `blast_radius` — estimate the impact of changing a file: direct + indirect
 //! dependent files + total. `Safe`.
 
-use super::index::{CodeIndex, IndexLimits};
-use super::{canonical, display_path, err, no_symbols_in, ok, resolve_path};
+use super::graph::CodeGraph;
+use super::index::CodeIndex;
+use super::{canonical, display_path, err, from_graph, no_symbols_in, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -65,19 +66,17 @@ impl Tool for BlastRadiusTool {
         let root = ctx.working_dir.clone();
         let file = resolve_path(&a.file, &ctx.working_dir);
         let display = a.file.clone();
-        tokio::task::spawn_blocking(move || render(&index, &root, &file, &display))
-            .await
-            .unwrap_or_else(|_| err("blast_radius: task failed"))
+        tokio::task::spawn_blocking(move || {
+            from_graph("blast_radius", &index, &root, |g, root| {
+                render(g, root, &file, &display)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| err("blast_radius: task failed"))
     }
 }
 
-fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolResult {
-    let g = match index.get_limited(root, &IndexLimits::default()) {
-        Ok(g) => g,
-        Err(e) => return err(format!("blast_radius: {}", e)),
-    };
-    let croot = canonical(root);
-    let root: &Path = &croot;
+fn render(g: &CodeGraph, root: &Path, file: &Path, display: &str) -> ToolResult {
     let cfile = canonical(file);
     let file: &Path = &cfile;
     let symbols = match g.symbols_in_file(file) {

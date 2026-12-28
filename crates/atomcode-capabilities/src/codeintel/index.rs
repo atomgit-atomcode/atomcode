@@ -7,6 +7,7 @@ use super::graph::{CodeGraph, Edge, EdgeKind, SymbolId, SymbolKind, SymbolNode, 
 use super::lang::Lang;
 use super::resolve::{bare, is_type, owners, Owner, Resolver, Said, Via};
 use super::symbols::{parse, symbols_in, Symbol};
+use crate::pathutil::PassedOver;
 use ignore::{DirEntry, WalkBuilder};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -696,8 +697,30 @@ impl CodeIndex {
         root: &Path,
         limits: &IndexLimits,
     ) -> Result<Arc<CodeGraph>, IndexError> {
+        self.get_skipping(root, limits, &self.skip)
+    }
+
+    /// The graph as the tools ask for it, and which directories it leaves out for their
+    /// name alone. Those are found on every call: one may come or go without a change to
+    /// the files that are indexed.
+    pub(crate) fn get_noting(
+        &self,
+        root: &Path,
+    ) -> Result<(Arc<CodeGraph>, PassedOver), IndexError> {
+        let passed_over = PassedOver::default();
+        let skip = passed_over.noting(self.skip.clone());
+        let graph = self.get_skipping(root, &IndexLimits::default(), &skip)?;
+        Ok((graph, passed_over))
+    }
+
+    fn get_skipping(
+        &self,
+        root: &Path,
+        limits: &IndexLimits,
+        skip: &crate::world::SkipDir,
+    ) -> Result<Arc<CodeGraph>, IndexError> {
         let root = super::canonical(root);
-        let files = collect_files_limited(&root, limits, &self.skip)?;
+        let files = collect_files_limited(&root, limits, skip)?;
         let fp = fingerprint(&files);
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((cfp, g)) = &cache.graph {
