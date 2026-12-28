@@ -1245,6 +1245,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketActionRemoveAbout => "take it away, and the plugins installed from it".into(),
 
         // ── how the conversation reads (`content.rs`) ──
+        Msg::ProcessNote => "Thinking".into(),
         Msg::ThoughtLines { gutter, n } => format!("{gutter} thought, {n} lines").into(),
         Msg::ToolsRun { count } => format!("{count} tools were run").into(),
         Msg::BrowserActions { count } => format!("{count} browser actions").into(),

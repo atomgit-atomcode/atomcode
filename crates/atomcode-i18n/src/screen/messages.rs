@@ -1879,6 +1879,7 @@ pub enum Msg<'a> {
     MarketActionRemoveAbout,
 
     // ── how the conversation reads (`content.rs`) ──
+    ProcessNote,
     ThoughtLines {
         gutter: &'a str,
         n: usize,

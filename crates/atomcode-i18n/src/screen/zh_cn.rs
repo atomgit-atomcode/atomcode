@@ -1185,6 +1185,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketActionRemoveAbout => "连同从它装的插件一起拿掉".into(),
 
         // ── how the conversation reads (`content.rs`) ──
+        Msg::ProcessNote => "思考过程".into(),
         Msg::ThoughtLines { gutter, n } => format!("{gutter} 思考 {n} 行").into(),
         Msg::ToolsRun { count } => format!("已执行了 {count} 个工具").into(),
         Msg::BrowserActions { count } => format!("已执行 {count} 次浏览器操作").into(),

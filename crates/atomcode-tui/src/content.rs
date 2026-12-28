@@ -1306,6 +1306,53 @@ impl Content for ModelSaid {
     }
 }
 
+/// An ambiguous continuation on the visible channel. Keep its original Markdown
+/// accessible independently of the switch for actual reasoning.
+#[derive(Debug)]
+pub(crate) struct ProcessNote(pub ModelSaid);
+
+impl ProcessNote {
+    pub(crate) const KIND: &'static str = "process_note";
+
+    fn lid(ctx: &RenderCtx, pointer: Glyph) -> Line {
+        // Reserve the last cell for the disclosure marker even on narrow panes.
+        let label = format!("{} {}  ", ctx.caps.g(Glyph::ToolMark), t(Msg::ProcessNote));
+        let mut text = width::take_width(&label, ctx.width.saturating_sub(1) as usize);
+        if ctx.width > 0 {
+            text.push_str(ctx.caps.g(pointer));
+        }
+        Line::styled(text, muted())
+    }
+}
+
+impl Content for ProcessNote {
+    fn kind(&self) -> &'static str {
+        Self::KIND
+    }
+
+    fn content_hash(&self) -> ContentHash {
+        self.0.content_hash()
+    }
+
+    fn append(&mut self, delta: &str) -> bool {
+        self.0.append(delta)
+    }
+
+    fn reading_text(&self, ctx: &RenderCtx) -> String {
+        self.0.reading_text(ctx)
+    }
+
+    fn summary(&self, ctx: &RenderCtx) -> Line {
+        Self::lid(ctx, Glyph::Pointer)
+    }
+
+    fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let mut rows = vec![Self::lid(ctx, Glyph::PointerDown)];
+        rows.extend(self.0.lines(ctx));
+        rows
+    }
+}
+
 /// The model's reasoning channel. Folded by default — a presentation choice,
 /// not missing content: expanding is always available and does not change the
 /// hash.
@@ -5495,6 +5542,30 @@ mod tests {
                 graphics: crate::caps::Graphics::None,
                 wrap_diff: true,
             },
+        }
+    }
+
+    #[test]
+    fn process_note_marker_stays_muted_and_visible_in_narrow_and_ascii_panes() {
+        let note = ProcessNote(ModelSaid::default());
+        for (unicode, dot, closed, open) in [(true, "●", "▸", "▾"), (false, "*", ">", "v")] {
+            for width in 0..=20 {
+                let mut ctx = wctx(width, false);
+                ctx.caps.unicode = unicode;
+                for (row, marker) in [
+                    (note.summary(&ctx), closed),
+                    (note.lines(&ctx).remove(0), open),
+                ] {
+                    assert!(row.width() <= width as usize);
+                    assert!(row.spans.iter().all(|span| span.style == muted()));
+                    if width > 0 {
+                        assert!(row.plain().ends_with(marker));
+                    }
+                    if width > 1 {
+                        assert!(row.plain().starts_with(dot));
+                    }
+                }
+            }
         }
     }
 
