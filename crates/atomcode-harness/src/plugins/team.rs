@@ -808,6 +808,38 @@ fn from_lead_in(event: &SessionEvent, turn: u64, lead_session: &str) -> bool {
     )
 }
 
+/// The last turn in a member's `log`, when it was the lead's work and nothing said in it
+/// or about it reached the lead. `true` with it when that turn came to its end.
+fn unreported_turn(
+    member: &str,
+    log: &[crate::session::LoggedEvent],
+    lead: &Agent,
+) -> Option<(u64, bool)> {
+    let turn = log.iter().map(|event| event.event.turn()).max()?;
+    let asked = log
+        .iter()
+        .find(|event| from_lead_in(&event.event, turn, lead.session_id()))?;
+    let ended = log
+        .iter()
+        .any(|event| matches!(event.event, SessionEvent::TurnEnd { turn: t, .. } if t == turn));
+    // What it said before it was cut off is not a report on the whole.
+    let since = if ended { asked.at } else { log.last()?.at };
+    let told = lead.session().events().iter().any(|event| {
+        matches!(
+            &event.event,
+            SessionEvent::Injected {
+                origin: crate::session::InjectionOrigin::Peer { from, source_turn, .. },
+                ..
+            } if from == member
+                && match source_turn {
+                    Some(told) => ended && *told == turn,
+                    None => event.at >= since,
+                }
+        )
+    });
+    (!told).then_some((turn, ended))
+}
+
 /// The member's reporting channel, addressed only to its lead.
 struct TellParent {
     agents: Arc<crate::agent::Agents>,
@@ -1391,11 +1423,25 @@ impl TeamTool {
             let Some(member) = header.member.clone() else {
                 continue;
             };
-            let stopped = store.load(&header.id).await.ok().is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|e| matches!(e.event, SessionEvent::Stopped { .. }))
-            });
+            // A rebuild starts these agents before the ones they replace are gone, and a
+            // member's log has one writer. Its work there ends first.
+            let mut replacing = false;
+            for _ in 0..300 {
+                if !store.in_use(&header.id).await {
+                    break;
+                }
+                replacing = true;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Not to be used after all: these agents went instead.
+                let here = self.ctx.service::<AgentsSvc>();
+                if here.and_then(|agents| agents.get(lead.id())).is_none() {
+                    return;
+                }
+            }
+            let log = store.load(&header.id).await.unwrap_or_default();
+            let stopped = log
+                .iter()
+                .any(|e| matches!(e.event, SessionEvent::Stopped { .. }));
             let known = self
                 .members
                 .by_lead
@@ -1423,7 +1469,57 @@ impl TeamTool {
                         retry: None,
                     },
                 );
+                continue;
             }
+            self.say_what_was_left(lead, &name, &log, replacing);
+        }
+    }
+
+    /// Tell a lead what it is still waiting to hear from a member brought back idle: the
+    /// turn it was on ended with the agents that ran it, and so did its report.
+    fn say_what_was_left(
+        &self,
+        lead: &Arc<Agent>,
+        name: &str,
+        log: &[crate::session::LoggedEvent],
+        replacing: bool,
+    ) {
+        let member = {
+            let all = self.members.by_lead.lock().expect("members poisoned");
+            all.get(lead.session_id())
+                .and_then(|mine| mine.get(name))
+                .map(|member| member.agent.clone())
+        };
+        let Some(member) = member else { return };
+        let Some((turn, ended)) = unreported_turn(member.session_id(), log, lead) else {
+            return;
+        };
+        let said = member
+            .session()
+            .latest_assistant_text(turn)
+            .unwrap_or_else(|| "(it had said nothing yet)".into());
+        let what = if ended {
+            "ended, and you were not told"
+        } else {
+            "was cut off, so what you asked of it may be unfinished"
+        };
+        let report = format!(
+            "[{name} was reloaded with this session. Its turn {turn} {what}. It is idle: \
+             `tell` it to go on, or stop it]\n{said}"
+        );
+        if replacing {
+            // The lead was told this report would wake it, and it is still waiting.
+            lead.send_from(report, member.team_message_origin());
+        } else {
+            // Opening a session starts nothing by itself.
+            lead.note(
+                report,
+                crate::session::InjectionOrigin::Peer {
+                    from: member.session_id().into(),
+                    source_turn: None,
+                    outside: false,
+                },
+            );
         }
     }
 
@@ -1972,11 +2068,15 @@ impl TeamTool {
             // Its log says it was stopped, last, before it goes: a resume of the
             // lead reads that and leaves it where it is (`docs/adr/0024` §13).
             // Last means after the turn it was cancelled out of has unwound.
+            // What is queued behind that turn would open the next one.
+            agent.stand_down();
             agent.cancel();
             for _ in 0..500 {
                 if agent.status() == crate::agent::AgentStatus::Idle {
                     break;
                 }
+                // A turn that had taken its message just before.
+                agent.cancel();
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             if agent.status() != crate::agent::AgentStatus::Idle {

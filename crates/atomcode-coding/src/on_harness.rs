@@ -1437,6 +1437,8 @@ pub struct HostModels {
     /// The selection id this conversation starts on. After `/model` the provider table
     /// knows better.
     pub current: String,
+    /// The conversation's own model for the agents it delegates to, their spend recorded.
+    pub delegated: Option<atomcode_review::SharedReviewProvider>,
 }
 
 /// The `models` seam, answered from what the host already had.
@@ -1510,6 +1512,9 @@ impl atomcode_harness::seams::Models for CodingModels {
             if let Some(built) = self.host.providers.get(id)? {
                 return Ok(built);
             }
+        }
+        if let Some(slot) = &self.host.delegated {
+            return Ok(crate::parts::SlotProvider::of(slot.clone()));
         }
         mounted
             .map(|provider| provider as Arc<dyn LlmProvider>)
@@ -3892,6 +3897,7 @@ mod delegated_model_tests {
                 config: known,
                 providers: first.subagent_model_providers.clone().unwrap(),
                 current: "first".into(),
+                delegated: None,
             },
             slots: slots.clone(),
         };
@@ -3915,6 +3921,15 @@ mod delegated_model_tests {
         assert_eq!(models.list().len(), 3, "the configuration it came with");
         for id in ["first", "second", "third"] {
             assert_eq!(models.provider(id).await.unwrap().model_name(), id);
+        }
+
+        // Asked for by name, the conversation's model is still the one whose spend on
+        // delegated work is recorded.
+        let mut models = models;
+        let recorded: Arc<dyn LlmProvider> = Arc::new(Named("recorded".into()));
+        models.host.delegated = Some(Arc::new(std::sync::RwLock::new(Some(recorded))));
+        for (id, serves) in [("second", "recorded"), ("first", "first")] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), serves);
         }
     }
 }

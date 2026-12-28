@@ -416,6 +416,14 @@ impl SessionPersistence for Store {
             .collect())
     }
 
+    async fn in_use(&self, session_id: &str) -> bool {
+        let store = &self.session.store;
+        store
+            .resolve_storage_id(session_id)
+            .and_then(|id| store.lease_is_held(&id))
+            .unwrap_or(false)
+    }
+
     async fn children(&self, parent: &str) -> Result<Vec<SessionHeader>, String> {
         let store = &self.session.store;
         Ok(store

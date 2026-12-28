@@ -6721,6 +6721,24 @@ async fn a_team_is_kept_and_comes_back_with_its_lead() {
         turns_ended(e) >= scout_turns + 2
     })
     .await;
+
+    // Plugins changed: every agent is built again while the ones before still run, and
+    // the scout is on the team after it.
+    resumed
+        .handle
+        .reload_capabilities_with_plugin_skills(Some(Vec::new()))
+        .await
+        .unwrap();
+    let mut heard = false;
+    for _ in 0..50 {
+        turn(&mut resumed, "tell the scout").await;
+        heard = turns_ended(&store.load_events(&scout).unwrap()) >= scout_turns + 3;
+        if heard {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(heard, "the scout did not come back after a reload");
     resumed.handle.shutdown().await.unwrap();
 }
 

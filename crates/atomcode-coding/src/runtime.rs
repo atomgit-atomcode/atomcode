@@ -14439,6 +14439,7 @@ fn tree_inputs(
             config: model_config,
             providers,
             current: config.provider_name.clone(),
+            delegated: parts.subagent_provider.clone(),
         });
     let mut host = harness_host_state(parts, config, prepare).map_err(|error| error.to_string())?;
     if let Some(modes) = host.modes.as_mut() {

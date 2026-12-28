@@ -2645,6 +2645,127 @@ async fn a_member_stopped_mid_turn_says_so_last() {
     );
 }
 
+/// A lead with a scout whose model never answers, its sessions kept.
+async fn with_a_scout_at_work(
+    dir: &std::path::Path,
+    sessions: &std::path::Path,
+    lead_id: &str,
+) -> (App, Arc<atomcode_harness::agent::Agent>) {
+    let mut layers = layers_with(dir, r#"{ text = "ok" }, { text = "ok" }"#, "", "");
+    layers.push(
+        Layer::from_toml(&format!(
+            "[[patch]]\nid = \"session-persistence-jsonl\"\ndisabled = false\nconfig = {{ root = {sessions:?}, project_root = {root:?} }}\n\n\
+             [[patch]]\nid = \"session\"\nconfig = {{ id = {lead_id:?}, resume = false }}\n\n\
+             [[patch]]\nid = \"llm-utility\"\nname = \"test-stalling-utility\"\n",
+            sessions = sessions.to_string_lossy(),
+            root = dir.to_string_lossy(),
+        ))
+        .unwrap(),
+    );
+    let mut registry = atomcode_coding::on_harness::catalog();
+    registry.register(Arc::new(StallingUtilityRow));
+    let mut app = App::new(registry, ConfigTree::from_layers(layers).unwrap());
+    app.start().await.expect("must mount");
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "hello").await.unwrap();
+    let told = as_lead(
+        &app,
+        &lead,
+        r#"{"action":"delegate","name":"scout","role":"explorer","task":"look around"}"#,
+    )
+    .await;
+    assert!(!told.is_error, "{}", told.content);
+    let agents = app.context().service::<AgentsSvc>().unwrap();
+    let scout = agents.by_session(&format!("{lead_id}/scout")).unwrap();
+    for _ in 0..300 {
+        if scout.status() == AgentStatus::Working {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(scout.status(), AgentStatus::Working);
+    (app, lead)
+}
+
+/// A message waiting behind a member's turn does not open the next one when the
+/// member is stopped.
+#[tokio::test]
+async fn a_member_with_a_message_waiting_is_stopped_all_the_same() {
+    let dir = scratch("stopped-queued");
+    let sessions = scratch("stopped-queued-sessions");
+    let (app, lead) = with_a_scout_at_work(&dir, &sessions, "stopped-queued-lead").await;
+    let more = as_lead(
+        &app,
+        &lead,
+        r#"{"action":"tell","name":"scout","text":"and the tests"}"#,
+    )
+    .await;
+    assert!(!more.is_error, "{}", more.content);
+    let stopped = as_lead(&app, &lead, r#"{"action":"stop","name":"scout"}"#).await;
+    assert_eq!(stopped.content, "stopped: scout");
+    let agents = app.context().service::<AgentsSvc>().unwrap();
+    assert!(agents.by_session("stopped-queued-lead/scout").is_none());
+}
+
+/// A lead is waiting for a member's report. When both went down before it came, the
+/// lead that is opened again is told so, once.
+#[tokio::test]
+async fn a_resumed_lead_hears_of_a_member_that_was_cut_off() {
+    let dir = scratch("cut-off");
+    let sessions = scratch("cut-off-sessions");
+    let lead_id = "cut-off-lead";
+    let (app, _) = with_a_scout_at_work(&dir, &sessions, lead_id).await;
+    stored_until(
+        &app,
+        &format!("{lead_id}/scout"),
+        "began its task",
+        |events| {
+            events.iter().any(|e| {
+            matches!(&e.event, SessionEvent::Injected { text, .. } if text == "look around")
+        })
+        },
+    )
+    .await;
+    drop(app);
+
+    for _ in 0..2 {
+        let app = start(kept(
+            &dir,
+            &sessions,
+            (lead_id, true),
+            r#"{ text = "back" }"#,
+            r#"{ text = "heard you" }"#,
+            "",
+        ))
+        .await;
+        create_agent(&app).await.unwrap();
+        let said = |events: &[atomcode_kernel::session::LoggedEvent]| {
+            events
+                .iter()
+                .filter(|e| {
+                    matches!(&e.event, SessionEvent::Injected { text, .. }
+                        if text.contains("[scout was reloaded with this session"))
+                })
+                .count()
+        };
+        stored_until(&app, lead_id, "was told of the scout", |events| {
+            said(events) > 0
+        })
+        .await;
+        let agents = app.context().service::<AgentsSvc>().unwrap();
+        for _ in 0..300 {
+            if agents.by_session(&format!("{lead_id}/scout")).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let lead = agents.by_session(lead_id).unwrap();
+        assert_eq!(said(&lead.session().events()), 1);
+        assert_eq!(turns_ended(&lead), 1, "opening it starts nothing");
+    }
+}
+
 /// A member that worked in a checkout of its own comes back to it, with the
 /// branch it was on (`docs/adr/0024` §13).
 #[tokio::test]

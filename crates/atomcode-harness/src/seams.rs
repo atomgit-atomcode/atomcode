@@ -1005,6 +1005,12 @@ pub trait SessionPersistence: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether somebody has this session open to write to it: another program, or the
+    /// agents this one is about to replace.
+    async fn in_use(&self, _session_id: &str) -> bool {
+        false
+    }
+
     /// Where this session's events actually land, in whatever terms the backend
     /// uses — a path, a URL, a table name.
     ///

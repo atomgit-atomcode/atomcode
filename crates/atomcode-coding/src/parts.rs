@@ -1556,12 +1556,21 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 }
 
 /// A provider that is whatever a slot holds when it is called.
-struct SlotProvider {
+pub(crate) struct SlotProvider {
     slot: SharedReviewProvider,
     model: String,
 }
 
 impl SlotProvider {
+    pub(crate) fn of(slot: SharedReviewProvider) -> Arc<dyn LlmProvider> {
+        let model = slot
+            .read()
+            .ok()
+            .and_then(|provider| provider.as_ref().map(|p| p.model_name().to_string()))
+            .unwrap_or_default();
+        Arc::new(Self { slot, model })
+    }
+
     fn current(&self) -> Option<Arc<dyn LlmProvider>> {
         self.slot.read().ok().and_then(|provider| provider.clone())
     }
@@ -1716,13 +1725,7 @@ impl CodingParts {
     /// through, never copied — a logout empties the slot, and a copy taken at
     /// mount would keep the signed-in provider alive in the tree.
     pub(crate) fn delegated_provider(&self) -> Option<Arc<dyn LlmProvider>> {
-        let slot = self.subagent_provider.clone()?;
-        let model = slot
-            .read()
-            .ok()
-            .and_then(|provider| provider.as_ref().map(|p| p.model_name().to_string()))
-            .unwrap_or_default();
-        Some(Arc::new(SlotProvider { slot, model }))
+        self.subagent_provider.clone().map(SlotProvider::of)
     }
 
     pub(crate) fn todo_enabled(&self) -> bool {
