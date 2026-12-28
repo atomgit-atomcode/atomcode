@@ -62,8 +62,10 @@ pub async fn run(
     if !config.lsp.enabled {
         bail!("Local LSP is disabled. Set [lsp] enabled = true before probing.");
     }
-    let mut policy = atomcode_coding::config::lsp_settings_from_config(&config.lsp);
-    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let mut policy = atomcode_coding::config::lsp_settings_from_config(
+        &config.lsp,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
     if let Some(trace) = trace {
         policy.trace = match trace {
             ProbeTrace::Messages => {
@@ -72,11 +74,7 @@ pub async fn run(
             ProbeTrace::Verbose => atomcode_capabilities::codeintel::lsp_policy::LspTrace::Verbose,
         };
     }
-    policy.config_dir = Some(dirs.user().to_path_buf());
-    policy.trace_file = Some(dirs.user().join("logs/lsp.log"));
-    policy.init_options_off = no_lsp_init_options
-        || std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("off"));
+    policy.init_options_off |= no_lsp_init_options;
     let mut registry = ToolRegistry::new();
     if !atomcode_capabilities::codeintel::register_lsp_tool(&mut registry, &policy) {
         bail!("Local LSP is unavailable in this build");

@@ -476,10 +476,16 @@ pub fn dap_settings_from_config(
     }
 }
 
+/// `dirs` hold the initialization files and the trace the settings name.
 pub fn lsp_settings_from_config(
     config: &atomcode_config::config::LspConfig,
+    dirs: &atomcode_capabilities::ProductDirs,
 ) -> atomcode_capabilities::codeintel::LspSettings {
     atomcode_capabilities::codeintel::LspSettings {
+        config_dir: Some(dirs.user().to_path_buf()),
+        trace_file: Some(dirs.user().join("logs").join("lsp.log")),
+        init_options_off: std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("off")),
         ide_connection_file: config.ide_connection_file.clone(),
         ide_discovery_dir: config.ide_discovery_dir.clone(),
         enabled: config.enabled,
@@ -522,7 +528,6 @@ pub fn lsp_settings_from_config(
                 )
             })
             .collect(),
-        ..Default::default()
     }
 }
 
@@ -857,14 +862,7 @@ impl CodingRuntimeConfig {
             next_prompt_suggestions: false,
             background_wakeups: false,
             require_approval_hook: false,
-            lsp: {
-                let mut lsp = lsp_settings_from_config(&config.lsp);
-                lsp.config_dir = Some(dirs.user().to_path_buf());
-                lsp.trace_file = Some(dirs.user().join("logs").join("lsp.log"));
-                lsp.init_options_off = std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("off"));
-                lsp
-            },
+            lsp: lsp_settings_from_config(&config.lsp, &dirs),
             dap: dap_settings_from_config(&config.dap),
             web_search_provider: web_search_from_config(&config.web_search).0,
             web_search_api_key: web_search_from_config(&config.web_search).1,

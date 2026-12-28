@@ -247,7 +247,8 @@ pub(crate) fn display_path(p: &Path, root: &Path) -> String {
     }
 }
 
-/// Keep only the symbols whose path ends with `file`. A blank/absent filter keeps all.
+/// Keep only the symbols whose path ends with `file`, name by name: `lib.rs` is not
+/// `mylib.rs`. A blank/absent filter keeps all.
 ///
 /// Shared by `trace_chain` / `trace_callers` / `trace_callees`: all three resolve a
 /// symbol by NAME, so a common name (`main`, `add`, `new`) matches every project in
@@ -256,12 +257,31 @@ pub(crate) fn narrow_by_file<'a>(
     nodes: Vec<&'a graph::SymbolNode>,
     file: Option<&str>,
 ) -> Vec<&'a graph::SymbolNode> {
-    let Some(suffix) = file.map(str::trim).filter(|f| !f.is_empty()) else {
-        return nodes;
+    // A model writes `src/lib.rs` on Windows too, and `./src/lib.rs` anywhere.
+    fn names(path: &str) -> Vec<&str> {
+        path.split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+            .filter(|name| !matches!(*name, "" | "."))
+            .collect()
+    }
+    let same = |a: &&str, b: &&str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
     };
+    let wanted = names(file.unwrap_or_default().trim());
     nodes
         .into_iter()
-        .filter(|n| n.file.to_string_lossy().ends_with(suffix))
+        .filter(|node| {
+            let path = node.file.to_string_lossy();
+            let path = names(&path);
+            wanted.len() <= path.len()
+                && path[path.len() - wanted.len()..]
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(a, b)| same(a, b))
+        })
         .collect()
 }
 

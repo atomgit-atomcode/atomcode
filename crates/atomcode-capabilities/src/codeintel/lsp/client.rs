@@ -20,33 +20,72 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const REQUEST_TIMEOUT_SECS: u64 = 30;
+/// A server that reads nothing for this long is stuck, not busy.
+const WRITE_TIMEOUT_SECS: u64 = 120;
 
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
-type SharedWrite = Arc<AsyncMutex<BoxWrite>>;
+type Outbox = mpsc::UnboundedSender<Frame>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
 type DiagMap = Arc<Mutex<HashMap<PathBuf, Vec<Diagnostic>>>>;
 
-async fn write_value(writer: &SharedWrite, value: Value) -> Result<(), String> {
-    let body = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-    let framed = jsonrpc::encode(&body);
-    let mut writer = writer.lock().await;
-    writer
-        .write_all(&framed)
-        .await
-        .map_err(|error| error.to_string())?;
-    writer.flush().await.map_err(|error| error.to_string())
+/// One message on its way to the server, and who wants to know that it is out.
+struct Frame {
+    bytes: Vec<u8>,
+    written: Option<oneshot::Sender<()>>,
 }
 
-async fn handle_server_request(
+/// Hand a message to [`write_frames`]. Nobody waits for the server to read it: the
+/// reader has to go on while it answers one, or the two wait for each other, and a
+/// query stays cancellable.
+fn post(
+    outbox: &Outbox,
+    value: &Value,
+    written: Option<oneshot::Sender<()>>,
+) -> Result<(), String> {
+    let body = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let bytes = jsonrpc::encode(&body);
+    outbox
+        .send(Frame { bytes, written })
+        .map_err(|_| "language server stream closed".to_string())
+}
+
+/// Write messages whole and in order, until there are no more or one does not go out.
+async fn write_frames(mut writer: BoxWrite, mut queue: mpsc::UnboundedReceiver<Frame>) {
+    while let Some(frame) = queue.recv().await {
+        let write = async {
+            writer.write_all(&frame.bytes).await?;
+            writer.flush().await
+        };
+        let limit = Duration::from_secs(WRITE_TIMEOUT_SECS);
+        if !matches!(tokio::time::timeout(limit, write).await, Ok(Ok(()))) {
+            return;
+        }
+        if let Some(written) = frame.written {
+            let _ = written.send(());
+        }
+    }
+}
+
+/// The connection is over: wake every waiter now instead of leaving requests parked
+/// until their timeout.
+fn close_stream(closed: &AtomicBool, pending: &Pending) {
+    closed.store(true, Ordering::Release);
+    let waiters = std::mem::take(&mut *pending.lock().unwrap());
+    for (_, waiter) in waiters {
+        let _ = waiter.send(Err(json!({ "message": "language server stream closed" })));
+    }
+}
+
+fn handle_server_request(
     message: &Value,
     root_uri: &str,
-    writer: &SharedWrite,
+    outbox: &Outbox,
     supports_pull_diagnostics: &AtomicBool,
     settings: &Value,
     dynamic: &Mutex<HashMap<String, String>>,
@@ -137,23 +176,23 @@ async fn handle_server_request(
         }
         "window/showDocument" => json!({ "success": false }),
         _ => {
-            let _ = write_value(
-                writer,
-                json!({
+            let _ = post(
+                outbox,
+                &json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32601, "message": format!("unsupported server request: {method}") }
                 }),
-            )
-            .await;
+                None,
+            );
             return;
         }
     };
-    let _ = write_value(
-        writer,
-        json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-    )
-    .await;
+    let _ = post(
+        outbox,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        None,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +248,7 @@ pub struct LspClient {
     pending: Pending,
     closed: Arc<AtomicBool>,
     diagnostics: DiagMap,
-    writer: SharedWrite,
+    outbox: Outbox,
     position_encoding: Mutex<PositionEncoding>,
     supports_pull_diagnostics: Arc<AtomicBool>,
     /// path → current document version (didOpen = 1, didChange increments).
@@ -251,15 +290,21 @@ impl LspClient {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let diagnostics: DiagMap = Arc::new(Mutex::new(HashMap::new()));
-        let writer = Arc::new(AsyncMutex::new(writer));
+        let (outbox, queue) = mpsc::unbounded_channel();
         let supports_pull_diagnostics = Arc::new(AtomicBool::new(false));
+        // Ends by itself: with the last sender, or when the server stops reading.
+        let (writer_closed, writer_pending) = (closed.clone(), pending.clone());
+        tokio::spawn(async move {
+            write_frames(writer, queue).await;
+            close_stream(&writer_closed, &writer_pending);
+        });
 
         // Background reader: dispatch responses (by id) and publishDiagnostics.
-        let (rp, rd, reader_closed, response_writer, pull_diagnostics) = (
+        let (rp, rd, reader_closed, response_outbox, pull_diagnostics) = (
             pending.clone(),
             diagnostics.clone(),
             closed.clone(),
-            writer.clone(),
+            outbox.clone(),
             supports_pull_diagnostics.clone(),
         );
         let request_root_uri = root_uri.clone();
@@ -298,12 +343,11 @@ impl LspClient {
                     handle_server_request(
                         &msg,
                         &request_root_uri,
-                        &response_writer,
+                        &response_outbox,
                         &pull_diagnostics,
                         &settings,
                         &reader_dynamic,
-                    )
-                    .await;
+                    );
                     continue;
                 }
                 if msg.get("method").and_then(Value::as_str)
@@ -317,13 +361,8 @@ impl LspClient {
                 }
             }
             // A server can exit between process spawn and the first request (for
-            // example, a rustup shim whose component is not installed). Wake every
-            // waiter immediately instead of leaving requests parked until timeout.
-            reader_closed.store(true, Ordering::Release);
-            let waiters = std::mem::take(&mut *rp.lock().unwrap());
-            for (_, waiter) in waiters {
-                let _ = waiter.send(Err(json!({ "message": "language server stream closed" })));
-            }
+            // example, a rustup shim whose component is not installed).
+            close_stream(&reader_closed, &rp);
         });
 
         let mut client = Self {
@@ -336,7 +375,7 @@ impl LspClient {
             pending,
             closed,
             diagnostics,
-            writer,
+            outbox,
             position_encoding: Mutex::new(PositionEncoding::Utf16),
             supports_pull_diagnostics,
             opened: Mutex::new(HashMap::new()),
@@ -388,16 +427,14 @@ impl LspClient {
                 .supports_pull_diagnostics
                 .store(true, Ordering::Release);
         }
-        client.send_notification("initialized", json!({})).await?;
+        client.send_notification("initialized", json!({}))?;
         if options.settings.is_object()
             && options.settings.as_object().is_some_and(|v| !v.is_empty())
         {
-            client
-                .send_notification(
-                    "workspace/didChangeConfiguration",
-                    json!({"settings":options.settings}),
-                )
-                .await?;
+            client.send_notification(
+                "workspace/didChangeConfiguration",
+                json!({"settings":options.settings}),
+            )?;
         }
         Ok(client)
     }
@@ -424,9 +461,14 @@ impl LspClient {
         let root_uri = url::Url::from_file_path(root)
             .map(|u| u.to_string())
             .map_err(|_| format!("invalid project root for LSP: {}", root.display()))?;
-        let mut cmd = tokio::process::Command::new(&config.command);
+        // Windows completes a bare name with `.exe` only, while npm installs a server as
+        // a `.cmd`: named in full, the standard library runs that through `cmd.exe`.
+        let program = which::which_in(&config.command, std::env::var_os("PATH"), root)
+            .unwrap_or_else(|_| PathBuf::from(&config.command));
+        let mut cmd = tokio::process::Command::new(program);
         cmd.args(&config.args)
-            .current_dir(root)
+            // `cmd.exe` cannot stand in a `\\?\` path.
+            .current_dir(crate::pathnorm::strip_verbatim_path(root))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -513,9 +555,14 @@ impl LspClient {
                 .any(|value| value == method)
     }
 
-    async fn write_msg(&self, value: Value) -> Result<(), String> {
+    /// Whether the server is gone or no longer reads. It does not come back.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn write_msg(&self, value: Value) -> Result<(), String> {
         self.trace.record("send", &value);
-        write_value(&self.writer, value).await
+        post(&self.outbox, &value, None)
     }
 
     async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -549,7 +596,6 @@ impl LspClient {
         }
         if let Err(error) = self
             .write_msg(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .await
         {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
@@ -567,11 +613,7 @@ impl LspClient {
                 result = response => result,
                 _ = cancel.cancelled() => {
                     self.pending.lock().unwrap().remove(&id);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(100),
-                        self.send_notification("$/cancelRequest", json!({ "id": id })),
-                    )
-                    .await;
+                    let _ = self.send_notification("$/cancelRequest", json!({ "id": id }));
                     return Err(format!("LSP {method}: cancelled"));
                 }
             }
@@ -585,9 +627,8 @@ impl LspClient {
         result
     }
 
-    async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
+    fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
         self.write_msg(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
-            .await
     }
 
     /// didOpen the first time a path is synced, didChange after (full-text sync).
@@ -615,14 +656,12 @@ impl LspClient {
             self.send_notification(
                 "textDocument/didOpen",
                 json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": version, "text": content } }),
-            )
-            .await?;
+            )?;
         } else {
             self.send_notification(
                 "textDocument/didChange",
                 json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": content }] }),
-            )
-            .await?;
+            )?;
         }
         self.opened
             .lock()
@@ -806,7 +845,12 @@ impl LspClient {
     pub async fn shutdown(&self) {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let _ = self.send_request("shutdown", Value::Null).await;
-            let _ = self.send_notification("exit", Value::Null).await;
+            let exit = json!({ "jsonrpc": "2.0", "method": "exit", "params": Value::Null });
+            self.trace.record("send", &exit);
+            let (written, out) = oneshot::channel();
+            if post(&self.outbox, &exit, Some(written)).is_ok() {
+                let _ = out.await;
+            }
         })
         .await;
         self.closed.store(true, Ordering::Release);
@@ -1296,6 +1340,68 @@ mod tests {
                 .await
                 .expect("closed server should fail promptly");
         assert!(result.unwrap_err().contains("stream closed"));
+    }
+
+    /// A server busy talking does not read. If the client waited for it to read an
+    /// answer before listening on, neither would go on, and Esc could not end it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_server_that_does_not_read_holds_up_nobody() {
+        let (client_end, server_end) = tokio::io::duplex(1024);
+        let (cr, cw) = tokio::io::split(client_end);
+        let (sr, mut sw) = tokio::io::split(server_end);
+        let (asked, heard) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(sr);
+            let initialize = jsonrpc::read_message(&mut reader).await.unwrap();
+            let initialize: Value = serde_json::from_slice(&initialize).unwrap();
+            let response =
+                json!({ "jsonrpc":"2.0", "id":initialize["id"], "result":{"capabilities":{}} });
+            sw.write_all(&jsonrpc::encode(&serde_json::to_vec(&response).unwrap()))
+                .await
+                .unwrap();
+            let _initialized = jsonrpc::read_message(&mut reader).await.unwrap();
+            // Far more questions than both pipes hold, and not one answer read.
+            for id in 0..200 {
+                let question = json!({
+                    "jsonrpc":"2.0", "id":id, "method":"workspace/configuration",
+                    "params":{"items":[{"section":"x"},{"section":"y"}]}
+                });
+                sw.write_all(&jsonrpc::encode(&serde_json::to_vec(&question).unwrap()))
+                    .await
+                    .unwrap();
+            }
+            let _ = asked.send(());
+            std::future::pending::<()>().await;
+            drop(reader);
+        });
+        let client = LspClient::connect(Box::new(cr), Box::new(cw), "file:///proj".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), heard)
+            .await
+            .expect("the client listens on")
+            .unwrap();
+        let path = if cfg!(windows) {
+            PathBuf::from("C:\\proj\\a.rs")
+        } else {
+            PathBuf::from("/proj/a.rs")
+        };
+        client
+            .sync_document(&path, &"x".repeat(100_000), "rust")
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error =
+            tokio::time::timeout(Duration::from_secs(1), client.hover(&path, 0, 0, &cancel))
+                .await
+                .expect("a cancelled query ends")
+                .unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!client.is_closed());
+        tokio::time::sleep(Duration::from_secs(WRITE_TIMEOUT_SECS + 1)).await;
+        assert!(client.is_closed(), "it never read: given up on");
+        server.abort();
     }
 
     #[tokio::test]

@@ -196,6 +196,21 @@ mod tests {
             "the answer must stay inside the requested file: {}",
             r.content
         );
+        let whole = d.path().join("b.rs");
+        for (file, found) in [
+            ("./b.rs", true),
+            (whole.to_str().unwrap(), true),
+            (".rs", false),
+        ] {
+            let asked = serde_json::json!({"symbol": "add", "depth": 1, "file": file});
+            let r = tool.execute(&asked.to_string(), &ctx).await;
+            assert_eq!(
+                !r.is_error && r.content.contains("main"),
+                found,
+                "{file}: {}",
+                r.content
+            );
+        }
     }
 
     #[tokio::test]

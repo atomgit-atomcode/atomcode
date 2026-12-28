@@ -526,7 +526,10 @@ pub(crate) fn chat_runtime_config(
         next_prompt_suggestions: false,
         // `/chat` answers one request; only `/live` (below) shows later turns.
         background_wakeups: false,
-        lsp: atomcode_coding::config::lsp_settings_from_config(&config.lsp),
+        lsp: atomcode_coding::config::lsp_settings_from_config(
+            &config.lsp,
+            &atomcode_coding::config::product_dirs_from_env(),
+        ),
         dap: atomcode_coding::config::dap_settings_from_config(&config.dap),
         web_search_provider: atomcode_coding::config::web_search_from_config(&config.web_search).0,
         web_search_api_key: atomcode_coding::config::web_search_from_config(&config.web_search).1,
