@@ -428,7 +428,7 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     // file and reports it (e.g. "this component is never rendered" anchored to a file not
     // in the diff). Deterministic guard, only when the changed set is known & non-empty
     // (empty ⇒ we can't trust it, so we don't filter).
-    let dropped = drop_out_of_scope(&mut findings, &changed_files);
+    let dropped = drop_out_of_scope(&mut findings, &changed_files, &repo);
     if dropped > 0 {
         eprintln!(
             "[scope] dropped {dropped} finding(s) anchored outside the {} changed file(s)",
@@ -485,7 +485,7 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                 incomplete_reasons.push(reason);
             }
             let mut extra = report2.findings();
-            drop_out_of_scope(&mut extra, &changed_files);
+            drop_out_of_scope(&mut extra, &changed_files, &repo);
             let added = merge_findings(&mut findings, extra);
             eprintln!("[coverage] recovered {added} finding(s) from the re-review");
         } else if !changed_files.is_empty() {
@@ -1031,13 +1031,57 @@ fn render_findings(findings: &[Finding]) -> String {
 /// Drop findings anchored to files OUTSIDE the diff's changed set; returns how many were
 /// dropped. Safety valve: an empty `changed_files` (unknown / task mode) disables the
 /// filter entirely — we never treat "we don't know the changed set" as "drop everything".
-fn drop_out_of_scope(findings: &mut Vec<Finding>, changed_files: &[String]) -> usize {
+///
+/// A model writes a path its own way, `./src/a.rs` or the absolute one it read the file by.
+/// What stays carries the diff's own path, which everything after this compares by.
+fn drop_out_of_scope(
+    findings: &mut Vec<Finding>,
+    changed_files: &[String],
+    root: &std::path::Path,
+) -> usize {
     if changed_files.is_empty() {
         return 0;
     }
     let before = findings.len();
-    findings.retain(|f| changed_files.iter().any(|c| c == &f.file_path));
+    findings.retain_mut(
+        |finding| match changed_file(&finding.file_path, changed_files, root) {
+            Some(path) => {
+                finding.file_path = path;
+                true
+            }
+            None => false,
+        },
+    );
     before - findings.len()
+}
+
+/// The changed file `path` means.
+fn changed_file(path: &str, changed_files: &[String], root: &std::path::Path) -> Option<String> {
+    let slashed = |path: &str| {
+        if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_string()
+        }
+    };
+    let mut given = std::path::Path::new(path);
+    if given.is_absolute() {
+        let canonical = root.canonicalize().ok();
+        given = [Some(root), canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|root| given.strip_prefix(root).ok())?;
+    }
+    let given = slashed(given.to_str()?);
+    let given = given.trim_start_matches("./");
+    // The end of a path is enough where only one of them has it: `root` may lie below
+    // the top of the repository, which the diff's paths start from.
+    let exact = changed_files.iter().find(|c| *c == given).cloned();
+    exact.or_else(|| {
+        let ending = format!("/{given}");
+        let mut found = changed_files.iter().filter(|c| c.ends_with(&ending));
+        found.next().filter(|_| found.next().is_none()).cloned()
+    })
 }
 
 /// Hard cap on coverage re-review fan-out. Wide monorepo-style PRs otherwise re-review nearly
@@ -1313,17 +1357,39 @@ mod tests {
             finding_in("pkg/b.go"),
             finding_in("untouched.go"),
         ];
-        let dropped = drop_out_of_scope(&mut fs, &changed);
+        let dropped = drop_out_of_scope(&mut fs, &changed, std::path::Path::new("/repo"));
         assert_eq!(dropped, 1, "the out-of-diff finding is dropped");
         assert!(fs.iter().all(|f| f.file_path != "untouched.go"));
         assert_eq!(fs.len(), 2);
+    }
+
+    /// A finding dropped here is a problem reported as "clean".
+    #[test]
+    fn scope_knows_a_changed_file_however_its_path_is_written() {
+        let repo = tempfile::tempdir().unwrap();
+        let changed = ["a.go", "pkg/a.go", "pkg/b.go"].map(String::from);
+        let absolute = |path: &str| repo.path().join(path).to_str().unwrap().to_string();
+        for (written, meant) in [
+            ("./a.go".to_string(), Some("a.go")),
+            (absolute("pkg/a.go"), Some("pkg/a.go")),
+            (absolute("other/a.go"), None),
+            ("other/a.go".to_string(), None),
+            ("b.go".to_string(), Some("pkg/b.go")),
+        ] {
+            let mut fs = vec![finding_in(&written)];
+            drop_out_of_scope(&mut fs, &changed, repo.path());
+            assert_eq!(fs.first().map(|f| f.file_path.as_str()), meant, "{written}");
+        }
     }
 
     #[test]
     fn scope_empty_changed_set_disables_filter() {
         // Unknown changed set (e.g. task mode) must NOT drop everything.
         let mut fs = vec![finding_in("x.go"), finding_in("y.go")];
-        assert_eq!(drop_out_of_scope(&mut fs, &[]), 0);
+        assert_eq!(
+            drop_out_of_scope(&mut fs, &[], std::path::Path::new("/repo")),
+            0
+        );
         assert_eq!(
             fs.len(),
             2,
