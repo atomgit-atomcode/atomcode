@@ -131,7 +131,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         .into(),
         Msg::DiffListTitle { workspace: false } => "files this session changed".into(),
         Msg::DiffListTitle { workspace: true } => "uncommitted changes in the working tree (git)".into(),
-        Msg::DiffFilesChanged { count } => format!("{count} files changed  ").into(),
+        Msg::DiffFilesChanged { count } => match count {
+            1 => "1 file changed  ".into(),
+            n => format!("{n} files changed  ").into(),
+        },
         Msg::ViewPickerTitle => "pick a file to read · type to search".into(),
         Msg::ViewPickerEmpty => "no files here to read yet".into(),
 
@@ -273,7 +276,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TeamHeader { count, background } => {
             format!("{} · ↓ to pick one to view", team_en(count, background)).into()
         }
-        Msg::TeamHeaderAllIdle { count } => format!("team · {count} members idle · ↓ to pick one to view").into(),
+        Msg::TeamHeaderAllIdle { count } => match count {
+            1 => "team · 1 member idle · ↓ to pick one to view".into(),
+            n => format!("team · {n} members idle · ↓ to pick one to view").into(),
+        },
         Msg::MemberReportedBack { name } => format!("{name} reported back").into(),
         Msg::MemberTurnCancelled { name } => format!("{name} was cancelled").into(),
         Msg::MemberTurnEndedEarly { name, why } => format!("{name}'s turn ended early ({why})").into(),
@@ -356,9 +362,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("earlier model context was compacted (through #{through}); retained opening messages are historical, not new instructions. The original history is still available above.")
                 .into()
         }
-        Msg::TranscriptShortened { count } => {
-            format!("{count} tool outputs were shortened for the model; what is shown here is still the original").into()
-        }
+        Msg::TranscriptShortened { count } => match count {
+            1 => format!("1 tool output was shortened for the model; what is shown here is still the original").into(),
+            n => format!("{n} tool outputs were shortened for the model; what is shown here is still the original").into(),
+        },
         Msg::TranscriptWebSources => "Web sources".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("request failed: {reason} — retrying in {seconds}s ({attempt}/{max})").into()
@@ -419,7 +426,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Could not connect to Ollama at {endpoint}. Check `ollama serve` on the target machine, its address, port and network access, then press Ctrl+F to retry.")
         }.into(),
-        Msg::OllamaModelsFound { count } => format!("Ollama is running · {count} models · Enter to continue · Ctrl+F to refresh").into(),
+        Msg::OllamaModelsFound { count } => match count {
+            1 => "Ollama is running · 1 model · Enter to continue · Ctrl+F to refresh".into(),
+            n => format!("Ollama is running · {n} models · Enter to continue · Ctrl+F to refresh").into(),
+        },
         Msg::DiscoverUnreachable => "could not reach the endpoint".into(),
         Msg::ProviderDiscoverFailed { why } => {
             format!("Could not fetch the model list: {why}. Type the model id by hand.").into()
@@ -642,7 +652,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CopyUsage => "usage: /copy copies the whole reply · /copy code [N|all] copies a code block".into(),
         Msg::CopiedReply { lines, chars } => format!("copied the whole reply ({lines} lines, {chars} chars)").into(),
         Msg::CopiedBlock { n, lines, chars } => format!("copied code block {n} ({lines} lines, {chars} chars)").into(),
-        Msg::CopiedBlocks { count, lines, chars } => format!("copied all {count} code blocks ({lines} lines, {chars} chars)").into(),
+        Msg::CopiedBlocks { count, lines, chars } => match count {
+            1 => format!("copied all 1 code block ({lines} lines, {chars} chars)").into(),
+            n => format!("copied all {n} code blocks ({lines} lines, {chars} chars)").into(),
+        },
         Msg::SaveNothingYet => "there is nothing in this conversation to save yet".into(),
         Msg::SavedTo { path } => format!("saved to {path}").into(),
         Msg::SaveWouldOverwrite { path } => format!("{path} already exists and is not a .md — pick another name, or remove it first").into(),
@@ -676,7 +689,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CancelledTurn => "the turn was stopped".into(),
         Msg::CancelledTurnAndMembers { members } => format!("the turn was stopped, and so were {members} members' ").into(),
         Msg::NoCompaction => "this agent has no compaction policy".into(),
-        Msg::ContextCounts { turn, messages, facts } => format!("{turn} turns · {messages} messages the model can see · {facts} facts").into(),
+        Msg::ContextCounts { turn, messages, facts } => match (turn, messages, facts) {
+            (1, 1, 1) => "1 turn · 1 message the model can see · 1 fact".into(),
+            (1, 1, n) => format!("1 turn · 1 message the model can see · {n} facts").into(),
+            (1, n, 1) => format!("1 turn · {n} messages the model can see · 1 fact").into(),
+            (1, n, m) => format!("1 turn · {n} messages the model can see · {m} facts").into(),
+            (t, 1, 1) => format!("{t} turns · 1 message the model can see · 1 fact").into(),
+            (t, 1, n) => format!("{t} turns · 1 message the model can see · {n} facts").into(),
+            (t, n, 1) => format!("{t} turns · {n} messages the model can see · 1 fact").into(),
+            (t, n, m) => format!("{t} turns · {n} messages the model can see · {m} facts").into(),
+        },
         Msg::NothingSaidYet => "nothing has been said yet".into(),
         Msg::NoRoster => "this screen has no agent roster: the launcher provided no `tui-team-roster`".into(),
         Msg::AgentsLead => "main · this session itself".into(),
@@ -685,8 +707,14 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AgentsNoneYet => "there is no other agent under this session yet".into(),
         Msg::AgentsPickerHint => "read which one · enter switches to it".into(),
         Msg::SessionNeedsNewerVersion { id } => format!("a newer version is needed to open it · {id}").into(),
-        Msg::SessionTurnsWhenWhere { turns, when, dir } => format!("{turns} turns · {when} · {dir}").into(),
-        Msg::SessionTurnsWhen { turns, when } => format!("{turns} turns · {when}").into(),
+        Msg::SessionTurnsWhenWhere { turns, when, dir } => match turns {
+            1 => format!("1 turn · {when} · {dir}").into(),
+            n => format!("{n} turns · {when} · {dir}").into(),
+        },
+        Msg::SessionTurnsWhen { turns, when } => match turns {
+            1 => format!("1 turn · {when}").into(),
+            n => format!("{n} turns · {when}").into(),
+        },
         Msg::ResumeNoOthers => "No other session was listed for this project.".into(),
         Msg::ResumeAllProjects => "All projects".into(),
         Msg::ResumeThisProject => "This project".into(),
@@ -1290,7 +1318,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TurnCached { pct } => format!("{pct}% cached").into(),
         Msg::SessionCached { pct } => format!("cache {pct}%").into(),
         Msg::StatusTokens { input, output } => format!("{input} in / {output} out").into(),
-        Msg::StatusTurns { turns } => format!("{turns} turns").into(),
+        Msg::StatusTurns { turns } => match turns {
+            1 => "1 turn".into(),
+            n => format!("{n} turns").into(),
+        },
         Msg::StopProviderError => "Model service error · this model request failed".into(),
         Msg::StopContextFull => "Not enough context space · this request was not completed".into(),
         Msg::ContextFull => "The conversation no longer fits the model's context window.".into(),
