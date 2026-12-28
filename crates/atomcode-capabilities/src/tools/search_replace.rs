@@ -747,11 +747,14 @@ async fn sr_scan(
         let Ok(bytes) = world.read_bytes(&path).await else {
             continue; // unreadable
         };
+        // Asked first: an archive of plain text files is valid UTF-8 and still no text, and
+        // a word of another length in it makes the rest unreadable.
+        if looks_binary(&bytes) {
+            continue;
+        }
         let Some(decoded) = super::encoding::decode_for_edit(&path, &bytes) else {
             // Said, or a rename looks complete that is not.
-            if !looks_binary(&bytes) {
-                skipped.unknown_encoding.push(path);
-            }
+            skipped.unknown_encoding.push(path);
             continue;
         };
         let (content, encoding) = (decoded.text, decoded.encoding);
@@ -867,6 +870,9 @@ pub(super) fn found_in(path: &Path, re: Option<&regex::Regex>, search: &str) -> 
     let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
         return false;
     };
+    if looks_binary(&bytes) {
+        return false;
+    }
     let Some(decoded) = super::encoding::decode_for_edit(path, &bytes) else {
         return false;
     };
@@ -1929,6 +1935,8 @@ mod tests {
         std::fs::write(d.path().join("new.c"), "foo(); // 计数\n").unwrap();
         std::fs::write(d.path().join("latin.unknown"), b"foo caf\xe9 \xff\n").unwrap();
         std::fs::write(d.path().join("binary.bin"), b"foo\0\xff\n").unwrap();
+        // An archive of text files: nothing in it that is not UTF-8.
+        std::fs::write(d.path().join("texts.tar"), b"a.c\0\0\0foo(\n").unwrap();
         let r = SearchReplaceTool::default()
             .execute(r#"{"search":"foo(","replace":"求和("}"#, &ctx(d.path()))
             .await;
@@ -1945,6 +1953,10 @@ mod tests {
         assert_eq!(
             std::fs::read(d.path().join("new.c")).unwrap(),
             "求和(); // 计数\n".as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("texts.tar")).unwrap(),
+            b"a.c\0\0\0foo(\n"
         );
         assert!(
             r.content.contains("neither UTF-8 nor GBK text: 1 files"),

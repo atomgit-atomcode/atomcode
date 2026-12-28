@@ -201,8 +201,9 @@ fn bounded_listing(head: String, lines: &[String], what: &str, rest: &str) -> St
 /// re-request them.
 fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[RangeArg]) -> String {
     // Keep content under a cap that reserves room for the trailing "budget reached" line,
-    // so the whole result (content + summary) stays within MAX_READ_OUTPUT_BYTES.
-    const SUMMARY_RESERVE: usize = 160;
+    // and the one that names a cut window, so the whole result (content + summary) stays
+    // within MAX_READ_OUTPUT_BYTES.
+    const SUMMARY_RESERVE: usize = 320;
     let content_cap = MAX_READ_OUTPUT_BYTES.saturating_sub(SUMMARY_RESERVE);
 
     let lines: Vec<&str> = text.lines().collect();
@@ -221,29 +222,38 @@ fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[Range
         }
         let limit = r.limit.unwrap_or(DEFAULT_READ_LIMIT).max(1);
         let end_idx = start_idx.saturating_add(limit).min(total);
-        let header = format!("\n[Lines {start}-{end_idx}]\n");
+        let header = |last: usize| format!("\n[Lines {start}-{last}]\n");
+        let room = content_cap.saturating_sub(out.len() + header(end_idx).len());
 
         // Build the window body first; commit header + body together only if at least one
         // line fits, so the budget never leaves a bare header with no content behind (and a
         // content-less window is never counted as "shown").
         let mut body = String::new();
+        let mut last = start_idx;
         for (i, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
             let rendered = render_line(i + 1, line);
-            if out.len() + header.len() + body.len() + rendered.len() > content_cap {
+            if body.len() + rendered.len() > room {
                 budget_hit = true;
                 break;
             }
             body.push_str(&rendered);
+            last = i + 1;
         }
         if body.is_empty() {
             // Not even the first line fit → report overflow instead of an empty section.
             budget_hit = true;
             break;
         }
-        out.push_str(&header);
+        out.push_str(&header(last));
         out.push_str(&body);
         shown += 1;
         if budget_hit {
+            out.push_str(&format!(
+                "\n[Cut at the output limit: lines {}-{end_idx} of this range are not shown. \
+                 Continue with offset={}.]\n",
+                last + 1,
+                last + 1
+            ));
             break;
         }
     }
@@ -1673,6 +1683,21 @@ mod tests {
             out.len()
         );
         assert!(out.contains("Output budget reached"), "{out}");
+
+        // One window alone, longer than the budget: it does not claim lines it left out.
+        let range = RangeArg {
+            offset: Some(1),
+            limit: Some(1500),
+        };
+        let out = render_multi_range("big.txt", &text, total, &[range]);
+        assert!(out.len() <= MAX_READ_OUTPUT_BYTES);
+        assert!(!out.contains("[Lines 1-1500]"));
+        let last = out.lines().filter(|line| line.contains("xxx")).count();
+        assert!(out.contains(&format!("[Lines 1-{last}]")), "{last}");
+        assert!(
+            out.contains(&format!("Continue with offset={}.", last + 1)),
+            "{last}"
+        );
     }
 
     #[tokio::test]

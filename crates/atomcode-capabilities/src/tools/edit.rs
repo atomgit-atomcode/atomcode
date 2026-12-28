@@ -665,45 +665,101 @@ fn leading_ws_chars(s: &str) -> usize {
     s.chars().take_while(|c| c.is_whitespace()).count()
 }
 
-/// Re-anchor `new_lines` to the file's REAL indentation at `original_line`: the first
-/// non-empty new line is the anchor, and each line's SIGNED indent offset from it is
-/// re-applied on top of the matched file line's actual leading whitespace (tabs
-/// preserved, multi-byte whitespace counted by CHARACTER). Shared by both fuzzy tiers
-/// ([`try_fuzzy_replace`] and [`try_block_anchor_replace`]).
-fn reanchored_replacement(new_lines: &[&str], original_line: &str) -> Vec<String> {
-    // Anchor indent = the first non-empty line of new_string. Using the first non-empty
-    // line (NOT the min indent) avoids the indent-drift an outdented closing `}` causes.
-    let new_base_indent = new_lines
+/// The whitespace a line begins with.
+fn indent_of(line: &str) -> &str {
+    line.split_at(line.len() - line.trim_start().len()).0
+}
+
+/// Write `new_lines` with the FILE's indentation. `old_lines` is the block as the model
+/// gave it and `file_lines` the lines it matched, one for one: together they say what the
+/// file has where the model wrote a given indentation, for every depth in the block. A
+/// depth that is not in it is measured from the nearest one that is, in the file's own
+/// characters where the two differ (four spaces for each tab). Shared by all tolerant
+/// tiers ([`try_normalized_replace`] and [`try_block_anchor_replace`]).
+///
+/// The first line alone used to be the measure, and its tabs were counted against the
+/// model's spaces: a line two levels in the file and one level out in the model's text
+/// lost all of its indentation, whether the edit was about it or not.
+fn reanchored_replacement(
+    new_lines: &[&str],
+    old_lines: &[&str],
+    file_lines: &[&str],
+) -> Vec<String> {
+    struct Depth<'a> {
+        at: usize,
+        text: &'a str,
+        /// Characters of indentation in the model's text.
+        width: usize,
+        /// The indentation in the file.
+        indent: &'a str,
+    }
+    let depths: Vec<Depth> = old_lines
         .iter()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| leading_ws_chars(l))
-        .unwrap_or(0);
-    let file_indent = leading_ws_chars(original_line);
-    let file_indent_str: String = original_line.chars().take(file_indent).collect();
+        .zip(file_lines)
+        .enumerate()
+        .filter(|(_, (old, file))| !old.trim().is_empty() && !file.trim().is_empty())
+        .map(|(at, (old, file))| Depth {
+            at,
+            text: old.trim(),
+            width: leading_ws_chars(old),
+            indent: indent_of(file),
+        })
+        .collect();
+    let Some(first) = depths.first() else {
+        return new_lines.iter().map(|line| line.to_string()).collect();
+    };
+    // `from` of the model's characters stand for `to` times `with` in the file.
+    let only = |indent: &str| {
+        let first = indent.chars().next()?;
+        indent.chars().all(|c| c == first).then_some(first)
+    };
+    let scale = depths.iter().find_map(|depth| {
+        let (model, with) = (only(indent_of(old_lines[depth.at]))?, only(depth.indent)?);
+        (model != with).then(|| (depth.width, depth.indent.chars().count(), with))
+    });
+    // A new text that starts at a depth the old one does not have was written with another
+    // margin: its first line belongs where the old one's was.
+    let base = new_lines
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .map_or(first.width, |line| leading_ws_chars(line));
+    let margin = if depths.iter().any(|depth| depth.width == base) {
+        0
+    } else {
+        first.width as isize - base as isize
+    };
+    let indent_for = |at: usize, line: &str| -> String {
+        let own = leading_ws_chars(line);
+        let width = own.saturating_add_signed(margin);
+        let near = |depth: &&Depth| (depth.text != line.trim(), depth.at.abs_diff(at));
+        if let Some(same) = depths.iter().filter(|d| d.width == width).min_by_key(near) {
+            return same.indent.to_string();
+        }
+        let shallower = depths.iter().filter(|d| d.width < width);
+        if let Some(outer) = shallower.max_by_key(|d| d.width) {
+            let more = width - outer.width;
+            let added = match scale {
+                Some((from, to, with)) if more * to % from == 0 => {
+                    String::from(with).repeat(more * to / from)
+                }
+                // As the model wrote it.
+                _ if own >= more => line.chars().take(own).skip(own - more).collect(),
+                _ => " ".repeat(more),
+            };
+            return format!("{}{added}", outer.indent);
+        }
+        let inner = depths.iter().min_by_key(|d| d.width).unwrap_or(first);
+        let less = inner.width - width;
+        let less = scale.map_or(less, |(from, to, _)| (less * to).div_ceil(from));
+        let kept = inner.indent.chars().count().saturating_sub(less);
+        inner.indent.chars().take(kept).collect()
+    };
     new_lines
         .iter()
-        .map(|l| {
-            if l.trim().is_empty() {
-                String::new()
-            } else {
-                let line_indent = leading_ws_chars(l);
-                let signed_relative = line_indent as isize - new_base_indent as isize;
-                let total_indent = if signed_relative >= 0 {
-                    // Same/deeper than anchor: keep the file's indent prefix (preserves the
-                    // tab/space mix) and extend with plain spaces.
-                    format!(
-                        "{}{}",
-                        file_indent_str,
-                        " ".repeat(signed_relative as usize)
-                    )
-                } else {
-                    // Outdented from anchor: drop chars from the tail of the file's indent.
-                    let drop = (-signed_relative) as usize;
-                    let keep = file_indent.saturating_sub(drop);
-                    file_indent_str.chars().take(keep).collect()
-                };
-                format!("{}{}", total_indent, l.trim())
-            }
+        .enumerate()
+        .map(|(at, line)| match line.trim() {
+            "" => String::new(),
+            text => format!("{}{text}", indent_for(at, line)),
         })
         .collect()
 }
@@ -712,9 +768,7 @@ fn reanchored_replacement(new_lines: &[&str], original_line: &str) -> Vec<String
 /// `try_fuzzy_replace`). Matches `old_string` against `content` line-by-line with each
 /// line `.trim()`-ed, so a model that reproduced indentation with the wrong whitespace
 /// (spaces vs the file's tabs, or a slightly-off indent) still matches. The replacement
-/// is re-anchored to the file's REAL indentation: the first non-empty line of
-/// `new_string` is the anchor, and each line's signed offset from it is re-applied on
-/// top of the matched file line's actual leading whitespace (tabs preserved).
+/// is re-anchored to the file's REAL indentation (see [`reanchored_replacement`]).
 ///
 /// Returns `None` (caller falls back to the normal "not found" error) when: the old
 /// string is empty, its trimmed content totals < 10 chars (too short to match safely),
@@ -818,11 +872,13 @@ fn try_normalized_replace(
     }
 
     // Re-anchor the replacement to each match's REAL indentation (see `reanchored_replacement`).
+    let old_lines: Vec<&str> = old_string.lines().collect();
     let new_lines: Vec<&str> = new_string.lines().collect();
     let edits: Vec<_> = matches
         .into_iter()
         .map(|block| {
-            let replacement = reanchored_replacement(&new_lines, content_lines[block.start]);
+            let replacement =
+                reanchored_replacement(&new_lines, &old_lines, &content_lines[block.clone()]);
             (block, replacement)
         })
         .collect();
@@ -937,7 +993,8 @@ fn try_block_anchor_replace(
 
     let start = matches[0];
     let new_lines: Vec<&str> = new_string.lines().collect();
-    let mut replacement = reanchored_replacement(&new_lines, content_lines[start]);
+    let mut replacement =
+        reanchored_replacement(&new_lines, &old_lines, &content_lines[start..start + n]);
     // The line that differs may be one the edit is not about: the file moved on (the
     // person changed it) and the model repeats the old text on both sides. Writing
     // that back would undo the change without a word, so the file's line stays.
@@ -1990,9 +2047,7 @@ mod tests {
             // Moved under a condition: the file's line, at the new place.
             (
                 "    retries = 3\n    if slow:\n        timeout = 30\n    verbose = False",
-                Some(
-                    "def f():\n\tretries = 3\n\tif slow:\n\t    timeout = 60\n\tverbose = False\n",
-                ),
+                Some("def f():\n\tretries = 3\n\tif slow:\n\t\ttimeout = 60\n\tverbose = False\n"),
             ),
             // The edit is about that very line.
             (
@@ -2103,6 +2158,73 @@ mod tests {
             "fn f() {\n\tlet a = 1;\ndone();\n}\n",
             "the kept line stays tab-indented; the outdented line drops to column 0"
         );
+    }
+
+    /// Every line keeps the depth it has in the file, also the ones the edit does not
+    /// change: measured from the first line alone, a tab-indented block copied with spaces
+    /// came back with lines at column 0 or with spaces among the tabs.
+    #[tokio::test]
+    async fn a_block_of_several_depths_keeps_each_of_them() {
+        let d = tempfile::tempdir().unwrap();
+        for (file, old, new, expected) in [
+            (
+                "def f(a):\n\tif a:\n\t\tx = 1\n\treturn x\n",
+                "        x = 1\n    return x",
+                "        x = 2\n    return x",
+                "def f(a):\n\tif a:\n\t\tx = 2\n\treturn x\n",
+            ),
+            (
+                "build:\n\tcargo build\n",
+                "build:\n    cargo build",
+                "build:\n    cargo build --release\n    cargo doc",
+                "build:\n\tcargo build --release\n\tcargo doc\n",
+            ),
+            // A blank line first says nothing about the depth; the file has blanks at the
+            // end of a line that the model left out.
+            (
+                "class A:\n\n    def one(self):  \n        return 1\n",
+                "\n    def one(self):\n        return 1",
+                "\n    def one(self):\n        return 2",
+                "class A:\n\n    def one(self):\n        return 2\n",
+            ),
+            // The first line goes away, the one left is less deep.
+            (
+                "\tif a {\n\t\tfoo_bar();\n\t}\n",
+                "        foo_bar();\n    }",
+                "    }",
+                "\tif a {\n\t}\n",
+            ),
+            // Deeper than anything in the block: in the file's tabs.
+            (
+                "func f() {\n\tfirst()\n\tsecond()\n}\n",
+                "    first()\n    second()",
+                "    if ok {\n        first()\n    }\n    second()",
+                "func f() {\n\tif ok {\n\t\tfirst()\n\t}\n\tsecond()\n}\n",
+            ),
+            // The other way round: tabs in the model's text, spaces in the file.
+            (
+                "fn f() {\n    first();\n    second();\n}\n",
+                "\tfirst();\n\tsecond();",
+                "\tif ok {\n\t\tfirst();\n\t}\n\tsecond();",
+                "fn f() {\n    if ok {\n        first();\n    }\n    second();\n}\n",
+            ),
+            // Written without the margin the old text has.
+            (
+                "fn f() {\n    first(1);  \n    second();\n}\n",
+                "    first(1);\n    second();",
+                "first(2);\nif ok {\n    second();\n}",
+                "fn f() {\n    first(2);\n    if ok {\n        second();\n    }\n}\n",
+            ),
+        ] {
+            std::fs::write(d.path().join("f"), file).unwrap();
+            let args = json!({"file_path": "f", "old_string": old, "new_string": new});
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            let written = std::fs::read_to_string(d.path().join("f")).unwrap();
+            assert_eq!(written, expected, "{old:?}");
+        }
     }
 
     // Guard: two windows share the same first/last anchors → ambiguous → refuse.

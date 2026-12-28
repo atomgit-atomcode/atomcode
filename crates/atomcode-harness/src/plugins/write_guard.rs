@@ -65,25 +65,32 @@ fn target(arguments: &str, working_dir: &Path) -> Option<PathBuf> {
 
 /// Whether this conversation has successfully read, edited or written `path`.
 fn touched(events: &[crate::session::LoggedEvent], path: &Path, working_dir: &Path) -> bool {
-    let failed: std::collections::HashSet<&str> = events
-        .iter()
-        .filter_map(|logged| match &logged.event {
+    // Calls on it whose result is still to come. A result belongs to the latest call of
+    // its id: Ollama numbers the calls of every answer from 0 again, and one that failed
+    // once made every later call of that number count as failed.
+    let mut open = std::collections::HashSet::new();
+    for logged in events {
+        match &logged.event {
+            SessionEvent::ToolStarted { call, .. } => {
+                if TOUCHES.contains(&call.name.as_str())
+                    && target(&call.arguments, working_dir).as_deref() == Some(path)
+                {
+                    open.insert(call.id.as_str());
+                } else {
+                    open.remove(call.id.as_str());
+                }
+            }
             SessionEvent::ToolResultLogged {
-                call_id,
-                is_error: true,
-                ..
-            } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    events.iter().any(|logged| match &logged.event {
-        SessionEvent::ToolStarted { call, .. } => {
-            TOUCHES.contains(&call.name.as_str())
-                && !failed.contains(call.id.as_str())
-                && target(&call.arguments, working_dir).as_deref() == Some(path)
+                call_id, is_error, ..
+            } => {
+                if open.remove(call_id.as_str()) && !is_error {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        _ => false,
-    })
+    }
+    !open.is_empty()
 }
 
 /// Whether a file is there with something in it to lose. A directory is not written over
@@ -156,8 +163,44 @@ impl Plugin for WriteGuardPlugin {
 
 #[cfg(test)]
 mod tests {
-    use super::normalized;
+    use super::{normalized, touched};
+    use crate::session::{SessionEvent, SessionLog};
     use std::path::Path;
+
+    /// `ollama_call_0` is the first call of every answer. That one of them failed says
+    /// nothing of the next.
+    #[test]
+    fn a_call_id_used_again_is_another_call() {
+        let log = SessionLog::new("s");
+        let call = |name: &str, file: &str, is_error| {
+            log.append(SessionEvent::ToolStarted {
+                turn: 1,
+                round: 1,
+                call: atomcode_kernel::tool::ToolCall {
+                    id: "ollama_call_0".into(),
+                    name: name.into(),
+                    arguments: serde_json::json!({ "file_path": file }).to_string(),
+                },
+            });
+            log.append(SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: "ollama_call_0".into(),
+                content: String::new(),
+                is_error,
+                images: Vec::new(),
+            });
+        };
+        let known =
+            || log.read_events(|events| touched(events, Path::new("/w/notes.md"), Path::new("/w")));
+        call("write_file", "notes.md", true);
+        call("read_file", "other.md", false);
+        assert!(!known());
+        call("read_file", "notes.md", false);
+        assert!(known());
+        call("edit_file", "notes.md", true);
+        assert!(known());
+    }
 
     #[test]
     fn dot_segments_name_one_file() {
