@@ -242,6 +242,22 @@ impl PermissionRule {
         })
     }
 
+    /// `mcp__server` and `mcp__server__*` are every tool of that server.
+    fn covers_mcp(&self, tool: &str) -> bool {
+        let named = self.raw.split('(').next().unwrap_or_default().trim();
+        let Some(server) = named.strip_prefix("mcp__") else {
+            return false;
+        };
+        if named.contains('*') {
+            wildcard_match(named, tool)
+        } else {
+            !server.contains("__")
+                && tool
+                    .strip_prefix(named)
+                    .is_some_and(|rest| rest.starts_with("__"))
+        }
+    }
+
     fn matches_by(
         &self,
         tool: &str,
@@ -251,12 +267,16 @@ impl PermissionRule {
         if self.exact_command.is_some() {
             return false;
         }
-        if self.tool != "*" && self.tool != canonical_tool(tool) {
+        if self.tool != "*" && self.tool != canonical_tool(tool) && !self.covers_mcp(tool) {
             return false;
         }
         let Some(pattern) = &self.pattern else {
             return true; // bare `Tool` — any arguments
         };
+        // So is `(*)`, also for an MCP tool, whose arguments name nothing to match.
+        if pattern == "*" && tool.starts_with("mcp__") {
+            return true;
+        }
         // CC spells a bash prefix rule `npm run test:*`; the `:` is its separator, not a
         // literal character of the command. Accept both spellings.
         let pattern = match pattern.strip_suffix(":*") {
@@ -1767,6 +1787,39 @@ mod tests {
                 "{}",
                 &cwd()
             ),
+            RuleDecision::NoMatch
+        );
+    }
+
+    #[test]
+    fn a_rule_can_name_every_tool_of_an_mcp_server() {
+        let decide = |rules: &PermissionRules, tool: &str| {
+            let guard = crate::tools::sensitive_path::test_guard();
+            rules.decide(&guard, tool, "{}", &cwd())
+        };
+        for all in ["mcp__git_hub", "mcp__git_hub__*", "mcp__git_hub__*(*)"] {
+            let denied = rules(&[], &[all]);
+            assert_eq!(
+                decide(&denied, "mcp__git_hub__push"),
+                RuleDecision::Deny,
+                "{all}"
+            );
+            for other in ["mcp__git_hub2__push", "mcp__docs__read", "bash"] {
+                assert_eq!(
+                    decide(&denied, other),
+                    RuleDecision::NoMatch,
+                    "{all}: {other}"
+                );
+            }
+        }
+        assert!(rules(&[], &["mcp__git_hub"]).denies_tool("mcp__git_hub__push"));
+        let read_only = rules(&["mcp__git_hub__get_*"], &[]);
+        assert_eq!(
+            decide(&read_only, "mcp__git_hub__get_issue"),
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            decide(&read_only, "mcp__git_hub__push"),
             RuleDecision::NoMatch
         );
     }

@@ -706,6 +706,11 @@ fn servers_in(
     let mut configs = Vec::new();
 
     for (name, entry) in raw.mcp_servers {
+        // What "always allow" used to leave for a server defined somewhere else. No
+        // server is behind it, and it must not cost the ones that are there.
+        if entry.command.is_none() && entry.url.is_none() && !entry.auto_approve.is_empty() {
+            continue;
+        }
         let mut config = server_entry_to_config(&name, entry)?;
         config.source = source;
         configs.push(config);
@@ -1184,7 +1189,8 @@ fn expand_tilde(s: &str) -> String {
 
 /// Persist a per-tool auto-approve grant: append `tool` to the `autoApprove`
 /// array of `server` in whichever config file defines it (project `.mcp.json`
-/// first, else user `mcp.json`). Creates the user file if neither defines it.
+/// first, else user `mcp.json`). An error when neither defines it: a server a driver
+/// supplied has no entry to keep the answer in.
 /// Idempotent; preserves existing JSON content.
 pub fn add_auto_approved_tool(
     project_dir: &Path,
@@ -1268,8 +1274,8 @@ fn with_auto_approved_tool(
         .ok_or_else(|| anyhow::anyhow!("{key} is not an object"))?;
 
     let entry = servers
-        .entry(server.to_string())
-        .or_insert_with(|| serde_json::json!({}));
+        .get_mut(server)
+        .ok_or_else(|| anyhow::anyhow!("MCP server '{server}' is not defined in {origin}"))?;
     let entry_obj = entry
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("server '{server}' entry is not an object"))?;
@@ -1375,6 +1381,38 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    /// A server the editor supplied is in no file. Writing one down without a command
+    /// made the whole config unreadable, and every other server with it.
+    #[test]
+    fn allowing_a_tool_of_a_server_in_no_file_leaves_the_config_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("tree");
+        std::fs::create_dir_all(&user).unwrap();
+        let config = r#"{"mcpServers":{"srv":{"command":"x"}}}"#;
+        std::fs::write(user.join("mcp.json"), config).unwrap();
+        assert!(add_auto_approved_tool(dir.path(), &user, "from-editor", "query").is_err());
+        assert_eq!(
+            std::fs::read_to_string(user.join("mcp.json")).unwrap(),
+            config
+        );
+
+        std::fs::write(
+            user.join("mcp.json"),
+            r#"{"mcpServers":{"srv":{"command":"x"},"from-editor":{"autoApprove":["query"]}}}"#,
+        )
+        .unwrap();
+        let names: Vec<_> = load_mcp_config(dir.path(), &user)
+            .unwrap()
+            .into_iter()
+            .map(|server| server.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["srv"],
+            "one left by an earlier version is passed over"
         );
     }
 
@@ -1910,15 +1948,16 @@ mod text_tests {
                     "github"
                 ))
             );
-            assert_eq!(
-                add_auto_approved_tool_to_text(start, "srv", "query").unwrap(),
-                file_result(start, |p| {
-                    let user = p.parent().unwrap();
-                    let project = tempfile::tempdir().unwrap();
-                    add_auto_approved_tool(project.path(), user, "srv", "query")
-                })
-            );
         }
+        assert_eq!(
+            add_auto_approved_tool_to_text(Some(START), "srv", "query").unwrap(),
+            file_result(Some(START), |p| {
+                let user = p.parent().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                add_auto_approved_tool(project.path(), user, "srv", "query")
+            })
+        );
+        assert!(add_auto_approved_tool_to_text(None, "srv", "query").is_err());
         for disabled in [true, false] {
             assert_eq!(
                 set_mcp_server_disabled_in_text(START, "srv", disabled).unwrap(),

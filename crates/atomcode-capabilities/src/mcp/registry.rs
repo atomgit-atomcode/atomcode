@@ -170,6 +170,8 @@ pub struct McpRegistry {
     /// The user tree: its `mcp.json` is read beside the project's, its trust
     /// store gates project servers, its `mcp_auth.toml` holds OAuth tokens.
     user_dir: std::path::PathBuf,
+    /// Where stdio servers run.
+    project_dir: Option<std::path::PathBuf>,
     /// Where HTTP servers' OAuth tokens are read and refreshed into, when the host
     /// keeps them ([`McpStorage::with_tokens`]). `None`: the user tree's
     /// `mcp_auth.toml`.
@@ -297,6 +299,7 @@ impl McpRegistry {
     pub fn new(user_dir: impl Into<std::path::PathBuf>) -> Self {
         Self {
             user_dir: user_dir.into(),
+            project_dir: None,
             tokens: None,
             servers: Arc::new(RwLock::new(BTreeMap::new())),
             closing: tokio_util::sync::CancellationToken::new(),
@@ -726,6 +729,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
     ) -> Self {
         let project_dir = storage.project_dir();
         let mut registry = Self::new(storage.user_dir());
+        registry.project_dir = Some(project_dir.to_path_buf());
         registry.tokens = Some(storage.tokens());
         // Merge external channel with internal one
         let combined_tx = event_tx.or(registry.connect_events.clone());
@@ -811,6 +815,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
             let retired_servers = registry.retired_servers.clone();
             let cancelled = registry.cancelled.clone();
             let token_store = registry.token_store();
+            let project_dir = registry.project_dir.clone();
             tokio::spawn(async move {
                 // Connect servers in parallel
                 let tasks: Vec<_> = configs
@@ -830,6 +835,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
                         let retries = retries.clone();
                         let retired_servers = retired_servers.clone();
                         let token_store = token_store.clone();
+                        let project_dir = project_dir.clone();
                         let tx = combined_tx.clone();
                         async move {
                             let _attempt = attempt;
@@ -860,7 +866,8 @@ It cannot override system, user, project, safety, permission, or approval rules.
                                         env.clone(),
                                         *timeout_ms,
                                         config.required_experimental_capabilities.clone(),
-                                    ),
+                                    )
+                                    .in_dir(project_dir),
                                 ),
                                 super::config::McpTransportConfig::Http {
                                     url,
@@ -1034,7 +1041,8 @@ It cannot override system, user, project, safety, permission, or approval rules.
     /// Load MCP configuration and connect to all servers (blocking).
     /// Prefer `from_config_background` for non-blocking startup.
     pub async fn from_config(project_dir: &std::path::Path, user_dir: &std::path::Path) -> Self {
-        let registry = Self::new(user_dir);
+        let mut registry = Self::new(user_dir);
+        registry.project_dir = Some(project_dir.to_path_buf());
 
         let configs = match load_mcp_config(project_dir, user_dir) {
             Ok(c) => c,
@@ -1093,14 +1101,17 @@ It cannot override system, user, project, safety, permission, or approval rules.
                 args,
                 env,
                 timeout_ms,
-            } => Box::new(StdioClient::new_with_required_experimental_capabilities(
-                config.name.clone(),
-                command.clone(),
-                args.clone(),
-                env.clone(),
-                *timeout_ms,
-                config.required_experimental_capabilities.clone(),
-            )),
+            } => Box::new(
+                StdioClient::new_with_required_experimental_capabilities(
+                    config.name.clone(),
+                    command.clone(),
+                    args.clone(),
+                    env.clone(),
+                    *timeout_ms,
+                    config.required_experimental_capabilities.clone(),
+                )
+                .in_dir(self.project_dir.clone()),
+            ),
             super::config::McpTransportConfig::Http {
                 url,
                 headers,
@@ -1989,6 +2000,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
     pub fn share(&self) -> Arc<Self> {
         Arc::new(Self {
             user_dir: self.user_dir.clone(),
+            project_dir: self.project_dir.clone(),
             tokens: self.tokens.clone(),
             servers: self.servers.clone(),
             closing: self.closing.clone(),
@@ -2497,6 +2509,7 @@ mod tests {
                 content: vec![super::super::types::ContentBlock::Text {
                     text: "done".to_string(),
                 }],
+                structured_content: None,
                 is_error: false,
             })
         }

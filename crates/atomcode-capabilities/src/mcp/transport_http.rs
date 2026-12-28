@@ -181,10 +181,22 @@ impl HttpClient {
     ) -> Self {
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
 
-        let client = crate::proxy::apply_async_proxy_policy(reqwest::Client::builder())
-            .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut builder =
+            crate::proxy::apply_async_proxy_policy(reqwest::Client::builder()).timeout(timeout);
+        // A key in a header of the person's own is for the server they named. Only the
+        // standard ones are dropped on the way to another host.
+        if !headers.is_empty() {
+            builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let origin = |url: &reqwest::Url| url.origin();
+                let from = attempt.previous().first().map(origin);
+                if from == Some(origin(attempt.url())) && attempt.previous().len() < 10 {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }));
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             server_name,

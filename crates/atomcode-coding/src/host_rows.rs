@@ -1802,11 +1802,13 @@ async fn publish_mcp(
         .unwrap_or_else(|e| e.into_inner());
     match publish {
         Publish::Add => {}
-        Publish::All => {
-            for name in names.drain(..) {
-                toolbox.unregister(&name);
+        Publish::All => names.retain(|name| {
+            let offered = adapters.iter().any(|tool| tool.name() == name);
+            if !offered {
+                toolbox.unregister(name);
             }
-        }
+            offered
+        }),
         Publish::Server(server) => {
             let own = registry.tool_aliases_for_server(server);
             names.retain(|name| {
@@ -1822,8 +1824,7 @@ async fn publish_mcp(
         let name = adapter.name().to_string();
         // A call waiting for approval is refused once its tool object is replaced,
         // so a tool the server did not change keeps the one it has.
-        if matches!(publish, Publish::Server(_))
-            && names.contains(&name)
+        if names.contains(&name)
             && toolbox
                 .get(&name)
                 .is_some_and(|offered| same_tool(offered.as_ref(), adapter.as_ref()))
@@ -4298,6 +4299,11 @@ mod tests {
             *shared.tool_names.read().unwrap(),
             ["mcp__t__changed", "mcp__t__kept", "mcp__t__new"]
         );
+        // Nor does the listing once every server is up.
+        let all = vec![info("kept", false), info("new", false)];
+        super::publish_mcp(&toolbox, &registry, all, &shared, super::Publish::All).await;
+        assert!(Arc::ptr_eq(&kept, &toolbox.get("mcp__t__kept").unwrap()));
+        assert!(toolbox.get("mcp__t__changed").is_none());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -108,6 +108,8 @@ pub struct StdioClient {
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
+    /// The project it serves; `None` is wherever this process runs.
+    working_dir: Option<std::path::PathBuf>,
     timeout_ms: u64,
     status: Arc<Mutex<ServerStatus>>,
     next_id: Arc<AtomicU64>,
@@ -199,6 +201,13 @@ impl StdioClient {
         client
     }
 
+    /// Run the server in `dir`, when there is such a directory. One daemon serves many
+    /// projects from a directory that is none of them.
+    pub fn in_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.working_dir = dir.filter(|dir| dir.is_dir());
+        self
+    }
+
     /// Create a new stdio client.
     pub fn new(
         server_name: String,
@@ -213,6 +222,7 @@ impl StdioClient {
             command,
             args,
             env,
+            working_dir: None,
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
             status: Arc::new(Mutex::new(ServerStatus::Disconnected)),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -254,6 +264,9 @@ impl StdioClient {
 
         for (key, value) in &self.env {
             cmd.env(key, value);
+        }
+        if let Some(dir) = &self.working_dir {
+            cmd.current_dir(dir);
         }
 
         // Runtime packages that need a fixed path (`ZIG_LIB_DIR` for zig) are
@@ -626,6 +639,7 @@ impl StdioClient {
             command: self.command.clone(),
             args: self.args.clone(),
             env: self.env.clone(),
+            working_dir: self.working_dir.clone(),
             timeout_ms: self.timeout_ms,
             status: self.status.clone(),
             next_id: self.next_id.clone(),
@@ -943,7 +957,11 @@ impl StdioClient {
                 return Err(protocol_error("MCP stdio message exceeds 10 MiB"));
             }
             let body = wire_body.trim_start();
-            let frame: Value = if body.starts_with('{') || body.starts_with('[') {
+            // `[info] ready` is a server's log line; only an array is a frame.
+            let array = body.starts_with('[').then(|| serde_json::from_str(body));
+            let frame: Value = if let Some(Ok(array)) = array {
+                array
+            } else if body.starts_with('{') {
                 serde_json::from_str(body).map_err(protocol_error)?
             } else if strip_prefix_ci(body, "content-length:").is_some() {
                 read_content_length_message(reader, line).await?

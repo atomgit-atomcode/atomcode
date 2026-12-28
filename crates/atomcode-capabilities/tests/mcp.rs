@@ -798,6 +798,27 @@ async fn stdio_correlates_replies_past_notifications_and_stale_ids() {
     }
 }
 
+/// It is started in the project it serves, and what it logs as `[info] …` is a log line.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stdio_server_runs_in_the_project_and_may_log_in_brackets() {
+    let (project, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let run = format!(
+        "echo '[info] starting'; : > started-here; exec '{}'",
+        env!("CARGO_BIN_EXE_mcp-test-server")
+    );
+    let config =
+        serde_json::json!({"mcpServers": {"wrapped": {"command": "sh", "args": ["-c", run]}}});
+    std::fs::write(user.path().join("mcp.json"), config.to_string()).unwrap();
+    let registry = McpRegistry::from_config(project.path(), user.path()).await;
+    let result = registry
+        .call_tool("wrapped", "echo", serde_json::json!({"message":"hi"}))
+        .await
+        .unwrap();
+    assert_eq!(result_text(result), "echo:hi");
+    assert!(project.path().join("started-here").exists());
+}
+
 // Real subprocess I/O must progress before the operation deadline.
 #[tokio::test]
 async fn malformed_stdio_result_is_not_replayed_or_received_by_the_next_call() {
@@ -1976,6 +1997,30 @@ fn http_config(
         },
         ..test_server_config("web")
     }
+}
+
+/// A key the person put in a header of their own goes to the server they named only.
+#[tokio::test]
+async fn a_server_with_headers_of_its_own_is_not_followed_to_another_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reached = Arc::new(AtomicUsize::new(0));
+    let hits = reached.clone();
+    let elsewhere = raw_http_server(move |_, _, request| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        initialize_reply(&request["id"], "")
+    })
+    .await;
+    let location = format!("Location: {elsewhere}\r\n");
+    let named =
+        raw_http_server(move |_, _, _| http_reply("307 Temporary Redirect", &location, "")).await;
+    let mut config = http_config(named, None);
+    let McpTransportConfig::Http { headers, .. } = &mut config.config else {
+        unreachable!()
+    };
+    headers.insert("X-Api-Key".into(), "k".into());
+    let registry = McpRegistry::new(NO_TREE);
+    assert!(registry.add_server(config).await.is_err());
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

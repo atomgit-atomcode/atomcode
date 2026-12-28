@@ -79,10 +79,22 @@ pub(super) fn into_tool_result(result: CallToolResult) -> ToolResult {
                     Err(reason) => failure = Some(reason),
                 }
             }
-            // Resource URLs are not fetched. This adapter supports inline
-            // image blocks; other content retains its previous behavior.
-            _ => {}
+            ContentBlock::Image { .. } => {}
+            // Resource URLs are not fetched; what came with the result is shown.
+            ContentBlock::Resource { resource } => text.push(match resource.text {
+                Some(body) if resource.uri.is_empty() => body,
+                Some(body) => format!("[resource {}]\n{body}", resource.uri),
+                None => format!("[resource {}: not text, not shown]", resource.uri),
+            }),
+            ContentBlock::ResourceLink { uri, name } => {
+                text.push(format!("[resource link {name} {uri}]").replace("  ", " "))
+            }
+            ContentBlock::Audio {} => text.push("[audio: not shown]".into()),
+            ContentBlock::Unknown => text.push("[content of an unknown kind: not shown]".into()),
         }
+    }
+    if text.is_empty() && images.is_empty() && failure.is_none() {
+        text.extend(result.structured_content.map(|data| data.to_string()));
     }
     let is_error = result.is_error || failure.is_some();
     if let Some(reason) = failure {
@@ -246,8 +258,36 @@ mod tests {
     fn output(content: Vec<ContentBlock>) -> ToolResult {
         into_tool_result(CallToolResult {
             content,
+            structured_content: None,
             is_error: false,
         })
+    }
+    #[test]
+    fn content_other_than_text_and_images_does_not_lose_the_result() {
+        let read = |result: serde_json::Value| {
+            into_tool_result(serde_json::from_value(result).unwrap()).content
+        };
+        let content = read(serde_json::json!({"content": [
+            {"type": "text", "text": "found 2"},
+            {"type": "resource_link", "uri": "file:///a.md", "name": "a.md"},
+            {"type": "resource", "resource": {"uri": "repo://b.md", "text": "# B"}},
+            {"type": "audio", "data": "UklGRg==", "mimeType": "audio/wav"},
+            {"type": "hologram", "data": {"x": 1}},
+        ]}));
+        for part in ["found 2", "file:///a.md", "repo://b.md]\n# B", "[audio"] {
+            assert!(content.contains(part), "{part}: {content}");
+        }
+        assert_eq!(
+            read(serde_json::json!({"structuredContent": {"total": 3}})),
+            r#"{"total":3}"#
+        );
+        assert_eq!(
+            read(serde_json::json!({
+                "content": [{"type": "text", "text": "three"}],
+                "structuredContent": {"total": 3}
+            })),
+            "three"
+        );
     }
     #[test]
     fn text_results_keep_their_existing_contents() {
@@ -314,6 +354,7 @@ mod tests {
                 },
                 picture("image/png", PNG),
             ],
+            structured_content: None,
             is_error: true,
         });
         assert!(result.is_error);
