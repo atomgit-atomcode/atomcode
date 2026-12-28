@@ -1049,23 +1049,11 @@ impl WorkspaceCheckpoint {
             self.validate_tree_closure_locked(before)?;
             self.validate_tree_closure_locked(after)?;
             let recovery_tree = self.capture_locked()?;
-            let files = self.changed_files_locked(before, after)?;
-            let conflicts = self.conflicts_locked(after, &recovery_tree, &files)?;
-            if !conflicts.is_empty() {
-                return Err(WorkspaceCheckpointError::Conflicts(conflicts));
-            }
-            if let Err(error) = self.restore_files_locked(before, &files) {
-                if let Err(compensation) = self.restore_files_locked(&recovery_tree, &files) {
-                    return Err(WorkspaceCheckpointError::Compensation {
-                        operation: error.to_string(),
-                        compensation: compensation.to_string(),
-                    });
-                }
-                return Err(error);
-            }
+            let files = self.files_to_restore_locked(before, after, &recovery_tree)?;
+            let restored_files = self.restore_or_put_back_locked(before, &recovery_tree, &files)?;
             Ok(WorkspaceRestoreReceipt {
                 recovery_tree,
-                restored_files: files,
+                restored_files,
             })
         })
     }
@@ -1096,11 +1084,7 @@ impl WorkspaceCheckpoint {
                 ["update-ref", "--stdin"],
                 format!("update refs/atomcode/recovery/current {recovery_tree}\n").as_bytes(),
             )?;
-            let files = self.changed_files_locked(before, after)?;
-            let conflicts = self.conflicts_locked(after, &recovery_tree, &files)?;
-            if !conflicts.is_empty() {
-                return Err(WorkspaceCheckpointError::Conflicts(conflicts));
-            }
+            let files = self.files_to_restore_locked(before, after, &recovery_tree)?;
             Ok(WorkspaceRestorePlan {
                 target_tree: before.to_string(),
                 recovery_tree,
@@ -1160,20 +1144,14 @@ impl WorkspaceCheckpoint {
             if !conflicts.is_empty() {
                 return Err(WorkspaceCheckpointError::Conflicts(conflicts));
             }
-            if let Err(error) = self.restore_files_locked(&plan.target_tree, &plan.files) {
-                if let Err(compensation) =
-                    self.restore_files_locked(&plan.recovery_tree, &plan.files)
-                {
-                    return Err(WorkspaceCheckpointError::Compensation {
-                        operation: error.to_string(),
-                        compensation: compensation.to_string(),
-                    });
-                }
-                return Err(error);
-            }
+            let restored_files = self.restore_or_put_back_locked(
+                &plan.target_tree,
+                &plan.recovery_tree,
+                &plan.files,
+            )?;
             Ok(WorkspaceRestoreReceipt {
                 recovery_tree: plan.recovery_tree.clone(),
-                restored_files: plan.files.clone(),
+                restored_files,
             })
         })
     }
@@ -1185,7 +1163,10 @@ impl WorkspaceCheckpoint {
         files: &[String],
     ) -> Result<(), WorkspaceCheckpointError> {
         let _guard = self.guard();
-        self.with_process_lock(|| self.restore_files_locked(recovery_tree, files))
+        self.with_process_lock(|| {
+            self.restore_files_locked(recovery_tree, files, false)
+                .map(drop)
+        })
     }
 
     /// Inspect roots without changing references, used when reopening a ledger.
@@ -1455,6 +1436,7 @@ impl WorkspaceCheckpoint {
                     source,
                 })?;
         }
+        self.follow_line_endings()?;
         self.write_alternates()?;
         let marker = self.git_dir.join("atomcode-rewind-version");
         if !marker.exists() {
@@ -1464,6 +1446,54 @@ impl WorkspaceCheckpoint {
             })?;
         }
         Ok(())
+    }
+
+    /// Convert line endings the way the person's repository does. The index this store
+    /// starts from names what that repository converted: read without conversion, a file
+    /// with CRLF differed from it in every line once it was edited, and was given back
+    /// with LF.
+    fn follow_line_endings(&self) -> Result<(), WorkspaceCheckpointError> {
+        let output = git_command()
+            .arg("-C")
+            .arg(&self.worktree)
+            .args(["config", "--get-regexp", r"^core\.(autocrlf|eol)$"])
+            .output()
+            .map_err(|source| WorkspaceCheckpointError::Io {
+                path: self.worktree.clone(),
+                source,
+            })?;
+        let (mut autocrlf, mut eol) = ("false".to_owned(), "native".to_owned());
+        // The last one counts, as in Git; without a value it means "true".
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, "true"));
+            let kept = value.chars().all(|c| c.is_ascii_alphanumeric());
+            match key {
+                "core.autocrlf" if kept => autocrlf = value.to_owned(),
+                "core.eol" if kept => eol = value.to_owned(),
+                _ => {}
+            }
+        }
+        let path = self.git_dir.join("config");
+        let io = |source| WorkspaceCheckpointError::Io {
+            path: path.clone(),
+            source,
+        };
+        let config = fs::read_to_string(&path).map_err(io)?;
+        let set = |key: &str| {
+            config
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix(key)?.trim().strip_prefix('='))
+                .next_back()
+                .map(str::trim)
+        };
+        if set("autocrlf") == Some(&autocrlf) && set("eol").unwrap_or("native") == eol {
+            return Ok(());
+        }
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| write!(file, "\n[core]\n\tautocrlf = {autocrlf}\n\teol = {eol}\n"))
+            .map_err(io)
     }
 
     /// Where the person's repository keeps `name` (`objects`, `index`). In a linked
@@ -1552,6 +1582,13 @@ impl WorkspaceCheckpoint {
         }
         if query(&["config", "--bool", "core.sparseCheckout"])
             .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "true")
+        {
+            return Ok(());
+        }
+        // A filter of the repository's own (git-crypt) does not run in this store: what
+        // the index names is encrypted, and would be written over the file like that.
+        if query(&["config", "--local", "--get-regexp", r"^filter\."])
+            .is_some_and(|output| !output.stdout.is_empty())
         {
             return Ok(());
         }
@@ -1851,23 +1888,90 @@ impl WorkspaceCheckpoint {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args = vec![
-            "diff".to_string(),
-            "--name-only".to_string(),
-            "-z".to_string(),
-            expected_after.to_string(),
-            current.to_string(),
-            "--".to_string(),
-        ];
-        args.extend(files.iter().cloned());
-        let output = self.run_owned(args)?;
-        let current: BTreeSet<_> = output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|raw| !raw.is_empty())
-            .map(|raw| String::from_utf8_lossy(raw).to_string())
+        // Compared here rather than named to Git: thousands of paths do not fit on a
+        // command line.
+        let files: BTreeSet<_> = files.iter().collect();
+        let mut changed = self.changed_files_locked(expected_after, current)?;
+        changed.retain(|path| files.contains(path));
+        Ok(changed)
+    }
+
+    /// The files that differ between the two trees, less those a turn only hid: a file
+    /// that a new ignore rule covers is missing from `after` and still on disk, where the
+    /// person goes on using it.
+    fn files_to_restore_locked(
+        &self,
+        before: &str,
+        after: &str,
+        current: &str,
+    ) -> Result<Vec<String>, WorkspaceCheckpointError> {
+        let mut files = self.changed_files_locked(before, after)?;
+        let mut conflicts = self.conflicts_locked(after, current, &files)?;
+        let wanted = self.tree_files_locked(before)?;
+        let captured = self.tree_files_locked(current)?;
+        let unseen: Vec<String> = files
+            .iter()
+            .filter(|file| wanted.contains(*file) && !captured.contains(*file))
+            .filter(|file| self.has_file(file))
+            .cloned()
             .collect();
-        Ok(current.into_iter().collect())
+        if unseen.is_empty() {
+            return conflicts
+                .is_empty()
+                .then_some(files)
+                .ok_or(WorkspaceCheckpointError::Conflicts(conflicts));
+        }
+        // A disk that ignores case has a file renamed from `Foo` to `foo` under both names.
+        let captured: BTreeSet<_> = captured.iter().map(|file| file.to_lowercase()).collect();
+        let ignored = self.ignored_files(&unseen)?;
+        // Not ignored and still not captured (it grew too large): nobody can say whether
+        // it was edited since, and it could not be put back either.
+        conflicts.extend(
+            unseen
+                .into_iter()
+                .filter(|file| !ignored.contains(file) && !captured.contains(&file.to_lowercase())),
+        );
+        if !conflicts.is_empty() {
+            return Err(WorkspaceCheckpointError::Conflicts(conflicts));
+        }
+        files.retain(|file| !ignored.contains(file));
+        Ok(files)
+    }
+
+    fn tree_files_locked(&self, tree: &str) -> Result<BTreeSet<String>, WorkspaceCheckpointError> {
+        validate_object_id(tree)?;
+        let output = self.run(["ls-tree", "-r", "--name-only", "-z", tree])?;
+        nul_paths(&output.stdout)
+    }
+
+    /// Whether a file is there under its own name, and not one that a link leads to.
+    fn has_file(&self, file: &str) -> bool {
+        let behind_link = Path::new(file).ancestors().skip(1).any(|parent| {
+            !parent.as_os_str().is_empty() && self.worktree.join(parent).is_symlink()
+        });
+        !behind_link
+            && fs::symlink_metadata(self.worktree.join(file)).is_ok_and(|found| !found.is_dir())
+    }
+
+    /// Which of `files` the repository's ignore rules cover as they are on disk now.
+    fn ignored_files(
+        &self,
+        files: &[String],
+    ) -> Result<BTreeSet<String>, WorkspaceCheckpointError> {
+        if files.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut command = git_command();
+        command
+            .arg("-C")
+            .arg(&self.worktree)
+            .args(["check-ignore", "--no-index", "-z", "--stdin"]);
+        let output = self.feed(command, &nul_input(files))?;
+        // 1: none of them is.
+        if output.status.code() == Some(1) {
+            return Ok(BTreeSet::new());
+        }
+        nul_paths(&checked(output, "check ignored files")?.stdout)
     }
 
     /// Validate all descendant trees and blob availability before any file write.
@@ -1926,35 +2030,118 @@ impl WorkspaceCheckpoint {
         Ok(())
     }
 
+    /// Restore `files` to `tree`, or all of them to `current` when that fails. Returns
+    /// the files that were restored.
+    fn restore_or_put_back_locked(
+        &self,
+        tree: &str,
+        current: &str,
+        files: &[String],
+    ) -> Result<Vec<String>, WorkspaceCheckpointError> {
+        match self.restore_files_locked(tree, files, true) {
+            Ok(kept) => Ok(files
+                .iter()
+                .filter(|file| !kept.contains(*file))
+                .cloned()
+                .collect()),
+            Err(error) => match self.restore_files_locked(current, files, false) {
+                Ok(_) => Err(error),
+                Err(compensation) => Err(WorkspaceCheckpointError::Compensation {
+                    operation: error.to_string(),
+                    compensation: compensation.to_string(),
+                }),
+            },
+        }
+    }
+
+    /// Put `files` back as `tree` has them, and remove those it does not have.
+    ///
+    /// `keep_unseen`: leave and return a file that a capture under the restored ignore
+    /// rules passes over. That `tree` does not have it says nothing of whether it was
+    /// there: a turn that takes `data/` out of `.gitignore` seems to have created all
+    /// that is in it, and removing that is not undoing the turn.
     fn restore_files_locked(
         &self,
         tree: &str,
         files: &[String],
-    ) -> Result<(), WorkspaceCheckpointError> {
+        keep_unseen: bool,
+    ) -> Result<BTreeSet<String>, WorkspaceCheckpointError> {
         self.validate_tree_closure_locked(tree)?;
         for file in files {
             validate_relative_path(file)?;
-            let present = self
-                .run_owned([
-                    "ls-tree".into(),
-                    "--name-only".into(),
-                    tree.into(),
-                    "--".into(),
-                    file.clone(),
-                ])?
-                .stdout;
-            if present.is_empty() {
+        }
+        let wanted = self.tree_files_locked(tree)?;
+        let (rules, others): (Vec<_>, Vec<_>) = files
+            .iter()
+            .cloned()
+            .partition(|file| file.rsplit('/').next() == Some(".gitignore"));
+        let mut kept = BTreeSet::new();
+        // The rules first, since the others are judged by them.
+        for (files, keep_unseen) in [(rules, false), (others, keep_unseen)] {
+            let (write, mut remove): (Vec<_>, Vec<_>) =
+                files.into_iter().partition(|file| wanted.contains(file));
+            // What is behind a link, or a folder by now, is not the file that was meant.
+            remove.retain(|file| self.has_file(file));
+            if keep_unseen {
+                kept = self.ignored_files(&remove)?;
+                kept.extend(remove.iter().filter(|file| is_excluded_dir(file)).cloned());
+                remove.retain(|file| !kept.contains(file));
+            }
+            // Removed before anything is written: a folder may have to make way for a file
+            // or a link of its name.
+            for file in remove {
                 let path = self.worktree.join(file);
                 match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(source) => {
+                    Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
                         return Err(WorkspaceCheckpointError::Io { path, source });
                     }
+                    _ => {}
                 }
-            } else {
-                self.run_owned(["checkout".into(), tree.into(), "--".into(), file.clone()])?;
             }
+            self.checkout_locked(tree, &write)?;
+        }
+        Ok(kept)
+    }
+
+    fn checkout_locked(
+        &self,
+        tree: &str,
+        files: &[String],
+    ) -> Result<(), WorkspaceCheckpointError> {
+        // Windows allows 32,767 characters on a command line.
+        const MAX_PATH_BYTES: usize = 16 * 1024;
+        let mut rest = files;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fits = rest.iter().take_while(|file| {
+                bytes += file.len() + 1;
+                bytes <= MAX_PATH_BYTES
+            });
+            let (now, later) = rest.split_at(fits.count().max(1));
+            for file in now {
+                let path = self.worktree.join(file);
+                if fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
+                    // Git would clear the folder, and with it what no capture has.
+                    remove_empty_folders(&path)
+                        .map_err(|source| WorkspaceCheckpointError::Io { path, source })?;
+                }
+            }
+            let mut command = git_command();
+            command
+                // `[id].tsx` is a name here, and not a pattern that `i.tsx` matches too.
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .arg("--git-dir")
+                .arg(&self.git_dir)
+                .arg("--work-tree")
+                .arg(&self.worktree)
+                .args(["checkout", tree, "--"])
+                .args(now)
+                .current_dir(&self.worktree);
+            checked(
+                self.git_output(command, None, None)?,
+                "restore workspace files",
+            )?;
+            rest = later;
         }
         Ok(())
     }
@@ -1987,13 +2174,22 @@ impl WorkspaceCheckpoint {
         args: [&str; N],
         input: &[u8],
     ) -> Result<Output, WorkspaceCheckpointError> {
-        let mut child = git_command()
+        let mut command = git_command();
+        command
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.worktree)
             .args(args)
-            .current_dir(&self.worktree)
+            .current_dir(&self.worktree);
+        checked(
+            self.feed(command, input)?,
+            "workspace checkpoint git command",
+        )
+    }
+
+    fn feed(&self, mut command: Command, input: &[u8]) -> Result<Output, WorkspaceCheckpointError> {
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2030,11 +2226,12 @@ impl WorkspaceCheckpoint {
                 source,
             })?;
             // Preserve Git's actual error instead of replacing it with BrokenPipe.
-            let output = checked(output, "workspace checkpoint git command")?;
-            written.map_err(|source| WorkspaceCheckpointError::Io {
-                path: self.worktree.clone(),
-                source,
-            })?;
+            if output.status.success() {
+                written.map_err(|source| WorkspaceCheckpointError::Io {
+                    path: self.worktree.clone(),
+                    source,
+                })?;
+            }
             Ok(output)
         })
     }
@@ -2270,6 +2467,17 @@ fn git_alternate_path(p: &Path) -> String {
         raw.into_owned()
     };
     stripped.replace('\\', "/")
+}
+
+/// Remove `dir` when there is nothing but empty folders in it.
+fn remove_empty_folders(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_folders(&entry.path())?;
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 fn is_excluded_dir(rel: &str) -> bool {
@@ -2709,6 +2917,173 @@ mod tests {
             fs::read_to_string(worktree.path().join("new.txt")).unwrap(),
             "new\n"
         );
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).unwrap_or_else(|error| format!("{name}: {error}"))
+    }
+
+    /// Which files a capture sees follows the ignore rules, and a turn can change those.
+    /// Neither a file that came into sight that way nor one that went out of it is the
+    /// turn's.
+    #[test]
+    fn a_restore_leaves_files_alone_that_a_changed_ignore_rule_showed_or_hid() {
+        let (worktree, _store, checkpoint) = fixture();
+        let dir = worktree.path();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::write(dir.join(".gitignore"), "data/\n").unwrap();
+        fs::write(dir.join("data/mine.txt"), "mine\n").unwrap();
+        fs::write(dir.join("dist/mine.js"), "mine\n").unwrap();
+        fs::write(dir.join("notes.db"), "one\n").unwrap();
+        let before = checkpoint.capture().unwrap().unwrap();
+        fs::write(dir.join(".gitignore"), "*.db\n").unwrap();
+        fs::write(dir.join("new.txt"), "the turn's\n").unwrap();
+        git(dir, &["add", "dist/mine.js"]);
+        let after = checkpoint.capture().unwrap().unwrap();
+        fs::write(dir.join("notes.db"), "one\ntwo\n").unwrap();
+
+        let receipt = checkpoint.restore(&before, &after).unwrap();
+        assert_eq!(receipt.restored_files, [".gitignore", "new.txt"]);
+        assert_eq!(read(dir, ".gitignore"), "data/\n");
+        assert!(!dir.join("new.txt").exists());
+        assert_eq!(read(dir, "data/mine.txt"), "mine\n");
+        assert_eq!(read(dir, "dist/mine.js"), "mine\n");
+        assert_eq!(read(dir, "notes.db"), "one\ntwo\n");
+
+        checkpoint
+            .compensate(&receipt.recovery_tree, &receipt.restored_files)
+            .unwrap();
+        assert_eq!(read(dir, ".gitignore"), "*.db\n");
+        assert_eq!(read(dir, "new.txt"), "the turn's\n");
+        assert_eq!(read(dir, "notes.db"), "one\ntwo\n");
+    }
+
+    /// No capture has a file that grew past the limit, so nothing could bring it back.
+    #[test]
+    fn a_restore_refuses_a_file_that_is_too_large_to_capture_by_now() {
+        let (worktree, _store, checkpoint) = fixture();
+        let path = worktree.path().join("table.csv");
+        fs::write(&path, "one\n").unwrap();
+        let before = checkpoint.capture().unwrap().unwrap();
+        let large = "x".repeat(MAX_SNAPSHOT_FILE_BYTES as usize + 1);
+        fs::write(&path, &large).unwrap();
+        let after = checkpoint.capture().unwrap().unwrap();
+        let error = checkpoint.restore(&before, &after).unwrap_err();
+        assert!(
+            matches!(&error, WorkspaceCheckpointError::Conflicts(files) if files == &["table.csv"]),
+            "{error}"
+        );
+        assert!(read(worktree.path(), "table.csv") == large);
+        // Out of the way, it is restored like any other.
+        fs::remove_file(&path).unwrap();
+        checkpoint.restore(&before, &after).unwrap();
+        assert_eq!(read(worktree.path(), "table.csv"), "one\n");
+    }
+
+    #[test]
+    fn a_restore_tells_a_name_with_brackets_from_a_pattern_and_takes_many_files() {
+        let (worktree, _store, checkpoint) = fixture();
+        let dir = worktree.path();
+        fs::create_dir_all(dir.join("pages")).unwrap();
+        let name = |n: usize| format!("pages/{n:03}-{}.txt", "long".repeat(12));
+        for n in 0..400 {
+            fs::write(dir.join(name(n)), "one\n").unwrap();
+        }
+        fs::write(dir.join("pages/[id].tsx"), "one\n").unwrap();
+        fs::write(dir.join("pages/i.tsx"), "one\n").unwrap();
+        let before = checkpoint.capture().unwrap().unwrap();
+        for n in 0..400 {
+            fs::write(dir.join(name(n)), "two\n").unwrap();
+        }
+        fs::write(dir.join("pages/[id].tsx"), "two\n").unwrap();
+        let after = checkpoint.capture().unwrap().unwrap();
+        fs::write(dir.join("pages/i.tsx"), "mine\n").unwrap();
+        let receipt = checkpoint.restore(&before, &after).unwrap();
+        assert_eq!(receipt.restored_files.len(), 401);
+        assert!((0..400).all(|n| read(dir, &name(n)) == "one\n"));
+        assert_eq!(read(dir, "pages/[id].tsx"), "one\n");
+        assert_eq!(read(dir, "pages/i.tsx"), "mine\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_swaps_folders_back_for_files_and_links_without_reaching_through_them() {
+        let (worktree, _store, checkpoint) = fixture();
+        let dir = worktree.path();
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::write(dir.join("shared/f.txt"), "shared\n").unwrap();
+        std::os::unix::fs::symlink("shared", dir.join("link")).unwrap();
+        fs::write(dir.join("tool"), "a file\n").unwrap();
+        let before = checkpoint.capture().unwrap().unwrap();
+        fs::remove_file(dir.join("link")).unwrap();
+        fs::create_dir(dir.join("link")).unwrap();
+        fs::write(dir.join("link/f.txt"), "copied\n").unwrap();
+        fs::remove_file(dir.join("tool")).unwrap();
+        fs::create_dir_all(dir.join("tool/empty")).unwrap();
+        fs::write(dir.join("tool/main"), "a folder\n").unwrap();
+        let after = checkpoint.capture().unwrap().unwrap();
+
+        let receipt = checkpoint.restore(&before, &after).unwrap();
+        assert!(dir.join("link").is_symlink());
+        assert_eq!(read(dir, "shared/f.txt"), "shared\n");
+        assert_eq!(read(dir, "tool"), "a file\n");
+        checkpoint
+            .compensate(&receipt.recovery_tree, &receipt.restored_files)
+            .unwrap();
+        assert!(!dir.join("link").is_symlink());
+        assert_eq!(read(dir, "link/f.txt"), "copied\n");
+        assert_eq!(read(dir, "shared/f.txt"), "shared\n");
+        assert_eq!(read(dir, "tool/main"), "a folder\n");
+    }
+
+    /// Git for Windows converts line endings by default.
+    #[test]
+    fn a_repository_that_converts_line_endings_gets_them_back() {
+        let (worktree, store, _) = fixture();
+        let dir = worktree.path();
+        git(dir, &["config", "core.autocrlf", "true"]);
+        fs::remove_file(dir.join("tracked.txt")).unwrap();
+        git(dir, &["checkout", "--", "tracked.txt"]);
+        assert_eq!(read(dir, "tracked.txt"), "one\r\n");
+        // Also when the store was made before the repository was set to that.
+        for name in ["new", "old"] {
+            let open = || WorkspaceCheckpoint::with_store(dir, store.path().join(name)).unwrap();
+            if name == "old" {
+                git(dir, &["config", "core.autocrlf", "false"]);
+                open();
+                git(dir, &["config", "core.autocrlf", "true"]);
+            }
+            let checkpoint = open();
+            let before = checkpoint.capture().unwrap().unwrap();
+            fs::write(dir.join("tracked.txt"), "one\r\ntwo\r\n").unwrap();
+            let after = checkpoint.capture().unwrap().unwrap();
+            let changed = checkpoint.diff(&before, &after).unwrap();
+            assert_eq!(
+                (changed[0].additions, changed[0].deletions),
+                (1, 0),
+                "{name}"
+            );
+            checkpoint.restore(&before, &after).unwrap();
+            assert_eq!(read(dir, "tracked.txt"), "one\r\n", "{name}");
+        }
+    }
+
+    /// What such a repository stores is encrypted, and must not end up in the files.
+    #[test]
+    fn a_repository_with_a_filter_of_its_own_gets_the_files_back_as_they_were() {
+        let (worktree, _store, checkpoint) = fixture();
+        let dir = worktree.path();
+        git(dir, &["config", "filter.crypt.clean", "tr a-z n-za-m"]);
+        git(dir, &["config", "filter.crypt.smudge", "tr a-z n-za-m"]);
+        fs::write(dir.join(".gitattributes"), "*.txt filter=crypt\n").unwrap();
+        fs::write(dir.join("secret.txt"), "hello\n").unwrap();
+        git(dir, &["add", "."]);
+        let before = checkpoint.capture().unwrap().unwrap();
+        fs::write(dir.join("secret.txt"), "changed\n").unwrap();
+        let after = checkpoint.capture().unwrap().unwrap();
+        checkpoint.restore(&before, &after).unwrap();
+        assert_eq!(read(dir, "secret.txt"), "hello\n");
     }
 
     #[test]

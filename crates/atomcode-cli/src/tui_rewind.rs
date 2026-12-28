@@ -90,7 +90,12 @@ impl Rewind for RewindPort {
                 points,
                 code_unavailable,
             }) => Ok(RewindView::new(
-                points.into_iter().map(point).collect(),
+                // 面板给的两档都要回到对话里的那一回合,已经撤掉的回合没有可回的地方。
+                points
+                    .into_iter()
+                    .filter(|point| !point.undone)
+                    .map(point)
+                    .collect(),
                 code_unavailable.map(why_not),
             )),
             Ok(other) => Err(tr(SMsg::HostSaidSomethingElse {

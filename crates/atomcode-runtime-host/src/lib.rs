@@ -2689,6 +2689,7 @@ impl HostControl for RuntimeControl {
                                 })
                                 .collect(),
                             code: point.before_tree.is_some(),
+                            undone: catalog.undone.contains(&point.turn_id),
                         })
                         .collect(),
                     code_unavailable: catalog.code_unavailable.map(|why| {

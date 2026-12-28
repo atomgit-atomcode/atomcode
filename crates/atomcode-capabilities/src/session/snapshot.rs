@@ -553,14 +553,9 @@ impl SnapshotHook {
         let before_tree = point.before_tree.as_deref().ok_or_else(|| {
             WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
         })?;
-        let expected_current = rewind
-            .points
-            .last()
-            .and_then(|latest| latest.after_tree.as_deref())
-            .or(point.after_tree.as_deref())
-            .ok_or_else(|| {
-                WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
-            })?;
+        let expected_current = latest_tree(&rewind.points).ok_or_else(|| {
+            WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+        })?;
         checkpoint.restore(before_tree, expected_current)
     }
 
@@ -622,15 +617,9 @@ impl SnapshotHook {
             let before_tree = point.before_tree.as_deref().ok_or_else(|| {
                 WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
             })?;
-            let expected_current = previous
-                .last()
-                .and_then(|latest| latest.after_tree.as_deref())
-                .or(point.after_tree.as_deref())
-                .ok_or_else(|| {
-                    WorkspaceCheckpointError::Unsupported(
-                        "rewind point has no code snapshot".into(),
-                    )
-                })?;
+            let expected_current = latest_tree(&previous).ok_or_else(|| {
+                WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+            })?;
             Some(checkpoint.prepare_restore(before_tree, expected_current)?)
         } else {
             None
@@ -1033,6 +1022,15 @@ impl SnapshotHook {
         self.record_persistence_error(&error);
         CompactionCheckpointError::new(error.to_string())
     }
+}
+
+/// The newest state of the files on record. A turn that was stopped, or whose capture was
+/// skipped, has none; the files the turns before it changed are still to be restored.
+fn latest_tree(points: &[RewindPoint]) -> Option<&str> {
+    points
+        .iter()
+        .rev()
+        .find_map(|point| point.after_tree.as_deref())
 }
 
 fn reindex_compacted_sidecars(
@@ -2529,6 +2527,93 @@ mod tests {
         }
     }
 
+    fn setup_worktree(name: &str) -> (tempfile::TempDir, Arc<WorkspaceCheckpoint>) {
+        let worktree = tempfile::tempdir().unwrap();
+        git(worktree.path(), &["init", "--quiet"]);
+        std::fs::write(worktree.path().join("f.txt"), "before\n").unwrap();
+        git(worktree.path(), &["add", "f.txt"]);
+        git(
+            worktree.path(),
+            &[
+                "-c",
+                "user.name=AtomCode",
+                "-c",
+                "user.email=atomcode@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "initial",
+            ],
+        );
+        let cp = Arc::new(
+            WorkspaceCheckpoint::for_session(worktree.path(), name, &test_dirs()).unwrap(),
+        );
+        (worktree, cp)
+    }
+
+    fn hook_with_points(
+        name: &str,
+        manager: &Arc<SessionManager>,
+        worktree: &std::path::Path,
+        cp: Arc<WorkspaceCheckpoint>,
+        points: &[RewindPoint],
+    ) -> SnapshotHook {
+        manager
+            .save_rewind_ledger(
+                name,
+                &RewindLedger {
+                    version: LEDGER_VERSION,
+                    points: points.to_vec(),
+                },
+            )
+            .unwrap();
+        let lease = manager.acquire_lease(name).unwrap();
+        let hook = SnapshotHook::new(
+            manager.clone(),
+            name,
+            worktree.to_string_lossy().as_ref(),
+            &test_dirs(),
+        );
+        {
+            let mut rewind = hook.rewind.lock().unwrap_or_else(|e| e.into_inner());
+            rewind.checkpoint = Some(cp);
+            // Looked up in the hook's own store, which is not the one just put in.
+            rewind.missing_workspaces.clear();
+        }
+        hook.with_lease(lease)
+    }
+
+    /// A stopped turn has no workspace on record, but those before it do.
+    #[test]
+    fn a_rewind_past_a_stopped_turn_restores_every_turn_before_it() {
+        let (worktree, cp) = setup_worktree("past-a-stopped-turn");
+        let write = |name: &str, text: &str| {
+            std::fs::write(worktree.path().join(name), text).unwrap();
+            cp.capture().unwrap()
+        };
+        let start = cp.capture().unwrap();
+        let first = write("f.txt", "first turn\n");
+        let second = write("second.txt", "second turn\n");
+        let point = |turn, before: &Option<String>, after: &Option<String>| RewindPoint {
+            before_tree: before.clone(),
+            after_tree: after.clone(),
+            ..rewind_point(turn, turn as usize)
+        };
+        let points = [
+            point(1, &start, &first),
+            point(2, &first, &second),
+            point(3, &None, &None),
+        ];
+        let store = tempfile::tempdir().unwrap();
+        let manager = Arc::new(SessionManager::with_root(store.path()));
+        let hook = hook_with_points("stopped", &manager, worktree.path(), cp.clone(), &points);
+        let receipt = hook.begin_rewind(&points[0], true, None).unwrap();
+        hook.commit_rewind(receipt).unwrap();
+        let text = std::fs::read_to_string(worktree.path().join("f.txt")).unwrap();
+        assert_eq!(text, "before\n");
+        assert!(!worktree.path().join("second.txt").exists());
+    }
+
     /// Assert that the recovery ref (`refs/atomcode/recovery/current`) is pinned
     /// by `prepare_restore` and released on every normal transaction-end path
     /// (`commit_rewind`, `compensate_rewind`).
@@ -2546,30 +2631,6 @@ mod tests {
     #[test]
     fn recovery_ref_is_released_after_commit_and_compensate_rewind() {
         // ── helpers ──────────────────────────────────────────────────────────
-        fn setup_worktree(name: &str) -> (tempfile::TempDir, Arc<WorkspaceCheckpoint>) {
-            let worktree = tempfile::tempdir().unwrap();
-            git(worktree.path(), &["init", "--quiet"]);
-            std::fs::write(worktree.path().join("f.txt"), "before\n").unwrap();
-            git(worktree.path(), &["add", "f.txt"]);
-            git(
-                worktree.path(),
-                &[
-                    "-c",
-                    "user.name=AtomCode",
-                    "-c",
-                    "user.email=atomcode@example.invalid",
-                    "commit",
-                    "--quiet",
-                    "-m",
-                    "initial",
-                ],
-            );
-            let cp = Arc::new(
-                WorkspaceCheckpoint::for_session(worktree.path(), name, &test_dirs()).unwrap(),
-            );
-            (worktree, cp)
-        }
-
         fn ref_exists(git_dir: &std::path::Path, refname: &str) -> bool {
             std::process::Command::new("git")
                 .arg("--git-dir")
@@ -2578,36 +2639,6 @@ mod tests {
                 .output()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(false)
-        }
-
-        fn make_hook(
-            name: &str,
-            manager: &Arc<SessionManager>,
-            worktree: &std::path::Path,
-            cp: Arc<WorkspaceCheckpoint>,
-            points: &[RewindPoint],
-        ) -> SnapshotHook {
-            manager
-                .save_rewind_ledger(
-                    name,
-                    &RewindLedger {
-                        version: LEDGER_VERSION,
-                        points: points.to_vec(),
-                    },
-                )
-                .unwrap();
-            let lease = manager.acquire_lease(name).unwrap();
-            let hook = SnapshotHook::new(
-                manager.clone(),
-                name,
-                worktree.to_string_lossy().as_ref(),
-                &test_dirs(),
-            );
-            hook.rewind
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .checkpoint = Some(cp);
-            hook.with_lease(lease)
         }
 
         // ── Part 1: commit_rewind releases the recovery ref ──────────────────
@@ -2631,7 +2662,7 @@ mod tests {
             };
             let session_store = tempfile::tempdir().unwrap();
             let manager = Arc::new(SessionManager::with_root(session_store.path()));
-            let hook = make_hook(
+            let hook = hook_with_points(
                 "ref-lifecycle-commit",
                 &manager,
                 worktree.path(),
@@ -2674,7 +2705,7 @@ mod tests {
             };
             let session_store = tempfile::tempdir().unwrap();
             let manager = Arc::new(SessionManager::with_root(session_store.path()));
-            let hook = make_hook(
+            let hook = hook_with_points(
                 "ref-lifecycle-compensate",
                 &manager,
                 worktree.path(),

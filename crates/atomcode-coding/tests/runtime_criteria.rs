@@ -1612,6 +1612,32 @@ async fn an_undone_turn_is_not_offered_as_a_rewind_point() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// With the workspace on record its files can still go back, so it stays on the list, as
+/// one the conversation no longer has.
+async fn an_undone_turn_whose_files_can_go_back_is_marked_as_undone() {
+    let env = env();
+    git(env.project.path(), &["init", "-q"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    turn(&mut runtime, "first").await;
+    turn(&mut runtime, "second").await;
+    runtime.handle.undo_to_prompt(None).await.unwrap();
+    let catalog = runtime.handle.rewind_points().await.unwrap();
+    let listed: Vec<_> = catalog
+        .points
+        .iter()
+        .map(|point| {
+            let undone = catalog.undone.contains(&point.turn_id);
+            (point.prompt_preview.as_str(), undone)
+        })
+        .collect();
+    assert_eq!(listed, [("first", false), ("second", true)]);
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A restored snapshot is the conversation the next turn continues.
 async fn a_restored_snapshot_is_what_the_model_sees() {
     let env = env();
@@ -8792,6 +8818,7 @@ mod criteria {
         a_rewound_conversation_is_gone_from_what_the_model_sees,
         a_rewind_point_before_a_compaction_is_still_reachable,
         an_undone_turn_is_not_offered_as_a_rewind_point,
+        an_undone_turn_whose_files_can_go_back_is_marked_as_undone,
         a_restored_snapshot_is_what_the_model_sees,
         plan_mode_refuses_a_write_and_says_so,
         a_request_sent_again_carries_each_reminder_once,

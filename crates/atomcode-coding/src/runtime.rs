@@ -490,6 +490,9 @@ pub struct RewindCatalog {
     pub generation: RuntimeGeneration,
     pub revision: u64,
     pub points: Vec<RewindPoint>,
+    /// The turns among `points` that are no longer in the conversation. Only their files
+    /// can still go back.
+    pub undone: BTreeSet<u64>,
     pub code_unavailable: Option<CodeUnavailable>,
 }
 
@@ -7894,6 +7897,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 generation: RuntimeGeneration(generation),
                                 revision: conversation_revision,
                                 points: Vec::new(),
+                                undone: BTreeSet::new(),
                                 code_unavailable: Some(CodeUnavailable::NoSession),
                             }));
                             continue;
@@ -7902,10 +7906,12 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::ReconfigureFailed(reason)));
                             continue;
                         }
+                        let (points, undone) = reachable_points(runtime, hook.rewind_points());
                         let _ = done.send(Ok(RewindCatalog {
                             generation: RuntimeGeneration(generation),
                             revision: conversation_revision,
-                            points: reachable_points(runtime, hook.rewind_points()),
+                            points,
+                            undone,
                             code_unavailable: hook.code_rewind_unavailable().map(Into::into),
                         }));
                     }
@@ -15722,15 +15728,18 @@ fn session_events(
 ///
 /// A log that cannot be read leaves the ledger as it is — the catalog is a menu,
 /// and the rewind itself checks again.
-fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec<RewindPoint> {
+fn reachable_points(
+    runtime: &RuntimeResources,
+    mut points: Vec<RewindPoint>,
+) -> (Vec<RewindPoint>, BTreeSet<u64>) {
     let Ok(events) = session_events(runtime) else {
-        return points;
+        return (points, BTreeSet::new());
     };
     let gone = atomcode_harness::session::rewound_turns(&events);
-    points
-        .into_iter()
-        .filter(|point| point.before_tree.is_some() || !gone.contains(&point.turn_id))
-        .collect()
+    points.retain(|point| point.before_tree.is_some() || !gone.contains(&point.turn_id));
+    let undone = points.iter().map(|point| point.turn_id);
+    let undone = undone.filter(|turn| gone.contains(turn)).collect();
+    (points, undone)
 }
 
 /// Whether what `origin` injected was put there for one input alone: what was

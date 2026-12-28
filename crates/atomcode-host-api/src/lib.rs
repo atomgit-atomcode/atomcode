@@ -1261,6 +1261,9 @@ pub struct RewindPoint {
     /// Whether the workspace can be put back to before it.
     #[serde(default)]
     pub code: bool,
+    /// The conversation no longer has this turn; only its files can still go back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
 }
 
 /// Why the workspace half of a rewind is not on offer.
@@ -2294,6 +2297,7 @@ mod tests {
                         staged: true,
                     }],
                     code: true,
+                    undone: false,
                 }],
                 code_unavailable: Some(CodeUnavailable::Failed {
                     message: "not a repository".into(),

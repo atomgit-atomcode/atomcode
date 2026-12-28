@@ -473,7 +473,11 @@ async fn undo_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<St
             })
             .await
         {
-            Ok(HostReply::RewindPoints { points, .. }) => points,
+            Ok(HostReply::RewindPoints { mut points, .. }) => {
+                // Counted back through the conversation, which has no undone turns.
+                points.retain(|point| !point.undone);
+                points
+            }
             other => return Some(format!("undo failed: {other:?}")),
         };
         match points.get(nth - 1) {
@@ -773,11 +777,17 @@ mod tests {
             file_totals: None,
             changes: Vec::new(),
             code: false,
+            undone: turn == 11,
         };
         host.replies.lock().unwrap().extend([
             atomcode_host_api::HostReply::RewindPoints {
                 // Newest first, as the host lists them.
-                points: vec![point(9, "第三句"), point(7, "第二句"), point(5, "第一句")],
+                points: vec![
+                    point(11, "撤掉的那句"),
+                    point(9, "第三句"),
+                    point(7, "第二句"),
+                    point(5, "第一句"),
+                ],
                 code_unavailable: None,
             },
             atomcode_host_api::HostReply::Undone {

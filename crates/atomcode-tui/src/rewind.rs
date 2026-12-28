@@ -181,7 +181,9 @@ impl RewindView {
         if !point.code {
             return Some(t(Msg::RewindPanelTurnNoCheckpoint).into_owned());
         }
-        if point.changes.is_empty() && point.file_totals.is_none() {
+        // 工作区是回到这一回合之前,后面那些回合的改动也一起回去。
+        let mut undone = self.points.iter().filter(|p| p.turn >= point.turn);
+        if undone.all(|p| p.changes.is_empty() && p.file_totals.is_none()) {
             return Some(t(Msg::RewindPanelTurnNoFiles).into_owned());
         }
         None
@@ -422,6 +424,23 @@ mod tests {
             ],
             None,
         )
+    }
+
+    /// 一个只问了话的回合,后面的回合改过文件:回到它之前,那些改动也一起回去。
+    #[test]
+    fn a_turn_that_changed_nothing_can_still_take_later_changes_back() {
+        let point = |turn, changes: &[Change]| Point {
+            turn,
+            prompt: "问一句".into(),
+            file_totals: None,
+            changes: changes.to_vec(),
+            code: true,
+        };
+        let edit = [changed("a.rs", 1, 0)];
+        let view = RewindView::new(vec![point(1, &[]), point(2, &edit), point(3, &[])], None);
+        let why: Vec<_> = view.points().iter().map(|p| view.code_why_not(p)).collect();
+        assert_eq!(why[..2], [None, None]);
+        assert!(why[2].is_some());
     }
 
     /// 读回来的样子:回合在上,「当前」在最底下,光标停在「当前」上。

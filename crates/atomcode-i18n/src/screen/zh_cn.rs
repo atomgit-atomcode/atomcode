@@ -296,7 +296,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindCodeNotEnabled => "工作区回退已被 ATOMCODE_CODE_REWIND 关闭，去掉这个环境变量即可开启".into(),
         Msg::RewindCodeNoSession => "这次会话不落盘，工作区回不去".into(),
         Msg::RewindCodeFailed => "代码回退暂不可用，可选择只回退对话。详情见日志。".into(),
-        Msg::RewindPanelTurnNoFiles => "这一回合没改过文件，能回的只有对话".into(),
+        Msg::RewindPanelTurnNoFiles => "从这一回合起没改过文件，能回的只有对话".into(),
         Msg::RewindLegendChoose => "挑一个".into(),
         Msg::RewindLegendContinue => "下一步".into(),
         Msg::RewindLegendGo => "就回这儿".into(),
