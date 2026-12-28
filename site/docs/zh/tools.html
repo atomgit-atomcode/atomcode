@@ -182,7 +182,7 @@
       <p>当工具结果太长时，AtomCode 会在界面中显示稳定的摘要，并把完整内容保存到当前会话。模型可通过 <code>fetch_output</code> 分页读取后续内容，因此“输出已截断”不代表结果丢失；删除会话时对应的完整输出也会一并清理。</p>
 
       <h2 id="禁用特定工具">禁用特定工具</h2>
-      <p>在 TUI 中用 <code>/toolbox</code> 查看当前会话的工具。用 <code>/toolbox off &lt;名称或模式&gt;</code> 关闭匹配项，用 <code>/toolbox on &lt;名称或模式&gt;</code> 恢复。Headless 运行需要关闭整个模型工具目录时使用 <code>--no-tools</code>。</p>
+      <p>在 TUI 中用 <code>/toolbox</code> 查看当前会话的工具。用 <code>/toolbox off &lt;名称或模式&gt;</code> 关闭匹配项，用 <code>/toolbox on &lt;名称或模式&gt;</code> 恢复。Headless 运行需要关闭整个模型工具目录时使用 <code>--no-tools</code>，只保留读取项目的工具时使用 <code>--read-only</code>。</p>
 
       <h2 id="下一步">下一步</h2>
       <ul>

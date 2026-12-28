@@ -437,6 +437,8 @@ included. See [custom system prompts](docs/custom-system-prompts.md) for configu
 and lifecycle behavior.
 
 In headless mode, approval-required `bash` calls are auto-approved and logged to stderr; other approval-required tools are denied.
+Add `--read-only` to let the model read the project without tools that change files, run commands, or
+access the web. MCP, skill, and child-agent tools are left out too. Your own hooks still run.
 
 Then just type what you want:
 

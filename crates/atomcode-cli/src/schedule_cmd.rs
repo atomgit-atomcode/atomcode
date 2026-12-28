@@ -806,7 +806,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         resume_id,
         ProviderBootstrap::Required,
         false,
-        false,
+        crate::ToolAccess::All,
         false,
         false,
         None,

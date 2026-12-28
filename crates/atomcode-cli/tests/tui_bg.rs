@@ -259,6 +259,7 @@ fn start(
                 request_user_input: true,
                 session: SessionMode::Fresh,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,

@@ -1389,3 +1389,44 @@ async fn no_tools_does_not_advertise_a_disk_skill_catalog() {
     assert!(prompt.contains("keep-user-instructions"), "{prompt}");
     mounted.shutdown().await;
 }
+
+/// The list names tools; what makes a name fit to be on it is the tool behind it.
+#[tokio::test]
+async fn a_read_only_catalog_holds_only_tools_that_read() {
+    use atomcode_coding::read_only::READ_ONLY_TOOLS;
+    use atomcode_harness::seams::{SystemPromptSvc, ToolsSvc};
+    use atomcode_kernel::tool::RiskLevel;
+    let project = tempfile::tempdir().unwrap();
+    let dirs =
+        atomcode_capabilities::ProductDirs::new(project.path().join("user"), ".test-product");
+    let mut cfg = CodingAgentConfig::new(
+        "placeholder",
+        "http://localhost",
+        "lumen-alpha",
+        project.path(),
+        dirs,
+    );
+    cfg.architecture_topology = true;
+    let mut opts = PrepareOptions::default().into_read_only();
+    opts.prompt_overrides.append = Some("Answer in French.".into());
+    let app = support::mount(&cfg, opts, Arc::new(CannedProvider)).await;
+    let tools = app.context().service::<ToolsSvc>().unwrap();
+    let mut names = tools.names();
+    names.sort();
+    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|n| n.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected, "a listed tool is missing or misspelled");
+    for name in &names {
+        let tool = tools.get(name).unwrap();
+        // The agent's own list, and a scan of manifests that declares no hint.
+        let known = ["todowrite", "repo_architecture"].contains(&name.as_str());
+        assert!(
+            tool.read_only_hint() || known,
+            "{name} may change something"
+        );
+        assert_eq!(tool.risk("{}"), RiskLevel::Safe, "{name}");
+    }
+    let prompt = app.context().service::<SystemPromptSvc>().unwrap().render();
+    assert!(prompt.contains("Answer in French.\n\nThis is a read-only run."));
+    app.shutdown().await;
+}

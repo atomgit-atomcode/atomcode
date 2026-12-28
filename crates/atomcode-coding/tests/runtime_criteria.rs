@@ -636,6 +636,7 @@ fn start(
             request_user_input: true,
             session,
             tools: true,
+            read_only: false,
             skill_dirs: Some(Vec::new()),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -9189,17 +9190,33 @@ async fn a_live_view_is_available_before_the_running_turn_finishes() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
+    catalog_across_rebuilds(|prepare| prepare.tools = false, &[]).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_read_only_runtime_keeps_its_catalog_across_rebuilds() {
+    catalog_across_rebuilds(
+        |prepare| *prepare = std::mem::take(prepare).into_read_only(),
+        &["grep"],
+    )
+    .await;
+}
+
+/// What the model is offered after every kind of rebuild, when `narrow` says one
+/// thing and a host's layer asks for more.
+async fn catalog_across_rebuilds(narrow: impl FnOnce(&mut PrepareOptions), expected: &[&str]) {
     let env = env();
     let other = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
     let mut setup = start(env.project.path(), &recorder, SessionMode::Disabled);
-    setup.prepare.tools = false;
+    narrow(&mut setup.prepare);
     // Opting out of tools is stronger than a host asking to include a tool.
     setup.prepare.host_plugins = atomcode_coding::host::HostPlugins::new().with_layer(
         atomcode_coding::host::Layer::new()
             .patch(
                 "tools",
-                serde_json::json!({ "include": ["bash"], "exclude": [] }),
+                serde_json::json!({ "include": ["bash", "grep"], "exclude": [] }),
             )
             .unwrap(),
     );
@@ -9241,10 +9258,7 @@ async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
         }
         turn(&mut runtime, stage).await;
         let names = recorder.tools.lock().unwrap().last().cloned().unwrap();
-        assert!(
-            names.is_empty(),
-            "{stage}: no tools requested, but published {names:?}"
-        );
+        assert_eq!(names, expected, "{stage}");
     }
     runtime.handle.shutdown().await.unwrap();
 }

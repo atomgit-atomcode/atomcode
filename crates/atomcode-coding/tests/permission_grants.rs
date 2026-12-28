@@ -43,6 +43,7 @@ async fn always_allow_grants_survive_reassembly() {
     let opts = PrepareOptions {
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: Some(vec![project.path().join("skills")]),
         plugin_skill_dirs: Vec::new(),
         mcp: false,

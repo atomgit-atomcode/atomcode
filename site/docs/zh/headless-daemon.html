@@ -98,6 +98,7 @@
           <tr><td><code>--prompt-file PATH</code></td><td>从文件读取 prompt(适合长文本,与 <code>-p</code> 互斥)</td></tr>
           <tr><td><code>-v, --verbose</code></td><td>把工具调用日志、token 用量、turn 摘要打到 <em>stderr</em>,不影响 stdout</td></tr>
           <tr><td><code>--no-tools</code></td><td>Headless 专用。不给模型提供内置工具、MCP、Skill 工具或子代理工具。</td></tr>
+          <tr><td><code>--read-only</code></td><td>Headless 专用。模型只能读取项目：不提供修改文件、运行命令和联网的工具，也不提供 MCP、Skill 工具或子代理工具。</td></tr>
           <tr><td><code>--ephemeral</code></td><td>不创建、加载或写入持久化会话。</td></tr>
           <tr><td><code>--output-format text|jsonl</code></td><td>默认输出助手回复文本，<code>jsonl</code> 输出带版本的 JSON Lines 事件。</td></tr>
           <tr><td><code>--require-approval-hook</code></td><td>要求启用覆盖所有工具的必需审批 Hook。</td></tr>
@@ -113,6 +114,9 @@ atomcode -p "总结项目结构并写成 README 草稿" &gt; README.draft.md
 
 # 让 CI 解释已有的 lint 输出，关闭全部工具
 atomcode --prompt-file lint-report.txt --no-tools --ephemeral
+
+# 只读代码回答问题，不做任何改动
+atomcode -p "重试次数在哪里配置？" --read-only
 
 # 从文件读取 prompt
 atomcode --prompt-file task.md -v 2&gt; run.log
@@ -132,7 +136,7 @@ atomcode -p "解释这段代码" --provider local --model qwen2.5:14b</code></pr
         <pre><code>[headless] auto-approved bash</code></pre>
         <p>其他进入审批环节的工具默认拒绝，示例：</p>
         <pre><code>[denied] edit_file requires interactive approval</code></pre>
-        <p>发生审批拒绝时，进程以非零状态退出。CI 需要完全关闭模型工具时使用 <code>--no-tools</code>。定时任务的非交互执行会拒绝所有进入审批环节的调用。</p>
+        <p>发生审批拒绝时，进程以非零状态退出。CI 需要完全关闭模型工具时使用 <code>--no-tools</code>；只想让模型读项目时使用 <code>--read-only</code>，此时读取 <code>.env</code> 这类敏感文件会被拒绝，设置了 <code>default_mode = "auto"</code> 也一样。定时任务的非交互执行会拒绝所有进入审批环节的调用。</p>
       </div>
 
       <h2>atomcode-daemon</h2>

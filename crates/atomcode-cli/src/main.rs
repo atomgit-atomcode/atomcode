@@ -700,6 +700,15 @@ struct Cli {
     #[arg(long, requires = "headless_input")]
     no_tools: bool,
 
+    /// Let the model read the project, but not change files, run commands or use the
+    /// network (headless only).
+    #[arg(
+        long,
+        requires = "headless_input",
+        conflicts_with_all = ["no_tools", "dangerously_skip_permissions", "follow_up_new_file"]
+    )]
+    read_only: bool,
+
     /// Disable default pre-handoff review guidance; explicit /review remains available.
     #[arg(long)]
     no_review: bool,
@@ -2811,6 +2820,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     // Determine if we're running in headless mode BEFORE loading MCP.
     // Headless mode requires MCP tools immediately; TUI can load them in background.
     let is_headless = cli.prompt.is_some() || cli.prompt_file.is_some();
+    let tool_access = ToolAccess::from_flags(cli.no_tools, cli.read_only);
     if !is_headless {
         atomcode_tui::surface::validate_interactive_io()?;
     }
@@ -2929,6 +2939,10 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     );
     runtime_cfg.prompt_overrides = prompt_overrides.clone();
     runtime_cfg.require_approval_hook = cli.require_approval_hook;
+    if cli.read_only {
+        // A configured `default_mode = "auto"` would approve reading `.env` and the like.
+        runtime_cfg.initial_mode = atomcode_coding::RuntimeMode::Build;
+    }
     runtime_cfg.next_prompt_suggestions = !is_headless;
     // The TUI shows the turn a background completion starts; `-p` exits at its
     // first turn terminal, so there the model must wait with `bash_poll`.
@@ -2973,7 +2987,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
         resume_session_id,
         provider_bootstrap,
         cli.ephemeral,
-        cli.no_tools,
+        tool_access,
         !is_headless,
         // TUI-only: the interactive checkpoint replaces the hard round-cap
         // error. Headless (`-p`) keeps the fail-closed hard error (no picker).
@@ -3266,7 +3280,6 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     let telemetry = telemetry.clone();
                     let provider = cli.provider.clone();
                     let skip_permissions = cli.dangerously_skip_permissions;
-                    let no_tools = cli.no_tools;
                     let prompt_overrides = prompt_overrides.clone();
                     let review_home = review_home.clone();
                     std::sync::Arc::new(move |working_dir: std::path::PathBuf| {
@@ -3301,7 +3314,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                                 None,
                                 interactive_provider_bootstrap(&runtime_cfg),
                                 false,
-                                no_tools,
+                                tool_access,
                                 true,
                                 true,
                                 Some(front_end.clone()),
@@ -3826,12 +3839,30 @@ fn interactive_provider_bootstrap(
     }
 }
 
+/// The tools a run offers the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolAccess {
+    All,
+    ReadOnly,
+    None,
+}
+
+impl ToolAccess {
+    fn from_flags(no_tools: bool, read_only: bool) -> Self {
+        match (no_tools, read_only) {
+            (true, _) => Self::None,
+            (false, true) => Self::ReadOnly,
+            (false, false) => Self::All,
+        }
+    }
+}
+
 pub(crate) async fn spawn_native_cli_runtime(
     cfg: &atomcode_coding::CodingRuntimeConfig,
     resume_session_id: Option<String>,
     bootstrap: atomcode_coding::ProviderBootstrap,
     ephemeral: bool,
-    no_tools: bool,
+    tool_access: ToolAccess,
     fork_on_session_in_use: bool,
     // TUI-only opt-in: turn a `max_rounds` hit into the interactive
     // continue/stop checkpoint. The checkpoint render arm lives in the TUI
@@ -3898,7 +3929,7 @@ pub(crate) async fn spawn_native_cli_runtime(
     };
     // Build the driver-neutral half from the runtime config (external-agent
     // subagents, MCP, full-capability defaults), then overlay what makes THIS
-    // driver different. `no_tools` closes the entire model tool catalog; the
+    // driver different. `ToolAccess::None` closes the entire model tool catalog; the
     // CLI serves both interactive and headless spawns, which is why
     // `prepare_from_config` resolves bypass-downgrade from `cfg.interactive`.
     let mut prepare = atomcode_coding::prepare_from_config(cfg);
@@ -3909,7 +3940,7 @@ pub(crate) async fn spawn_native_cli_runtime(
             atomcode_coding::host::Layer::new().disable("session-title-on-first-prompt"),
         );
     }
-    if no_tools {
+    if tool_access == ToolAccess::None {
         prepare.tools = false;
         prepare.skill_dirs = Some(Vec::new());
         prepare.plugin_skill_dirs = Vec::new();
@@ -3923,6 +3954,9 @@ pub(crate) async fn spawn_native_cli_runtime(
         prepare.plugin_skill_dirs = atomcode_daemon::gather_plugin_skill_dirs_for(&cfg.working_dir);
     }
     prepare.subagents = atomcode_coding::SubagentPolicy::Enabled;
+    if tool_access == ToolAccess::ReadOnly {
+        prepare = prepare.into_read_only();
+    }
     prepare.session = session;
     prepare.rate_limit_source = Some(atomcode_daemon::coding_plan_rate_limit_source());
     prepare.review_delegate = match (review_home, &front_end) {
@@ -6419,7 +6453,7 @@ mod tests {
         interactive_provider_bootstrap, is_completion_invocation, launch_warnings,
         merge_startup_notices, print_shell_completion, resolve_in_catalog, resolve_working_dir,
         resume_candidates, resume_hint_line, runtime_config_from, should_fork_busy_continue,
-        startup_notices, truncate_log_line, Cli, Commands, HeadlessOutputFormat,
+        startup_notices, truncate_log_line, Cli, Commands, HeadlessOutputFormat, ToolAccess,
         DEFAULT_LOG_DIRECTIVES,
     };
     use clap::Parser;
@@ -6784,6 +6818,36 @@ mod tests {
         assert!(Cli::try_parse_from(["atomcode", "--no-tools"]).is_err());
         assert!(Cli::try_parse_from(["atomcode", "--output-format", "jsonl"]).is_err());
         assert!(Cli::try_parse_from(["atomcode", "-p", "answer", "-c", "--ephemeral"]).is_err());
+    }
+
+    #[test]
+    fn read_only_is_headless_and_excludes_what_would_widen_it() {
+        let cli = Cli::try_parse_from(["atomcode", "-p", "explain", "--read-only"]).unwrap();
+        assert_eq!(
+            ToolAccess::from_flags(cli.no_tools, cli.read_only),
+            ToolAccess::ReadOnly
+        );
+        assert!(Cli::try_parse_from([
+            "atomcode",
+            "-p",
+            "explain",
+            "--read-only",
+            "--resume",
+            "id"
+        ])
+        .is_ok());
+        for args in [
+            &["--read-only"][..],
+            &["-p", "x", "--read-only", "--no-tools"],
+            &["-p", "x", "--read-only", "--dangerously-skip-permissions"],
+            // It starts a session of its own, with permissions of its own.
+            &["-p", "x", "--read-only", "--follow-up-new-file", "a.json"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["atomcode"].iter().chain(args)).is_err(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ async fn plan_mode_blocks_writes_and_shell_execution_through_the_assembly() {
     let opts = PrepareOptions {
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: Some(vec![project.path().join("skills")]),
         plugin_skill_dirs: Vec::new(),
         mcp: false,

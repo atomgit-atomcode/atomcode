@@ -100,6 +100,11 @@ pub struct PrepareOptions {
     /// normal coding runtime/provider lifecycle but publishes an empty tool
     /// catalog. Headless eval drivers use this to measure model-only behavior.
     pub tools: bool,
+    /// Offer only [`READ_ONLY_TOOLS`](crate::read_only::READ_ONLY_TOOLS). Like
+    /// `tools = false` it is the last word on the catalog, on every rebuild. Set it
+    /// with [`into_read_only`](Self::into_read_only), which also keeps from starting
+    /// what such a run could not offer.
+    pub read_only: bool,
     /// Skill dirs in LOW→HIGH priority order; `None` = the standard home+project
     /// precedence ([`standard_skill_dirs`]).
     pub skill_dirs: Option<Vec<PathBuf>>,
@@ -292,6 +297,7 @@ impl Default for PrepareOptions {
         Self {
             session: SessionMode::Fresh,
             tools: true,
+            read_only: false,
             skill_dirs: None,
             plugin_skill_dirs: Vec::new(),
             mcp: true,
@@ -313,6 +319,24 @@ impl Default for PrepareOptions {
             prompt_overrides: Default::default(),
             identity: crate::persona::ProductIdentity::default(),
         }
+    }
+}
+
+impl PrepareOptions {
+    /// A run that can read the project and nothing else: no edits, no commands, no
+    /// network. MCP servers are not started and skills are not loaded, since none of
+    /// their tools would be offered.
+    pub fn into_read_only(mut self) -> Self {
+        self.read_only = true;
+        self.skill_dirs = Some(Vec::new());
+        self.plugin_skill_dirs = Vec::new();
+        self.mcp = false;
+        self.external_subagents = Vec::new();
+        self.web = false;
+        self.review = false;
+        self.subagents = SubagentPolicy::Disabled;
+        self.request_user_input = false;
+        self
     }
 }
 
@@ -2968,6 +2992,7 @@ mod tests {
         let opts = PrepareOptions {
             session: SessionMode::Disabled,
             tools: true,
+            read_only: false,
             skill_dirs: Some(vec![]),
             plugin_skill_dirs: Vec::new(),
             mcp: true,
@@ -3319,6 +3344,7 @@ mod tests {
         PrepareOptions {
             session: SessionMode::Disabled,
             tools: true,
+            read_only: false,
             skill_dirs: Some(vec![]),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
