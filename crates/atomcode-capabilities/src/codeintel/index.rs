@@ -312,7 +312,7 @@ fn extract_calls(
     tree: &Tree,
     source: &str,
     lang: Lang,
-    (found, nodes, owners): (&[Symbol], &[SymbolNode], &[Option<Owner>]),
+    (nodes, owners): (&[SymbolNode], &[Option<Owner>]),
     (scopes, locals): (&Scopes, &Locals),
 ) -> (Vec<RawCall>, HashMap<SymbolId, SymbolNode>) {
     let mut calls = Vec::new();
@@ -446,7 +446,7 @@ fn parse_file(path: &Path, source: &str) -> Option<Found> {
     }
     let scopes = scopes(&tree, source, lang, &raw);
     let locals = Locals::of(&raw, &nodes, &owners, &scopes, lang);
-    let symbols = (&raw[..], &nodes[..], &owners[..]);
+    let symbols = (&nodes[..], &owners[..]);
     let (calls, unnamed) = extract_calls(path, &tree, source, lang, symbols, (&scopes, &locals));
     Some(Found {
         calls,
