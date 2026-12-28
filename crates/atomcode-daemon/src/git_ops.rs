@@ -8,10 +8,10 @@
 //! Everything runs as an argument array (never through a shell), in the project
 //! working directory's repository root, with `GIT_TERMINAL_PROMPT=0` — a phone
 //! has no terminal to answer a credential prompt, so a missing credential must
-//! fail the request rather than hang it. `-c credential.helper=store` is passed
-//! explicitly so both the Android build (whose global config already has it) and
-//! a desktop system git read the same `~/.git-credentials` written by
-//! [`crate::git_credentials`].
+//! fail the request rather than hang it. [`CREDENTIAL_HELPER`] is passed
+//! explicitly so both the Android build (whose global config already has git's
+//! `store`) and a desktop system git read the same `~/.git-credentials` written
+//! by [`crate::git_credentials`].
 //!
 //! Tokens and URL userinfo never leave: [`trim_output`] redacts them from any
 //! command output before it reaches a response, and [`redact_url`] does the same
@@ -29,10 +29,18 @@ use tokio::process::Command;
 
 use crate::{json_error, AppState};
 
-/// Local commands (status / stage / unstage / commit / init) are quick.
+/// Local commands (status / stage / unstage / init) are quick.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A commit runs the repository's hooks, which may lint and test.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Network commands (pull / push / clone) are not.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
+/// Git's `store`, except that it stores nothing. `-c` adds a helper to those the
+/// person configured, and git hands a login that worked to every one of them:
+/// `store` itself would write a token out of the system keychain into
+/// `~/.git-credentials` in plain text.
+const CREDENTIAL_HELPER: &str =
+    "credential.helper=!f() { test \"$1\" = store || git credential-store \"$1\"; }; f";
 /// How much command output a response may carry. Only the tail is kept — that
 /// is where git puts the reason a command failed.
 const MAX_OUTPUT_CHARS: usize = 4000;
@@ -613,7 +621,7 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
     // One process for the whole panel: the `##` header carries branch, upstream
     // and ahead/behind; the records carry every path. `-z` keeps paths verbatim
     // (no quoting), so non-ASCII names need no decoding.
-    let raw = run_git(
+    let raw = git_answer(
         root,
         &[
             "status",
@@ -622,14 +630,13 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
             "--branch",
             "--untracked-files=all",
         ],
-        LOCAL_TIMEOUT,
     )
     .await
     .map_err(|error| format!("git status failed: {error}"))?;
     let mut status = parse_status(&raw);
     status.repo = true;
     status.root = Some(root.to_string_lossy().to_string());
-    let remotes = run_git(root, &["remote", "-v"], LOCAL_TIMEOUT)
+    let remotes = git_answer(root, &["remote", "-v"])
         .await
         .unwrap_or_default();
     status.remotes = parse_remotes(&remotes);
@@ -637,7 +644,7 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
 }
 
 async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, String> {
-    let relative = safe_relative(path)
+    let relative = inside(path)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .ok_or_else(|| format!("path must be relative and inside the repository: {path}"))?;
     let status = status_at(root).await?;
@@ -734,13 +741,9 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
 async fn unstage_at(root: &Path, paths: &[String]) -> Result<String, String> {
     // `restore --staged` needs a HEAD to restore from; a repository with no
     // commits has to drop the entry from the index instead.
-    let has_head = run_git(
-        root,
-        &["rev-parse", "--verify", "-q", "HEAD"],
-        LOCAL_TIMEOUT,
-    )
-    .await
-    .is_ok();
+    let has_head = git_answer(root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .is_ok();
     let mut args: Vec<String> = if has_head {
         vec!["restore".into(), "--staged".into(), "--".into()]
     } else {
@@ -766,8 +769,8 @@ async fn commit_at(root: &Path, message: &str) -> Result<(String, String), Strin
     {
         return Err(CONFLICT_ERROR.into());
     }
-    let output = change_git(root, &["commit", "-m", message], LOCAL_TIMEOUT).await?;
-    let commit = run_git(root, &["rev-parse", "HEAD"], LOCAL_TIMEOUT)
+    let output = change_git(root, &["commit", "-m", message], COMMIT_TIMEOUT).await?;
+    let commit = git_answer(root, &["rev-parse", "HEAD"])
         .await
         .map(|head| head.trim().to_string())
         .unwrap_or_default();
@@ -781,10 +784,9 @@ async fn push_at(
 ) -> Result<(String, String), String> {
     // A branch with no upstream would make a bare `git push` fail with git's
     // essage about push.default; set the upstream while pushing instead.
-    let tracked = run_git(
+    let tracked = git_answer(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        LOCAL_TIMEOUT,
     )
     .await
     .ok()
@@ -811,10 +813,9 @@ async fn push_at(
         }
     }
     let output = change_git(root, &args, NETWORK_TIMEOUT).await?;
-    let upstream = run_git(
+    let upstream = git_answer(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        LOCAL_TIMEOUT,
     )
     .await
     .ok()
@@ -825,7 +826,7 @@ async fn push_at(
 }
 
 async fn first_remote(root: &Path) -> Option<String> {
-    let text = run_git(root, &["remote"], LOCAL_TIMEOUT).await.ok()?;
+    let text = git_answer(root, &["remote"]).await.ok()?;
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -841,7 +842,7 @@ async fn git_output<S: AsRef<std::ffi::OsStr>>(
     let mut command = Command::new("git");
     command
         .arg("-c")
-        .arg("credential.helper=store")
+        .arg(CREDENTIAL_HELPER)
         .arg("-c")
         .arg("core.quotepath=false")
         .args(args)
@@ -853,6 +854,11 @@ async fn git_output<S: AsRef<std::ffi::OsStr>>(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Paths are files' names, not patterns: `app/[id]/page.tsx`. Only for commands
+    // that are given some: git hands this on to the hooks the others run.
+    if args.iter().any(|arg| arg.as_ref() == "--") && args[0].as_ref() != "clone" {
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     let child = command
         .spawn()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -870,13 +876,28 @@ async fn git_output<S: AsRef<std::ffi::OsStr>>(
     Ok(output)
 }
 
-/// Combine stdout and stderr for display, without truncating status data.
+/// What a command prints for this code to read: its stdout alone. A warning beside
+/// it on stderr would be read as part of the answer, as one more changed file.
+async fn git_answer<S: AsRef<std::ffi::OsStr>>(cwd: &Path, args: &[S]) -> Result<String, String> {
+    let output = git_output(cwd, args, LOCAL_TIMEOUT).await?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        shown(&output)
+    }
+}
+
+/// Run a command whose output is for a person to read.
 async fn run_git<S: AsRef<std::ffi::OsStr>>(
     cwd: &Path,
     args: &[S],
     timeout: Duration,
 ) -> Result<String, String> {
-    let output = git_output(cwd, args, timeout).await?;
+    shown(&git_output(cwd, args, timeout).await?)
+}
+
+/// Both streams together, as a person would see them.
+fn shown(output: &std::process::Output) -> Result<String, String> {
     let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -922,11 +943,13 @@ struct BoundedGitOutput {
 async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutput, String> {
     let mut child = Command::new("git")
         .arg("-c")
-        .arg("credential.helper=store")
+        .arg(CREDENTIAL_HELPER)
         .arg("-c")
         .arg("core.quotepath=false")
         .args(args)
         .current_dir(root)
+        // The path is a file's name, not a pattern: `app/[id]/page.tsx`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
@@ -1147,22 +1170,28 @@ fn validated_paths(paths: &[String]) -> Result<Vec<String>, String> {
     paths
         .iter()
         .map(|raw| {
-            safe_relative(raw)
+            inside(raw)
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
                 .ok_or_else(|| format!("path must be relative and inside the repository: {raw}"))
         })
         .collect()
 }
 
+/// A relative path that is safe as an argument of its own.
 fn safe_relative(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if trimmed.starts_with('-') {
         return None;
     }
-    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+    inside(trimmed)
+}
+
+/// A path inside the repository, exactly as it is named; git gets it after `--`.
+fn inside(raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() || raw.as_bytes().get(1) == Some(&b':') {
         return None;
     }
-    let path = Path::new(trimmed);
+    let path = Path::new(raw);
     if path.is_absolute() {
         return None;
     }
@@ -1499,6 +1528,88 @@ mod tests {
                 .any(|c| c.path.starts_with(".sessions/")),
             "the pinned session root must be excluded: {:?}",
             status.changes
+        );
+    }
+
+    /// What git warns of beside the status is not a file in it. A directory it may
+    /// not read does the same; a linked `.gitignore` does it for root as well.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_warning_of_git_is_not_a_changed_file() {
+        let Some((_dir, root)) = temp_repo().await else {
+            return;
+        };
+        std::fs::write(root.join("-a.txt"), "a\n").expect("write");
+        std::fs::write(root.join("b1.txt"), "b\n").expect("write");
+        std::fs::write(root.join("b[1].txt"), "b\n").expect("write");
+        std::os::unix::fs::symlink("b1.txt", root.join(".gitignore")).expect("link");
+
+        let status = status_at(&root).await.expect("status");
+        let mut paths: Vec<_> = status.changes.iter().map(|c| c.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["-a.txt", ".gitignore", "b1.txt", "b[1].txt"]);
+
+        // Each is staged by its name: neither an option nor a pattern.
+        let named = validated_paths(&["-a.txt".into(), "b[1].txt".into()]).expect("paths");
+        let mut args = vec!["add".to_string(), "--".to_string()];
+        args.extend(named);
+        change_git(&root, &args, LOCAL_TIMEOUT)
+            .await
+            .expect("staged");
+        let status = status_at(&root).await.expect("status");
+        let staged: Vec<_> = status
+            .changes
+            .iter()
+            .filter(|c| c.staged)
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(staged, ["-a.txt", "b[1].txt"]);
+    }
+
+    /// The helper reads what the panel's own login wrote, and writes nothing: a login
+    /// that worked may come out of the person's keychain.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_credential_helper_answers_but_stores_nothing() {
+        use tokio::io::AsyncWriteExt;
+        if !git_available().await {
+            return;
+        }
+        let home = tempfile::tempdir().expect("tempdir");
+        let file = home.path().join(".git-credentials");
+        std::fs::write(&file, "https://alice:first@example.test\n").expect("write");
+        let ask = |action: &'static str, input: &'static str| {
+            let home = home.path().to_path_buf();
+            async move {
+                let mut child = Command::new("git")
+                    .args(["-c", CREDENTIAL_HELPER, "credential", action])
+                    .current_dir(&home)
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", home.join("none"))
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("git");
+                let mut stdin = child.stdin.take().expect("stdin");
+                stdin.write_all(input.as_bytes()).await.expect("write");
+                drop(stdin);
+                let output = child.wait_with_output().await.expect("git ran");
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            }
+        };
+        let filled = ask("fill", "protocol=https\nhost=example.test\n\n").await;
+        assert!(filled.contains("password=first"), "{filled}");
+        ask(
+            "approve",
+            "protocol=https\nhost=other.test\nusername=bob\npassword=secret\n\n",
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "https://alice:first@example.test\n"
         );
     }
 

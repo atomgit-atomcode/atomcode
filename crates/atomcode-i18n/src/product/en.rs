@@ -1520,6 +1520,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "Work on a branch and checkout of your own; `list` shows them, `done` only returns to the main checkout (no commit or merge); confirm work is merged before `cleanup`".into(),
         Msg::WorktreeReturned { path } => format!("Returned to the main checkout: {path}. This only changes directories; it does not commit or merge. Changes and commits remain in the original worktree. Confirm your work is committed and merged before cleanup.").into(),
         Msg::WorktreeDirty { name } => format!("`{name}` has uncommitted changes; cleanup refused. Preserve your work and confirm it is merged first. `/worktree cleanup {name} --force` discards uncommitted content.").into(),
+        Msg::WorktreeHoldsOthers { name, others } => format!("`{name}` has other worktrees inside it, which cleanup would delete with it; cleanup refused. Clean these up first: {others}").into(),
+        Msg::WorktreeLeftFor { path } => format!("The session is now in {path}; going back failed").into(),
         Msg::WorktreeHelp => "Usage: `/worktree [create] <name> [base]` creates and enters a checkout; `/worktree list` lists them; `/worktree done` only returns to the main checkout, without committing or merging; `/worktree cleanup <name> [--force]` removes one. Confirm work is merged first; --force discards uncommitted content.".into(),
         Msg::CmdCatalogWorktreeUsage =>
             "[create] <name> [base] | list | done | cleanup <name> [--force]".into(),

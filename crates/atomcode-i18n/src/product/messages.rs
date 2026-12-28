@@ -2429,6 +2429,15 @@ pub enum Msg<'a> {
     WorktreeDirty {
         name: &'a str,
     },
+    /// Other worktrees lie inside the one to be removed.
+    WorktreeHoldsOthers {
+        name: &'a str,
+        others: &'a str,
+    },
+    /// The conversation moved to `path` and could not be moved back.
+    WorktreeLeftFor {
+        path: &'a str,
+    },
     WorktreeHelp,
     CmdCatalogInit,
     CmdCatalogWorklog,

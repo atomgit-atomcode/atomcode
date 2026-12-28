@@ -1011,6 +1011,13 @@ pub(super) async fn git_stage(
         Ok(context) => context,
         Err(e) => return git_bad(e),
     };
+    // The old name of a renamed file is gone from the index already; git refuses the
+    // whole request over a name it does not find.
+    let paths = if q.all {
+        paths
+    } else {
+        q.paths.into_iter().map(|entry| entry.path).collect()
+    };
     match stage_paths(&context, &paths).await {
         Ok(()) => ok_json(),
         Err(e) => git_bad(e),

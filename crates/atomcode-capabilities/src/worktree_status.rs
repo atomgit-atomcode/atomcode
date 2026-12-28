@@ -24,7 +24,7 @@ pub(crate) mod detail;
 mod task_probe;
 pub use task_probe::{inspect, is_start_reminder, WorktreeStatus};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What happened to one file, on one side.
@@ -181,6 +181,8 @@ fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         // there to give.
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // A path is a file's name, not a pattern: `app/[id]/page.tsx`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .output()
         .map_err(|why| format!("git: {why}"))?;
     if !out.status.success() {
@@ -206,9 +208,30 @@ fn git_comparing(at: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .output()
         .map_err(|why| format!("git: {why}"))?;
     match out.status.code() {
-        Some(0) | Some(1) => Ok(out.stdout),
+        Some(0) => Ok(out.stdout),
+        // It answers `1` as well for a file it could not open.
+        Some(1) if !out.stdout.is_empty() || out.stderr.is_empty() => Ok(out.stdout),
         _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
     }
+}
+
+/// The top of the checkout `at` is in: git names files from there, wherever in the
+/// tree it is asked, and finds them by those names only there.
+fn top(at: &Path) -> Result<PathBuf, String> {
+    let out = git(at, &["rev-parse", "--show-toplevel"])?;
+    let out = String::from_utf8_lossy(&out);
+    Ok(PathBuf::from(out.trim_end_matches(['\r', '\n'])))
+}
+
+/// What the working tree is compared with: the last commit, or nothing at all
+/// before the first one.
+fn base(at: &Path) -> Result<String, String> {
+    if git(at, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
+        return Ok("HEAD".into());
+    }
+    // The empty tree, by the name it has under this repository's hash.
+    let out = git(at, &["hash-object", "-t", "tree", "--stdin"])?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// Every file the checkout at `at` has something to say about, with how much
@@ -218,11 +241,16 @@ fn git_comparing(at: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// answer a person needs, not a failure to hide: `/diff git` outside a repo has
 /// to say so rather than show an empty list that reads as "nothing changed".
 pub fn read(at: &Path) -> Result<Vec<(WorktreeFile, u64, u64, bool)>, String> {
-    let files = parse_porcelain_z(&git(at, &["status", "--porcelain", "-z"])?);
+    let at = &top(at)?;
+    // Every new file by itself: a new directory has no diff to open.
+    let files = parse_porcelain_z(&git(
+        at,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?);
     // Counts for both sides in one read: `HEAD` compares the working tree to
     // the last commit, which is the number a person means by "how much has
     // changed here" whether or not they have staged any of it.
-    let counted = parse_numstat_z(&git(at, &["diff", "--numstat", "-z", "HEAD"])?);
+    let counted = parse_numstat_z(&git(at, &["diff", "--numstat", "-z", &base(at)?])?);
     Ok(files
         .into_iter()
         .map(|file| {
@@ -241,8 +269,9 @@ pub fn read(at: &Path) -> Result<Vec<(WorktreeFile, u64, u64, bool)>, String> {
 
 /// The unified diff of one file in the checkout at `at`, against `HEAD`.
 pub fn file_diff(at: &Path, path: &str) -> Result<String, String> {
+    let at = &top(at)?;
     // `--` so a path that looks like a revision is still read as a path.
-    let out = git(at, &["diff", "HEAD", "--", path])?;
+    let out = git(at, &["diff", &base(at)?, "--", path])?;
     let text = String::from_utf8_lossy(&out).into_owned();
     if !text.is_empty() {
         return Ok(text);
@@ -257,8 +286,7 @@ pub fn file_diff(at: &Path, path: &str) -> Result<String, String> {
     // Untracked, so: diff it against nothing, which is how `git diff` shows a
     // new file. `git_comparing` and not `git`, because this one answers by its
     // exit code.
-    let out =
-        git_comparing(at, &["diff", "--no-index", "--", "/dev/null", path]).unwrap_or_default();
+    let out = git_comparing(at, &["diff", "--no-index", "--", "/dev/null", path])?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -413,5 +441,58 @@ mod tests {
             file_diff(at, "README").expect("git ran").is_empty(),
             "没动过的就是没动过"
         );
+    }
+
+    /// Git names files from the top of the checkout. A session started below it, in
+    /// a repository without a commit, or with a new directory in it, sees each file's
+    /// change as well.
+    #[test]
+    fn every_listed_file_has_its_diff_wherever_the_session_stands() {
+        let work = tempfile::tempdir().unwrap();
+        let at = work.path();
+        let run = |args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(at)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        let below = at.join("sub");
+        std::fs::create_dir(&below).unwrap();
+        std::fs::write(below.join("old.txt"), "one\n").unwrap();
+        run(&["add", "-A"]);
+
+        let shown = |path: &str| file_diff(&below, path).expect("git ran");
+        let listed = || {
+            let mut files: Vec<_> = read(&below)
+                .expect("git ran")
+                .into_iter()
+                .map(|(file, added, removed, _)| (file.path, added, removed))
+                .collect();
+            files.sort();
+            files
+        };
+        // Before the first commit.
+        assert_eq!(listed(), [("sub/old.txt".to_string(), 1, 0)]);
+        assert!(shown("sub/old.txt").contains("+one"));
+
+        run(&["commit", "-qm", "init"]);
+        std::fs::write(below.join("old.txt"), "two\n").unwrap();
+        std::fs::create_dir(at.join("new")).unwrap();
+        std::fs::write(at.join("new").join("fresh.txt"), "fresh\n").unwrap();
+        assert_eq!(
+            listed(),
+            [
+                ("new/fresh.txt".to_string(), 0, 0),
+                ("sub/old.txt".to_string(), 1, 1)
+            ]
+        );
+        assert!(shown("sub/old.txt").contains("+two"));
+        assert!(shown("new/fresh.txt").contains("+fresh"));
+        assert!(file_diff(&below, "gone.txt").is_err());
     }
 }

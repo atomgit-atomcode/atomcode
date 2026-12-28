@@ -3125,11 +3125,11 @@ fn list_worktrees(root: &std::path::Path) -> Result<String, String> {
 /// Remove the checkout `name` git has, and say where the person ended up when it
 /// was the one they were standing in.
 ///
-/// Standing in the directory being removed is the case that needs care: git
-/// refuses to remove the worktree it is run from, so the person is moved to the
-/// main checkout through the runtime *first*, and only then is the checkout
-/// taken away. Doing it in the other order answers "cleaned up" about a
-/// checkout that is still there.
+/// Standing in the directory being removed, or anywhere below it, is the case that
+/// needs care: the person is moved to the main checkout through the runtime
+/// *first*, and only then is the checkout taken away, or the conversation would be
+/// left in a directory that is gone. When the checkout stays after all, they go
+/// back to it: what they do next belongs there.
 async fn cleanup(
     root: &std::path::Path,
     name: &str,
@@ -3140,7 +3140,7 @@ async fn cleanup(
         .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
     let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let removing_this_one = std::fs::canonicalize(&checkout)
-        .map(|at| at == here)
+        .map(|at| here.starts_with(at))
         .unwrap_or(false);
     let mut moved = None;
     if removing_this_one {
@@ -3148,7 +3148,19 @@ async fn cleanup(
         runtime.change_directory(main.clone()).await?;
         moved = Some(main);
     }
-    remove_worktree(root, name, force)?;
+    if let Err(refused) = remove_worktree(root, name, force) {
+        if let Some(main) = &moved {
+            if let Err(error) = runtime.change_directory(root.to_path_buf()).await {
+                return Err(format!(
+                    "{refused}\n{}: {error}",
+                    t(Msg::WorktreeLeftFor {
+                        path: &atomcode_capabilities::pathnorm::to_display(main),
+                    })
+                ));
+            }
+        }
+        return Err(refused);
+    }
     Ok(match moved {
         Some(main) => format!("清掉 worktree `{name}`,回到 {} 干活", main.display()),
         None => format!("清掉 worktree `{name}`"),
@@ -3163,6 +3175,25 @@ async fn cleanup(
 fn remove_worktree(root: &std::path::Path, name: &str, force: bool) -> Result<(), String> {
     let checkout = git_worktree_path(root, name)?
         .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
+    // To git a worktree inside this one is ignored content (`.worktrees/` is in the
+    // local exclude): it would go along, whatever is in it, even without `--force`.
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let taken = canonical(&checkout);
+    let inside: Vec<String> = git_worktrees(root)?
+        .into_iter()
+        .filter(|other| other.path.exists())
+        .map(|other| canonical(&other.path))
+        .filter(|other| *other != taken && other.starts_with(&taken))
+        .map(|other| atomcode_capabilities::pathnorm::to_display(&other))
+        .collect();
+    if !inside.is_empty() {
+        return Err(t(Msg::WorktreeHoldsOthers {
+            name,
+            others: &inside.join(", "),
+        })
+        .into_owned());
+    }
     let path_arg = checkout.display().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -3288,7 +3319,14 @@ fn worktree(
         // report, in git's own words, rather than a guess made here.
         _ => root.to_path_buf(),
     };
-    let at = root.join(".worktrees").join(name);
+    // Asked from inside another worktree, it still belongs to the repository: made
+    // within that one, it would be deleted together with it. A repository without a
+    // main checkout (a bare one) has no such place.
+    let home = main_checkout(&root)
+        .ok()
+        .filter(|main| main.join(".git").exists())
+        .unwrap_or_else(|| root.clone());
+    let at = home.join(".worktrees").join(name);
 
     if let Some(existing) = git_worktree_path(&root, name)? {
         return Ok(existing);
@@ -3363,7 +3401,7 @@ fn worktree(
     // The repository's own ignore rules come first; only when none of them
     // says anything does the local exclude get the line — local to this
     // checkout, so it travels with neither the history nor anybody else.
-    let _ = exclude_worktrees_dir(&root);
+    let _ = exclude_worktrees_dir(&home);
 
     match git_worktree_path(&root, name)? {
         Some(checked_out) => Ok(checked_out),
@@ -4464,6 +4502,45 @@ mod tests {
         );
     }
 
+    /// Asked from inside a worktree, the new one stands beside it and starts from
+    /// what is checked out there.
+    #[test]
+    fn a_worktree_made_from_another_one_stands_beside_it() {
+        let (_dir, root) = a_repository();
+        let first = worktree(&root, "first", None).expect("a worktree");
+        std::fs::write(first.join("b.txt"), "b").expect("write");
+        git(&first, &["add", "-A"]);
+        git(&first, &["commit", "-qm", "second"]);
+
+        let second = worktree(&first, "second", None).expect("a worktree");
+        assert_eq!(second, root.join(".worktrees").join("second"));
+        assert!(second.join("b.txt").is_file(), "it starts from `first`");
+        assert!(!first.join(".worktrees").exists());
+    }
+
+    /// An earlier version nested them. Git calls the inner one ignored content and
+    /// would delete it, with everything not committed in it.
+    #[test]
+    fn a_checkout_with_another_one_inside_is_not_removed() {
+        let (_dir, root) = a_repository();
+        let outer = worktree(&root, "outer", None).expect("a worktree");
+        let inner = outer.join(".worktrees").join("inner");
+        let inner_arg = inner.display().to_string();
+        git(
+            &outer,
+            &["worktree", "add", "-q", "-b", "inner", &inner_arg],
+        );
+        std::fs::write(inner.join("draft.txt"), "draft").expect("write");
+
+        for force in [false, true] {
+            let refused = super::remove_worktree(&root, "outer", force).expect_err("it holds one");
+            assert!(refused.contains("inner"), "{refused}");
+            assert!(inner.join("draft.txt").is_file());
+        }
+        super::remove_worktree(&root, "inner", true).expect("forced");
+        super::remove_worktree(&root, "outer", true).expect("nothing left inside");
+    }
+
     /// A name a person already used is their **work**, not a slot to reclaim.
     ///
     /// `git worktree add -B <name>` moves the branch to HEAD (git's own words:
@@ -5150,6 +5227,39 @@ mod tests {
             "it moved out to the main checkout"
         );
         assert!(!at.exists(), "and only then was the checkout gone: {said}");
+    }
+
+    /// Below the checkout is in it as well.
+    #[tokio::test]
+    async fn cleaning_up_from_a_subdirectory_moves_out_first() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "from-below", None).expect("a worktree");
+        let below = at.join("src");
+        std::fs::create_dir(&below).expect("mkdir");
+        let runtime = pointed();
+        let runtime_dyn: Arc<dyn crate::runtime::RuntimeCommands> = runtime.clone();
+
+        super::run_worktree(&below, "cleanup from-below", &runtime_dyn)
+            .await
+            .expect("cleaning up");
+        assert_eq!(where_it_went(&runtime), [root]);
+        assert!(!at.exists());
+    }
+
+    /// A refused cleanup leaves the person where they were: their work is there.
+    #[tokio::test]
+    async fn a_refused_cleanup_leaves_the_person_in_the_checkout() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "unfinished", None).expect("a worktree");
+        std::fs::write(at.join("draft.txt"), "draft").expect("write");
+        let runtime = pointed();
+        let runtime_dyn: Arc<dyn crate::runtime::RuntimeCommands> = runtime.clone();
+
+        super::run_worktree(&at, "cleanup unfinished", &runtime_dyn)
+            .await
+            .expect_err("there is unfinished work in it");
+        assert_eq!(where_it_went(&runtime).last(), Some(&at));
+        assert!(at.join("draft.txt").is_file());
     }
 
     /// A checkout nobody is standing in is removed where it is, and the person
