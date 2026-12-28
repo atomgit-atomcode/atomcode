@@ -1896,7 +1896,7 @@ body {
 .item-menu-row svg { flex-shrink: 0; }
 .item-menu-row.danger { color: var(--app-error-foreground); }
 
-/* Separator between who is signed in and the sign-out row. */
+/* Separates who is signed in, the settings pages and the sign-out row. */
 .settings-menu-divider { height: 1px; margin: 4px 6px; background: var(--app-menu-border); }
 
 .session-empty { padding: 20px; text-align: center; color: var(--app-secondary-foreground); font-size: 0.8125rem; }
@@ -2133,7 +2133,8 @@ body {
 .login-avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
 
 /* Account menu opens upward from the footer, including on a short screen. */
-.account-menu { width: min(248px, calc(100vw - 16px)); }
+.account-menu { width: min(248px, calc(100vw - 16px)); overflow-y: auto; }
+.account-menu > * { flex-shrink: 0; }
 .settings-account { display: flex; gap: 9px; align-items: center; padding: 6px 10px; font-size: .875rem; }
 .settings-account > div { min-width: 0; }
 .settings-account .login-avatar { width: 26px; height: 26px; }

@@ -82,9 +82,32 @@ try {
     await account.click();
     await page.locator('.account-menu').waitFor({ state: 'detached' });
     await account.click();
-    await page.locator('.account-menu').getByRole('button', { name: mobile ? 'Settings' : '设置' }).click();
-    assert.deepEqual(await page.evaluate(() => window.settingsOpened), ['general', 'general']);
+    // The menu lists the settings pages themselves; each opens its own page.
+    const rows = page.locator('.account-menu .item-menu-row');
+    assert.deepEqual(await rows.allInnerTexts(), mobile
+      ? ['General', 'Models', 'Notifications', 'Remote access', 'DSH plugins', 'Sign out']
+      : ['通用', '模型', '通知', '远程访问', 'DSH 插件', '退出登录']);
+    if (process.env.QUOTA_SHOTS) await page.screenshot({ path: `${process.env.QUOTA_SHOTS}/account-menu-${width}.png` });
+    for (let i = 0; i < 5; i++) {
+      if (i) await account.click();
+      await rows.nth(i).click();
+      await page.locator('.account-menu').waitFor({ state: 'detached' });
+    }
+    assert.deepEqual(await page.evaluate(() => window.settingsOpened),
+      ['general', 'general', 'model', 'notifications', 'remote', 'plugins']);
+    // On a short screen it stays inside the window and scrolls.
+    // Resizing closes the menu, so let that event pass before opening it.
+    const resized = page.evaluate(() => new Promise(done => addEventListener('resize', () => requestAnimationFrame(() => done()), { once: true })));
+    await page.setViewportSize({ width, height: 340 });
+    await resized;
+    await account.click();
+    assert(await page.locator('.account-menu').evaluate(el => el.getBoundingClientRect().top >= 0 && el.scrollHeight > el.clientHeight));
+    await rows.last().scrollIntoViewIfNeeded();
+    assert(await rows.last().isVisible());
+    if (process.env.QUOTA_SHOTS) await page.screenshot({ path: `${process.env.QUOTA_SHOTS}/account-menu-${width}-short.png` });
+    await page.keyboard.press('Escape');
     await page.locator('.account-menu').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width, height: 760 });
     if (!mobile) {
       await ring.hover();
       assert.match(await page.locator('.quota-hint').innerText(), /5 小时限额 · 剩余 66%/);

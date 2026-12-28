@@ -7,7 +7,8 @@ import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
 import { visibleWorkspaces, applyWorkspacePreference } from '../lib/workspaceActions';
-import { BranchIcon, GearIcon, ScheduleIcon, PencilIcon, SparklesIcon } from './icons';
+import { BranchIcon, GearIcon, PackageIcon, ScheduleIcon, PencilIcon, SparklesIcon } from './icons';
+import { SETTINGS_SECTIONS } from './SettingsShell';
 import { BrandMark } from './BrandMark';
 // Session sidebar (Claude-Code-inspired: brand + collapse at top, CC-style
 // new-conversation row, live-filtered session list, settings at the bottom;
@@ -44,6 +45,8 @@ interface SidebarProps {
   onNewInProject?: (workingDir: string) => void;
   /** Open the settings dialog on a page. */
   onOpenSettings: (section: SettingsSection) => void;
+  /** Open the runtime packages page, where the host has one. */
+  onOpenPackages?: () => void;
   /** Mobile drawer open state */
   open?: boolean;
   /** Desktop collapsed (icon rail) state */
@@ -267,6 +270,7 @@ export function Sidebar({
   onNew,
   onNewInProject,
   onOpenSettings,
+  onOpenPackages,
   open,
   collapsed,
   onToggleCollapse,
@@ -906,16 +910,18 @@ export function Sidebar({
     };
   }, [searchQuery, searchOpen, includeUnavailable]);
 
-  function openGeneralSettings() {
+  function openSettings(section: SettingsSection) {
     setAccountMenuOpen(false);
-    onOpenSettings('general');
+    onOpenSettings(section);
   }
 
   // The account popup. Portaled to <body>: on mobile the sidebar is a
   // `transform`ed drawer, which would otherwise position and clip it.
+  // It lists the settings pages themselves: the gear beside it already opens
+  // settings as a whole.
   const renderAccountMenu = () => accountMenuOpen && accountMenuPos && createPortal(
     <div class="item-menu account-menu" ref={accountMenuRef}
-      style={{ left: `${accountMenuPos.left}px`, bottom: `${accountMenuPos.bottom}px` }}>
+      style={{ left: `${accountMenuPos.left}px`, bottom: `${accountMenuPos.bottom}px`, maxHeight: `calc(100vh - ${accountMenuPos.bottom + 8}px)` }}>
       <div class="settings-account">
         {avatar}
         <div>
@@ -924,10 +930,19 @@ export function Sidebar({
         </div>
       </div>
       <div class="settings-menu-divider" />
-      <button type="button" class="item-menu-row" onClick={openGeneralSettings}>
-        <GearIcon />
-        <span>{t('sidebar.settings')}</span>
-      </button>
+      {SETTINGS_SECTIONS.map(({ id, label, icon: Icon }) => (
+        <button key={id} type="button" class="item-menu-row" onClick={() => openSettings(id)}>
+          <Icon />
+          <span>{t(label)}</span>
+        </button>
+      ))}
+      {onOpenPackages && (
+        <button type="button" class="item-menu-row" onClick={() => { setAccountMenuOpen(false); onOpenPackages(); }}>
+          <PackageIcon />
+          <span>{t('pkg.title')}</span>
+        </button>
+      )}
+      <div class="settings-menu-divider" />
       <button class="item-menu-row" onClick={() => { setAccountMenuOpen(false); auth.doLogout(); }}>
         <AccountGlyph />
         <span>{auth.labels.signOut}</span>
@@ -1051,7 +1066,7 @@ export function Sidebar({
   );
   const settingsButton = (
     <button type="button" class={collapsed ? 'rail-btn rail-btn-settings' : 'sidebar-icon-btn sidebar-settings-btn'}
-      onClick={openGeneralSettings} title={t('sidebar.settings')} aria-label={t('sidebar.settings')}>
+      onClick={() => openSettings('general')} title={t('sidebar.settings')} aria-label={t('sidebar.settings')}>
       <GearIcon />
     </button>
   );

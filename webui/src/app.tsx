@@ -829,6 +829,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         onOpenSettings={(section) => setSettingsSection(section)}
+        onOpenPackages={runtimePackages ? () => leavePage(openPackages) : undefined}
         reloadKey={sessionListVersion}
         optimisticSession={optimisticSession}
         onActiveSessionMeta={handleActiveSessionMeta}

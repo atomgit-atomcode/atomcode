@@ -13,7 +13,8 @@ export interface SettingsNavigation {
 /** Absent outside the app shell. */
 export const SettingsNavContext = createContext<SettingsNavigation | null>(null);
 
-const SECTIONS: { id: SettingsSection; label: MsgKey; icon: (props: { size?: number }) => JSX.Element }[] = [
+/** Every settings page, in order. The account menu lists the same ones. */
+export const SETTINGS_SECTIONS: { id: SettingsSection; label: MsgKey; icon: (props: { size?: number }) => JSX.Element }[] = [
   { id: 'general', label: 'settings.menuGeneral', icon: GearIcon },
   { id: 'model', label: 'settings.menuModel', icon: ChipIcon },
   { id: 'notifications', label: 'settings.menuNotifications', icon: BellIcon },
@@ -38,7 +39,7 @@ export function SettingsNav({ current, onClose, onLeave }: {
   return <nav class="settings-nav" aria-label={t('sidebar.settings')}>
     <button type="button" class="settings-nav-item settings-nav-back" onClick={() => leave(onClose)}><ArrowLeft /><span>{t('settings.back')}</span></button>
     <div class="settings-nav-title">{t('sidebar.settings')}</div>
-    {SECTIONS.map(({ id, label, icon: Icon }) => <button key={id} type="button" class="settings-nav-item" ref={id === current ? active : undefined}
+    {SETTINGS_SECTIONS.map(({ id, label, icon: Icon }) => <button key={id} type="button" class="settings-nav-item" ref={id === current ? active : undefined}
       aria-current={id === current ? 'page' : undefined} onClick={() => { if (id !== current) leave(() => nav.go(id)); }}><Icon /><span>{t(label)}</span></button>)}
     {nav.openPackages && <button type="button" class="settings-nav-item" onClick={() => leave(nav.openPackages!)}><PackageIcon /><span>{t('pkg.title')}</span></button>}
   </nav>;
