@@ -45,32 +45,37 @@ const browser = await e2eLaunch({ executablePath: process.env.SEARCH_BROWSER ?? 
 const emit = event => { for (const client of clients) client.write(`data: ${JSON.stringify(event)}\n\n`); };
 const errors = [];
 try {
-  for (const width of [1200, 390]) {
+  // With the steps listed the activity is on the row; without them it is above the composer.
+  for (const [width, detail] of [[1200, 'detailed'], [390, 'detailed'], [1200, 'folded'], [390, 'folded']]) {
+    const listed = detail === 'detailed';
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(() => { localStorage.setItem('atomcode.lang', 'en'); localStorage.setItem('atomcode.onboarding.done', '1'); });
+    await page.addInitScript(detail => { localStorage.setItem('atomcode.processDetail', detail); localStorage.setItem('atomcode.lang', 'en'); localStorage.setItem('atomcode.onboarding.done', '1'); }, detail);
     await page.goto(base + '/?sync=1&session=' + id);
     await page.getByText('The resource read boundary is ready.', { exact: false }).waitFor();
     emit({ type: 'state', running: true });
     emit({ type: 'tool_start', id: 'search-1', name: 'grep', arguments: { pattern: 'needle', path: 'linked' } });
     const card = page.locator('.tool-body').filter({ hasText: 'needle' });
-    await card.waitFor();
-    const activity = card.locator('.tool-progress');
+    if (listed) await card.waitFor();
+    else await page.locator('.turn-process-toggle').last().waitFor();
+    const activity = listed ? card.locator('.tool-progress') : page.locator('.conversation-activity-detail');
     assert.equal(await activity.count(), 0, 'a fast search has no heartbeat yet');
     emit({ type: 'tool_progress', id: 'search-1', progress: 'Searching · 1s elapsed · linked · cancel to stop' });
     await activity.getByText('Searching · 1s elapsed · linked · cancel to stop', { exact: true }).waitFor();
     emit({ type: 'tool_progress', id: 'search-1', progress: 'Searching · 2s elapsed · linked · cancel to stop' });
     await activity.getByText('Searching · 2s elapsed · linked · cancel to stop', { exact: true }).waitFor();
     assert.equal(await activity.count(), 1, 'activity replaces the current row');
-    assert.equal(await page.getByText('Searching · 1s elapsed · linked · cancel to stop', { exact: true }).count(), 0);
-    await page.screenshot({ path: `/tmp/atomcode-search-activity-${width}.png` });
+    if (listed) assert.equal(await card.getByText('Searching · 1s elapsed · linked · cancel to stop', { exact: true }).count(), 0);
+    else assert.equal(await page.locator('.tool-body').count(), 0);
+    await page.screenshot({ path: `/tmp/atomcode-search-activity-${width}-${detail}.png` });
     emit({ type: 'tool_result', id: 'search-1', name: 'grep', output: 'No matches found under the active filters', success: true, duration_ms: 2300 });
     await activity.waitFor({ state: 'detached' });
     emit({ type: 'tool_progress', id: 'search-1', progress: 'late activity must be ignored' });
     emit({ type: 'state', running: false, stop_reason: 'completed' });
     await page.waitForTimeout(100);
     assert.equal(await page.getByText('late activity must be ignored', { exact: true }).count(), 0);
-    assert.equal(await card.count(), 1, 'progress creates no new tool calls');
+    assert.equal(await card.count(), listed ? 1 : 0, 'progress creates no new tool calls');
+    if (!listed) { await page.close(); continue; }
     // A cancel terminal can beat the individual tool result on the wire.
     emit({ type: 'state', running: true });
     emit({ type: 'tool_start', id: 'search-cancel', name: 'glob', arguments: { pattern: 'cancelled-search', path: 'linked' } });

@@ -534,7 +534,7 @@ Most keys are the same as above; these differ. Type `/keys` in a session for the
 | Key | Action |
 |-----|--------|
 | `Ctrl+O` | Reasoning: one line / in full / folded, cycles (also `/reasoning`; `Alt+R` works too when the terminal sends Option as Meta) |
-| `Ctrl+T` | Tool output: all / one summary each / summarised in groups, cycles |
+| `Ctrl+T` | Steps: a row per stretch of work / everything open / a row per step, cycles |
 | `Ctrl+G` | Hand the mouse to the terminal (use its own selection), again to take it back (also `/mouse`) |
 | `Ctrl+Z` | Suspend to the shell (over ssh too); `fg` brings it back. Not on Windows |
 
@@ -633,7 +633,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 
 With the default `keep_interrupted_context = true`, interruption keeps recorded task progress. Setting it to `false` still undoes the interrupted turn, including that turn's Todo changes.
 
-WebUI shows progress during execution, then collapses completed process details while keeping the final answer visible. Click “Process” to expand them. Search reveals the process; interrupted or failed turns stay expanded. Folding does not delete history or change Todo state.
+WebUI folds the steps of each turn into one row, while it runs and after. What the model says stays in view during the run, and what is going on right now is shown above the message box; a finished turn keeps its final answer. Click the row to expand the steps, or set “Steps” to “Open” in settings. Search reveals the process; interrupted or failed turns keep what was said. Folding does not delete history or change Todo state.
 
 WebUI automatically pages history near the top or bottom and stops at the history boundary, without paging buttons. Completed history keeps each user prompt, collapsed process and final answer together; expanded long processes remain paged internally. Click an image thumbnail to enlarge it; Escape, the backdrop or the close button dismisses the preview. Redundant trailing image markers are hidden when thumbnails are available; missing-image markers remain visible.
 

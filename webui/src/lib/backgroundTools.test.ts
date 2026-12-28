@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { backgroundPresentation, groupEmptyPolls } from './backgroundTools.ts';
+import { stepFailed } from './toolRuns.ts';
 import type { MsgPart, ToolRow } from './toolRows.ts';
 
 const poll = (id: string, overrides: Partial<ToolRow> = {}): ToolRow => ({
@@ -42,6 +43,25 @@ test('unknown or ambiguous poll output is neutral; arbitrary tools are never par
   for (const status of ['error', 'incomplete', 'waiting_approval'] as const) {
     assert.equal(backgroundPresentation(poll('a', { status })), undefined, 'retain the actual failure or approval state');
   }
+});
+
+test('a command that ran and failed says so, though the call itself is done', () => {
+  const ran = (output: string, name = 'bash') => backgroundPresentation(poll('a', { name, args: '{"command":"make"}', output }));
+  for (const output of ['FAILED_OUTPUT\n[exit code 7]', '[exit code 7]', '[exit code 7]\n\n(note: `timeout` clamped to 300s)',
+    'fatal: no\n[exit code 7]\n[hint] Git reported', `${'x'.repeat(100_000)}\n[exit code 7]`]) {
+    for (const name of ['bash', 'pwsh']) {
+      assert.deepEqual(ran(output, name), { cls: 'error', label: 'tool.exitCode', params: { code: 7 } });
+    }
+  }
+  assert.deepEqual(ran('[process terminated by signal]'), { cls: 'error', label: 'tool.failed' });
+  // Worked, was an answer, or only printed such a line.
+  for (const output of ['ok', 'ok\n[exit code 0]', '[exit code 1: no match or false, not a failure]', '[exit code 3]\n',
+    '[exit code 3]\nmore', 'see [exit code 3]', '[exit code 7]\n[exit code 0]', '[exit code 3]\n\nmore\n[exit code 0]',
+    '[exit code 0]\n\n(note: `timeout` clamped to 300s)', '[process terminated by signal]\n[exit code 0]',
+    '[exit code 7]\n\n[exit code 1: no match or false, not a failure]']) assert.equal(ran(output), undefined, output);
+  assert.equal(ran('[exit code 7]', 'read_file'), undefined);
+  assert.equal(stepFailed(poll('a', { name: 'bash', output: '[exit code 7]' })), true);
+  assert.equal(stepFailed(poll('a', { name: 'read_file', output: '[exit code 7]' })), false);
 });
 
 test('Bash and PowerShell start acknowledgements do not imply task completion', () => {

@@ -1883,14 +1883,35 @@ pub enum Msg<'a> {
         gutter: &'a str,
         n: usize,
     },
-    ToolsRun {
+    // What a run of steps came to, on the one row it closes into.
+    StepsOnFiles {
         count: usize,
     },
-    BrowserActions {
+    StepsSearching {
         count: usize,
     },
-    ToolsFailed {
-        failed: usize,
+    StepsRunning {
+        count: usize,
+    },
+    StepsOnWeb {
+        count: usize,
+    },
+    StepsInBrowser {
+        count: usize,
+    },
+    StepsDelegated {
+        count: usize,
+    },
+    /// The rest, beside any of the above.
+    StepsOther {
+        count: usize,
+    },
+    /// The rest, when there is nothing else.
+    StepsDone {
+        count: usize,
+    },
+    StepsFailed {
+        count: usize,
     },
     VerbSkill,
     VerbMemory,

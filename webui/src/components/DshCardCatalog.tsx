@@ -149,6 +149,13 @@ export function useDshBrowserCatalog() {
   return useContext(Catalog);
 }
 
+/** Whether a plugin draws this tool as a card in the session. */
+export function useIsToolCard(sessionId: string | null) {
+  const catalog = useContext(Catalog);
+  return useCallback((toolName: string) => Boolean(catalog && catalog.session === sessionId && catalog.tools.get(toolName)?.length),
+    [catalog, sessionId]);
+}
+
 export function SessionSettingsSection({assets, section, onClose}: {
   assets: DshCardAssets; section: SettingsSection; onClose: () => void;
 }) {

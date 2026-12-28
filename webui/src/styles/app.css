@@ -687,7 +687,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 0;
-  margin: 0 0 4px;
+  margin: 4px 0 12px;
   width: 100%;
 }
 
@@ -843,59 +843,6 @@ body {
 .hl-string { color: var(--app-code-string); }
 .hl-number { color: var(--app-code-number); }
 .hl-keyword { color: var(--app-code-keyword); }
-
-/* --- How many steps the conversation shows (session header) --- */
-.process-detail { position: relative; flex: none; margin-left: auto; }
-.process-detail ~ .session-info-toggle { margin-left: 0; }
-.process-detail-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--corner-radius-small);
-  background: transparent;
-  color: var(--app-secondary-foreground);
-  font: inherit;
-  font-size: 0.8125rem;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.process-detail-toggle:hover, .process-detail-toggle[aria-expanded="true"] { background: var(--app-ghost-button-hover-background); color: var(--app-primary-foreground); }
-.process-detail-toggle:focus-visible { outline: 2px solid var(--app-accent-color); outline-offset: -2px; }
-.process-detail-label { color: var(--app-caption-foreground); }
-.process-detail-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 200;
-  width: 290px;
-  max-width: calc(100vw - 16px);
-  padding: 4px;
-  border-radius: 16px;
-  background: var(--app-menu-background);
-  box-shadow: var(--app-elevation-panel);
-}
-.process-detail-menu button {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 8px 12px;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--app-menu-foreground);
-  font: inherit;
-  font-size: 0.875rem;
-  text-align: left;
-  cursor: pointer;
-}
-.process-detail-menu button:hover, .process-detail-menu button:focus-visible { background: var(--app-list-hover-background); outline: none; }
-.process-detail-menu span { flex: 1; min-width: 0; }
-.process-detail-menu small { display: block; color: var(--app-secondary-foreground); font-size: 0.75rem; }
-.process-detail-menu svg { flex-shrink: 0; }
 
 /* === Code Block (markdown / mono) === */
 .code-block-wrapper {
@@ -1199,6 +1146,16 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   margin-right: auto;
+}
+/* What the work is for comes first; what runs takes the room it leaves. */
+.conversation-activity-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--app-caption-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-size: 0.75rem;
 }
 .conversation-activity-hint {
   padding: 0 6px 3px 30px;
@@ -5542,6 +5499,7 @@ button.connection-status {
 .turn-process-chevron { display: inline-flex; flex-shrink: 0; transform: rotate(-90deg); transition: transform 0.15s; }
 .turn-process-toggle[aria-expanded="true"] .turn-process-chevron { transform: none; }
 .turn-process-duration { font-variant-numeric: tabular-nums; }
+.turn-process-failed { color: var(--app-error-foreground); }
 
 
 .msg-image-button {

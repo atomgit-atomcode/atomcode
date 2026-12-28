@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { processSummary, turnProcesses, type ProcessMessage } from './turnProcess.ts';
+import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessMessage } from './turnProcess.ts';
 import type { MsgPart } from './toolRows.ts';
 const fixture = (): ProcessMessage[] => [
   { role: 'user', ts: 1000, parts: [{ kind: 'text', text: 'implement' }] },
@@ -15,7 +15,7 @@ test('completed process has a separate final answer and duration, without mutati
   assert.deepEqual(group.finalParts, [{ kind: 'text', text: 'final answer' }]);
   assert.equal(JSON.stringify(messages), before);
 });
-test('active, interrupted, failed, and unresolved turns stay expanded', () => {
+test('active, interrupted, failed, and unresolved turns keep what was said', () => {
   assert.equal(turnProcesses(fixture(), true).get(1)!.foldable, false);
   for (const stop of ['cancelled', 'timeout', 'error']) {
     const messages = fixture(); messages[2].turnStop = stop;
@@ -26,6 +26,59 @@ test('active, interrupted, failed, and unresolved turns stay expanded', () => {
     if (part.kind === 'tool') part.tool.status = status;
     assert.equal(turnProcesses(messages).get(1)!.foldable, false);
   }
+});
+test('steps leave the page while a turn runs and after it stopped, and the answer alone stays once it is there', () => {
+  const live = turnProcesses(fixture(), true).get(1)!;
+  assert.equal(live.running, true); assert.equal(live.startedAt, 1000);
+  assert.equal(processView(live, false), 'words');
+  assert.equal(processView(live, true), 'all');
+  const done = turnProcesses(fixture()).get(1)!;
+  assert.equal(done.running, false);
+  assert.equal(processView(done, false), 'answer');
+  assert.equal(processView(done, 'words'), 'words', 'a turn that ended while it was being read keeps its words');
+  const messages = fixture(); messages[2].turnStop = 'cancelled';
+  const stopped = turnProcesses(messages).get(1)!;
+  assert.equal(stopped.stopped, true);
+  assert.equal(processView(stopped, false), 'words');
+  assert.equal(hasProcessRow(stopped), true);
+  messages[1].parts.pop();
+  assert.equal(hasProcessRow(turnProcesses(messages).get(1)!), false, 'nothing was done, so there is nothing to open');
+});
+test('a plan and a look at a running job are not steps', () => {
+  const messages = fixture();
+  messages[1].parts.push({ kind: 'tool', tool: { id: 'b', name: 'todowrite', args: '{}', status: 'done' } },
+    { kind: 'tool', tool: { id: 'c', name: 'bash_poll', args: '{}', status: 'done', output: 'status: running' } });
+  assert.equal(turnProcesses(messages).get(1)!.tools, 1);
+});
+test('the count does not go up and down with every look at a job, and the row stays', () => {
+  const poll = (status: 'pending' | 'done' | 'error' | 'incomplete', output?: string): MsgPart =>
+    ({ kind: 'tool', tool: { id: 'p', name: 'bash_poll', args: '{}', status, output } });
+  const turn = (last: MsgPart, turnStop?: string): ProcessMessage[] => [...fixture().slice(0, 2), { role: 'assistant', turnStop, parts: [last] }];
+  const looking = turnProcesses(turn(poll('pending')), true).get(1)!;
+  assert.equal(looking.tools, 1);
+  assert.equal(turnProcesses(turn(poll('done', 'status: running')), true).get(1)!.tools, 1);
+  assert.equal(turnProcesses(turn(poll('incomplete'), 'cancelled')).get(1)!.tools, 1);
+  const failed = turnProcesses(turn(poll('error')), true).get(1)!;
+  assert.deepEqual([failed.tools, failed.failed], [2, 1], 'one that failed is a step');
+  // With nothing else done, there is still something behind the row.
+  for (const last of [poll('pending'), poll('done', 'status: running')]) {
+    const only = turnProcesses([fixture()[0], { role: 'assistant', parts: [last] }], true).get(1)!;
+    assert.equal(only.tools, 0);
+    assert.equal(hasProcessRow(only), true);
+    assert.equal(processView(only, false), 'words');
+  }
+});
+test('a turn knows whether anything was said in it, wherever that was', () => {
+  const step: MsgPart = { kind: 'tool', tool: { id: 'x', name: 'bash', args: '{}', status: 'incomplete' } };
+  assert.equal(turnProcesses([...fixture().slice(0, 2), { role: 'assistant', parts: [step] }]).get(2)!.said, true);
+  assert.equal(turnProcesses([fixture()[0], { role: 'assistant', parts: [step] }]).get(1)!.said, false);
+});
+test('a step cut short by stopping the turn did not fail', () => {
+  const messages = fixture().slice(0, 2);
+  messages[1].turnStop = 'cancelled';
+  messages[1].parts.push({ kind: 'tool', tool: { id: 'b', name: 'bash', args: '{}', status: 'incomplete' } },
+    { kind: 'tool', tool: { id: 'c', name: 'bash', args: '{}', status: 'error' } });
+  assert.equal(turnProcesses(messages).get(1)!.failed, 1);
 });
 test('one message can contain both process and final answer; tool-only tails never fold', () => {
   const messages = fixture(); messages[1].parts.push(...messages.pop()!.parts);

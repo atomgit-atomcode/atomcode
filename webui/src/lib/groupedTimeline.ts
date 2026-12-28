@@ -1,12 +1,13 @@
-import { boundedTimelineRange, type TimelineMessage } from './timelineMemory.ts';
-import type { TurnProcess } from './turnProcess.ts';
+import { boundedTimelineRange, speaks, type TimelineMessage } from './timelineMemory.ts';
+import type { ProcessView, TurnProcess } from './turnProcess.ts';
 import { selfStartedTurns } from './turnBoundary.ts';
 
 /** Outer pages never cut a collapsed conversation in half. Expanded processes
  * retain a bounded inner window; only their user prompt and final answer are
  * pinned around it. Indexes still address the sole display/archive store. */
 export function groupedTimelinePage(messages: readonly TimelineMessage[], size: number, start: number | null,
-  budget: number, processes: ReadonlyMap<number, TurnProcess>, expanded: (process: TurnProcess) => boolean) {
+  budget: number, processes: ReadonlyMap<number, TurnProcess>, viewOf: (process: TurnProcess) => ProcessView,
+  isCard: (toolName: string) => boolean = () => false) {
   const range = boundedTimelineRange(messages, size, start, budget);
   // Group expansion is presentation only. Freeze/resume the original bounded
   // window so an earlier collapsed process cannot evict newer conversations.
@@ -26,8 +27,8 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
     // No-process/simple turns are complete too, unless exceptionally large.
     let process = processes.get(group.end - 1);
     for (let index = group.start; !process && index < group.end; index++) process = processes.get(index);
-    const collapsed = process?.foldable && !expanded(process);
-    if (collapsed && process) {
+    const view = process && viewOf(process);
+    if (view === 'answer' && process) {
       range.start = Math.min(range.start, group.start);
       range.end = Math.max(range.end, group.end);
       if (messages[group.start].role === 'user') selected.add(group.start);
@@ -40,6 +41,18 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
     } else {
       const from = Math.max(group.start, range.start), end = Math.min(group.end, range.end);
       for (let index = from; index < end; index++) { selected.add(index); processIndexes.add(index); }
+      // Rounds of steps alone draw nothing while the steps are away. Reach past
+      // them for what was said, or a long stretch of work leaves the page empty.
+      if (view === 'words') {
+        let room = size;
+        for (let index = from; index < end; index++) if (speaks(messages[index], isCard)) room--;
+        const reach = (index: number) => {
+          if (!speaks(messages[index], isCard)) return;
+          selected.add(index); processIndexes.add(index); room--;
+        };
+        for (let index = from - 1; index >= group.start && room > 0; index--) { reach(index); range.start = index; }
+        for (let index = end; index < group.end && room > 0; index++) { reach(index); range.end = index + 1; }
+      }
       if (messages[group.start].role === 'user') selected.add(group.start);
       if (process?.foldable) selected.add(process.last);
       // Small adjacent rows, e.g. a user prompt followed by a simple answer,

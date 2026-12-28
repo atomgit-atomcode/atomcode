@@ -1,5 +1,5 @@
 import type { MsgPart } from './toolRows.ts';
-import { stepFailed } from './toolRuns.ts';
+import { shouldShowToolRow, stepFailed } from './toolRuns.ts';
 import { selfStartedTurns } from './turnBoundary.ts';
 
 export interface ProcessMessage {
@@ -35,18 +35,30 @@ function hasLegacyDisconnect(text: string): boolean {
 export function processSummary(message: ProcessMessage) {
   let finalStart = 0;
   let tools = 0;
+  let looks = 0;
   let failed = 0;
+  let said = false;
   let firstTool: string | undefined;
+  // A step the person stopped did not fail.
+  const stopped = message.turnStop === 'cancelled';
   let unsafe = Boolean(message.turnStop && !['finished', 'stopped', 'completed', 'end_turn', 'stop'].includes(message.turnStop));
   message.parts.forEach((part, index) => {
     if (part.kind !== 'text') finalStart = index + 1;
     if (part.kind === 'tool') {
-      tools++; firstTool ??= part.tool.id;
-      if (stepFailed(part.tool)) failed++;
+      firstTool ??= part.tool.id;
+      const broke = stepFailed(part.tool) && !(stopped && part.tool.status === 'incomplete');
+      if (broke) failed++;
+      // Looking in on a job that is going well is not one more thing done, and
+      // nor is it while the look lasts: the count would go up and down again.
+      if (part.tool.name === 'bash_poll' && part.tool.status !== 'waiting_approval' && !broke) looks++;
+      else if (shouldShowToolRow(part.tool)) tools++;
       if (['pending', 'waiting_approval', 'incomplete'].includes(part.tool.status)) unsafe = true;
-    } else if (part.kind !== 'text' || hasLegacyDisconnect(part.text)) unsafe = true;
+    } else {
+      if (part.text.trim()) said = true;
+      if (part.kind !== 'text' || hasLegacyDisconnect(part.text)) unsafe = true;
+    }
   });
-  return { tools, failed, firstTool, unsafe, finalStart, parts: message.parts.length,
+  return { tools, looks, failed, said, firstTool, unsafe, finalStart, parts: message.parts.length,
     hasAnswer: message.parts.slice(finalStart).some(part => part.kind === 'text' && Boolean(part.text.trim())) };
 }
 export interface TurnProcess {
@@ -55,11 +67,41 @@ export interface TurnProcess {
   last: number;
   finalParts: MsgPart[];
   tools: number;
+  /** Looks at a background job, which are behind the row but not counted. */
+  looks: number;
   failed: number;
+  /** Whether anything was said in it. */
+  said: boolean;
   steps: number;
   duration?: number;
   retryDiagnostics?: string[];
+  /** Over, with an answer of its own: the rest may leave the page. */
   foldable: boolean;
+  /** Still being worked on, and since when. */
+  running: boolean;
+  startedAt?: number;
+  /** The person stopped it. */
+  stopped: boolean;
+}
+
+/** What of a turn is on the page: its answer, what was said without the steps,
+ * or all of it. */
+export type ProcessView = 'answer' | 'words' | 'all';
+
+/** What the reader chose for a turn. `words` is kept for one that finished
+ * while they were reading it: nothing they were on may go away. */
+export type ProcessChoice = boolean | 'words';
+
+/** Whether there is anything behind the row of a turn. */
+export function hasProcessRow(process: TurnProcess): boolean {
+  return process.foldable || process.tools > 0 || process.looks > 0;
+}
+
+/** Steps are never on the page unasked. What was said stays while the turn has
+ * no answer to stand for it. */
+export function processView(process: TurnProcess, choice: ProcessChoice): ProcessView {
+  if (choice === true) return 'all';
+  return process.foldable && !choice ? 'answer' : 'words';
 }
 
 /** Never a row number: earlier pages arriving would rename every turn, and
@@ -93,7 +135,9 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
     const user = messages[start].role === 'user' ? messages[start] : undefined;
     const indexes: number[] = [];
     let tools = 0;
+    let looks = 0;
     let failed = 0;
+    let said = false;
     let parts = 0;
     let retryDiagnostics: string[] | undefined;
     let tailSummary: ReturnType<typeof processSummary> | undefined;
@@ -110,7 +154,9 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
       tailSummary = summary;
       parts += summary.parts ?? 0;
       tools += summary.tools ?? 0;
+      looks += summary.looks ?? 0;
       failed += summary.failed ?? 0;
+      said ||= summary.said ?? false;
       firstTool ??= summary.firstTool;
       unsafe ||= summary.unsafe;
     }
@@ -131,9 +177,11 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
         names.set(name, same + 1);
         const group: TurnProcess = {
           key: same ? `${name}/${same}` : name,
-          first: indexes[0], last, finalParts, tools, failed, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
+          first: indexes[0], last, finalParts, tools, looks, failed, said, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
           duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
           foldable: hasAnswer && !unsafe && !(running && (end === messages.length || tail.ts == null)),
+          running: running && end === messages.length, startedAt: user?.ts,
+          stopped: tail.turnStop === 'cancelled',
         };
         for (const index of indexes) result.set(index, group);
       }

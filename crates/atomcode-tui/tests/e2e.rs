@@ -5550,18 +5550,16 @@ async fn a_command_and_a_key_share_one_implementation() {
 
     // Step the cycle once with the key, then step it once with the command from
     // the same starting point. If they were two implementations the two screens
-    // would differ. The cycle is four states (`full → head → each → group →
-    // full`), so after the key takes its one step we run the rest of the way
-    // round to `full` before the command takes its one step.
-    s.term.press(KeyPress::ctrl('t')); // full -> head
+    // would differ. The cycle is three states (`group → head → each → group`),
+    // so after the key takes its one step we run the rest of the way round
+    // before the command takes its one step.
+    s.term.press(KeyPress::ctrl('t')); // group -> head
     s.quiet().await;
     let by_key = s.screen();
 
     s.term.press(KeyPress::ctrl('t')); // head -> each
     s.quiet().await;
-    s.term.press(KeyPress::ctrl('t')); // each -> group
-    s.quiet().await;
-    s.term.press(KeyPress::ctrl('t')); // group -> full, back to the start
+    s.term.press(KeyPress::ctrl('t')); // each -> group, back to the start
     s.quiet().await;
     s.term.type_line("/tools");
     s.quiet().await;
