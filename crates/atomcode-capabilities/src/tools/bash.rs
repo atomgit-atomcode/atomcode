@@ -162,7 +162,7 @@ pub use background::{
     drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
     BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
-pub use background::{job_finished, polled_status, started_job, PolledStatus};
+pub use background::{job_finished, polled_status, started_job, stopped_status, PolledStatus};
 
 /// `bash`, run in whichever execution world it was handed.
 ///
@@ -6776,6 +6776,24 @@ mod tests {
             (
                 json!({"command":"echo look; grep needle a.txt","output_tail_lines":1}),
                 None,
+            ),
+            (
+                json!({"command":"cd . && grep needle a.txt 2>/dev/null"}),
+                None,
+            ),
+            // It never came to the question, whether or not it was let say so.
+            (json!({"command":"cd nope && grep needle a.txt"}), Some(1)),
+            (
+                json!({"command":"cd nope 2>/dev/null && grep needle a.txt"}),
+                Some(1),
+            ),
+            (
+                json!({"command":"(cd nope && grep needle a.txt) 2>/dev/null"}),
+                Some(1),
+            ),
+            (
+                json!({"command":"cat nope 2>&1 && grep needle a.txt"}),
+                Some(1),
             ),
             // Asked wrongly, it says so and has failed.
             (json!({"command":"grep needle missing.txt"}), Some(2)),

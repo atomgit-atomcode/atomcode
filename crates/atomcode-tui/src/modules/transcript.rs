@@ -93,10 +93,10 @@ struct Open {
 const SLOW_AFTER_MS: u64 = 1_000;
 
 impl Open {
-    /// Put what a `bash_poll` found on the row that started the job. `false`
-    /// when it has to speak for itself.
+    /// Put what a `bash_poll` or `bash_kill` found on the row that started the
+    /// job. `false` when it has to speak for itself.
     fn hear_from_job(&mut self, poll: &ToolCallBlock, out: &mut StreamWriter<'_>) -> bool {
-        let Some(job) = polled_job(&poll.name, &poll.args) else {
+        let Some(job) = poll.job_heard() else {
             return false;
         };
         let Some((id, block)) = self.jobs.get_mut(&job) else {
@@ -107,7 +107,8 @@ impl Open {
         }
         let id = *id;
         out.amend(id, Arc::new(block.clone()));
-        if !block.is_running() {
+        // One asked to stop is still polled for the last it wrote.
+        if !block.is_running() && poll.name != "bash_kill" {
             out.settle(id);
             self.jobs.remove(&job);
         }
@@ -731,9 +732,9 @@ impl Producer for Transcript {
                 match open.calls.remove(call_id) {
                     Some((id, block)) => {
                         let mut block = block.with(outcome);
-                        if block.told {
-                            block.told = open.hear_from_job(&block, out);
-                        }
+                        // The row that started a job says it was stopped; the
+                        // one that stopped it is a step of its own.
+                        block.told = open.hear_from_job(&block, out) && block.told;
                         out.amend(id, Arc::new(block.clone()));
                         match atomcode_capabilities::tools::bash::started_job(content) {
                             Some(job) if block.is_running() => {
@@ -1067,8 +1068,10 @@ impl Producer for Transcript {
                 // Still going, and nothing after this turn will come back to
                 // its row: the result is announced on its own when it lands.
                 for (_, (id, mut block)) in open.jobs.drain() {
-                    block.job = Some(crate::content::Job::Left);
-                    out.amend(id, Arc::new(block));
+                    if block.is_running() {
+                        block.job = Some(crate::content::Job::Left);
+                        out.amend(id, Arc::new(block));
+                    }
                     out.settle(id);
                 }
                 if let Some(sources) = std::mem::take(&mut open.sources).without_mentioned_links() {

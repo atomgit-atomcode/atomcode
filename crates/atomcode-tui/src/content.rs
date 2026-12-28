@@ -12,7 +12,9 @@ use crate::i18n::product::{t as pt, Msg as PMsg};
 use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
-use atomcode_capabilities::tools::bash::{failed_exit, polled_status, started_job, PolledStatus};
+use atomcode_capabilities::tools::bash::{
+    failed_exit, polled_status, started_job, stopped_status, PolledStatus,
+};
 use atomcode_capabilities::tools::request_user_input::{
     parse_batch, read_result, ReadAnswer, REQUEST_USER_INPUT_KIND,
 };
@@ -1494,9 +1496,11 @@ pub struct ToolCallBlock {
 
 /// The job a `bash_poll` call asks after.
 pub(crate) fn polled_job(name: &str, args: &str) -> Option<String> {
-    if name != "bash_poll" {
-        return None;
-    }
+    (name == "bash_poll").then(|| named_job(args))?
+}
+
+/// The job a `bash_poll` or `bash_kill` call names.
+fn named_job(args: &str) -> Option<String> {
     let args: serde_json::Value = serde_json::from_str(args).ok()?;
     let job = args.get("job_id")?.as_str()?;
     (!job.is_empty()).then(|| job.to_owned())
@@ -1578,12 +1582,24 @@ impl ToolCallBlock {
         self.told || (self.is_todo() && matches!(self.outcome, Outcome::Pending | Outcome::Ok(_)))
     }
 
+    /// The job this call has heard from: one it polled, or asked to stop.
+    pub(crate) fn job_heard(&self) -> Option<String> {
+        matches!(self.name.as_str(), "bash_poll" | "bash_kill").then(|| named_job(&self.args))?
+    }
+
     /// A later look at the job this call started: its output, and how it is
     /// doing now. `false` when the look itself failed and has news of its own.
+    ///
+    /// Asking it to stop counts as one, whose news is only that it did.
     pub(crate) fn hear_from_job(&mut self, looked: &Self) -> bool {
         let Outcome::Ok(text) = &looked.outcome else {
             return false;
         };
+        if looked.name == "bash_kill" {
+            let status = stopped_status(text);
+            self.job = status.map(Job::from).or(self.job);
+            return status.is_some();
+        }
         let Some((status, body)) = polled_status(text) else {
             return false;
         };

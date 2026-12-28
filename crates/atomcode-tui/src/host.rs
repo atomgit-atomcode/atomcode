@@ -15901,6 +15901,67 @@ mod tests {
     }
 
     #[test]
+    fn a_background_command_that_was_stopped_says_so_on_the_row_that_started_it() {
+        let _locale = crate::i18n::test_lock();
+        let start = serde_json::json!({"command": "npm run dev", "intent": "起开发服务器"});
+        let job = serde_json::json!({"job_id": "bg-1", "intent": "停掉它"});
+        let asked = "Requested a stop for background job bg-1 (`npm run dev`). \
+                     Poll it to check its status and collect output.";
+        let late = "Background job bg-1 (`npm run dev`) could not be signalled \
+                    (exited (code 1)). Poll it to collect its output.";
+        let gone = "bash_kill: no background job 'bg-1'";
+        let running = "● 起开发服务器 · 后台运行中";
+        for (said, failed, now, polled, left) in [
+            (
+                asked,
+                false,
+                "— 起开发服务器 · 已停止",
+                Some("bye\nstatus: killed"),
+                "— 起开发服务器 · 已停止",
+            ),
+            // It had ended by itself, and the answer says how.
+            (
+                late,
+                false,
+                "● 起开发服务器 · 退出码 1",
+                Some("status: exited (code 1)"),
+                "● 起开发服务器 · 退出码 1",
+            ),
+            // Nothing was stopped, and the row goes on saying so.
+            (gone, true, running, None, "● 起开发服务器 · 已转到后台"),
+        ] {
+            for poll in [None, polled] {
+                let h = host();
+                h.presentation
+                    .write()
+                    .unwrap()
+                    .set_tool_output(ToolOutput::Each);
+                let step = |n: u32, name: &str, args: &serde_json::Value, said: (&str, bool)| {
+                    let call = (&*n.to_string(), name, args.clone(), Some(said));
+                    round(&h, n, "", &[call]);
+                };
+                step(1, "bash_start", &start, (STARTED, false));
+                assert_eq!(written(&h)[0].trim_start(), running);
+                step(2, "bash_kill", &job, (said, failed));
+                let rows = written(&h);
+                assert_eq!(rows[0].trim_start(), now, "{rows:?}");
+                assert!(rows[1].contains("停掉它"), "a step of its own: {rows:?}");
+                // The poll it asks for is told on the same row.
+                if let Some(end) = poll {
+                    step(3, "bash_poll", &job, (end, false));
+                    assert_eq!(written(&h), rows);
+                }
+                h.absorb(&SessionEvent::TurnEnd {
+                    turn: 1,
+                    stop: atomcode_kernel::event::StopReason::Stopped,
+                    error: None,
+                });
+                assert_eq!(written(&h)[0].trim_start(), left);
+            }
+        }
+    }
+
+    #[test]
     fn a_look_at_a_background_command_that_failed_is_drawn() {
         let _locale = crate::i18n::test_lock();
         let h = host();
