@@ -352,11 +352,17 @@ fn names_hidden(pattern: &str) -> bool {
 /// Which files a content search is limited to: globs separated by commas, the ones that
 /// start with `!` leaving files out. A glob without a `/` is about the name of the file,
 /// wherever it is; one with a `/` about the path from the directory that is searched, or
-/// from the working directory.
+/// from the working directory. Only one written from the root of the disk is about the
+/// whole path: what lies above the project is no reason to leave a file out.
 pub(super) struct FileFilter {
-    wanted: Vec<GlobSet>,
-    unwanted: Vec<GlobSet>,
+    wanted: Vec<FileMatcher>,
+    unwanted: Vec<FileMatcher>,
     bases: Vec<PathBuf>,
+}
+
+struct FileMatcher {
+    globs: GlobSet,
+    whole_path: bool,
 }
 
 impl FileFilter {
@@ -380,19 +386,32 @@ impl FileFilter {
             if full.ends_with('/') {
                 full.push_str("**");
             }
-            list.push(compile(&full)?);
+            list.push(FileMatcher {
+                globs: compile(&full)?,
+                whole_path: super::is_absolute_path(glob),
+            });
         }
         Ok(filter)
     }
 
+    /// `path` is in one of the bases, or it is where a link in one of them leads. The link
+    /// has been asked about by its own name then, and that is the one the globs are about.
     pub(super) fn lets_through(&self, path: &Path) -> bool {
-        let named = |globs: &[GlobSet]| {
-            globs.iter().any(|glob| {
-                glob.is_match(path)
-                    || self.bases.iter().any(|base| {
-                        path.strip_prefix(base)
-                            .is_ok_and(|relative| glob.is_match(relative))
-                    })
+        let inside: Vec<&Path> = self
+            .bases
+            .iter()
+            .filter_map(|base| path.strip_prefix(base).ok())
+            .collect();
+        if inside.is_empty() {
+            return true;
+        }
+        let named = |matchers: &[FileMatcher]| {
+            matchers.iter().any(|matcher| {
+                if matcher.whole_path {
+                    matcher.globs.is_match(path)
+                } else {
+                    inside.iter().any(|path| matcher.globs.is_match(path))
+                }
             })
         };
         (self.wanted.is_empty() || named(&self.wanted)) && !named(&self.unwanted)
@@ -764,6 +783,25 @@ mod tests {
             }
         }
         assert!(FileFilter::new("*.{ts", vec![]).is_err());
+    }
+
+    #[test]
+    fn a_file_filter_is_not_about_what_lies_above_the_project() {
+        let base = PathBuf::from("/home/me/tests/src/proj");
+        for (globs, lets_through) in [
+            ("!**/tests/**", true),
+            ("**/tests/**", false),
+            ("src/", false),
+            ("**/src/**", false),
+            ("!/home/me/tests/**", false),
+        ] {
+            let filter = FileFilter::new(globs, vec![base.clone()]).unwrap();
+            assert_eq!(
+                filter.lets_through(&base.join("lib/a.ts")),
+                lets_through,
+                "{globs}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -186,7 +186,7 @@ impl Tool for EditFileTool {
         // match fails do we coerce BOTH old_string and new_string to the file's EOL — that
         // rescues an LF-copied edit of a CRLF file without injecting mixed endings, and
         // (unlike coercing unconditionally) leaves verbatim edits of LF files untouched.
-        let literal = content.matches(&a.old_string).count();
+        let literal = literal_matches(&content, &a.old_string);
         let (old_match, new_match, count) = if literal > 0 {
             // One line of a file that ends every line with CRLF matches as it is, and
             // the lines the edit adds must end the same way.
@@ -645,6 +645,16 @@ pub fn unified_diff(old_file: &str, new_file: &str, paths: Option<(&str, &str)>)
 pub(super) fn crlf_only(content: &str) -> bool {
     let crlf = content.matches("\r\n").count();
     crlf > 0 && content.matches('\n').count() == crlf
+}
+
+/// How often `old` stands in `content` as it is. Where every line ends with CRLF, one that
+/// ends lines with a bare `\n` does not: starting with it, `old` would be found from the
+/// middle of a line end on, and the `\r` before it stay behind.
+pub(super) fn literal_matches(content: &str, old: &str) -> usize {
+    if old.replace("\r\n", "").contains('\n') && crlf_only(content) {
+        return 0;
+    }
+    content.matches(old).count()
 }
 
 /// Number of leading whitespace **characters** in `s`. Counts Unicode
@@ -1918,6 +1928,30 @@ mod tests {
     }
 
     /// An edit of one line of a CRLF file that puts in several.
+    #[tokio::test]
+    async fn a_line_end_of_a_crlf_file_is_never_cut_in_two() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.txt");
+        for (old, new, left) in [
+            ("\nfoo", "", "bar\r\nbaz\r\n"),
+            ("\nfoo", "\nfood", "bar\r\nfood\r\nbaz\r\n"),
+            ("\n", "\n", "bar\r\nfoo\r\nbaz\r\n"),
+        ] {
+            std::fs::write(&path, "bar\r\nfoo\r\nbaz\r\n").unwrap();
+            let args = json!({"file_path": "a.txt", "old_string": old, "new_string": new});
+            EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left, "{old:?}");
+            std::fs::write(&path, "bar\r\nfoo\r\nbaz\r\n").unwrap();
+            let args = json!({"search": old, "replace": new, "path": "."});
+            crate::tools::search_replace::SearchReplaceTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left, "{old:?}");
+        }
+    }
+
     #[tokio::test]
     async fn lines_added_to_a_crlf_file_end_the_way_its_lines_do() {
         let d = tempfile::tempdir().unwrap();

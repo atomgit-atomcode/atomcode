@@ -2327,11 +2327,13 @@ impl<'a> BatchSearcher<'a> {
     }
 
     /// Search one file, decoded first when it is text in a legacy encoding: its bytes
-    /// neither contain a pattern in that script nor make rows anybody can read.
+    /// neither contain a pattern in that script nor make rows anybody can read, and the `.`
+    /// of `printf.*msg` stands for none of them. Only plain ASCII text is the same in both.
     fn search_file(&mut self, path: &Path, found: &mut SearchResult) -> std::io::Result<()> {
         let max = self.query.max_matches;
         let legacy = crate::tools::encoding::has_text_extension(path);
-        if legacy && !self.query.pattern.is_ascii() {
+        let pattern = &self.query.pattern;
+        if legacy && !(pattern.is_ascii() && regex::escape(pattern) == *pattern) {
             if let Some(bytes) = read_small_file(path)? {
                 let text = legacy_text(path, &bytes);
                 let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
@@ -2363,6 +2365,50 @@ impl<'a> BatchSearcher<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether [`FileSystem::search`] on this machine finds `pattern` in one of `files`, written
+/// in upper or lower case. For the rules that say which files a search may read: asked in
+/// any other way, they would let through what it then shows. `None` for a pattern that
+/// cannot be searched for.
+#[cfg(feature = "tools")]
+pub(crate) fn found_in_any(
+    pattern: &str,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Option<bool> {
+    // In any case `[^a]` leaves out `A` as well, which the search itself may not.
+    let cases: &[bool] = if pattern.contains("[^") {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    let queries: Vec<SearchQuery> = cases
+        .iter()
+        .map(|case_insensitive| SearchQuery {
+            pattern: pattern.to_string(),
+            case_insensitive: *case_insensitive,
+            context: 0,
+            max_matches: 1,
+            skip_dir: Arc::new(|_| false),
+            skip_file: Arc::new(|_| false),
+            cancel: CancellationToken::new(),
+            walk: WalkOptions::default(),
+        })
+        .collect();
+    let world = LocalFs::unfenced();
+    let mut searchers = Vec::new();
+    for query in &queries {
+        let matcher = build_matcher(query).ok()?;
+        let now = std::time::Instant::now();
+        searchers.push(BatchSearcher::new(&world, query, &matcher, now));
+    }
+    Some(files.into_iter().any(|path| {
+        searchers.iter_mut().any(|searcher| {
+            let mut found = SearchResult::default();
+            let _ = searcher.search_file(&path, &mut found);
+            found.matches > 0
+        })
+    }))
 }
 
 /// The bytes of a file no larger than the search may hold; `None` for a larger one.
@@ -2706,6 +2752,39 @@ fn local_walker(root: &Path, skip_dir: SkipDir) -> ignore::Walk {
         .build()
 }
 
+/// Whether `pattern` is about more than one line: it asks for text across them without
+/// naming a line end, or names one among the characters of a class. Any other place for one
+/// is refused by a matcher that goes line by line, but in a class it is dropped in silence,
+/// and `[\r\n]` would find nothing anywhere.
+#[cfg(feature = "tools")]
+fn spans_lines(pattern: &str) -> bool {
+    if SPANS_LINES.iter().any(|asks| pattern.contains(asks)) {
+        return true;
+    }
+    // The classes that are open, and whether each says what does *not* match.
+    let mut negated: Vec<bool> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        let line_end = match c {
+            '\\' => chars.next() == Some('n'),
+            '[' => {
+                negated.push(chars.next_if_eq(&'^').is_some());
+                chars.next_if_eq(&']');
+                false
+            }
+            ']' => {
+                negated.pop();
+                false
+            }
+            c => c == '\n',
+        };
+        if line_end && !negated.is_empty() && !negated.contains(&true) {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a pattern asks for text across lines without naming a line end: a class of
 /// everything, or `.` made to match everything.
 #[cfg(feature = "tools")]
@@ -2724,7 +2803,7 @@ fn build_matcher(query: &SearchQuery) -> Result<grep::regex::RegexMatcher, FsErr
             .multi_line(true);
         builder
     };
-    if !SPANS_LINES.iter().any(|asks| query.pattern.contains(asks)) {
+    if !spans_lines(&query.pattern) {
         // `$` stands before `\r\n` as well as before `\n`. This refuses a pattern that
         // names a line end, which one naming only `\r` means as a character of the line.
         if let Ok(matcher) = builder().crlf(true).build(&query.pattern) {

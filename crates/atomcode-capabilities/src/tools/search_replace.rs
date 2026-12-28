@@ -13,6 +13,7 @@ use globset::{Glob, GlobMatcher};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -317,7 +318,7 @@ impl Tool for SearchReplaceTool {
         // tolerated per-file — see sr_scan).
         let re = if a.regex {
             // As `grep` finds it: `^` and `$` are the ends of a line.
-            match regex::RegexBuilder::new(&a.search).multi_line(true).build() {
+            match compile_search(&a.search) {
                 Ok(r) => Some(r),
                 Err(e) => return err(format!("search_replace: invalid regex '{}': {e}", a.search)),
             }
@@ -721,7 +722,10 @@ async fn sr_scan(
     glob_filter: Option<&FileGlob>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<PlannedEdit>, usize, NotSearched), crate::world::FsError> {
-    let mut modified = Vec::new();
+    let mut modified: Vec<PlannedEdit> = Vec::new();
+    // Which of them each file is: a link to one found as well is the same file, and what
+    // is written through the one would not be what the other was planned on.
+    let mut planned: HashMap<PathBuf, usize> = HashMap::new();
     let mut skipped = NotSearched::default();
     let mut scanned = 0usize;
     // The caller discards the plan on cancellation, including a partial walk.
@@ -753,6 +757,14 @@ async fn sr_scan(
         let (content, encoding) = (decoded.text, decoded.encoding);
         scanned += 1;
         if let Some((new_content, count)) = replace_in(&content, re, &args.search, &args.replace) {
+            let real = world.canonicalize(&path).await.unwrap_or(path.clone());
+            if let Some(at) = planned.get(&real) {
+                if path == real {
+                    modified[*at].path = path;
+                }
+                continue;
+            }
+            planned.insert(real, modified.len());
             modified.push(PlannedEdit {
                 path,
                 before: content,
@@ -834,6 +846,46 @@ fn validate_replacement(re: &regex::Regex, replace: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// `content` as a regex `search` is run over it. In a file that ends every line with CRLF,
+/// `$` is not before the `\r`, `.*` takes it along, and the lines a replacement adds would
+/// end differently. So the line ends are put aside (the text is a copy then), unless the
+/// pattern is about them.
+fn without_crlf<'a>(content: &'a str, search: &str) -> std::borrow::Cow<'a, str> {
+    let named = search.contains('\r') || search.contains("\\r");
+    if !named && super::edit::crlf_only(content) {
+        std::borrow::Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    }
+}
+
+/// Whether a call looking for `search` finds it in the file at `path`: what [`sr_scan`] and
+/// [`replace_in`] ask of each file, for the rules that say which ones it may touch.
+pub(super) fn found_in(path: &Path, re: Option<&regex::Regex>, search: &str) -> bool {
+    let small =
+        std::fs::metadata(path).is_ok_and(|info| info.len() <= super::read::MAX_IN_MEMORY_BYTES);
+    let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
+        return false;
+    };
+    let Some(decoded) = super::encoding::decode_for_edit(path, &bytes) else {
+        return false;
+    };
+    let content = decoded.text;
+    match re {
+        Some(re) => re.is_match(&without_crlf(&content, search)),
+        None => {
+            super::edit::literal_matches(&content, search) > 0
+                || content.contains(&coerce_eol(search, "\r\n"))
+                || content.contains(&coerce_eol(search, "\n"))
+        }
+    }
+}
+
+/// The regex a call looks for: `^` and `$` stand at every line.
+pub(super) fn compile_search(search: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(search).multi_line(true).build()
+}
+
 /// The replacement for one file's content, or `None` when nothing changes. Pure, so
 /// the world only ever sees a read and a write.
 fn replace_in(
@@ -844,25 +896,15 @@ fn replace_in(
 ) -> Option<(String, usize)> {
     let (new_content, count) = match re {
         Some(re) => {
-            // In a file that ends every line with CRLF, `$` is not before the `\r`, `.*`
-            // takes it along, and the lines a replacement adds would end differently. So
-            // the line ends are put aside, unless the pattern is about them.
-            let crlf = super::edit::crlf_only(content)
-                && !(search.contains('\r') || search.contains("\\r"));
-            let text = if crlf {
-                std::borrow::Cow::Owned(content.replace("\r\n", "\n"))
-            } else {
-                std::borrow::Cow::Borrowed(content)
-            };
+            let text = without_crlf(content, search);
             let count = re.find_iter(&text).count();
             if count == 0 {
                 return None;
             }
             let replaced = re.replace_all(&text, replace);
-            let replaced = if crlf {
-                coerce_eol(&replaced, "\r\n")
-            } else {
-                replaced.into_owned()
+            let replaced = match text {
+                std::borrow::Cow::Owned(_) => coerce_eol(&replaced, "\r\n"),
+                std::borrow::Cow::Borrowed(_) => replaced.into_owned(),
             };
             (replaced, count)
         }
@@ -872,7 +914,7 @@ fn replace_in(
             // that fails do we coerce BOTH to THIS file's EOL — rescuing an LF-copied
             // multi-line search against a CRLF file without injecting mixed endings.
             // Plain string replace keeps `$1` etc. verbatim (no capture-group expansion).
-            let literal = content.matches(search).count();
+            let literal = super::edit::literal_matches(content, search);
             let (needle, repl, count) = if literal > 0 {
                 let replace = if super::edit::crlf_only(content) {
                     coerce_eol(replace, "\r\n")
@@ -1375,6 +1417,32 @@ mod tests {
                 std::fs::read_to_string(d.path().join(file)).unwrap(),
                 "fn new() {}\n"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_and_a_link_to_it_are_changed_once() {
+        let d = tempfile::tempdir().unwrap();
+        for (file, link) in [("AGENTS.md", "CLAUDE.md"), ("b.md", "a.md")] {
+            std::fs::write(d.path().join(file), "term, term\n").unwrap();
+            std::os::unix::fs::symlink(file, d.path().join(link)).unwrap();
+        }
+        let args = json!({"search": "term", "replace": "a term", "glob": "*.md"});
+        let result = SearchReplaceTool::default()
+            .execute(&args.to_string(), &ctx(d.path()))
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("4 replacements across 2 files"),
+            "{}",
+            result.content
+        );
+        for (file, link) in [("AGENTS.md", "CLAUDE.md"), ("b.md", "a.md")] {
+            let text = std::fs::read_to_string(d.path().join(file)).unwrap();
+            assert_eq!(text, "a term, a term\n");
+            let link = std::fs::symlink_metadata(d.path().join(link)).unwrap();
+            assert!(link.file_type().is_symlink());
         }
     }
 

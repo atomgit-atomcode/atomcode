@@ -879,6 +879,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_end_in_a_class_matches_across_lines() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("lf.ts", "foo(\n  bar)\n"),
+            ("crlf.ts", "foo(\r\n  bar)\r\n"),
+        ] {
+            std::fs::write(d.path().join(name), text).unwrap();
+        }
+        for pattern in [
+            r"foo\([\r\n]+\s*bar",
+            r"foo\([\s\n]*bar",
+            "foo\\([ \r\n]*bar",
+            r"foo(.|[\r\n])*bar",
+        ] {
+            let out = grep(d.path(), json!({"pattern": pattern})).await;
+            for row in ["lf.ts:2:  bar)", "crlf.ts:2:  bar)"] {
+                assert!(out.contains(row), "{pattern}: {out}");
+            }
+        }
+        // One that leaves line ends out stays in its line.
+        let out = grep(d.path(), json!({"pattern": r"foo[^\n]*"})).await;
+        assert!(!out.contains(":2:"), "{out}");
+    }
+
+    #[tokio::test]
     async fn a_pattern_searched_literally_says_so() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "call(foo(\n").unwrap();
@@ -964,6 +989,13 @@ mod tests {
                 let row = format!("{file}:1:int n; // 初始化计数");
                 assert!(out.contains(&row), "{pattern}: {out}");
             }
+        }
+        // `.` stands for characters, which the bytes of the file are not.
+        let (gbk, _, _) = encoding_rs::GBK.encode("printf(\"错误: %s\", msg);\n");
+        std::fs::write(d.path().join("say.c"), &gbk).unwrap();
+        for pattern in ["printf.*msg", r"\w\w: %s"] {
+            let out = grep(d.path(), json!({ "pattern": pattern })).await;
+            assert!(out.contains("say.c:1:printf(\"错误"), "{pattern}: {out}");
         }
     }
 }
