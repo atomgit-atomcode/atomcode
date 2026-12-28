@@ -7,6 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use atomcode_capabilities::tools::SensitivePaths;
+use atomcode_capabilities::ProductDirs;
+
 /// A new file larger than this is named without its contents,
 const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// and so are those that come after this much of them.
@@ -29,7 +32,12 @@ pub(crate) struct ScopedDiff {
 
 /// The uncommitted changes, the `staged` ones, or those made on this branch since it left
 /// `base`: what `atomcode review` looks at when it is given no diff.
-pub fn local_diff(dir: &Path, base: Option<&str>, staged: bool) -> Result<String, String> {
+pub fn local_diff(
+    dir: &Path,
+    base: Option<&str>,
+    staged: bool,
+    dirs: &ProductDirs,
+) -> Result<String, String> {
     let scope = match base {
         _ if staged => ReviewScope::Staged,
         Some(base) => ReviewScope::Range {
@@ -38,13 +46,14 @@ pub fn local_diff(dir: &Path, base: Option<&str>, staged: bool) -> Result<String
         },
         None => ReviewScope::WorkingTree,
     };
-    git_diff(dir, &scope, &[]).map(|scoped| scoped.diff)
+    git_diff(dir, &scope, &[], dirs).map(|scoped| scoped.diff)
 }
 
 pub(crate) fn git_diff(
     dir: &Path,
     scope: &ReviewScope,
     paths: &[String],
+    dirs: &ProductDirs,
 ) -> Result<ScopedDiff, String> {
     let mut cmd = git(dir);
     cmd.args([
@@ -53,6 +62,7 @@ pub(crate) fn git_diff(
         "--no-ext-diff",
         "--no-textconv",
         "--full-index",
+        "--submodule=short",
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ]);
@@ -76,26 +86,24 @@ pub(crate) fn git_diff(
         ReviewScope::Range { base, head } => {
             let base_oid = resolve_commit(dir, base)?;
             let head_oid = resolve_commit(dir, head)?;
-            cmd.arg(fork_point(dir, &base_oid, &head_oid))
-                .arg(&head_oid);
+            let (from, how) = fork_point(dir, &base_oid, &head_oid)?;
+            cmd.arg(from).arg(&head_oid);
             let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}...{head}"), Some(count))
+            (format!("{base}...{head}{how}"), Some(count))
         }
         ReviewScope::Commit { rev } => {
             let oid = resolve_commit(dir, rev)?;
-            // Against the first parent: a merge then shows what it brought in. The first
-            // commit has none, and `<oid>^!` would compare it with the working tree.
-            let parent = resolve_commit(dir, &format!("{oid}^1")).or_else(|_| empty_tree(dir))?;
-            cmd.arg(parent).arg(&oid);
+            cmd.arg(parent_of(dir, rev, &oid)?).arg(&oid);
             (format!("commit {rev}"), Some(1))
         }
         ReviewScope::LegacyBase { base } => {
             top = Some(work_tree(dir)?);
             let base_oid = resolve_commit(dir, base)?;
             let head_oid = resolve_commit(dir, "HEAD")?;
-            cmd.arg(fork_point(dir, &base_oid, &head_oid));
+            let (from, how) = fork_point(dir, &base_oid, &head_oid)?;
+            cmd.arg(from);
             let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}..working tree"), Some(count))
+            (format!("{base}..working tree{how}"), Some(count))
         }
     };
     // The `--` is there without paths too: a file called `HEAD` is not the commit.
@@ -103,7 +111,7 @@ pub(crate) fn git_diff(
     let out = run(cmd, "git diff")?;
     let mut diff = String::from_utf8_lossy(&out).into_owned();
     if let Some(top) = top {
-        add_new_files(&mut diff, dir, &top, paths)?;
+        add_new_files(&mut diff, dir, &top, paths, &SensitivePaths::of(dirs))?;
     }
     Ok(ScopedDiff {
         diff,
@@ -119,7 +127,9 @@ fn git(dir: &Path) -> Command {
         // Looking must not hold the index lock a commit of the person's may need.
         .env("GIT_OPTIONAL_LOCKS", "0")
         // Paths as they are, not `\346\226\207`, and all of them from the top.
-        .args(["-c", "core.quotePath=false", "-c", "diff.relative=false"]);
+        .args(["-c", "core.quotePath=false", "-c", "diff.relative=false"])
+        // An empty line of context without its space reads as no line at all.
+        .args(["-c", "diff.suppressBlankEmpty=false"]);
     atomcode_capabilities::process_utils::suppress_console_window_sync(&mut cmd);
     cmd
 }
@@ -157,14 +167,47 @@ fn empty_tree(dir: &Path) -> Result<String, String> {
 }
 
 /// Where `head` left `base`. Compared with `base` itself, what was committed there since
-/// would read as undone here. Two histories that never met are compared directly.
-fn fork_point(dir: &Path, base: &str, head: &str) -> String {
+/// would read as undone here. Two histories that never met are compared directly, which
+/// comes back as a note for the label; one that is cut short may just not show where.
+fn fork_point(dir: &Path, base: &str, head: &str) -> Result<(String, &'static str), String> {
     let mut cmd = git(dir);
     cmd.args(["merge-base", base, head]);
-    line(cmd, "git merge-base")
-        .ok()
-        .filter(|oid| !oid.is_empty())
-        .unwrap_or_else(|| base.to_string())
+    let met = line(cmd, "git merge-base").ok();
+    if let Some(oid) = met.filter(|oid| !oid.is_empty()) {
+        return Ok((oid, ""));
+    }
+    let mut cmd = git(dir);
+    cmd.args(["rev-parse", "--is-shallow-repository"]);
+    if line(cmd, "git rev-parse")? == "true" {
+        return Err(
+            "this clone is shallow and does not reach back to where the two histories meet; \
+             run `git fetch --unshallow` first"
+                .into(),
+        );
+    }
+    Ok((base.to_string(), " (no common history, compared directly)"))
+}
+
+/// What the commit `oid`, asked for as `rev`, is compared with: its first parent, so that a
+/// merge shows what it brought in. The first commit of all has none, and `<oid>^!` would
+/// compare it with the working tree.
+fn parent_of(dir: &Path, rev: &str, oid: &str) -> Result<String, String> {
+    if let Ok(parent) = resolve_commit(dir, &format!("{oid}^1")) {
+        return Ok(parent);
+    }
+    let mut cmd = git(dir);
+    cmd.args(["cat-file", "-p", oid]);
+    let commit = run(cmd, "git cat-file")?;
+    let mut headers = commit
+        .split(|byte| *byte == b'\n')
+        .take_while(|line| !line.is_empty());
+    if headers.any(|line| line.starts_with(b"parent ")) {
+        return Err(format!(
+            "the parent of commit {rev} is not in this clone, which is shallow; \
+             run `git fetch --unshallow` first"
+        ));
+    }
+    empty_tree(dir)
 }
 
 fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
@@ -197,6 +240,7 @@ fn add_new_files(
     dir: &Path,
     top: &Path,
     paths: &[String],
+    sensitive: &SensitivePaths,
 ) -> Result<(), String> {
     let mut cmd = git(dir);
     cmd.args([
@@ -221,13 +265,20 @@ fn add_new_files(
         if name.is_empty() || name.ends_with('/') {
             continue;
         }
-        let room = NEW_FILES_BYTES.saturating_sub(diff.len() - start) as u64;
-        add_new_file(diff, top, &name, NEW_FILE_BYTES.min(room));
+        // Nobody put it into git, and nobody was asked whether the model may read it.
+        let limit = if sensitive.names_a_secret(top, &name) {
+            None
+        } else {
+            let room = NEW_FILES_BYTES.saturating_sub(diff.len() - start) as u64;
+            Some(NEW_FILE_BYTES.min(room))
+        };
+        add_new_file(diff, top, &name, limit);
     }
     Ok(())
 }
 
-fn add_new_file(diff: &mut String, top: &Path, name: &str, limit: u64) {
+/// `limit` is how large it may be to be shown, `None` for one that never is.
+fn add_new_file(diff: &mut String, top: &Path, name: &str, limit: Option<u64>) {
     let path = top.join(name);
     let mut mode = "100644";
     let contents = std::fs::symlink_metadata(&path).and_then(|meta| {
@@ -239,7 +290,7 @@ fn add_new_file(diff: &mut String, top: &Path, name: &str, limit: u64) {
         if is_executable(&meta) {
             mode = "100755";
         }
-        if meta.len() > limit {
+        if limit.is_none_or(|limit| meta.len() > limit) {
             return Ok(None);
         }
         std::fs::read(&path).map(Some)
@@ -248,6 +299,9 @@ fn add_new_file(diff: &mut String, top: &Path, name: &str, limit: u64) {
     diff.push_str(&format!("diff --git {old} {new}\nnew file mode {mode}\n"));
     let bytes = match contents {
         Ok(Some(bytes)) => bytes,
+        Ok(None) if limit.is_none() => {
+            return diff.push_str("(may hold secrets: contents not shown)\n");
+        }
         Ok(None) => return diff.push_str("(too large: contents not shown)\n"),
         Err(e) => return diff.push_str(&format!("(contents not shown: {e})\n")),
     };
@@ -352,8 +406,16 @@ mod tests {
         dir
     }
 
+    fn dirs() -> ProductDirs {
+        ProductDirs::new("/nowhere/tree", ".tree")
+    }
+
+    fn scoped(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedDiff, String> {
+        git_diff(dir, scope, paths, &dirs())
+    }
+
     fn diff(dir: &Path, scope: ReviewScope) -> String {
-        git_diff(dir, &scope, &[]).unwrap().diff
+        scoped(dir, &scope, &[]).unwrap().diff
     }
 
     #[test]
@@ -384,7 +446,7 @@ mod tests {
         }
 
         let only = |path: &str| {
-            let scoped = git_diff(root, &ReviewScope::WorkingTree, &[path.into()]).unwrap();
+            let scoped = scoped(root, &ReviewScope::WorkingTree, &[path.into()]).unwrap();
             changed_files(&scoped.diff)
         };
         assert_eq!(only("src"), ["src/新 文件.rs"]);
@@ -402,7 +464,7 @@ mod tests {
         let dir = repo();
         write(dir.path(), "big.txt", "0123456789");
         let mut got = String::new();
-        add_new_file(&mut got, dir.path(), "big.txt", 9);
+        add_new_file(&mut got, dir.path(), "big.txt", Some(9));
         assert!(got.contains("contents not shown") && !got.contains("0123"));
         assert_eq!(changed_files(&got), ["big.txt"]);
     }
@@ -430,7 +492,7 @@ mod tests {
     #[test]
     fn a_directory_without_git_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let error = git_diff(dir.path(), &ReviewScope::WorkingTree, &[])
+        let error = scoped(dir.path(), &ReviewScope::WorkingTree, &[])
             .err()
             .unwrap();
         // What follows is git's own message, in the language of the machine.
@@ -451,7 +513,7 @@ mod tests {
             base: "main".into(),
             head: "feature".into(),
         };
-        let scoped = git_diff(root, &range, &[]).unwrap();
+        let scoped = scoped(root, &range, &[]).unwrap();
         assert_eq!(
             changed_files(&scoped.diff),
             ["feature.rs"],
@@ -459,7 +521,8 @@ mod tests {
             scoped.diff
         );
         assert_eq!(scoped.commit_count, Some(1));
-        assert_eq!(local_diff(root, Some("main"), false).unwrap(), scoped.diff);
+        let local = local_diff(root, Some("main"), false, &dirs()).unwrap();
+        assert_eq!(local, scoped.diff);
 
         write(root, "new.rs", "fn n() {}\n");
         let base = ReviewScope::LegacyBase {
@@ -491,11 +554,107 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_that_may_hold_secrets_is_named_without_its_contents() {
+        let dir = repo();
+        let root = dir.path();
+        let hidden = [
+            ".env",
+            "certs/server.key",
+            "certs/server.pem",
+            "deploy/id_rsa",
+            "web/.env.local",
+        ];
+        for name in hidden {
+            write(root, name, "hunter2\n");
+        }
+        write(root, ".env.example", "NAME=value\n");
+        write(root, "keys.rs", "fn keys() {}\n");
+        let got = diff(root, ReviewScope::WorkingTree);
+        assert!(!got.contains("hunter2"), "{got}");
+        assert_eq!(got.matches("contents not shown").count(), hidden.len());
+        assert!(got.contains("+NAME=value"), "{got}");
+        assert!(got.contains("+fn keys() {}"), "{got}");
+        // They are changes all the same.
+        let mut all = changed_files(&got);
+        all.sort();
+        let mut expected = hidden.to_vec();
+        expected.extend([".env.example", "keys.rs"]);
+        expected.sort();
+        assert_eq!(all, expected);
+        let local = local_diff(root, None, false, &dirs()).unwrap();
+        assert_eq!(local, got);
+    }
+
+    #[test]
+    fn where_the_repository_lies_hides_none_of_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("secrets/.kube/project");
+        std::fs::create_dir_all(&root).unwrap();
+        sh(&root, &["init", "-q"]);
+        write(&root, "new.rs", "fn n() {}\n");
+        assert!(diff(&root, ReviewScope::WorkingTree).contains("+fn n() {}"));
+    }
+
+    #[test]
+    fn a_clone_that_is_cut_short_says_so() {
+        let dir = repo();
+        let root = dir.path();
+        sh(root, &["checkout", "-qb", "feature"]);
+        commit(root, "feature.rs", "fn f() {}\n");
+        sh(root, &["checkout", "-q", "main"]);
+        commit(root, "later.rs", "fn l() {}\n");
+
+        let clone = tempfile::tempdir().unwrap();
+        let from = format!("file://{}", root.display().to_string().replace('\\', "/"));
+        let into = clone.path().join("c");
+        let into_arg = into.to_str().unwrap();
+        sh(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                "--no-single-branch",
+                &from,
+                into_arg,
+            ],
+        );
+        let range = ReviewScope::Range {
+            base: "origin/main".into(),
+            head: "origin/feature".into(),
+        };
+        let commit = ReviewScope::Commit { rev: "HEAD".into() };
+        for scope in [range, commit] {
+            let error = scoped(&into, &scope, &[]).err().unwrap();
+            assert!(error.contains("--unshallow"), "{error}");
+        }
+    }
+
+    #[test]
+    fn histories_that_never_met_are_compared_directly() {
+        let dir = repo();
+        let root = dir.path();
+        sh(root, &["checkout", "-q", "--orphan", "other"]);
+        commit(root, "b.rs", "fn b() {}\n");
+        let range = ReviewScope::Range {
+            base: "main".into(),
+            head: "other".into(),
+        };
+        let scoped = scoped(root, &range, &[]).unwrap();
+        assert_eq!(changed_files(&scoped.diff), ["b.rs"], "{}", scoped.diff);
+        assert!(
+            scoped.label.contains("no common history"),
+            "{}",
+            scoped.label
+        );
+    }
+
+    #[test]
     fn the_diff_has_one_shape_whatever_git_is_set_to() {
         let dir = repo();
         let root = dir.path();
-        commit(root, "文档.md", "one\n");
-        write(root, "文档.md", "two\n");
+        commit(root, "文档.md", "\none\n");
+        write(root, "文档.md", "\ntwo\n");
         let plain = diff(root, ReviewScope::WorkingTree);
         assert_eq!(changed_files(&plain), ["文档.md"], "{plain}");
         assert!(plain.contains("+++ b/文档.md"), "{plain}");
@@ -505,6 +664,7 @@ mod tests {
             ("diff.external", "echo"),
             ("core.quotePath", "true"),
             ("color.ui", "always"),
+            ("diff.suppressBlankEmpty", "true"),
         ] {
             sh(root, &["config", key, value]);
             assert_eq!(diff(root, ReviewScope::WorkingTree), plain, "{key}");

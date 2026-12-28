@@ -962,7 +962,8 @@ fn gh_pr_diff(repo: &Path, pr: u64) -> Result<String> {
 /// The local changes to review: `--staged` → the staged ones; else what this branch did since
 /// it left `--base`; else everything uncommitted, new files included.
 fn git_diff(repo: &Path, base: Option<&str>, staged: bool) -> Result<String> {
-    atomcode_review::local_diff(repo, base, staged).map_err(anyhow::Error::msg)
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    atomcode_review::local_diff(repo, base, staged, &dirs).map_err(anyhow::Error::msg)
 }
 
 /// Sort findings most-actionable first: by priority (P0 < P1 < P2 < P3), then by
@@ -1174,11 +1175,9 @@ fn sub_diff_for_files(full_diff: &str, files: &[String]) -> String {
             section.clear();
             section_path = None;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let p = rest.trim();
-            if p != "/dev/null" {
-                section_path = Some(p.strip_prefix("b/").unwrap_or(p).to_string());
-            }
+        // Read as `files` was, or a name that git quotes is never found again.
+        if let Some(path) = atomcode_review::changed_files_from_diff(line).pop() {
+            section_path = Some(path);
         }
         section.push_str(line);
         section.push('\n');
@@ -1452,6 +1451,12 @@ diff --git a/pkg/b.go b/pkg/b.go\n\
     #[test]
     fn sub_diff_empty_when_no_file_matches() {
         assert!(sub_diff_for_files(TWO_FILE_DIFF, &["nope.go".to_string()]).is_empty());
+        // As `gh pr diff` writes a name that is not ASCII.
+        let quoted = "diff --git \"a/\\346\\226\\207.go\" \"b/\\346\\226\\207.go\"\n\
+                      --- \"a/\\346\\226\\207.go\"\n+++ \"b/\\346\\226\\207.go\"\n@@ -1 +1 @@\n-x\n+y\n";
+        let files = atomcode_review::changed_files_from_diff(quoted);
+        assert_eq!(files, ["文.go"]);
+        assert_eq!(sub_diff_for_files(quoted, &files), quoted);
         assert!(sub_diff_for_files(TWO_FILE_DIFF, &[]).is_empty());
     }
 

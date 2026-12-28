@@ -145,6 +145,31 @@ impl SensitivePaths {
             || self.matches_a_marker(&normalized)
     }
 
+    /// Whether the file `name` of the project at `root` holds secrets, by what it is
+    /// called. Only the part inside the project counts, except for the credential stores
+    /// of the user tree: where the project lies says nothing about its files.
+    ///
+    /// For text that goes to the model without a call naming the file, which is what
+    /// [`SensitivePathGate`] asks about.
+    pub fn names_a_secret(&self, root: &Path, name: &str) -> bool {
+        const PRIVATE_KEYS: &[&str] = &["key", "ppk", "jks"];
+        let inside = Path::new(name);
+        let is = |part: Option<&std::ffi::OsStr>, one_of: &[&str]| {
+            part.and_then(|part| part.to_str())
+                .is_some_and(|part| one_of.iter().any(|one| part.eq_ignore_ascii_case(one)))
+        };
+        let path = root.join(inside);
+        let spelled = lowercase_slashes(&path);
+        self.references_path(&Path::new("/").join(inside))
+            || self.is_credential_path(&path)
+            || self
+                .markers
+                .iter()
+                .any(|marker| spelled.contains(marker.as_str()))
+            || is(inside.file_name(), &["credentials"])
+            || is(inside.extension(), PRIVATE_KEYS)
+    }
+
     /// Whether a write to `path` (asked for as `raw`) may show the file's whole
     /// previous and new text to the driver. A sensitive target never does: the
     /// approval covered the write, not handing the file to a display.
@@ -394,6 +419,12 @@ impl SensitivePaths {
     }
 }
 
+fn lowercase_slashes(path: &Path) -> String {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/")
+}
+
 /// The part of a call this gate's grant is keyed on: the TARGET it names, not the raw
 /// argument bytes. Reading a second WINDOW of the same file (`offset`/`limit`) is the same
 /// decision the user already answered — keying on raw args made it re-prompt per window. It
@@ -429,10 +460,7 @@ const HOME_CREDENTIAL_STORES: &[&str] = &["auth.toml", "auth/", "config.toml", "
 
 /// [`HOME_CREDENTIAL_STORES`] under `config_dir`, as lowercased `/`-separated substrings.
 fn credential_markers_for(config_dir: &Path) -> Vec<String> {
-    let dir = config_dir
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .replace('\\', "/");
+    let dir = lowercase_slashes(config_dir);
     let dir = dir.trim_end_matches('/');
     if dir.is_empty() {
         return Vec::new();

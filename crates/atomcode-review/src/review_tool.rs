@@ -601,7 +601,8 @@ impl Tool for ReviewTool {
         let preparing = tokio::time::Instant::now();
         // Off the async worker: listing the new files walks the whole working tree.
         let (dir, wanted, paths) = (ctx.working_dir.clone(), scope.clone(), a.paths.clone());
-        let scoped = tokio::task::spawn_blocking(move || git_diff(&dir, &wanted, &paths))
+        let dirs = self.dirs.clone();
+        let scoped = tokio::task::spawn_blocking(move || git_diff(&dir, &wanted, &paths, &dirs))
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         let scoped = match scoped {
@@ -2460,7 +2461,7 @@ mod tests {
                 base: "dd97065f7be6".into(),
                 head: head.into(),
             };
-            let scoped = git_diff(&repo, &scope, &[]).unwrap();
+            let scoped = git_diff(&repo, &scope, &[], &test_dirs()).unwrap();
             let manifest =
                 ScopeManifest::from_diff(scoped.label, &scoped.diff, scoped.commit_count);
             assert_eq!(manifest.files, file_count);
@@ -3009,7 +3010,7 @@ mod tests {
         let args: Args = serde_json::from_str(r#"{"base":"HEAD"}"#).unwrap();
         let scope = args.review_scope().unwrap();
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[], &test_dirs()).unwrap();
 
         assert!(
             !scoped.diff.trim().is_empty(),
@@ -3025,7 +3026,7 @@ mod tests {
         let dir = repo_with_working_tree_change();
         let scope = ReviewScope::Commit { rev: "HEAD".into() };
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[], &test_dirs()).unwrap();
 
         assert!(
             scoped.diff.contains("a.rs"),
@@ -3306,7 +3307,9 @@ mod tests {
         std::fs::write(root.join("different.rs"), "fn different() {}\n").unwrap();
         git(root, &["add", "mirror.rs", "different.rs"]);
 
-        let diff = git_diff(root, &ReviewScope::WorkingTree, &[]).unwrap().diff;
+        let diff = git_diff(root, &ReviewScope::WorkingTree, &[], &test_dirs())
+            .unwrap()
+            .diff;
         let plan = render_review_impact_plan(&diff);
         let evidence = plan
             .lines()
