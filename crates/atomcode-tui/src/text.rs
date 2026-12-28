@@ -403,9 +403,29 @@ pub fn collapse_home_in_command(command: &str) -> String {
 ///
 /// Cosmetic only, like the home folding: what ran keeps its `cd`.
 pub fn without_cd_into<'a>(command: &'a str, here: &[&str]) -> &'a str {
-    let Some((target, remainder)) = leading_cd(command) else {
+    let Some(rest) = command.trim_start().strip_prefix("cd") else {
         return command;
     };
+    if !rest.starts_with([' ', '\t']) {
+        return command;
+    }
+    let rest = rest.trim_start();
+    let (target, after) = match rest.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let Some((target, after)) = rest
+                .strip_prefix(quote)
+                .and_then(|inner| inner.split_once(quote))
+            else {
+                return command;
+            };
+            (target, after)
+        }
+        _ => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+    };
+    let Some(remainder) = after.trim_start().strip_prefix("&&") else {
+        return command;
+    };
+    let remainder = remainder.trim_start();
     let bare = |path: &str| {
         let trimmed = path.trim_end_matches(['/', '\\']);
         if trimmed.is_empty() {
@@ -415,34 +435,14 @@ pub fn without_cd_into<'a>(command: &'a str, here: &[&str]) -> &'a str {
         }
     };
     let target = bare(target);
-    if !here
-        .iter()
-        .any(|dir| !dir.is_empty() && bare(dir) == target)
+    if remainder.is_empty()
+        || !here
+            .iter()
+            .any(|dir| !dir.is_empty() && bare(dir) == target)
     {
         return command;
     }
     remainder
-}
-
-/// `command` without a leading `cd <dir> && `, wherever it goes: for a row that
-/// only hints at what is running, with the whole command a click away.
-pub fn without_leading_cd(command: &str) -> &str {
-    leading_cd(command).map_or(command, |(_, remainder)| remainder)
-}
-
-/// The directory of a leading `cd <dir> && `, and the command after it.
-fn leading_cd(command: &str) -> Option<(&str, &str)> {
-    let rest = command.trim_start().strip_prefix("cd")?;
-    if !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let (target, after) = match rest.chars().next() {
-        Some(quote @ ('"' | '\'')) => rest.strip_prefix(quote)?.split_once(quote)?,
-        _ => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
-    };
-    let remainder = after.trim_start().strip_prefix("&&")?.trim_start();
-    (!remainder.is_empty()).then_some((target, remainder))
 }
 
 /// The implementation, with home explicit. See [`collapse_home_in_command`].
@@ -882,8 +882,6 @@ mod tests {
             assert_eq!(super::without_cd_into(kept, &here), kept);
         }
         assert_eq!(super::without_cd_into("cd / && ls", &["/"]), "ls");
-        assert_eq!(super::without_leading_cd("cd '/a b' && ls"), "ls");
-        assert_eq!(super::without_leading_cd("cd /a; ls"), "cd /a; ls");
         assert_eq!(super::without_cd_into("cd  && ls", &[""]), "cd  && ls");
     }
     /// The ghost is the rest of something this session already said — never

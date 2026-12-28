@@ -534,7 +534,7 @@ Most keys are the same as above; these differ. Type `/keys` in a session for the
 | Key | Action |
 |-----|--------|
 | `Ctrl+O` | Reasoning: one line / in full / folded, cycles (also `/reasoning`; `Alt+R` works too when the terminal sends Option as Meta) |
-| `Ctrl+T` | Steps: a row per stretch of work / everything open / a row per step, cycles |
+| `Ctrl+T` | Tool output: all / one summary each / summarised in groups, cycles |
 | `Ctrl+G` | Hand the mouse to the terminal (use its own selection), again to take it back (also `/mouse`) |
 | `Ctrl+Z` | Suspend to the shell (over ssh too); `fg` brings it back. Not on Windows |
 

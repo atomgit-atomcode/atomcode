@@ -616,35 +616,15 @@ pub fn polled_status(output: &str) -> Option<(PolledStatus, &str)> {
         .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')?;
     let (body, said) = output.split_at(start);
     let said = said.lines().next()?.strip_prefix("status: ")?;
-    Some((read_status(said)?, body))
-}
-
-fn read_status(said: &str) -> Option<PolledStatus> {
-    Some(if said.contains("still running") || said == "running" {
+    let status = if said.contains("still running") || said == "running" {
         PolledStatus::Running
     } else if said == "killed" {
         PolledStatus::Killed
     } else {
         let code = said.strip_prefix("exited (code ")?.strip_suffix(')')?;
         PolledStatus::Exited(code.parse().ok()?)
-    })
-}
-
-/// The start of what [`kill`] says of a job it asked to stop.
-const STOP_REQUESTED: &str = "Requested a stop for background job ";
-
-/// How a `bash_kill` result leaves its job: stopped, or as it already was when
-/// there was nothing left to stop. `None` for any other text.
-pub fn stopped_status(output: &str) -> Option<PolledStatus> {
-    if output.starts_with(STOP_REQUESTED) {
-        return Some(PolledStatus::Killed);
-    }
-    // The command is quoted in between and may hold any of these words.
-    let (_, said) = output
-        .strip_prefix("Background job ")?
-        .strip_suffix("). Poll it to collect its output.")?
-        .rsplit_once("`) could not be signalled (")?;
-    read_status(said)
+    };
+    Some((status, body))
 }
 
 /// Make room if ended jobs hold it, then say whether another job fits.
@@ -1089,7 +1069,7 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "{STOP_REQUESTED}{job_id} (`{}`). Poll it to check its status and collect output.",
+        "Requested a stop for background job {job_id} (`{}`). Poll it to check its status and collect output.",
         job.command
     ))
 }
@@ -2564,44 +2544,6 @@ mod tests {
         }
         assert_eq!(polled_status("no status: running here"), None);
         assert_eq!(polled_status(""), None);
-    }
-
-    /// Read back from what [`kill`] itself writes, whatever the command says.
-    #[tokio::test]
-    async fn what_a_stop_did_is_read_back_as_it_was_written() {
-        let d = tempfile::tempdir().unwrap();
-        let command = "sleep 30 # `) could not be signalled (exited (code 9)";
-        let id = start(&local(), command, &ctx(d.path())).await.unwrap();
-        let asked = kill(&id).unwrap();
-        assert_eq!(
-            stopped_status(&asked),
-            Some(PolledStatus::Killed),
-            "{asked}"
-        );
-        assert_eq!(drain(&id).await.1, Status::Killed);
-
-        // One that has ended by itself, and is kept until it is polled.
-        let id = start(&local(), "exit 3 # (`) (killed)", &ctx(d.path()))
-            .await
-            .unwrap();
-        for _ in 0..500 {
-            let ended = |job: &Job| job.shared.closing.load(Ordering::Acquire);
-            if store().lock().unwrap().get(&id).is_none_or(ended) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let late = kill(&id).unwrap();
-        assert!(late.contains("could not be signalled"), "{late}");
-        assert_eq!(
-            stopped_status(&late),
-            Some(PolledStatus::Exited(3)),
-            "{late}"
-        );
-        assert_eq!(drain(&id).await.1, Status::Exited(3));
-
-        assert_eq!(stopped_status("bash_kill: no background job 'bg-1'"), None);
-        assert_eq!(stopped_status("status: killed"), None);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

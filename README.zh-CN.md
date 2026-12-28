@@ -500,7 +500,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | 键位 | 动作 |
 |-----|--------|
 | `Ctrl+O` | 思考过程：一行 / 全文 / 收起，循环（也可用 `/reasoning`；终端把 Option 设成 Meta 时 `Alt+R` 同样可用） |
-| `Ctrl+T` | 执行步骤：一段合成一行 / 全部展开 / 每步一行，循环 |
+| `Ctrl+T` | 工具输出：全部 / 单个摘要 / 成组摘要，循环 |
 | `Ctrl+G` | 把鼠标交还终端（改用终端自己的框选），再按收回（也可用 `/mouse`） |
 | `Ctrl+Z` | 挂起回到 shell（远程登录时也一样），在 shell 里 `fg` 回来；Windows 不支持 |
 

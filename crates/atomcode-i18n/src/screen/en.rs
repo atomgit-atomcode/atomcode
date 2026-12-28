@@ -391,7 +391,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutQuit => "quit".into(),
         Msg::CmdAboutReasoning => "reasoning: show or hide received content".into(),
         Msg::CmdAboutErrors => "Show or fold original model error details".into(),
-        Msg::CmdAboutTools => "how steps are shown: a row per stretch of work, everything open, or a row per step; no argument cycles".into(),
+        Msg::CmdAboutTools => "tool output: all of it, one summary each, summarised in groups; cycles with no argument".into(),
         Msg::CmdAboutShowInject => "injected context: folded, label only, in full — cycles; all of them with no name".into(),
         Msg::CmdAboutMouse => "hand the mouse back to the terminal, or take it back".into(),
         Msg::RecapLabel => "※ recap:".into(),
@@ -624,7 +624,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
     Esc                             drop the selection
     click a fold                    open or fold that thought / tool call
     Ctrl+O / Alt+R                  reasoning: show / hide received content, including live updates
-    Ctrl+T                          steps: a row per stretch of work / everything open / a row per step, cycles (everything open includes answered approvals)
+    Ctrl+T                          tool output: all / one summary each / summarised in groups, cycles (the opening step opens answered approvals too)
     Ctrl+L                          redraw the screen
     Ctrl+G / /mouse                 hand the mouse back to the terminal (use its own selection; wheel/↑↓ then scroll)
 
@@ -634,7 +634,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
   tip: type /help for the full slash-command list.
 "#.into(),
-        Msg::ToolOutputUnknown { what } => format!("there is no `{what}` way to show steps; it takes group (a row per stretch of work, the default) / head (everything open, long output cut to 20 lines each end) / each (a row per step)").into(),
+        Msg::ToolOutputUnknown { what } => format!("there is no `{what}` shape for tool output; it takes full (all of it) / head (20 lines each end) / each (one summary each) / group (summarised in groups)").into(),
         Msg::InjectionUnknown { what, names } => format!("there is no `{what}` injection; it takes {names} or all").into(),
         Msg::CopyNoSuchBlock { count, asked } => format!("there are only {count} code blocks; there is no block {asked}").into(),
         Msg::CopyNoBlocks => "there is no code block in the last reply; a plain /copy copies the whole reply".into(),
@@ -1246,24 +1246,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── how the conversation reads (`content.rs`) ──
         Msg::ThoughtLines { gutter, n } => format!("{gutter} thought, {n} lines").into(),
-        Msg::ProcessNote => "Work notes".into(),
-        Msg::StepsOnFiles { count: 1 } => "1 file read".into(),
-        Msg::StepsOnFiles { count } => format!("{count} file reads").into(),
-        Msg::StepsSearching { count: 1 } => "1 search".into(),
-        Msg::StepsSearching { count } => format!("{count} searches").into(),
-        Msg::StepsRunning { count: 1 } => "1 command".into(),
-        Msg::StepsRunning { count } => format!("{count} commands").into(),
-        Msg::StepsOnWeb { count: 1 } => "1 web lookup".into(),
-        Msg::StepsOnWeb { count } => format!("{count} web lookups").into(),
-        Msg::StepsInBrowser { count: 1 } => "1 browser action".into(),
-        Msg::StepsInBrowser { count } => format!("{count} browser actions").into(),
-        Msg::StepsDelegated { count: 1 } => "1 subagent call".into(),
-        Msg::StepsDelegated { count } => format!("{count} subagent calls").into(),
-        Msg::StepsOther { count: 1 } => "1 other step".into(),
-        Msg::StepsOther { count } => format!("{count} other steps").into(),
-        Msg::StepsDone { count: 1 } => "1 step".into(),
-        Msg::StepsDone { count } => format!("{count} steps").into(),
-        Msg::StepsFailed { count } => format!("{count} failed").into(),
+        Msg::ToolsRun { count } => format!("{count} tools were run").into(),
+        Msg::BrowserActions { count } => format!("{count} browser actions").into(),
+        Msg::ToolsFailed { failed } => format!(" · {failed} failed").into(),
         Msg::VerbSkill => "skill".into(),
         Msg::VerbMemory => "memory".into(),
         Msg::VerbAsk => "asked".into(),
@@ -1275,8 +1260,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WebPageUnreadable => "no readable text on the page".into(),
         Msg::EditTextMismatch => "Original text did not match; file unchanged. Retry with current text · click for details".into(),
         Msg::OutcomeInterrupted => "stopped".into(),
-        Msg::StepInBackground => "running in the background".into(),
-        Msg::StepLeftInBackground => "left in the background".into(),
         Msg::StepExitCode { code } => format!("exit code {code}").into(),
         Msg::OutcomeFailedWith { first } => format!("failed · {first}").into(),
         Msg::OutcomeLines { lines } => format!("{lines} lines").into(),

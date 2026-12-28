@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_long_wait_keeps_the_clock_and_progress_while_the_footer_stays_quiet() {
-        use crate::modules::status::{Status, WORKING_FRAMES};
+        use crate::modules::status::Status;
 
         let _locale = crate::i18n::test_lock();
         let facts = a_turn();
@@ -1143,19 +1143,6 @@ mod tests {
         let line = footer(&moment);
         assert!(!line.plain().contains(waiting.as_ref()));
         assert!(!line.plain().contains(elapsed.as_ref()));
-        let cat_style = |line: &Line| {
-            line.spans
-                .iter()
-                .find(|s| s.text == WORKING_FRAMES[0])
-                .unwrap()
-                .style
-        };
-        assert_eq!(cat_style(&line), theme::fg(Role::Muted));
-        moment.scroll = crate::moment::ScrollPos(10);
-        assert_eq!(cat_style(&footer(&moment)), theme::fg(Role::Warning));
-        moment.scroll = crate::moment::ScrollPos::BOTTOM;
-        moment.footer = crate::footer::Footer::read("activity,model", "activity=accent").0;
-        assert_eq!(cat_style(&footer(&moment)), theme::fg(Role::Accent));
     }
 
     #[test]

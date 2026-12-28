@@ -1289,12 +1289,12 @@ mod tests {
         }
         text.push_str("| 500 | 甲");
         let mut lines = render_cached(&text, 50, base, None, &mut cache).lines;
-        // 502 content rows, the top and bottom borders and a header rule.
-        assert_eq!(lines.len(), 505);
+        // 502 content rows, a rule between each two, the top and bottom borders.
+        assert_eq!(lines.len(), 502 + 501 + 2);
         for (delta, parsed, reused) in [
-            ("乙 |", 1, 503),
-            ("\n| 501 | 丙", 2, 503),
-            ("丁 |", 1, 504),
+            ("乙 |", 1, 1002),
+            ("\n| 501 | 丙", 2, 1002),
+            ("丁 |", 1, 1004),
             ("\n| a wider cell | 戊 |", 2, 0),
         ] {
             text.push_str(delta);

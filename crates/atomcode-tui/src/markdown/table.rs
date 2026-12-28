@@ -1,5 +1,7 @@
-//! GFM tables, with side borders and one rule below a labeled header.
-//! Adjacent body rows share the same columns without a rule between them.
+//! GFM tables, drawn as a full grid: a border on every side, a vertical
+//! border between the columns, and a horizontal rule between every pair of rows
+//! (`┌┬┐ │…│ ├┼┤ └┴┘`). The header is told from the body by its bold text, not by
+//! a heavier rule.
 //!
 //! The column maths are `atomcode-tuix`'s, and so are the three tiers, which the
 //! box did not change: the **natural grid** at the columns' own widths; a
@@ -356,7 +358,7 @@ impl Table {
             if let Some((widths, folded)) = grid {
                 if i == 0 {
                     out.push(border_line(widths, TOP_L, TOP_MID, TOP_R));
-                } else if i == 1 && labeled {
+                } else if i > 1 || labeled {
                     out.push(border_line(widths, MID_L, MID_X, MID_R));
                 }
                 if i > 0 || labeled {
@@ -583,7 +585,7 @@ fn cramped(row: &[Cell], widths: &[usize]) -> bool {
 
 /// A horizontal border across all columns: `left`, then a run of `─` for each
 /// column (its content width plus its two pad cells), joined by `junction`, then
-/// `right`. Top (`┌┬┐`), the header separator (`├┼┤`) and the bottom
+/// `right`. Top (`┌┬┐`), the header/row separators (`├┼┤`) and the bottom
 /// (`└┴┘`) differ only in those three glyphs. Drawn in one string so the whole
 /// rule shares one style and one downgrade scan.
 fn border_line(col_widths: &[usize], left: &str, junction: &str, right: &str) -> Line {
@@ -764,7 +766,7 @@ mod tests {
             body.iter().all(|l| l.matches('│').count() == 3),
             "three verticals per two-column row: {out:?}"
         );
-        // The header rule has a cross at the column boundary.
+        // A full grid rules between every row, with a cross at the column boundary.
         assert!(
             out.iter()
                 .any(|l| l.starts_with('├') && l.contains('┼') && l.ends_with('┤')),
@@ -1001,7 +1003,7 @@ mod tests {
         let body = ["| 提交 | f505bdb71 |", "| 改动 | host.rs |"];
 
         let unlabeled = drawn(&["| | |", "|---|---|", body[0], body[1]], 40);
-        assert_eq!(unlabeled.len(), 4, "top, two rows, bottom: {unlabeled:?}");
+        assert_eq!(unlabeled.len(), 5, "top, two rows, bottom: {unlabeled:?}");
         assert_eq!(
             rows_of(&unlabeled).len(),
             2,
@@ -1030,7 +1032,7 @@ mod tests {
         let labeled = drawn(&["| 项目 | 值 |", "|---|---|", body[0], body[1]], 40);
         assert_eq!(
             labeled.len(),
-            6,
+            7,
             "top, header, rule, two rows, bottom: {labeled:?}"
         );
         assert!(labeled[1].contains("项目"), "{labeled:?}");
@@ -1097,7 +1099,8 @@ mod tests {
 
     // ─── the shape of the grid ───
 
-    /// Both grid tiers keep the box, with one rule under the header.
+    /// A full box in BOTH grid tiers: a top border, `├┼┤` rules between every
+    /// pair of rows, a bottom border, and every content row closed on both edges.
     #[test]
     fn both_grid_tiers_draw_a_full_box() {
         let rows = [
@@ -1109,9 +1112,9 @@ mod tests {
         for (tier, width) in [("natural", 80), ("folded", 30)] {
             let plain = drawn(&rows, width);
             if tier == "natural" {
-                assert_eq!(plain.len(), 6, "three rows, three rules");
+                assert_eq!(plain.len(), 7, "three rows, four rules");
             } else {
-                assert!(plain.len() > 6, "the long cell must wrap");
+                assert!(plain.len() > 7, "the long cell must wrap");
             }
             assert!(
                 plain[0].starts_with('┌') && plain[0].ends_with('┐'),
@@ -1121,13 +1124,14 @@ mod tests {
                 plain.last().unwrap().starts_with('└') && plain.last().unwrap().ends_with('┘'),
                 "{tier}: no bottom border: {plain:?}"
             );
-            // The only inner rule separates the header from the body.
+            // An inner `├┼┤` rule between the header and the body AND between the
+            // two body rows — two of them.
             assert!(plain[2].starts_with('├'));
             let inner = plain
                 .iter()
                 .filter(|l| l.starts_with('├') && l.contains('┼'))
                 .count();
-            assert_eq!(inner, 1, "{tier}: expected one header rule: {plain:?}");
+            assert_eq!(inner, 2, "{tier}: not a full grid: {plain:?}");
             // Every content row is closed on both edges.
             assert!(
                 rows_of(&plain).iter().all(|l| l.ends_with('│')),

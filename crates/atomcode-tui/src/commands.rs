@@ -32,7 +32,11 @@ fn screen_catalogue() -> Vec<Command> {
         // `/exit` keeps working as an alias — one row, not two.
         Command::said("quit", t(Msg::CmdAboutQuit)).with_aliases(&["exit"]),
         Command::said("reasoning", t(Msg::CmdAboutReasoning)),
-        Command::said_taking("tools", "[group|head|each]".into(), t(Msg::CmdAboutTools)),
+        Command::said_taking(
+            "tools",
+            "[full|head|each|group]".into(),
+            t(Msg::CmdAboutTools),
+        ),
         Command::said_taking(
             "errors",
             "[show|hide|toggle]".into(),
@@ -243,7 +247,8 @@ fn tool_output(what: &str) -> Result<Action, String> {
         return Ok(Action::ToggleFold("tool_call"));
     }
     match what {
-        "head" | "preview" | "full" | "all" => Ok(Action::SetToolOutput(ToolOutput::Head)),
+        "full" | "all" => Ok(Action::SetToolOutput(ToolOutput::Full)),
+        "head" | "preview" => Ok(Action::SetToolOutput(ToolOutput::Head)),
         "each" | "one" => Ok(Action::SetToolOutput(ToolOutput::Each)),
         "group" | "run" => Ok(Action::SetToolOutput(ToolOutput::Group)),
         _ => Err(t(Msg::ToolOutputUnknown { what }).into_owned()),

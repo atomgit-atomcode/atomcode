@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use atomcode_harness::seams::Question;
 use atomcode_harness::session::{InjectionOrigin, SessionEvent};
 
-use crate::block::{BlockId, Content, Coord, StreamWriter};
+use crate::block::{BlockId, Coord, StreamWriter};
 use crate::content::{
-    polled_job, ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock,
-    Outcome, ProcessNote, SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
+    ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock, Outcome,
+    SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
 };
 use crate::module::Producer;
 mod sources;
@@ -24,56 +24,10 @@ use sources::Sources;
 
 pub const ID: &str = "transcript";
 
-// A presentation threshold in characters, independent of UTF-8 byte length.
-fn long_passage(text: &str) -> bool {
-    const MIN_CHARS: usize = 1024;
-    text.chars().nth(MIN_CHARS - 1).is_some()
-}
-
-// Some streams switch channels between words in the same sentence. This is
-// only a hint for presentation: no provider text or reasoning is reclassified.
-// Require a substantial preceding thought and a word boundary, not a language,
-// a model name or a list of phrases. A lone space may be its own delta.
-fn possible_continuation(thought: &str, text: &str) -> bool {
-    text.strip_prefix(' ')
-        .is_some_and(|rest| rest.starts_with(char::is_alphanumeric))
-        && thought.ends_with(char::is_alphanumeric)
-        && long_passage(thought)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Prose {
-    Thought,
-    Answer,
-    Note,
-}
-
-impl Prose {
-    fn content(self, text: String) -> Arc<dyn Content> {
-        match self {
-            Self::Thought => Arc::new(ModelThought(text)),
-            Self::Answer => Arc::new(ModelSaid(text)),
-            Self::Note => Arc::new(ProcessNote(ModelSaid(text))),
-        }
-    }
-}
-
 struct Streaming {
     id: BlockId,
     at: Coord,
     text: String,
-    prose: Prose,
-}
-
-impl Streaming {
-    // Without a completed tool round there is no evidence this was an
-    // intermediate message. Restore the full answer even on interruption.
-    fn finish(self, out: &mut StreamWriter<'_>) {
-        if self.prose == Prose::Note {
-            out.amend(self.id, Arc::new(ModelSaid(self.text)));
-        }
-        out.settle(self.id);
-    }
 }
 
 #[derive(Default)]
@@ -88,17 +42,6 @@ struct Open {
     thought: Option<Streaming>,
     /// Tool calls waiting for their result, by `call_id`.
     calls: HashMap<String, (BlockId, ToolCallBlock)>,
-    /// How long each of them has been running.
-    waiting: HashMap<String, Wait>,
-    /// When each of them could begin, on the log's clock: when it was made, or
-    /// when the person had answered.
-    called_at: HashMap<String, u64>,
-    /// When the redraw beat first saw the question on the screen.
-    held: Option<u64>,
-    /// Background commands this turn started, by job id. The row that started
-    /// one stays open until the command ends, so a later look at it lands there
-    /// instead of on a row of its own.
-    jobs: HashMap<String, (BlockId, ToolCallBlock)>,
     /// The question on the screen waiting for an answer, with the question
     /// itself: the answer says `allow`, and only the question can say what was
     /// being allowed. One at a time — a person answers one thing at a time.
@@ -139,57 +82,7 @@ struct Open {
     ahead: Option<atomcode_harness::session::SeqNo>,
 }
 
-/// How long a step runs before its row says what it is running.
-const SLOW_AFTER_MS: u64 = 1_000;
-
-/// How long a call has been running.
-///
-/// On the screen's clock from when the redraw beat first saw it: the log's may
-/// be another machine's. What it had run by then only the log knows, and that is
-/// next to nothing except on a screen that came to the call later.
-struct Wait {
-    since: u64,
-    before: u64,
-}
-
 impl Open {
-    /// Put what a `bash_poll` or `bash_kill` found on the row that started the
-    /// job. `false` when it has to speak for itself.
-    fn hear_from_job(&mut self, poll: &ToolCallBlock, out: &mut StreamWriter<'_>) -> bool {
-        let Some(job) = poll.job_heard() else {
-            return false;
-        };
-        let Some((id, block)) = self.jobs.get_mut(&job) else {
-            return false;
-        };
-        if !block.hear_from_job(poll) {
-            return false;
-        }
-        let id = *id;
-        out.amend(id, Arc::new(block.clone()));
-        // One asked to stop is still polled for the last it wrote.
-        if !block.is_running() && poll.name != "bash_kill" {
-            out.settle(id);
-            self.jobs.remove(&job);
-        }
-        true
-    }
-
-    fn finish_text(&mut self, at: Coord, text: &str, prose: Prose, out: &mut StreamWriter<'_>) {
-        if let Some(previous) = self.text.take_if(|s| s.at != at) {
-            previous.finish(out);
-        }
-        if let Some(live) = self.text.take() {
-            // The harness can also cut a repeated tail after streaming it.
-            if live.prose != prose || live.text != text {
-                out.amend(live.id, prose.content(text.to_owned()));
-            }
-            out.settle(live.id);
-        } else if !text.is_empty() {
-            out.emit(at, prose.content(text.to_owned()));
-        }
-    }
-
     fn note_reply(&mut self, text: &str) {
         if !text.trim().is_empty() {
             self.sources.note_reply(text);
@@ -218,6 +111,9 @@ impl Open {
             if text.is_empty() {
                 continue;
             }
+            if !names.contains(&skill) {
+                names.push(skill);
+            }
             if let Some(turn) = previous {
                 let notice = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
                     name: skill,
@@ -227,13 +123,6 @@ impl Open {
                 if !self.skill_notices.contains(&notice) {
                     self.skill_notices.push(notice);
                 }
-            } else if !names.contains(&skill)
-                && !self
-                    .skills
-                    .iter()
-                    .any(|(shown, _)| shown.split(" · ").any(|s| s == skill))
-            {
-                names.push(skill);
             }
         }
         if !text.is_empty() {
@@ -416,64 +305,6 @@ impl Producer for Transcript {
         out.amend(*id, Arc::new(block.with(Outcome::Pending)))
     }
 
-    fn slow_calls(&self, now: crate::moment::Timestamp, wall: Option<u64>) -> Vec<(String, u64)> {
-        let now = now.as_millis();
-        let mut open = self.open.lock().expect("transcript poisoned");
-        let Open {
-            calls,
-            waiting,
-            called_at,
-            held,
-            asked,
-            ..
-        } = &mut *open;
-        waiting.retain(|id, _| calls.contains_key(id));
-        called_at.retain(|id, _| calls.contains_key(id));
-        // While a question is up the time is the person's, not a step's. Not one
-        // a member asked: it is the member's own work that waits for it.
-        let asking = asked.as_ref().is_some_and(|(_, q)| q.asker.is_none());
-        if asking {
-            held.get_or_insert(now);
-            return Vec::new();
-        }
-        if let Some(from) = held.take() {
-            for wait in waiting.values_mut() {
-                wait.since += now.saturating_sub(from);
-            }
-        }
-        calls
-            .iter()
-            .filter(|(_, (_, block))| matches!(block.outcome, Outcome::Pending))
-            .filter_map(|(id, (_, block))| {
-                let wait = waiting.entry(id.clone()).or_insert_with(|| {
-                    let began = called_at.get(id).copied().filter(|at| *at > 0);
-                    let before = wall
-                        .zip(began)
-                        .map_or(0, |(wall, at)| wall.saturating_sub(at));
-                    Wait {
-                        since: now,
-                        before: if before < SLOW_AFTER_MS { 0 } else { before },
-                    }
-                });
-                let ms = now.saturating_sub(wait.since);
-                let secs = (wait.before + ms) / 1_000;
-                (ms >= SLOW_AFTER_MS && block.waited != Some(secs)).then(|| (id.clone(), secs))
-            })
-            .collect()
-    }
-
-    fn show_slow(&self, call_id: &str, secs: u64, out: &mut StreamWriter<'_>) -> bool {
-        let mut open = self.open.lock().expect("transcript poisoned");
-        let Some((id, block)) = open.calls.get_mut(call_id) else {
-            return false;
-        };
-        if block.waited == Some(secs) || !matches!(block.outcome, Outcome::Pending) {
-            return false;
-        }
-        block.waited = Some(secs);
-        out.amend(*id, Arc::new(block.clone()))
-    }
-
     fn reset(&self) {
         *self.open.lock().expect("transcript poisoned") = Open::default();
         self.turns.lock().expect("transcript poisoned").clear();
@@ -635,13 +466,24 @@ impl Producer for Transcript {
                         }),
                     );
                 }
-                // The clickable lid names newly loaded skills. Only reloads
-                // have something extra to say, including the previous turn.
-                if !open.skill_notices.is_empty() {
+                if !open.skills.is_empty() {
+                    let mut names: Vec<&str> = Vec::new();
+                    for name in open.skills.iter().flat_map(|(names, _)| names.split(" · ")) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                    // What was loaded, then what of it an earlier turn had.
+                    let started = t(Msg::TranscriptSkillsStarted {
+                        names: &names.join(" · "),
+                    })
+                    .into_owned();
+                    let mut said = vec![started];
+                    said.append(&mut open.skill_notices);
                     out.emit(
                         at,
                         Arc::new(CommandSaid {
-                            text: std::mem::take(&mut open.skill_notices).join("\n"),
+                            text: said.join("\n"),
                             refused: false,
                         }),
                     );
@@ -671,49 +513,43 @@ impl Producer for Transcript {
                 ..
             } => {
                 let at = Coord::new(*turn, *round);
-                if delta.is_empty() {
-                    return;
-                }
-                let open = &mut *open;
-                let (slot, thought) = if *reasoning {
-                    (&mut open.thought, None)
+                let slot = if *reasoning {
+                    &mut open.thought
                 } else {
-                    (&mut open.text, open.thought.as_ref().filter(|t| t.at == at))
-                };
-                let channel = |text: &str| {
-                    if *reasoning {
-                        Prose::Thought
-                    } else if thought.is_some_and(|t| possible_continuation(&t.text, text)) {
-                        Prose::Note
-                    } else {
-                        Prose::Answer
-                    }
+                    &mut open.text
                 };
                 if let Some(previous) = slot.take_if(|s| s.at != at) {
-                    previous.finish(out);
+                    out.settle(previous.id);
                 }
-                if let Some(live) = slot {
-                    let space_only = live.text == " ";
-                    live.text.push_str(delta);
-                    let prose = if space_only {
-                        channel(&live.text)
-                    } else {
-                        live.prose
-                    };
-                    // Append in place unless the kind changed or another holder
-                    // still has the Arc.
-                    if prose != live.prose || !out.append(live.id, delta) {
-                        live.prose = prose;
-                        out.amend(live.id, live.prose.content(live.text.clone()));
+                match slot {
+                    Some(live) => {
+                        live.text.push_str(delta);
+                        // Append in place while the block still owns its
+                        // content. A rebuild is the fallback: a frame (or any
+                        // other holder) may have taken a handle since the last
+                        // fold, and then only a new Arc can change it.
+                        if !out.append(live.id, delta) {
+                            let content: Arc<dyn crate::block::Content> = if *reasoning {
+                                Arc::new(ModelThought(live.text.clone()))
+                            } else {
+                                Arc::new(ModelSaid(live.text.clone()))
+                            };
+                            out.amend(live.id, content);
+                        }
                     }
-                } else {
-                    let prose = channel(delta);
-                    *slot = Some(Streaming {
-                        id: out.open(at, prose.content(delta.clone())),
-                        at,
-                        text: delta.clone(),
-                        prose,
-                    });
+                    None => {
+                        let acc = delta.clone();
+                        let content: Arc<dyn crate::block::Content> = if *reasoning {
+                            Arc::new(ModelThought(acc.clone()))
+                        } else {
+                            Arc::new(ModelSaid(acc.clone()))
+                        };
+                        *slot = Some(Streaming {
+                            id: out.open(at, content),
+                            at,
+                            text: acc,
+                        });
+                    }
                 }
             }
 
@@ -745,27 +581,31 @@ impl Producer for Transcript {
                     }
                     None => {}
                 }
-                // The completed message decides both live and replay. Keep
-                // short progress reports and every final reply in plain sight.
-                let prose = if !tool_calls.is_empty()
-                    && possible_continuation(reasoning, text)
-                    && long_passage(text)
-                {
-                    Prose::Note
-                } else {
-                    Prose::Answer
-                };
-                open.finish_text(at, text, prose, out);
+                if let Some(previous) = open.text.take_if(|s| s.at != at) {
+                    out.settle(previous.id);
+                }
+                match open.text.take() {
+                    Some(live) => {
+                        // The harness can cut a repeated tail after streaming it.
+                        if live.text != *text {
+                            out.amend(live.id, Arc::new(ModelSaid(text.clone())));
+                        }
+                        out.settle(live.id);
+                    }
+                    // No chunks arrived (a non-streaming provider, or a
+                    // recovered partial): the finished text is still a fact.
+                    None if !text.is_empty() => {
+                        out.emit(at, Arc::new(ModelSaid(text.clone())));
+                    }
+                    None => {}
+                }
                 for call in tool_calls {
                     let mut block = ToolCallBlock::pending(&call.id, &call.name, &call.arguments);
                     if let Some(dir) = out.dir() {
                         block = block.ran_in(dir);
                     }
-                    block.told = polled_job(&call.name, &call.arguments)
-                        .is_some_and(|job| open.jobs.contains_key(&job));
                     let id = out.open(at, Arc::new(block.with(Outcome::Pending)));
                     open.calls.insert(call.id.clone(), (id, block));
-                    open.called_at.insert(call.id.clone(), logged.at);
                 }
             }
 
@@ -789,7 +629,15 @@ impl Producer for Transcript {
                     }
                     None => {}
                 }
-                open.finish_text(at, text, Prose::Answer, out);
+                match open.text.take() {
+                    Some(live) => {
+                        out.settle(live.id);
+                    }
+                    None if !text.is_empty() => {
+                        out.emit(at, Arc::new(ModelSaid(text.clone())));
+                    }
+                    None => {}
+                }
             }
 
             SessionEvent::ToolExecutionFinished {
@@ -829,19 +677,8 @@ impl Producer for Transcript {
                 };
                 match open.calls.remove(call_id) {
                     Some((id, block)) => {
-                        let mut block = block.with(outcome);
-                        // The row that started a job says it was stopped; the
-                        // one that stopped it is a step of its own.
-                        block.told = open.hear_from_job(&block, out) && block.told;
-                        out.amend(id, Arc::new(block.clone()));
-                        match atomcode_capabilities::tools::bash::started_job(content) {
-                            Some(job) if block.is_running() => {
-                                open.jobs.insert(job.to_owned(), (id, block));
-                            }
-                            _ => {
-                                out.settle(id);
-                            }
-                        }
+                        out.amend(id, Arc::new(block.with(outcome)));
+                        out.settle(id);
                     }
                     // A result with no call: the log is out of shape, but a
                     // person should still see what came back.
@@ -1071,9 +908,6 @@ impl Producer for Transcript {
             // place, so the words the person was deciding between stay where
             // they were and only the answer is filled in.
             SessionEvent::Answered { answer, by, .. } => {
-                if open.asked.as_ref().is_some_and(|(_, q)| q.asker.is_none()) {
-                    open.called_at.values_mut().for_each(|at| *at = logged.at);
-                }
                 let by_mode = by == atomcode_harness::seams::ANSWERED_BY_MODE;
                 let said = match (answer, &open.asked) {
                     // The label the asker gave the value it sent back, so the
@@ -1140,7 +974,7 @@ impl Producer for Transcript {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
                 if let Some(live) = open.text.take() {
-                    live.finish(out);
+                    out.settle(live.id);
                 }
                 if let Some(live) = open.thought.take() {
                     out.settle(live.id);
@@ -1164,15 +998,6 @@ impl Producer for Transcript {
                 }
                 for (_, (id, block)) in open.calls.drain() {
                     out.amend(id, Arc::new(block.with(Outcome::Interrupted)));
-                    out.settle(id);
-                }
-                // Still going, and nothing after this turn will come back to
-                // its row: the result is announced on its own when it lands.
-                for (_, (id, mut block)) in open.jobs.drain() {
-                    if block.is_running() {
-                        block.job = Some(crate::content::Job::Left);
-                        out.amend(id, Arc::new(block));
-                    }
                     out.settle(id);
                 }
                 if let Some(sources) = std::mem::take(&mut open.sources).without_mentioned_links() {
@@ -1593,7 +1418,7 @@ mod tests {
                 .join("\n")
         };
         let pending = tool_text(&facts);
-        assert!(pending.contains("● slow"), "{pending}");
+        assert!(pending.contains("⋯ slow"), "{pending}");
         assert!(pending.contains("✓ fast"), "{pending}");
 
         facts.push(SessionEvent::ToolResultLogged {
@@ -2029,13 +1854,9 @@ mod tests {
         let shown = said(&stream);
         assert!(shown.contains("/review this patch"), "{shown}");
         assert!(shown.contains("⎿ Skill: review"), "{shown}");
-        assert_eq!(kinds(&stream), vec!["user", "skill"]);
-        assert_eq!(
-            shown.matches("review").count(),
-            2,
-            "invocation and lid: {shown}"
-        );
-        let skill = stream.slots()[1].block();
+        assert_eq!(kinds(&stream), vec!["user", "command", "skill"]);
+        assert!(shown.contains("按 review 开始"), "{shown}");
+        let skill = stream.slots()[2].block();
         let folded = skill
             .content
             .summary(&crate::block::RenderCtx::bare(80))
@@ -2069,7 +1890,9 @@ mod tests {
         ]);
         let shown = said(&stream);
         assert_eq!(kinds(&stream), ["user", "command", "skill"]);
-        assert_eq!(shown.matches("review").count(), 2, "{shown}");
+        let started = t(Msg::TranscriptSkillsStarted { names: "review" });
+        assert_eq!(shown.matches(started.as_ref()).count(), 1, "{shown}");
+        assert_eq!(shown.matches("Skill: review").count(), 1, "{shown}");
         let reload = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
             name: "review",
             turn: 1,
@@ -2132,9 +1955,11 @@ mod tests {
         });
         let loaded = last_load(&facts);
         assert!(loaded.contains(notice.as_ref()), "{loaded}");
-        assert!(loaded.contains("Skill: plan"), "{loaded}");
-        assert_eq!(loaded.matches("review").count(), 1, "{loaded}");
-        assert_eq!(loaded.matches("plan").count(), 1, "{loaded}");
+        assert!(loaded.contains("Skill: review · plan "), "{loaded}");
+        let started = t(Msg::TranscriptSkillsStarted {
+            names: "review · plan",
+        });
+        assert!(loaded.contains(started.as_ref()), "{loaded}");
         facts.push(SessionEvent::Rewound {
             turn: 2,
             to: 1,

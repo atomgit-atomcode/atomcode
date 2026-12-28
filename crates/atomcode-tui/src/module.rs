@@ -151,20 +151,6 @@ pub trait Producer: Send + Sync {
         false
     }
 
-    /// The pending calls that by `now` have been running long enough to say
-    /// what they are running, with for how many seconds, when that is not what
-    /// their row says already. `wall` is the same moment on the log's clock, for
-    /// a call made before this screen showed it. Asked on the redraw beat.
-    fn slow_calls(&self, _now: crate::moment::Timestamp, _wall: Option<u64>) -> Vec<(String, u64)> {
-        Vec::new()
-    }
-
-    /// Say it. Like [`tool_progress`](Self::tool_progress), this amends the
-    /// producer's own live block and nothing else.
-    fn show_slow(&self, _call_id: &str, _secs: u64, _out: &mut StreamWriter<'_>) -> bool {
-        false
-    }
-
     /// Forget what is open: the next fact belongs to another session's stream.
     fn reset(&self) {}
     /// Say something first, if this producer has anything to say.

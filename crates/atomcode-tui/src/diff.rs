@@ -38,55 +38,30 @@ pub struct Rendered {
     pub added: usize,
     pub removed: usize,
     pub partial: bool,
-    /// Lines left out because the caller asked for an excerpt.
-    pub folded: usize,
-}
-
-/// An excerpt that would leave out this many lines or fewer is not made: the
-/// row saying so costs as much as what it hides.
-const EXCERPT_SLACK: usize = 2;
-
-/// Cut `entries` to the first `keep` and say how many lines that left out.
-fn excerpt(entries: &mut Vec<Entry>, keep: usize) -> usize {
-    if entries.len() <= keep.saturating_add(EXCERPT_SLACK) {
-        return 0;
-    }
-    let left_out = entries.split_off(keep);
-    left_out
-        .iter()
-        .filter(|e| e.kind != Kind::Separator)
-        .count()
 }
 
 /// Render an `edit_file` result — the unified diff inside `output`, coloured and
 /// line-numbered under `indent`. `None` when `output` carries no change to show
 /// (no hunk, or context only), so a caller falls back to plain text.
 pub fn render_edit(output: &str, w: u16, indent: &str, max: usize) -> Option<Rendered> {
-    render_edit_with_wrap(output, w, indent, max, usize::MAX, true)
+    render_edit_with_wrap(output, w, indent, max, true)
 }
 
-/// `keep` is how many of its lines an excerpt draws; `usize::MAX` for all.
 pub fn render_edit_with_wrap(
     output: &str,
     w: u16,
     indent: &str,
     max: usize,
-    keep: usize,
     wrap: bool,
 ) -> Option<Rendered> {
-    let mut entries = parse_unified(output, max);
+    let entries = parse_unified(output, max);
     if entries
         .iter()
         .all(|e| matches!(e.kind, Kind::Context | Kind::Separator))
     {
         return None;
     }
-    let (added, removed) = counts(&entries);
-    let folded = excerpt(&mut entries, keep);
     let mut rendered = render(&entries, w, indent, wrap);
-    rendered.added = added;
-    rendered.removed = removed;
-    rendered.folded = folded;
     // The count the webui shows beside the same edit, taken from the whole
     // diff rather than the rows that fit under `max`.
     if let Some(counts) = atomcode_capabilities::tools::edit::edit_line_counts(output) {
@@ -99,7 +74,7 @@ pub fn render_edit_with_wrap(
 
 /// Render a `write_file` result — every line of `content` as an addition.
 pub fn render_written(content: &str, w: u16, indent: &str, max: usize) -> Rendered {
-    render_written_with_wrap(content, w, indent, max, usize::MAX, true)
+    render_written_with_wrap(content, w, indent, max, true)
 }
 
 pub fn render_written_with_wrap(
@@ -107,11 +82,10 @@ pub fn render_written_with_wrap(
     w: u16,
     indent: &str,
     max: usize,
-    keep: usize,
     wrap: bool,
 ) -> Rendered {
     let mut source = content.lines();
-    let mut entries: Vec<Entry> = source
+    let entries: Vec<Entry> = source
         .by_ref()
         .take(max)
         .enumerate()
@@ -122,25 +96,18 @@ pub fn render_written_with_wrap(
             text: text.to_string(),
         })
         .collect();
+    let mut rendered = render(&entries, w, indent, wrap);
     // Count source lines, not wrapped display rows. Only the preview allocates.
     let omitted = source.count();
-    let added = entries.len() + omitted;
-    let folded = excerpt(&mut entries, keep);
-    let mut rendered = render(&entries, w, indent, wrap);
-    rendered.added = added;
+    rendered.added += omitted;
     rendered.partial = omitted > 0;
-    rendered.folded = if folded > 0 { folded + omitted } else { 0 };
     rendered
-}
-
-fn counts(entries: &[Entry]) -> (usize, usize) {
-    let of = |kind| entries.iter().filter(|e| e.kind == kind).count();
-    (of(Kind::Add), of(Kind::Del))
 }
 
 fn render(entries: &[Entry], w: u16, indent: &str, wrap: bool) -> Rendered {
     let gutter = gutter_width(entries);
-    let (added, removed) = counts(entries);
+    let added = entries.iter().filter(|e| e.kind == Kind::Add).count();
+    let removed = entries.iter().filter(|e| e.kind == Kind::Del).count();
     let lines = entries
         .iter()
         .flat_map(|e| row(e, gutter, indent, w, wrap))
@@ -150,7 +117,6 @@ fn render(entries: &[Entry], w: u16, indent: &str, wrap: bool) -> Rendered {
         added,
         removed,
         partial: false,
-        folded: 0,
     }
 }
 
@@ -395,7 +361,7 @@ mod tests {
             .map(|line| line.plain().chars().skip(4).collect::<String>())
             .collect();
         assert_eq!(restored, text);
-        let clipped = render_written_with_wrap(text, 18, "", 10, usize::MAX, false);
+        let clipped = render_written_with_wrap(text, 18, "", 10, false);
         assert_eq!(clipped.lines.len(), 1);
         assert!(!clipped.lines[0].plain().contains("abcdefghijk"));
     }

@@ -575,10 +575,8 @@ impl Settled {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Full,
-    Flat,
     Folded,
-    Excerpt,
-    Repeated { count: usize },
+    Group { count: usize, failed: usize },
 }
 
 struct StoredRows {
@@ -747,30 +745,24 @@ impl Slot {
         })
     }
 
-    /// The first rows of a finished change; `None` for anything else.
-    pub(crate) fn excerpt_rows(&self, ctx: &RenderCtx) -> Option<Arc<Vec<Line>>> {
-        let call = self.block().content.as_tool_call()?;
-        call.has_excerpt()
-            .then(|| self.tool_rows(ctx, View::Excerpt, || call.excerpt_lines(ctx)))
-    }
-
-    /// One step done `count` times over, this being the last of them.
-    pub(crate) fn repeated_rows(&self, ctx: &RenderCtx, count: usize) -> Arc<Vec<Line>> {
+    /// The lid belongs to the last call, but its failure count describes
+    /// the entire run. While live it shows the latest activity instead.
+    pub(crate) fn group_rows(
+        &self,
+        ctx: &RenderCtx,
+        count: usize,
+        failed: usize,
+        live: bool,
+    ) -> Arc<Vec<Line>> {
         let Some(call) = self.block().content.as_tool_call() else {
             return Arc::default();
         };
-        self.tool_rows(ctx, View::Repeated { count }, || {
-            call.repeated_lines(count, ctx)
-        })
-    }
-
-    pub(crate) fn flat_rows(&self, ctx: &RenderCtx) -> Arc<Vec<Line>> {
-        let call = self
-            .block()
-            .content
-            .as_tool_call()
-            .expect("a flat run contains only tools");
-        self.tool_rows(ctx, View::Flat, || call.flat_lines(ctx))
+        let render =
+            || crate::content::ToolCallBlock::group_lines(call, count, failed, live, ctx.width);
+        if live {
+            return Arc::new(render());
+        }
+        self.tool_rows(ctx, View::Group { count, failed }, render)
     }
 
     fn tool_rows(
@@ -1543,10 +1535,16 @@ mod tests {
         assert_ne!(zh, en);
         assert_eq!(*en, done.summary_lines(&ctx));
         assert_eq!(*DrawnRows::default().rows_of(slot, &ctx), done.lines(&ctx));
-        for count in [2, 3] {
-            let rows = slot.repeated_rows(&ctx, count);
-            assert_eq!(*rows, done.repeated_lines(count, &ctx));
-            assert!(Arc::ptr_eq(&rows, &slot.repeated_rows(&ctx, count)));
+        for (count, failed, live) in [(2, 1, false), (3, 1, false), (3, 2, false), (3, 2, true)] {
+            let lid = slot.group_rows(&ctx, count, failed, live);
+            assert_eq!(
+                *lid,
+                ToolCallBlock::group_lines(&done, count, failed, live, ctx.width)
+            );
+            assert_eq!(
+                Arc::ptr_eq(&lid, &slot.group_rows(&ctx, count, failed, live)),
+                !live
+            );
         }
     }
 

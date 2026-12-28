@@ -186,24 +186,12 @@ impl View for Status {
                     Part::kept(name, theme::fg(Role::Accent))
                 });
 
-        // The live line carries the emphasis during an ordinary turn. Keep the
-        // cat prominent while reading history, answering or evaluating a goal.
-        let activity = cat_running(vp.moment).then(|| {
-            let m = vp.moment;
-            let role = if footer.is_built_in()
-                && m.activity == Activity::Working
-                && m.turn_open
-                && m.scroll.is_at_bottom()
-                && m.asking.is_none()
-                && m.fallback_approval.is_none()
-                && m.secret.is_none()
-            {
-                Role::Muted
-            } else {
-                Role::Warning
-            };
-            Part::kept(working_indicator(m), theme::fg(role))
-        });
+        // The cat while a turn runs, or a goal is judged after one, in the
+        // warning gold so "it is still going" reads at a glance. The phase comes
+        // from the injected tick, never a clock (docs/adr/0008). The live line
+        // already says a turn is stopping.
+        let activity = cat_running(vp.moment)
+            .then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
         // A repeating `/loop` still reports here. `/goal` deliberately does not:
         // its compact `Goal active` badge lives on the tip row above the
         // composer, where autonomous goal state is visible without squeezing
@@ -431,7 +419,7 @@ impl View for Status {
                 }),
                 Field::Cache => {
                     cache_indicator(state.session_cached, state.session_prompt).map(|text| Part {
-                        full: vec![(text, theme::fg(Role::Muted))],
+                        full: vec![(text, theme::fg(Role::Warning))],
                         short: None,
                         fit: Fit::Drop(2),
                     })
@@ -2427,8 +2415,7 @@ mod tests {
         assert_eq!(colour("/w"), theme::fg(Role::Muted).fg, "cwd is muted grey");
         // 100/1000 = 10% < 70, so the usage is green.
         assert_eq!(colour("tok"), theme::fg(Role::Success).fg, "usage is green");
-        // Yellow is for something to act on, and a cache figure is not.
-        assert_eq!(colour("缓存"), theme::fg(Role::Muted).fg, "cache is grey");
+        assert_eq!(colour("缓存"), theme::fg(Role::Warning).fg, "cache is gold");
     }
 
     /// The usage is green, shifting to yellow then red as the window fills past

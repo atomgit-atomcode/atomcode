@@ -1883,36 +1883,14 @@ pub enum Msg<'a> {
         gutter: &'a str,
         n: usize,
     },
-    ProcessNote,
-    // What a run of steps came to, on the one row it closes into.
-    StepsOnFiles {
+    ToolsRun {
         count: usize,
     },
-    StepsSearching {
+    BrowserActions {
         count: usize,
     },
-    StepsRunning {
-        count: usize,
-    },
-    StepsOnWeb {
-        count: usize,
-    },
-    StepsInBrowser {
-        count: usize,
-    },
-    StepsDelegated {
-        count: usize,
-    },
-    /// The rest, beside any of the above.
-    StepsOther {
-        count: usize,
-    },
-    /// The rest, when there is nothing else.
-    StepsDone {
-        count: usize,
-    },
-    StepsFailed {
-        count: usize,
+    ToolsFailed {
+        failed: usize,
     },
     VerbSkill,
     VerbMemory,
@@ -1928,10 +1906,7 @@ pub enum Msg<'a> {
     /// A fetched page with nothing to read in it.
     WebPageUnreadable,
     OutcomeInterrupted,
-    /// A command still running in the background, on the row that started it.
-    StepInBackground,
-    /// The turn ended before that command did.
-    StepLeftInBackground,
+    /// A command that ran and exited with an error.
     StepExitCode {
         code: i32,
     },
