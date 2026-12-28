@@ -218,9 +218,9 @@ async fn the_oldest_pictures_are_left_out_and_a_413_is_sent_again_with_half() {
     assert_eq!(outcome.stop, StopReason::Stopped, "{:?}", outcome.error);
     assert_eq!(
         gateway.attempts(),
-        vec![(2, 1), (0, 1)],
+        vec![(2, 1), (1, 1)],
         "first: the newest two (576 bytes over 320: a step of four goes); again after \
-         the 413, at half: none — one note in the message each time"
+         the 413, at half: the newest, which still fits — one note in the message each time"
     );
     let logged: usize = app
         .context()

@@ -127,8 +127,14 @@ fn byte_cut(sizes: &[usize], budget: usize) -> usize {
         over = over.saturating_sub(*size);
         fewest += 1;
     }
-    // …rounded up to a whole step, so the cut stays put while pictures arrive.
-    fewest.div_ceil(STEP).saturating_mul(STEP).min(sizes.len())
+    // …rounded up to a whole step, so the cut stays put while pictures arrive. Not
+    // where that takes the newest too, the one the person just sent.
+    let stepped = fewest.div_ceil(STEP).saturating_mul(STEP);
+    if stepped < sizes.len() {
+        stepped
+    } else {
+        fewest
+    }
 }
 
 /// Leave the oldest images out of `messages` until at most `max` are left,
@@ -737,14 +743,16 @@ mod tests {
     #[test]
     fn within_one_message_the_oldest_go_first() {
         let mut messages = vec![carrying("two", vec![picture(5), picture(5)])];
-        assert_eq!(keep_within(&mut messages, 6), 2, "a step takes both");
-        assert!(messages[0].images.is_empty());
-        assert!(
-            messages[0].text.starts_with("two\n\n"),
-            "{}",
-            messages[0].text
+        assert_eq!(
+            keep_within(&mut messages, 6),
+            1,
+            "a whole step would take the newest too"
         );
-        assert!(messages[0].text.ends_with("(×2)"), "{}", messages[0].text);
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].text, format!("two\n\n{IMAGE_LEFT_OUT}"));
+        // One that is too large by itself still goes.
+        assert_eq!(keep_within(&mut messages, 4), 1);
+        assert!(messages[0].images.is_empty());
     }
 
     #[test]

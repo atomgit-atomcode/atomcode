@@ -19,7 +19,7 @@
 //! That's acceptable — a vision model only sees one frame anyway.
 
 use base64::Engine;
-use image::ImageEncoder;
+use image::{ImageDecoder, ImageEncoder};
 
 /// Longest-edge cap in pixels. Matches Anthropic's internal vision downscale target;
 /// other agents use 1568–2048. Resizing to this is lossless for the model.
@@ -197,13 +197,23 @@ pub fn normalize_image_raw(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     limits.max_image_width = Some(MAX_EDGE_DECODE);
     limits.max_image_height = Some(MAX_EDGE_DECODE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let img = if decoded.width().max(decoded.height()) > MAX_EDGE {
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    // What `ImageReader::decode` does as well, before the pixels are allocated.
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    // A phone writes the pixels as its sensor lies and notes how to turn them. The new
+    // encoding carries no such note, so the turning has to happen here.
+    let orientation = decoder.orientation();
+    let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    let mut img = if decoded.width().max(decoded.height()) > MAX_EDGE {
         decoded.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3)
     } else {
         decoded
     };
+    if let Ok(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
 
     // Prefer PNG (lossless — keeps small text/lines crisp). If PNG fits, done. Otherwise
     // walk a short JPEG quality ladder and take the first that fits, else the smallest
@@ -269,8 +279,21 @@ fn encode_png(img: &image::DynamicImage) -> Option<Vec<u8>> {
 }
 
 fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
-    // JPEG has no alpha — flatten to RGB.
-    let rgb = img.to_rgb8();
+    // JPEG has no alpha. Lay the picture on white, as a page would show it: dropping
+    // the channel turns what is transparent black, and dark text on it unreadable.
+    let rgb = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, alpha] = rgba.get_pixel(x, y).0;
+            let over_white = |channel: u8| {
+                let alpha = u32::from(alpha);
+                ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+            };
+            image::Rgb([over_white(r), over_white(g), over_white(b)])
+        })
+    } else {
+        img.to_rgb8()
+    };
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .write_image(
@@ -562,6 +585,54 @@ mod tests {
         let raw = big_png(4000, 3000);
         let (_, out) = sendable_image(&raw).expect("a valid PNG");
         assert!(out.len() < raw.len());
+    }
+
+    /// A phone's photo lies on its side with a note how to turn it.
+    #[test]
+    fn a_shrunk_photo_stands_as_it_was_taken() {
+        let wide = image::RgbImage::from_fn(3000, 1000, |x, _| {
+            image::Rgb(if x < 1500 { [250, 0, 0] } else { [0, 0, 250] })
+        });
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(wide)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        // EXIF, one entry: orientation 6, "turn a quarter clockwise".
+        let note = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        jpeg.splice(2..2, note.iter().copied());
+
+        let (_, out) = normalize_image_raw(&jpeg).expect("too large, so shrunk");
+        let out = image::load_from_memory(&out).unwrap().to_rgb8();
+        assert_eq!((out.width(), out.height()), (523, MAX_EDGE));
+        let top = out.get_pixel(260, 100).0;
+        let bottom = out.get_pixel(260, 1450).0;
+        assert!(top[0] > 200 && top[2] < 60, "{top:?}");
+        assert!(bottom[2] > 200 && bottom[0] < 60, "{bottom:?}");
+    }
+
+    #[test]
+    fn what_is_transparent_becomes_white_in_a_jpeg() {
+        let mut picture = image::load_from_memory(&big_png(1000, 1000))
+            .unwrap()
+            .to_rgba8();
+        for pixel in picture.pixels_mut() {
+            pixel.0[3] = 0;
+        }
+        let mut raw = Vec::new();
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        let (media_type, out) = normalize_image_raw(&raw).expect("over the budget");
+        assert_eq!(media_type, "image/jpeg");
+        let pixel = image::load_from_memory(&out)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(500, 500)
+            .0;
+        assert!(pixel.iter().all(|channel| *channel > 250), "{pixel:?}");
     }
 
     #[test]
