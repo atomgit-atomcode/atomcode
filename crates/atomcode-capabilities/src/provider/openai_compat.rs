@@ -1419,7 +1419,11 @@ impl OpenBody<'_> {
                 .unwrap_or(data);
             if rejects_parameter(error, fields) {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                message.push_str("\n当前模型不支持推理强度参数，本会话已自动禁用，请重新发送。");
+                message.push_str(
+                    "\n当前模型不支持推理强度参数，本会话已自动禁用，请重新发送。\
+                     \nThis model does not take a reasoning effort; it is now off for this \
+                     session, please send again.",
+                );
             }
         }
     }
@@ -2250,33 +2254,60 @@ pub fn reason_effort_applicable(model: &str) -> bool {
 /// history item says nothing about support for the parameter itself.
 fn rejects_parameter(error: &Value, fields: &[&str]) -> bool {
     let code = error["code"].as_str();
-    if let Some(param) = error["param"].as_str() {
-        return fields.contains(&param)
-            && matches!(code, Some("unsupported_parameter" | "unknown_parameter"));
-    }
-    // Some compatible endpoints send just a message. Match the subject of
-    // the rejection, never a field mentioned in an explanation or example.
     if matches!(code, Some("unsupported_value" | "invalid_value")) {
         return false;
     }
-    let message = error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let subject = message
-        .strip_prefix("unsupported parameter: ")
-        .unwrap_or(&message);
+    if let Some(param) = error["param"].as_str() {
+        if !fields.contains(&param) {
+            return false;
+        }
+        if matches!(code, Some("unsupported_parameter" | "unknown_parameter")) {
+            return true;
+        }
+    }
+    // Some compatible endpoints send just a message, or only that. Match the subject of
+    // the rejection, never a field mentioned in an explanation or example.
+    let message = error["message"].as_str().or_else(|| error.as_str());
+    let message = message.unwrap_or_default().trim().to_ascii_lowercase();
+    // What is said before the name of a parameter nobody knows, and after it.
+    const BEFORE: &[&str] = &[
+        "unsupported parameter",
+        "unknown parameter",
+        "unrecognized parameter",
+        "unrecognized request argument supplied",
+        "unrecognized request argument",
+        "argument not supported on this model",
+        "argument not supported with this model",
+        "unknown field",
+        "unrecognized field",
+    ];
+    const AFTER: &[&str] = &[
+        "not supported",
+        "is not supported",
+        "is not supported with this model",
+        "is not supported by this model",
+        "is not supported for this model",
+        "extra inputs are not permitted",
+    ];
+    let before = BEFORE
+        .iter()
+        .find_map(|words| message.strip_prefix(words))
+        .or_else(|| {
+            let (_, after) = message.split_once(" does not support ")?;
+            let after = after.strip_prefix("the ").unwrap_or(after);
+            after.strip_prefix("parameter")
+        });
+    let quotes = ['\'', '"', '`'];
+    let subject = before.unwrap_or(&message);
+    let subject = subject.trim_start_matches([':', ' ']);
+    let subject = subject.trim_start_matches(quotes);
     fields.iter().any(|field| {
-        let subject = subject.trim_start_matches(['\'', '"']);
         let Some(rest) = subject.strip_prefix(field) else {
             return false;
         };
-        let rest = rest.trim_start_matches(['\'', '"']).trim_end_matches('.');
-        matches!(
-            rest,
-            " not supported" | " is not supported" | " is not supported with this model"
-        )
+        let rest = rest.trim_start_matches(quotes).trim_end_matches('.');
+        let explained = rest.trim_start_matches([':', ' ']);
+        AFTER.contains(&explained) || (before.is_some() && rest.is_empty())
     })
 }
 
@@ -8340,6 +8371,35 @@ mod tests {
         ));
         assert!(!rejected(
             json!({"message":"field ReasoningEffort invalid, should be one of: low, medium, high, xhigh, none"})
+        ));
+        // As other gateways say it, some with nothing but the text.
+        for message in [
+            "Unrecognized request argument supplied: reasoning_effort",
+            "Argument not supported on this model: reasoning_effort",
+            "Unknown parameter: 'reasoning_effort'.",
+            "reasoning_effort: Extra inputs are not permitted",
+            "Model grok-3 does not support parameter reasoning_effort.",
+            "This model does not support the parameter `reasoning_effort`",
+        ] {
+            assert!(rejected(json!({ "message": message })), "{message}");
+            assert!(rejected(json!(message)), "{message}");
+            assert!(
+                rejected(json!({"param": "reasoning_effort", "code": null, "message": message})),
+                "{message}"
+            );
+        }
+        for message in [
+            "Unsupported parameter: 'temperature' is not supported when reasoning_effort is set.",
+            "Unknown parameter: reasoning_effort_budget",
+            "reasoning_effort: Input should be 'low', 'medium' or 'high'",
+            "Unsupported parameter: reasoning_effort 'max', use one of low, medium, high",
+            "This model does not support tools with reasoning_effort",
+        ] {
+            assert!(!rejected(json!({ "message": message })), "{message}");
+        }
+        assert!(!rejects_parameter(
+            &json!({"message": "Unknown parameter: 'reasoning.summary'."}),
+            &["reasoning", "reasoning.effort"]
         ));
     }
 
