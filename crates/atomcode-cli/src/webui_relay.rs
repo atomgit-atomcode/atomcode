@@ -128,10 +128,25 @@ async fn start_for_webui(target: &WebuiRelayTarget, page: WebuiPage) -> Result<S
     match start(target, page).await {
         Ok(url) => Ok(url),
         Err(error) => {
-            atomcode_daemon::set_webui_relay_access(target, None, Some(error.clone()));
+            if tunnel_runs_for(target) {
+                atomcode_daemon::set_webui_relay_error(target, error.clone());
+            } else {
+                atomcode_daemon::set_webui_relay_access(target, None, Some(error.clone()));
+            }
             Err(error)
         }
     }
+}
+
+/// Whether the phones paired earlier still have their tunnel.
+fn tunnel_runs_for(target: &WebuiRelayTarget) -> bool {
+    TUNNEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|tunnel| {
+            tunnel.endpoint == target.endpoint && matches!(tunnel.child.try_wait(), Ok(None))
+        })
 }
 
 fn relay_base(base: &str) -> Result<(String, String), String> {
@@ -218,6 +233,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
             previous = None;
         }
     }
+    let reused = previous.is_some();
     let mut tunnel = match previous {
         Some(tunnel) => tunnel,
         None => {
@@ -266,7 +282,15 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
         }
     })
     .await;
-    ready?;
+    if let Err(error) = ready {
+        // One that ran before keeps serving the phones it has, unless it was
+        // stopped in the meantime; a new one that never answered goes.
+        let mut slot = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+        if reused && EPOCH.load(Ordering::SeqCst) == epoch {
+            *slot = Some(tunnel);
+        }
+        return Err(error);
+    }
     let url = mobile_url(&base, &tunnel.route, &target.token, page);
     let mut slot = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
     if EPOCH.load(Ordering::SeqCst) != epoch {

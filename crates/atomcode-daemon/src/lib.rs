@@ -623,6 +623,9 @@ struct ActiveChatRegistry {
     turn_published: Arc<tokio::sync::Mutex<bool>>,
 }
 
+/// How long a message waits for the turn before it to finish stopping.
+const STOPPING_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 struct ActiveChatAdmission {
     operation_id: String,
     cancellation: CancellationToken,
@@ -649,11 +652,27 @@ impl ActiveChatRegistry {
         request_id: Option<&str>,
         owner: ChatOwner,
     ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
+        let give_up = tokio::time::Instant::now() + STOPPING_TURN_WAIT;
         let mut index = loop {
             let index = self.inner.write().await;
             let existing = session_id
                 .and_then(|s| index.aliases.get(s))
                 .and_then(|id| index.operations.get(id));
+            // A stop is answered before the turn has let go of the session. What the
+            // person sends next follows that turn, it does not compete with it.
+            if let Some(stopping) =
+                existing.filter(|op| op.owner == ChatOwner::Turn && op.stopped && owner == op.owner)
+            {
+                let finished = stopping.finished.clone();
+                drop(index);
+                if tokio::time::timeout_at(give_up, finished.cancelled())
+                    .await
+                    .is_err()
+                {
+                    return Err(ActiveChatAdmissionError::SessionBusy);
+                }
+                continue;
+            }
             if let Some(menu) = existing.filter(|op| {
                 let abandoned = op.owner != ChatOwner::Turn && op.cancellation.is_cancelled();
                 let preemptible = op.owner == ChatOwner::Menu && owner == ChatOwner::Turn;
@@ -1853,6 +1872,32 @@ impl RelayGuard {
     }
 }
 
+/// What [`same_origin_guard`] knows about the server it guards.
+#[derive(Clone, Default)]
+struct OriginGuard {
+    relay: Option<RelayGuard>,
+    /// No token stands between a request and the API, and only this machine is
+    /// meant to reach it. The `Host` is then the one sign of a page on the web that
+    /// had its own name resolve to this machine: to the browser such a page is
+    /// same-origin, so its `Origin` matches.
+    loopback_only: bool,
+}
+
+impl OriginGuard {
+    fn for_server(state: &AppState) -> Self {
+        // Behind a proxy that passes its own name on, the operator says so with the
+        // same variable that allows the address to be reachable from outside.
+        let opted_in = std::env::var(ALLOW_REMOTE_NO_AUTH_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self {
+            relay: RelayGuard::for_server(state),
+            loopback_only: !state.enforce_token
+                && !opted_in
+                && is_loopback_authority(&state.bind_host),
+        }
+    }
+}
+
 fn active_relay_request(
     server: Option<&RelayGuard>,
     origin: &str,
@@ -1892,7 +1937,8 @@ fn active_relay_request(
 /// exempt either. A same-origin page's plain GETs carry no `Origin` header at
 /// all, and non-browser clients send none, so nothing legitimate is answered
 /// here. Enforced for loopback hosts only: a tunnel may rewrite `Host`, and
-/// remote access is already token-gated.
+/// remote access is already token-gated. A server without a token takes no other
+/// host at all ([`OriginGuard::loopback_only`]).
 ///
 /// The residual this does not cover: a no-cors subresource (`<img src=…>`)
 /// carries no `Origin` either. `SameSite=Strict` confines that to same-site
@@ -1900,10 +1946,26 @@ fn active_relay_request(
 /// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
 /// tokens on reads, which the token+cookie handoff does not justify.
 async fn same_origin_guard(
-    axum::extract::State(server): axum::extract::State<Option<RelayGuard>>,
+    axum::extract::State(server): axum::extract::State<OriginGuard>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    if server.loopback_only {
+        let authority = req.uri().authority().map(|a| a.as_str());
+        let host = req.headers().get(header::HOST).map(|v| v.to_str());
+        let named = host.into_iter().map(|v| v.unwrap_or_default());
+        if authority
+            .into_iter()
+            .chain(named)
+            .any(|host| !is_loopback_authority(host))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                "request refused: this server answers on localhost only",
+            )
+                .into_response();
+        }
+    }
     // OPTIONS is the preflight's business (CORS answers it); every other
     // method — GET included — is checked when it carries an `Origin`.
     if req.method() != Method::OPTIONS {
@@ -1926,7 +1988,12 @@ async fn same_origin_guard(
                     origins.next().is_none()
                         && value.to_str().is_ok_and(|origin| {
                             origin_matches_authority(origin, host)
-                                || active_relay_request(server.as_ref(), origin, host, headers)
+                                || active_relay_request(
+                                    server.relay.as_ref(),
+                                    origin,
+                                    host,
+                                    headers,
+                                )
                         })
                 }
             };
@@ -8141,6 +8208,18 @@ pub fn set_webui_relay_access(
     }
 }
 
+/// Say that starting it again failed while the tunnel that was running still is:
+/// the link and the devices paired over it stay.
+pub fn set_webui_relay_error(target: &WebuiRelayTarget, error: String) {
+    let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = guard
+        .as_mut()
+        .filter(|h| h.port == target.port && h.tokens.is_valid(&target.token))
+    {
+        handle.relay_error = Some(error);
+    }
+}
+
 /// Clear presentation when the host has retired its tunnel.
 pub fn clear_webui_relay_access() {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
@@ -10499,7 +10578,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
         // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
         .route_layer(axum::middleware::from_fn_with_state(
-            RelayGuard::for_server(&state),
+            OriginGuard::for_server(&state),
             same_origin_guard,
         ));
 
@@ -13472,6 +13551,42 @@ api_key = "fixture-a"
         registry.complete(&by_session.operation_id).await;
     }
 
+    /// A stop is answered at once, the session is free a little later. A message sent
+    /// in between waits for that instead of being refused as busy.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_message_after_stop_waits_for_the_stopping_turn() {
+        let registry = ActiveChatRegistry::default();
+        let first = registry
+            .admit(Some("session"), Some("request-1"))
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .admit(Some("session"), Some("request-2"))
+                .await
+                .is_err(),
+            "a turn nobody stopped keeps its session"
+        );
+        assert!(registry.stop_alias("session").await);
+        let next = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.admit(Some("session"), Some("request-2")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!next.is_finished());
+        registry.complete(&first.operation_id).await;
+        let next = next.await.unwrap().unwrap();
+        assert!(!next.cancellation.is_cancelled());
+
+        // One that never lets go does not hold the message forever.
+        assert!(registry.stop_alias("session").await);
+        assert!(registry
+            .admit(Some("session"), Some("request-3"))
+            .await
+            .is_err());
+        registry.complete(&next.operation_id).await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn chat_without_turn_finished_never_emits_done() {
         use atomcode_capabilities::session::{
@@ -15803,7 +15918,7 @@ done
                 auth_token::require_webui_token,
             ))
             .route_layer(axum::middleware::from_fn_with_state(
-                RelayGuard::for_server(state),
+                OriginGuard::for_server(state),
                 same_origin_guard,
             ));
         let request = |origin: &str, bearer: Option<&str>| {
@@ -15888,6 +16003,51 @@ done
         );
     }
 
+    /// A page whose own name was made to resolve to this machine is same-origin to
+    /// the browser. Where no token is asked for, its `Host` gives it away.
+    #[tokio::test]
+    async fn a_server_without_a_token_answers_only_to_this_machine_s_names() {
+        use tower::ServiceExt as _;
+
+        let app = |loopback_only| {
+            Router::new()
+                .route("/write", post(|| async { "ok" }).get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    OriginGuard {
+                        relay: None,
+                        loopback_only,
+                    },
+                    same_origin_guard,
+                ))
+        };
+        let status = |loopback_only, method, host: &'static str| async move {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/write")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app(loopback_only).oneshot(request).await.unwrap().status()
+        };
+        for method in ["GET", "POST"] {
+            for host in ["127.0.0.1:13458", "localhost:13458", "[::1]:13458"] {
+                assert_eq!(status(true, method, host).await, StatusCode::OK, "{host}");
+            }
+            for host in ["evil.example:13458", "127.0.0.1.evil.example:13458", ""] {
+                assert_eq!(
+                    status(true, method, host).await,
+                    StatusCode::FORBIDDEN,
+                    "{host}"
+                );
+            }
+            assert_eq!(
+                status(false, method, "dev.example:13458").await,
+                StatusCode::OK
+            );
+        }
+    }
+
     #[tokio::test]
     async fn same_origin_guard_refuses_a_foreign_origin() {
         use tower::ServiceExt as _;
@@ -15898,7 +16058,7 @@ done
         let app = Router::new()
             .route("/write", axum::routing::get(ok).post(ok))
             .layer(axum::middleware::from_fn_with_state(
-                None::<RelayGuard>,
+                OriginGuard::default(),
                 same_origin_guard,
             ));
         let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {

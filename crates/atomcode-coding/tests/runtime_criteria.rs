@@ -3242,6 +3242,31 @@ async fn configured_request_options_reach_the_provider_and_follow_a_model_switch
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// What the front end can do is not the model's: a page that changes the model
+/// builds the configuration without knowing it.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_model_switch_keeps_what_the_front_end_can_do() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    start.agent.background_wakeups = true;
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    next.background_wakeups = false;
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "hello").await;
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    turn(&mut runtime, "again").await;
+    let shown = system_text(&recorder.last_request());
+    assert!(
+        shown.contains("This host resumes you when a background job finishes"),
+        "{shown}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_live_send_queued_behind_a_model_switch_is_taken_once_by_the_new_model() {

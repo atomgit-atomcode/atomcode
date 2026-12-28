@@ -256,7 +256,7 @@ pub(crate) async fn init(
         }))
         .into_response();
     }
-    match run_git(&cwd, &["init"], LOCAL_TIMEOUT).await {
+    match change_git(&cwd, &["init"], LOCAL_TIMEOUT).await {
         Ok(output) => {
             // A repository created in the project directory also contains the
             // session log, which is ours and not the person's work.
@@ -286,7 +286,7 @@ pub(crate) async fn stage(
     };
     let mut args = vec!["add".to_string(), "--".to_string()];
     args.extend(paths);
-    match run_git(&root, &args, LOCAL_TIMEOUT).await {
+    match change_git(&root, &args, LOCAL_TIMEOUT).await {
         Ok(output) => Json(serde_json::json!({
             "success": true,
             "output": trim_output(&output),
@@ -359,7 +359,7 @@ pub(crate) async fn pull(
             args.push(branch);
         }
     }
-    match run_git(&root, &args, NETWORK_TIMEOUT).await {
+    match change_git(&root, &args, NETWORK_TIMEOUT).await {
         Ok(output) => Json(serde_json::json!({
             "success": true,
             "output": trim_output(&output),
@@ -440,7 +440,7 @@ pub(crate) async fn clone(
         url.to_string(),
         dir.to_string_lossy().to_string(),
     ];
-    match run_git(&cwd, &args, NETWORK_TIMEOUT).await {
+    match change_git(&cwd, &args, NETWORK_TIMEOUT).await {
         Ok(output) => {
             // Same reason as `init`: cloning *into* the project directory can put
             // the session log inside the new repository.
@@ -754,7 +754,7 @@ async fn unstage_at(root: &Path, paths: &[String]) -> Result<String, String> {
         ]
     };
     args.extend(paths.iter().cloned());
-    run_git(root, &args, LOCAL_TIMEOUT).await
+    change_git(root, &args, LOCAL_TIMEOUT).await
 }
 
 async fn commit_at(root: &Path, message: &str) -> Result<(String, String), String> {
@@ -766,7 +766,7 @@ async fn commit_at(root: &Path, message: &str) -> Result<(String, String), Strin
     {
         return Err(CONFLICT_ERROR.into());
     }
-    let output = run_git(root, &["commit", "-m", message], LOCAL_TIMEOUT).await?;
+    let output = change_git(root, &["commit", "-m", message], LOCAL_TIMEOUT).await?;
     let commit = run_git(root, &["rev-parse", "HEAD"], LOCAL_TIMEOUT)
         .await
         .map(|head| head.trim().to_string())
@@ -810,7 +810,7 @@ async fn push_at(
             args.push(branch);
         }
     }
-    let output = run_git(root, &args, NETWORK_TIMEOUT).await?;
+    let output = change_git(root, &args, NETWORK_TIMEOUT).await?;
     let upstream = run_git(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -892,6 +892,21 @@ async fn run_git<S: AsRef<std::ffi::OsStr>>(
     } else {
         Err(trim_output(&combined))
     }
+}
+
+/// Run a command that changes something. It ends by itself and not with the
+/// request: a page that is closed or reloaded meanwhile would have it killed,
+/// leaving `index.lock` and half a checkout behind.
+async fn change_git<S: AsRef<std::ffi::OsStr>>(
+    cwd: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> Result<String, String> {
+    let cwd = cwd.to_path_buf();
+    let args: Vec<std::ffi::OsString> = args.iter().map(|arg| arg.as_ref().to_owned()).collect();
+    tokio::spawn(async move { run_git(&cwd, &args, timeout).await })
+        .await
+        .unwrap_or_else(|error| Err(format!("failed to run git: {error}")))
 }
 
 struct BoundedGitOutput {

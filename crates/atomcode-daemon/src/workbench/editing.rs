@@ -214,13 +214,17 @@ async fn git_raw(
         .arg(root)
         .args(args)
         .env("LC_ALL", "C")
-        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Git hands this on to hooks, where `git diff --cached -- '*.py'` would then
+    // find nothing to check. A commit takes no paths and does without.
+    if args.first() != Some(&"commit") {
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     atomcode_capabilities::process_utils::suppress_console_window(&mut command);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().ok_or("Git stdout unavailable")?;
@@ -310,17 +314,27 @@ async fn git_bounded(
 /// A Git action the user asked for: any non-zero exit is a failure and Git's
 /// own message is what the caller shows. It runs the user's own filters: without
 /// them `add` would store what git-crypt keeps secret, or a whole LFS file.
+///
+/// It ends by itself and not with the request: a page that is closed or reloaded
+/// meanwhile would have it killed, leaving `index.lock` and half a checkout behind.
 async fn git_action(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = git_raw(
-        root,
-        &[],
-        args,
-        GIT_ACTION_TIMEOUT,
-        GIT_ACTION_TIMEOUT_MESSAGE,
-        GIT_LIMIT,
-        GIT_OVERFLOW_MESSAGE,
-    )
-    .await?;
+    let root = root.to_path_buf();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = tokio::spawn(async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git_raw(
+            &root,
+            &[],
+            &args,
+            GIT_ACTION_TIMEOUT,
+            GIT_ACTION_TIMEOUT_MESSAGE,
+            GIT_LIMIT,
+            GIT_OVERFLOW_MESSAGE,
+        )
+        .await
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     if !output.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         let message = message.trim();
@@ -2133,6 +2147,52 @@ mod tests {
         hook("exit 0");
         commit_staged(&context, "first", false).await.unwrap();
         assert!(git_has_head(&context).await.unwrap());
+    }
+
+    /// Closing the page drops the request. The commit it started goes on, hook and
+    /// all, and the hook sees git as the person's own terminal would show it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_commit_outlives_the_page_that_asked_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        run_git(
+            &root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let hook = hooks.join("pre-commit");
+        let seen = root.join("seen");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nsleep 1\ngit diff --cached --name-only -- '*.txt' > '{}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let context = git_workspace(root.clone()).await.unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage_paths(&context, &["a.txt".to_owned()]).await.unwrap();
+
+        let left = tokio::time::timeout(
+            Duration::from_millis(200),
+            commit_staged(&context, "first", false),
+        )
+        .await;
+        assert!(left.is_err(), "the page went away before the hook was done");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !git_has_head(&context).await.unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit was cut off"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "a.txt\n");
     }
 
     #[tokio::test]

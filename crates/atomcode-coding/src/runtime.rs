@@ -9310,6 +9310,15 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         // The installed hooks and their host requirement stay with these parts.
                         next.require_approval_hook = runtime.config.require_approval_hook;
+                        // What the front end can do — answer a question, show a turn it did
+                        // not ask for — does not change with the model either. A host that
+                        // builds this configuration for one purpose alone leaves it out.
+                        next.interactive = runtime.config.interactive;
+                        next.request_timeout = runtime.config.request_timeout;
+                        next.background_wakeups = runtime.config.background_wakeups;
+                        next.round_cap_checkpoint = runtime.config.round_cap_checkpoint;
+                        next.next_prompt_suggestions = runtime.config.next_prompt_suggestions;
+                        next.automation = runtime.config.automation.clone();
                         // A model is chosen here, not a project: `/cd` and opening a
                         // session move the runtime, and the host that resolved this
                         // configuration may still name the directory it started in.

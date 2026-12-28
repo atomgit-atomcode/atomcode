@@ -248,6 +248,30 @@ fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>>
     HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// The turn a session's runtimes are started and handed over in.
+///
+/// Starting one can wait half a minute for an MCP server that does not answer, so
+/// it does not hold the table of runtimes: every other conversation would wait
+/// with it. Taken **before** the table, never while holding it.
+async fn session_start(session: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static STARTS: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Weak<Mutex<()>>>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let turn = {
+        let mut starts = STARTS.lock().unwrap_or_else(|error| error.into_inner());
+        starts.retain(|_, turn| turn.strong_count() > 0);
+        match starts.get(session).and_then(std::sync::Weak::upgrade) {
+            Some(turn) => turn,
+            None => {
+                let turn = Arc::new(Mutex::new(()));
+                starts.insert(session.to_string(), Arc::downgrade(&turn));
+                turn
+            }
+        }
+    };
+    turn.lock_owned().await
+}
+
 /// Whether a live conversation has something left to go on with: a turn, or a goal, a
 /// loop, a queue between two of them.
 pub async fn has_unfinished_work() -> bool {
@@ -806,6 +830,7 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
     if embedded_binding().is_some_and(|binding| binding.session_id == session) {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
     }
+    let _start = session_start(&session).await;
     let old = {
         let mut owner = headless().lock().await;
         // Found by the session its hub now names: a runtime that switched
@@ -917,9 +942,11 @@ pub async fn update_mode_bindings(
 ) -> Result<(), HubError> {
     hub().update_mode_bindings(bindings).await
 }
+/// The model the running turn of `binding`'s session is on.
 pub async fn current_turn_model(
+    binding: &LiveBinding,
 ) -> Result<Option<atomcode_coding::runtime::RunningModelIdentity>, HubError> {
-    hub().current_turn_model().await
+    hub_of(binding)?.current_turn_model().await
 }
 
 pub async fn model_selection() -> Result<atomcode_config::mode_models::ModeSelection, HubError> {
@@ -1140,12 +1167,13 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 /// the terminal cannot leave its own: a question on its screen stays there.
 ///
 /// A session the WebUI runs beside the terminal is handed over: that runtime is
-/// stopped first, or its lease would make the terminal open a copy. The headless
-/// lock is held until the terminal has arrived, so a page reconnecting to the
-/// session in between cannot take the lease back.
+/// stopped first, or its lease would make the terminal open a copy. No runtime of
+/// the session is started until the terminal has arrived, so a page reconnecting
+/// to it in between cannot take the lease back.
 pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resumed>, HubError> {
     // Detached: a browser that goes away must not leave the handover half done.
     tokio::spawn(async move {
+        let _start = session_start(&session).await;
         let mut owner = headless().lock().await;
         match embedded_binding() {
             Some(terminal) if terminal.session_id != session && !terminal_holds(&session) => {}
@@ -1586,6 +1614,12 @@ pub(crate) async fn ensure_headless_with_lease(
         None => hubs().current_session(),
     };
 
+    // One start at a time for a session. Another conversation's does not wait.
+    let _start = match target.as_deref() {
+        Some(session) => Some(session_start(session).await),
+        None => None,
+    };
+
     // The runtimes this daemon started and is not serving any more. A daemon
     // that serves many sessions would otherwise hold one runtime — and the
     // session's snapshot with it — for every session it ever opened.
@@ -1659,6 +1693,8 @@ pub(crate) async fn ensure_headless_with_lease(
             owner.insert(old.hub.hub_id(), old);
             return Err(refused);
         }
+        // Out of the table; stopping it is only this session's wait.
+        drop(owner);
         old.handle
             .shutdown()
             .await
@@ -1678,6 +1714,8 @@ pub(crate) async fn ensure_headless_with_lease(
                 return Err(format!("failed to unbind previous live runtime: {error:?}").into())
             }
         }
+    } else {
+        drop(owner);
     }
 
     let config =
@@ -1721,6 +1759,10 @@ pub(crate) async fn ensure_headless_with_lease(
         task,
         ..
     } = runtime;
+    // Taken once the servers are in, and before the runtime is published: nothing
+    // may be awaited between binding it and putting it in the table, or a request
+    // given up there would leave a bound runtime nobody owns.
+    let mut owner = None;
     let binding = async {
         handle
             .set_mode(mode)
@@ -1729,7 +1771,13 @@ pub(crate) async fn ensure_headless_with_lease(
         // Publish the initial runtime view only after MCP is ready or has timed
         // out. Use the session's own hub, never an alias bound to another agent.
         bind_after_mcp_ready(
-            handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
+            async {
+                let ready = handle
+                    .wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT)
+                    .await;
+                owner = Some(headless().lock().await);
+                ready
+            },
             || {
                 let mut view = handle.live_view().map_err(|error| error.to_string())?;
                 // SetMode has acknowledged the mode. Its observation may still
@@ -1760,6 +1808,7 @@ pub(crate) async fn ensure_headless_with_lease(
     let (binding, session_hub) = match binding {
         Ok(binding) => binding,
         Err(error) => {
+            drop(owner);
             if let Err(shutdown_error) = handle.shutdown().await {
                 // An unconfirmed shutdown may leave the runtime writing.
                 if let Some(copy) = pending_copy {
@@ -1821,6 +1870,7 @@ pub(crate) async fn ensure_headless_with_lease(
     });
     let runtime_session = binding.session_id.clone();
     let hub_id = session_hub.hub_id();
+    let mut owner = owner.expect("a runtime is bound with the table held");
     owner.insert(
         hub_id,
         HeadlessRuntime {

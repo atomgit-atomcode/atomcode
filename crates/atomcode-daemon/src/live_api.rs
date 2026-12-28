@@ -2019,7 +2019,7 @@ pub(crate) async fn sync_live_provider_config(
         }
         Ok(fingerprint) if fingerprint == binding.provider_fingerprint => {}
         Ok(fingerprint) => {
-            let next = crate::kernel_runtime::coding_config_from_runtime(&chat_runtime_config(
+            let next = crate::kernel_runtime::coding_config_from_runtime(&live_runtime_config(
                 config,
                 &binding.provider,
                 &binding.working_dir,
@@ -2788,7 +2788,7 @@ pub(crate) async fn live_message(
         )
         .await
         {
-            let runtime_config = chat_runtime_config(
+            let runtime_config = live_runtime_config(
                 &config,
                 &requested_provider,
                 &join.binding.working_dir,
@@ -2842,7 +2842,7 @@ pub(crate) async fn live_message(
     let current_turn_model = if original_images.is_empty() {
         None
     } else {
-        match crate::native_live::current_turn_model().await {
+        match crate::native_live::current_turn_model(&submission_binding).await {
             Ok(current) => current,
             Err(error) => {
                 return Json(
@@ -3360,7 +3360,7 @@ pub(crate) async fn live_provider(
     ) {
         return Json(provider_ok_response(&req.provider, req.persist));
     }
-    let runtime_config = chat_runtime_config(
+    let runtime_config = live_runtime_config(
         &config,
         &req.provider,
         &join.binding.working_dir,
@@ -3850,7 +3850,7 @@ pub(crate) async fn live_reasoning_effort(
         .ok()
         .filter(|binding| binding.provider == target)
     {
-        let runtime_config = chat_runtime_config(
+        let runtime_config = live_runtime_config(
             &config,
             &target,
             &binding.working_dir,
