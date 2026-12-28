@@ -12226,14 +12226,25 @@ impl Tui {
                 rows.push(
                     crate::menu::Item::new(reference.spelling(label), label)
                         .about(format!(
-                            "{} · {} · {}",
+                            "{} · {}{}",
                             chrono::DateTime::from_timestamp_millis(e.updated_at_ms)
                                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_default(),
                             e.working_dir.display(),
-                            crate::i18n::t(crate::i18n::Msg::MentionSessionTurns {
-                                count: e.turn_count
-                            })
+                            // The index counts no turn for a session whose first turn
+                            // was cut off before it committed (#1851): showing "0 轮"
+                            // there would misread an unknown as a short conversation.
+                            // Only append the count when the index actually has one.
+                            if e.turn_count > 0 && !e.unindexed_conversation {
+                                format!(
+                                    " · {}",
+                                    crate::i18n::t(crate::i18n::Msg::MentionSessionTurns {
+                                        count: e.turn_count
+                                    })
+                                )
+                            } else {
+                                String::new()
+                            }
                         ))
                         .sigil("@"),
                 );
@@ -22022,7 +22033,7 @@ mod session_mention_tests {
     /// fold from the log.
     #[test]
     fn the_session_row_gloss_carries_the_turn_count() {
-        use atomcode_capabilities::session::{CatalogEntry, SessionManager, StorageOwner};
+        use atomcode_capabilities::session::CatalogEntry;
         use std::path::PathBuf;
 
         let _locale = crate::i18n::test_lock();
@@ -22043,7 +22054,6 @@ mod session_mention_tests {
             origin: Default::default(),
             unindexed_conversation: false,
         };
-        let _ = StorageOwner::Native;
 
         let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
         {
