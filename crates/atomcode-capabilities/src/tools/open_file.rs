@@ -414,7 +414,7 @@ impl Tool for OpenFileTool {
 }
 
 /// The local path an argument names: a path, or a `file://` URL of one.
-fn local_path(arg: &str, working_dir: &Path) -> PathBuf {
+pub(super) fn local_path(arg: &str, working_dir: &Path) -> PathBuf {
     let arg = arg.trim();
     let is_file_url = arg
         .get(..7)

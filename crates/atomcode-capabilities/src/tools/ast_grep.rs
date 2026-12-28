@@ -134,9 +134,12 @@ impl Tool for AstGrepTool {
     }
 }
 
+/// The option a glob is given with.
+pub(super) const GLOBS: &str = "--globs=";
+
 /// What to search, as arguments: files and directories are named outright, globs go by an
 /// option of their own (named outright they are files that do not exist).
-fn search_paths(paths: &[String], working_dir: &Path) -> Result<Vec<String>, String> {
+pub(super) fn search_paths(paths: &[String], working_dir: &Path) -> Result<Vec<String>, String> {
     let given: Vec<&str> = paths.iter().map(|p| p.trim()).collect();
     let resolved = |path: &str| resolve_path(path, working_dir);
     let (globs, named): (Vec<&str>, Vec<&str>) = given
@@ -168,7 +171,7 @@ fn search_paths(paths: &[String], working_dir: &Path) -> Result<Vec<String>, Str
         .into_iter()
         .map(|glob| {
             let inside = glob.strip_prefix(&prefix).unwrap_or(glob);
-            format!("--globs={}", inside.strip_prefix("./").unwrap_or(inside))
+            format!("{GLOBS}{}", inside.strip_prefix("./").unwrap_or(inside))
         })
         .collect();
     argv.push(here);

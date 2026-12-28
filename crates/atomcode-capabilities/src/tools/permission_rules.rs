@@ -676,8 +676,94 @@ const EDITING: &[&str] = &[
 struct PathCall {
     family: &'static [&'static str],
     paths: Vec<PathBuf>,
-    /// A search over a directory: what it looks for, and where it looks.
-    search: Option<serde_json::Value>,
+    search: Option<Search>,
+}
+
+/// What a search over a directory opens there, and what it looks for. Each tool has its own
+/// way of telling both, and a rule holds only as far as it is read the way the tool does.
+struct Search {
+    tool: SearchTool,
+    args: serde_json::Value,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchTool {
+    Grep,
+    Replace,
+    /// By syntax, in the files the globs name, which come before any ignore file.
+    Syntax,
+}
+
+impl SearchTool {
+    fn of(canonical: &str) -> Option<Self> {
+        match canonical {
+            "grep" => Some(Self::Grep),
+            "searchreplace" => Some(Self::Replace),
+            "astgrep" => Some(Self::Syntax),
+            _ => None,
+        }
+    }
+}
+
+impl Search {
+    fn text(&self, key: &str) -> Option<&str> {
+        self.args.get(key).and_then(|v| v.as_str())
+    }
+
+    fn flag(&self, key: &str, default: bool) -> bool {
+        let given = self.args.get(key).and_then(|v| v.as_bool());
+        given.unwrap_or(default)
+    }
+
+    /// The files of a search over `root` it is limited to; a glob nobody can read is
+    /// refused by the tool itself.
+    fn file_filter(&self, root: &Path, cwd: &Path) -> Box<dyn Fn(&Path) -> bool> {
+        let glob = self.text("glob").or_else(|| self.text("include"));
+        match (self.tool, glob) {
+            (SearchTool::Grep, Some(globs)) => {
+                let bases = vec![root.into(), real(root), cwd.into(), real(cwd)];
+                if let Ok(filter) = super::glob::FileFilter::new(globs, bases) {
+                    return Box::new(move |path| filter.lets_through(path));
+                }
+            }
+            (SearchTool::Replace, Some(glob)) => {
+                if let Ok(glob) = super::search_replace::FileGlob::new(glob) {
+                    let root = root.to_path_buf();
+                    return Box::new(move |path| glob.is_match(path, &root));
+                }
+            }
+            _ => {}
+        }
+        Box::new(|_| true)
+    }
+
+    /// Whether one of `files` holds what is looked for. What cannot be looked for is refused
+    /// by the tool itself, and taken as found.
+    fn finds_any(&self, mut files: impl Iterator<Item = PathBuf>) -> bool {
+        match self.tool {
+            SearchTool::Grep => {
+                let pattern = self.text("pattern").unwrap_or_default();
+                crate::world::found_in_any(pattern, &mut files)
+            }
+            SearchTool::Syntax => {
+                let word = regex::escape(&literal_word(&self.args));
+                crate::world::found_in_any(&word, &mut files)
+            }
+            SearchTool::Replace => {
+                let search = self.text("search").unwrap_or_default();
+                let regex = self
+                    .flag("regex", false)
+                    .then(|| super::search_replace::compile_search(search));
+                match regex.transpose() {
+                    Ok(regex) => Some(files.any(|path| {
+                        super::search_replace::found_in(&path, regex.as_ref(), search)
+                    })),
+                    Err(_) => None,
+                }
+            }
+        }
+        .unwrap_or_else(|| files.next().is_some())
+    }
 }
 
 impl PathCall {
@@ -686,7 +772,7 @@ impl PathCall {
         let family = [READING, EDITING]
             .into_iter()
             .find(|family| family.contains(&tool.as_str()))?;
-        let value = serde_json::from_str::<serde_json::Value>(args).ok()?;
+        let mut value = serde_json::from_str::<serde_json::Value>(args).ok()?;
         let mut named = super::file_target_arg_values(args);
         if let Some(files) = value.get("files").and_then(|v| v.as_array()) {
             named.extend(files.iter().filter_map(|file| {
@@ -696,21 +782,38 @@ impl PathCall {
                     .map(str::to_owned)
             }));
         }
+        let search = SearchTool::of(&tool);
         if let Some(paths) = value.get("paths").and_then(|v| v.as_array()) {
-            named.extend(paths.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            let paths: Vec<String> = paths
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            match search {
+                // A glob among them is no path, but says what to open in the working
+                // directory.
+                Some(SearchTool::Syntax) => {
+                    let argv = super::ast_grep::search_paths(&paths, cwd).unwrap_or(paths);
+                    let (globs, paths): (Vec<_>, Vec<_>) = argv
+                        .into_iter()
+                        .partition(|arg| arg.starts_with(super::ast_grep::GLOBS));
+                    value["globs"] = globs.into();
+                    named.extend(paths);
+                }
+                _ => named.extend(paths),
+            }
         }
         named.retain(|path| !path.trim().is_empty());
-        let searches = matches!(tool.as_str(), "grep" | "searchreplace" | "astgrep");
-        if named.is_empty() && searches {
+        if named.is_empty() && search.is_some() {
             named.push(".".into());
         }
+        let resolved = |raw: &String| match tool.as_str() {
+            "openfile" => super::open_file::local_path(raw, cwd),
+            _ => resolve_path(raw, cwd),
+        };
         Some(Self {
             family,
-            paths: named.iter().map(|raw| resolve_path(raw, cwd)).collect(),
-            search: searches.then(|| match tool.as_str() {
-                "astgrep" => serde_json::json!({ "pattern": literal_word(&value) }),
-                _ => value,
-            }),
+            paths: named.iter().map(resolved).collect(),
+            search: search.map(|tool| Search { tool, args: value }),
         })
     }
 
@@ -788,35 +891,16 @@ impl PathPattern {
     /// pattern names and find its text there. A file it would pass over anyway
     /// is no reason to refuse, so a rule about one directory leaves the rest of
     /// the project searchable.
-    fn found_by(
-        &self,
-        search: &serde_json::Value,
-        root: &Path,
-        cwd: &Path,
-        searched: Searched,
-    ) -> bool {
-        let flag =
-            |key: &str, default: bool| search.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
-        let text = |key: &str| search.get(key).and_then(|v| v.as_str());
-        let honor_ignores = flag("respect_gitignore", searched.respect_gitignore);
-        let follow_links = flag("follow_symlinks", searched.follow_symlinks);
-        let wanted = match (text("search"), text("pattern")) {
-            (Some(search), _) if !flag("regex", false) => regex::escape(search),
-            (Some(pattern), _) | (None, Some(pattern)) => pattern.to_string(),
-            (None, None) => String::new(),
-        };
-        // An unusable pattern is refused by the tool itself; treat it as found.
-        let wanted = regex::bytes::RegexBuilder::new(&wanted)
-            .case_insensitive(true)
-            .multi_line(true)
-            .build()
-            .ok();
-        let glob = text("glob").and_then(|glob| super::search_replace::FileGlob::new(glob).ok());
+    fn found_by(&self, search: &Search, root: &Path, cwd: &Path, searched: Searched) -> bool {
+        let honor_ignores = search.flag("respect_gitignore", searched.respect_gitignore);
+        let follow_links = search.flag("follow_symlinks", searched.follow_symlinks);
+        let include_hidden = search.flag("include_hidden", searched.include_hidden);
+        let opened = search.file_filter(root, cwd);
         // Without links to follow, a file is spelled like the root it is under:
         // resolving every file of a large project would cost more than the search.
         let roots = path_spellings(root, cwd);
-        let spelled = |path: &Path| match path.strip_prefix(root) {
-            Ok(inside) if !follow_links => {
+        let spelled = |path: &Path, link: bool| match path.strip_prefix(root) {
+            Ok(inside) if !follow_links && !link => {
                 let inside = inside.to_string_lossy();
                 let mut spellings: Vec<String> = roots
                     .iter()
@@ -833,8 +917,12 @@ impl PathPattern {
         let within = self.within.clone();
         let places = [lexical(root), real(root)];
         let top = root.to_path_buf();
-        ignore::WalkBuilder::new(root)
-            .hidden(!flag("include_hidden", searched.include_hidden))
+        let mut walk = ignore::WalkBuilder::new(root);
+        if let Some(globs) = syntax_globs(search, cwd) {
+            walk.overrides(globs);
+        }
+        let named = walk
+            .hidden(!include_hidden)
             .git_ignore(honor_ignores)
             .git_global(honor_ignores)
             .git_exclude(honor_ignores)
@@ -842,8 +930,9 @@ impl PathPattern {
             .parents(honor_ignores)
             .follow_links(follow_links)
             .filter_entry(move |entry| {
-                // Only the directories on the way to the pattern's own.
-                if within.is_empty() || follow_links {
+                // Only the directories on the way to the pattern's own, and links, which may
+                // lead there from anywhere: one to a file is searched like the file.
+                if within.is_empty() || follow_links || entry.path_is_symlink() {
                     return true;
                 }
                 let Ok(inside) = entry.path().strip_prefix(&top) else {
@@ -857,16 +946,31 @@ impl PathPattern {
             })
             .build()
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .map(ignore::DirEntry::into_path)
-            .filter(|path| glob.as_ref().is_none_or(|glob| glob.is_match(path, root)))
-            .filter(|path| self.matches(&spelled(path)))
-            .any(|path| {
-                wanted.as_ref().is_none_or(|wanted| {
-                    std::fs::read(path).is_ok_and(|contents| wanted.is_match(&contents))
-                })
+            .filter(|entry| {
+                entry.file_type().is_some_and(|kind| kind.is_file())
+                    || entry.path_is_symlink() && entry.path().is_file()
             })
+            .filter(|entry| opened(entry.path()))
+            .filter(|entry| self.matches(&spelled(entry.path(), entry.path_is_symlink())))
+            .map(ignore::DirEntry::into_path);
+        search.finds_any(named)
     }
+}
+
+/// The globs a search by syntax was given, as `ast-grep` reads them. `None` when there are
+/// none, or none it could read: then every file counts.
+fn syntax_globs(search: &Search, cwd: &Path) -> Option<ignore::overrides::Override> {
+    let globs = search.args.get("globs")?.as_array()?;
+    if search.tool != SearchTool::Syntax || globs.is_empty() {
+        return None;
+    }
+    let mut overrides = ignore::overrides::OverrideBuilder::new(cwd);
+    for glob in globs.iter().filter_map(|glob| glob.as_str()) {
+        overrides
+            .add(glob.strip_prefix(super::ast_grep::GLOBS)?)
+            .ok()?;
+    }
+    overrides.build().ok()
 }
 
 /// Whether `root` is the working directory, so what is in it is named bare.
@@ -1860,6 +1964,118 @@ mod tests {
             decide("read_file", serde_json::json!({"file_path": "src/a.txt"})),
             RuleDecision::Allow
         );
+    }
+
+    /// A rule holds as far as a search is read the way the tool does it: what the rule
+    /// lets through, the tool shows.
+    #[tokio::test]
+    async fn a_path_deny_reads_a_search_as_the_tool_does() {
+        use atomcode_kernel::tool::{ProgressSink, Tool as _, ToolContext};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |name: &str, text: &[u8]| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("app/private/k.txt", b"needle\r\nCODE\r\n");
+        // printf("错误: %s", msg);
+        write(
+            "app/private/gbk.c",
+            b"printf(\"\xb4\xed\xce\xf3: %s\", msg);\n",
+        );
+        write("app/open/a.txt", b"other\n");
+        let r = rules(&["*"], &["Read(app/private/**)", "Edit(app/private/**)"]);
+        let sensitive = SensitivePaths::of(&crate::product_dirs::test_dirs());
+        let decide = |tool: &str, args: &serde_json::Value| {
+            r.decide(&sensitive, tool, &args.to_string(), root)
+        };
+        let ctx = ToolContext {
+            working_dir: root.to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::noop(),
+            requester: None,
+        };
+        let grep = super::super::grep::GrepTool::default();
+        for (args, denied) in [
+            (json!({"pattern": "needle", "glob": "!*.md"}), true),
+            (json!({"pattern": "needle", "glob": "*.md,*.txt"}), true),
+            (json!({"pattern": "needle", "include": "*.txt"}), true),
+            (
+                json!({"pattern": "needle", "path": "app", "glob": "app/**/*.txt"}),
+                true,
+            ),
+            (json!({"pattern": "needle$"}), true),
+            (json!({"pattern": "needle\\nCODE"}), true),
+            (json!({"pattern": "e[\\r\\n]+C"}), true),
+            (json!({"pattern": "CO[^d]E"}), true),
+            (json!({"pattern": "错误"}), true),
+            (json!({"pattern": "printf.*msg"}), true),
+            (json!({"pattern": "needle", "glob": "*.md"}), false),
+            (json!({"pattern": "needle", "glob": "!*.txt"}), false),
+            (json!({"pattern": "needle", "path": "app/open"}), false),
+            (json!({"pattern": "other"}), false),
+        ] {
+            let said = decide("grep", &args);
+            assert_eq!(said == RuleDecision::Deny, denied, "{args}");
+            let shown = grep.execute(&args.to_string(), &ctx).await.content;
+            let private = shown.contains("private/") || shown.contains("private\\");
+            assert_eq!(private, denied, "{args}: {shown}");
+        }
+        #[cfg(unix)]
+        {
+            // Under another name, in a directory no rule is about.
+            let link = root.join("app/open/link.txt");
+            std::os::unix::fs::symlink(root.join("app/private/k.txt"), &link).unwrap();
+            for (pattern, denied) in [("needle", true), ("other", false)] {
+                let args = json!({"pattern": pattern, "path": "app/open"});
+                let said = decide("grep", &args);
+                assert_eq!(said == RuleDecision::Deny, denied, "{args}");
+                let shown = grep.execute(&args.to_string(), &ctx).await.content;
+                assert_eq!(shown.contains("link.txt"), denied, "{args}: {shown}");
+            }
+            std::fs::remove_file(link).unwrap();
+        }
+        for (args, denied) in [
+            (json!({"pattern": "needle", "paths": ["**/*.txt"]}), true),
+            (json!({"pattern": "needle", "paths": ["app/**"]}), true),
+            (json!({"pattern": "needle", "paths": ["app/*/k.txt"]}), true),
+            (json!({"pattern": "needle", "paths": ["**/*.rs"]}), false),
+            (
+                json!({"pattern": "needle", "paths": ["app/open/**"]}),
+                false,
+            ),
+        ] {
+            let said = decide("ast_grep", &args);
+            assert_eq!(said == RuleDecision::Deny, denied, "ast_grep {args}");
+        }
+        for (args, denied) in [
+            (json!({"search": "needle\nCODE", "replace": ""}), true),
+            (
+                json!({"search": "needle$", "replace": "", "regex": true}),
+                true,
+            ),
+            (json!({"search": "错误", "replace": ""}), true),
+            (
+                json!({"search": "needle", "replace": "", "glob": "*.md"}),
+                false,
+            ),
+            (json!({"search": "NEEDLE", "replace": ""}), false),
+        ] {
+            let said = decide("search_replace", &args);
+            assert_eq!(said == RuleDecision::Deny, denied, "search_replace {args}");
+        }
+        #[cfg(unix)]
+        for (path, denied) in [
+            ("app/private/k.txt", true),
+            ("app/%70rivate/k.txt", true),
+            ("app/open/a.txt", false),
+        ] {
+            let args = json!({ "file_path": format!("file://{}/{path}", root.display()) });
+            let said = decide("open_file", &args);
+            assert_eq!(said == RuleDecision::Deny, denied, "{args}");
+        }
     }
 
     #[test]
