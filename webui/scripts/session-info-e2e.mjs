@@ -88,6 +88,9 @@ try {
   await page.locator('.settings-shell').waitFor({ state: 'detached' });
 
   await page.locator('.sidebar-action').filter({ hasText: 'MCP' }).click();
+  // The reason is folded away until it is asked for, and then is there in full.
+  assert.equal(await page.getByText('401 Unauthorized').isVisible(), false);
+  await page.getByText('查看错误详情').click();
   await page.getByText('401 Unauthorized').waitFor();
   await page.getByText('6 个工具').waitFor();
   await page.locator('.session-item.active').getByText('修复登录页').click();
