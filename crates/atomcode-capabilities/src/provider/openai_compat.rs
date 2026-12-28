@@ -1580,6 +1580,13 @@ async fn open_stream_attempts(
                             ..Default::default()
                         });
                     }
+                    // The login ran out and its refresh was turned down before
+                    // anything was sent: the same thing to do about it as when the
+                    // gateway says so, and the same words for it.
+                    Err(RequestSigningError::ReauthenticationRequired(why)) => {
+                        tracing::warn!(phase = "request_signing", %why, "the login has expired");
+                        return Err(authentication_expired_error(401));
+                    }
                     Err(error) => {
                         return Err(ProviderError {
                             retryable: false,
@@ -2587,6 +2594,8 @@ struct SseDecoder {
     /// neither `index` nor `id` (a bare argument continuation from a gateway that
     /// omits both) appends to the call it is continuing rather than to slot 0.
     last_tool_idx: usize,
+    /// The slot of each `index` that was used again for another call.
+    moved_slots: Vec<(usize, usize)>,
     /// Reasoning that arrived in the content channel, for a model whose serving
     /// layer has no reasoning parser configured. Per decoder, so an unclosed
     /// block cannot reach the next response — see [`InlineThink`].
@@ -2617,10 +2626,40 @@ impl SseDecoder {
             seen_finish: false,
             tool_call_delta_count: 0,
             last_tool_idx: 0,
+            moved_slots: Vec::new(),
             think: super::reasoning::InlineThink::new(),
             content_marker: super::content_marker::ContentMarker::default(),
             heard: None,
         }
+    }
+
+    /// Where the call a delta names by `index` is kept.
+    fn slot_of(&self, index: usize) -> usize {
+        self.moved_slots
+            .iter()
+            .find(|(moved, _)| *moved == index)
+            .map_or(index, |(_, slot)| *slot)
+    }
+
+    /// Whether `delta` opens a call of its own although `slot` already holds one: some
+    /// gateways number every parallel call 0, each sent whole. Put together by the
+    /// number alone they were one call with several calls' arguments in a row, under
+    /// the last one's name. A new id is not enough to go by — others give every
+    /// fragment of one call a new one — so the call before must also be complete.
+    fn is_another_call(&self, slot: usize, delta: &DeltaToolCall) -> bool {
+        let Some((id, _, arguments)) = self.tool_calls.get(slot) else {
+            return false;
+        };
+        let names_one = delta
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .is_some_and(|name| !name.is_empty());
+        let other_id = delta
+            .id
+            .as_deref()
+            .is_some_and(|new| !new.is_empty() && !id.is_empty() && new != id);
+        names_one && other_id && serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok()
     }
 
     /// Assign once, after assembly: the resulting ID is then shared by execution,
@@ -3121,7 +3160,18 @@ impl SseDecoder {
                 // call whose arguments were several calls concatenated. A delta with
                 // neither index nor id is a bare continuation of the most recent.
                 let idx = if let Some(i) = tc.index {
-                    i as usize
+                    let slot = self.slot_of(i);
+                    if self.is_another_call(slot, &tc) {
+                        if self.tool_calls.len() >= MAX_TOOL_CALLS {
+                            continue;
+                        }
+                        let slot = self.tool_calls.len();
+                        self.moved_slots.retain(|(index, _)| *index != i);
+                        self.moved_slots.push((i, slot));
+                        slot
+                    } else {
+                        slot
+                    }
                 } else if let Some(id) = tc.id.as_deref().filter(|s| !s.is_empty()) {
                     match self.tool_calls.iter().position(|e| e.0 == id) {
                         Some(pos) => pos,
@@ -4048,6 +4098,16 @@ mod tests {
         let error = error.expect("a refusal is final");
         assert!(!error.retryable);
         assert_eq!(error.code.as_deref(), Some("authentication_unavailable"));
+        assert_eq!((signed, sent), (1, 0));
+
+        // An expired login says so however it was found out.
+        let expired =
+            RequestSigningError::ReauthenticationRequired("Failed to refresh token".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, expired).await;
+        let error = error.expect("a refusal is final");
+        assert!(!error.retryable);
+        assert_eq!(error.code.as_deref(), Some("authentication_expired"));
+        assert_eq!(error.message, authentication_expired_error(401).message);
         assert_eq!((signed, sent), (1, 0));
     }
 
@@ -6714,6 +6774,59 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "a");
         assert_eq!(calls[1].name, "b");
+    }
+
+    /// A gateway that numbers every parallel call 0 and sends each of them whole.
+    #[test]
+    fn sse_parallel_tool_calls_that_share_an_index_stay_apart() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"file_path\":\"one\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            ev.extend(d.feed(format!("data: {chunk}\n\n").as_bytes()));
+        }
+        let calls: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(c) => {
+                    Some((c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("a", "read_file", r#"{"file_path":"one"}"#),
+                ("b", "bash", r#"{"command":"ls"}"#),
+            ]
+        );
+    }
+
+    /// One call whose every fragment comes under a new id is still one call.
+    #[test]
+    fn sse_a_new_id_on_each_fragment_does_not_split_a_call() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"bash","arguments":"\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            ev.extend(d.feed(format!("data: {chunk}\n\n").as_bytes()));
+        }
+        let calls: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(c) => Some(c.arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [r#"{"command":"ls"}"#]);
     }
 
     /// A gateway that omits `index` but sends `id` on each delta: the calls must

@@ -936,9 +936,15 @@ async fn repeated_text_is_only_a_redump_within_a_consecutive_truncation_streak()
         assert_eq!(outcome.text, if break_streak { "finished" } else { &text });
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), if break_streak { 4 } else { 2 });
-        assert!(requests[1]
-            .iter()
-            .any(|m| m.text.contains("resume where you left off")));
+        // After the answer it is about: before it, the model reads it as said about
+        // something older and sees nobody asking for the rest.
+        let place = |what: &str| requests[1].iter().rposition(|m| m.text.contains(what));
+        assert!(
+            place("resume where you left off") > place(&text),
+            "{:?}",
+            requests[1]
+        );
+        assert!(place(&text).is_some());
         drop(requests);
         app.stop();
         std::fs::remove_dir_all(root).unwrap();

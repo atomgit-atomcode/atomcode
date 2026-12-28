@@ -1171,6 +1171,16 @@ impl PluginAgentLoop {
                     meta: Some(meta),
                 },
             );
+            if let Some(text) = response.note_after.clone() {
+                self.commit(
+                    &session,
+                    SessionEvent::Injected {
+                        turn,
+                        text,
+                        origin: InjectionOrigin::Continuation,
+                    },
+                );
+            }
             self.ctx.emit::<AssistantMessage>(&Message::assistant(
                 response.text.clone(),
                 response.tool_calls.clone(),

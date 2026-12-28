@@ -261,6 +261,10 @@ pub struct ModelResponse {
     /// reasons the same way again. Seen when an upstream gateway closes a long
     /// request at its own wall-clock limit and reports a plain `stop`.
     pub ended_in_reasoning: bool,
+    /// What the harness says back to this response — "you were cut off, go on". The
+    /// loop logs it right after the response: logged from inside the request it came
+    /// before the answer it is about, and the model read it as said about an older one.
+    pub note_after: Option<String>,
 }
 
 /// A round's tool calls, on their way to being scheduled.

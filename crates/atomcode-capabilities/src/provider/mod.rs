@@ -193,13 +193,17 @@ pub(crate) fn content_blocked(detail: &str) -> Option<String> {
     } else {
         None
     };
-    Some(
-        atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderContentBlocked {
-            output,
-            detail: detail.trim(),
-        })
-        .into_owned(),
-    )
+    Some(blocked_text(output, detail))
+}
+
+/// What a person is told when the provider's own check refused a request or a reply.
+/// `output` says which side was flagged, when the provider said.
+pub(crate) fn blocked_text(output: Option<bool>, detail: &str) -> String {
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderContentBlocked {
+        output,
+        detail: detail.trim(),
+    })
+    .into_owned()
 }
 
 #[cfg(test)]

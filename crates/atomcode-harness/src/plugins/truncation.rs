@@ -37,7 +37,7 @@ use crate::events::{
     ToolsExecuteBatch, TurnStart, TurnStarted,
 };
 use crate::seams::SessionSvc;
-use crate::session::{InjectionOrigin, LoggedEvent, Provenance, SessionEvent, SessionLog};
+use crate::session::{LoggedEvent, Provenance, SessionEvent, SessionLog};
 
 const RESUME_NUDGE: &str = "\
 Output limit hit — your last response was cut off before finishing. If the task is already \
@@ -328,7 +328,7 @@ impl OnTruncation {
         &self,
         attempts: u32,
         limit: u32,
-        response: &ModelResponse,
+        response: &mut ModelResponse,
         req: &ModelRequest,
         state: &Arc<Mutex<RecoveryState>>,
     ) -> bool {
@@ -378,15 +378,7 @@ impl OnTruncation {
                 state.lock().unwrap_or_else(|e| e.into_inner()).next_effort = lower;
             }
             if go_on {
-                crate::session::commit(
-                    &self.ctx,
-                    &session,
-                    SessionEvent::Injected {
-                        turn: session.current_turn(),
-                        text: resume_nudge(response).to_string(),
-                        origin: InjectionOrigin::Continuation,
-                    },
-                );
+                response.note_after = Some(resume_nudge(response).to_string());
             }
             return go_on;
         }
@@ -502,7 +494,7 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 .seen
                 .min(self.max_continuations);
             response.truncated = self
-                .give_up(attempts, self.max_continuations, &response, req, &state)
+                .give_up(attempts, self.max_continuations, &mut response, req, &state)
                 .await;
             return Ok(response);
         }
@@ -538,7 +530,7 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 .give_up(
                     attempt.saturating_sub(1).min(limit),
                     limit,
-                    &response,
+                    &mut response,
                     req,
                     &state,
                 )
@@ -617,22 +609,17 @@ impl Waterfall<AgentRequest> for OnTruncation {
                     }),
                 },
             );
-            crate::session::commit(
-                &self.ctx,
-                &session,
-                SessionEvent::Injected {
-                    turn: session.current_turn(),
-                    text: if cut_a_call {
-                        TRUNCATED_CALL_COACH.to_string()
-                    } else if ended_in_reasoning && attempt > 1 {
-                        SECOND_REASONING_STOP_NUDGE.to_string()
-                    } else {
-                        resume_nudge(&response).to_string()
-                    },
-                    origin: InjectionOrigin::Continuation,
-                },
-            );
         }
+        response.note_after = Some(
+            if cut_a_call {
+                TRUNCATED_CALL_COACH
+            } else if ended_in_reasoning && attempt > 1 {
+                SECOND_REASONING_STOP_NUDGE
+            } else {
+                resume_nudge(&response)
+            }
+            .to_string(),
+        );
         // Kept cut off so the loop asks once more.
         response.truncated = true;
         Ok(response)

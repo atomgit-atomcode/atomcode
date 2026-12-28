@@ -24,9 +24,11 @@ impl RequestSigner for AtomGitRequestSigner {
                 AuthRecoveryFailureKind::Transient => {
                     RequestSigningError::RecoveryTransient(format!("{error:#}"))
                 }
-                AuthRecoveryFailureKind::ReauthenticationRequired
-                | AuthRecoveryFailureKind::Local => {
-                    RequestSigningError::CredentialsUnavailable(error.to_string())
+                AuthRecoveryFailureKind::ReauthenticationRequired => {
+                    RequestSigningError::ReauthenticationRequired(format!("{error:#}"))
+                }
+                AuthRecoveryFailureKind::Local => {
+                    RequestSigningError::CredentialsUnavailable(format!("{error:#}"))
                 }
             }
         })?;

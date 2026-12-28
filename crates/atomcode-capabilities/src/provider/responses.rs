@@ -273,8 +273,8 @@ fn function_call_item(tc: &ToolCall) -> Value {
     // function_call item (the item id) in addition to `call_id` (the execution
     // correlation key). Omitting `id` makes the item match NO variant and the
     // whole request 400s with "data did not match any variant of untagged
-    // enum ResponseInput". Same value for both, mirroring the prism converter
-    // contract (`id` = `call_id` = the kernel ToolCall id).
+    // enum ResponseInput". `call_id` is the kernel ToolCall id, which the result
+    // names; see `function_call_item_id` for the other one.
     //
     // `arguments` must be VALID JSON on the wire — a strict `/v1/responses` 400s the
     // ENTIRE request (every resumed turn) on malformed history. Empty ⇒ `{}`; valid ⇒
@@ -295,11 +295,26 @@ fn function_call_item(tc: &ToolCall) -> Value {
     };
     json!({
         "type": "function_call",
-        "id": tc.id,
+        "id": function_call_item_id(&tc.id),
         "call_id": tc.id,
         "name": tc.name,
         "arguments": arguments,
     })
+}
+
+/// The item id of a tool call. OpenAI refuses the request unless it begins with `fc`,
+/// holds only letters, digits, `_` and `-`, and is at most 64 long; a call's own id
+/// begins with `call_`, so every request after the first tool call was a 400 there.
+fn function_call_item_id(call_id: &str) -> String {
+    let prefix = if call_id.starts_with("fc") { "" } else { "fc_" };
+    prefix
+        .chars()
+        .chain(call_id.chars().map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        }))
+        .take(64)
+        .collect()
 }
 
 fn function_call_output_item(m: &Message) -> Value {
@@ -606,7 +621,7 @@ impl ResponsesSseDecoder {
         if data.is_empty() {
             return;
         }
-        let event = self.current_event.take().unwrap_or_default();
+        let named = self.current_event.take();
         let payload: Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => {
@@ -619,7 +634,14 @@ impl ResponsesSseDecoder {
             }
         };
         self.saw_event = true;
-        self.process_event(&event, &payload, out);
+        // Every payload also says what it is, and that is all there is to go by where
+        // a gateway passes on only the `data:` lines.
+        let event = named
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| payload["type"].as_str())
+            .unwrap_or_default();
+        self.process_event(event, &payload, out);
     }
 
     fn process_event(&mut self, event: &str, payload: &Value, out: &mut Vec<StreamEvent>) {
@@ -1217,13 +1239,51 @@ mod tests {
         assert_eq!(fc["type"], "function_call");
         // `id` is REQUIRED by the ResponseInput untagged enum — its absence
         // 400s the whole request ("did not match any variant").
-        assert_eq!(fc["id"], "call_1");
+        // It must begin with `fc` or OpenAI refuses it ("Expected an ID that begins
+        // with 'fc'"); the result is matched by `call_id`, which stays as it was.
+        assert_eq!(fc["id"], "fc_call_1");
         assert_eq!(fc["call_id"], "call_1");
         assert_eq!(fc["arguments"], "{\"city\":\"上海\"}");
         let out = &input[2];
         assert_eq!(out["type"], "function_call_output");
         assert_eq!(out["call_id"], "call_1");
         assert_eq!(out["output"], "{\"temp\":26}");
+    }
+
+    #[test]
+    fn a_tool_calls_item_id_is_one_openai_takes() {
+        assert_eq!(function_call_item_id("fc_67ab"), "fc_67ab");
+        assert_eq!(
+            function_call_item_id("functions.bash:0"),
+            "fc_functions_bash_0"
+        );
+        assert_eq!(function_call_item_id(&"x".repeat(90)).len(), 64);
+    }
+
+    /// Some gateways pass on the `data:` lines alone. Read by the missing name, every
+    /// one of them was an event nobody knows, and the whole answer was lost.
+    #[test]
+    fn events_without_a_name_line_are_read_by_their_type() {
+        let mut d = ResponsesSseDecoder::new();
+        let mut events = Vec::new();
+        for payload in [
+            json!({"type":"response.output_text.delta","delta":"hello"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            events.extend(d.feed(format!("data: {payload}\n\n").as_bytes()));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "hello")),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Done { truncated: false })),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -2067,7 +2127,7 @@ mod tests {
             .iter()
             .find(|i| i["type"] == "function_call")
             .expect("a function_call item on the wire");
-        assert_eq!(fc["id"], "call_1", "function_call carries item id");
+        assert_eq!(fc["id"], "fc_call_1", "function_call carries item id");
         assert_eq!(fc["call_id"], "call_1", "and the call_id correlation key");
     }
 
