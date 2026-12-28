@@ -23722,7 +23722,7 @@ mod ask_route_tests {
         };
         let (host, tui) = assemble(Headless::new(100, 30));
         let (old, _old_answer) = host.asks.push_with_id(approval());
-        let (id, mut answer) = host.asks.push_with_id(approval());
+        let (_id, mut answer) = host.asks.push_with_id(approval());
         assert!(host.asks.withdraw(old));
         host.sync_asking();
 
