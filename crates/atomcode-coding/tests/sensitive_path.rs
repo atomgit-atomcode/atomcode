@@ -86,6 +86,7 @@ async fn sensitive_read_is_gated_and_fails_closed_through_full_assembly() {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: None,
         rate_limit_source: None,
         front_end: None,
         review_delegate: None,

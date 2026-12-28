@@ -291,6 +291,7 @@ impl Env {
                 review: false,
                 subagents: SubagentPolicy::Disabled,
                 request_user_input: true,
+                grants: None,
                 rate_limit_source: None,
                 front_end: None,
                 review_delegate: None,

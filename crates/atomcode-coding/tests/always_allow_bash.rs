@@ -45,6 +45,7 @@ fn prepare_options() -> PrepareOptions {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: None,
         rate_limit_source: None,
         front_end: None,
         review_delegate: None,

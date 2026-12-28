@@ -21,6 +21,7 @@ test('poll presentation distinguishes process exit, cancellation, and live desce
     ['test passed\nstatus: exited (code 0)', 'success', 'tool.jobExited'],
     ['compiler failed\nstatus: exited (code 2)', 'error', 'tool.jobExited'],
     ['status: exited (code -1)', 'error', 'tool.jobExited'],
+    ['ok\nstatus: exited (code 0)\n[execution note: wrapped command status]\nThe exit code is that of the last command.', 'success', 'tool.jobExited'],
     ['status: killed', 'warning', 'tool.jobStopped'],
     ['status: exited (code 0); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'background', 'tool.jobChildrenRunning'],
     ['status: exited (code 2); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'error', 'tool.jobFailedWithChildren'],

@@ -115,7 +115,7 @@ pub use next_prompt_suggestion::{sample_side_call_messages, SideSample};
 pub use parts::{
     prepare, prepare_from_config, prepare_with_plugin_hook_source, prepare_with_plugin_hooks,
     subagent_enabled_from_env, CodingParts, HostPlugins, McpRowFacts, PrepareOptions,
-    SessionBinding, SessionMode, SubagentPolicy,
+    SessionBinding, SessionGrants, SessionMode, SubagentPolicy,
 };
 pub use persona::{coding_persona, ProductIdentity};
 pub use plan_mode::PlanModeGate;

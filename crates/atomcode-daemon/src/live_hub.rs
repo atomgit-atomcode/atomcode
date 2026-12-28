@@ -1994,11 +1994,21 @@ impl LiveViewHub {
     /// the hub that raised it. A request **id** would not: it is counted per
     /// runtime, so two sessions can hold the same number.
     pub fn has_pending_approval(&self, token: &str) -> bool {
+        self.pending_approval(token).is_some()
+    }
+
+    /// The approval `token` was given out for, as the runtime raised it: its id and
+    /// payload. Calls that run at the same time each wait for their own.
+    pub fn pending_approval(&self, token: &str) -> Option<(RequestId, serde_json::Value)> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.pending_requests.values().any(|pending| {
-            pending.kind == atomcode_capabilities::tools::APPROVAL_KIND
-                && pending.approval_id.as_deref() == Some(token)
-        })
+        state
+            .pending_requests
+            .iter()
+            .find(|(_, pending)| {
+                pending.kind == atomcode_capabilities::tools::APPROVAL_KIND
+                    && pending.approval_id.as_deref() == Some(token)
+            })
+            .map(|(id, pending)| (*id, pending.payload.clone()))
     }
 
     /// The pending request of `kind`, as the runtime raised it: its id and
@@ -4256,6 +4266,47 @@ mod tests {
             &event.event,
             LiveViewEvent::Runtime(CodingRuntimeEvent::Request(_))
         )));
+    }
+
+    /// Two calls that run together each wait for their own answer.
+    #[test]
+    fn an_approval_is_found_by_its_own_token() {
+        let hub = LiveViewHub::new();
+        let (control, _commands) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("one"), control)
+            .unwrap();
+        for id in 1..=8 {
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: 1,
+                    sequence: id,
+                    event: CodingRuntimeEvent::Request(atomcode_coding::RuntimeRequest {
+                        id,
+                        kind: "approval".into(),
+                        payload: serde_json::json!({ "call_id": id.to_string() }),
+                    }),
+                },
+            )
+            .unwrap();
+        }
+        let tokens: Vec<_> = hub
+            .state
+            .lock()
+            .unwrap()
+            .pending_requests
+            .iter()
+            .map(|(id, pending)| (*id, pending.approval_id.clone().unwrap()))
+            .collect();
+        for (id, token) in tokens {
+            let (found, payload) = hub.pending_approval(&token).unwrap();
+            assert_eq!(
+                (found, payload["call_id"].as_str()),
+                (id, Some(&*id.to_string()))
+            );
+        }
+        assert!(hub.pending_approval("another").is_none());
     }
 
     #[test]

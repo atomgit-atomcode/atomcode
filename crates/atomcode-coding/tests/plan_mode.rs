@@ -50,6 +50,7 @@ async fn plan_mode_blocks_writes_and_shell_execution_through_the_assembly() {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: None,
         rate_limit_source: None,
         front_end: None,
         review_delegate: None,

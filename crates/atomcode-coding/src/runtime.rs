@@ -2465,6 +2465,8 @@ pub struct CodingRuntimeHandle {
     /// against the work it was meant for.
     stop: Arc<Mutex<CancellationToken>>,
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Self::awaits_background_job`].
+    awaits_job: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for CodingRuntimeHandle {
@@ -3055,6 +3057,15 @@ impl CodingRuntimeHandle {
                     .is_some_and(|view| view.has_work_between_turns())
             }
         }
+    }
+
+    /// Whether the end of a background command will start a turn here. The command goes on
+    /// without this runtime, but the model was told that it will be called back.
+    pub fn awaits_background_job(&self) -> bool {
+        !matches!(
+            self.status().phase,
+            RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed
+        ) && self.awaits_job.load(Ordering::Acquire)
     }
 
     /// Read the sequenced presentation view without waiting for an agent turn.
@@ -4785,6 +4796,7 @@ pub struct CodingRuntimeControlReceiver {
     /// The other end of [`CodingRuntimeHandle::stop`].
     stop: Arc<Mutex<CancellationToken>>,
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
+    awaits_job: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Send a queued message on as an ordinary submit under its own receipt.
@@ -5427,6 +5439,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
     let provider_unavailable_reason = Arc::new(AtomicU8::new(0));
     let stop = Arc::new(Mutex::new(CancellationToken::new()));
     let mcp_reconnecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let awaits_job = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let submit_tx = tx.downgrade();
     (
         CodingRuntimeHandle {
@@ -5438,6 +5451,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
             terminal,
             stop: Arc::clone(&stop),
             mcp_reconnecting: mcp_reconnecting.clone(),
+            awaits_job: awaits_job.clone(),
         },
         CodingRuntimeControlReceiver {
             rx,
@@ -5447,6 +5461,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
             terminal_tx,
             stop,
             mcp_reconnecting,
+            awaits_job,
         },
     )
 }
@@ -5912,16 +5927,20 @@ fn spawn_runtime_owner_with_optional_agent(
             }
             background_jobs.retain_generation(generation);
             // The same conditions the delivery below holds a completion back on.
+            let wakes = resources
+                .as_ref()
+                .is_some_and(|runtime| runtime.config.background_wakeups)
+                && loop_state.is_none()
+                && !goal.as_ref().is_some_and(|state| !state.active);
             background_jobs.publish(
                 resources
                     .as_ref()
                     .map(|runtime| &runtime.parts.background_waits),
-                resources
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.config.background_wakeups)
-                    && loop_state.is_none()
-                    && !goal.as_ref().is_some_and(|state| !state.active),
+                wakes,
             );
+            controls
+                .awaits_job
+                .store(wakes && background_jobs.pending(), Ordering::Release);
             if follow_up_epoch != generation {
                 follow_up_elapsed = std::time::Duration::ZERO;
                 follow_up_epoch = generation;
@@ -16656,6 +16675,7 @@ pub mod testkit {
             web: false,
             review: false,
             subagents: crate::parts::SubagentPolicy::Disabled,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
             review_delegate: None,
@@ -17870,6 +17890,7 @@ mod tests {
                 web: false,
                 review: false,
                 subagents: crate::SubagentPolicy::Disabled,
+                grants: None,
                 rate_limit_source: None,
                 front_end: None,
                 review_delegate: None,
@@ -28519,7 +28540,7 @@ type = "openai"
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn background_completion_waits_for_the_current_turn_to_finish() {
-        let (_handle, mut commands, events, mut runtime_events, _wake, _active, adapter) =
+        let (handle, mut commands, events, mut runtime_events, _wake, _active, adapter) =
             waking_test_runtime().await;
         let (call, result, finish) = crate::background_jobs::tests::job(true).await;
         events.send(AgentEvent::TurnStarted { turn: None }).unwrap();
@@ -28535,6 +28556,7 @@ type = "openai"
                 .await
                 .is_err()
         );
+        assert!(handle.awaits_background_job());
         events
             .send(AgentEvent::TurnComplete {
                 turn: None,
@@ -28555,6 +28577,7 @@ type = "openai"
         assert!(matches!(commands.recv().await,
             Some(AgentCommand::SendSyntheticMessage { text }) if text.contains("Background job")));
         adapter.shutdown().await.unwrap();
+        assert!(!handle.awaits_background_job());
     }
 
     /// Esc while the model waits on a job (in `bash_poll`, or still

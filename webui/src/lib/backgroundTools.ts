@@ -62,8 +62,9 @@ export function backgroundPresentation(tool: ToolRow): BackgroundPresentation | 
   if (tool.name === 'bash_poll') {
     const common = { title: 'tool.backgroundPoll' as const, detail: safeJobId(args?.job_id) };
     if (tool.status === 'pending') return { ...common, cls: 'pending', label: 'tool.pollWaiting' };
-    const output = (tool.output ?? '').trimEnd();
-    const status = output.slice(output.lastIndexOf('\n') + 1).trim();
+    // The tool's note about the exit code of a wrapped command follows the status.
+    const [output] = (tool.output ?? '').split('\n[execution note: wrapped command status]');
+    const status = output.trimEnd().slice(output.trimEnd().lastIndexOf('\n') + 1).trim();
     if (status === 'status: running') return { ...common, cls: 'background', label: 'tool.jobRunning' };
     if (status === 'status: killed') return { ...common, cls: 'warning', label: 'tool.jobStopped' };
     // A shell may have exited while descendants still hold its output pipe.

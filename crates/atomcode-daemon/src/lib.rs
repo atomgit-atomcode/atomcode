@@ -8009,6 +8009,9 @@ fn spawn_idle_timeout_task(
             if active_chats.has_active_operations().await {
                 continue; // The SSE consumer disconnected, but its chat still runs.
             }
+            if native_live::has_unfinished_work().await {
+                continue; // So does a live conversation nobody has open: a phone put away.
+            }
             let last = last_activity.load(std::sync::atomic::Ordering::Relaxed);
             let elapsed = now_unix_ms() - last;
             if elapsed >= timeout_ms {

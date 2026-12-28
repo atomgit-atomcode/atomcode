@@ -171,8 +171,10 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                 // A runtime with a turn running, or a goal, loop, compaction or
                 // queue still to go on, is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
-                // work. It goes back into the map.
+                // work. Nor is one that goes on when a background command ends.
+                // It goes back into the map.
                 if runtime.handle.has_unfinished_work()
+                    || runtime.handle.awaits_background_job()
                     || runtime.handle.status().phase == RuntimePhase::Reconfiguring
                 {
                     owner.insert(hub_id, runtime);
@@ -244,6 +246,16 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 /// the copy this map holds is from bind time.
 fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>> {
     HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Whether a live conversation has something left to go on with: a turn, or a goal, a
+/// loop, a queue between two of them.
+pub async fn has_unfinished_work() -> bool {
+    headless()
+        .lock()
+        .await
+        .values()
+        .any(|runtime| runtime.handle.has_unfinished_work())
 }
 
 /// The session a headless runtime is in, as its hub now says.
@@ -695,10 +707,13 @@ pub async fn resolve_policy_intervention_in(
 /// The pending request of `kind` as the runtime raised it (id and payload).
 ///
 /// In the current session's hub — see [`respond`].
-pub fn pending_of_kind(
-    kind: &str,
+/// The approval `token` was given out for, in whichever session raised it.
+pub fn pending_approval(
+    token: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    hub().pending_of_kind(kind)
+    hubs()
+        .hub_with_pending_approval(token)?
+        .pending_approval(token)
 }
 
 /// How many live-runtime requests of `kind` are blocked waiting for a person.
@@ -2096,11 +2111,11 @@ pub async fn respond_approval_confirmed_in(
         .await
 }
 
-/// The pending approval of the session, as the runtime raised it.
+/// [`pending_approval`] of the session `session` only.
 pub fn pending_approval_of(
     session: &str,
+    token: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    use atomcode_capabilities::tools::APPROVAL_KIND;
     // The hub must still be **this** session's: a hub that moved leaves its old
     // name behind, and reading through it would hand back the pending request
     // of the session it moved to.
@@ -2108,5 +2123,5 @@ pub fn pending_approval_of(
         hub.binding()
             .is_ok_and(|binding| binding.session_id == session)
     })?;
-    hub.pending_of_kind(APPROVAL_KIND)
+    hub.pending_approval(token)
 }

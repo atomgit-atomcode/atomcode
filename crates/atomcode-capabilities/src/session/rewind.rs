@@ -505,10 +505,6 @@ pub(super) struct WorkspaceCapturePin {
 }
 
 impl WorkspaceCapturePin {
-    pub(super) fn capture(&self) -> Result<Option<String>, WorkspaceCheckpointError> {
-        self.capture_with_budget(None)
-    }
-
     pub(super) fn capture_with_budget(
         &self,
         budget: Option<&CaptureBudget<'_>>,
@@ -2665,7 +2661,7 @@ mod tests {
             "unpinned previously",
         )
         .unwrap();
-        let tree = pin.capture().unwrap().unwrap();
+        let tree = pin.capture_with_budget(None).unwrap().unwrap();
         let other =
             WorkspaceCheckpoint::with_store(worktree.path(), store.path().join("git")).unwrap();
         other.retain_points(&[]).unwrap();
@@ -2693,7 +2689,7 @@ mod tests {
         let checkpoint = std::sync::Arc::new(checkpoint);
         let pin = checkpoint.capture_pin();
         fs::write(worktree.path().join("new.txt"), "new object").unwrap();
-        let tree = pin.capture().unwrap().unwrap();
+        let tree = pin.capture_with_budget(None).unwrap().unwrap();
         let point = RewindPoint {
             turn_id: 1,
             prompt_number: 1,

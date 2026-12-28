@@ -103,6 +103,26 @@ pub async fn start_native_runtime_with_session(
         atomcode_coding::ProviderBootstrap::Required,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+/// [`start_native_runtime_with_session`] for one message of a session: `grants` are the
+/// "always allow" answers that outlive this runtime.
+pub(crate) async fn start_chat_runtime(
+    cfg: CodingRuntimeConfig,
+    session: SessionMode,
+    grants: atomcode_coding::SessionGrants,
+) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
+{
+    start_native_runtime_with_session_bootstrap(
+        cfg,
+        session,
+        atomcode_coding::ProviderBootstrap::Required,
+        None,
+        None,
+        Some(grants),
     )
     .await
 }
@@ -118,6 +138,7 @@ pub(crate) async fn start_fork_runtime(
         atomcode_coding::ProviderBootstrap::Required,
         None,
         Some(lease),
+        None,
     )
     .await
 }
@@ -128,6 +149,7 @@ async fn start_native_runtime_with_session_bootstrap(
     bootstrap: atomcode_coding::ProviderBootstrap,
     image_preprocessor: Option<std::sync::Arc<dyn atomcode_coding::ImagePreprocessor>>,
     fork_lease: Option<atomcode_capabilities::session::SessionLease>,
+    grants: Option<atomcode_coding::SessionGrants>,
 ) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
 {
     let image_preprocessor = daemon_image_preprocessor(&cfg, image_preprocessor);
@@ -217,6 +239,7 @@ async fn start_native_runtime_with_session_bootstrap(
     prepare.tools = true;
     prepare.skill_dirs = None;
     prepare.plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&cfg.working_dir);
+    prepare.grants = grants;
     prepare.rate_limit_source = Some(crate::coding_plan_rate_limit_source());
     prepare.front_end = None;
     let start = atomcode_coding::CodingRuntimeStart {
@@ -298,6 +321,7 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
             SessionMode::ExternalSnapshot { id, snapshot },
             bootstrap,
             image_preprocessor,
+            None,
             None,
         )
         .await;

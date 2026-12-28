@@ -157,6 +157,10 @@ pub struct PrepareOptions {
     /// request/response protocol must set this false instead of advertising a tool
     /// they can only fail with `Null`.
     pub request_user_input: bool,
+    /// "Always allow" answers to start with, for a host that starts a runtime for every
+    /// message of a session. Only for one session: what is answered here is added to
+    /// them. `None` starts without any.
+    pub grants: Option<SessionGrants>,
     /// Provider-specific quota source supplied by the host. `None` keeps 429 handling generic.
     pub rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
     /// A front end outside the App, fed from every App the runtime builds
@@ -185,6 +189,28 @@ pub struct PrepareOptions {
     /// reprepare — so an identity on it would last until the first driver that
     /// built that config from scratch.
     pub identity: crate::persona::ProductIdentity,
+}
+
+/// What a person answered with "always allow" in one session. A clone is the same set.
+#[derive(Clone)]
+pub struct SessionGrants {
+    approval: Arc<ApprovalMiddleware>,
+    plan_mcp: Arc<dyn atomcode_capabilities::tools::PermissionStore>,
+}
+
+impl std::fmt::Debug for SessionGrants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionGrants").finish_non_exhaustive()
+    }
+}
+
+impl Default for SessionGrants {
+    fn default() -> Self {
+        Self {
+            approval: Arc::new(ApprovalMiddleware::in_memory()),
+            plan_mcp: Arc::new(atomcode_capabilities::tools::InMemoryPermissionStore::new()),
+        }
+    }
 }
 
 /// A host's own rows, for [`crate::CodingRuntime`] to mount alongside the
@@ -279,6 +305,7 @@ impl Default for PrepareOptions {
             review: true,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
             review_delegate: None,
@@ -1469,6 +1496,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         );
     }
 
+    let grants = opts.grants.unwrap_or_default();
     Ok(CodingParts {
         startup_warnings,
         session_context_hook,
@@ -1481,9 +1509,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         accept_edits: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         turn_execution_policy,
         background_waits: Default::default(),
-        mcp_plan_grants: std::sync::Arc::new(
-            atomcode_capabilities::tools::InMemoryPermissionStore::new(),
-        ),
+        mcp_plan_grants: grants.plan_mcp,
         write_approval_grants: std::sync::Arc::new(
             atomcode_capabilities::tools::InMemoryPermissionStore::new(),
         ),
@@ -1510,7 +1536,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         mcp_prompts: Arc::new(std::sync::RwLock::new(None)),
         mcp_catalog_ready: tokio::sync::watch::channel(mcp_registry.is_none()).0,
         _mcp_work_guard: mcp_work_guard,
-        approval: Arc::new(ApprovalMiddleware::in_memory()),
+        approval: grants.approval,
         snapshot_hook: snapshot_hook_handle,
         extra_tools: Vec::new(),
         host_only_tools,
@@ -2965,6 +2991,7 @@ mod tests {
             review: false,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
             review_delegate: None,
@@ -3315,6 +3342,7 @@ mod tests {
             review: false,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
             review_delegate: None,

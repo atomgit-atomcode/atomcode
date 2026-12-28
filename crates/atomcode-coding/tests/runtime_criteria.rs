@@ -648,6 +648,7 @@ fn start(
             web: false,
             review: false,
             subagents: SubagentPolicy::Disabled,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
             review_delegate: None,

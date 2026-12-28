@@ -727,6 +727,26 @@ pub(crate) enum ChatTurnEvent {
 /// `/chat` consumer. `perm_rx` carries interactive approval decisions from `/chat/permission`
 /// (`None` = apply [`fallback_approval_decision`] for the selected mode). The kernel
 /// snapshot is written back to `conv` so the caller persists the completed turn.
+/// What the person answered with "always allow this session" to `/chat`. Each of its
+/// messages has a runtime of its own, and the answer went with the one it was given to:
+/// the next message asked again.
+fn session_grants(session_id: &str) -> atomcode_coding::SessionGrants {
+    /// The sessions used last. One that is forgotten asks again.
+    const KEPT: usize = 64;
+    static GRANTS: std::sync::Mutex<Vec<(String, atomcode_coding::SessionGrants)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut kept = GRANTS.lock().unwrap_or_else(|error| error.into_inner());
+    let grants = match kept.iter().position(|(id, _)| id == session_id) {
+        Some(at) => kept.remove(at).1,
+        None => Default::default(),
+    };
+    if kept.len() == KEPT {
+        kept.remove(0);
+    }
+    kept.push((session_id.to_owned(), grants.clone()));
+    grants
+}
+
 pub(crate) async fn run_chat_turn_v2(
     active_chats: crate::ActiveChatRegistry,
     operation_id: String,
@@ -775,12 +795,13 @@ pub(crate) async fn run_chat_turn_v2(
         &runtime_cfg.working_dir,
         &atomcode_coding::config::product_dirs_from_env(),
     );
-    let (runtime, coding_cfg) = match crate::start_native_runtime_with_session(
+    let (runtime, coding_cfg) = match crate::kernel_runtime::start_chat_runtime(
         runtime_cfg,
         atomcode_coding::SessionMode::ExternalSnapshot {
             id: session_id.clone(),
             snapshot: prefix,
         },
+        session_grants(&session_id),
     )
     .await
     {
@@ -3949,17 +3970,18 @@ pub(crate) fn report_mcp_tool_approval(
 ///   "always_allow" → PermissionDecision::AllowAlways (persisted for the session)
 ///   anything else  → PermissionDecision::Deny
 pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl IntoResponse {
-    use atomcode_capabilities::tools::{
-        parse_permission_decision, PermissionDecision, APPROVAL_KIND,
+    use atomcode_capabilities::tools::{parse_permission_decision, PermissionDecision};
+    let (Some(token), Some(call_id)) = (req.approval_id.as_deref(), req.call_id.as_deref()) else {
+        return Json(serde_json::json!({"accepted": false}));
     };
-    // The session whose approval this answers. A pending request's id is
-    // counted per runtime, so two sessions can hold the same number: looking it
-    // up across every hub would answer whichever came first — another
-    // session's approval.
+    // The approval this answers is the one its token was given out for. A
+    // session can wait for several at once — two reads outside the project run
+    // together — and taking any of them refused the answer to the other one,
+    // whose card was then gone while the turn went on waiting.
     let session = parse_session_id(req.session_id.clone());
     let pending = match session.as_deref() {
-        Some(session) => crate::native_live::pending_approval_of(session),
-        None => crate::native_live::pending_of_kind(APPROVAL_KIND),
+        Some(session) => crate::native_live::pending_approval_of(session, token),
+        None => crate::native_live::pending_approval(token),
     };
     // Answer the approval the runtime is actually waiting on — nothing pending,
     // nothing to answer and nothing to grant. A stale tab replaying an answer
@@ -3968,8 +3990,7 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
         return Json(serde_json::json!({ "accepted": false }));
     };
     if req.decision == "allow_project"
-        && (req.call_id.as_deref().is_none()
-            || req.call_id.as_deref() != payload.get("call_id").and_then(serde_json::Value::as_str)
+        && (Some(call_id) != payload.get("call_id").and_then(serde_json::Value::as_str)
             || payload.get("project_rule").is_none())
     {
         return Json(serde_json::json!({"accepted": false}));
@@ -3993,9 +4014,6 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
     if req.decision == "allow_project" {
         value = serde_json::json!({"decision":"allow", "save_project_rule":true});
     }
-    let (Some(token), Some(call_id)) = (req.approval_id.as_deref(), req.call_id.as_deref()) else {
-        return Json(serde_json::json!({"accepted": false}));
-    };
     let ok = match session.as_deref() {
         Some(session) => crate::native_live::respond_approval_confirmed_in(
             session,

@@ -273,6 +273,7 @@ fn start(
                 // what the launcher does (`spawn_native_cli_runtime`).
                 review: true,
                 subagents: SubagentPolicy::Disabled,
+                grants: None,
                 rate_limit_source: None,
                 review_delegate: Some(review_home.delegate_for(&front_end)),
                 front_end: Some(front_end),
