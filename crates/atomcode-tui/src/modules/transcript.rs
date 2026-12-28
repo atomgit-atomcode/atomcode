@@ -15,7 +15,7 @@ use atomcode_harness::session::{InjectionOrigin, SessionEvent};
 
 use crate::block::{BlockId, Content, Coord, StreamWriter};
 use crate::content::{
-    ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock, Outcome,
+    About, ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock, Outcome,
     ProcessNote, SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
 };
 use crate::module::Producer;
@@ -42,39 +42,10 @@ fn possible_continuation(thought: &str, text: &str) -> bool {
         && long_passage(thought)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Prose {
-    Thought,
-    Answer,
-    Note,
-}
-
-impl Prose {
-    fn content(self, text: String) -> Arc<dyn Content> {
-        match self {
-            Self::Thought => Arc::new(ModelThought(text)),
-            Self::Answer => Arc::new(ModelSaid(text)),
-            Self::Note => Arc::new(ProcessNote(ModelSaid(text))),
-        }
-    }
-}
-
 struct Streaming {
     id: BlockId,
     at: Coord,
     text: String,
-    prose: Prose,
-}
-
-impl Streaming {
-    // Without a completed tool round there is no evidence this was an
-    // intermediate message. Restore the full answer even on interruption.
-    fn finish(self, out: &mut StreamWriter<'_>) {
-        if self.prose == Prose::Note {
-            out.amend(self.id, Arc::new(ModelSaid(self.text)));
-        }
-        out.settle(self.id);
-    }
 }
 
 #[derive(Default)]
@@ -110,6 +81,8 @@ struct Open {
     /// The task list as the turns so far left it, so a turn that ends on its
     /// own can say whether it left work open. Fed the same facts the panel is.
     plan: crate::modules::todo::Plan,
+    /// What each background job was started for, by its id.
+    jobs: HashMap<String, String>,
     /// Whether the turn in flight made a call to the task list. A turn that
     /// never touched it — a question about something else, answered — is not
     /// stopping on the list's open items, which an earlier turn left there.
@@ -130,19 +103,41 @@ struct Open {
 }
 
 impl Open {
-    fn finish_text(&mut self, at: Coord, text: &str, prose: Prose, out: &mut StreamWriter<'_>) {
+    /// Settle what the model said in this round, as a note when it was more of its thought.
+    fn finish_text(&mut self, at: Coord, text: &str, is_note: bool, out: &mut StreamWriter<'_>) {
+        let said = |text: &str| -> Arc<dyn Content> {
+            let said = ModelSaid(text.to_owned());
+            if is_note {
+                Arc::new(ProcessNote(said))
+            } else {
+                Arc::new(said)
+            }
+        };
         if let Some(previous) = self.text.take_if(|s| s.at != at) {
-            previous.finish(out);
+            out.settle(previous.id);
         }
         if let Some(live) = self.text.take() {
             // The harness can also cut a repeated tail after streaming it.
-            if live.prose != prose || live.text != text {
-                out.amend(live.id, prose.content(text.to_owned()));
+            if is_note || live.text != text {
+                out.amend(live.id, said(text));
             }
             out.settle(live.id);
         } else if !text.is_empty() {
-            out.emit(at, prose.content(text.to_owned()));
+            out.emit(at, said(text));
         }
+    }
+
+    /// What this conversation says of a call that only names a job or a task by number.
+    fn about(&self, call: &atomcode_kernel::tool::ToolCall) -> Option<About> {
+        if atomcode_capabilities::tools::todo::is_todo_call(&call.name) {
+            return self.plan.progress_as_of(&call.id);
+        }
+        if !matches!(call.name.as_str(), "bash_poll" | "bash_kill") {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let title = self.jobs.get(args.get("job_id")?.as_str()?)?;
+        Some(About::Job(title.clone()))
     }
 
     fn note_reply(&mut self, text: &str) {
@@ -578,49 +573,41 @@ impl Producer for Transcript {
                 if delta.is_empty() {
                     return;
                 }
-                let open = &mut *open;
-                let (slot, thought) = if *reasoning {
-                    (&mut open.thought, None)
+                let slot = if *reasoning {
+                    &mut open.thought
                 } else {
-                    (&mut open.text, open.thought.as_ref().filter(|t| t.at == at))
+                    &mut open.text
                 };
-                let channel = |text: &str| {
+                let content = |text: &str| -> Arc<dyn Content> {
                     if *reasoning {
-                        Prose::Thought
-                    } else if thought.is_some_and(|t| possible_continuation(&t.text, text)) {
-                        Prose::Note
+                        Arc::new(ModelThought(text.to_owned()))
                     } else {
-                        Prose::Answer
+                        // Whatever it looks like: whether it is the answer shows only
+                        // when it is over, and an answer has to be seen being written.
+                        Arc::new(ModelSaid(text.to_owned()))
                     }
                 };
                 if let Some(previous) = slot.take_if(|s| s.at != at) {
-                    previous.finish(out);
+                    out.settle(previous.id);
                 }
-                if let Some(live) = slot {
-                    // Separators can arrive one token at a time, including
-                    // CR and LF in separate deltas. Decide at the first word.
-                    let prefix_only = thought.is_some()
-                        && live.text.trim_start_matches([' ', '\r', '\n']).is_empty();
-                    live.text.push_str(delta);
-                    let prose = if prefix_only {
-                        channel(&live.text)
-                    } else {
-                        live.prose
-                    };
-                    // Append in place unless the kind changed or another holder
-                    // still has the Arc.
-                    if prose != live.prose || !out.append(live.id, delta) {
-                        live.prose = prose;
-                        out.amend(live.id, live.prose.content(live.text.clone()));
+                match slot {
+                    Some(live) => {
+                        live.text.push_str(delta);
+                        // Append in place while the block still owns its
+                        // content. A rebuild is the fallback: a frame (or any
+                        // other holder) may have taken a handle since the last
+                        // fold, and then only a new Arc can change it.
+                        if !out.append(live.id, delta) {
+                            out.amend(live.id, content(&live.text));
+                        }
                     }
-                } else {
-                    let prose = channel(delta);
-                    *slot = Some(Streaming {
-                        id: out.open(at, prose.content(delta.clone())),
-                        at,
-                        text: delta.clone(),
-                        prose,
-                    });
+                    None => {
+                        *slot = Some(Streaming {
+                            id: out.open(at, content(delta)),
+                            at,
+                            text: delta.clone(),
+                        });
+                    }
                 }
             }
 
@@ -654,17 +641,13 @@ impl Producer for Transcript {
                 }
                 // The completed message decides both live and replay. Keep
                 // short progress reports and every final reply in plain sight.
-                let prose = if !tool_calls.is_empty()
+                let is_note = !tool_calls.is_empty()
                     && possible_continuation(reasoning, text)
-                    && long_passage(text)
-                {
-                    Prose::Note
-                } else {
-                    Prose::Answer
-                };
-                open.finish_text(at, text, prose, out);
+                    && long_passage(text);
+                open.finish_text(at, text, is_note, out);
                 for call in tool_calls {
-                    let mut block = ToolCallBlock::pending(&call.id, &call.name, &call.arguments);
+                    let mut block = ToolCallBlock::pending(&call.id, &call.name, &call.arguments)
+                        .told(open.about(call));
                     if let Some(dir) = out.dir() {
                         block = block.ran_in(dir);
                     }
@@ -693,7 +676,7 @@ impl Producer for Transcript {
                     }
                     None => {}
                 }
-                open.finish_text(at, text, Prose::Answer, out);
+                open.finish_text(at, text, false, out);
             }
 
             SessionEvent::ToolExecutionFinished {
@@ -733,7 +716,11 @@ impl Producer for Transcript {
                 };
                 match open.calls.remove(call_id) {
                     Some((id, block)) => {
-                        out.amend(id, Arc::new(block.with(outcome)));
+                        let block = block.with(outcome);
+                        if let Some((job, title)) = block.background_job() {
+                            open.jobs.insert(job.to_owned(), title);
+                        }
+                        out.amend(id, Arc::new(block));
                         out.settle(id);
                     }
                     // A result with no call: the log is out of shape, but a
@@ -1030,7 +1017,7 @@ impl Producer for Transcript {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
                 if let Some(live) = open.text.take() {
-                    live.finish(out);
+                    out.settle(live.id);
                 }
                 if let Some(live) = open.thought.take() {
                     out.settle(live.id);
@@ -2593,11 +2580,147 @@ mod tests {
         }
     }
 
-    /// An incremental update names its task: `#2 → completed` alone says
-    /// nothing once the panel is gone, so the row reads `#2 <task> → completed`.
-    /// A number the plan has no task for keeps the tool's own words.
+    /// The rows of a conversation in which each of `calls` is made on its own: the tool, its
+    /// arguments, and what came back with whether that is an error.
+    fn rows_of(calls: &[(&str, serde_json::Value, Option<(&str, bool)>)]) -> Vec<String> {
+        let mut events = Vec::new();
+        for (n, (tool, args, result)) in calls.iter().enumerate() {
+            let (round, call_id) = (n as u32 + 1, format!("c{n}"));
+            events.push(SessionEvent::AssistantMessage {
+                turn: 1,
+                round,
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                    id: call_id.clone(),
+                    name: (*tool).into(),
+                    arguments: args.to_string(),
+                }],
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+            if let Some((content, is_error)) = result {
+                events.push(SessionEvent::ToolResultLogged {
+                    turn: 1,
+                    round,
+                    call_id,
+                    content: (*content).into(),
+                    is_error: *is_error,
+                    images: Vec::new(),
+                });
+            }
+        }
+        let stream = fold(&events);
+        let ctx = crate::block::RenderCtx::bare(100);
+        let calls = stream.slots().iter().filter_map(|slot| {
+            let block = slot.block();
+            let rows = || block.content.summary_lines(&ctx);
+            (block.kind() == "tool_call").then(|| rows().iter().map(|l| l.plain()).collect())
+        });
+        calls.collect()
+    }
+
+    #[test]
+    fn a_call_about_a_background_job_says_which_one_and_how_it_is() {
+        let _locale = crate::i18n::test_lock();
+        use serde_json::json;
+        let receipt = |id: &str| {
+            format!("Started background job {id}. Collect output with bash_poll {{}} once it has finished")
+        };
+        let (one, two) = (receipt("bg-1"), receipt("bg-2"));
+        let poll = |id: &str| json!({"job_id": id, "timeout": 300000, "wait_ms": 300000});
+        let said = rows_of(&[
+            (
+                "bash_start",
+                json!({"command": "make", "intent": "编译"}),
+                Some((&one, false)),
+            ),
+            // One that ran out of time in the foreground goes on as a job as well.
+            ("bash", json!({"command": "make test"}), Some((&two, false))),
+            ("bash_poll", poll("bg-1"), Some(("status: running", false))),
+            (
+                "bash_poll",
+                poll("bg-1"),
+                Some(("a\nb\nstatus: running", false)),
+            ),
+            (
+                "bash_poll",
+                poll("bg-1"),
+                Some(("a\nb\nc\nstatus: exited (code 0)", false)),
+            ),
+            (
+                "bash_poll",
+                poll("bg-2"),
+                Some(("a\nb\nstatus: exited (code 2)", false)),
+            ),
+            ("bash_poll", poll("bg-2"), Some(("status: killed", false))),
+            ("bash_poll", poll("bg-2"), None),
+            (
+                "bash_kill",
+                json!({"job_id": "bg-2"}),
+                Some(("Requested a stop", false)),
+            ),
+            // Started in a conversation this one does not have.
+            (
+                "bash_poll",
+                poll("bg-9"),
+                Some(("status: exited (code 0)", false)),
+            ),
+        ]);
+        assert_eq!(
+            said[1..],
+            [
+                "● $ make test · 后台运行",
+                "● 等待后台任务：编译",
+                "● 后台任务仍在运行：编译 · 2 行",
+                "● 后台任务完成：编译 · 3 行",
+                "● 后台任务失败：make test · 退出码 2",
+                "● 后台任务已停止：make test",
+                "● 等待后台任务：make test · 运行中",
+                "● 停止后台任务：make test",
+                "● 后台任务完成：bg-9",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_todo_update_says_how_far_the_list_is() {
+        let _locale = crate::i18n::test_lock();
+        use serde_json::json;
+        let update = |id: u64, status: &str| json!({"action": "update", "id": id, "status": status, "intent": "x"});
+        let said = rows_of(&[
+            (
+                "todowrite",
+                json!({"todos": [{"content": "对比", "status": "in_progress"}, {"content": "修复", "status": "pending"}]}),
+                Some(("ok", false)),
+            ),
+            ("todowrite", update(1, "completed"), Some(("ok", false))),
+            (
+                "todowrite",
+                update(7, "completed"),
+                Some(("no task 7", true)),
+            ),
+            ("todowrite", update(2, "in_progress"), Some(("ok", false))),
+            ("todowrite", update(2, "completed"), Some(("ok", false))),
+            (
+                "todowrite",
+                json!({"todos": [], "intent": "清空"}),
+                Some(("ok", false)),
+            ),
+        ]);
+        assert_eq!(said[0], "● 待办 0/2：对比");
+        assert_eq!(said[1], "● 待办 1/2，已完成：对比");
+        assert!(said[2].contains("no task 7"), "{said:?}");
+        assert_eq!(said[3], "● 待办 1/2：修复");
+        assert_eq!(said[4], "● 待办 2/2 已完成");
+    }
+
+    /// An incremental update names its task: `#2 → completed` alone says nothing once the
+    /// panel is gone. So does the text that is copied from it, `#2 <task> → completed`. A
+    /// number the plan has no task for keeps the tool's own words.
     #[test]
     fn a_todo_update_names_its_task() {
+        let _locale = crate::i18n::test_lock();
         let call = |id: &str, args: &str| SessionEvent::AssistantMessage {
             turn: 1,
             round: 1,
@@ -2635,8 +2758,21 @@ mod tests {
         ];
         let text = said(&fold(&facts));
         assert!(
-            text.contains("#2 run the tests → completed"),
+            text.contains("待办 2/3，已完成：run the tests"),
             "the update names its task:\n{text}"
+        );
+        let copied: Vec<String> = fold(&facts)
+            .slots()
+            .iter()
+            .map(|slot| {
+                slot.block()
+                    .content
+                    .reading_text(&crate::block::RenderCtx::bare(80))
+            })
+            .collect();
+        assert!(
+            copied.concat().contains("#2 run the tests → completed"),
+            "{copied:?}"
         );
         assert!(
             text.contains("#9 → completed"),
@@ -2680,7 +2816,7 @@ mod tests {
         ];
         let text = said(&fold(&facts));
         assert!(
-            text.contains("#2 old two → completed"),
+            text.contains("待办 2/2 已完成"),
             "the list it was written against, not the replan after it:\n{text}"
         );
     }

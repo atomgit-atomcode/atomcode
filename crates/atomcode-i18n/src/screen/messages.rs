@@ -1914,6 +1914,37 @@ pub enum Msg<'a> {
     OutcomeFailedWith {
         first: &'a str,
     },
+    /// A command that goes on by itself; the conversation does not wait for it.
+    RunsInBackground,
+    /// What a call about a background job found or does, and which job that is.
+    JobNamed {
+        state: &'a str,
+        job: &'a str,
+    },
+    JobWait,
+    JobRunning,
+    JobDone,
+    JobFailed,
+    JobStopped,
+    JobKill,
+    /// How far a todo update leaves the list.
+    TodoProgress {
+        done: usize,
+        total: usize,
+    },
+    TodoDoing {
+        done: usize,
+        total: usize,
+        doing: &'a str,
+    },
+    TodoDid {
+        done: usize,
+        total: usize,
+        did: &'a str,
+    },
+    TodoAllDone {
+        total: usize,
+    },
     OutcomeLines {
         lines: usize,
     },

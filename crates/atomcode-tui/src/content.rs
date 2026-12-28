@@ -12,7 +12,7 @@ use crate::i18n::product::{t as pt, Msg as PMsg};
 use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
-use atomcode_capabilities::tools::bash::{failed_exit, polled_status, PolledStatus};
+use atomcode_capabilities::tools::bash::{failed_exit, polled_status, started_job, PolledStatus};
 use atomcode_capabilities::tools::request_user_input::{
     parse_batch, read_result, ReadAnswer, REQUEST_USER_INPUT_KIND,
 };
@@ -1458,6 +1458,10 @@ pub(crate) const GUTTER: usize = 2;
 /// row wraps, a lid that took every row of it would cost the run it stands for.
 const FOLDED_ROWS: usize = 2;
 
+/// How wide a command may be on its folded row, however wide the screen is: enough to
+/// tell which one it is. Opening the call shows all of it.
+const FOLDED_COMMAND_CELLS: u16 = 100;
+
 /// One returned picture. Its bytes never become terminal text or attachment IDs.
 #[derive(Debug)]
 pub struct ToolImage {
@@ -1516,6 +1520,23 @@ pub struct ToolCallBlock {
     /// How the command this call ran, or asked after, failed, when the call
     /// itself did not: its exit code, or -1 when a signal ended it.
     pub exit: Option<i32>,
+    /// What the calls before this one say about it.
+    pub about: Option<About>,
+}
+
+/// What a call only names by a number, in the words of the conversation before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum About {
+    /// What the background job it asks after was started for.
+    Job(String),
+    /// The task list as this update leaves it.
+    Todo {
+        done: usize,
+        total: usize,
+        doing: Option<String>,
+        /// The task this update finished.
+        did: Option<String>,
+    },
 }
 
 /// A display category, never a trust or approval decision.
@@ -1564,6 +1585,70 @@ impl ToolCallBlock {
         (!job.is_empty()).then(|| job.to_owned())
     }
 
+    /// The job this command went on as in the background, and what it was started for.
+    pub(crate) fn background_job(&self) -> Option<(&str, String)> {
+        let Outcome::Ok(text) = &self.outcome else {
+            return None;
+        };
+        if look(&self.name).verb != Some(Verb::Shell) {
+            return None;
+        }
+        let title = || self.reason().unwrap_or_else(|| flatten(&self.subject()));
+        started_job(text).map(|job| (job, title()))
+    }
+
+    /// How the job a poll asked after is, and what it wrote since the last one.
+    fn polled(&self) -> Option<(PolledStatus, &str)> {
+        match &self.outcome {
+            Outcome::Ok(text) if self.name == "bash_poll" => polled_status(text),
+            _ => None,
+        }
+    }
+
+    /// The state of the job a call is about, as its row opens with it.
+    fn job_state(&self) -> Msg<'static> {
+        if self.name == "bash_kill" {
+            return Msg::JobKill;
+        }
+        match self.polled() {
+            Some((PolledStatus::Exited(0), _)) => Msg::JobDone,
+            Some((PolledStatus::Exited(_), _)) => Msg::JobFailed,
+            Some((PolledStatus::Killed, _)) => Msg::JobStopped,
+            Some((PolledStatus::Running, _)) if self.idle_poll_job().is_none() => Msg::JobRunning,
+            _ => Msg::JobWait,
+        }
+    }
+
+    /// The one row of a todo update that is running or went well: how far the list is, or
+    /// what the model said of it where that is not known.
+    ///
+    /// Not for one that FAILED or was INTERRUPTED: it keeps the full shape, so that its
+    /// note is not swallowed. A todo that did not apply is exactly what the reader (and
+    /// the model, re-reading) must be told.
+    fn todo_row(&self) -> Option<String> {
+        if !self.is_todo() || !matches!(self.outcome, Outcome::Pending | Outcome::Ok(_)) {
+            return None;
+        }
+        match &self.about {
+            Some(About::Todo {
+                done,
+                total,
+                doing,
+                did,
+            }) => {
+                let (done, total) = (*done, *total);
+                let said = match (doing, did) {
+                    _ if done == total => t(Msg::TodoAllDone { total }),
+                    (Some(doing), _) => t(Msg::TodoDoing { done, total, doing }),
+                    (None, Some(did)) => t(Msg::TodoDid { done, total, did }),
+                    (None, None) => t(Msg::TodoProgress { done, total }),
+                };
+                Some(flatten(&said))
+            }
+            _ => self.reason(),
+        }
+    }
+
     /// Only the editor's explicit no-match result is recoverable here. Permission,
     /// encoding, IO and ambiguous-match failures retain their ordinary display.
     pub(crate) fn edit_text_mismatch(&self) -> bool {
@@ -1605,6 +1690,13 @@ impl ToolCallBlock {
         match &self.outcome {
             Outcome::Pending => (caps.g(Glyph::Pending), tool()),
             Outcome::Ok(_) if self.is_failed() => (caps.g(Glyph::Fail), bad()),
+            // Nothing was done yet that green could stand for: a look at a job that goes
+            // on, or a note the agent made for itself.
+            Outcome::Ok(_)
+                if self.is_todo() || matches!(self.polled(), Some((PolledStatus::Running, _))) =>
+            {
+                (caps.g(Glyph::Ok), muted())
+            }
             Outcome::Ok(_) => (caps.g(Glyph::Ok), ok()),
             Outcome::Failed(_) => (caps.g(Glyph::Fail), bad()),
             Outcome::Interrupted => ("—", muted()),
@@ -1751,7 +1843,13 @@ impl ToolCallBlock {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         }
+    }
+    /// The same call, with what is known about it.
+    pub fn told(mut self, about: Option<About>) -> Self {
+        self.about = about;
+        self
     }
     /// The same call, made in `dir`.
     pub fn ran_in(mut self, dir: impl Into<String>) -> Self {
@@ -1784,6 +1882,7 @@ impl ToolCallBlock {
             },
             outcome,
             dir: self.dir.clone(),
+            about: self.about.clone(),
         }
     }
 
@@ -1810,6 +1909,9 @@ impl ToolCallBlock {
 
     /// What this call acted on, for display.
     fn subject(&self) -> String {
+        if let Some(About::Job(title)) = &self.about {
+            return title.clone();
+        }
         let subject = subject_of(&self.name, &self.args_without_reason());
         match (&self.dir, look(&self.name).verb) {
             (Some(dir), Some(Verb::Shell)) => {
@@ -1826,11 +1928,16 @@ impl ToolCallBlock {
     fn called(&self, subject: &str) -> String {
         let name = self.display_name();
         if subject.is_empty() {
-            name
-        } else if look(&self.name).verb == Some(Verb::Shell) {
-            format!("{name} {subject}")
-        } else {
-            format!("{name}({subject})")
+            return name;
+        }
+        match look(&self.name).verb {
+            Some(Verb::Shell) => format!("{name} {subject}"),
+            Some(Verb::Job) => t(Msg::JobNamed {
+                state: &name,
+                job: subject,
+            })
+            .into_owned(),
+            _ => format!("{name}({subject})"),
         }
     }
 
@@ -1855,6 +1962,7 @@ impl ToolCallBlock {
     /// otherwise.
     fn display_name(&self) -> String {
         match look(&self.name).verb {
+            Some(Verb::Job) => t(self.job_state()).into_owned(),
             Some(verb) => verb.say(),
             None => display_tool_name(&self.name),
         }
@@ -1915,6 +2023,32 @@ impl ToolCallBlock {
             out.extend(self.subject_line(w, subject_style));
         }
         out
+    }
+
+    /// The rows that identify this call when it is folded, with a `…` where some of it is
+    /// left out: a long command used to stop wherever its wrap happened to fall, mid-flag
+    /// or mid-word, and read as if that were the whole of it.
+    fn folded_rows(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let w = ctx.width;
+        let lead = format!("{} ", Caps::default().g(Glyph::ToolMark));
+        let mut rows = self.head(w, &lead, self.mark(&ctx.caps).1, self.folded_reason_style());
+        if self.reason().is_some() {
+            rows.extend(self.subject_line(self.folded_width(w), self.folded_style()));
+        }
+        let cut = rows.len() > FOLDED_ROWS;
+        rows.truncate(FOLDED_ROWS);
+        if let Some(last) = rows.last_mut().filter(|_| cut) {
+            *last = ellipsized(last, w as usize);
+        }
+        rows
+    }
+
+    /// The room for what a folded call acted on, in a pane of `w`.
+    fn folded_width(&self, w: u16) -> u16 {
+        match look(&self.name).verb {
+            Some(Verb::Shell | Verb::Job) => w.min(FOLDED_COMMAND_CELLS),
+            _ => w,
+        }
     }
 
     /// The first row's style in a folded form: a reason reads in the terminal's
@@ -2100,6 +2234,10 @@ impl ToolCallBlock {
     ) -> Vec<Line> {
         if let Some(job) = last.idle_poll_job() {
             let caps = Caps::default();
+            let job = match &last.about {
+                Some(About::Job(title)) => width::elide_middle(title, w as usize / 2),
+                _ => job,
+            };
             return vec![Line::from_spans(vec![
                 Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), fold()),
                 Span::styled(
@@ -2186,6 +2324,8 @@ pub enum Verb {
     Memory,
     Plan,
     Ask,
+    /// What a background job does by now, which each call about it says for itself.
+    Job,
 }
 
 impl Verb {
@@ -2196,6 +2336,7 @@ impl Verb {
             Verb::Memory => t(Msg::VerbMemory).into_owned(),
             Verb::Plan => pt(PMsg::TodoPanelTitle).into_owned(),
             Verb::Ask => t(Msg::VerbAsk).into_owned(),
+            Verb::Job => t(Msg::JobWait).into_owned(),
         }
     }
 }
@@ -2262,9 +2403,14 @@ pub fn look(tool: &str) -> Look {
             subject: &[],
             always_open: false,
         },
-        "bash" => Look {
+        "bash" | "bash_start" => Look {
             verb: Some(Verb::Shell),
             subject: &["command"],
+            always_open: false,
+        },
+        "bash_poll" | "bash_kill" => Look {
+            verb: Some(Verb::Job),
+            subject: &["job_id"],
             always_open: false,
         },
         // A write or an edit changed the workspace, and the change is what the
@@ -2488,6 +2634,9 @@ fn outcome_note(call: &ToolCallBlock) -> (String, Style) {
         };
         return (said.into_owned(), bad());
     }
+    if call.background_job().is_some() {
+        return (t(Msg::RunsInBackground).into_owned(), muted());
+    }
     match &call.outcome {
         Outcome::Pending => (pt(PMsg::BgStateRunning).into_owned(), muted()),
         Outcome::Interrupted => (t(Msg::OutcomeInterrupted).into_owned(), muted()),
@@ -2505,10 +2654,18 @@ fn outcome_note(call: &ToolCallBlock) -> (String, Style) {
                 bad(),
             )
         }
+        // Its row says that the job is stopped, and the receipt is for the model.
+        Outcome::Ok(_) if call.name == "bash_kill" => (String::new(), muted()),
         Outcome::Ok(s) if s.trim().is_empty() => {
             (pt(PMsg::SubagentStatusDone).into_owned(), muted())
         }
         Outcome::Ok(s) => {
+            // How the job is has been said already; what is left is what it wrote.
+            let s = match call.polled() {
+                Some(_) if call.idle_poll_job().is_some() => "",
+                Some((_, wrote)) => wrote,
+                None => s,
+            };
             let lines = s.lines().filter(|l| !l.trim().is_empty()).count();
             if lines > 1 {
                 (t(Msg::OutcomeLines { lines }).into_owned(), muted())
@@ -2600,6 +2757,8 @@ impl Content for ToolCallBlock {
             &tag,
             dir,
         ];
+        let about = self.about.as_ref().map(|about| format!("{about:?}"));
+        fields.extend(about.as_deref());
         if let Some(progress) = self.progress.as_deref().filter(|_| self.is_running()) {
             fields.push(progress);
         }
@@ -2633,23 +2792,13 @@ impl Content for ToolCallBlock {
         }
         let caps = Caps::default();
         let lead = format!("{} ", caps.g(Glyph::ToolMark));
-        // A todo update is a state marker, not a command worth reading: when the
-        // model gave it an intent, that phrase is the whole row — the
+        // A todo update is a state marker, not a command worth reading: the
         // `● 待办("action":…)` line and its 运行中 note are dropped, so a run of
-        // todos reads as its own summaries instead of a wall of JSON. An update
-        // with no intent keeps the ordinary shape: the args are then all it has to
-        // say, and the caller was fine either way.
-        //
-        // Only while running or done cleanly: a FAILED or INTERRUPTED update
-        // keeps the full shape so its `失败 · <error>` / `已中断` note is not
-        // swallowed — a todo that did not apply is exactly what the reader (and
-        // the model, re-reading) must be told, and the red dot alone does not say
-        // what broke.
-        if self.is_todo()
-            && self.reason().is_some()
-            && matches!(self.outcome, Outcome::Pending | Outcome::Ok(_))
-        {
-            return self.head(w, &lead, self.mark(&ctx.caps).1, self.name_style());
+        // todos does not read as a wall of JSON. An update nothing is known about
+        // keeps the ordinary shape: the args are then all it has to say.
+        if let Some(said) = self.todo_row() {
+            let said = [Span::styled(said, self.name_style())];
+            return crate::markdown::wrap_spans(&said, w, &lead, self.mark(&ctx.caps).1);
         }
         let mut out = self.opening_rows(
             w,
@@ -2797,15 +2946,7 @@ impl Content for ToolCallBlock {
             if ctx.width == 0 {
                 return Vec::new();
             }
-            let lead = format!("{} ", Caps::default().g(Glyph::ToolMark));
-            let mut rows = self.opening_rows(
-                ctx.width,
-                &lead,
-                self.mark(&ctx.caps).1,
-                self.folded_reason_style(),
-                self.folded_style(),
-            );
-            rows.truncate(FOLDED_ROWS);
+            let mut rows = self.folded_rows(ctx);
             rows.push(self.note_line(ctx.width));
             return rows;
         }
@@ -2879,27 +3020,29 @@ impl Content for ToolCallBlock {
             );
             return rows;
         }
+        let w = ctx.width;
+        // A todo update folds to the row it opens as — there is no `待办(args)` line
+        // or result to leave out (see `lines`) — recessed to the fold grey, and one
+        // row however long the task's name is.
+        if let Some(said) = self.todo_row().filter(|_| w > 0) {
+            let row = Line::from_spans(vec![
+                Span::styled(
+                    format!("{} ", Caps::default().g(Glyph::ToolMark)),
+                    self.mark(&ctx.caps).1,
+                ),
+                Span::styled(said, self.folded_style()),
+            ]);
+            return vec![if row.width() > w as usize {
+                ellipsized(&row, w as usize)
+            } else {
+                row
+            }];
+        }
         if self.reason().is_none() {
             return vec![self.summary(ctx)];
         }
-        let w = ctx.width;
         if w == 0 {
             return Vec::new();
-        }
-        let caps = Caps::default();
-        let lead = format!("{} ", caps.g(Glyph::ToolMark));
-        // A todo update folds to the intent row it opens as — there is no
-        // `待办(args)` line or result to leave out (see `lines`), recessed to the
-        // fold grey and capped like any other fold so a paragraph-length intent
-        // cannot grow the wall it was meant to shrink. The outcome guard matches
-        // `lines`: a failed/interrupted update keeps the full shape below so its
-        // note survives folding too.
-        if self.is_todo() && matches!(self.outcome, Outcome::Pending | Outcome::Ok(_)) {
-            return self
-                .head(w, &lead, self.mark(&ctx.caps).1, self.folded_style())
-                .into_iter()
-                .take(FOLDED_ROWS)
-                .collect();
         }
         // The `●` head carries the call's outcome even folded (green done / red
         // failed / muted running), the same as the unexplained `summary`.
@@ -2912,24 +3055,11 @@ impl Content for ToolCallBlock {
         // grey left no order inside the block, and the longer, denser command
         // row was the one the eye landed on. A running call keeps its colour
         // either way (`folded_style`); done is the dot's to say.
-        let opening = self.opening_rows(
-            w,
-            &lead,
-            self.mark(&ctx.caps).1,
-            self.folded_reason_style(),
-            self.folded_style(),
-        );
-        let cut = opening.len() > FOLDED_ROWS;
-        let mut rows: Vec<Line> = opening.into_iter().take(FOLDED_ROWS).collect();
-        // Rows left out are said to be: a long command used to stop wherever
-        // its wrap happened to fall — mid-flag, mid-word — and read as if that
-        // were the whole of it.
-        if cut {
-            if let Some(last) = rows.last_mut() {
-                *last = ellipsized(last, w as usize);
-            }
-        }
-        if matches!(self.outcome, Outcome::Ok(_)) && !self.is_failed() {
+        let mut rows = self.folded_rows(ctx);
+        // That a command goes on in the background is not its result, which it has yet
+        // to give.
+        let settled = matches!(self.outcome, Outcome::Ok(_)) && !self.is_failed();
+        if settled && self.background_job().is_none() {
             return rows;
         }
         let (note, note_style) = self.activity_note();
@@ -2964,7 +3094,6 @@ impl Content for ToolCallBlock {
     fn summary(&self, ctx: &RenderCtx) -> Line {
         let w = ctx.width;
         let style = self.folded_style();
-        let name = self.display_name();
         // An answered question's note is what was answered, not the sentence the
         // model was told it in.
         let (note, note_style) = match self.exchange() {
@@ -2996,23 +3125,15 @@ impl Content for ToolCallBlock {
         let full = flatten(&self.subject());
         let has_subject = !full.is_empty();
         // What is already spoken for: the two-cell indent (where the mark used to
-        // be), the tool's name, the parentheses, and the ` · ` before the note.
-        let fixed = 2
-            + width::str_width(&name)
-            + if !has_subject {
-                0
-            } else if look(&self.name).verb == Some(Verb::Shell) {
-                1
-            } else {
-                2
-            }
+        // be), what stands around the subject, and the ` · ` before the note.
+        let fixed = 2 + width::str_width(&self.called("-")) - 1
             + if note.is_empty() {
                 0
             } else {
                 3 + width::str_width(&note)
             };
         let subject = if has_subject {
-            width::elide_middle(&full, (w as usize).saturating_sub(fixed))
+            width::elide_middle(&full, (self.folded_width(w) as usize).saturating_sub(fixed))
         } else {
             String::new()
         };
@@ -6529,6 +6650,7 @@ mod tests {
                 dir: None,
                 progress: None,
                 exit: None,
+                about: None,
             }),
             Box::new(NoticeBlock {
                 detail: "rate limited; waiting 30s".into(),
@@ -6614,6 +6736,7 @@ mod tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         let naming = lines
@@ -6635,6 +6758,7 @@ mod tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         // The `(+N -M)` count rides the naming line, right after the file — not a
@@ -6678,6 +6802,7 @@ mod tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         };
         let wrap = crate::block::RenderCtx::bare(30);
         let clip = crate::block::RenderCtx {
@@ -6712,6 +6837,7 @@ mod tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         let naming = lines
@@ -8059,6 +8185,41 @@ mod tests {
         );
     }
 
+    /// On a wide screen a long command used to reach from one edge to the other.
+    #[test]
+    fn a_folded_command_leaves_a_wide_screen_room_and_opens_whole() {
+        let _locale = crate::i18n::test_lock();
+        let command = "cargo nextest run -p atomcode-config ".repeat(8) + "--last";
+        for (args, rows) in [
+            (
+                serde_json::json!({"command": command, "intent": "跑测试"}),
+                2,
+            ),
+            (serde_json::json!({ "command": command }), 1),
+        ] {
+            for tool in ["bash", "bash_start"] {
+                let call = ToolCallBlock::pending("c", tool, args.to_string())
+                    .with(Outcome::Ok("a\nb".into()));
+                let ctx = RenderCtx::bare(200);
+                let folded = call.summary_lines(&ctx);
+                assert_eq!(folded.len(), rows, "{folded:?}");
+                let last = folded.last().unwrap();
+                assert!(last.plain().contains('…'), "{last:?}");
+                assert!(
+                    last.width() <= FOLDED_COMMAND_CELLS as usize + 2,
+                    "{last:?}"
+                );
+                let open: String = call.lines(&ctx).iter().map(|l| l.plain()).collect();
+                assert!(open.contains("--last") && !open.contains('…'), "{open}");
+            }
+        }
+        let path = format!("{}/last.rs", "a_directory".repeat(14));
+        let read = serde_json::json!({"file_path": path, "intent": "看代码"}).to_string();
+        let read = ToolCallBlock::pending("c", "read_file", read).with(Outcome::Ok("a".into()));
+        let folded = read.summary_lines(&RenderCtx::bare(200));
+        assert!(folded[1].plain().contains("last.rs"), "a path stays whole");
+    }
+
     /// The tool that ran it has nothing to report, so the row does.
     #[test]
     fn a_command_that_failed_is_red_and_says_how_wherever_it_ran() {
@@ -8226,6 +8387,7 @@ mod unread_page_display_tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         }
     }
 
@@ -8332,6 +8494,7 @@ mod edit_mismatch_display_tests {
             dir: None,
             progress: None,
             exit: None,
+            about: None,
         };
         assert!(!block.always_open());
         let hash = block.content_hash();
@@ -8364,6 +8527,7 @@ mod edit_mismatch_display_tests {
                 dir: None,
                 progress: None,
                 exit: None,
+                about: None,
             };
             assert!(block.always_open());
         }

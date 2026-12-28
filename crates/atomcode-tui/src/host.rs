@@ -9015,13 +9015,6 @@ impl Host {
         // about follows its kind, and every kind but reasoning defaults to
         // folded.
         let folded = pres.is_block_folded(id, kind);
-        // A tentative note can become a final answer at the same block id.
-        // Return to its default on close so the answer won't inherit a fold.
-        if kind == crate::content::ProcessNote::KIND && !folded {
-            pres.by_block.remove(&id);
-            pres.bump_fold(&[id]);
-            return;
-        }
         for &block in &run {
             pres.by_block.insert(block, !folded);
         }
@@ -18051,30 +18044,13 @@ mod tests {
     fn process_note_is_one_clickable_row_live_and_on_replay() {
         let _locale = crate::i18n::test_lock();
         let thought = "idea ".repeat(230) + "word";
-        let body = format!("continues **MARKER**\n\n{}", "detail ".repeat(170));
-        let h = host();
-        stream_process(&h, &thought, &body);
-        let folded = note_screen(&h);
-        assert_eq!(folded.matches("● 思考过程  ▸").count(), 1);
-        assert!(!folded.contains("MARKER"));
-        click_process_note(&h);
-        let expanded = note_screen(&h);
-        assert!(expanded.contains("● 思考过程  ▾"));
-        assert!(expanded.contains("MARKER") && !expanded.contains("**MARKER**"));
-        h.absorb(&SessionEvent::AssistantChunk {
-            turn: 1,
-            round: 1,
-            reasoning: false,
-            delta: "\n\nTAIL".into(),
-        });
-        assert!(note_screen(&h).contains("TAIL"));
-        let message = process_message(&thought, &format!(" {body}\n\nTAIL"));
-        h.absorb(&message);
-        assert!(note_screen(&h).contains("TAIL"));
-        click_process_note(&h);
+        let body = format!("continues **MARKER**\n\n{}\n\nTAIL", "detail ".repeat(170));
+        let live = host();
+        stream_process(&live, &thought, &body);
+        let message = process_message(&thought, &format!(" {body}"));
         let replay = host();
-        replay.absorb(&message);
-        for view in [&h, &replay] {
+        for view in [&live, &replay] {
+            view.absorb(&message);
             view.absorb(&SessionEvent::AssistantMessage {
                 turn: 1,
                 round: 2,
@@ -18084,82 +18060,79 @@ mod tests {
                 reasoning_blocks: Vec::new(),
                 meta: None,
             });
-            let rows = note_screen(view);
-            assert_eq!(rows.matches("● 思考过程  ▸").count(), 1);
-            assert!(!rows.contains("MARKER"));
+            let folded = note_screen(view);
+            assert_eq!(folded.matches("● 思考过程  ▸").count(), 1);
+            assert!(!folded.contains("MARKER"));
             assert!(
-                rows.contains("检查目录") && rows.contains("最终回答"),
-                "{rows}"
+                folded.contains("检查目录") && folded.contains("最终回答"),
+                "{folded}"
             );
             click_process_note(view);
-            assert!(note_screen(view).contains("TAIL"));
+            let open = note_screen(view);
+            assert!(open.contains("● 思考过程  ▾") && open.contains("TAIL"));
+            assert!(open.contains("MARKER") && !open.contains("**MARKER**"));
+            click_process_note(view);
+            assert_eq!(note_screen(view), folded);
         }
     }
 
+    /// What follows a long thought can be the answer as well as more of the thought. Only
+    /// the call after it tells, and until then a person has to see that something is being
+    /// written.
     #[test]
-    fn provisional_process_note_never_hides_a_final_or_interrupted_answer() {
-        let _locale = crate::i18n::test_lock();
-        let thought = "x".repeat(1200);
-        let body = format!("answer\n\n{}\n\nVISIBLE", "detail ".repeat(170));
-        for interrupted in [false, true] {
-            let h = host();
-            stream_process(&h, &thought, &body);
-            click_process_note(&h);
-            click_process_note(&h);
-            let text = format!(" {body}");
-            if interrupted {
-                h.absorb(&SessionEvent::PartialReply {
-                    turn: 1,
-                    round: 1,
-                    text,
-                    reasoning: thought.clone(),
-                });
-            } else {
-                let mut message = process_message(&thought, &text);
-                if let SessionEvent::AssistantMessage { tool_calls, .. } = &mut message {
-                    tool_calls.clear();
-                }
-                h.absorb(&message);
-            }
-            let rows = note_screen(&h);
-            assert!(
-                rows.contains("VISIBLE") && !rows.contains("思考过程"),
-                "{rows}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_new_paragraph_after_a_thought_folds_across_chunk_boundaries() {
+    fn an_answer_is_in_sight_while_it_is_written() {
         let _locale = crate::i18n::test_lock();
         let thought = "idea ".repeat(240) + "word";
         let body = "Next paragraph **DETAIL** ".repeat(60);
+        let seen = |h: &Host, when: &str| {
+            let rows = note_screen(h);
+            assert!(
+                rows.contains("DETAIL") && !rows.contains("思考过程"),
+                "{when}: {rows}"
+            );
+        };
         for prefix in ["\n\n", "\r\n\r\n", " ", "\n "] {
-            let h = host();
-            let chunk = |reasoning, delta: &str| {
-                h.absorb(&SessionEvent::AssistantChunk {
-                    turn: 1,
-                    round: 1,
-                    reasoning,
-                    delta: delta.into(),
-                });
+            let written = || {
+                let h = host();
+                let chunk = |reasoning, delta: &str| {
+                    h.absorb(&SessionEvent::AssistantChunk {
+                        turn: 1,
+                        round: 1,
+                        reasoning,
+                        delta: delta.into(),
+                    });
+                };
+                chunk(true, &thought);
+                for c in prefix.chars() {
+                    chunk(false, &c.to_string());
+                }
+                chunk(false, &body);
+                seen(&h, "while it is written");
+                h
             };
-            chunk(true, &thought);
-            for c in prefix.chars() {
-                chunk(false, &c.to_string());
+            let text = format!("{prefix}{body}");
+
+            let h = written();
+            let mut message = process_message(&thought, &text);
+            h.absorb(&message);
+            let rows = note_screen(&h);
+            assert!(rows.contains("思考过程") && !rows.contains("DETAIL"));
+
+            let h = written();
+            if let SessionEvent::AssistantMessage { tool_calls, .. } = &mut message {
+                tool_calls.clear();
             }
-            chunk(false, &body);
-            let msg = process_message(&thought, &format!("{prefix}{body}"));
-            let replay = host();
-            replay.absorb(&msg);
-            for view in [&h, &replay] {
-                let rows = note_screen(view);
-                assert!(rows.contains("思考过程") && !rows.contains("DETAIL"));
-                click_process_note(view);
-                assert!(note_screen(view).contains("DETAIL"));
-            }
-            h.absorb(&msg);
-            assert!(note_screen(&h).contains("DETAIL"));
+            h.absorb(&message);
+            seen(&h, "the final answer");
+
+            let h = written();
+            h.absorb(&SessionEvent::PartialReply {
+                turn: 1,
+                round: 1,
+                text,
+                reasoning: thought.clone(),
+            });
+            seen(&h, "what was said before a stop");
         }
     }
 
@@ -18169,7 +18142,7 @@ mod tests {
         let thought = "x".repeat(1200);
         let long = "detail ".repeat(170);
         for (reasoning, text) in [
-            (&thought[..], " checking now".into()),
+            (thought.as_str(), " checking now".into()),
             (&thought, format!("Checking now. {long}")),
             (&thought, format!("    code {long}")),
             (&thought, format!("\n\n    code {long}")),

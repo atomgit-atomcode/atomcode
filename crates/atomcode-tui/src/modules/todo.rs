@@ -112,16 +112,46 @@ impl Plan {
     /// in it, and its #2 is not the #2 this update meant.
     pub(crate) fn title_as_of(&self, call_id: &str, id: u64) -> Option<String> {
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
+        self.as_of(call_id)?
+            .1
+            .get(index)
+            .map(|item| item.content.clone())
+            .filter(|content| !content.trim().is_empty())
+    }
+
+    /// How far the call `call_id` leaves the list; `None` when that is empty, and for a
+    /// call that changed nothing, as there is no such task.
+    pub(crate) fn progress_as_of(&self, call_id: &str) -> Option<crate::content::About> {
+        let (call, list) = self.as_of(call_id)?;
+        let args: serde_json::Value = serde_json::from_str(&call.args).ok()?;
+        let updated = if args.get("action").and_then(|a| a.as_str()) == Some("update") {
+            let id = usize::try_from(args.get("id")?.as_u64()?).ok()?;
+            Some(list.get(id.checked_sub(1)?)?)
+        } else {
+            None
+        };
+        let (done, _, total) = todo_counts(&list);
+        let name = |item: &TodoItem| item.content.clone();
+        let doing = list.iter().find(|t| t.status == TodoStatus::InProgress);
+        let did = updated.filter(|t| t.status == TodoStatus::Completed);
+        (total > 0).then(|| crate::content::About::Todo {
+            done,
+            total,
+            doing: doing.map(name),
+            did: did.map(name),
+        })
+    }
+
+    /// The call, and the list as it leaves it.
+    fn as_of(&self, call_id: &str) -> Option<(&Call, Vec<TodoItem>)> {
         let upto = self.calls.iter().position(|c| c.id == call_id)?;
-        reduce_todos(
+        let list = reduce_todos(
             self.calls[..=upto]
                 .iter()
                 .filter(|c| !c.failed)
                 .map(|c| (c.name.as_str(), c.args.as_str())),
-        )
-        .get(index)
-        .map(|item| item.content.clone())
-        .filter(|content| !content.trim().is_empty())
+        );
+        Some((&self.calls[upto], list))
     }
 
     /// Forget the calls of `turn` and every turn after it — what an undo that
