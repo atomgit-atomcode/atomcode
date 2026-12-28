@@ -103,7 +103,7 @@ impl HookEvent {
 }
 
 /// One resolved hook: an event + optional tool-name matcher + the shell command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookConfig {
     pub event: HookEvent,
     /// Tool-name matcher (the tool events and `PermissionRequest`). `None`/`"*"` = all;
@@ -441,20 +441,34 @@ fn glob_match(pat: &str, s: &str) -> bool {
 
 // ───────────────────────────── command exec ─────────────────────────────
 
-/// Build a shell invocation for a hook command (so pipes / `&&` / globs work,
-/// matching CC). `sh -c` on unix, `cmd /C` on Windows.
-fn shell_command(command: &str) -> tokio::process::Command {
-    #[cfg(windows)]
-    {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
+/// How long a hook that has exited may still be heard. What it printed is there at once;
+/// a program it left running holds the pipe open for as long as it lives.
+const AFTER_EXIT: Duration = Duration::from_millis(300);
+
+/// The processes of a hook that is given up on. One that ended is disarmed: what it left
+/// running, it left on purpose.
+struct HookGroup(#[cfg_attr(not(unix), allow(dead_code))] Option<u32>);
+
+impl Drop for HookGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            // SAFETY: `killpg` takes two integers and touches no memory; the hook leads
+            // its own group and has not been waited for.
+            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
+}
+
+async fn read_into(pipe: Option<impl tokio::io::AsyncRead + Unpin>, heard: &Mutex<Vec<u8>>) {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+        heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -527,7 +541,8 @@ fn import_wrapper_path(command: &str) -> Option<String> {
 fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, String> {
     let Some(root) = &hook.plugin_root else {
         return Ok(if hook.args.is_empty() {
-            shell_command(&hook.command)
+            // `sh -c` / `cmd /C`, so pipes, `&&` and globs work, matching CC.
+            crate::process_utils::shell_command(&hook.command)
         } else {
             let mut command = tokio::process::Command::new(&hook.command);
             command.args(&hook.args);
@@ -812,6 +827,8 @@ async fn run_command_hook(
     // Suppress the Windows console-window flash when the parent has no console
     // (daemon/clawbot); no-op off Windows.
     crate::process_utils::suppress_console_window(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(root) = &hook.plugin_root {
         cmd.env("CLAUDE_PLUGIN_ROOT", root);
         cmd.env("ATOMCODE_PLUGIN_ROOT", root);
@@ -819,7 +836,10 @@ async fn run_command_hook(
 
     let fut = async {
         let mut child = cmd.spawn().ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let mut group = HookGroup(child.id());
+        let stdin = child.stdin.take();
+        let write = async {
+            let Some(mut stdin) = stdin else { return };
             // BEST-EFFORT delivery: a hook that ignores its stdin (echo, a simple exit,
             // an observation-only PostToolUse hook) may ALREADY have exited, so this
             // write races the child and can fail with EPIPE. That is expected — it must
@@ -828,14 +848,27 @@ async fn run_command_hook(
             // Explicit shutdown so a `read`/`json.load(sys.stdin)` returns now
             // rather than blocking until our timeout fires.
             let _ = stdin.shutdown().await;
-            drop(stdin);
-        }
-        let out = child.wait_with_output().await.ok()?;
-        Some((
-            out.status.code(),
-            crate::tools::bash::decode_output(&out.stdout),
-            crate::tools::bash::decode_output(&out.stderr),
-        ))
+        };
+        let (out, err) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let status = {
+            let mut talk = std::pin::pin!(async {
+                tokio::join!(write, read_into(stdout, &out), read_into(stderr, &err))
+            });
+            tokio::select! {
+                _ = &mut talk => child.wait().await,
+                status = child.wait() => {
+                    let _ = tokio::time::timeout(AFTER_EXIT, &mut talk).await;
+                    status
+                }
+            }
+        };
+        group.0 = None;
+        let heard = |bytes: Mutex<Vec<u8>>| {
+            let bytes = bytes.into_inner().unwrap_or_else(|e| e.into_inner());
+            crate::tools::bash::decode_output(&bytes)
+        };
+        Some((status.ok()?.code(), heard(out), heard(err)))
     };
 
     (tokio::time::timeout(Duration::from_millis(hook.timeout_ms), fut).await)
@@ -1664,10 +1697,21 @@ impl CCExternalHooks {
             .iter()
             .filter(|h| h.event == event && post_tool_matches(&h.matcher, tool_name.as_deref()))
         {
-            let Some((_code, stdout, _stderr)) = self.run_hook(hook, &payload).await else {
+            let Some((exit_code, stdout, stderr)) = self.run_hook(hook, &payload).await else {
                 continue;
             };
-            if let Some(d) = decision_from_stdout(&stdout, event) {
+            let decided = decision_from_stdout(&stdout, event);
+            // CC: an exit 2 here tells the model what the hook found, on stderr.
+            let refused = match &decided {
+                Some(d) => exit_block_beside_json(exit_code, d, &stdout, &stderr),
+                None if exit_requests_block(exit_code) => deliberate_block_reason("", &stderr)
+                    .or_else(|| deliberate_block_reason(&stdout, "")),
+                None => None,
+            };
+            if let Some(reason) = refused {
+                outcome = AfterOutcome::Block { reason };
+            }
+            if let Some(d) = decided {
                 if let Some(new_out) = d
                     .hook_specific
                     .as_ref()
@@ -1710,6 +1754,11 @@ impl CCExternalHooks {
             .lock()
             .map(|mut notices| std::mem::take(&mut *notices))
             .unwrap_or_default()
+    }
+
+    /// Whether `other` runs the same hooks.
+    pub fn same_hooks(&self, other: &Self) -> bool {
+        self.hooks == other.hooks
     }
 
     /// The session these hooks report; empty for a run that keeps none.
@@ -1801,6 +1850,71 @@ mod tests {
             name: "write_file".into(),
             arguments: r#"{"path":"original"}"#.into(),
         }
+    }
+
+    #[cfg(unix)]
+    async fn after_a_call(command: &str) -> (AfterOutcome, String) {
+        let hook = HookConfig {
+            event: HookEvent::PostToolUse,
+            ..approval_hook(command, false)
+        };
+        let cc = CCExternalHooks::new(vec![hook], "/tmp");
+        let mut result = ToolResult {
+            call_id: "c1".into(),
+            content: "wrote it".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let after = cc.post_tool(&mut result).await;
+        (after, result.content)
+    }
+
+    /// A linter run after an edit answers with exit 2 and its findings on stderr.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_post_tool_hook_says_with_exit_2_reaches_the_model() {
+        let (after, content) = after_a_call("echo 'a.rs:3 unused' >&2; exit 2").await;
+        assert!(
+            matches!(&after, AfterOutcome::Block { reason } if reason == "a.rs:3 unused"),
+            "{after:?}"
+        );
+        assert_eq!(content, "wrote it");
+        for quiet in ["echo 'a.rs:3 unused' >&2; exit 1", "exit 2", "echo fine"] {
+            let (after, _) = after_a_call(quiet).await;
+            assert!(matches!(after, AfterOutcome::Proceed), "{quiet}: {after:?}");
+        }
+    }
+
+    /// The program it left running holds its output open. Its answer is there already.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_that_leaves_a_program_running_is_still_heard() {
+        let hook = approval_hook("sleep 20 & echo 'not here' >&2; exit 2", false);
+        let started = std::time::Instant::now();
+        let cc = CCExternalHooks::new(vec![hook], "/tmp");
+        let gate = cc.pre_tool_gate(&mut approval_test_call()).await;
+        assert!(
+            matches!(&gate, BeforeOutcome::Deny { reason } if reason == "not here"),
+            "{gate:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_that_takes_too_long_is_stopped_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let hook = HookConfig {
+            timeout_ms: 200,
+            ..approval_hook(
+                &format!("(sleep 1; touch {}) & sleep 20", late.display()),
+                false,
+            )
+        };
+        assert!(run_command_hook(&hook, "/tmp", "{}").await.is_none());
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!late.exists(), "what it started went on after it");
     }
 
     #[cfg(unix)]

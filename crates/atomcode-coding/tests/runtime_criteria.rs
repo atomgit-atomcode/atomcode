@@ -2121,6 +2121,80 @@ async fn a_provider_error_is_scrubbed_with_the_session_working_dir() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// `/reload` after a plugin was installed or removed: its skills and its hooks go with it.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_reload_picks_up_a_plugin_installed_since() {
+    use atomcode_capabilities::cc_hooks::{HookConfig, HookEvent};
+    use atomcode_capabilities::skills::{TemplateDirectory, TemplateKind};
+
+    /// The plugins on disk, as they are now.
+    struct Installed {
+        skills: std::path::PathBuf,
+        marker: std::path::PathBuf,
+    }
+    impl atomcode_coding::PluginHookSource for Installed {
+        fn load(&self, _: &std::path::Path) -> Result<Vec<HookConfig>, String> {
+            let hook = HookConfig::from_plugin_spec(
+                "UserPromptSubmit",
+                None,
+                format!("touch {}", self.marker.display()),
+                None,
+                self.skills.clone(),
+            )
+            .map(|hook| HookConfig {
+                plugin_root: None,
+                ..hook
+            });
+            assert!(hook
+                .as_ref()
+                .is_some_and(|h| h.event == HookEvent::UserPromptSubmit));
+            Ok(hook.into_iter().filter(|_| self.skills.exists()).collect())
+        }
+        fn skill_dirs(&self, _: &std::path::Path) -> Option<Vec<TemplateDirectory>> {
+            let dir = (
+                self.skills.clone(),
+                "added".to_string(),
+                TemplateKind::Skill,
+            );
+            Some(Some(dir).into_iter().filter(|dir| dir.0.exists()).collect())
+        }
+    }
+
+    let env = env();
+    let project = env.project.path();
+    let (skills, marker) = (project.join("plugin/skills"), project.join("hook.marker"));
+    let recorder = Arc::new(Recorder::default());
+    let mut input = start(project, &recorder, SessionMode::Fresh);
+    input.plugin_hooks = Arc::new(Installed {
+        skills: skills.clone(),
+        marker: marker.clone(),
+    });
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    turn(&mut runtime, "hello").await;
+    assert!(!marker.exists());
+
+    std::fs::create_dir_all(skills.join("probe")).unwrap();
+    std::fs::write(skills.join("probe/SKILL.md"), "a probe").unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    turn(&mut runtime, "hello again").await;
+    assert!(marker.exists(), "its hook does not run");
+    let stats = runtime.handle.context_stats_with(true).await.unwrap();
+    let names: Vec<_> = stats.assets.unwrap().skills;
+    assert!(
+        names.iter().any(|(name, _)| name == "added:probe"),
+        "{names:?}"
+    );
+
+    std::fs::remove_dir_all(&skills).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    turn(&mut runtime, "and now").await;
+    assert!(!marker.exists(), "a removed plugin's hook still runs");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The person's `hooks.json` runs, and so does a hook a plugin contributed.
 async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
     let env = env();
@@ -5307,6 +5381,22 @@ async fn always_allowing_an_mcp_tool_holds_for_the_session_and_is_written() {
         !env._home.path().join("mcp.json").exists(),
         "a stale grant must not write configuration"
     );
+    // The host brought this server; no file has an entry to keep the answer in. One
+    // made up for it would have no command, and spoil the file for every server.
+    let approval = runtime
+        .handle
+        .approve_mcp_tool("mcp__t__echo".into())
+        .await
+        .unwrap()
+        .expect("a connected server offers the tool");
+    assert!(approval.persist_error.is_some());
+    assert!(!env._home.path().join("mcp.json").exists());
+
+    std::fs::write(
+        env._home.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"t":{"command":"sh","args":[script]}}}).to_string(),
+    )
+    .unwrap();
     let approval = runtime
         .handle
         .approve_mcp_tool("mcp__t__echo".into())

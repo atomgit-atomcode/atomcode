@@ -24,6 +24,8 @@ struct DenyRules(Arc<RwLock<Option<Deny>>>);
 pub struct SkillAuthority {
     granted: bool,
     deny: DenyRules,
+    /// The project its commands run in; `None` is wherever this process runs.
+    project: Option<PathBuf>,
 }
 
 impl SkillAuthority {
@@ -31,8 +33,12 @@ impl SkillAuthority {
     pub fn granted() -> Self {
         Self {
             granted: true,
-            deny: DenyRules::default(),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn project(&self) -> Option<&Path> {
+        self.project.as_deref().filter(|dir| dir.is_dir())
     }
 
     pub fn is_granted(&self) -> bool {
@@ -163,6 +169,10 @@ impl SkillTrust {
         SkillAuthority {
             granted,
             deny: self.deny.clone(),
+            project: match &self.scope {
+                Scope::Project { given, .. } => Some(given.clone()),
+                Scope::Unknown | Scope::Named => None,
+            },
         }
     }
 }

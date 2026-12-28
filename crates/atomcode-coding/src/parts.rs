@@ -1642,7 +1642,7 @@ pub(crate) async fn prepare_with_plugin_hook_source_reusing_lease(
     stage_fresh: bool,
 ) -> io::Result<CodingParts> {
     let started = std::time::Instant::now();
-    let loaded = source.load();
+    let loaded = source.load(&cfg.working_dir);
     crate::runtime::record_startup_phase("plugin_hooks", started.elapsed(), Some(loaded.is_ok()));
     let hooks = loaded.map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
     prepare_with_plugin_hooks_reusing_lease(cfg, opts, hooks, reuse_lease, stage_fresh).await

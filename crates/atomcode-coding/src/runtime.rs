@@ -10278,6 +10278,14 @@ fn spawn_runtime_owner_with_optional_agent(
                             ReprepareTarget::ReloadConfig(_) => Some(Some(runtime.config.clone())),
                             _ => None,
                         };
+                        if matches!(&target, ReprepareTarget::Reload { .. }) {
+                            let project = runtime.config.working_dir.clone();
+                            adopt_plugin_skills(
+                                runtime.plugin_hooks.as_ref(),
+                                &project,
+                                &mut runtime.prepare,
+                            );
+                        }
                         // A reload with nothing to reconnect is a re-read, not
                         // a rebuild (`docs/adr/0022` §2): the skills on disk go
                         // into the registry the live tree already serves, and
@@ -10295,6 +10303,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             && !compactions.is_active()
                             && live_root_agent(&runtime).is_some()
                             && runtime.parts.mcp_statuses().await.is_empty()
+                            && hooks_unchanged(&runtime)
                             // An empty old registry does not mean there is
                             // nothing to prepare: Enable may just have made a
                             // previously disabled config eligible for connection.
@@ -10350,12 +10359,19 @@ fn spawn_runtime_owner_with_optional_agent(
                         // A same-directory ChangeDirectory resolves to no input: the current
                         // runtime remains authoritative, with no candidate session, generation
                         // advance, or reconfiguration events.
-                        let Some((input, prepared_lease, reprepare_cancel)) = resolved else {
+                        let Some((mut input, prepared_lease, reprepare_cancel)) = resolved else {
                             let unchanged = session_changed(generation, &runtime);
                             resources = Some(runtime);
                             let _ = done.send(Ok(unchanged));
                             continue;
                         };
+                        // With the hooks, which every build reads again: a plugin
+                        // installed, removed or trusted since, and another project's.
+                        adopt_plugin_skills(
+                            runtime.plugin_hooks.as_ref(),
+                            &input.config.working_dir,
+                            &mut input.prepare,
+                        );
                         let mut fork_cleanup = UncommittedFork(if forking {
                             runtime.parts.session.as_ref().zip(prepared_lease.as_ref()).map(|(source, lease)| (source.manager.clone(), lease.clone()))
                         } else { None });
@@ -14855,6 +14871,37 @@ fn runtime_asset_sources(runtime: &RuntimeResources) -> RuntimeAssetSources {
         sources.skill_diagnostics = registry.diagnostics();
     }
     sources
+}
+
+/// The skill directories of the plugins installed now. A run without tools has none.
+fn adopt_plugin_skills(
+    plugins: &dyn PluginHookSource,
+    project: &std::path::Path,
+    prepare: &mut PrepareOptions,
+) {
+    if prepare.tools {
+        if let Some(dirs) = plugins.skill_dirs(project) {
+            prepare.plugin_skill_dirs = dirs;
+        }
+    }
+}
+
+/// Whether the hooks on disk — the person's, the project's, the plugins' they trust —
+/// are the ones this tree was mounted with.
+fn hooks_unchanged(runtime: &RuntimeResources) -> bool {
+    let config = &runtime.config;
+    let Ok(plugins) = runtime.plugin_hooks.load(&config.working_dir) else {
+        return false;
+    };
+    let now = atomcode_capabilities::cc_hooks::CCExternalHooks::load_with_extra(
+        &config.working_dir,
+        config.dirs.user(),
+        plugins,
+    );
+    match &runtime.parts.cc_external_hooks {
+        Some(mounted) => !config.require_approval_hook && mounted.same_hooks(&now),
+        None => now.is_empty(),
+    }
 }
 
 /// Read the skills on disk again, into the registry the live tree is already

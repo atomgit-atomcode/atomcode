@@ -3577,10 +3577,15 @@ pub(crate) fn mount_cc_hooks(
     let _ = ctx.on_emit::<atomcode_harness::events::TurnEnd>(
         move |outcome: &atomcode_harness::seams::TurnOutcome| {
             use atomcode_harness::seams::StopReason as Harness;
+            // The end of the conversation's turn. A delegated agent's is a step of it,
+            // and a person told "done" for each one is told so too early.
+            if atomcode_harness::agent::current_member_name(&ended.ctx).is_some() {
+                return;
+            }
             // CC observes Stop versus StopFailure. Preserve provider and task
             // failures instead of reducing them to a successful completion.
             let reason = match outcome.stop {
-                Harness::ProviderError | Harness::InternalError => outcome.stop,
+                Harness::ProviderError | Harness::InternalError | Harness::Timeout => outcome.stop,
                 _ => atomcode_kernel::event::StopReason::Stopped,
             };
             let hooks = ended.clone();

@@ -1037,7 +1037,11 @@ pub fn uninstall(
             if entry.plugin_dir.starts_with("installed/") {
                 let install_root_rel = format!("installed/{}/{}", entry.marketplace, entry.plugin);
                 let abs = project_root.join(&install_root_rel);
-                if abs.exists() {
+                // The names came with the repository, and this deletes a directory.
+                let plain = std::path::Path::new(&install_root_rel)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+                if plain && abs.exists() {
                     std::fs::remove_dir_all(&abs).ok();
                 }
             }

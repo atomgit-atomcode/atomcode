@@ -315,7 +315,7 @@ fn expand_shell_injections(
         result.push_str(&substitute(&template[end..range.start]));
         let command = substitute(command);
         if authority.may_run(&command) {
-            result.push_str(&run_shell_command(&command));
+            result.push_str(&run_shell_command(&command, authority.project()));
         } else {
             result.push_str("!`");
             result.push_str(&command);
@@ -327,15 +327,57 @@ fn expand_shell_injections(
     result
 }
 
-fn run_shell_command(cmd: &str) -> String {
+/// How long one `` !`command` `` may hold up the message it is part of.
+const SNIPPET_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_shell_command(cmd: &str, project: Option<&Path>) -> String {
+    run_shell_command_within(cmd, project, SNIPPET_LIMIT)
+}
+
+fn run_shell_command_within(
+    cmd: &str,
+    project: Option<&Path>,
+    limit: std::time::Duration,
+) -> String {
     let mut command = Command::new("sh");
     command.arg("-c").arg(cmd);
+    if let Some(project) = project {
+        command.current_dir(project);
+    }
     #[cfg(unix)]
     crate::process_utils::apply_utf8_locale_env_sync(&mut command);
     // No console-window flash when run from a console-less daemon (mirrors core's
     // skill runner); no-op off Windows.
     crate::process_utils::suppress_console_window_sync(&mut command);
-    match command.output() {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return format!("[error: {e}]"),
+    };
+    #[cfg(unix)]
+    let group = child.id();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    let output = match finished.recv_timeout(limit) {
+        Ok(output) => output,
+        Err(_) => {
+            // SAFETY: `killpg` takes two integers and touches no memory; the command
+            // leads its own group and the thread above has not finished waiting for it.
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(group as i32, libc::SIGKILL)
+            };
+            return format!("[stopped: still running after {} s]", limit.as_secs());
+        }
+    };
+    match output {
         Ok(out) => {
             let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
             if !out.status.success() {
@@ -1108,6 +1150,25 @@ mod tests {
             content_hash: String::new(),
             authority: SkillAuthority::granted(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snippet_runs_in_the_project_and_not_forever() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("VERSION"), "7").unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        assert_eq!(
+            run_shell_command_within("cat VERSION", Some(project.path()), limit),
+            "7"
+        );
+        // Nothing is typed into it: it reads to the end and goes on.
+        assert_eq!(run_shell_command_within("cat; echo on", None, limit), "on");
+        let started = std::time::Instant::now();
+        let stopped =
+            run_shell_command_within("sleep 30", None, std::time::Duration::from_millis(100));
+        assert!(stopped.starts_with("[stopped"), "{stopped}");
+        assert!(started.elapsed() < limit);
     }
 
     #[test]
