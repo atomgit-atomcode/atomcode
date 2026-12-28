@@ -26,7 +26,7 @@
 //! same pool, same TLS policy, same retry semantics; only the body bytes and
 //! the SSE decoder differ.
 
-use super::openai_compat::{open_stream, OpenAiCompatConfig};
+use super::openai_compat::{open_stream, OpenAiCompatConfig, OpenBody};
 use super::reasoning::REASONING_PLACEHOLDER;
 use super::retry;
 use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
@@ -962,8 +962,7 @@ impl LlmProvider for ResponsesProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        // Same effort-rejection memoization as the chat/completions adapter: a
-        // gateway that 400s `reasoning` once is not retried with it every turn.
+        // Only a rejection of the parameter itself disables it across turns.
         let effort_known_unsupported = self
             .effort_unsupported
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -987,10 +986,19 @@ impl LlmProvider for ResponsesProvider {
         let first_token = self.cfg.first_token_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
-        let resp = match open_stream(
+        let open_body =
+            if !options.prefer_no_thinking && body.pointer("/reasoning/effort").is_some() {
+                OpenBody::ResponsesWithEffort {
+                    bytes: &body_bytes,
+                    effort_unsupported: &self.effort_unsupported,
+                }
+            } else {
+                OpenBody::Fixed(&body_bytes)
+            };
+        let resp = open_stream(
             &client,
             &url,
-            &body_bytes,
+            open_body,
             &signer,
             &api_key,
             &session_id,
@@ -999,23 +1007,7 @@ impl LlmProvider for ResponsesProvider {
             request_recovery.as_ref(),
             open_timeout,
         )
-        .await
-        {
-            Ok(r) => r,
-            // Mirror the chat adapter: a 400 naming `reasoning` is memoized and
-            // the field stripped for the rest of the session.
-            // A request-local downgrade must never disable effort for subsequent turns.
-            Err(e)
-                if !options.prefer_no_thinking
-                    && !effort_known_unsupported
-                    && is_reasoning_rejection(&e) =>
-            {
-                self.effort_unsupported
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                return Err(effort_unsupported_error());
-            }
-            Err(e) => return Err(e),
-        };
+        .await?;
 
         let s = async_stream::stream! {
             let max_stream_attempts: u32 = if caller_recovers { 1 } else { 3 };
@@ -1077,7 +1069,7 @@ impl LlmProvider for ResponsesProvider {
                                     }
                                 }
                                 if let Ok(fresh) =
-                                    open_stream(&client, &url, &body_bytes, &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).await
+                                    open_stream(&client, &url, OpenBody::Fixed(&body_bytes), &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).await
                                 {
                                     stream_attempt += 1;
                                     resp = fresh;
@@ -1141,24 +1133,6 @@ impl LlmProvider for ResponsesProvider {
             s.map(move |event| super::redact_header_error(event, &headers))
                 .boxed(),
         )
-    }
-}
-
-/// True when an OPEN failure is a 400 complaining about the Responses `reasoning`
-/// object. Matched narrowly (400 + the field name) so an unrelated 400 is never
-/// misrouted into the strip path.
-fn is_reasoning_rejection(e: &ProviderError) -> bool {
-    e.http_status == Some(400) && e.message.to_ascii_lowercase().contains("reasoning")
-}
-
-fn effort_unsupported_error() -> ProviderError {
-    ProviderError {
-        retryable: false,
-        message: "当前模型/网关不支持「强度」(reasoning) 设置，已为本会话自动禁用——请重新发送。\
-                  (Provider rejected reasoning effort; auto-disabled for this session — resend to continue.)"
-            .to_string(),
-        http_status: Some(400),
-        ..Default::default()
     }
 }
 
@@ -2099,18 +2073,30 @@ mod tests {
 
     #[test]
     fn effort_rejection_detection_is_narrow() {
-        let e = ProviderError {
-            message: "reasoning.effort invalid".into(),
-            http_status: Some(400),
-            ..Default::default()
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let open = OpenBody::ResponsesWithEffort {
+            bytes: b"{}",
+            effort_unsupported: &flag,
         };
-        assert!(is_reasoning_rejection(&e));
-        let other = ProviderError {
-            message: "invalid request".into(),
-            http_status: Some(400),
-            ..Default::default()
-        };
-        assert!(!is_reasoning_rejection(&other));
+        for (error, expected) in [
+            (
+                json!({"message":"reasoning.effort invalid","code":"unsupported_value","param":"reasoning.effort"}),
+                false,
+            ),
+            (
+                json!({"message":"A reasoning item is missing","code":"invalid_request_error","param":"input"}),
+                false,
+            ),
+            (
+                json!({"code":"unsupported_parameter","param":"reasoning.effort"}),
+                true,
+            ),
+        ] {
+            let mut message = String::new();
+            open.handle_bad_request(Some(&json!({"error":error})), &mut message);
+            assert_eq!(flag.load(std::sync::atomic::Ordering::Relaxed), expected);
+            assert_eq!(message.contains("已自动禁用"), expected);
+        }
     }
 
     #[test]

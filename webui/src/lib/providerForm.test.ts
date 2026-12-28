@@ -246,6 +246,14 @@ test('a discovery pick adds new rows with what the endpoint reported, never twic
   assert.equal(rows[2].displayName, '', 'a name equal to the id adds nothing');
 });
 
+test('a manual output limit overrides discovery and stays in the daemon format', () => {
+  const [picked] = adoptPicked([], [{ id: 'gpt-6.3-astra', max_tokens: 128000 }]);
+  assert.equal(picked.maxTokens, '128K');
+  const edited = updateModelDraft(picked, { maxTokens: '32K' });
+  assert.deepEqual(modelBody(edited), { model: 'gpt-6.3-astra', max_tokens: 32000 });
+  assert.deepEqual(modelBody(updateModelDraft(edited, { maxTokens: '' })), { model: 'gpt-6.3-astra' });
+});
+
 test('discovery carries declared vision, reasoning and capacities into the saved model', () => {
   const [row] = adoptPicked([emptyModelDraft()], [{
     id: 'flash', name: 'Flash', context_window: 1048576, max_tokens: 393216,

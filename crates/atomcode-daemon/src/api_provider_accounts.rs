@@ -1133,6 +1133,42 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# kept by hand"), "{text}");
 
+        // The WebUI keeps a single output budget even when OpenAI uses a
+        // different wire field. Supply all metadata to avoid a catalog lookup.
+        let created = http
+            .post(format!("{base}/provider-accounts"))
+            .json(&serde_json::json!({
+                "provider": "openai", "api_key": "fixture-key",
+                "models": [{
+                    "model": "gpt-6.3-astra", "context_window": 1050000, "max_tokens": 128000,
+                    "supports_vision": true, "reasoning_effort_levels": ["high"]
+                }]
+            }));
+        let url = format!("{base}/model-profiles/openai%2Fgpt-6.3-astra");
+        let edited = http
+            .patch(&url)
+            .json(&serde_json::json!({"max_tokens": 32000}));
+        let cleared = http
+            .patch(&url)
+            .json(&serde_json::json!({"clear_max_tokens": true}));
+        for (request, status, expected) in [
+            (created, StatusCode::CREATED, Some(128_000)),
+            (edited, StatusCode::OK, Some(32_000)),
+            (cleared, StatusCode::OK, None),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value = response.json().await.unwrap();
+            let model = &body["config"]["providers"][0];
+            assert_eq!(model["name"], "openai/gpt-6.3-astra");
+            assert_eq!(model["max_tokens"], serde_json::json!(expected));
+            assert!(model.get("max_completion_tokens").is_none());
+            let saved = config()
+                .resolve_model(Some("openai/gpt-6.3-astra"))
+                .unwrap();
+            assert_eq!(saved.max_tokens, expected);
+        }
+
         // The vendor identity names the account, while its selected protocol
         // and explicit plan endpoint survive the actual write/reload boundary.
         for (vendor, endpoint) in [
