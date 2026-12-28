@@ -1308,6 +1308,53 @@ impl Content for ModelSaid {
     }
 }
 
+/// An ambiguous continuation on the visible channel. Keep its original Markdown
+/// accessible independently of the switch for actual reasoning.
+#[derive(Debug)]
+pub(crate) struct ProcessNote(pub ModelSaid);
+
+impl ProcessNote {
+    pub(crate) const KIND: &'static str = "process_note";
+
+    fn lid(&self, ctx: &RenderCtx, hint: PMsg) -> Line {
+        let label = format!("{} {}", ctx.caps.g(Glyph::Gutter), t(Msg::ProcessNote));
+        let mut line = Line::styled(label, lid_ink()).truncate(ctx.width as usize);
+        let hint = format!("  {}", pt(hint));
+        if line.width() + width::str_width(&hint) <= ctx.width as usize {
+            line.push(Span::styled(hint, lid_ink()));
+        }
+        line
+    }
+}
+
+impl Content for ProcessNote {
+    fn kind(&self) -> &'static str {
+        Self::KIND
+    }
+
+    fn content_hash(&self) -> ContentHash {
+        self.0.content_hash()
+    }
+
+    fn append(&mut self, delta: &str) -> bool {
+        self.0.append(delta)
+    }
+
+    fn reading_text(&self, ctx: &RenderCtx) -> String {
+        self.0.reading_text(ctx)
+    }
+
+    fn summary(&self, ctx: &RenderCtx) -> Line {
+        self.lid(ctx, PMsg::LidExpandHint)
+    }
+
+    fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let mut rows = vec![self.lid(ctx, PMsg::LidCollapseHint)];
+        rows.extend(self.0.lines(ctx));
+        rows
+    }
+}
+
 /// The model's reasoning channel. Folded by default — a presentation choice,
 /// not missing content: expanding is always available and does not change the
 /// hash.

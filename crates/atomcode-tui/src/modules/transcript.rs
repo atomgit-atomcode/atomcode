@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use atomcode_harness::seams::Question;
 use atomcode_harness::session::{InjectionOrigin, SessionEvent};
 
-use crate::block::{BlockId, Coord, StreamWriter};
+use crate::block::{BlockId, Content, Coord, StreamWriter};
 use crate::content::{
     polled_job, ChoiceBlock, CommandSaid, InjectedBlock, ModelSaid, ModelThought, NoticeBlock,
-    Outcome, SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
+    Outcome, ProcessNote, SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
 };
 use crate::module::Producer;
 mod sources;
@@ -24,10 +24,56 @@ use sources::Sources;
 
 pub const ID: &str = "transcript";
 
+// A presentation threshold in characters, independent of UTF-8 byte length.
+fn long_passage(text: &str) -> bool {
+    const MIN_CHARS: usize = 1024;
+    text.chars().nth(MIN_CHARS - 1).is_some()
+}
+
+// Some streams switch channels between words in the same sentence. This is
+// only a hint for presentation: no provider text or reasoning is reclassified.
+// Require a substantial preceding thought and a word boundary, not a language,
+// a model name or a list of phrases. A lone space may be its own delta.
+fn possible_continuation(thought: &str, text: &str) -> bool {
+    text.strip_prefix(' ')
+        .is_some_and(|rest| rest.starts_with(char::is_alphanumeric))
+        && thought.ends_with(char::is_alphanumeric)
+        && long_passage(thought)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prose {
+    Thought,
+    Answer,
+    Note,
+}
+
+impl Prose {
+    fn content(self, text: String) -> Arc<dyn Content> {
+        match self {
+            Self::Thought => Arc::new(ModelThought(text)),
+            Self::Answer => Arc::new(ModelSaid(text)),
+            Self::Note => Arc::new(ProcessNote(ModelSaid(text))),
+        }
+    }
+}
+
 struct Streaming {
     id: BlockId,
     at: Coord,
     text: String,
+    prose: Prose,
+}
+
+impl Streaming {
+    // Without a completed tool round there is no evidence this was an
+    // intermediate message. Restore the full answer even on interruption.
+    fn finish(self, out: &mut StreamWriter<'_>) {
+        if self.prose == Prose::Note {
+            out.amend(self.id, Arc::new(ModelSaid(self.text)));
+        }
+        out.settle(self.id);
+    }
 }
 
 #[derive(Default)]
@@ -127,6 +173,21 @@ impl Open {
             self.jobs.remove(&job);
         }
         true
+    }
+
+    fn finish_text(&mut self, at: Coord, text: &str, prose: Prose, out: &mut StreamWriter<'_>) {
+        if let Some(previous) = self.text.take_if(|s| s.at != at) {
+            previous.finish(out);
+        }
+        if let Some(live) = self.text.take() {
+            // The harness can also cut a repeated tail after streaming it.
+            if live.prose != prose || live.text != text {
+                out.amend(live.id, prose.content(text.to_owned()));
+            }
+            out.settle(live.id);
+        } else if !text.is_empty() {
+            out.emit(at, prose.content(text.to_owned()));
+        }
     }
 
     fn note_reply(&mut self, text: &str) {
@@ -610,43 +671,49 @@ impl Producer for Transcript {
                 ..
             } => {
                 let at = Coord::new(*turn, *round);
-                let slot = if *reasoning {
-                    &mut open.thought
+                if delta.is_empty() {
+                    return;
+                }
+                let open = &mut *open;
+                let (slot, thought) = if *reasoning {
+                    (&mut open.thought, None)
                 } else {
-                    &mut open.text
+                    (&mut open.text, open.thought.as_ref().filter(|t| t.at == at))
+                };
+                let channel = |text: &str| {
+                    if *reasoning {
+                        Prose::Thought
+                    } else if thought.is_some_and(|t| possible_continuation(&t.text, text)) {
+                        Prose::Note
+                    } else {
+                        Prose::Answer
+                    }
                 };
                 if let Some(previous) = slot.take_if(|s| s.at != at) {
-                    out.settle(previous.id);
+                    previous.finish(out);
                 }
-                match slot {
-                    Some(live) => {
-                        live.text.push_str(delta);
-                        // Append in place while the block still owns its
-                        // content. A rebuild is the fallback: a frame (or any
-                        // other holder) may have taken a handle since the last
-                        // fold, and then only a new Arc can change it.
-                        if !out.append(live.id, delta) {
-                            let content: Arc<dyn crate::block::Content> = if *reasoning {
-                                Arc::new(ModelThought(live.text.clone()))
-                            } else {
-                                Arc::new(ModelSaid(live.text.clone()))
-                            };
-                            out.amend(live.id, content);
-                        }
+                if let Some(live) = slot {
+                    let space_only = live.text == " ";
+                    live.text.push_str(delta);
+                    let prose = if space_only {
+                        channel(&live.text)
+                    } else {
+                        live.prose
+                    };
+                    // Append in place unless the kind changed or another holder
+                    // still has the Arc.
+                    if prose != live.prose || !out.append(live.id, delta) {
+                        live.prose = prose;
+                        out.amend(live.id, live.prose.content(live.text.clone()));
                     }
-                    None => {
-                        let acc = delta.clone();
-                        let content: Arc<dyn crate::block::Content> = if *reasoning {
-                            Arc::new(ModelThought(acc.clone()))
-                        } else {
-                            Arc::new(ModelSaid(acc.clone()))
-                        };
-                        *slot = Some(Streaming {
-                            id: out.open(at, content),
-                            at,
-                            text: acc,
-                        });
-                    }
+                } else {
+                    let prose = channel(delta);
+                    *slot = Some(Streaming {
+                        id: out.open(at, prose.content(delta.clone())),
+                        at,
+                        text: delta.clone(),
+                        prose,
+                    });
                 }
             }
 
@@ -678,24 +745,17 @@ impl Producer for Transcript {
                     }
                     None => {}
                 }
-                if let Some(previous) = open.text.take_if(|s| s.at != at) {
-                    out.settle(previous.id);
-                }
-                match open.text.take() {
-                    Some(live) => {
-                        // The harness can cut a repeated tail after streaming it.
-                        if live.text != *text {
-                            out.amend(live.id, Arc::new(ModelSaid(text.clone())));
-                        }
-                        out.settle(live.id);
-                    }
-                    // No chunks arrived (a non-streaming provider, or a
-                    // recovered partial): the finished text is still a fact.
-                    None if !text.is_empty() => {
-                        out.emit(at, Arc::new(ModelSaid(text.clone())));
-                    }
-                    None => {}
-                }
+                // The completed message decides both live and replay. Keep
+                // short progress reports and every final reply in plain sight.
+                let prose = if !tool_calls.is_empty()
+                    && possible_continuation(reasoning, text)
+                    && long_passage(text)
+                {
+                    Prose::Note
+                } else {
+                    Prose::Answer
+                };
+                open.finish_text(at, text, prose, out);
                 for call in tool_calls {
                     let mut block = ToolCallBlock::pending(&call.id, &call.name, &call.arguments);
                     if let Some(dir) = out.dir() {
@@ -729,15 +789,7 @@ impl Producer for Transcript {
                     }
                     None => {}
                 }
-                match open.text.take() {
-                    Some(live) => {
-                        out.settle(live.id);
-                    }
-                    None if !text.is_empty() => {
-                        out.emit(at, Arc::new(ModelSaid(text.clone())));
-                    }
-                    None => {}
-                }
+                open.finish_text(at, text, Prose::Answer, out);
             }
 
             SessionEvent::ToolExecutionFinished {
@@ -1088,7 +1140,7 @@ impl Producer for Transcript {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
                 if let Some(live) = open.text.take() {
-                    out.settle(live.id);
+                    live.finish(out);
                 }
                 if let Some(live) = open.thought.take() {
                     out.settle(live.id);

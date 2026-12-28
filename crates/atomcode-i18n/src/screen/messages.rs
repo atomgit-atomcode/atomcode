@@ -1883,6 +1883,7 @@ pub enum Msg<'a> {
         gutter: &'a str,
         n: usize,
     },
+    ProcessNote,
     // What a run of steps came to, on the one row it closes into.
     StepsOnFiles {
         count: usize,

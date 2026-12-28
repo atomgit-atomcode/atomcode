@@ -1186,6 +1186,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── how the conversation reads (`content.rs`) ──
         Msg::ThoughtLines { gutter, n } => format!("{gutter} 思考 {n} 行").into(),
+        Msg::ProcessNote => "过程说明".into(),
         Msg::StepsOnFiles { count } => format!("查看文件 {count} 次").into(),
         Msg::StepsSearching { count } => format!("搜索 {count} 次").into(),
         Msg::StepsRunning { count } => format!("运行命令 {count} 次").into(),

@@ -1246,6 +1246,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── how the conversation reads (`content.rs`) ──
         Msg::ThoughtLines { gutter, n } => format!("{gutter} thought, {n} lines").into(),
+        Msg::ProcessNote => "Work notes".into(),
         Msg::StepsOnFiles { count: 1 } => "1 file read".into(),
         Msg::StepsOnFiles { count } => format!("{count} file reads").into(),
         Msg::StepsSearching { count: 1 } => "1 search".into(),

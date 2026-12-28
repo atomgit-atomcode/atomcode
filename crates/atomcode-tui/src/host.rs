@@ -223,6 +223,7 @@ impl Presentation {
     pub fn default_folds() -> Self {
         let mut by_kind: Vec<(&'static str, Showing)> = vec![
             ("reasoning", Showing::Hidden),
+            (crate::content::ProcessNote::KIND, Showing::Folded),
             // Tool calls open by default, each shown in full (`● ReadFile(name)`
             // over `⎿ …`), the way the reference does it: expanding a call is how
             // a reader sees what actually ran, and a folded lid over a single call
@@ -650,7 +651,8 @@ impl Presentation {
 /// by default to `● 后台「…」的结果回来了  点击展开`, with the conversation that
 /// started the job answering under it — and, left out of this list, a row that
 /// promised a click and answered none.
-const CLICKABLE: [&str; 9] = [
+const CLICKABLE: [&str; 10] = [
+    crate::content::ProcessNote::KIND,
     "provider_diagnostic",
     "tool_call",
     "reasoning",
@@ -9382,6 +9384,13 @@ impl Host {
         // about follows its kind, and every kind but reasoning defaults to
         // folded.
         let folded = pres.is_block_folded(id, kind);
+        // A provisional note can settle into an ordinary answer at the same id.
+        // Closing it restores the default instead of pinning that answer shut.
+        if kind == crate::content::ProcessNote::KIND && !folded {
+            pres.by_block.remove(&id);
+            pres.bump_fold(&[id]);
+            return;
+        }
         pres.set_block(id, !folded);
     }
 
@@ -19115,6 +19124,141 @@ mod tests {
             kinds.contains(&"tool_call"),
             "a tool call is a lid: {kinds:?}"
         );
+    }
+
+    fn process_message(reasoning: &str, text: &str) -> SessionEvent {
+        SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: text.into(),
+            reasoning: reasoning.into(),
+            tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                id: "cmd".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"pwd","intent":"检查目录"}"#.into(),
+            }],
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        }
+    }
+
+    fn stream_process(h: &Host, reasoning: &str, text: &str) {
+        // The switch can fall at a token boundary, including a standalone space.
+        for (reasoning, delta) in [(true, reasoning), (false, " "), (false, text)] {
+            h.absorb(&SessionEvent::AssistantChunk {
+                turn: 1,
+                round: 1,
+                reasoning,
+                delta: delta.into(),
+            });
+        }
+    }
+
+    fn click_process_note(h: &Host) {
+        let frame = h.compose((100, 60));
+        let part = frame.part("stream").unwrap();
+        let row = part
+            .lines
+            .iter()
+            .position(|l| l.plain().contains("过程说明"))
+            .unwrap();
+        let y = part.rect.y + row as u16;
+        let (id, kind) = h.block_at(6, y).expect("the note answers a click");
+        assert_eq!(kind, crate::content::ProcessNote::KIND);
+        h.held_open_while(6, y, id, || h.toggle_block(id, kind));
+    }
+
+    #[test]
+    fn process_note_is_one_clickable_row_live_and_on_replay() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "idea ".repeat(230) + "word";
+        let body = format!("continues **MARKER**\n\n{}", "detail ".repeat(170));
+        let h = host();
+        stream_process(&h, &thought, &body);
+        let folded = written(&h).join("\n");
+        assert_eq!(folded.matches("过程说明").count(), 1);
+        assert!(!folded.contains("MARKER"));
+        click_process_note(&h);
+        let expanded = written(&h).join("\n");
+        assert!(expanded.contains("MARKER") && !expanded.contains("**MARKER**"));
+        h.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            reasoning: false,
+            delta: "\n\nTAIL".into(),
+        });
+        assert!(written(&h).join("\n").contains("TAIL"));
+        let message = process_message(&thought, &format!(" {body}\n\nTAIL"));
+        h.absorb(&message);
+        assert!(written(&h).join("\n").contains("TAIL"));
+        click_process_note(&h);
+        let replay = host();
+        replay.absorb(&message);
+        for view in [&h, &replay] {
+            round(view, 2, "最终回答", &[]);
+            let rows = written(view).join("\n");
+            assert_eq!(rows.matches("过程说明").count(), 1);
+            assert!(!rows.contains("MARKER"));
+            assert!(
+                rows.contains("检查目录") && rows.contains("最终回答"),
+                "{rows}"
+            );
+            click_process_note(view);
+            assert!(written(view).join("\n").contains("TAIL"));
+        }
+    }
+
+    #[test]
+    fn provisional_process_note_never_hides_a_final_or_interrupted_answer() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "x".repeat(1200);
+        let body = format!("answer\n\n{}\n\nVISIBLE", "detail ".repeat(170));
+        for interrupted in [false, true] {
+            let h = host();
+            stream_process(&h, &thought, &body);
+            click_process_note(&h);
+            click_process_note(&h);
+            let text = format!(" {body}");
+            if interrupted {
+                h.absorb(&SessionEvent::PartialReply {
+                    turn: 1,
+                    round: 1,
+                    text,
+                    reasoning: thought.clone(),
+                });
+            } else {
+                let mut message = process_message(&thought, &text);
+                if let SessionEvent::AssistantMessage { tool_calls, .. } = &mut message {
+                    tool_calls.clear();
+                }
+                h.absorb(&message);
+            }
+            let rows = written(&h).join("\n");
+            assert!(
+                rows.contains("VISIBLE") && !rows.contains("过程说明"),
+                "{rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_progress_is_not_a_process_note() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "x".repeat(1200);
+        let long = "detail ".repeat(170);
+        for (reasoning, text) in [
+            (&thought[..], " checking now".into()),
+            (&thought, format!("Checking now. {long}")),
+            (&thought, format!("    code {long}")),
+            ("short", format!(" checking now {long}")),
+            (&format!("{thought}."), format!(" checking now {long}")),
+        ] {
+            let h = host();
+            h.absorb(&process_message(reasoning, &text));
+            let rows = written(&h).join("\n");
+            assert!(!rows.contains("过程说明"));
+            assert!(rows.contains(text.split_whitespace().next().unwrap()));
+        }
     }
 
     #[test]
