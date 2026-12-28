@@ -22,6 +22,9 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 const READ_RATE_LIMIT_MAX_RETRIES: u32 = 2;
 const READ_RATE_LIMIT_MAX_DELAY_SECS: u64 = 30;
 
+/// How long the question whether the login is still accepted may take.
+const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 // Keep only sanitized diagnostic headers with the response. The bearer used
 // for this request is available in send(), even if the provider later refreshes it.
 struct ApiResponse {
@@ -156,9 +159,24 @@ impl AtomgitClient {
             .map_err(|e| format!("AtomGit login could not be read: {e}"))?
     }
 
+    /// Whether the platform refuses this login. Some lists answer 500 instead of 401 to
+    /// one it no longer accepts; `/user` says which it is. No clear answer is a no.
+    async fn login_refused(&self, token: &str) -> bool {
+        let check = self
+            .http
+            .get(self.url("/user"))
+            .bearer_auth(token)
+            .header("Accept", "application/json")
+            .timeout(LOGIN_CHECK_TIMEOUT);
+        let answer = check.send().await;
+        answer.is_ok_and(|answer| answer.status() == reqwest::StatusCode::UNAUTHORIZED)
+    }
+
     /// Attach auth + Accept, send, and turn transport / non-2xx into `Err(String)`.
     /// A login the platform refuses (401) is renewed once and the request sent again; a
-    /// refused write did not happen, so that is as safe for those.
+    /// refused write did not happen, so that is as safe for those. A read answered with
+    /// 500 gets the same when the login turns out to be refused; a write does not, as it
+    /// may have happened.
     /// A read-only (GET/HEAD) 429 that carries a valid, bounded `Retry-After` is
     /// waited out and retried (capped) before the error is surfaced — mirroring
     /// ag-cli's bounded rate-limit retry. Writes and 429s without a usable header
@@ -185,10 +203,18 @@ impl AtomgitClient {
                     message
                 }
             })?;
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !renewed {
+            let refused = match resp.status() {
+                _ if renewed => false,
+                reqwest::StatusCode::UNAUTHORIZED => true,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR if !writing => {
+                    self.login_refused(&token).await
+                }
+                _ => false,
+            };
+            if refused {
                 renewed = true;
-                let refused = token.clone();
-                let fresh = self.ask_tokens(move |tokens| tokens.renew(&refused)).await;
+                let old = token.clone();
+                let fresh = self.ask_tokens(move |tokens| tokens.renew(&old)).await;
                 let fresh = fresh.map_err(|e| {
                     format!(
                         "AtomGit did not accept the login (401), and it could not be renewed \
@@ -205,7 +231,7 @@ impl AtomgitClient {
                     request = next;
                     continue;
                 }
-                break resp;
+                return Err(sign_in_again());
             }
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
                 && !writing
@@ -223,10 +249,7 @@ impl AtomgitClient {
         };
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(format!(
-                "AtomGit authentication failed ({}) — run `atomcode login` again",
-                status.as_u16()
-            ));
+            return Err(sign_in_again());
         }
         if status == reqwest::StatusCode::FORBIDDEN {
             return Err("AtomGit access denied (403): check account permissions and token scopes; signing in again may not grant access.".into());
@@ -415,6 +438,10 @@ impl AtomgitClient {
             }
         })
     }
+}
+
+fn sign_in_again() -> String {
+    "AtomGit authentication failed (401) — run `atomcode login` again".into()
 }
 
 fn uncertain(message: String) -> String {
@@ -807,6 +834,96 @@ mod tests {
             assert!(!err.contains("unconfirmed"), "{err}");
             assert_eq!(tokens.asked.lock().unwrap().len(), 1);
         }
+    }
+
+    /// Mounts what `/user` answers to the login `old`, asked exactly `times`.
+    async fn login_check(server: &MockServer, answer: u16, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/api/v5/user"))
+            .and(header("authorization", "Bearer old"))
+            .respond_with(ResponseTemplate::new(answer))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts what `/x` answers to the login `bearer`, asked exactly `times`.
+    async fn x_answers(server: &MockServer, bearer: &str, answer: ResponseTemplate, times: u64) {
+        Mock::given(path("/api/v5/x"))
+            .and(header("authorization", format!("Bearer {bearer}")))
+            .respond_with(answer)
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_500_for_a_refused_login_is_sent_again_with_a_new_one() {
+        let server = MockServer::start().await;
+        login_check(&server, 401, 1).await;
+        x_answers(&server, "old", ResponseTemplate::new(500), 1).await;
+        let found = ResponseTemplate::new(200).set_body_json(json!({"name": "read"}));
+        x_answers(&server, "new", found, 1).await;
+
+        let (client, tokens) = renewing(&server, Ok(Some("new".into())));
+        let read: Thing = client.get_json("/x", &[]).await.unwrap();
+        assert_eq!(read.name, "read");
+        assert_eq!(*tokens.asked.lock().unwrap(), ["old"]);
+    }
+
+    /// The platform's own failure costs one question, and the login stays as it is.
+    #[tokio::test]
+    async fn a_read_answered_500_keeps_a_login_that_is_not_refused() {
+        for check in [200, 403, 429, 500] {
+            let server = MockServer::start().await;
+            login_check(&server, check, 1).await;
+            let broken = ResponseTemplate::new(500).set_body_string("broken");
+            x_answers(&server, "old", broken, 1).await;
+            let (client, tokens) = renewing(&server, Ok(Some("new".into())));
+            let err = client.get_json::<Thing>("/x", &[]).await.unwrap_err();
+            assert!(err.contains("500") && err.contains("broken"), "{err}");
+            assert!(tokens.asked.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_500_that_stays_with_the_new_login_is_reported_as_it_is() {
+        let server = MockServer::start().await;
+        login_check(&server, 401, 1).await;
+        x_answers(&server, "old", ResponseTemplate::new(500), 1).await;
+        x_answers(&server, "new", ResponseTemplate::new(500), 1).await;
+        let (client, tokens) = renewing(&server, Ok(Some("new".into())));
+        let err = client.get_json::<Thing>("/x", &[]).await.unwrap_err();
+        assert!(err.contains("500") && !err.contains("login"), "{err}");
+        assert_eq!(tokens.asked.lock().unwrap().len(), 1);
+    }
+
+    /// The 500 alone would hide what helps.
+    #[tokio::test]
+    async fn a_500_for_a_login_that_cannot_be_renewed_says_so() {
+        for (to, says) in [
+            (Ok(None), "run `atomcode login` again"),
+            (Err("no answer".to_string()), "no answer"),
+        ] {
+            let server = MockServer::start().await;
+            login_check(&server, 401, 1).await;
+            x_answers(&server, "old", ResponseTemplate::new(500), 1).await;
+            let (client, _) = renewing(&server, to);
+            let err = client.get_json::<Thing>("/x", &[]).await.unwrap_err();
+            assert!(err.contains("401") && err.contains(says), "{err}");
+        }
+    }
+
+    /// It may have happened, so it is neither asked about nor sent again.
+    #[tokio::test]
+    async fn a_write_answered_500_is_not_sent_again() {
+        let server = MockServer::start().await;
+        login_check(&server, 401, 0).await;
+        x_answers(&server, "old", ResponseTemplate::new(500), 1).await;
+        let (client, tokens) = renewing(&server, Ok(Some("new".into())));
+        let err = client.delete("/x").await.unwrap_err();
+        assert!(err.contains("500") && err.contains("unconfirmed"), "{err}");
+        assert!(tokens.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
