@@ -29,11 +29,14 @@ function startedJob(tool: ToolRow): string | undefined {
 /** How a finished command failed: the code it exited with, or -1 when a signal
  * ended it. The tool did its job by running it, so the call itself is `done`.
  * The same reading as `failed_exit` in the bash tool, which writes the line:
- * the last one, with nothing or only the tool's notes under it. */
+ * the last one that opens like a status is the tool's, and any before it is what
+ * the command printed. */
 function failedExit(tool: ToolRow): number | undefined {
   // Asked of every step of a conversation: a long output is not searched whole.
-  const said = [...(tool.output ?? '').slice(-8192)
-    .matchAll(/(?:^|\n)\[(?:exit code (-?\d+)|process terminated by signal)\](?=$|\n\n|\n\[hint\] )/g)].pop();
+  const output = `\n${tool.output ?? ''}`.slice(-8192);
+  const at = Math.max(output.lastIndexOf('\n[exit code '), output.lastIndexOf('\n[process terminated by signal]'));
+  if (at < 0) return undefined;
+  const said = /^\[(?:exit code (-?\d+)|process terminated by signal)\](?:$|\n\n|\n\[hint\] )/.exec(output.slice(at + 1));
   const code = said && Number(said[1] ?? -1);
   return code || undefined;
 }

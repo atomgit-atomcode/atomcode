@@ -56,7 +56,9 @@ test('a command that ran and failed says so, though the call itself is done', ()
   assert.deepEqual(ran('[process terminated by signal]'), { cls: 'error', label: 'tool.failed' });
   // Worked, was an answer, or only printed such a line.
   for (const output of ['ok', 'ok\n[exit code 0]', '[exit code 1: no match or false, not a failure]', '[exit code 3]\n',
-    '[exit code 3]\nmore', 'see [exit code 3]', '[exit code 3]\n\nmore\n[exit code 0]']) assert.equal(ran(output), undefined, output);
+    '[exit code 3]\nmore', 'see [exit code 3]', '[exit code 7]\n[exit code 0]', '[exit code 3]\n\nmore\n[exit code 0]',
+    '[exit code 0]\n\n(note: `timeout` clamped to 300s)', '[process terminated by signal]\n[exit code 0]',
+    '[exit code 7]\n\n[exit code 1: no match or false, not a failure]']) assert.equal(ran(output), undefined, output);
   assert.equal(ran('[exit code 7]', 'read_file'), undefined);
   assert.equal(stepFailed(poll('a', { name: 'bash', output: '[exit code 7]' })), true);
   assert.equal(stepFailed(poll('a', { name: 'read_file', output: '[exit code 7]' })), false);

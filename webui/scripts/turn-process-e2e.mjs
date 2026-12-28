@@ -217,6 +217,16 @@ try {
   await exited.click();
   await page.locator('.tool-header .tool-annotation.error').filter({hasText:'Exit code 7'}).waitFor();
 
+  // One that worked and printed such a line has not failed.
+  emit({type:'user',text:'PRINTED_REQUEST'});emit({type:'state',running:true});
+  emit({type:'tool_start',id:'printed',name:'bash',arguments:'{"command":"cat log"}'});
+  emit({type:'tool_result',id:'printed',name:'bash',output:'[exit code 7]\n\nplain text\n[exit code 0]',success:true,duration_ms:1});
+  emit({type:'text',content:'PRINTED_FINAL'});emit({type:'state',running:false,stop_reason:'stopped'});
+  await page.getByText('PRINTED_FINAL',{exact:true}).waitFor();
+  const printed=page.locator('.turn-process-toggle').last();
+  await printed.waitFor();
+  assert.doesNotMatch(await printed.innerText(),/failed/);
+
   // Cut off in a round of its own: what was said before it can still be copied.
   const complete=full.length;
   full.push({role:'user',content:'CUT_REQUEST',source_seq:20,created_at:1700000100000},

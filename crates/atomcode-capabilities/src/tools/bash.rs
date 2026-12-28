@@ -506,7 +506,9 @@ impl Tool for BashTool {
                         }
                     }
                     if let (Some(lines), Some(preview)) = (preview_lines, &output_preview) {
-                        preview.shell_tail(&mut result, lines, &status, collected.exit.code != Some(0), "");
+                        let written = result.content.strip_suffix(status.as_str())
+                            .is_some_and(|body| body.is_empty() || body.ends_with('\n'));
+                        preview.shell_tail(&mut result, lines, &status, written, "");
                     }
                     if self.label == "bash" && collected.exit.code == Some(0) && exit_diagnostic::may_mask_status(&a.command) {
                         exit_diagnostic::append_note(&mut result, output_preview.is_some());
@@ -2086,26 +2088,34 @@ fn status_line(code: Option<i32>) -> String {
     code.map_or_else(|| SIGNALLED.into(), |code| format!("[exit code {code}]"))
 }
 
-/// How a finished command failed, read back from its result: the code it exited
-/// with, or `-1` when a signal ended it. `None` for one that did not fail.
-///
-/// `is_error` is about the tool, which did its job by running the command, so
-/// whoever shows how the *command* went asks here. [`polled_status`] is the same
-/// question about one in the background.
-pub fn failed_exit(output: &str) -> Option<i32> {
+/// Where the last line that opens like a command's status starts.
+fn last_status(output: &str) -> Option<usize> {
     let line_at = |start: &str| {
         output
             .rmatch_indices(start)
             .map(|(at, _)| at)
             .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')
     };
-    let said = &output[line_at("[exit code ").max(line_at(SIGNALLED))?..];
+    line_at("[exit code ").max(line_at(SIGNALLED))
+}
+
+/// How a finished command failed, read back from its result: the code it exited
+/// with, or `-1` when a signal ended it. `None` for one that did not fail.
+///
+/// `is_error` is about the tool, which did its job by running the command, so
+/// whoever shows how the *command* went asks here. [`polled_status`] is the same
+/// question about one in the background.
+///
+/// The last status line is the tool's own: [`format_output`] writes one under any
+/// output that has such a line in it, however the command went.
+pub fn failed_exit(output: &str) -> Option<i32> {
+    let said = &output[last_status(output)?..];
     let (line, after) = match said.split_once('\n') {
         Some((line, after)) => (line, Some(after)),
         None => (said, None),
     };
-    // Ours ends the result, or has only notes under it. A command that worked
-    // may have printed such a line itself, which its own output then goes on from.
+    // Ours ends the result, or has only notes under it. In a session kept from
+    // before a command that worked was given a line too, it may be the command's.
     if after.is_some_and(|after| !after.starts_with('\n') && !after.starts_with("[hint] ")) {
         return None;
     }
@@ -2136,19 +2146,24 @@ fn format_output(stdout: &str, stderr: &str, code: Option<i32>) -> ToolResult {
         s.push_str("[stderr]\n");
         s.push_str(&stderr);
     }
+    // What it printed must not pass for our own words: neither for the receipt of
+    // a job still running, nor, under a silent success, for how it ended.
+    if started_job(&s).is_some() {
+        s.insert_str(0, "[stdout]\n");
+    }
     match code {
-        Some(0) => {
+        Some(0) if last_status(&s).is_none() => {
             if s.trim().is_empty() {
                 s = "(no output)".to_string();
             }
         }
         // On Unix, code()==None means the child was terminated by a signal (NOT our
         // cancel/timeout paths, which return early before reaching here).
-        failed => {
+        code => {
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
             }
-            s.push_str(&status_line(failed));
+            s.push_str(&status_line(code));
         }
     }
     append_git_auth_hint(&mut s, code, is_git_auth_failure(&stderr));
@@ -6732,14 +6747,59 @@ mod tests {
             ),
             // Asked wrongly, it says so and has failed.
             (json!({"command":"grep needle missing.txt"}), Some(2)),
-            // Printed by a command that worked.
-            (json!({"command":"echo '[exit code 3]'"}), None),
-            (json!({"command":"echo '[exit code 3]'; echo more"}), None),
+            // Printed by the command, whatever stands around it.
+            (json!({"command":"printf '[exit code 7]'"}), None),
+            (
+                json!({"command":"printf '[exit code 7]\\n\\nplain text\\n'"}),
+                None,
+            ),
+            (json!({"command":"printf '[exit code 7]' >&2"}), None),
+            (
+                json!({"command":"printf '[process terminated by signal]'"}),
+                None,
+            ),
+            (
+                json!({"command":"printf '[exit code 7]\\n'","timeout":999}),
+                None,
+            ),
+            (
+                json!({"command":"printf 'a\\n[exit code 7]'","output_tail_lines":1}),
+                None,
+            ),
+            (
+                json!({"command":"printf '[exit code 7]\\n\\n'; grep needle a.txt"}),
+                None,
+            ),
+            (json!({"command":"printf '[exit code 7]'; exit 3"}), Some(3)),
+            (json!({"command":"printf '[exit code 0]'; exit 3"}), Some(3)),
         ] {
             let result = tool.execute(&args.to_string(), &ctx(d.path())).await;
             assert!(!result.is_error, "{args}");
-            assert_eq!(failed_exit(&result.content), failed, "{}", result.content);
+            assert_eq!(
+                failed_exit(&result.content),
+                failed,
+                "{args}: {}",
+                result.content
+            );
         }
+        // The line of output asked for is kept beside the status.
+        let tail = tool
+            .execute(
+                r#"{"command":"printf 'a\n[exit code 7]'","output_tail_lines":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            tail.content.ends_with("]\n[exit code 7]\n[exit code 0]"),
+            "{}",
+            tail.content
+        );
+        // Nor is what it printed the receipt of a job that is still running.
+        let receipt = r#"Started background job bash-1. Collect output with bash_poll {"#;
+        assert!(started_job(receipt).is_some());
+        let printed = format_output(receipt, "", Some(0)).content;
+        assert_eq!(started_job(&printed), None);
+        assert!(printed.ends_with(receipt), "{printed}");
         let none = tool
             .execute(r#"{"command":"grep needle a.txt"}"#, &ctx(d.path()))
             .await;
