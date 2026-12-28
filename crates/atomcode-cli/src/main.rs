@@ -541,7 +541,7 @@ async fn run_prepare_upgrade_worker() -> i32 {
 /// the cancel-on-exit problem we're trying to solve). If spawning fails we
 /// just drop the error; auto-upgrade is best-effort.
 fn spawn_detached_upgrade_prep() {
-    let exe = match std::env::current_exe() {
+    let exe = match atomcode_config::util::installed_exe() {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -1334,6 +1334,8 @@ fn warn_console_encoding() {
 
 fn main() {
     let process_start = std::time::Instant::now();
+    // Remembered before an update in another window can rename this file.
+    let _ = atomcode_config::util::installed_exe();
     // `read_file`'s PDF worker: this binary started again to parse one PDF in
     // a process of its own, so a file that crashes or hangs the parser costs
     // that process, not the session. It reads stdin, writes stdout and exits,

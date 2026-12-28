@@ -15,7 +15,29 @@ param(
   [string]$Invite = ""
 )
 
+# `irm ... | iex` runs this in the person's own PowerShell: an `exit` here would close
+# their window together with the message that says why. Failures `throw` instead.
 $ErrorActionPreference = "Stop"
+
+# The user PATH as it is stored. Read or written through [Environment], entries such as
+# %JAVA_HOME%\bin come back expanded and are kept that way for good.
+function Get-UserPath {
+    $Key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")
+    if (-not $Key) { return "" }
+    try { return [string]$Key.GetValue("Path", "", "DoNotExpandEnvironmentNames") }
+    finally { $Key.Close() }
+}
+function Set-UserPath([string]$Value) {
+    $Key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $Kind = "ExpandString"
+        if ($Key.GetValueNames() -contains "Path") { $Kind = $Key.GetValueKind("Path") }
+        $Key.SetValue("Path", $Value, $Kind)
+    } finally { $Key.Close() }
+    # Setting any variable through .NET tells running programs that the environment
+    # changed; removing one that never existed changes nothing else.
+    [Environment]::SetEnvironmentVariable("AtomCodePathChanged", $null, "User")
+}
 
 # --- referral invite argument fallback ---
 if (-not $Invite) {
@@ -42,7 +64,7 @@ switch ($RealArch) {
     "ARM64" { $ArchTag = "arm64" }
     default {
         Write-Host "Unsupported architecture: $RealArch (supported: AMD64, ARM64)" -ForegroundColor Red
-        exit 1
+        throw "AtomCode was not installed."
     }
 }
 
@@ -204,7 +226,7 @@ try {
     Write-Host "Error: download failed." -ForegroundColor Red
     Write-Host "       $_" -ForegroundColor Red
     Write-Host "       URL: $Url" -ForegroundColor Red
-    exit 1
+    throw "AtomCode was not installed."
 }
 
 # Sanity check: must not be an HTML page
@@ -214,7 +236,7 @@ if ([char]$Header[0] -eq '<') {
     Write-Host "       The release may not exist, or the URL is wrong." -ForegroundColor Red
     Write-Host "       URL: $Url" -ForegroundColor Red
     Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-    exit 1
+    throw "AtomCode was not installed."
 }
 
 # The archive was checked as it was unpacked; this covers the uncompressed binary.
@@ -226,13 +248,13 @@ if ($PublishedDigest) {
         Write-Host "       got:      $ActualDigest" -ForegroundColor Red
         Write-Host "       The download is not the release; refusing to install." -ForegroundColor Red
         Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-        exit 1
+        throw "AtomCode was not installed."
     }
 } elseif ($script:DigestUnknown) {
     Write-Host "Error: could not fetch the published sha256 of ${Version}: $script:DigestUnknown" -ForegroundColor Red
     Write-Host "       The download cannot be verified; refusing to install. Try again in a moment." -ForegroundColor Red
     Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-    exit 1
+    throw "AtomCode was not installed."
 } else {
     Write-Warning "No published sha256 for $Version; the download could not be verified."
 }
@@ -243,6 +265,15 @@ if ($PublishedDigest) {
 # Remove-Item first, and surface a clear message if the old binary is locked
 # (atomcode.exe still running in another terminal).
 Write-Host "==> Installing to $Dest"
+# Onto the target's drive before the old one goes: a copy that a full disk cuts short
+# then leaves the installed program where it was.
+$NewFile = Join-Path $Prefix ".atomcode.download"
+try {
+    Move-Item -Path $TmpFile -Destination $NewFile -Force
+} catch {
+    Remove-Item $NewFile, $TmpFile -Force -ErrorAction SilentlyContinue
+    throw
+}
 if (Test-Path $Dest) {
     try {
         Remove-Item $Dest -Force -ErrorAction Stop
@@ -250,14 +281,14 @@ if (Test-Path $Dest) {
         Write-Host "Error: cannot replace existing $Dest" -ForegroundColor Red
         Write-Host "       It may be in use. Close any running atomcode.exe and re-run this installer." -ForegroundColor Red
         Write-Host "       $_" -ForegroundColor Red
-        Remove-Item $TmpFile -Force -ErrorAction SilentlyContinue
-        exit 1
+        Remove-Item $NewFile -Force -ErrorAction SilentlyContinue
+        throw "AtomCode was not installed."
     }
 }
-Move-Item -Path $TmpFile -Destination $Dest
+Move-Item -Path $NewFile -Destination $Dest
 
 # --- add to PATH ---
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$UserPath = Get-UserPath
 # Compare COMPLETE, normalized PATH entries - never a substring of the raw string.
 # A raw `-like "*$Prefix*"` false-positives when another entry merely CONTAINS the
 # prefix (e.g. "...\AtomCodeBackup" for prefix "...\AtomCode"), silently skipping the
@@ -268,12 +299,13 @@ $PrefixNorm = $Prefix.TrimEnd('\').Trim()
 $InPath = $false
 if ($UserPath) {
     foreach ($entry in ($UserPath -split ';')) {
+        $entry = [Environment]::ExpandEnvironmentVariables($entry)
         if ($entry.TrimEnd('\').Trim() -ieq $PrefixNorm) { $InPath = $true; break }
     }
 }
 if (-not $InPath) {
     $NewPath = if ($UserPath) { "$Prefix;$UserPath" } else { $Prefix }
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+    Set-UserPath $NewPath
     # Also update current session so user can use it immediately
     $env:Path = "$Prefix;$env:Path"
     Write-Host ""

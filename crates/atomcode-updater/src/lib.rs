@@ -282,10 +282,10 @@ pub fn binary_url(version: &str, target: &str) -> String {
     )
 }
 
-/// Path of the running `atomcode` executable. Resolved once at the
+/// Path the running `atomcode` was installed at. Resolved once at the
 /// start of an upgrade so we know what to replace.
 pub fn current_exe_path() -> Result<PathBuf> {
-    std::env::current_exe().context("could not resolve current executable path")
+    atomcode_config::util::installed_exe().context("could not resolve current executable path")
 }
 
 /// Sibling path used to stash the previous binary.
@@ -790,6 +790,24 @@ async fn download_and_verify(
     Ok(())
 }
 
+/// Whether `path` already is the binary a manifest entry describes.
+async fn is_file_with(path: &Path, entry: &BinaryEntry) -> bool {
+    let (path, size, expected) = (path.to_path_buf(), entry.size, entry.sha256.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(path).ok()?;
+        if file.metadata().ok()?.len() != size {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher).ok()?;
+        Some(hex_encode(&hasher.finalize()).eq_ignore_ascii_case(&expected))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -935,8 +953,19 @@ fn is_cross_device_error(e: &std::io::Error) -> bool {
 /// effectively succeeded, and a lingering staged file is harmless (it is
 /// superseded/cleaned by the next upgrade) — so a locked source must not
 /// fail the upgrade.
+///
+/// The copy gets its own name first: `to` is the program people start, and half of one —
+/// a full disk, a power cut — is worse than none.
 fn copy_across_devices(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(from, to)?;
+    let part = download_path(to);
+    let copied = std::fs::copy(from, &part)
+        // Opened for writing: Windows flushes no file that is only being read.
+        .and_then(|_| std::fs::File::options().write(true).open(&part)?.sync_all())
+        .and_then(|()| std::fs::rename(&part, to));
+    if let Err(error) = copied {
+        let _ = std::fs::remove_file(&part);
+        return Err(error);
+    }
     let _ = std::fs::remove_file(from);
     Ok(())
 }
@@ -1078,12 +1107,16 @@ pub async fn run_upgrade(
         )
     })?;
 
-    let url = binary_url(&manifest.version, target);
-    let download = download_path(&exe);
-    download_asset(&url, &entry.sha256, entry.size, &download, &tx).await?;
+    // Another window may have installed it since this one started. Installing it over
+    // itself would leave the new version as the one to go back to.
+    if force || !is_file_with(&exe, entry).await {
+        let url = binary_url(&manifest.version, target);
+        let download = download_path(&exe);
+        download_asset(&url, &entry.sha256, entry.size, &download, &tx).await?;
 
-    let _ = tx.send(UpgradeEvent::Replacing);
-    replace_binary(&download, &exe)?;
+        let _ = tx.send(UpgradeEvent::Replacing);
+        replace_binary(&download, &exe)?;
+    }
 
     // Manual `/upgrade` just installed whatever the current manifest
     // advertises. Any staged upgrade sitting in `staged_dir()` is now
@@ -2346,6 +2379,32 @@ mod tests {
 
         assert!(!from.exists());
         assert_eq!(std::fs::read(&to).unwrap(), b"NEW");
+    }
+
+    /// A copy that stops half way leaves the program that is there alone.
+    #[test]
+    fn a_failed_copy_across_devices_keeps_the_old_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("atomcode");
+        std::fs::write(&to, b"OLD").unwrap();
+        // A folder opens but cannot be copied, as a file whose disk fails cannot.
+        copy_across_devices(tmp.path(), &to).unwrap_err();
+        assert_eq!(std::fs::read(&to).unwrap(), b"OLD");
+        assert!(!download_path(&to).exists());
+    }
+
+    #[tokio::test]
+    async fn an_installed_binary_is_known_by_its_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("atomcode");
+        std::fs::write(&exe, b"NEW").unwrap();
+        let entry = |bytes: &[u8]| BinaryEntry {
+            sha256: hex_encode(&Sha256::digest(bytes)).to_uppercase(),
+            size: bytes.len() as u64,
+        };
+        assert!(is_file_with(&exe, &entry(b"NEW")).await);
+        assert!(!is_file_with(&exe, &entry(b"OLD")).await);
+        assert!(!is_file_with(&tmp.path().join("gone"), &entry(b"NEW")).await);
     }
 
     #[test]

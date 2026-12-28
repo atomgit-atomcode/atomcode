@@ -18,7 +18,7 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
              starting one from an app (the agent runs inside the app process instead)"
         );
     }
-    let current = std::env::current_exe()?;
+    let current = atomcode_config::util::installed_exe()?;
     if current.file_stem().and_then(|s| s.to_str()) == Some("atomcode-daemon") {
         let cli = current.with_file_name(if cfg!(windows) {
             "atomcode.exe"

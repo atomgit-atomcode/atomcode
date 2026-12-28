@@ -453,6 +453,8 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
         temp.with_context(|| format!("Failed to create temporary config in {}", parent.display()))?;
     temp.write_all(bytes)
         .with_context(|| format!("Failed to write temporary config for {}", path.display()))?;
+    #[cfg(unix)]
+    keep_owner(temp.as_file(), path, parent);
     temp.as_file()
         .sync_all()
         .with_context(|| format!("Failed to sync temporary config for {}", path.display()))?;
@@ -466,6 +468,22 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("Failed to sync config directory: {}", parent.display()))?;
     Ok(())
+}
+
+/// `sudo atomcode` works on the person's own config. A file it writes would be root's, and
+/// the next start without sudo could not read it.
+///
+/// Where a file cannot be given away (a network share, a container) it is saved all the same.
+#[cfg(unix)]
+fn keep_owner(new: &std::fs::File, path: &Path, parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    // Only root can; for anyone else the file is theirs, as it always was.
+    if new.metadata().map_or(true, |new| new.uid() != 0) {
+        return;
+    }
+    if let Ok(like) = std::fs::metadata(path).or_else(|_| std::fs::metadata(parent)) {
+        let _ = std::os::unix::fs::fchown(new, Some(like.uid()), Some(like.gid()));
+    }
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {

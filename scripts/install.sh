@@ -116,7 +116,8 @@ fi
 
 # --- download ---
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+NEW=""
+trap 'rm -rf "$TMP"; [ -z "$NEW" ] || rm -f "$NEW" 2>/dev/null || true' EXIT
 DEST="$TMP/atomcode${ext}"
 
 # Pick download tool: $_fetch streams a URL to stdout (for the API lookup),
@@ -306,26 +307,36 @@ fi
 chmod +x "$DEST"
 
 # --- install ---
+# Beside the target first, then renamed over it. The download is often on another
+# filesystem than $PREFIX, and `mv` across one deletes the installed program before
+# it copies: a full disk or an interruption then left neither the old nor the new.
 TARGET="$PREFIX/atomcode${ext}"
+put_in_place() {
+    NEW="$PREFIX/.atomcode.download"
+    if $1 cp "$DEST" "$NEW" && $1 chmod 755 "$NEW" && $1 mv -f "$NEW" "$TARGET"; then
+        NEW=""
+        return 0
+    fi
+    $1 rm -f "$NEW" || true
+    NEW=""
+    return 1
+}
 if [ "$os" = "windows" ]; then
     # No sudo on MSYS/Git-Bash, and PREFIX is the user's own dir. A running atomcode.exe locks
     # the file on NTFS, so `mv` can fail with a lock error — surface a clear hint instead of a
     # raw `set -e` abort (mirrors install.ps1's "close any running atomcode.exe" guidance).
     echo "==> Installing to $TARGET"
-    if ! mv "$DEST" "$TARGET"; then
+    if ! put_in_place ""; then
         echo "Error: could not write $TARGET." >&2
         echo "       If atomcode is already running, close it and re-run this installer." >&2
         exit 1
     fi
-elif [ -e "$TARGET" ] && [ ! -w "$TARGET" ]; then
+elif { [ -e "$TARGET" ] && [ ! -w "$TARGET" ]; } || [ ! -w "$PREFIX" ]; then
     echo "==> Installing to $TARGET (sudo required)"
-    sudo mv "$DEST" "$TARGET"
-elif [ ! -w "$PREFIX" ]; then
-    echo "==> Installing to $TARGET (sudo required)"
-    sudo mv "$DEST" "$TARGET"
+    put_in_place sudo
 else
     echo "==> Installing to $TARGET"
-    mv "$DEST" "$TARGET"
+    put_in_place ""
 fi
 
 # --- done ---
