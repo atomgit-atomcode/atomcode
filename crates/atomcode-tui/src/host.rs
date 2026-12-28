@@ -78,14 +78,16 @@ fn tells_of_the_turn(kind: &str) -> bool {
 /// merged (one lid for the lot) or not (one row each).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolOutput {
-    /// The steps between two things the model said are one row that says what
-    /// they came to (`content::Tally`), and a click lists them. While they are
-    /// being done the last few are listed under it ([`LIVE_STEPS`]).
+    /// The steps between two things the model said have a row each while they
+    /// are being done. Once they are over they close into what they were for —
+    /// the words the model said before them, or else the reason of the first
+    /// one — and, under that, what they came to (`content::Tally`). A click
+    /// lists them again.
     ///
-    /// A row per step was the default until 2026-12-28. A turn of forty steps
-    /// was forty rows of grey around a few lines of answer, and looked the same
-    /// finished as it had while it ran: what is worth watching happen is not
-    /// worth reading afterwards.
+    /// A row per step throughout was the default until 2026-12-28. A turn of
+    /// forty steps was forty rows of grey around a few lines of answer, and
+    /// looked the same finished as it had while it ran: what is worth watching
+    /// happen is not worth reading afterwards.
     #[default]
     Group,
     /// Expanded, but only just: the first and last twenty rows of each call,
@@ -97,11 +99,8 @@ pub enum ToolOutput {
     Each,
 }
 
-/// How many steps are listed while they are being done.
-///
-/// Enough to see the work move, few enough that the rows stop growing: from
-/// here on a new step takes the place of an old one.
-const LIVE_STEPS: usize = 3;
+/// Up to how many steps of no particular sort are named rather than counted.
+const NAMED_STEPS: usize = 3;
 
 /// How far the steps listed under a run's row are set in from it.
 const NEST: u16 = 2;
@@ -1039,7 +1038,30 @@ fn run_from(
     (members, j)
 }
 
-/// The row that stands for a run of steps.
+/// Where the rows of a run go, at the slot they are drawn at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In place of the step there: none is listed.
+    Instead,
+    /// Above it, the first one listed.
+    Over,
+    /// Under it: it is the run's first, and heads the run as itself. Its words
+    /// would otherwise be on the screen twice, two rows apart.
+    Under,
+}
+
+/// What says what a run of steps is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heading {
+    /// The model's own words, right above it.
+    Words,
+    /// The reason of its first step, in this slot.
+    Step(usize),
+    /// Nothing does: the model gave neither.
+    Missing,
+}
+
+/// The rows that stand for a run of steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Lid {
     /// How many calls the run has. A count of *calls*, not the width of the
@@ -1049,10 +1071,28 @@ struct Lid {
     tally: crate::content::Tally,
     /// The calls are one step done over, drawn as that step and how many times.
     repeat: bool,
-    /// The row sits above the step drawn at its slot, rather than in its place.
-    over: bool,
-    /// The reader opened the run: every step is listed under the row.
+    heading: Heading,
+    place: Place,
+    /// The reader opened the run: every step is listed.
     open: bool,
+    /// A click opens the run, rather than the step the row is drawn for.
+    opens_run: bool,
+}
+
+impl Lid {
+    /// One row for `count` calls that is still the step it is drawn at: looks at
+    /// one background command, or one step done over.
+    fn same_step(count: usize, repeat: bool) -> Self {
+        Self {
+            count,
+            tally: Default::default(),
+            repeat,
+            heading: Heading::Missing,
+            place: Place::Instead,
+            open: false,
+            opens_run: false,
+        }
+    }
 }
 
 /// The run a slot belongs to, when the run has a row of its own.
@@ -1173,51 +1213,54 @@ impl Lids {
             // flickered. Blocks only accumulate, so this never turns back.
             let live = activity == crate::moment::Activity::Working
                 && !slots[next..].iter().any(|s| !pres.leaves_out(s.block()));
-            let whole = |lid| Shown {
-                run: Some(lid),
-                listed: Vec::new(),
-            };
-            let shown = if members.len() < 2 {
-                Shown::default()
-            } else if poll || pres.tool_output != ToolOutput::Group {
-                let folded = members.iter().all(|m| {
-                    let id = slots[*m].block().id;
-                    if poll {
-                        pres.look_is_closed(id)
-                    } else {
-                        pres.is_block_folded(id, "tool_call")
-                    }
-                });
-                if folded {
-                    whole(Lid {
-                        count: members.len(),
-                        tally: Default::default(),
-                        repeat: !poll,
-                        over: false,
-                        open: false,
-                    })
-                } else {
-                    Shown::default()
-                }
+            let grouped = !poll && pres.tool_output == ToolOutput::Group;
+            // While they are being done every step has a row, as it does where
+            // steps are not grouped at all.
+            let watched =
+                grouped && live && !pres.open_runs.contains(&slots[members[0]].block().id);
+            let parts = if watched {
+                done_over(slots, members)
             } else {
-                steps_shown(slots, &members, pres, live)
+                vec![members]
             };
-            let at = shown
-                .listed
-                .first()
-                .copied()
-                .unwrap_or(*members.last().expect("a run has a first member"));
-            // Also clear stale membership on hidden slots between calls.
-            let mut calls = members.into_iter().peekable();
-            for j in i..next {
-                // A step listed under the row is drawn as itself.
-                let nested = shown.listed.contains(&j);
-                let run = calls
-                    .next_if_eq(&j)
-                    .and(shown.run)
-                    .map(|lid| Run { at, lid })
-                    .filter(|_| j == at || !nested);
-                self.set(j, run, nested, false);
+            for (n, members) in parts.iter().enumerate() {
+                let shown = if members.len() < 2 {
+                    Shown::default()
+                } else if grouped && !watched {
+                    steps_shown(slots, members, pres)
+                } else {
+                    let folded = members.iter().all(|m| {
+                        let id = slots[*m].block().id;
+                        if poll {
+                            pres.look_is_closed(id)
+                        } else {
+                            pres.is_block_folded(id, "tool_call")
+                        }
+                    });
+                    Shown {
+                        run: folded.then(|| Lid::same_step(members.len(), !poll)),
+                        listed: Vec::new(),
+                    }
+                };
+                let at = shown
+                    .listed
+                    .first()
+                    .copied()
+                    .unwrap_or(*members.last().expect("a run has a first member"));
+                let under = shown.run.is_some_and(|lid| lid.place == Place::Under);
+                // Also clear stale membership on hidden slots between calls.
+                let mut calls = members.iter().copied().peekable();
+                let end = parts.get(n + 1).map_or(next, |part| part[0]);
+                for j in members[0]..end {
+                    // A step listed under the row is drawn as itself.
+                    let nested = shown.listed.contains(&j) && !(under && j == at);
+                    let run = calls
+                        .next_if_eq(&j)
+                        .and(shown.run)
+                        .map(|lid| Run { at, lid })
+                        .filter(|_| j == at || !nested);
+                    self.set(j, run, nested, false);
+                }
             }
             i = next;
         }
@@ -1233,89 +1276,98 @@ struct Shown {
     listed: Vec<usize>,
 }
 
-/// What is drawn of a run of steps in the default view.
+/// The call in a slot known to hold one.
+fn call_at(slots: &[crate::block::Slot], m: usize) -> &crate::content::ToolCallBlock {
+    slots[m]
+        .block()
+        .content
+        .as_tool_call()
+        .expect("a run is of calls")
+}
+
+/// A run cut into the stretches that are one step done over, most of them of one.
+fn done_over(slots: &[crate::block::Slot], members: Vec<usize>) -> Vec<Vec<usize>> {
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for m in members {
+        let again = parts
+            .last()
+            .and_then(|part| part.last())
+            .is_some_and(|&last| call_at(slots, last).is_done_over_by(call_at(slots, m)));
+        match parts.last_mut().filter(|_| again) {
+            Some(part) => part.push(m),
+            None => parts.push(vec![m]),
+        }
+    }
+    parts
+}
+
+/// Whether the model's own words are what is right above this slot. They say
+/// what the steps under them are for, so those need no heading of their own.
+fn words_above(slots: &[crate::block::Slot], first: usize, pres: &Presentation) -> bool {
+    let turn = slots[first].block().at.turn;
+    slots[..first]
+        .iter()
+        .rev()
+        .map(|slot| slot.block())
+        .find(|b| {
+            // What draws nothing is not above anything, and a thought is chrome.
+            let empty = b.kind() == "assistant" && b.content.growing_text().is_none();
+            !pres.leaves_out(b) && b.kind() != "reasoning" && !empty
+        })
+        .is_some_and(|b| b.kind() == "assistant" && b.at.turn == turn)
+}
+
+/// What is drawn of a run of steps in the default view, once it is over.
 ///
 /// All of it when the reader opened it. Otherwise the steps they opened one at a
-/// time, and the ones that are not over; and while the run is being done, the
-/// last few as well, so the work can be watched. Everything else is the row's.
-fn steps_shown(
-    slots: &[crate::block::Slot],
-    members: &[usize],
-    pres: &Presentation,
-    live: bool,
-) -> Shown {
-    let call = |m: usize| {
-        slots[m]
-            .block()
-            .content
-            .as_tool_call()
-            .expect("a run is of calls")
-    };
+/// time, and the ones that are not over. Everything else is the row's.
+fn steps_shown(slots: &[crate::block::Slot], members: &[usize], pres: &Presentation) -> Shown {
+    let call = |m: usize| call_at(slots, m);
     let mut tally = crate::content::Tally::default();
     for &m in members {
         tally.add(call(m));
     }
     let open = pres.open_runs.contains(&slots[members[0]].block().id);
-    let mut listed: Vec<usize> = if open {
-        members.to_vec()
-    } else {
-        // A batch of quick calls is over before its rows could be read, so one
-        // that is waited for holds a place only once it has taken a while.
-        members
-            .iter()
-            .copied()
-            .filter(|&m| {
-                let quick =
-                    live && call(m).is_pending() && !call(m).slow && call(m).progress.is_none();
-                !pres.is_block_folded(slots[m].block().id, "tool_call")
-                    || call(m).is_running() && !quick
-            })
-            .collect()
-    };
-    // One step done over is that step and how many times, going on or not.
+    let listed: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|&m| {
+            open || !pres.is_block_folded(slots[m].block().id, "tool_call") || call(m).is_running()
+        })
+        .collect();
+    // One step done over is that step and how many times.
     let same = members
         .windows(2)
         .all(|pair| call(pair[0]).is_done_over_by(call(pair[1])));
     // `执行了 2 步` would say less than the two of them do.
-    if !open && !same && members.len() <= LIVE_STEPS && tally.is_only_a_count() {
+    if !open && !same && members.len() <= NAMED_STEPS && tally.is_only_a_count() {
         return Shown::default();
-    }
-    if live && !open && !same {
-        // A step the reader opened and a command left in the background may stay
-        // for the rest of the run, so neither takes a place from what is going on.
-        let mut places =
-            LIVE_STEPS.saturating_sub(listed.iter().filter(|&&m| call(m).is_pending()).count());
-        for pending in [true, false] {
-            for (n, &m) in members.iter().enumerate().rev() {
-                if places == 0 {
-                    break;
-                }
-                if call(m).is_pending() != pending || listed.contains(&m) {
-                    continue;
-                }
-                // The same step done over takes one place, not all of them.
-                let again = members
-                    .get(n + 1)
-                    .is_some_and(|&next| call(m).is_done_over_by(call(next)));
-                if !again {
-                    listed.push(m);
-                    places -= 1;
-                }
-            }
-        }
-        listed.sort_unstable();
     }
     // Nothing left for the row to stand for.
     if !open && listed.len() == members.len() {
         return Shown::default();
     }
+    let heading = if words_above(slots, members[0], pres) {
+        Heading::Words
+    } else if call(members[0]).says_why() {
+        Heading::Step(members[0])
+    } else {
+        Heading::Missing
+    };
+    let place = match listed.first() {
+        None => Place::Instead,
+        Some(&first) if heading == Heading::Step(first) => Place::Under,
+        Some(_) => Place::Over,
+    };
     Shown {
         run: Some(Lid {
             count: members.len(),
             tally,
             repeat: same && listed.is_empty(),
-            over: !listed.is_empty(),
+            heading,
+            place,
             open,
+            opens_run: true,
         }),
         listed,
     }
@@ -1352,9 +1404,9 @@ fn lid_row(
     let undone = pres.is_undone(b.at.turn) && !tells_of_the_turn(kind);
     let lid = lids.at(i);
     match lid {
-        Some(lid) if !lid.over => {
+        Some(lid) if lid.place == Place::Instead => {
             return Some(SlotRows {
-                rows: lid_lines(&slots[i], ctx, lid).len(),
+                rows: lid_lines(slots, i, ctx, lid).len(),
                 kind,
                 compact_call: true,
                 excerpt: false,
@@ -1389,9 +1441,9 @@ fn lid_row(
         own_row(slots, i, &own_ctx, b, pres)
     };
     own.nested = nested;
-    if lid.is_some() {
-        own.rows += 1;
-        own.lid = lid;
+    if let Some(lid) = lid {
+        own.rows += lid_lines(slots, i, ctx, lid).len();
+        own.lid = Some(lid);
     }
     Some(own)
 }
@@ -1405,18 +1457,39 @@ fn set_in(ctx: &crate::block::RenderCtx, nested: bool) -> crate::block::RenderCt
 }
 
 /// The rows that stand for a run of steps at this slot.
-fn lid_lines(slot: &crate::block::Slot, ctx: &crate::block::RenderCtx, lid: Lid) -> Arc<Vec<Line>> {
+fn lid_lines(
+    slots: &[crate::block::Slot],
+    i: usize,
+    ctx: &crate::block::RenderCtx,
+    lid: Lid,
+) -> Arc<Vec<Line>> {
     if lid.repeat {
-        return slot.repeated_rows(ctx, lid.count);
+        return slots[i].repeated_rows(ctx, lid.count);
     }
-    let polls = slot
+    let polls = slots[i]
         .block()
         .content
         .as_tool_call()
         .and_then(|call| call.polls_line(lid.count, ctx.width));
-    Arc::new(vec![
-        polls.unwrap_or_else(|| lid.tally.line(lid.open, ctx.width))
-    ])
+    if let Some(polls) = polls {
+        return Arc::new(vec![polls]);
+    }
+    let dot = lid.tally.dot();
+    // In line with the words that head it, which have a mark already.
+    let (heading, lead) = match lid.heading {
+        Heading::Words => (None, Span::raw("")),
+        Heading::Step(first) => {
+            let room = Span::raw(" ".repeat(dot.width()));
+            // Under the step itself, that step is the heading.
+            let row = (lid.place != Place::Under)
+                .then(|| call_at(slots, first).heading_line(dot, ctx.width));
+            // Set apart from it, as it is from the model's own words.
+            (Some(row.into_iter().chain([Line::empty()])), room)
+        }
+        Heading::Missing => (None, dot),
+    };
+    let counts = lid.tally.line(lead, lid.open, ctx.width);
+    Arc::new(heading.into_iter().flatten().chain([counts]).collect())
 }
 
 /// What a slot draws of its own block.
@@ -1996,12 +2069,17 @@ struct SlotRows {
 
 impl SlotRows {
     fn blank_below(self, below: Option<Self>) -> bool {
+        // Whatever the step above it takes, what a run came to is one row.
+        let counts = self.lid.is_some_and(|lid| lid.place == Place::Under);
+        // A run that has closed is a paragraph, not one more step of a list.
+        // What is listed in it is, down to its last step.
+        let in_run =
+            |row: Self| row.nested || row.lid.is_some_and(|lid| lid.opens_run && !lid.repeat);
         below.is_some_and(|next| {
-            blank_between(
-                self.kind,
-                next.kind,
-                !(self.compact_call && next.compact_call),
-            )
+            let within = next.nested && next.lid.is_none();
+            let list = (self.compact_call || counts) && next.compact_call;
+            let flush = list && (within || !in_run(self) && !in_run(next));
+            blank_between(self.kind, next.kind, !flush)
         })
     }
 }
@@ -2612,16 +2690,20 @@ impl Host {
         taken
     }
 
-    /// Give each step that has been running for a while the row that says what
-    /// is running. Called on the redraw beat.
+    /// Give each step that has been running for a while the rows that say what
+    /// is running, and keep the time beside it. Called on the redraw beat.
     pub fn show_slow_calls(&self) -> bool {
-        let now = self.moment.read().expect("moment poisoned").now;
+        let (now, wall) = {
+            let moment = self.moment.read().expect("moment poisoned");
+            (moment.now, moment.unix_ms)
+        };
         let mut shown = false;
         for producer in self.modules.producers() {
-            for call_id in producer.slow_calls(now) {
+            for (call_id, secs) in producer.slow_calls(now, wall) {
                 self.pinned(true, || {
                     let mut stream = self.stream.write().expect("stream poisoned");
-                    shown |= producer.show_slow(&call_id, &mut stream.writer(producer.id()));
+                    let out = &mut stream.writer(producer.id());
+                    shown |= producer.show_slow(&call_id, secs, out);
                 });
             }
         }
@@ -7558,29 +7640,15 @@ impl Host {
                     rows
                 }
             };
-            let above = lid
-                .filter(|lid| lid.over)
-                .map(|lid| dim(lid_lines(slot, &ctx, lid)));
+            let beside = lid
+                .filter(|lid| lid.place != Place::Instead)
+                .map(|lid| (lid.place, dim(lid_lines(stream.slots(), i, &ctx, lid))));
             let ctx = set_in(&ctx, entry.nested);
             let room = ctx.width;
-            let lines: Arc<Vec<Line>> = if let Some(lid) = lid.filter(|lid| !lid.over) {
-                // A click on the row that stands for a run opens the run. Looks
-                // at one background command, and one step done over where every
-                // step has a row, are still that step's.
-                own = Some((
-                    block.id,
-                    if pres.tool_output == ToolOutput::Group
-                        && !block
-                            .content
-                            .as_tool_call()
-                            .is_some_and(|c| c.idle_poll_job().is_some())
-                    {
-                        STEPS_ROW
-                    } else {
-                        kind
-                    },
-                ));
-                dim(lid_lines(slot, &ctx, lid))
+            let closed = lid.filter(|lid| lid.place == Place::Instead);
+            let lines: Arc<Vec<Line>> = if let Some(lid) = closed {
+                own = Some((block.id, if lid.opens_run { STEPS_ROW } else { kind }));
+                dim(lid_lines(stream.slots(), i, &ctx, lid))
             } else if entry.undone {
                 dim(slot.summary_rows(&ctx))
             } else if entry.excerpt {
@@ -7660,23 +7728,28 @@ impl Host {
                     lines
                 }
             };
-            // A tool call still running pulses its `●` mark white↔grey, so a live
-            // call reads apart from a finished one at a glance. Presentation, not
+            // A tool call still running blinks its `●` mark, so a live call reads
+            // apart from a finished one at a glance. Presentation, not
             // content: the block draws a still mark (`RenderCtx` carries no phase,
-            // by design), and the pulse is laid on here — the same layer that dims
-            // an undone block — where the injected tick legitimately lives. Only
-            // the dim half of the cycle restyles the mark; the bright half is the
-            // mark as drawn, so a still frame (tick 0) is the ordinary colour and
-            // a lid (its own liveness indicator) is left alone.
+            // by design), and the blink is laid on here — the same layer that dims
+            // an undone block — where the injected tick legitimately lives. Half
+            // of the cycle leaves the mark out; the other is the mark as drawn, so
+            // a still frame (tick 0) has it, and a lid (its own liveness
+            // indicator) is left alone.
             const PULSE_TICKS: u64 = 4; // ~440ms a phase at the ~110ms animation tick
-            let lines = if lid.is_none_or(|lid| lid.over)
+            let lines = if lid.is_none_or(|lid| lid.place != Place::Instead)
                 && !entry.undone
                 && (tick / PULSE_TICKS) % 2 == 1
                 && block.content.as_tool_call().is_some_and(|c| c.is_running())
             {
                 let mut rows = (*lines).clone();
                 if let Some(first) = rows.first_mut() {
-                    *first = first.restyle(0, 1, |_| crate::theme::fg(crate::theme::Role::Muted));
+                    // Restyling cuts the mark's one cell out as its own span.
+                    let mut row = first.restyle(0, 1, |style| style);
+                    if let Some(mark) = row.spans.first_mut() {
+                        *mark = mark.recut(" ");
+                    }
+                    *first = row;
                 }
                 Arc::new(rows)
             } else {
@@ -7688,8 +7761,7 @@ impl Host {
             // A lid's rows are a run's, not one block's, so `rows_at` cannot
             // measure them and the same skip is decided here instead — same
             // arithmetic, same reason.
-            let over = above.as_ref().map_or(0, |rows| rows.len());
-            let n = over + lines.len();
+            let n = lines.len() + beside.as_ref().map_or(0, |(_, rows)| rows.len());
             if out.len() >= want {
                 break;
             }
@@ -7730,29 +7802,24 @@ impl Host {
             let take = want.saturating_sub(out.len()).min(n - from_bottom);
             skipped += from_bottom;
             let (from, to) = (n - from_bottom - take, n - from_bottom);
-            window_into(
-                &mut out,
-                &mut owner,
-                &lines,
-                from.max(over) - over..to.max(over) - over,
-                if entry.nested {
-                    Some(Span::raw(" ".repeat(usize::from(pad + NEST))))
-                } else {
-                    opener(kind)
-                },
-                rect.w,
-                own,
-            );
-            if let Some(rows) = &above {
-                window_into(
-                    &mut out,
-                    &mut owner,
-                    rows,
-                    from.min(over)..to.min(over),
-                    opener(kind),
-                    rect.w,
-                    Some((block.id, STEPS_ROW)),
-                );
+            let lead = if entry.nested {
+                Some(Span::raw(" ".repeat(usize::from(pad + NEST))))
+            } else {
+                opener(kind)
+            };
+            // Top to bottom: the step, and the rows of its run on the side of it
+            // they belong.
+            let mut parts = vec![(&lines, lead, own)];
+            if let Some((place, rows)) = &beside {
+                let run = (rows, opener(kind), Some((block.id, STEPS_ROW)));
+                parts.insert(usize::from(*place == Place::Under), run);
+            }
+            let mut foot = n;
+            for (rows, lead, own) in parts.into_iter().rev() {
+                let head = foot - rows.len();
+                let window = from.clamp(head, foot) - head..to.clamp(head, foot) - head;
+                window_into(&mut out, &mut owner, rows, window, lead, rect.w, own);
+                foot = head;
             }
             if out.len() >= want {
                 break;
@@ -10278,7 +10345,8 @@ mod tests {
         assert_eq!(queued, vec!["tui-1"], "the other is still waiting");
     }
 
-    fn mark_fg_of(h: &Host, tick: u64) -> Option<crate::frame::Color> {
+    /// The call's mark and its colour: the first thing on the row naming the file.
+    fn mark_of(h: &Host, tick: u64) -> (String, Option<crate::frame::Color>) {
         let caps = crate::block::ShapeCaps::of(&crate::caps::Caps::default());
         let (lines, _) = h.stream_lines(
             Rect::sized(80, 20),
@@ -10290,13 +10358,10 @@ mod tests {
                 ..Moment::default()
             },
         );
-        // The call's opening row is the one naming the file; its first span is
-        // the `●` mark, whose colour the pulse moves.
-        lines
-            .iter()
-            .find(|l| l.plain().contains("a.rs"))
-            .and_then(|l| l.spans.iter().find(|s| !s.text.trim().is_empty()))
-            .map(|s| s.style.fg)?
+        let row = lines.iter().find(|l| l.plain().contains("a.rs")).unwrap();
+        let mut spans = row.spans.iter().filter(|s| !s.text.trim().is_empty());
+        let mark = spans.next().unwrap();
+        (mark.text.trim().to_string(), mark.style.fg)
     }
 
     #[test]
@@ -10401,36 +10466,36 @@ mod tests {
         assert_eq!(lines_of(&h), before, "and both leave no trace");
     }
 
-    /// A running tool call pulses its `●` mark white↔grey, so a live call reads
-    /// apart from a finished one at a glance.
+    /// A running tool call blinks its `●` mark, grey until it is known how the
+    /// call went, so a live call reads apart from a finished one at a glance.
     ///
     /// The block itself draws a still mark — its render is phase-free by design
-    /// (`RenderCtx` carries no tick) — and the host lays the pulse on from the
-    /// injected tick. So the mark's colour differs between the bright and dim
-    /// halves of the cycle, and the dim half is the muted grey.
+    /// (`RenderCtx` carries no tick) — and the host lays the blink on from the
+    /// injected tick: half of the cycle has the mark, and the other only its room.
     #[test]
-    fn a_running_tool_call_pulses_its_mark_between_ticks() {
+    fn a_running_tool_call_blinks_its_mark_between_ticks() {
         let h = host();
         emit_call(&h, None);
-        let bright = mark_fg_of(&h, 0);
-        let dim = mark_fg_of(&h, 4);
-        assert_ne!(bright, dim, "the mark must pulse between the two halves");
-        assert_eq!(
-            dim,
-            Some(crate::frame::Color::role(crate::theme::Role::Muted)),
-            "the dim half of the cycle is grey"
-        );
+        let grey = Some(crate::frame::Color::role(crate::theme::Role::Muted));
+        assert_eq!(mark_of(&h, 0), ("●".to_string(), grey));
+        assert_ne!(mark_of(&h, 4).0, "●");
+        let row = |tick| {
+            h.moment.write().unwrap().tick = tick;
+            let rows = stream_rows(&h, (80, 20));
+            rows.into_iter().find(|r| r.contains("a.rs")).unwrap()
+        };
+        assert_eq!(row(4), row(0).replace('●', " "), "nothing moves");
     }
 
-    /// A finished call does not pulse: presentation only moves the mark of a
+    /// A finished call does not blink: presentation only moves the mark of a
     /// call still in flight, so a landed one is the same colour at every tick.
     #[test]
-    fn a_finished_tool_call_does_not_pulse() {
+    fn a_finished_tool_call_does_not_blink() {
         let h = host();
         emit_call(&h, Some(crate::content::Outcome::Ok("ok".into())));
         assert_eq!(
-            mark_fg_of(&h, 0),
-            mark_fg_of(&h, 4),
+            mark_of(&h, 0),
+            mark_of(&h, 4),
             "a finished call's mark is steady across ticks"
         );
     }
@@ -16110,6 +16175,119 @@ mod tests {
             rows.iter().any(|r| r.contains("⎿ $ cargo test")),
             "{rows:?}"
         );
+        assert!(rows.iter().any(|r| r.contains("跑测试 · 1s")), "{rows:?}");
+        at(8_200);
+        assert!(h.show_slow_calls());
+        let rows = stream_rows(&h, size);
+        assert!(rows.iter().any(|r| r.contains("跑测试 · 3s")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_time_of_a_step_is_its_own_on_any_screen() {
+        let _locale = crate::i18n::test_lock();
+        let logged = |at, event| LoggedEvent { seq: 1, at, event };
+        let call = SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                id: "a".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"cargo test","intent":"跑测试"}"#.into(),
+            }],
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        };
+        // Ten seconds on this screen's clock are ten on the log's.
+        let at = |h: &Host, ms: u64| {
+            let mut moment = h.moment.write().unwrap();
+            moment.now = crate::moment::Timestamp::millis(ms);
+            moment.unix_ms = Some(1_000_000 + ms);
+            drop(moment);
+            h.show_slow_calls();
+        };
+        let shown = |h: &Host| written(h).into_iter().find(|r| r.contains("跑测试"));
+
+        // The person's answer is not the step's time.
+        let h = host();
+        h.absorb_logged(&logged(1_000_000, call.clone()));
+        at(&h, 100);
+        let question = atomcode_harness::seams::Question::plain("跑吗?", &["allow", "deny"]);
+        h.absorb_logged(&logged(
+            1_000_200,
+            SessionEvent::Asked { turn: 1, question },
+        ));
+        at(&h, 200);
+        at(&h, 60_000);
+        assert_eq!(shown(&h).unwrap(), "  ● 跑测试");
+        h.absorb_logged(&logged(
+            1_060_000,
+            SessionEvent::Answered {
+                turn: 1,
+                answer: Some("allow".into()),
+                by: "person".into(),
+                reason: None,
+            },
+        ));
+        at(&h, 60_100);
+        at(&h, 63_100);
+        assert_eq!(shown(&h).unwrap(), "  ● 跑测试 · 3s");
+
+        // A screen that comes to it later says how long it has really been.
+        let h = host();
+        h.absorb_logged(&logged(1_000_000, call));
+        at(&h, 60_000);
+        at(&h, 61_000);
+        assert_eq!(shown(&h).unwrap(), "  ● 跑测试 · 1m01s");
+    }
+
+    /// Every window of the conversation is a window of the whole of it, whatever
+    /// a run has listed and wherever its rows are cut.
+    #[test]
+    fn a_run_cut_by_the_edge_of_the_screen_draws_the_rows_it_would_draw_whole() {
+        let _locale = crate::i18n::test_lock();
+        let build = |words: &str| {
+            let h = host();
+            round(&h, 1, words, &[]);
+            for n in 2..=6 {
+                look(&h, n);
+            }
+            round(&h, 9, "完成。", &[]);
+            let stream = h.stream.read().unwrap();
+            let slots = stream.slots().iter().map(|s| s.block());
+            let ids: Vec<_> = slots
+                .filter(|b| b.kind() == "tool_call")
+                .map(|b| b.id)
+                .collect();
+            drop(stream);
+            (h, ids)
+        };
+        for words in ["", "先看看。"] {
+            for state in 0..4 {
+                let (h, ids) = build(words);
+                if state & 1 == 1 {
+                    h.toggle_block(ids[0], STEPS_ROW);
+                }
+                if state & 2 == 2 {
+                    h.toggle_block(ids[0], "tool_call");
+                }
+                let whole = written(&h);
+                let size = (100, 7);
+                h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+                let room = stream_rows(&h, size).len();
+                assert!(room < whole.len(), "nothing is cut: {whole:?}");
+                for up in 0..=whole.len() - room {
+                    h.moment.write().unwrap().scroll = crate::moment::ScrollPos(up);
+                    let rows: Vec<_> = stream_rows(&h, size)
+                        .iter()
+                        .map(|r| r.trim_end().to_string())
+                        .collect();
+                    let end = whole.len() - up;
+                    assert_eq!(rows, whole[end - room..end], "{words:?} {state} {up}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -16418,51 +16596,162 @@ mod tests {
             .any(shows_waiting));
     }
 
+    /// The step a run test does over and over: a file read, for a reason.
+    fn look(h: &Host, n: u32) {
+        let args =
+            serde_json::json!({"file_path": format!("{n}.rs"), "intent": format!("看第{n}个")});
+        let id = format!("c{n}");
+        round(h, n, "", &[(&id, "read_file", args, Some(("ok", false)))]);
+    }
+
     #[test]
-    fn a_run_shows_its_last_steps_while_it_is_being_done_and_one_row_after() {
+    fn a_run_lists_every_step_while_it_is_being_done_and_closes_after() {
         // What is worth watching happen is not worth reading afterwards. While
-        // the turn runs the last few steps are listed, finished or not, and the
-        // rows stop growing; when it ends, or something is said, the run is one
-        // row.
+        // the turn runs every step has a row; when it ends, or something is
+        // said, what is left is what the steps were for and what they came to.
         let _locale = crate::i18n::test_lock();
         let h = host();
         h.set_activity(crate::moment::Activity::Working);
-        let step = |n: u32, done: bool| {
-            let args =
-                serde_json::json!({"file_path": format!("{n}.rs"), "intent": format!("看第{n}个")});
-            let id = format!("c{n}");
-            let result = done.then_some(("ok", false));
-            round(&h, n, "", &[(&id, "read_file", args, result)]);
-        };
-        step(1, true);
-        assert_eq!(written(&h), ["  ● 看第1个"], "one step needs no summary");
-        step(2, true);
-        step(3, true);
-        let all = written(&h);
-        assert_eq!(all, ["  ● 看第1个", "  ● 看第2个", "  ● 看第3个"]);
-        for n in 4..20 {
-            step(n, true);
-            let (a, b) = (n - 2, n - 1);
-            assert_eq!(
-                written(&h),
-                [
-                    format!("  ● 查看文件 {n} 次 ▸"),
-                    format!("    ● 看第{a}个"),
-                    format!("    ● 看第{b}个"),
-                    format!("    ● 看第{n}个"),
-                ],
-                "a new step takes the place of an old one"
-            );
+        let mut all = Vec::new();
+        for n in 1..=9 {
+            look(&h, n);
+            all.push(format!("  ● 看第{n}个"));
+            assert_eq!(written(&h), all, "a row more, and none of them moves");
         }
         h.set_activity(crate::moment::Activity::Idle);
-        assert_eq!(written(&h), ["  ● 查看文件 19 次 ▸"]);
+        assert_eq!(written(&h), ["  ● 看第1个", "", "    查看文件 9 次 ▸"]);
 
         // The same when the model says something, with the turn still running.
         h.set_activity(crate::moment::Activity::Working);
-        step(20, true);
-        assert_eq!(written(&h).len(), 4);
-        round(&h, 21, "原因找到了。", &[]);
-        assert_eq!(written(&h), ["  ● 查看文件 20 次 ▸", "", "● 原因找到了。"]);
+        look(&h, 10);
+        assert_eq!(written(&h).len(), 10);
+        round(&h, 11, "原因找到了。", &[]);
+        assert_eq!(
+            written(&h),
+            [
+                "  ● 看第1个",
+                "",
+                "    查看文件 10 次 ▸",
+                "",
+                "● 原因找到了。"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_is_headed_by_what_was_said_before_it_or_by_its_first_step() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        let read = |id: &'static str, failed: bool| {
+            let args = serde_json::json!({"file_path": id, "intent": format!("看 {id}")});
+            (id, "read_file", args, Some(("no such file", failed)))
+        };
+        round(&h, 1, "先看两个。", &[read("a", false), read("b", false)]);
+        let patch = serde_json::json!({"patch": "…", "intent": "改三个文件"});
+        round(
+            &h,
+            2,
+            "",
+            &[
+                ("p", "apply_patch", patch, Some(("3 files", false))),
+                read("c", false),
+                read("d", true),
+            ],
+        );
+        assert_eq!(
+            written(&h),
+            [
+                "● 先看两个。",
+                "",
+                "  查看文件 2 次 ▸",
+                "",
+                "  ● 改三个文件",
+                "",
+                "  ● 看 c",
+                "",
+                "    查看文件 2 次 · 1 步失败 ▸",
+            ]
+        );
+        // The dot is the run's: red for the step behind it that failed.
+        let frame = h.compose((100, 60));
+        let part = frame.part("stream").unwrap();
+        let dot = |what: &str| {
+            let row = part.lines.iter().find(|l| l.plain().contains(what));
+            let spans = &row.unwrap().spans;
+            spans.iter().find(|s| s.text.contains('●')).unwrap().style
+        };
+        assert_eq!(
+            dot("看 c"),
+            crate::theme::fg(crate::theme::Role::Error),
+            "its first step worked, but the run did not"
+        );
+    }
+
+    #[test]
+    fn opening_a_run_headed_by_its_first_step_says_that_step_once() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        for n in 1..=3 {
+            look(&h, n);
+        }
+        let size = (100, 60);
+        let closed = ["  ● 看第1个", "", "    查看文件 3 次 ▸"];
+        let open = [
+            "  ● 看第1个",
+            "",
+            "    查看文件 3 次 ▾",
+            "    ● 看第2个",
+            "    ● 看第3个",
+        ];
+        assert_eq!(written(&h), closed);
+        let click = |row: u16| {
+            let y = h.compose(size).part("stream").unwrap().rect.y + row;
+            let (id, kind) = h.block_at(6, y).unwrap();
+            h.held_open_while(6, y, id, || h.toggle_block(id, kind));
+        };
+        // Either row of a closed run opens it; the row with the arrow closes it.
+        for row in [0, 2] {
+            click(row);
+            assert_eq!(written(&h), open);
+            click(2);
+            assert_eq!(written(&h), closed);
+        }
+        // Open, the heading is that step, and answers like the ones under it.
+        click(0);
+        click(0);
+        let rows = written(&h);
+        assert_eq!(rows[0], open[0]);
+        assert!(rows[1].contains("ReadFile(1.rs)"), "{rows:?}");
+        assert_eq!(rows[rows.len() - 4..], open[1..], "{rows:?}");
+    }
+
+    #[test]
+    fn a_step_done_over_takes_one_row_while_the_run_goes_on() {
+        let _locale = crate::i18n::test_lock();
+        let h = host();
+        h.set_activity(crate::moment::Activity::Working);
+        look(&h, 1);
+        for n in 2..=4 {
+            let args = serde_json::json!({"command": "make test", "intent": "运行测试"});
+            let id = format!("t{n}");
+            round(&h, n, "", &[(&id, "bash", args, Some(("ok", false)))]);
+        }
+        look(&h, 5);
+        let rows = ["  ● 看第1个", "  ● 运行测试 ×3", "  ● 看第5个"];
+        assert_eq!(written(&h), rows);
+        // Opening it is about that step, and does not keep the run open.
+        let y = h.compose((100, 60)).part("stream").unwrap().rect.y + 1;
+        let (id, kind) = h.block_at(6, y).unwrap();
+        assert_eq!(kind, "tool_call");
+        h.toggle_block(id, kind);
+        assert!(written(&h).iter().any(|r| r.contains("$ make test")));
+        h.toggle_block(id, kind);
+        assert_eq!(written(&h), rows);
+        h.set_activity(crate::moment::Activity::Idle);
+        assert_eq!(
+            written(&h),
+            ["  ● 看第1个", "", "    查看文件 2 次 · 运行命令 3 次 ▸"]
+        );
     }
 
     #[test]
@@ -16488,11 +16777,13 @@ mod tests {
         assert_eq!(
             written(&h),
             [
-                "  ● 运行命令 6 次 ▸",
-                "    ● 第0步",
-                "      ⎿ $ make 0",
-                "    ● 第4步",
-                "    ● 第5步",
+                "  ● 第0步 · 2s",
+                "    ⎿ $ make 0",
+                "  ● 第1步",
+                "  ● 第2步",
+                "  ● 第3步",
+                "  ● 第4步",
+                "  ● 第5步",
             ]
         );
         // Words after it do not make it history.
@@ -16500,9 +16791,10 @@ mod tests {
         assert_eq!(
             written(&h),
             [
-                "  ● 运行命令 6 次 ▸",
-                "    ● 第0步",
-                "      ⎿ $ make 0",
+                "  ● 第0步 · 2s",
+                "    ⎿ $ make 0",
+                "",
+                "    运行命令 6 次 ▸",
                 "",
                 "● 先说一句。",
             ]
@@ -16510,7 +16802,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_left_in_the_background_takes_no_place_from_the_work_going_on() {
+    fn a_command_left_in_the_background_stays_listed_when_its_run_closes() {
         let _locale = crate::i18n::test_lock();
         let h = host();
         h.set_activity(crate::moment::Activity::Working);
@@ -16531,16 +16823,18 @@ mod tests {
             let id = format!("c{n}");
             round(&h, n, "", &[(&id, "bash", args, Some(("ok", false)))]);
         }
+        assert_eq!(written(&h).len(), 9, "each of them while they are done");
+        round(&h, 10, "都好了。", &[]);
         assert_eq!(
             written(&h),
             [
-                "  ● 运行命令 9 次 ▸",
-                "    ● 启动服务1 · 后台运行中",
+                "  ● 启动服务1 · 后台运行中",
+                "",
+                "    运行命令 9 次 ▸",
                 "    ● 启动服务2 · 后台运行中",
                 "    ● 启动服务3 · 后台运行中",
-                "    ● 第7步",
-                "    ● 第8步",
-                "    ● 第9步",
+                "",
+                "● 都好了。",
             ]
         );
     }
@@ -16558,7 +16852,7 @@ mod tests {
             .write()
             .unwrap()
             .set_undone([1].into(), Default::default());
-        assert_eq!(written(&h).last().unwrap(), "  ● 查看文件 3 次 ▸");
+        assert_eq!(written(&h).last().unwrap(), "  查看文件 3 次 ▸");
         let frame = h.compose((100, 60));
         let part = frame.part("stream").unwrap();
         let row = part.lines.iter().find(|l| l.plain().contains("查看文件"));
@@ -16602,12 +16896,9 @@ mod tests {
         }
         h.set_activity(crate::moment::Activity::Idle);
         let rows = written(&h);
-        assert_eq!(
-            rows[..2],
-            ["  ● 运行命令 9 次 ▸", "    ● 第1步"],
-            "{rows:?}"
-        );
-        assert!(rows.last().unwrap().contains("output 1"), "{rows:?}");
+        assert_eq!(rows.first().unwrap(), "  ● 第1步", "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("output 1")), "{rows:?}");
+        assert_eq!(rows.last().unwrap(), "    运行命令 9 次 ▸", "{rows:?}");
         assert!(!rows.iter().any(|r| r.contains("第2步")), "{rows:?}");
     }
 
@@ -16635,9 +16926,15 @@ mod tests {
         assert_eq!(
             written(&h),
             [
-                "  ● 查看文件 2 次 ▸",
+                "  ● 看 a.rs",
+                "",
+                "    查看文件 2 次 ▸",
+                "",
                 "  ● 改三个文件",
-                "  ● 查看文件 2 次 ▸"
+                "",
+                "  ● 看 c.rs",
+                "",
+                "    查看文件 2 次 ▸"
             ]
         );
     }
@@ -19483,20 +19780,17 @@ mod tests {
                 [
                     "● 先看两个。",
                     "",
-                    "  ● 查看文件 2 次 ▾",
+                    "  查看文件 2 次 ▾",
                     "    ● 看 a",
                     "    ● 看 b",
                     "",
                     "● 再看两个。",
                     "",
-                    "  ● 查看文件 2 次 ▸",
+                    "  查看文件 2 次 ▸",
                 ]
             );
             h.toggle_block(step, STEPS_ROW);
-            assert_eq!(
-                written(&h)[2..5],
-                ["  ● 查看文件 2 次 ▸", "", "● 再看两个。"]
-            );
+            assert_eq!(written(&h)[2..5], ["  查看文件 2 次 ▸", "", "● 再看两个。"]);
         }
     }
 

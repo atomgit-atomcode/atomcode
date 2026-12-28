@@ -1390,6 +1390,8 @@ mod tests {
 
     #[test]
     fn both_freeze_paths_hand_the_last_live_render_to_the_painter() {
+        // Rows are kept per language, and other tests change it.
+        let _locale = crate::i18n::test_lock();
         let ctx = RenderCtx::bare(45);
         let text = "  \n# Heading\n\n```rust\nlet n = 1;\n```\n\n".to_owned()
             + &"中文 [link](https://example.org)\n".repeat(400);
@@ -1540,6 +1542,8 @@ mod tests {
 
     #[test]
     fn pending_rows_are_bounded_even_across_history_pages_and_large_links() {
+        // Rows are kept per language, and other tests change it.
+        let _locale = crate::i18n::test_lock();
         let mut stream = Stream::new();
         let ctx = RenderCtx::bare(40);
         let first = stream.writer("p").emit(Coord::default(), text("first"));

@@ -42,9 +42,13 @@ struct Open {
     thought: Option<Streaming>,
     /// Tool calls waiting for their result, by `call_id`.
     calls: HashMap<String, (BlockId, ToolCallBlock)>,
-    /// When the redraw beat first saw each of them still waiting. The screen's
-    /// clock, not the log's: the two may be on different machines.
-    waiting: HashMap<String, crate::moment::Timestamp>,
+    /// How long each of them has been running.
+    waiting: HashMap<String, Wait>,
+    /// When each of them could begin, on the log's clock: when it was made, or
+    /// when the person had answered.
+    called_at: HashMap<String, u64>,
+    /// When the redraw beat first saw the question on the screen.
+    held: Option<u64>,
     /// Background commands this turn started, by job id. The row that started
     /// one stays open until the command ends, so a later look at it lands there
     /// instead of on a row of its own.
@@ -91,6 +95,16 @@ struct Open {
 
 /// How long a step runs before its row says what it is running.
 const SLOW_AFTER_MS: u64 = 1_000;
+
+/// How long a call has been running.
+///
+/// On the screen's clock from when the redraw beat first saw it: the log's may
+/// be another machine's. What it had run by then only the log knows, and that is
+/// next to nothing except on a screen that came to the call later.
+struct Wait {
+    since: u64,
+    before: u64,
+}
 
 impl Open {
     /// Put what a `bash_poll` or `bash_kill` found on the row that started the
@@ -341,30 +355,61 @@ impl Producer for Transcript {
         out.amend(*id, Arc::new(block.with(Outcome::Pending)))
     }
 
-    fn slow_calls(&self, now: crate::moment::Timestamp) -> Vec<String> {
+    fn slow_calls(&self, now: crate::moment::Timestamp, wall: Option<u64>) -> Vec<(String, u64)> {
+        let now = now.as_millis();
         let mut open = self.open.lock().expect("transcript poisoned");
-        let Open { calls, waiting, .. } = &mut *open;
+        let Open {
+            calls,
+            waiting,
+            called_at,
+            held,
+            asked,
+            ..
+        } = &mut *open;
         waiting.retain(|id, _| calls.contains_key(id));
+        called_at.retain(|id, _| calls.contains_key(id));
+        // While a question is up the time is the person's, not a step's. Not one
+        // a member asked: it is the member's own work that waits for it.
+        let asking = asked.as_ref().is_some_and(|(_, q)| q.asker.is_none());
+        if asking {
+            held.get_or_insert(now);
+            return Vec::new();
+        }
+        if let Some(from) = held.take() {
+            for wait in waiting.values_mut() {
+                wait.since += now.saturating_sub(from);
+            }
+        }
         calls
             .iter()
-            .filter(|(_, (_, block))| matches!(block.outcome, Outcome::Pending) && !block.slow)
-            .filter(|(id, _)| {
-                let since = *waiting.entry((*id).clone()).or_insert(now);
-                now.as_millis().saturating_sub(since.as_millis()) >= SLOW_AFTER_MS
+            .filter(|(_, (_, block))| matches!(block.outcome, Outcome::Pending))
+            .filter_map(|(id, (_, block))| {
+                let wait = waiting.entry(id.clone()).or_insert_with(|| {
+                    let began = called_at.get(id).copied().filter(|at| *at > 0);
+                    let before = wall
+                        .zip(began)
+                        .map_or(0, |(wall, at)| wall.saturating_sub(at));
+                    Wait {
+                        since: now,
+                        before: if before < SLOW_AFTER_MS { 0 } else { before },
+                    }
+                });
+                let ms = now.saturating_sub(wait.since);
+                let secs = (wait.before + ms) / 1_000;
+                (ms >= SLOW_AFTER_MS && block.waited != Some(secs)).then(|| (id.clone(), secs))
             })
-            .map(|(id, _)| id.clone())
             .collect()
     }
 
-    fn show_slow(&self, call_id: &str, out: &mut StreamWriter<'_>) -> bool {
+    fn show_slow(&self, call_id: &str, secs: u64, out: &mut StreamWriter<'_>) -> bool {
         let mut open = self.open.lock().expect("transcript poisoned");
         let Some((id, block)) = open.calls.get_mut(call_id) else {
             return false;
         };
-        if block.slow || !matches!(block.outcome, Outcome::Pending) {
+        if block.waited == Some(secs) || !matches!(block.outcome, Outcome::Pending) {
             return false;
         }
-        block.slow = true;
+        block.waited = Some(secs);
         out.amend(*id, Arc::new(block.clone()))
     }
 
@@ -660,6 +705,7 @@ impl Producer for Transcript {
                         .is_some_and(|job| open.jobs.contains_key(&job));
                     let id = out.open(at, Arc::new(block.with(Outcome::Pending)));
                     open.calls.insert(call.id.clone(), (id, block));
+                    open.called_at.insert(call.id.clone(), logged.at);
                 }
             }
 
@@ -973,6 +1019,9 @@ impl Producer for Transcript {
             // place, so the words the person was deciding between stay where
             // they were and only the answer is filled in.
             SessionEvent::Answered { answer, by, .. } => {
+                if open.asked.as_ref().is_some_and(|(_, q)| q.asker.is_none()) {
+                    open.called_at.values_mut().for_each(|at| *at = logged.at);
+                }
                 let by_mode = by == atomcode_harness::seams::ANSWERED_BY_MODE;
                 let said = match (answer, &open.asked) {
                     // The label the asker gave the value it sent back, so the

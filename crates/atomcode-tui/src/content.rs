@@ -1402,6 +1402,11 @@ pub enum Outcome {
 /// of two that happen to agree today. See `host::inset`.
 pub(crate) const GUTTER: usize = 2;
 
+/// How much of the command it is running a step shows, in rows and in cells of
+/// each: a hint of what is going on, not a wall across the screen.
+const RUNNING_ROWS: usize = 5;
+const RUNNING_CELLS: usize = 72;
+
 /// How much of a new file its row shows before a click, in lines: enough to see
 /// what kind of file it is. The whole of it is what the click is for.
 const WRITE_EXCERPT: usize = 10;
@@ -1485,8 +1490,9 @@ pub struct ToolCallBlock {
     pub dir: Option<String>,
     /// Latest live activity, never reconstructed from or written to the session log.
     pub progress: Option<String>,
-    /// It has been running long enough for its command to be worth a row.
-    pub slow: bool,
+    /// For how many seconds it has been running, once that is long enough for
+    /// its command to be worth showing.
+    pub waited: Option<u64>,
     /// The background command this call started, or asked after.
     pub job: Option<Job>,
     /// What it found out is on the row that started the job; see
@@ -1653,14 +1659,15 @@ impl ToolCallBlock {
         })
     }
 
-    /// The mark a step opens with: a dot, whose colour is how it went — green
-    /// when it worked, red when it failed. A grey tick for the ones that worked
+    /// The mark a step opens with: a dot, whose colour is how it went — grey
+    /// while nobody knows, green when it worked, red when it failed. White is
+    /// the mark of what the model says. A grey tick for the ones that worked
     /// was tried (2026-12-27) and left a reader checking the shape of a small
     /// glyph to learn whether anything had gone wrong. A failure also says so in
     /// words, for a terminal without colour.
     fn mark(&self, caps: &ShapeCaps) -> (&'static str, Style) {
         if self.is_running() {
-            (caps.g(Glyph::ToolMark), theme::fg(Role::Accent))
+            (caps.g(Glyph::ToolMark), muted())
         } else if self.is_failed() {
             (caps.g(Glyph::ToolMark), bad())
         } else if self.is_interrupted() {
@@ -1708,8 +1715,8 @@ impl ToolCallBlock {
             || matches!(self.job, Some(Job::Exited(code)) if code != 0)
     }
 
-    /// Whether this call is still running. The host pulses a running call's `●`
-    /// mark (white↔grey) so a live call reads apart from a finished one at a
+    /// Whether this call is still running. The host blinks a running call's `●`
+    /// mark so a live call reads apart from a finished one at a
     /// glance — presentation applied where the tick lives, not here (the mark
     /// this block draws is a still colour; `RenderCtx` carries no phase).
     pub fn is_running(&self) -> bool {
@@ -1818,7 +1825,7 @@ impl ToolCallBlock {
             outcome: Outcome::Pending,
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         }
@@ -1858,7 +1865,7 @@ impl ToolCallBlock {
             name: self.name.clone(),
             args: self.args.clone(),
             progress: self.progress.clone().filter(|_| pending),
-            slow: self.slow && pending,
+            waited: self.waited.filter(|_| pending),
             job,
             told: self.told,
             outcome,
@@ -2130,6 +2137,43 @@ impl ToolCallBlock {
         )
     }
 
+    /// What a step is running, under it: the first lines of a command, a row
+    /// each and cut to [`RUNNING_CELLS`]. Where it runs is left out; opening the
+    /// step shows the whole of it.
+    fn running_rows(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let room = &RenderCtx {
+            width: ctx.width.min(RUNNING_CELLS as u16),
+            ..*ctx
+        };
+        let subject = self.subject();
+        if look(&self.name).verb != Some(Verb::Shell) {
+            return vec![self.under(&self.called(&subject), muted(), room)];
+        }
+        let called = self.called(crate::text::without_leading_cd(&subject));
+        let gutter = format!("{}{} ", " ".repeat(GUTTER), ctx.caps.g(Glyph::Gutter));
+        let margin = " ".repeat(width::str_width(&gutter));
+        let mut said = called.lines().map(flatten).filter(|l| !l.is_empty());
+        let mut rows: Vec<Line> = said
+            .by_ref()
+            .take(RUNNING_ROWS)
+            .enumerate()
+            .map(|(i, said)| {
+                let lead = if i == 0 { &gutter } else { &margin };
+                let row = vec![
+                    Span::styled(lead.clone(), muted()),
+                    Span::styled(said, muted()),
+                ];
+                fitted(Line::from_spans(row), usize::from(room.width))
+            })
+            .collect();
+        if let Some(last) = rows.last_mut().filter(|_| said.next().is_some()) {
+            if !last.plain().ends_with('…') {
+                *last = ellipsized(last, usize::from(room.width));
+            }
+        }
+        rows
+    }
+
     /// Keep the outcome in words even when the call itself fills the row.
     fn folded_note(&self, line: &mut Line, note: &str, style: Style, w: usize) {
         if line.width() + 3 + width::str_width(note) <= w {
@@ -2154,6 +2198,18 @@ impl ToolCallBlock {
             ])
             .truncate(w as usize),
         )
+    }
+
+    /// Whether this step was given a reason, and so can head a run of them.
+    pub(crate) fn says_why(&self) -> bool {
+        self.reason().is_some()
+    }
+
+    /// `● 查看项目顶层结构` over a run that began with this step, one row. The
+    /// dot is the run's and not the step's ([`Tally::dot`]).
+    pub(crate) fn heading_line(&self, dot: Span, w: u16) -> Line {
+        let said = Span::styled(self.reason().unwrap_or_default(), fold());
+        fitted(Line::from_spans(vec![dot, said]), w as usize)
     }
 
     /// Which kind of step this is, for the row a run of them closes into.
@@ -2217,13 +2273,18 @@ impl Tally {
             .all(|n| *n == 0)
     }
 
-    /// `● 查看文件 6 次 · 搜索 2 次 · 运行命令 4 次 ▸`, the arrow turned down while
-    /// the steps are listed under it.
+    /// The mark of a run: the one a step has, red when any of them failed.
+    pub(crate) fn dot(&self) -> Span {
+        let style = if self.failed > 0 { bad() } else { ok() };
+        Span::styled(format!("{} ", Caps::default().g(Glyph::ToolMark)), style)
+    }
+
+    /// `查看文件 6 次 · 搜索 2 次 · 运行命令 4 次 ▸` after `lead`, the arrow turned
+    /// down while the steps are listed under it.
     ///
-    /// The dot is the one a step has: red when any of them failed, and the row
-    /// then says how many — a failure is the one thing closing them must not
-    /// hide.
-    pub(crate) fn line(&self, open: bool, w: u16) -> Line {
+    /// When any of them failed the row says how many — a failure is the one
+    /// thing closing them must not hide.
+    pub(crate) fn line(&self, lead: Span, open: bool, w: u16) -> Line {
         let w = w as usize;
         let caps = Caps::default();
         let of = |sort: StepSort| self.sorts[sort as usize] as usize;
@@ -2250,11 +2311,18 @@ impl Tally {
             },
         );
         said.extend(rest);
-        let dot = if self.failed > 0 { bad() } else { ok() };
-        let mut line = Line::from_spans(vec![
-            Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), dot),
-            Span::styled(said.join(" · "), fold()),
-        ]);
+        let mut line = Line::from_spans(vec![lead]);
+        // The figures are what the eye goes to the row for.
+        let said = said.join(" · ");
+        let mut rest = said.as_str();
+        while !rest.is_empty() {
+            let figures = rest.starts_with(|c: char| c.is_ascii_digit());
+            let end = rest.find(|c: char| c.is_ascii_digit() != figures);
+            let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+            let style = if figures { fold().bold() } else { fold() };
+            line.push(Span::styled(part.to_string(), style));
+            rest = after;
+        }
         if self.failed > 0 {
             let failed = t(Msg::StepsFailed {
                 count: self.failed as usize,
@@ -2749,8 +2817,8 @@ impl Content for ToolCallBlock {
         if let Some(progress) = self.progress.as_deref().filter(|_| self.is_running()) {
             fields.push(progress);
         }
-        let live = format!("{:?}:{}:{}", self.job, self.slow, self.told);
-        if live != "None:false:false" {
+        let live = format!("{:?}:{:?}:{}", self.job, self.waited, self.told);
+        if live != "None:None:false" {
             fields.push(&live);
         }
         hash_of(&fields)
@@ -2787,9 +2855,10 @@ impl Content for ToolCallBlock {
     ///
     /// A second row only for what cannot wait for a click:
     ///
-    /// * a step that has been running for a while (`slow`) says what is running,
-    ///   or how far it has got. Not from the start — most steps are over at
-    ///   once, and a row that comes and goes bounces everything below it;
+    /// * a step that has been running for a while (`waited`) says for how long,
+    ///   and what is running or how far it has got. Not from the start — most
+    ///   steps are over at once, and a row that comes and goes bounces
+    ///   everything below it;
     /// * a failure whose cause does not fit beside the reason.
     fn summary_lines(&self, ctx: &RenderCtx) -> Vec<Line> {
         let w = ctx.width as usize;
@@ -2817,11 +2886,15 @@ impl Content for ToolCallBlock {
             Span::styled(reason, self.folded_style()),
         ]);
         if running {
+            if let Some(secs) = self.waited {
+                let time = crate::text::compact_duration(secs * 1_000);
+                reserve_status(&mut head, &time, muted(), w);
+            }
             let mut rows = vec![fitted(head, w)];
             if let Some(progress) = progress {
                 rows.push(self.under(progress, muted(), ctx));
-            } else if self.slow {
-                rows.push(self.under(&self.called(&self.subject()), muted(), ctx));
+            } else if self.waited.is_some() {
+                rows.extend(self.running_rows(ctx));
             }
             return rows;
         }
@@ -5009,7 +5082,7 @@ mod tests {
         );
 
         let mut slow = call();
-        slow.slow = true;
+        slow.waited = Some(6);
         let slow = slow.summary_lines(&ctx);
         assert_eq!(slow.len(), 2, "{slow:?}");
         assert!(slow[1].plain().contains("$ grep -n test"), "{slow:?}");
@@ -5040,7 +5113,10 @@ mod tests {
             assert!(step.reading_text(&ctx).starts_with('✗'));
             let mut tally = Tally::default();
             tally.add(&step);
-            assert!(tally.line(false, 100).plain().contains("1 步失败"));
+            assert!(tally
+                .line(tally.dot(), false, 100)
+                .plain()
+                .contains("1 步失败"));
         }
         let failed = ran("bash", "[exit code 7]");
         assert!(failed.is_done_over_by(&failed), "the same again");
@@ -5090,20 +5166,23 @@ mod tests {
         for _ in 0..3 {
             tally.add(&worked);
         }
-        let row = tally.line(false, 100);
+        let row = tally.line(tally.dot(), false, 100);
         assert_eq!(row.plain(), "● 查看文件 3 次 ▸");
         assert_eq!(row.spans[0].style, ok());
         tally.add(&failed);
         tally.add(&call("grep", Outcome::Ok("fine".into())));
         tally.add(&call("something_else", Outcome::Ok("fine".into())));
-        let row = tally.line(true, 100);
+        let row = tally.line(tally.dot(), true, 100);
         assert_eq!(
             row.plain(),
             "● 查看文件 3 次 · 搜索 1 次 · 运行命令 1 次 · 其他 1 步 · 1 步失败 ▾"
         );
         assert_eq!(row.spans[0].style, bad());
         for w in 0..60 {
-            assert!(tally.line(false, w).width() <= w as usize, "{w}");
+            assert!(
+                tally.line(tally.dot(), false, w).width() <= w as usize,
+                "{w}"
+            );
         }
     }
 
@@ -6761,7 +6840,7 @@ mod tests {
                 outcome: Outcome::Failed("no such file or directory".into()),
                 dir: None,
                 progress: None,
-                slow: false,
+                waited: None,
                 job: None,
                 told: false,
             }),
@@ -6848,7 +6927,7 @@ mod tests {
             ),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         };
@@ -6871,7 +6950,7 @@ mod tests {
             ),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         };
@@ -6916,7 +6995,7 @@ mod tests {
             outcome: Outcome::Ok(format!("@@ -0,0 +1 @@\n+{text}")),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         };
@@ -6952,7 +7031,7 @@ mod tests {
             outcome: Outcome::Ok("Created a.html (15 bytes, 2 lines)".into()),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         };
@@ -7898,7 +7977,7 @@ mod tests {
         // Under a reason, the `⎿` row is the same phrase.
         let args = serde_json::json!({ "command": "cd /work/proj && make", "intent": "构建" });
         let mut slow = ToolCallBlock::pending("c", "bash", args.to_string()).ran_in("/work/proj");
-        slow.slow = true;
+        slow.waited = Some(6);
         let rows: Vec<String> = slow.summary_lines(&ctx).iter().map(Line::plain).collect();
         assert!(rows[1].contains("⎿ $ make"), "{rows:?}");
     }
@@ -7926,16 +8005,42 @@ mod tests {
         assert!(rows.iter().all(|r| width::str_width(r) <= 60), "{rows:?}");
     }
 
-    /// A folded call whose command wraps says it was cut: the row it keeps ends
-    /// in `…` rather than wherever the wrap fell.
+    /// A step in flight shows its command as it was written, a line a row, and
+    /// for how long it has been running.
+    #[test]
+    fn a_running_command_is_shown_line_by_line_with_its_time() {
+        let command = "cd /work && python3 - <<'EOF'\nimport re\n\n    print(1)\nEOF";
+        let args = serde_json::json!({ "command": command, "intent": "改一处" });
+        let mut call = ToolCallBlock::pending("c", "bash", args.to_string());
+        call.waited = Some(66);
+        let ctx = crate::block::RenderCtx::bare(60);
+        let rows: Vec<String> = call.summary_lines(&ctx).iter().map(Line::plain).collect();
+        assert_eq!(
+            rows,
+            [
+                "● 改一处 · 1m06s",
+                "  ⎿ $ python3 - <<'EOF'",
+                "    import re",
+                "    print(1)",
+                "    EOF",
+            ]
+        );
+    }
+
+    /// A folded call whose command is too long says it was cut: the last row it
+    /// keeps ends in `…` rather than wherever the wrap fell.
     #[test]
     fn a_folded_command_cut_short_ends_in_an_ellipsis() {
-        let command = "find . -path ./node_modules -prune -o -path ./.git -prune -o -type f -print | sort | head -100";
+        let command = "find . -path ./node_modules -prune -o -type f -print | sort\n".repeat(9);
         let args = serde_json::json!({ "command": command, "intent": "列出全部文件" });
         let mut call = ToolCallBlock::pending("c", "bash", args.to_string());
-        call.slow = true;
+        call.waited = Some(6);
         let rows = call.summary_lines(&crate::block::RenderCtx::bare(60));
-        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows.len(), 1 + RUNNING_ROWS, "{rows:?}");
+        // A long one does not reach across a wide screen.
+        for row in &call.summary_lines(&crate::block::RenderCtx::bare(200))[1..] {
+            assert!(row.width() <= RUNNING_CELLS, "{row:?}");
+        }
         let last = rows.last().expect("the command row").plain();
         assert!(last.contains('…'), "{last:?}");
         assert!(width::str_width(&last) <= 60, "{last:?}");
@@ -8279,8 +8384,8 @@ mod tests {
         for _ in 0..12 {
             tally.add(&failed);
         }
-        assert_eq!(tally.line(false, 8).plain(), "失败");
-        assert_eq!(tally.line(false, 9).plain(), "12 步失败");
+        assert_eq!(tally.line(tally.dot(), false, 8).plain(), "失败");
+        assert_eq!(tally.line(tally.dot(), false, 9).plain(), "12 步失败");
     }
 
     #[test]
@@ -8402,7 +8507,7 @@ mod unread_page_display_tests {
             outcome: Outcome::Failed(result.into()),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         }
@@ -8510,7 +8615,7 @@ mod edit_mismatch_display_tests {
             outcome: Outcome::Failed(detail.into()),
             dir: None,
             progress: None,
-            slow: false,
+            waited: None,
             job: None,
             told: false,
         };
@@ -8550,7 +8655,7 @@ mod edit_mismatch_display_tests {
                 outcome,
                 dir: None,
                 progress: None,
-                slow: false,
+                waited: None,
                 job: None,
                 told: false,
             };
