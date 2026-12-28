@@ -114,7 +114,7 @@ impl TokenProvider for LiveTokenProvider {
                 Ok(Some(auth.access_token))
             }
             Err(error) => {
-                // The cause may quote the answer of the login service.
+                // For the log only: it may quote what the login service answered.
                 tracing::warn!("atomgit: the refused login could not be renewed: {error:#}");
                 match oauth::classify_auth_recovery_error(&error) {
                     oauth::AuthRecoveryFailureKind::ReauthenticationRequired => Ok(None),

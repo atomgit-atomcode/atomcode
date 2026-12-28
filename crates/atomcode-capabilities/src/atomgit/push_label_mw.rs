@@ -30,17 +30,18 @@ fn is_git_push(arguments: &str) -> bool {
 
 pub struct GitPushLabelMiddleware {
     working_dir: PathBuf,
-    /// The user tree whose `auth.toml` holds the login used for the label.
-    user_dir: PathBuf,
+    /// The login used for the label. One for all pushes: it knows what it just renewed.
+    login: Arc<LiveTokenProvider>,
     pending: Arc<Mutex<HashSet<String>>>, // call_ids of in-flight git push
     ensured: Arc<Mutex<HashSet<String>>>, // "owner/repo@base" already labelled
 }
 
 impl GitPushLabelMiddleware {
+    /// `user_dir` is the user tree whose `auth.toml` holds the login.
     pub fn new(working_dir: PathBuf, user_dir: PathBuf) -> Self {
         Self {
             working_dir,
-            user_dir,
+            login: Arc::new(LiveTokenProvider::new(user_dir)),
             pending: Arc::default(),
             ensured: Arc::default(),
         }
@@ -59,7 +60,7 @@ impl GitPushLabelMiddleware {
         let client = match AtomgitClient::new(AtomgitConfig {
             base_url: t.base_url.to_string(),
             user_agent: format!("atomcode/{}", env!("CARGO_PKG_VERSION")),
-            token: Arc::new(LiveTokenProvider::new(&self.user_dir)),
+            token: self.login.clone(),
         }) {
             Ok(c) => c,
             Err(e) => {
