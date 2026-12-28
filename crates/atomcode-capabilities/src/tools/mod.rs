@@ -514,7 +514,9 @@ pub(crate) use crate::pathutil::is_skip_dir;
 /// otherwise misread as "control".
 pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
-    if sample.is_empty() {
+    // Half the bytes of UTF-16 text are zero. Its mark says what it is; whether the rest
+    // holds to that is seen when it is decoded.
+    if sample.is_empty() || encoding::utf16_mark(sample).is_some() {
         return false;
     }
     if sample.contains(&0) {

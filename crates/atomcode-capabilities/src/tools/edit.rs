@@ -170,7 +170,8 @@ impl Tool for EditFileTool {
             None => {
                 return err(format!(
                     "edit_file: cannot read {} as UTF-8 or a supported legacy text encoding \
-                     (GBK/GB18030). Convert it to UTF-8 first. The file was NOT modified.",
+                     (GBK/GB18030, or UTF-16 with a byte order mark). Convert it to UTF-8 first. \
+                     The file was NOT modified.",
                     crate::pathnorm::to_display(&path)
                 ))
             }
@@ -775,8 +776,7 @@ fn try_normalized_replace(
     }
 
     let content_lines: Vec<&str> = content.lines().collect();
-    let has_trailing_newline = content.ends_with('\n');
-    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut matches: Vec<std::ops::Range<usize>> = Vec::new();
 
     // Only attempt a fuzzy match if old_string has substantial content (guards against
     // a short fragment matching the wrong place after normalizing).
@@ -786,14 +786,12 @@ fn try_normalized_replace(
     }
 
     // Slide a window over content lines (normalized), skipping past each match.
+    let normalized: Vec<String> = content_lines.iter().map(|l| normalize(l)).collect();
     let mut i = 0;
-    while i + old_normalized.len() <= content_lines.len() {
-        let window: Vec<String> = content_lines[i..i + old_normalized.len()]
-            .iter()
-            .map(|l| normalize(l))
-            .collect();
-        if window == old_normalized {
-            matches.push((i, i + old_normalized.len()));
+    while i + old_normalized.len() <= normalized.len() {
+        let window = i..i + old_normalized.len();
+        if normalized[window.clone()] == old_normalized[..] {
+            matches.push(window);
             i += old_normalized.len();
         } else {
             i += 1;
@@ -811,29 +809,66 @@ fn try_normalized_replace(
 
     // Re-anchor the replacement to each match's REAL indentation (see `reanchored_replacement`).
     let new_lines: Vec<&str> = new_string.lines().collect();
-    let mut result_lines: Vec<String> = content_lines.iter().map(|l| l.to_string()).collect();
-    let to_replace = if replace_all {
-        &matches[..]
-    } else {
-        &matches[..1]
-    };
-    for &(start, end) in to_replace.iter().rev() {
-        let replacement = reanchored_replacement(&new_lines, content_lines[start]);
-        result_lines.splice(start..end, replacement);
-    }
+    let edits: Vec<_> = matches
+        .into_iter()
+        .map(|block| {
+            let replacement = reanchored_replacement(&new_lines, content_lines[block.start]);
+            (block, replacement)
+        })
+        .collect();
+    let count = edits.len();
+    Some((replace_lines(content, edits), count))
+}
 
-    let mut result = result_lines.join("\n");
-    if has_trailing_newline && !result.ends_with('\n') {
-        result.push('\n');
+/// `content` with blocks of its lines replaced, in order, and everything else byte for byte
+/// as it was: a file may mix `\r\n` and `\n`, and an edit must not change the endings of
+/// lines it does not touch. A new line ends as the one it takes the place of did, and lines
+/// beyond those as the last of them.
+fn replace_lines(content: &str, edits: Vec<(std::ops::Range<usize>, Vec<String>)>) -> String {
+    fn ending(line: &str) -> &'static str {
+        if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        }
     }
-    // `lines()` stripped every `\r`, so a CRLF file would otherwise be rewritten to LF
-    // across the WHOLE file (incl. untouched lines) — a silent whole-file EOL downgrade.
-    // Restore the file's convention, mirroring the exact-match path's EOL preservation.
-    if content.contains("\r\n") {
-        result = coerce_eol(&result, "\r\n");
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    // For what now follows a line that ended the file without one.
+    let usual = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::with_capacity(content.len());
+    let mut at = 0;
+    for (block, replacement) in edits {
+        out.extend(lines[at..block.start].iter().copied());
+        at = block.end;
+        let replaced = &lines[block];
+        let last = replaced.last().map_or("", |line| ending(line));
+        for (i, line) in replacement.iter().enumerate() {
+            out.push_str(line);
+            out.push_str(if i + 1 == replacement.len() {
+                last
+            } else {
+                match replaced.get(i).map_or(last, |line| ending(line)) {
+                    "" => usual,
+                    own => own,
+                }
+            });
+        }
+        if replacement.is_empty() && last.is_empty() {
+            // The end of the file is gone, and what comes before it had no newline to give.
+            let kept = out.strip_suffix('\n').map_or(out.len(), |rest| {
+                rest.strip_suffix('\r').unwrap_or(rest).len()
+            });
+            out.truncate(kept);
+        }
     }
-    let count = if replace_all { matches.len() } else { 1 };
-    Some((result, count))
+    out.extend(lines[at..].iter().copied());
+    out
 }
 
 /// BLOCK-ANCHOR fuzzy replace — the tier below [`try_fuzzy_replace`]. When the model
@@ -868,7 +903,6 @@ fn try_block_anchor_replace(
     }
 
     let content_lines: Vec<&str> = content.lines().collect();
-    let has_trailing_newline = content.ends_with('\n');
     let mut matches: Vec<usize> = Vec::new();
     let mut i = 0;
     while i + n <= content_lines.len() {
@@ -920,17 +954,8 @@ fn try_block_anchor_replace(
             };
         }
     }
-    let mut result_lines: Vec<String> = content_lines.iter().map(|l| l.to_string()).collect();
-    result_lines.splice(start..start + n, replacement);
-
-    let mut result = result_lines.join("\n");
-    if has_trailing_newline && !result.ends_with('\n') {
-        result.push('\n');
-    }
-    if content.contains("\r\n") {
-        result = coerce_eol(&result, "\r\n");
-    }
-    Some((result, 1))
+    let edits = vec![(start..start + n, replacement)];
+    Some((replace_lines(content, edits), 1))
 }
 
 #[cfg(test)]
@@ -1654,6 +1679,63 @@ mod tests {
     }
 
     // Safety guard: a tiny fragment must NOT fuzzy-match (too ambiguous to be safe).
+    /// Only the lines of the edit change, whichever tolerant match found them.
+    #[tokio::test]
+    async fn a_file_of_mixed_line_endings_keeps_those_of_other_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("mixed.c");
+        let file = "int first = 1;\r\nint second = 2;\nint third = 3;\r\nint fourth = 4;\nend";
+        for (old, new, want) in [
+            (
+                "int first = 1;\nint second = 2;\nint third = 3;",
+                "int first = 9;\nint second = 9;\nint third = 9;\nint more = 9;",
+                "int first = 9;\r\nint second = 9;\nint third = 9;\r\nint more = 9;\r\nint fourth = 4;\nend",
+            ),
+            // One line of the block is not what the file has.
+            (
+                "int first = 1;\nint 2nd = 2;\nint third = 3;",
+                "int first = 9;",
+                "int first = 9;\r\nint fourth = 4;\nend",
+            ),
+            (
+                "int  third = 3;\nint  fourth = 4;\nend",
+                "int third = 9;\nend\nmore",
+                "int first = 1;\r\nint second = 2;\nint third = 9;\r\nend\nmore",
+            ),
+            (
+                "int  fourth = 4;\nend",
+                "",
+                "int first = 1;\r\nint second = 2;\nint third = 3;",
+            ),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let args = json!({"file_path": "mixed.c", "old_string": old, "new_string": new});
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), want, "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_utf16_file_is_edited_in_place_and_stays_utf16() {
+        use crate::tools::encoding::{encode, FileEncoding};
+        let d = tempfile::tempdir().unwrap();
+        // PowerShell's `>` gives it any name.
+        let path = d.path().join("build.out");
+        for encoding in [FileEncoding::Utf16Le, FileEncoding::Utf16Be] {
+            std::fs::write(&path, encode("结果 😀\r\nold\r\n", encoding).unwrap()).unwrap();
+            let args = r#"{"file_path":"build.out","old_string":"old","new_string":"新的"}"#;
+            let r = EditFileTool::default().execute(args, &ctx(d.path())).await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                encode("结果 😀\r\n新的\r\n", encoding).unwrap()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn fuzzy_does_not_fire_for_short_fragments() {
         let d = tempfile::tempdir().unwrap();

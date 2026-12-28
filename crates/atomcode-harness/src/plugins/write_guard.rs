@@ -86,10 +86,17 @@ fn touched(events: &[crate::session::LoggedEvent], path: &Path, working_dir: &Pa
     })
 }
 
-async fn exists(ctx: &Context, path: &Path) -> bool {
+/// Whether a file is there with something in it to lose. A directory is not written over
+/// either, but reading it first would not change that: the tool says what is wrong.
+async fn has_content(ctx: &Context, path: &Path) -> bool {
     match crate::agent::scoped(ctx).service::<FsSvc>() {
-        Some(fs) => fs.info(path).await.is_ok_and(|info| info.exists),
-        None => tokio::fs::metadata(path).await.is_ok(),
+        Some(fs) => fs
+            .info(path)
+            .await
+            .is_ok_and(|info| info.exists && !info.is_dir && info.len > 0),
+        None => tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|meta| !meta.is_dir() && meta.len() > 0),
     }
 }
 
@@ -108,7 +115,7 @@ impl Waterfall<ToolsExecute> for WriteGuard {
         let Some(session) = crate::agent::scoped(&self.ctx).service::<SessionSvc>() else {
             return next.run(exec).await;
         };
-        if !exists(&self.ctx, &path).await
+        if !has_content(&self.ctx, &path).await
             || session.read_events(|events| touched(events, &path, &exec.working_dir))
         {
             return next.run(exec).await;

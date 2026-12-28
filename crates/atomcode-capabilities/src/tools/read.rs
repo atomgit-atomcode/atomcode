@@ -2075,6 +2075,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_utf16_by_its_mark() {
+        use crate::tools::encoding::{encode, FileEncoding};
+        let d = tempfile::tempdir().unwrap();
+        // Long enough for a window of it to be streamed.
+        let text = "结果 of the build 😀\r\n".repeat(40_000);
+        for encoding in [FileEncoding::Utf16Le, FileEncoding::Utf16Be] {
+            std::fs::write(d.path().join("out"), encode(&text, encoding).unwrap()).unwrap();
+            for args in [
+                r#"{"file_path":"out"}"#,
+                r#"{"file_path":"out","offset":39999}"#,
+            ] {
+                let r = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+                assert!(
+                    r.content.contains("\t结果 of the build 😀\n"),
+                    "{}",
+                    r.content
+                );
+            }
+        }
+        // The mark alone proves nothing: an odd byte, UTF-32, half a surrogate pair.
+        for bytes in [
+            &b"\xff\xfea\0b"[..],
+            b"\xff\xfe\0\0a\0\0\0",
+            b"\xff\xfe\x3d\xd8",
+        ] {
+            std::fs::write(d.path().join("out"), bytes).unwrap();
+            let r = ReadFileTool::default()
+                .execute(r#"{"file_path":"out"}"#, &ctx(d.path()))
+                .await;
+            assert!(r.content.starts_with("Binary file"), "{}", r.content);
+        }
+    }
+
+    #[tokio::test]
     async fn decodes_gbk_text_file() {
         // Chinese Windows editors write .txt/.md as GBK/GB18030, not UTF-8.
         // from_utf8_lossy would mangle these into replacement chars (mojibake);
