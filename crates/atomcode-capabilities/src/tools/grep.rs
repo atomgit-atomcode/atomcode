@@ -7,7 +7,7 @@
 use super::read::lenient_usize;
 use super::sensitive_path::is_credential_path;
 use super::{err, not_found_hint, ok, resolve_path};
-use crate::world::{FileSystem, LocalFs, SearchLine, SearchQuery};
+use crate::world::{FileSystem, LocalFs, SearchLine, SearchQuery, SHOWN_LINE_CHARS};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use grep::regex::RegexMatcherBuilder;
@@ -18,7 +18,6 @@ use std::sync::Arc;
 const DEFAULT_MAX_RESULTS: usize = 50;
 const DEFAULT_CONTEXT: usize = 3;
 const MAX_CONTEXT: usize = 10;
-const MAX_DISPLAY_LINE: usize = 1000;
 /// Hard upper cap on `max_results` — bounds the in-memory result buffer even if a
 /// caller sends an enormous value.
 const MAX_RESULTS_CAP: usize = 10_000;
@@ -227,6 +226,7 @@ impl Tool for GrepTool {
             };
             let credential_homes = std::sync::OnceLock::new();
             let user_dir = self.dirs.user().to_path_buf();
+            let passed_over = crate::pathutil::PassedOver::default();
             let respect_ignored_logs = options.respect_gitignore && walks_a_dir;
             let query = SearchQuery {
                 pattern,
@@ -235,10 +235,10 @@ impl Tool for GrepTool {
                 max_matches: max,
                 cancel: scan_cancel.clone(),
                 walk: options.clone(),
-                skip_dir: crate::pathutil::search_skip_dir_for(
+                skip_dir: passed_over.noting(crate::pathutil::search_skip_dir_for(
                     &self.dirs,
                     options.respect_gitignore,
-                ),
+                )),
                 skip_file: Arc::new(move |path: &std::path::Path| {
                     wanted
                         .as_ref()
@@ -259,6 +259,8 @@ impl Tool for GrepTool {
                                 .any(|home| is_credential_path(path, home)))
                 }),
             };
+            let mut shown_from = vec![ctx.working_dir.clone()];
+            shown_from.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
             let base = ctx.working_dir.clone();
             let display_path = raw.clone();
             let shown_pattern = a.pattern.clone();
@@ -270,9 +272,13 @@ impl Tool for GrepTool {
             if ctx.cancel.is_cancelled() {
                 return err("grep: cancelled before completion.".to_string());
             }
+            let passed_over = match &searched {
+                Ok(result) if !result.scan.stopped_early() => passed_over.note(&shown_from),
+                _ => String::new(),
+            };
             match searched {
                 Ok(result) if result.lines.is_empty() => ok(format!(
-                    "{} for '{shown_pattern}' in {display_path} ({} files searched)\n{notes}{}\n{}",
+                    "{} for '{shown_pattern}' in {display_path} ({} files searched)\n{notes}{}{passed_over}\n{}",
                     if result.scan.incomplete() {
                         "No matches collected in the scanned portion"
                     } else {
@@ -297,7 +303,7 @@ impl Tool for GrepTool {
                             "\n\n[Results capped at {max} matches; there may be more]"
                         ));
                     }
-                    out.push_str(&format!("\n{notes}{}", result.scan.summary()));
+                    out.push_str(&format!("\n{notes}{}{passed_over}", result.scan.summary()));
                     ok(out)
                 }
                 Err(e) => err(format!("grep: {e}")),
@@ -374,8 +380,8 @@ fn render_line(bytes: &[u8]) -> String {
     let cow = String::from_utf8_lossy(bytes);
     let line = cow.strip_suffix('\n').unwrap_or(&cow);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    if line.chars().count() > MAX_DISPLAY_LINE {
-        line.chars().take(MAX_DISPLAY_LINE).collect::<String>() + "…"
+    if line.chars().count() > SHOWN_LINE_CHARS {
+        line.chars().take(SHOWN_LINE_CHARS).collect::<String>() + "…"
     } else {
         line.to_string()
     }
@@ -692,6 +698,63 @@ mod tests {
             "target/ should be skipped: {}",
             r.content
         );
+    }
+
+    /// Some projects keep sources in a `log` or a `build`. What the answer leaves out for
+    /// its name it says; what is ignored, or nobody expects in it, it does not mention.
+    #[tokio::test]
+    async fn a_directory_passed_over_for_its_name_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in [".git", "src/log", "node_modules/x", "dist"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            std::fs::write(d.path().join(dir).join("a.rs"), "NEEDLE\n").unwrap();
+        }
+        std::fs::write(d.path().join(".gitignore"), "dist\n").unwrap();
+        std::fs::write(d.path().join("keep.rs"), "NEEDLE\nother\n").unwrap();
+        let grep = |args: &'static str| async {
+            let context = ctx(d.path());
+            GrepTool::default().execute(args, &context).await.content
+        };
+        let found = grep(r#"{"pattern":"NEEDLE"}"#).await;
+        assert!(found.contains("keep.rs:1:"), "{found}");
+        assert!(found.contains(": src/log. To search one"), "{found}");
+        let none = grep(r#"{"pattern":"absent"}"#).await;
+        assert!(none.contains(": src/log. To search one"), "{none}");
+        for args in [
+            // Named, it is searched.
+            r#"{"pattern":"NEEDLE","path":"src/log"}"#,
+            r#"{"pattern":"NEEDLE","respect_gitignore":false}"#,
+            // Stopped before it had been everywhere, it says that instead.
+            r#"{"pattern":"NEEDLE","max_results":1}"#,
+        ] {
+            let found = grep(args).await;
+            assert!(!found.contains("Not searched"), "{found}");
+        }
+    }
+
+    /// A match far along a line, as in a bundle or a line of JSON, is what was asked for.
+    #[tokio::test]
+    async fn a_long_line_is_shown_around_its_match() {
+        let d = tempfile::tempdir().unwrap();
+        let line = format!("{}中文NEEDLE{}", "左".repeat(50_000), "右".repeat(50_000));
+        std::fs::write(d.path().join("a.json"), line).unwrap();
+        // One that fits is shown whole.
+        std::fs::write(d.path().join("b.json"), "x".repeat(990) + "NEEDLE").unwrap();
+        for pattern in ["NEEDLE", "needle", r"NEEDLE[\\s\\S]"] {
+            let args = format!(r#"{{"pattern":"{pattern}","context":0}}"#);
+            let r = GrepTool::default().execute(&args, &ctx(d.path())).await;
+            let row = |file: &str| r.content.lines().find_map(|l| l.strip_prefix(file));
+            let shown = row("a.json:1:").unwrap();
+            assert!(shown.contains("左中文NEEDLE右"), "{pattern}: {shown}");
+            assert!(
+                shown.starts_with("…左") && shown.ends_with("右…"),
+                "{shown}"
+            );
+            assert_eq!(shown.chars().count(), SHOWN_LINE_CHARS + 1);
+            if pattern == "NEEDLE" {
+                assert_eq!(row("b.json:1:").unwrap().len(), 996);
+            }
+        }
     }
 
     /// Walking the user tree must not read its credential stores on the way past.

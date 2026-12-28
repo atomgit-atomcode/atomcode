@@ -165,7 +165,7 @@ async fn read_tree(
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let (name, dir) = match (entry.is_dir, skip(&name)) {
+                let (name, dir) = match (entry.is_dir, skip(&entry.path)) {
                     (true, true) => (format!("{name}/ (skipped)"), None),
                     (true, false) => (format!("{name}/"), Some(entry.path)),
                     (false, _) => (name, None),

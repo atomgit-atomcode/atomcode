@@ -214,7 +214,11 @@ impl Tool for GlobTool {
             let mut shown_from = vec![ctx.working_dir.clone()];
             shown_from.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
             let pattern = a.pattern.clone();
-            let skip = crate::pathutil::search_skip_dir_for(&self.dirs, options.respect_gitignore);
+            let passed_over = crate::pathutil::PassedOver::default();
+            let skip = passed_over.noting(crate::pathutil::search_skip_dir_for(
+                &self.dirs,
+                options.respect_gitignore,
+            ));
             let res = self
                 .world
                 .walk_with_options(&base, &skip, &scan_cancel, &options)
@@ -254,6 +258,10 @@ impl Tool for GlobTool {
             if ctx.cancel.is_cancelled() {
                 return err("glob: cancelled before completion.".to_string());
             }
+            let passed_over = match &res {
+                Ok((_, _, scan)) if !scan.stopped_early() => passed_over.note(&shown_from),
+                _ => String::new(),
+            };
             match res {
                 Ok((hits, dirs, _)) if hits.is_empty() && !dirs.is_empty() => {
                     let total = dirs.len();
@@ -270,7 +278,7 @@ impl Tool for GlobTool {
                 }
                 Ok((hits, _, scan)) if hits.is_empty() => {
                     ok(format!(
-                        "{}\n{}\n{}",
+                        "{}\n{}{passed_over}\n{}",
                         if scan.incomplete() {
                             format!("No matching files collected in the scanned portion for \"{pattern}\"")
                         } else {
@@ -290,7 +298,7 @@ impl Tool for GlobTool {
                     if extra > 0 {
                         out.push_str(&format!("\n[{extra} more files not shown]"));
                     }
-                    out.push_str(&format!("\n{}", scan.summary()));
+                    out.push_str(&format!("\n{}{passed_over}", scan.summary()));
                     ok(out)
                 }
                 Err(e) => err(format!("glob: {e}")),
@@ -769,5 +777,12 @@ mod tests {
             .await;
         assert!(r.content.contains("keep.rs"), "{}", r.content);
         assert!(!r.content.contains("target/x.rs"), "{}", r.content);
+        // Nothing but its name keeps it out, and the count reads as the whole answer.
+        assert!(r.content.contains("Not searched"), "{}", r.content);
+        assert!(
+            r.content.contains(": target. To search one"),
+            "{}",
+            r.content
+        );
     }
 }

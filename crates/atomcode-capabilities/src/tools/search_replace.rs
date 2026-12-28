@@ -340,9 +340,10 @@ impl Tool for SearchReplaceTool {
         };
 
         // Phase 1: walk + read + compute replacements, all through the world.
+        let passed_over = crate::pathutil::PassedOver::default();
         let (modified, scanned, skipped) = match sr_scan(
             self.world.as_ref(),
-            crate::pathutil::skip_dir_for(&self.dirs),
+            passed_over.noting(crate::pathutil::skip_dir_for(&self.dirs)),
             &root,
             re.as_ref(),
             &a,
@@ -356,7 +357,9 @@ impl Tool for SearchReplaceTool {
             Err(e) => return err(format!("search_replace: {e}")),
         };
 
-        let left_out = skipped.to_string();
+        let mut shown_from = vec![ctx.working_dir.clone()];
+        shown_from.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
+        let left_out = format!("{skipped}{}", passed_over.note(&shown_from));
 
         let total: usize = modified.iter().map(|edit| edit.count).sum();
         // Conservative bulk-operation heuristics, not syntax validation. Small
@@ -1809,6 +1812,12 @@ mod tests {
             std::fs::read_to_string(d.path().join("target/gen.rs")).unwrap(),
             "foo",
             "target/ skipped"
+        );
+        // Or a rename looks complete that is not.
+        assert!(
+            r.content.contains(": target. To search one"),
+            "{}",
+            r.content
         );
     }
 

@@ -428,9 +428,7 @@ pub(super) fn build_walk(root: &Path, skip: &crate::world::SkipDir) -> WalkBuild
         // crate never passes the walk-root entry here (depth 0 is exempt), so a workdir
         // that is itself named like a skip-dir is still walked.
         if e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            if let Some(name) = e.file_name().to_str() {
-                return !skip(name);
-            }
+            return !skip(e.path());
         }
         true
     });

@@ -181,9 +181,9 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-/// A caller's "do not descend into a directory with this name". Shared and
-/// `'static` because a walker hands it to a filter that outlives the call frame.
-pub type SkipDir = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// A caller's "do not descend into this directory". Shared and `'static` because a
+/// walker hands it to a filter that outlives the call frame.
+pub type SkipDir = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// A caller's "do not search this file" — by path, so an extension rule or a
 /// size rule both fit.
@@ -257,11 +257,14 @@ pub struct ScanReport {
 }
 impl ScanReport {
     pub fn incomplete(&self) -> bool {
+        self.stopped_early() || self.skipped_entries > 0
+    }
+    /// Whether a limit ended the scan before it had been everywhere.
+    pub fn stopped_early(&self) -> bool {
         self.entry_limit_reached
             || self.result_limit_reached
             || self.byte_limit_reached
             || self.timed_out
-            || self.skipped_entries > 0
     }
     pub fn summary(&self) -> String {
         format!("Scan {}: {} entries visited; {} unreadable, restricted or invalid entries skipped{}{}{}{}. Narrow the search path if needed.",
@@ -301,8 +304,8 @@ pub struct SearchQuery {
 }
 
 /// One bounded line preview, **undecoded** — the world's bytes, for the same
-/// reason [`Chunk`] carries bytes. Line endings are omitted; a shortened
-/// preview ends with a UTF-8 ellipsis.
+/// reason [`Chunk`] carries bytes. Line endings are omitted; where a preview is
+/// shortened stands a UTF-8 ellipsis. That of a match shows where it is.
 #[cfg(feature = "tools")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchLine {
@@ -553,7 +556,7 @@ pub trait FileSystem: Send + Sync {
 
     /// Every file under `root`, recursively, in the order the world walks them.
     ///
-    /// `skip_dir` is the **caller's** policy — directory names it does not want
+    /// `skip_dir` is the **caller's** policy — directories it does not want
     /// descended (`target`, `node_modules`, …) — for the same reason
     /// [`list`](Self::list) takes no skip-list: which subtrees are noise is the
     /// tool's opinion, and two tools hold different ones. What the world adds on
@@ -597,7 +600,7 @@ pub trait FileSystem: Send + Sync {
                     continue;
                 }
                 if entry.is_dir {
-                    if !skip_dir(&name) {
+                    if !skip_dir(&entry.path) {
                         subdirs.push(entry.path);
                     }
                 } else {
@@ -666,11 +669,7 @@ pub trait FileSystem: Send + Sync {
                 continue;
             };
             result.files_searched += 1;
-            let sink = CollectingSink {
-                path: &path,
-                result: &mut result,
-                max: query.max_matches,
-            };
+            let sink = CollectingSink::new(&path, &matcher, &mut result, query.max_matches);
             let text = legacy_text(&path, &bytes);
             let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
             let _ = searcher.search_slice(&matcher, bytes, sink);
@@ -2336,13 +2335,13 @@ impl<'a> BatchSearcher<'a> {
             if let Some(bytes) = read_small_file(path)? {
                 let text = legacy_text(path, &bytes);
                 let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
-                let sink = CollectingSink::new(path, found, max);
+                let sink = CollectingSink::new(path, &self.matcher, found, max);
                 return self.searcher.search_slice(&self.matcher, bytes, sink);
             }
         }
         let before = (found.lines.len(), found.retained_bytes, found.matches);
-        self.searcher
-            .search_path(&self.matcher, path, CollectingSink::new(path, found, max))?;
+        let sink = CollectingSink::new(path, &self.matcher, found, max);
+        self.searcher.search_path(&self.matcher, path, sink)?;
         // What an ASCII pattern found is found either way; only its rows are not readable.
         let readable = found.lines[before.0..].iter().all(|row| match row {
             SearchLine::Match { text, .. } | SearchLine::Context { text, .. } => {
@@ -2356,7 +2355,7 @@ impl<'a> BatchSearcher<'a> {
                 found.lines.truncate(before.0);
                 (found.retained_bytes, found.matches) = (before.1, before.2);
                 found.scan.byte_limit_reached = false;
-                let sink = CollectingSink::new(path, found, max);
+                let sink = CollectingSink::new(path, &self.matcher, found, max);
                 return self
                     .searcher
                     .search_slice(&self.matcher, text.as_bytes(), sink);
@@ -2685,8 +2684,7 @@ fn option_walker(
                 skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
-            !entry.file_type().is_some_and(|t| t.is_dir())
-                || !entry.file_name().to_str().is_some_and(|name| skip(name))
+            !entry.file_type().is_some_and(|t| t.is_dir()) || !skip(entry.path())
         })
         .build()
 }
@@ -2703,12 +2701,7 @@ fn local_walker(root: &Path, skip_dir: SkipDir) -> ignore::Walk {
         .git_exclude(true)
         .filter_entry(move |e| {
             // Drop the caller's skip-dirs (gitignore already covers most).
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if let Some(name) = e.file_name().to_str() {
-                    return !skip_dir(name);
-                }
-            }
-            true
+            !e.file_type().is_some_and(|t| t.is_dir()) || !skip_dir(e.path())
         })
         .build()
 }
@@ -2790,21 +2783,47 @@ fn any_line_end(pattern: &str) -> String {
 #[cfg(feature = "tools")]
 pub const MAX_LINE_BUF_BYTES: usize = 10 * 1024 * 1024;
 
-/// Keep enough bytes for grep's 1000-character display, including four-byte
-/// UTF-8 characters. Truncated previews append an ellipsis (three bytes).
+/// Characters of a line that `grep` shows.
 #[cfg(feature = "tools")]
-pub const MAX_SEARCH_LINE_BYTES: usize = 4_000;
+pub const SHOWN_LINE_CHARS: usize = 1_000;
+
+/// Keep enough bytes for [`SHOWN_LINE_CHARS`], including four-byte UTF-8
+/// characters. An ellipsis (three bytes) stands for what is cut off.
+#[cfg(feature = "tools")]
+pub const MAX_SEARCH_LINE_BYTES: usize = 4 * SHOWN_LINE_CHARS;
 
 /// One search's retained previews, paths and records, shared across files.
 #[cfg(feature = "tools")]
 pub const MAX_SEARCH_RESULT_BYTES: usize = 1024 * 1024;
 
+/// Where to begin a line of which `shown` characters fit, so that what stands at the byte
+/// `at` is among them: at its start as long as that does.
 #[cfg(feature = "tools")]
-fn search_line_preview(bytes: &[u8]) -> (&[u8], bool) {
+pub(crate) fn line_window_start(line: &[u8], at: usize, shown: usize) -> usize {
+    let begins = |byte: &u8| byte & 0xC0 != 0x80;
+    let chars = |bytes: &[u8]| bytes.iter().filter(|byte| begins(byte)).count();
+    let before = &line[..at.min(line.len())];
+    if line.len() <= shown || chars(before) <= shown / 5 * 4 || chars(line) <= shown {
+        return 0;
+    }
+    let mut starts = before.iter().enumerate().rev();
+    starts
+        .by_ref()
+        .filter(|(_, byte)| begins(byte))
+        .nth(shown / 5 - 1)
+        .map_or(0, |(start, _)| start)
+}
+
+/// What to keep of a line whose match is at the byte `at`, and whether something before
+/// and after it is cut off.
+#[cfg(feature = "tools")]
+fn search_line_preview(bytes: &[u8], at: usize) -> (bool, &[u8], bool) {
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let start = line_window_start(bytes, at, SHOWN_LINE_CHARS);
+    let bytes = &bytes[start..];
     if bytes.len() <= MAX_SEARCH_LINE_BYTES {
-        return (bytes, false);
+        return (start > 0, bytes, false);
     }
     let mut end = MAX_SEARCH_LINE_BYTES;
     // Do not split a UTF-8 character. Invalid source text remains bytes and is
@@ -2814,7 +2833,7 @@ fn search_line_preview(bytes: &[u8]) -> (&[u8], bool) {
             end = error.valid_up_to();
         }
     }
-    (&bytes[..end], true)
+    (start > 0, &bytes[..end], true)
 }
 
 #[cfg(feature = "tools")]
@@ -2840,6 +2859,7 @@ fn build_searcher(context: usize, matcher: &grep::regex::RegexMatcher) -> grep::
 #[cfg(feature = "tools")]
 struct CollectingSink<'a> {
     path: &'a Path,
+    matcher: &'a grep::regex::RegexMatcher,
     result: &'a mut SearchResult,
     max: usize,
 }
@@ -2885,26 +2905,41 @@ impl SearchResult {
 
 #[cfg(feature = "tools")]
 impl<'a> CollectingSink<'a> {
-    fn new(path: &'a Path, result: &'a mut SearchResult, max: usize) -> Self {
-        Self { path, result, max }
+    fn new(
+        path: &'a Path,
+        matcher: &'a grep::regex::RegexMatcher,
+        result: &'a mut SearchResult,
+        max: usize,
+    ) -> Self {
+        Self {
+            path,
+            matcher,
+            result,
+            max,
+        }
     }
 
-    fn collect(&mut self, bytes: &[u8], line: u64, matched: bool) -> bool {
-        let (preview, truncated) = search_line_preview(bytes);
-        let text_len = preview.len() + if truncated { "…".len() } else { 0 };
+    /// Where the first match in `bytes` begins.
+    fn find(&self, bytes: &[u8]) -> Option<usize> {
+        let found = grep::matcher::Matcher::find(self.matcher, bytes);
+        found.ok().flatten().map(|found| found.start())
+    }
+
+    /// Keep a row, with the match at the byte `at` of it when it is one.
+    fn collect(&mut self, bytes: &[u8], line: u64, at: Option<usize>) -> bool {
+        let (cut_before, preview, cut_after) = search_line_preview(bytes, at.unwrap_or(0));
+        let ellipsis = |cut| if cut { "…" } else { "" };
+        let (before, after) = (ellipsis(cut_before), ellipsis(cut_after));
+        let text_len = before.len() + preview.len() + after.len();
         let retained = std::mem::size_of::<SearchLine>()
             .saturating_add(self.path.as_os_str().as_encoded_bytes().len())
             .saturating_add(text_len);
         if !self.result.reserve(retained) {
             return false;
         }
-        let mut text = Vec::with_capacity(text_len);
-        text.extend_from_slice(preview);
-        if truncated {
-            text.extend_from_slice("…".as_bytes());
-        }
+        let text = [before.as_bytes(), preview, after.as_bytes()].concat();
         let path = self.path.to_path_buf();
-        self.result.lines.push(if matched {
+        self.result.lines.push(if at.is_some() {
             SearchLine::Match { path, line, text }
         } else {
             SearchLine::Context { path, line, text }
@@ -2924,8 +2959,20 @@ impl grep::searcher::Sink for CollectingSink<'_> {
     ) -> Result<bool, std::io::Error> {
         // More than one line only for a match across lines; each is a row of its own.
         let first = mat.line_number().unwrap_or(0);
+        let mut row_start = 0;
         for (line, bytes) in (first..).zip(mat.lines()) {
-            if !self.collect(bytes, line, true) {
+            // Only a long row is not shown from its start. One that is part of a match
+            // across lines may hold no match by itself, but the beginning of that one.
+            let at = if bytes.len() > SHOWN_LINE_CHARS {
+                self.find(bytes).or_else(|| {
+                    let at = self.find(mat.bytes())?.checked_sub(row_start)?;
+                    (at < bytes.len()).then_some(at)
+                })
+            } else {
+                None
+            };
+            row_start += bytes.len();
+            if !self.collect(bytes, line, Some(at.unwrap_or(0))) {
                 return Ok(false);
             }
             self.result.matches += 1;
@@ -2941,7 +2988,7 @@ impl grep::searcher::Sink for CollectingSink<'_> {
         _: &grep::searcher::Searcher,
         ctx: &grep::searcher::SinkContext<'_>,
     ) -> Result<bool, std::io::Error> {
-        let retained = self.collect(ctx.bytes(), ctx.line_number().unwrap_or(0), false);
+        let retained = self.collect(ctx.bytes(), ctx.line_number().unwrap_or(0), None);
         Ok(retained && !self.result.scan.byte_limit_reached)
     }
 
@@ -3327,23 +3374,16 @@ mod search_memory_tests {
     fn paths_and_context_separators_cannot_bypass_the_budget() {
         let path = PathBuf::from("p".repeat(MAX_SEARCH_RESULT_BYTES));
         let mut result = SearchResult::default();
-        let mut sink = CollectingSink {
-            path: &path,
-            result: &mut result,
-            max: 1,
-        };
-        assert!(!sink.collect(b"tiny", 1, false));
+        let matcher = build_matcher(&query(0)).unwrap();
+        let mut sink = CollectingSink::new(&path, &matcher, &mut result, 1);
+        assert!(!sink.collect(b"tiny", 1, None));
         assert!(result.lines.is_empty());
         assert_eq!(result.retained_bytes, 0);
         assert!(result.scan.byte_limit_reached);
 
         let mut result = SearchResult::default();
-        let mut sink = CollectingSink {
-            path: Path::new("a"),
-            result: &mut result,
-            max: 1,
-        };
         let matcher = build_matcher(&query(0)).unwrap();
+        let mut sink = CollectingSink::new(Path::new("a"), &matcher, &mut result, 1);
         let searcher = build_searcher(0, &matcher);
         while grep::searcher::Sink::context_break(&mut sink, &searcher).unwrap() {}
         assert!(result.scan.byte_limit_reached);
@@ -3770,7 +3810,7 @@ mod tests {
             m.insert(PathBuf::from(file), Some(Vec::new()));
         }
         let world = Memory(m);
-        let skip: SkipDir = Arc::new(|name: &str| name == "target");
+        let skip: SkipDir = Arc::new(|dir: &Path| dir.ends_with("target"));
         let mut found = world
             .walk(Path::new("/"), &skip, &CancellationToken::new())
             .await
@@ -3804,7 +3844,7 @@ mod tests {
         std::fs::write(dir.join("outside.rs"), "").unwrap();
         let fs = LocalFs::new(dir.join("inside"));
 
-        let skip: SkipDir = Arc::new(|name: &str| name == "target");
+        let skip: SkipDir = Arc::new(|dir: &Path| dir.ends_with("target"));
         let mut found = fs
             .walk(Path::new("."), &skip, &CancellationToken::new())
             .await
@@ -3839,7 +3879,7 @@ mod tests {
             std::fs::write(dir.join("src").join(name), "").unwrap();
         }
         let fs = LocalFs::new(&dir);
-        let skip: SkipDir = Arc::new(|_: &str| false);
+        let skip: SkipDir = Arc::new(|_: &Path| false);
 
         let running = CancellationToken::new();
         assert_eq!(

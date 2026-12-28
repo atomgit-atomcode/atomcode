@@ -3,7 +3,7 @@
 //! ([`FileSystem::search`]): on several threads, stopped by a cancel, legacy encodings read.
 
 use super::{err, ok, resolve_path};
-use crate::world::{FileSystem, LocalFs, SearchLine, SearchQuery};
+use crate::world::{line_window_start, FileSystem, LocalFs, SearchLine, SearchQuery};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -86,6 +86,7 @@ async fn search(dir: &Path, display_dir: &str, symbol: &str, ctx: &ToolContext) 
             ))
         }
     };
+    let passed_over = crate::pathutil::PassedOver::default();
     let query = SearchQuery {
         pattern: whole_word(symbol),
         case_insensitive: false,
@@ -93,7 +94,7 @@ async fn search(dir: &Path, display_dir: &str, symbol: &str, ctx: &ToolContext) 
         max_matches: MAX_REFS,
         cancel: ctx.cancel.child_token(),
         walk: Default::default(),
-        skip_dir: Arc::new(crate::pathutil::is_skip_dir),
+        skip_dir: passed_over.noting(crate::pathutil::skip_named(crate::pathutil::is_skip_dir)),
         skip_file: Arc::new(|_: &Path| false),
     };
     let found = world.search(dir, &query).await;
@@ -112,7 +113,12 @@ async fn search(dir: &Path, display_dir: &str, symbol: &str, ctx: &ToolContext) 
                 let text = String::from_utf8_lossy(text);
                 let mut text = text.trim().to_string();
                 if text.chars().count() > MAX_LINE {
-                    text = text.chars().take(MAX_LINE).collect::<String>() + "…";
+                    let at = text.find(symbol).unwrap_or(0);
+                    let start = line_window_start(text.as_bytes(), at, MAX_LINE);
+                    let shown: String = text[start..].chars().take(MAX_LINE).collect();
+                    let (before, after) = (start > 0, start + shown.len() < text.len());
+                    let ellipsis = |cut| if cut { "…" } else { "" };
+                    text = format!("{}{shown}{}", ellipsis(before), ellipsis(after));
                 }
                 let path = match path.strip_prefix(dir) {
                     Ok(inside) if is_dir => crate::pathnorm::to_display(inside),
@@ -125,11 +131,19 @@ async fn search(dir: &Path, display_dir: &str, symbol: &str, ctx: &ToolContext) 
         .collect();
     let capped = refs.len() >= MAX_REFS;
     // Not "there are none" when part of the tree was not looked at.
-    let partial = if found.scan.incomplete() && !capped {
+    let mut partial = if found.scan.incomplete() && !capped {
         format!("\n\n[{}]", found.scan.summary())
     } else {
         String::new()
     };
+    if !found.scan.stopped_early() {
+        let bases = [
+            Some(ctx.working_dir.clone()),
+            ctx.working_dir.canonicalize().ok(),
+        ];
+        let bases: Vec<_> = bases.into_iter().flatten().collect();
+        partial.push_str(&passed_over.note(&bases));
+    }
     if refs.is_empty() {
         return ok(format!(
             "No references to '{symbol}' found in {display_dir}.{partial}"
@@ -177,6 +191,30 @@ mod tests {
         assert!(!has("xé", "x"));
         assert!(has("bool operator==(T)", "operator=="));
         assert!(has("var $scope = 1", "$scope") && !has("var $scoped", "$scope"));
+    }
+
+    /// "There are none" would not be true of what was not looked at, and a long line is
+    /// shown where the symbol is.
+    #[tokio::test]
+    async fn says_what_was_passed_over_and_shows_the_symbol_in_a_long_line() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("build")).unwrap();
+        std::fs::write(d.path().join("build/a.rs"), "fn helper() {}\n").unwrap();
+        let find = || async {
+            let args = r#"{"symbol":"helper"}"#;
+            let context = ctx(d.path());
+            FindReferencesTool.execute(args, &context).await.content
+        };
+        let none = find().await;
+        assert!(none.contains("No references"), "{none}");
+        assert!(none.contains(": build. To search one"), "{none}");
+        for before in [500, 5_000] {
+            let line = format!("{} helper {}", "x".repeat(before), "y".repeat(5_000));
+            std::fs::write(d.path().join("long.js"), line).unwrap();
+            let found = find().await;
+            assert!(found.contains("long.js:1: …xx"), "{found}");
+            assert!(found.contains("xx helper yy"), "{found}");
+        }
     }
 
     #[tokio::test]

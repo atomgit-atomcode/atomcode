@@ -218,7 +218,7 @@ async fn ignored_directory_links_need_both_switches_and_cycles_are_reported() {
         .await;
     assert!(grep.content.contains("linked/linked.txt"));
     assert!(link_dir(tmp.path(), &outside.path().join("cycle")));
-    let skip: atomcode_capabilities::world::SkipDir = Arc::new(|_: &str| false);
+    let skip: atomcode_capabilities::world::SkipDir = Arc::new(|_: &Path| false);
     let walked = LocalFs::unfenced()
         .walk_with_options(
             tmp.path(),
