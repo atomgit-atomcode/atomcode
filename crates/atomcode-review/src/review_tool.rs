@@ -17,7 +17,6 @@
 //! positives. Large diffs use bounded batches with immutable on-demand evidence.
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -41,9 +40,10 @@ use crate::fanout::{
     run_deep_review, run_verify, verify_reconfirms, DimensionOutcome, REVIEW_DIMENSIONS,
     VERIFY_CONCURRENCY, VERIFY_LENS,
 };
+use crate::git::{git_diff, ReviewScope};
 use crate::impact_plan::render_review_impact_plan;
 use crate::review_batches::{self, Batch, ReviewPatch};
-use crate::rules::{changed_files_from_diff, render_rules_section};
+use crate::rules::render_rules_section;
 use crate::timing::ReviewTiming;
 use crate::Finding;
 
@@ -323,7 +323,7 @@ fn resolve_embedded_review_limits(
 #[derive(Deserialize, Default)]
 struct Args {
     /// Review committed changes since this ref (`git diff <base>`). Omit ⇒ working-tree
-    /// changes (`git diff HEAD`).
+    /// changes, new files included.
     #[serde(default)]
     base: Option<String>,
     /// Review only STAGED changes (`git diff --cached`). Ignored when `base` is set.
@@ -396,14 +396,6 @@ where
 
 fn default_head() -> String {
     "HEAD".to_string()
-}
-
-enum ReviewScope {
-    WorkingTree,
-    Staged,
-    Range { base: String, head: String },
-    Commit { rev: String },
-    LegacyBase { base: String },
 }
 
 impl ReviewScope {
@@ -569,7 +561,7 @@ impl Tool for ReviewTool {
                         "kind": {
                             "type": "string",
                             "enum": ["working_tree", "staged", "range", "commit"],
-                            "description": "Which changes to review: `working_tree` (uncommitted, default), `staged`, `range` (needs `base`), or `commit` (uses `rev`)."
+                            "description": "Which changes to review: `working_tree` (uncommitted, new files included; default), `staged`, `range` (what `head` added since it left `base`), or `commit` (uses `rev`; a merge shows what it brought in)."
                         },
                         "base": { "type": "string", "description": "Base ref — REQUIRED when kind=range." },
                         "head": { "type": "string", "description": "Head ref for kind=range (default HEAD)." },
@@ -579,7 +571,7 @@ impl Tool for ReviewTool {
                     "description": "Explicit review scope. Omit entirely for working-tree changes."
                 },
                 "instructions": { "type": "string", "description": "User review focus and constraints, verbatim. Include report-only/no-edit requirements and any authorized follow-up work so the background session retains them. Does not grant the read-only reviewer permission to edit." },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional repo-relative path filters." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional path filters, relative to the working directory." },
                 "confirm_scope": { "type": "string", "description": "Opaque token from a preflight. Pass only after explicit user confirmation." },
                 "depth": { "type": "string", "enum": ["single", "deep", "deep+verify"], "description": "Review depth — choose by the change's risk/scope. `single` (default, omit): routine or low-risk edits (docs, formatting, small localized fixes, config). `deep`: substantive multi-file / logic changes, refactors, or concurrency — checks correctness, security, performance, and tests; uses bounded evidence batches for large diffs. `deep+verify`: high-risk, security-sensitive, or correctness-critical changes, or when the user asks for a thorough/high-confidence review — additionally verifies findings using the available evidence. `deep`/`deep+verify` cost several× more, so escalate only when warranted." }
             }
@@ -607,15 +599,26 @@ impl Tool for ReviewTool {
         ctx.progress
             .emit(format!("{REVIEW_ACTIVITY_MARKER}review · preparing diff"));
         let preparing = tokio::time::Instant::now();
-        let scoped = match git_diff(&ctx.working_dir, &scope, &a.paths) {
+        // Off the async worker: listing the new files walks the whole working tree.
+        let (dir, wanted, paths) = (ctx.working_dir.clone(), scope.clone(), a.paths.clone());
+        let scoped = tokio::task::spawn_blocking(move || git_diff(&dir, &wanted, &paths))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let scoped = match scoped {
             Ok(d) => d,
             Err(e) => return err(format!("code_review: {e}")),
         };
         let diff = scoped.diff;
         if diff.trim().is_empty() {
-            return ok(
-                "code_review: no changes to review for the requested scope (working tree clean).",
-            );
+            let within = if a.paths.is_empty() {
+                String::new()
+            } else {
+                format!(", in {}", a.paths.join(", "))
+            };
+            return ok(format!(
+                "code_review: no changes to review ({}{within}).",
+                scoped.label
+            ));
         }
         let manifest = ScopeManifest::from_diff(scoped.label, &diff, scoped.commit_count);
         let limits = ScopeLimits {
@@ -653,9 +656,10 @@ impl Tool for ReviewTool {
             manifest.files
         ));
 
-        let files = changed_files_from_diff(&diff);
         let instructions = review_instructions(a.instructions.as_deref());
         let annotated = annotate_diff_line_numbers(&diff);
+        // Deleted files too: a finding about what a deletion breaks is anchored there.
+        let files = review_batches::changed_files(&annotated);
 
         // 3. Reuse the host's provider (set at assembly) so a signing gateway still works.
         let provider = match self.provider.read().ok().and_then(|g| g.clone()) {
@@ -1416,12 +1420,6 @@ fn err(content: impl Into<String>) -> ToolResult {
     }
 }
 
-struct ScopedDiff {
-    diff: String,
-    label: String,
-    commit_count: Option<usize>,
-}
-
 /// Borrow whole file sections from the authoritative diff. If Git's headers
 /// cannot identify a unique section, use the full diff for that finding.
 struct VerificationDiffs<'a> {
@@ -1465,98 +1463,6 @@ impl<'a> VerificationDiffs<'a> {
         let (_, section) = matches.next()?;
         matches.next().is_none().then(|| section.clone())
     }
-}
-
-fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedDiff, String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .args(["diff", "--no-color", "--full-index"]);
-    let (label, commit_count) = match scope {
-        ReviewScope::WorkingTree => {
-            cmd.arg("HEAD");
-            ("working tree vs HEAD".to_string(), None)
-        }
-        ReviewScope::Staged => {
-            cmd.arg("--cached");
-            ("staged changes".to_string(), None)
-        }
-        ReviewScope::Range { base, head } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, head)?;
-            cmd.arg(&base_oid).arg(&head_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}..{head}"), Some(count))
-        }
-        ReviewScope::Commit { rev } => {
-            let oid = resolve_commit(dir, rev)?;
-            cmd.arg(format!("{oid}^!"));
-            (format!("commit {rev}"), Some(1))
-        }
-        ReviewScope::LegacyBase { base } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, "HEAD")?;
-            cmd.arg(&base_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}..working tree"), Some(count))
-        }
-    };
-    if !paths.is_empty() {
-        cmd.arg("--").args(paths);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git diff failed: {}", stderr.trim()));
-    }
-    Ok(ScopedDiff {
-        diff: String::from_utf8_lossy(&out.stdout).to_string(),
-        label,
-        commit_count,
-    })
-}
-
-fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
-    let rev = rev.trim();
-    if rev.is_empty() {
-        return Err("git ref cannot be empty".into());
-    }
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "invalid git ref `{rev}`: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-list", "--count", &format!("{base}..{head}")])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git rev-list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid git rev-list count: {e}"))
 }
 
 fn changed_line_counts(diff: &str) -> (usize, usize) {
@@ -1694,6 +1600,7 @@ mod tests {
     use atomcode_kernel::tool::{ToolCall, ToolDef};
     use futures::stream::{self, BoxStream};
     use futures::StreamExt;
+    use std::process::Command;
     use std::sync::Mutex;
 
     #[test]
@@ -2674,9 +2581,12 @@ mod tests {
         let path = "中文 文件.rs";
         std::fs::write(root.path().join(path), "fn fixture() {}\n").unwrap();
         git(root.path(), &["add", "--", path]);
-        let raw = git_diff(root.path(), &ReviewScope::Staged, &[])
-            .unwrap()
-            .diff;
+        let quoted = Command::new("git")
+            .current_dir(root.path())
+            .args(["diff", "--cached"])
+            .output()
+            .unwrap();
+        let raw = String::from_utf8(quoted.stdout).unwrap();
         assert!(!raw.contains(path), "{raw}");
         let provider = Arc::new(BoundedBatchProvider {
             finding_path: Some(path),
@@ -3063,6 +2973,31 @@ mod tests {
             takes.asked.lock().unwrap().is_empty(),
             "a scope waiting for a yes never leaves this conversation"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_file_is_a_change_and_a_clean_tree_is_not() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = repo_with_working_tree_change();
+        git(dir.path(), &["checkout", "-q", "--", "a.rs"]);
+        let tool = ReviewTool::new(
+            Arc::new(RwLock::new(None)),
+            ReviewToolConfig::default(),
+            test_dirs(),
+        );
+        let clean = tool.execute("{}", &ctx_in(dir.path())).await;
+        assert!(!clean.is_error, "{}", clean.content);
+        assert!(
+            clean.content.contains("no changes to review"),
+            "{}",
+            clean.content
+        );
+        std::fs::write(dir.path().join("new.rs"), "fn new() {}\n").unwrap();
+        // It gets as far as asking for the model, which this tool was not given.
+        let review = tool.execute("{}", &ctx_in(dir.path())).await;
+        assert!(review.content.contains("not wired"), "{}", review.content);
     }
 
     #[test]

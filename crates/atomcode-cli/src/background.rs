@@ -329,7 +329,8 @@ async fn changed_files(dir: &std::path::Path, scope: &str) -> Option<usize> {
         // 会把整条命令拒掉,连正常的 ref 也量不出来。
         base if base.starts_with('-') => return None,
         base => {
-            let range = format!("{base}..HEAD");
+            // 三个点:从分叉处算起,和 `code_review` 审的是同一段。
+            let range = format!("{base}...HEAD");
             git.args(["diff", "--name-only", &range]);
         }
     }
@@ -3038,7 +3039,7 @@ mod tests {
         );
         // 一个选项不是 ref:交给 git 就成了 `--output=…`,它会去写那个文件。
         assert_eq!(changed_files(&dir, "--output=written").await, None);
-        assert!(!dir.join("written..HEAD").exists(), "git 没把它当选项");
+        assert!(!dir.join("written...HEAD").exists(), "git 没把它当选项");
         // 问不出来的地方说"问不出来",而不是一个谁都没量过的零。
         assert_eq!(
             changed_files(std::path::Path::new("/"), "working_tree").await,

@@ -23,13 +23,17 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
     let mut old_line: u64 = 0;
     let mut new_line: u64 = 0;
     let mut in_hunk = false;
+    // Lines the hunk header still promises. Until they are used up, one that looks like a
+    // file header is content: removing the SQL comment `-- x` is written `--- x`.
+    let mut old_left: u64 = 0;
+    let mut new_left: u64 = 0;
 
     for line in diff.split('\n') {
         // File/metadata lines: keep verbatim (they carry the file names) and end any hunk.
         if line.starts_with("diff --git")
             || line.starts_with("index ")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
+            || (line.starts_with("--- ") && !(in_hunk && old_left > 0))
+            || (line.starts_with("+++ ") && !(in_hunk && new_left > 0))
             || line.starts_with("new file mode")
             || line.starts_with("deleted file mode")
             || line.starts_with("old mode")
@@ -46,9 +50,9 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
         }
 
         if line.starts_with("@@") {
-            if let Some((o, n)) = parse_hunk_header(line) {
-                old_line = o;
-                new_line = n;
+            if let Some((old, new)) = parse_hunk_header(line) {
+                (old_line, old_left) = old;
+                (new_line, new_left) = new;
                 in_hunk = true;
             } else {
                 in_hunk = false;
@@ -68,10 +72,12 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
             b'+' => {
                 out.push_str(&format!("{new_line}: {line}\n"));
                 new_line += 1;
+                new_left = new_left.saturating_sub(1);
             }
             b'-' => {
                 out.push_str(&format!("{old_line}: {line}\n"));
                 old_line += 1;
+                old_left = old_left.saturating_sub(1);
             }
             b'\\' => {
                 // "\ No newline at end of file" — keep verbatim, advances nothing.
@@ -83,6 +89,8 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
                 out.push_str(&format!("{new_line}: {line}\n"));
                 old_line += 1;
                 new_line += 1;
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
             }
         }
     }
@@ -97,24 +105,18 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
     out
 }
 
-/// Parse `@@ -old_start[,len] +new_start[,len] @@ …` → (old_start, new_start).
-fn parse_hunk_header(header: &str) -> Option<(u64, u64)> {
+/// Parse `@@ -start[,count] +start[,count] @@ …` into the two `(start, count)` pairs.
+fn parse_hunk_header(header: &str) -> Option<((u64, u64), (u64, u64))> {
     let rest = header.strip_prefix("@@")?;
     let end = rest.find("@@")?;
-    let spec = rest[..end].trim();
-    let mut old_start = None;
-    let mut new_start = None;
-    for part in spec.split_whitespace() {
-        if let Some(nums) = part.strip_prefix('-') {
-            old_start = nums.split(',').next()?.parse::<u64>().ok();
-        } else if let Some(nums) = part.strip_prefix('+') {
-            new_start = nums.split(',').next()?.parse::<u64>().ok();
-        }
-    }
-    match (old_start, new_start) {
-        (Some(o), Some(n)) => Some((o, n)),
-        _ => None,
-    }
+    let range = |sign: char| {
+        let part = rest[..end]
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(sign))?;
+        let (start, count) = part.split_once(',').unwrap_or((part, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    Some((range('-')?, range('+')?))
 }
 
 #[cfg(test)]
@@ -144,6 +146,15 @@ mod tests {
         assert!(
             got.contains("12: +new2"),
             "second addition increments, got:\n{got}"
+        );
+    }
+
+    #[test]
+    fn a_changed_comment_is_not_a_file_header() {
+        let diff = "--- a/q.sql\n+++ b/q.sql\n@@ -5,3 +5,3 @@\n--- old note\n+++ new note\n-SELECT 1;\n+SELECT 2;\n ;\n--- a/r.sql\n+++ b/r.sql\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(
+            annotate_diff_line_numbers(diff),
+            "--- a/q.sql\n+++ b/q.sql\n@@ -5,3 +5,3 @@\n5: --- old note\n5: +++ new note\n6: -SELECT 1;\n6: +SELECT 2;\n7:  ;\n--- a/r.sql\n+++ b/r.sql\n@@ -1 +1 @@\n1: -x\n1: +y\n"
         );
     }
 

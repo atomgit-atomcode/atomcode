@@ -40,6 +40,7 @@ pub mod rules;
 
 mod assemble;
 mod confine;
+mod git;
 mod review_batches;
 mod review_tool;
 mod round_budget;
@@ -51,6 +52,7 @@ pub use assemble::{
 };
 pub use config::ReviewAgentConfig;
 pub use diff::annotate_diff_line_numbers;
+pub use git::local_diff;
 pub use impact_plan::render_review_impact_plan;
 pub use persona::review_persona;
 /// The `code_review` SUB-AGENT tool — mount it in a host agent (e.g. coding) to give that

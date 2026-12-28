@@ -32,7 +32,7 @@ mod tel;
 #[derive(Parser)]
 pub struct ReviewArgs {
     /// Base git ref to diff against (reviews `<base>...HEAD`). Omit to review uncommitted
-    /// changes (`git diff HEAD`).
+    /// changes, new files included.
     #[arg(long, conflicts_with_all = ["pr", "diff_file"])]
     base: Option<String>,
     /// Review only staged changes (`git diff --staged`).
@@ -959,28 +959,10 @@ fn gh_pr_diff(repo: &Path, pr: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Compute the LOCAL diff to review. `--staged` → staged changes; else `<base>...HEAD`
-/// when a base is given; else all uncommitted changes (`git diff HEAD`).
+/// The local changes to review: `--staged` → the staged ones; else what this branch did since
+/// it left `--base`; else everything uncommitted, new files included.
 fn git_diff(repo: &Path, base: Option<&str>, staged: bool) -> Result<String> {
-    let mut args: Vec<String> = vec!["diff".into()];
-    if staged {
-        args.push("--staged".into());
-    } else if let Some(base) = base {
-        args.push(format!("{base}...HEAD"));
-    } else {
-        args.push("HEAD".into());
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(&args)
-        .output()
-        .context("failed to run `git` — is it installed and on PATH?")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git diff failed: {}", stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    atomcode_review::local_diff(repo, base, staged).map_err(anyhow::Error::msg)
 }
 
 /// Sort findings most-actionable first: by priority (P0 < P1 < P2 < P3), then by

@@ -166,21 +166,26 @@ pub fn match_rule(path: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+/// The file a `+++ ` line names, `None` for a deletion. A quoted path is one git escaped:
+/// `"b/\346\226\207.rs"`.
+pub(crate) fn post_image(rest: &str) -> Option<String> {
+    let path = rest.trim();
+    if path.is_empty() || path == "/dev/null" {
+        return None;
+    }
+    let decoded = crate::review_batches::decode_git_path(path, "b/");
+    Some(decoded.unwrap_or_else(|| path.to_string()))
+}
+
 /// Changed file paths of a unified diff, parsed from `+++ b/<path>` lines
 /// (`/dev/null` = deletion, skipped). Source-agnostic: works for git/PR/stdin diffs.
 pub fn changed_files_from_diff(diff: &str) -> Vec<String> {
     let mut files = Vec::new();
     for line in diff.lines() {
-        let Some(rest) = line.strip_prefix("+++ ") else {
-            continue;
-        };
-        let path = rest.trim();
-        if path == "/dev/null" {
-            continue;
-        }
-        let path = path.strip_prefix("b/").unwrap_or(path);
-        if !path.is_empty() && !files.iter().any(|f| f == path) {
-            files.push(path.to_string());
+        if let Some(path) = line.strip_prefix("+++ ").and_then(post_image) {
+            if !files.contains(&path) {
+                files.push(path);
+            }
         }
     }
     files
@@ -362,10 +367,11 @@ mod tests {
     fn files_parsed_from_diff_plus_lines() {
         let diff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n+x\n\
                     diff --git a/x.sql b/x.sql\n--- a/x.sql\n+++ b/x.sql\n@@ -1 +1 @@\n+y\n\
-                    diff --git a/gone.py b/gone.py\n--- a/gone.py\n+++ /dev/null\n";
+                    diff --git a/gone.py b/gone.py\n--- a/gone.py\n+++ /dev/null\n\
+                    +++ \"b/\\346\\226\\207.rs\"\n+++ plain.c\n";
         assert_eq!(
             changed_files_from_diff(diff),
-            vec!["a.go".to_string(), "x.sql".to_string()]
+            ["a.go", "x.sql", "文.rs", "plain.c"]
         );
     }
 

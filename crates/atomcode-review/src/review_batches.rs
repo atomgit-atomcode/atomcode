@@ -140,7 +140,7 @@ pub(crate) struct Batch {
 }
 
 // Git C-quotes unusual paths and escapes non-ASCII UTF-8 bytes as octal.
-fn decode_git_path(path: &str, prefix: &str) -> Option<String> {
+pub(crate) fn decode_git_path(path: &str, prefix: &str) -> Option<String> {
     let path = path.trim_end_matches('\t');
     let Some(quoted) = path.strip_prefix('"') else {
         return Some(path.strip_prefix(prefix)?.to_owned());
@@ -178,6 +178,46 @@ fn decode_git_path(path: &str, prefix: &str) -> Option<String> {
     )
 }
 
+/// Every file a diff touches, deleted and binary ones included.
+pub(crate) fn changed_files(patch: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut lines = patch.lines().peekable();
+    while let Some(header) = lines.next() {
+        let Some(header) = header.strip_prefix("diff --git ") else {
+            continue;
+        };
+        let mut source = None;
+        let mut destination = None;
+        while lines
+            .peek()
+            .is_some_and(|line| !line.starts_with("diff --git "))
+        {
+            let line = lines.next().expect("peeked diff line");
+            if let Some(path) = line.strip_prefix("+++ ") {
+                destination = decode_git_path(path, "b/");
+            } else if let Some(path) = line.strip_prefix("--- ") {
+                source = decode_git_path(path, "a/");
+            } else if let Some(path) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                destination = decode_git_path(path, "");
+            }
+        }
+        let path = destination.or(source).or_else(|| {
+            // Binary and mode-only patches may have no unified file markers.
+            let offset = header.rfind(" \"b/").or_else(|| header.rfind(" b/"))?;
+            decode_git_path(&header[offset + 1..], "b/")
+        });
+        if let Some(path) = path {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 impl Batch {
     /// A large single file and a collection of small files can both require
     /// more investigation. Count the larger cost once, even when both apply.
@@ -203,41 +243,7 @@ impl Batch {
     }
 
     fn new(patch: String) -> Self {
-        let mut files = Vec::new();
-        let mut lines = patch.lines().peekable();
-        while let Some(header) = lines.next() {
-            let Some(header) = header.strip_prefix("diff --git ") else {
-                continue;
-            };
-            let mut source = None;
-            let mut destination = None;
-            while lines
-                .peek()
-                .is_some_and(|line| !line.starts_with("diff --git "))
-            {
-                let line = lines.next().expect("peeked diff line");
-                if let Some(path) = line.strip_prefix("+++ ") {
-                    destination = decode_git_path(path, "b/");
-                } else if let Some(path) = line.strip_prefix("--- ") {
-                    source = decode_git_path(path, "a/");
-                } else if let Some(path) = line
-                    .strip_prefix("rename to ")
-                    .or_else(|| line.strip_prefix("copy to "))
-                {
-                    destination = decode_git_path(path, "");
-                }
-            }
-            let path = destination.or(source).or_else(|| {
-                // Binary and mode-only patches may have no unified file markers.
-                let offset = header.rfind(" \"b/").or_else(|| header.rfind(" b/"))?;
-                decode_git_path(&header[offset + 1..], "b/")
-            });
-            if let Some(path) = path {
-                if !files.contains(&path) {
-                    files.push(path);
-                }
-            }
-        }
+        let files = changed_files(&patch);
         Self { patch, files }
     }
 
