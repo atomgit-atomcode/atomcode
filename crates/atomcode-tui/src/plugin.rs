@@ -4386,6 +4386,17 @@ impl UserInterface for Tui {
                 Wake::Input(Input::Paste(text)) if self.host.mcp_open() => {
                     stale |= self.host.mcp_paste(&text);
                 }
+                // And while the background or the resume panel is up, on the terms
+                // their keys have below: an error to look into and a session's
+                // title both arrive by paste.
+                Wake::Input(Input::Paste(text))
+                    if self.host.bg_open() && !self.host.asks.is_waiting() =>
+                {
+                    stale |= self.host.bg_paste(&text);
+                }
+                Wake::Input(Input::Paste(text)) if self.host.resume_open() => {
+                    stale |= self.host.resume_paste(&text);
+                }
                 Wake::Input(Input::Paste(_))
                     if model_setup.as_ref().is_some_and(|setup| setup.required()) => {}
                 Wake::Input(Input::Paste(text)) => {

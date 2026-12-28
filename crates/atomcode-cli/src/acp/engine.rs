@@ -14,10 +14,33 @@ use atomcode_coding::config::CodingAgentConfig;
 use atomcode_coding::parts::PrepareOptions;
 use atomcode_coding::{
     CodingProviderFactory, CodingRuntime, CodingRuntimeStart, DefaultCodingProviderFactory,
-    RuntimeStartError, SessionMode, StaticPluginHookSource,
+    ImagePreprocessor, PluginHookSource, RuntimeStartError, SessionMode, StaticPluginHookSource,
 };
 
 type SessionSettings = (EngineConfig, Vec<SessionConfigOption>);
+type HostPartsSource = dyn Fn(&Path) -> HostParts + Send + Sync;
+
+/// What the host brings to a session besides its model configuration: installed
+/// plugins, external agents, the quota source, reading pictures for a model that
+/// cannot see them. Without it a guard installed as a plugin hook would hold in
+/// the terminal and not in an editor.
+pub struct HostParts {
+    /// The session, the front end and what the client's handshake decides are
+    /// filled in by [`spawn_session`].
+    pub prepare: PrepareOptions,
+    pub plugin_hooks: Arc<dyn PluginHookSource>,
+    pub image_preprocessor: Option<Arc<dyn ImagePreprocessor>>,
+}
+
+impl Default for HostParts {
+    fn default() -> Self {
+        Self {
+            prepare: PrepareOptions::default(),
+            plugin_hooks: Arc::new(StaticPluginHookSource::default()),
+            image_preprocessor: None,
+        }
+    }
+}
 type SessionSettingsResolver = dyn Fn(&Path) -> anyhow::Result<SessionSettings> + Send + Sync;
 
 /// Complete agent configuration template for ACP sessions.
@@ -39,6 +62,7 @@ pub struct EngineConfig {
     resolve_session: Option<Arc<SessionSettingsResolver>>,
     authentication: Option<Arc<super::authentication::Authentication>>,
     codingplan_onboarding: bool,
+    host_parts: Option<Arc<HostPartsSource>>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -63,6 +87,28 @@ impl EngineConfig {
             resolve_session: None,
             authentication: None,
             codingplan_onboarding: false,
+            host_parts: None,
+        }
+    }
+
+    /// Read what the host brings when a session starts, for its directory.
+    pub fn with_host_parts(
+        mut self,
+        parts: impl Fn(&Path) -> HostParts + Send + Sync + 'static,
+    ) -> Self {
+        self.host_parts = Some(Arc::new(parts));
+        self
+    }
+
+    /// Reads plugin manifests from disk, so not on an async thread.
+    async fn host_parts(&self, cwd: &Path) -> HostParts {
+        let Some(parts) = self.host_parts.clone() else {
+            return HostParts::default();
+        };
+        let cwd = cwd.to_owned();
+        match tokio::task::spawn_blocking(move || parts(&cwd)).await {
+            Ok(parts) => parts,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
     }
 
@@ -175,6 +221,11 @@ pub async fn spawn_session(
     extra_mcp_servers: Vec<McpServerConfig>,
     session: SessionMode,
 ) -> Result<(CodingRuntime, Arc<atomcode_coding::front_end::FrontEnd>), RuntimeStartError> {
+    let HostParts {
+        prepare,
+        plugin_hooks,
+        image_preprocessor,
+    } = engine.host_parts(&cwd).await;
     let cfg = engine.to_coding_config(cwd);
     let provider_factory = provider_factory.unwrap_or_else(|| {
         Arc::new(DefaultCodingProviderFactory::new(concat!(
@@ -195,11 +246,11 @@ pub async fn spawn_session(
             // 结构化提问呈现给客户端,见 `crate::acp::elicitation`。
             request_user_input: true,
             extra_mcp_servers,
-            ..PrepareOptions::default()
+            ..prepare
         },
         provider_factory,
-        plugin_hooks: Arc::new(StaticPluginHookSource::default()),
-        image_preprocessor: None,
+        plugin_hooks,
+        image_preprocessor,
     })
     .await?;
     Ok((runtime, front_end))
@@ -294,6 +345,53 @@ mod tests {
         assert_eq!(cfg.initial_mode, atomcode_coding::RuntimeMode::Plan);
         assert_eq!(cfg.working_dir, std::path::PathBuf::from("/session"));
         assert_eq!(cfg.request_timeout, None);
+    }
+
+    /// A guard installed as a plugin holds in an editor as it does in the terminal.
+    #[tokio::test]
+    async fn a_session_starts_with_what_the_host_brings() {
+        struct Asked(Arc<std::sync::Mutex<Vec<PathBuf>>>);
+        impl PluginHookSource for Asked {
+            fn load(
+                &self,
+                project: &Path,
+            ) -> Result<Vec<atomcode_capabilities::cc_hooks::HookConfig>, String> {
+                self.0.lock().unwrap().push(project.to_path_buf());
+                Ok(Vec::new())
+            }
+        }
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read_for = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = EngineConfig::from_coding_config(CodingAgentConfig::new(
+            "k",
+            "https://example.test/v1",
+            "m",
+            "/original",
+            atomcode_coding::config::product_dirs_from_env(),
+        ))
+        .with_host_parts({
+            let (asked, read_for) = (asked.clone(), read_for.clone());
+            move |cwd| {
+                read_for.lock().unwrap().push(cwd.to_path_buf());
+                HostParts {
+                    plugin_hooks: Arc::new(Asked(asked.clone())),
+                    ..Default::default()
+                }
+            }
+        });
+        let cwd = tempfile::tempdir().unwrap();
+        let session = spawn_session(
+            &engine,
+            cwd.path().to_path_buf(),
+            Some(Arc::new(RecordingProviderFactory::default())),
+            Vec::new(),
+            SessionMode::Fresh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*read_for.lock().unwrap(), [cwd.path().to_path_buf()]);
+        assert!(!asked.lock().unwrap().is_empty());
+        session.0.handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]

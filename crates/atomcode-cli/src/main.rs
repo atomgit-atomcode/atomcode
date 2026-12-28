@@ -3274,6 +3274,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                             );
                             runtime_cfg.prompt_overrides = prompt_overrides;
                             runtime_cfg.next_prompt_suggestions = true;
+                            // As for the first session: this one is on the screen,
+                            // or a key away from it.
+                            runtime_cfg.background_wakeups = true;
                             let front_end = atomcode_coding::front_end::FrontEnd::new();
                             let (runtime, config, _) = spawn_native_cli_runtime(
                                 &runtime_cfg,
@@ -3763,8 +3766,28 @@ fn acp_session_settings(
     });
     let engine =
         atomcode::acp::engine::EngineConfig::from_coding_config(runtime_cfg.agent_config())
-            .with_model_resolver(Some(resolve));
+            .with_model_resolver(Some(resolve))
+            .with_host_parts(move |cwd| acp_host_parts(&runtime_cfg, cwd));
     (engine, session_config_options)
+}
+
+/// What an ACP session is started with besides its model: the same plugins,
+/// external agents, quota source and picture reading as a session in the terminal.
+fn acp_host_parts(
+    cfg: &atomcode_coding::CodingRuntimeConfig,
+    cwd: &std::path::Path,
+) -> atomcode::acp::engine::HostParts {
+    let mut prepare = atomcode_coding::prepare_from_config(cfg);
+    prepare.plugin_skill_dirs = atomcode_daemon::gather_plugin_skill_dirs_for(cwd);
+    prepare.rate_limit_source = Some(atomcode_daemon::coding_plan_rate_limit_source());
+    atomcode::acp::engine::HostParts {
+        prepare,
+        plugin_hooks: atomcode_daemon::installed_plugin_hook_source(),
+        image_preprocessor: Some(Arc::new(crate::vision::VlImagePreprocessor::new(
+            atomcode_daemon::coding_provider_factory(),
+            cfg.agent_config(),
+        ))),
+    }
 }
 
 /// Select the interactive startup mode through the same unified provider/model

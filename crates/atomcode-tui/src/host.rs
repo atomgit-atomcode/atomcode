@@ -5554,6 +5554,21 @@ impl Host {
         }
     }
 
+    /// Text pasted while the resume panel is up narrows its list, like typing it.
+    pub fn resume_paste(&self, text: &str) -> bool {
+        let text = crate::text::one_line(text);
+        let mut m = self.moment.write().expect("moment poisoned");
+        match m.resume_panel.as_mut() {
+            Some(panel) if !text.is_empty() => {
+                panel.query.push_str(&text);
+                panel.cursor = 0;
+                panel.armed = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     // ---- the background panel ---------------------------------------------------
 
     /// Whether the background panel is up.
@@ -5563,6 +5578,21 @@ impl Host {
             .expect("moment poisoned")
             .bg_panel
             .is_some()
+    }
+
+    /// Text pasted while the background panel is up goes into its box, the only
+    /// one on screen.
+    pub fn bg_paste(&self, text: &str) -> bool {
+        let text = crate::text::one_line(text);
+        let mut m = self.moment.write().expect("moment poisoned");
+        match m.bg_panel.as_mut() {
+            Some(panel) if !text.is_empty() => {
+                panel.input.push_str(&text);
+                panel.armed = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Bring the background panel up, putting away any other panel a hand works
@@ -19884,6 +19914,41 @@ mod tests {
             panel.return_to.as_deref(),
             Some("lead"),
             "opening from the team strip carries its way back"
+        );
+    }
+
+    /// A paste goes where typing goes: into the panel on screen.
+    #[test]
+    fn a_paste_reaches_the_background_and_resume_panels() {
+        let mods = Arc::new(Modules::new());
+        mods.add_view(Arc::new(Mounted::<crate::modules::bg::Bg>::new()))
+            .unwrap();
+        mods.add_view(Arc::new(Mounted::<crate::modules::resume::Resume>::new()))
+            .unwrap();
+        let h = Host::new(mods, default_layout());
+        assert!(!h.bg_paste("x") && !h.resume_paste("x"), "no panel is up");
+
+        assert!(h.open_bg(None));
+        assert!(h.bg_paste("fix the\nbuild"));
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .bg_panel
+                .as_ref()
+                .map(|p| p.input.clone()),
+            Some("fix the build".to_string())
+        );
+        assert!(h.open_resume());
+        assert!(h.resume_paste("login"));
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .resume_panel
+                .as_ref()
+                .map(|p| p.query.clone()),
+            Some("login".to_string())
         );
     }
 
