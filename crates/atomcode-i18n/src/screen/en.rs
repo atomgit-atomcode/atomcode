@@ -144,6 +144,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MentionSessionsWorkspace => "Sessions · this workspace".into(),
         Msg::MentionSelected => "Selected".into(),
         Msg::MentionFilter => "Filter · Enter / Tab".into(),
+        Msg::MentionSessionTurns { count } => format!("{count} turns").into(),
         Msg::MenuFolder => "folder".into(),
 
         // ── the providers panel ──

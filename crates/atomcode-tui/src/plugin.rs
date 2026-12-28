@@ -12226,11 +12226,14 @@ impl Tui {
                 rows.push(
                     crate::menu::Item::new(reference.spelling(label), label)
                         .about(format!(
-                            "{} · {}",
+                            "{} · {} · {}",
                             chrono::DateTime::from_timestamp_millis(e.updated_at_ms)
                                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_default(),
-                            e.working_dir.display()
+                            e.working_dir.display(),
+                            crate::i18n::t(crate::i18n::Msg::MentionSessionTurns {
+                                count: e.turn_count
+                            })
                         ))
                         .sigil("@"),
                 );
@@ -22010,6 +22013,60 @@ mod session_mention_tests {
         );
         *tui.mention_kind.lock().unwrap() = 3;
         assert_eq!(tui.mention_rows("/local", "same-id"), vec![rows[0].clone()]);
+    }
+
+    /// The `@`-session row's gloss carries the turn count beside the time and
+    /// directory, so a person can tell a long conversation from a short one
+    /// without opening either. Asserted against a hand-built entry whose count
+    /// is known, so the check does not depend on whatever a scan happens to
+    /// fold from the log.
+    #[test]
+    fn the_session_row_gloss_carries_the_turn_count() {
+        use atomcode_capabilities::session::{CatalogEntry, SessionManager, StorageOwner};
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        let entry = CatalogEntry {
+            id: "counted".into(),
+            name: "Counted session".into(),
+            fork_root_id: None,
+            project_bucket: bucket.into(),
+            working_dir: PathBuf::from("/local"),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            message_count: 2,
+            turn_count: 5,
+            presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            origin: Default::default(),
+            unindexed_conversation: false,
+        };
+        let _ = StorageOwner::Native;
+
+        let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        {
+            let mut cache = tui.session_references.lock().unwrap();
+            cache.entries = vec![super::SessionSuggestion {
+                entry,
+                preview: Some("Counted session".into()),
+            }];
+            cache.checked = Some(std::time::Instant::now());
+        }
+        *tui.mention_kind.lock().unwrap() = 2;
+        let rows = tui.mention_rows("/local", "counted");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the hand-built session must be offered: {:?}",
+            rows
+        );
+        assert!(
+            rows[0].about.contains("5 轮"),
+            "the gloss must carry the turn count: {:?}",
+            rows[0].about
+        );
     }
 
     /// A session nothing was ever said in is not an `@` suggestion: with no
