@@ -3232,6 +3232,19 @@ impl SessionManager {
         self.load_native_session_bounded(id, usize::MAX)
     }
 
+    /// [`Self::load_native_session`] with the log it was folded from, for a reader that
+    /// needs more of it than the conversation. `None`: a session kept as a snapshot.
+    pub fn load_native_session_with_events(
+        &self,
+        id: &str,
+    ) -> SessionResult<(LoadedSession, Option<Vec<LoggedEvent>>)> {
+        if self.is_event_session(id) {
+            let (loaded, events) = self.load_event_session_with_events(id, usize::MAX)?;
+            return Ok((loaded, Some(events)));
+        }
+        Ok((self.load_native_session(id)?, None))
+    }
+
     /// The same strict native aggregate, with a caller-specific per-content-file
     /// ceiling enforced on the open reader (including growth during a read).
     /// Metadata retains its existing independent MAX_META_BYTES bound.

@@ -407,6 +407,48 @@ impl Default for LiveViewHub {
     }
 }
 
+/// Whether a page that joins later needs no entry of its own for `next`.
+///
+/// Words arrive in pieces, hundreds of thousands of them in a turn or a loop that works
+/// for hours. They are kept as the text they make up, and of a tool's progress only the
+/// newest line is ever shown; the arguments being written are not shown to a page at all.
+fn continues_last(replay: &mut [LiveObservation], next: &LiveObservation) -> bool {
+    use CodingRuntimeEvent::Agent;
+    use LiveViewEvent::Runtime;
+    if matches!(
+        &next.event,
+        Runtime(Agent(AgentEvent::ToolCallStreaming { .. }))
+    ) {
+        return true;
+    }
+    let Some(last) = replay
+        .last_mut()
+        .filter(|last| (last.binding_id, last.generation) == (next.binding_id, next.generation))
+    else {
+        return false;
+    };
+    match (&mut last.event, &next.event) {
+        (
+            Runtime(Agent(AgentEvent::TextDelta(said))),
+            Runtime(Agent(AgentEvent::TextDelta(more))),
+        )
+        | (
+            Runtime(Agent(AgentEvent::Reasoning(said))),
+            Runtime(Agent(AgentEvent::Reasoning(more))),
+        ) => said.push_str(more),
+        (
+            Runtime(Agent(AgentEvent::ToolProgress {
+                call_id: of,
+                message: shown,
+            })),
+            Runtime(Agent(AgentEvent::ToolProgress { call_id, message })),
+        ) if of == call_id => shown.clone_from(message),
+        _ => return false,
+    }
+    last.cursor = next.cursor;
+    true
+}
+
 // Session approvals and continued questions can span foreground turns.
 fn retain_session_requests(state: &mut HubState) {
     state.pending_requests.retain(|_, request| {
@@ -2878,7 +2920,7 @@ impl LiveViewHub {
             event,
             handed_over: false,
         };
-        if replay {
+        if replay && !continues_last(&mut state.replay, &observation) {
             state.replay.push(observation.clone());
         }
         let _ = self.events.send(observation);
@@ -4540,6 +4582,59 @@ mod tests {
                 )),
             "a reconnect must not replay an already-resolved request"
         );
+    }
+
+    #[test]
+    fn a_page_that_joins_a_long_turn_gets_text_not_every_piece_of_it() {
+        let hub = LiveViewHub::new();
+        let (control, _) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let progress = |message: &str| AgentEvent::ToolProgress {
+            call_id: "c".into(),
+            message: message.into(),
+        };
+        let mut events = vec![AgentEvent::TurnStarted { turn: None }];
+        events.extend((0..500).map(|_| AgentEvent::Reasoning("so ".into())));
+        events.extend((0..500).map(|n| AgentEvent::TextDelta(format!("{n} "))));
+        events.extend((0..500).map(|_| AgentEvent::ToolCallStreaming {
+            index: 0,
+            id: None,
+            name: None,
+            arguments: "{".into(),
+        }));
+        events.extend([progress("1 of 2"), progress("2 of 2")]);
+        events.push(AgentEvent::TextDelta("done".into()));
+        let mut live = hub.join().unwrap().receiver;
+        let sent = events.len();
+        for (sequence, event) in events.into_iter().enumerate() {
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: 1,
+                    sequence: sequence as u64 + 1,
+                    event: CodingRuntimeEvent::Agent(event),
+                },
+            )
+            .unwrap();
+            // Who is watching sees each piece as it comes.
+            assert!(live.try_recv().is_ok());
+        }
+        let replay = hub.join().unwrap().replay;
+        assert_eq!(replay.len(), 5);
+        assert_eq!(replay.last().unwrap().cursor, sent as u64);
+        let agent = |at: usize| match &replay[at].event {
+            LiveViewEvent::Runtime(CodingRuntimeEvent::Agent(event)) => event.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(agent(1), AgentEvent::Reasoning(text) if text == "so ".repeat(500)));
+        assert!(matches!(agent(2), AgentEvent::TextDelta(text)
+            if text.starts_with("0 1 2 ") && text.ends_with(" 499 ")));
+        assert!(
+            matches!(agent(3), AgentEvent::ToolProgress { message, .. } if message == "2 of 2")
+        );
+        assert!(matches!(agent(4), AgentEvent::TextDelta(text) if text == "done"));
     }
 
     #[test]

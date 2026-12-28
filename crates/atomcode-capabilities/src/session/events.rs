@@ -1625,32 +1625,33 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<std::collections::BTreeMap<u64, super::transcript::TurnTimestamp>> {
-        let mut out: std::collections::BTreeMap<u64, super::transcript::TurnTimestamp> =
-            std::collections::BTreeMap::new();
-        for logged in self.load_events(id)? {
-            let at = i64::try_from(logged.at).unwrap_or(i64::MAX);
-            match logged.event {
-                SessionEvent::TurnStart { turn } => {
-                    out.entry(turn)
-                        .or_insert(super::transcript::TurnTimestamp {
-                            started_at: None,
-                            completed_at: None,
-                        })
-                        .started_at = Some(at);
-                }
-                SessionEvent::TurnEnd { turn, .. } => {
-                    out.entry(turn)
-                        .or_insert(super::transcript::TurnTimestamp {
-                            started_at: None,
-                            completed_at: None,
-                        })
-                        .completed_at = Some(at);
-                }
-                _ => {}
-            }
-        }
-        Ok(out)
+        Ok(turn_timestamps(&self.load_events(id)?))
     }
+}
+
+/// When each turn of a log started and ended.
+pub fn turn_timestamps(
+    events: &[LoggedEvent],
+) -> std::collections::BTreeMap<u64, super::transcript::TurnTimestamp> {
+    let mut out = std::collections::BTreeMap::new();
+    for logged in events {
+        let at = Some(i64::try_from(logged.at).unwrap_or(i64::MAX));
+        let (turn, ended) = match logged.event {
+            SessionEvent::TurnStart { turn } => (turn, false),
+            SessionEvent::TurnEnd { turn, .. } => (turn, true),
+            _ => continue,
+        };
+        let times = out.entry(turn).or_insert(super::transcript::TurnTimestamp {
+            started_at: None,
+            completed_at: None,
+        });
+        if ended {
+            times.completed_at = at;
+        } else {
+            times.started_at = at;
+        }
+    }
+    out
 }
 
 impl SessionManager {

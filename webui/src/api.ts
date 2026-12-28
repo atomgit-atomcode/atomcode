@@ -559,6 +559,8 @@ export interface SessionDetail extends TodoSnapshot {
   history_seed?: SessionMessage[];
   history_older?: DisplayHistoryCursor;
   summary_count?: number;
+  /** Handed back as `known`, it asks only whether the session changed. */
+  mark?: string;
   id: string;
   name: string;
   working_dir: string;
@@ -1309,6 +1311,17 @@ export async function getSession(
 /** Bounded display read; export/search callers keep getSession's full contract. */
 export function getSessionPage(projectHash: string, sessionId: string, signal?: AbortSignal, before?: DisplayHistoryCursor) {
   return getSession(projectHash, sessionId, signal, before, true);
+}
+
+/** The newest page again, or null while it is still the one marked `known`. */
+export async function getSessionPageIfChanged(projectHash: string, sessionId: string, known: string | undefined, signal?: AbortSignal): Promise<SessionDetail | null> {
+  if (!known) return getSessionPage(projectHash, sessionId, signal);
+  const resp = await startupRead(`/projects/${projectHash}/sessions/${sessionId}?recent=true&known=${encodeURIComponent(known)}`, {
+    headers: authHeaders(),
+    signal,
+  });
+  const answer: SessionDetail & { unchanged?: boolean } = await readJson(resp);
+  return answer.unchanged ? null : answer;
 }
 
 export interface TranscriptStep {

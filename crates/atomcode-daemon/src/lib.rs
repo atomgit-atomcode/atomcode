@@ -170,7 +170,7 @@ mod daemon_auth_tests {
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, request::Parts as RequestParts, HeaderValue, Method, StatusCode},
-    response::{sse::Sse, IntoResponse, Json},
+    response::{sse::Sse, IntoResponse, Json, Response},
     routing::{delete, get, post},
     Router,
 };
@@ -531,6 +531,9 @@ pub struct SessionDetail {
     pub(crate) history_older: Option<display_history::Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_count: Option<u64>,
+    /// What to ask with (`known`) to hear only whether any of this changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
     pub id: String,
     pub name: String,
     pub working_dir: PathBuf,
@@ -3498,25 +3501,44 @@ struct DisplayHistoryQuery {
     #[serde(default)]
     recent: bool,
     before: Option<String>,
+    /// The `mark` of the answer the caller still has.
+    known: Option<String>,
 }
 
 async fn get_session_detail(
     Path((hash, id)): Path<(String, String)>,
     Query(query): Query<DisplayHistoryQuery>,
-) -> impl IntoResponse {
-    match crate::legacy_convert::load_catalog_session_view_in_project(&hash, &id) {
-        Ok(Some(session)) => {
-            let turn_timestamps = load_turn_timestamps(&hash, &id).await;
-            let storage = NativeSessionManager::with_root(
-                NativeSessionManager::sessions_root(
-                    &atomcode_coding::config::product_dirs_from_env(),
-                )
-                .join(&hash),
-            );
-            let mut messages = match merge_catalog_session_messages_for_display(
+) -> Response {
+    match tokio::task::spawn_blocking(move || session_detail(&hash, &id, query)).await {
+        Ok(response) => response,
+        Err(error) => {
+            let msg = format!("Failed to load session: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
+        }
+    }
+}
+
+/// A page that follows a session another process runs asks for this every few seconds. The
+/// log is read once for all of it, and not at all while nothing changed.
+fn session_detail(hash: &str, id: &str, query: DisplayHistoryQuery) -> Response {
+    let sessions =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    // Before the files are read: what changes meanwhile is asked for again.
+    let mark = crate::legacy_convert::validate_project_bucket(hash)
+        .ok()
+        .and_then(|()| NativeSessionManager::with_root(sessions.join(hash)).stored_mark(id));
+    if mark.is_some() && mark == query.known {
+        return Json(serde_json::json!({ "unchanged": true })).into_response();
+    }
+    match crate::legacy_convert::load_catalog_session_in_project(hash, id) {
+        Ok(Some((session, log))) => {
+            let turn_timestamps = session_turn_timestamps(hash, id, log.as_deref());
+            let storage = NativeSessionManager::with_root(sessions.join(hash));
+            let mut messages = match merge_session_messages_for_display(
                 &session,
                 &turn_timestamps,
-                Some(&storage),
+                &storage,
+                log.as_deref(),
                 query.include_reasoning && !query.recent && query.before.is_none(),
             ) {
                 Ok(messages) => messages,
@@ -3572,10 +3594,10 @@ async fn get_session_detail(
             let detail = SessionDetail {
                 history_seed,
                 history_older,
-                summary_count: context_summary_count(
-                    std::path::Path::new(&session.meta.working_dir),
-                    &session.meta.id,
-                ),
+                summary_count: log
+                    .as_deref()
+                    .map(atomcode_kernel::session::context_summary_count),
+                mark,
                 id: session.meta.id,
                 name: session.meta.name,
                 working_dir: PathBuf::from(session.meta.working_dir),
@@ -3889,12 +3911,24 @@ pub(crate) struct TurnTimestamp {
 
 pub(crate) type TurnTimestamps = std::collections::BTreeMap<u64, TurnTimestamp>;
 
-fn load_turn_timestamps_blocking(project_hash: &str, session_id: &str) -> TurnTimestamps {
-    let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
-            .join(project_hash),
-    );
-    match manager.load_transcript_timestamps(session_id) {
+/// When each turn of a stored session ran: from its `log`, or beside a session that has
+/// none.
+pub(crate) fn session_turn_timestamps(
+    project_hash: &str,
+    session_id: &str,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
+) -> TurnTimestamps {
+    let stored = match log {
+        Some(events) => Ok(atomcode_capabilities::session::events::turn_timestamps(
+            events,
+        )),
+        None => NativeSessionManager::with_root(
+            NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+                .join(project_hash),
+        )
+        .load_transcript_timestamps(session_id),
+    };
+    match stored {
         Ok(timestamps) => timestamps
             .into_iter()
             .filter_map(|(turn_id, timestamp)| {
@@ -3920,27 +3954,6 @@ fn load_turn_timestamps_blocking(project_hash: &str, session_id: &str) -> TurnTi
             // the authoritative native snapshot unavailable; omit the label instead.
             eprintln!(
                 "[session-display] transcript timestamps unavailable for {session_id}: {error}"
-            );
-            TurnTimestamps::new()
-        }
-    }
-}
-
-pub(crate) async fn load_turn_timestamps(project_hash: &str, session_id: &str) -> TurnTimestamps {
-    let project_hash = project_hash.to_owned();
-    let session_id = session_id.to_owned();
-    let task_session_id = session_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        load_turn_timestamps_blocking(&project_hash, &task_session_id)
-    })
-    .await
-    {
-        Ok(timestamps) => timestamps,
-        Err(error) => {
-            // Timestamps are display-only. A cancelled or panicked blocking task must
-            // not make the authoritative native session unavailable.
-            eprintln!(
-                "[session-display] transcript timestamp task failed for {session_id}: {error}"
             );
             TurnTimestamps::new()
         }
@@ -4140,32 +4153,28 @@ fn live_session_messages_for_display(
     session: &crate::legacy_convert::CatalogSessionView,
     timestamps: &TurnTimestamps,
     storage: &NativeSessionManager,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
 ) -> anyhow::Result<Option<Vec<MessageInfo>>> {
     if !display_history::matches_snapshot(live, &session.snapshot) {
         return Ok(None);
     }
-    merge_catalog_session_messages_for_display(session, timestamps, Some(storage), false).map(Some)
+    merge_session_messages_for_display(session, timestamps, storage, log, false).map(Some)
 }
 
-fn merge_catalog_session_messages_for_display(
+/// `log`: what the session was read from. One kept some other way has none, and no
+/// message of it a source or a tool's pictures.
+fn merge_session_messages_for_display(
     session: &crate::legacy_convert::CatalogSessionView,
     turn_timestamps: &TurnTimestamps,
-    storage: Option<&NativeSessionManager>,
+    display_manager: &NativeSessionManager,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
     include_reasoning: bool,
 ) -> anyhow::Result<Vec<MessageInfo>> {
     use atomcode_capabilities::session::{DisplayAnchor, PresentationRole};
 
-    let spec_sources = match storage {
-        Some(manager) => manager
-            .load_events(&session.meta.id)
-            .map(|events| spec_sources_from_events(&session.snapshot, &events))
-            .unwrap_or_else(|_| vec![None; session.snapshot.messages.len()]),
-        None => snapshot_spec_sources(
-            &session.snapshot,
-            std::path::Path::new(&session.meta.working_dir),
-            &session.meta.id,
-        ),
-    };
+    let spec_sources = log
+        .map(|events| spec_sources_from_events(&session.snapshot, events))
+        .unwrap_or_else(|| vec![None; session.snapshot.messages.len()]);
     let mut presentation = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for entry in &session.presentation.entries {
         let after_message = match entry.anchor {
@@ -4182,15 +4191,8 @@ fn merge_catalog_session_messages_for_display(
         };
         presentation.entry(after_message).or_default().push(entry);
     }
-    let fallback_manager = NativeSessionManager::for_project(
-        std::path::Path::new(&session.meta.working_dir),
-        &atomcode_coding::config::product_dirs_from_env(),
-    );
-    let display_manager = storage.unwrap_or(&fallback_manager);
-    let tool_images = display_manager
-        .load_events(&session.meta.id)
-        .ok()
-        .map(|events| tool_images::from_events(&session.snapshot, &events))
+    let tool_images = log
+        .map(|events| tool_images::from_events(&session.snapshot, events))
         .unwrap_or_default();
     let mut messages =
         Vec::with_capacity(session.snapshot.messages.len() + session.presentation.entries.len());
@@ -4266,7 +4268,7 @@ fn merge_catalog_session_messages_for_display(
             );
             attach_native_display_images(
                 &mut info,
-                &display_manager,
+                display_manager,
                 &session.meta.id,
                 &message.text,
             );
@@ -10971,6 +10973,110 @@ mod tests {
 
     use super::*;
 
+    /// The messages of a session with the log its storage holds, if any.
+    fn merge_catalog_session_messages_for_display(
+        session: &crate::legacy_convert::CatalogSessionView,
+        turn_timestamps: &TurnTimestamps,
+        storage: Option<&NativeSessionManager>,
+        include_reasoning: bool,
+    ) -> anyhow::Result<Vec<MessageInfo>> {
+        let own = NativeSessionManager::for_project(
+            std::path::Path::new(&session.meta.working_dir),
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let storage = storage.unwrap_or(&own);
+        let log = storage.load_events(&session.meta.id).ok();
+        merge_session_messages_for_display(
+            session,
+            turn_timestamps,
+            storage,
+            log.as_deref(),
+            include_reasoning,
+        )
+    }
+
+    /// A page following a session another process runs asks every few seconds: while
+    /// nothing changed it is told so, instead of being sent the whole page again.
+    #[tokio::test]
+    async fn a_page_that_has_a_session_is_told_when_it_did_not_change() {
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent};
+        let _home = ScopedChatHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let dirs = atomcode_coding::config::product_dirs_from_env();
+        let manager = NativeSessionManager::for_project(project.path(), &dirs);
+        let lease = manager.acquire_lease("followed").unwrap();
+        let header = atomcode_kernel::session::SessionHeader::new("followed");
+        let mut meta = atomcode_capabilities::session::SessionMeta::new(
+            "followed",
+            project.path().to_string_lossy(),
+            0,
+        );
+        meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+        meta.name = "followed".into();
+        manager
+            .create_event_session(&lease, &header, &meta)
+            .unwrap();
+        let say = |seq: u64, text: &str| {
+            let event = |seq, event| LoggedEvent {
+                seq,
+                at: 1_000 + seq,
+                event,
+            };
+            let said = SessionEvent::UserMessage {
+                turn: seq,
+                text: text.into(),
+                images: vec![],
+            };
+            let events = [
+                event(seq, SessionEvent::TurnStart { turn: seq }),
+                event(seq + 1, said),
+            ];
+            manager.append_events(&lease, &events).unwrap();
+        };
+        let settle = || {
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            for file in std::fs::read_dir(manager.root()).unwrap().flatten() {
+                if file.file_type().unwrap().is_file() {
+                    let file = std::fs::File::options()
+                        .append(true)
+                        .open(file.path())
+                        .unwrap();
+                    file.set_modified(then).unwrap();
+                }
+            }
+        };
+        let hash = NativeSessionManager::project_hash(project.path(), &dirs);
+        let ask = |known: Option<String>| {
+            let path = Path((hash.clone(), "followed".to_string()));
+            async move {
+                let query = DisplayHistoryQuery {
+                    recent: true,
+                    known,
+                    ..Default::default()
+                };
+                let body = get_session_detail(path, Query(query)).await.into_body();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        say(1, "first");
+        settle();
+        let page = ask(None).await;
+        assert_eq!(page["messages"][0]["content"], "first", "{page}");
+        assert_eq!(page["messages"][0]["created_at"], 1_001, "{page}");
+        assert_eq!(page["summary_count"], 0);
+        let mark = page["mark"].as_str().expect("a settled session has one");
+
+        let same = ask(Some(mark.into())).await;
+        assert_eq!(same, serde_json::json!({ "unchanged": true }));
+
+        say(3, "second");
+        let next = ask(Some(mark.into())).await;
+        assert_eq!(next["messages"][1]["content"], "second", "{next}");
+        assert!(next["mark"].is_null(), "written a moment ago: {next}");
+    }
+
     #[test]
     fn chat_projector_counts_the_lines_an_edit_changed() {
         use atomcode_kernel::event::AgentEvent;
@@ -11046,9 +11152,10 @@ mod tests {
         live.messages
             .insert(0, Message::system("request-only context"));
         let timestamps = TurnTimestamps::new();
-        let mut recent = live_session_messages_for_display(&live, &session, &timestamps, &storage)
-            .unwrap()
-            .unwrap();
+        let mut recent =
+            live_session_messages_for_display(&live, &session, &timestamps, &storage, None)
+                .unwrap()
+                .unwrap();
         let cursor = display_history::window("project/live-paging", &mut recent, None)
             .unwrap()
             .unwrap();
@@ -11065,7 +11172,7 @@ mod tests {
         live.messages
             .push(Message::assistant("still generating", vec![]));
         assert!(
-            live_session_messages_for_display(&live, &session, &timestamps, &storage)
+            live_session_messages_for_display(&live, &session, &timestamps, &storage, None)
                 .unwrap()
                 .is_none()
         );

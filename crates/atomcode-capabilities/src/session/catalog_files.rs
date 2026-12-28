@@ -50,6 +50,28 @@ impl Print {
 pub struct ConversationPrint(Vec<Option<Print>>);
 
 impl SessionManager {
+    /// A word for everything a page shows of a session as it is stored now — the
+    /// conversation and what is kept beside it — that a reader can hand back to ask
+    /// whether any of it changed. `None` where [`Self::conversation_print`] has none.
+    pub fn stored_mark(&self, id: &str) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut prints = self.conversation_print(id)?.0;
+        for path in [self.presentation_path(id), self.todo_sidecar_path(id)] {
+            prints.push(match fs::symlink_metadata(path.ok()?) {
+                Ok(metadata) => Some(Print::of(&metadata).filter(Print::settled)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            });
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for print in prints {
+            print
+                .map(|print| (print.modified, print.created, print.len))
+                .hash(&mut hasher);
+        }
+        Some(format!("{:016x}", hasher.finish()))
+    }
+
     /// The session's files as they are now, to tell later whether something
     /// found in them still holds. `None` if they cannot vouch for that: none is
     /// there, one cannot be looked at, or one was written a moment ago.

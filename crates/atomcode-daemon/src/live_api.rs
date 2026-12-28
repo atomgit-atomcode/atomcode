@@ -2145,17 +2145,25 @@ pub(crate) async fn live_stream(
         &snapshot_wd,
         &atomcode_coding::config::product_dirs_from_env(),
     );
-    let (session_name, catalog_session, turn_timestamps) = {
-        match crate::legacy_convert::load_catalog_session_view_in_project(
-            &project_hash,
-            &join.binding.session_id,
-        ) {
-            Ok(Some(session)) => {
-                let timestamps =
-                    crate::load_turn_timestamps(&project_hash, &join.binding.session_id).await;
-                (session.meta.name.clone(), Some(session), timestamps)
+    let stored = {
+        let (hash, id) = (project_hash.clone(), join.binding.session_id.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::legacy_convert::load_catalog_session_in_project(&hash, &id).map(|stored| {
+                stored.map(|(session, log)| {
+                    let timestamps = crate::session_turn_timestamps(&hash, &id, log.as_deref());
+                    (session, log, timestamps)
+                })
+            })
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()))
+    };
+    let (session_name, catalog_session, log, turn_timestamps) = {
+        match stored {
+            Ok(Some((session, log, timestamps))) => {
+                (session.meta.name.clone(), Some(session), log, timestamps)
             }
-            Ok(None) => (String::new(), None, crate::TurnTimestamps::new()),
+            Ok(None) => (String::new(), None, None, crate::TurnTimestamps::new()),
             Err(error) => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -2183,6 +2191,7 @@ pub(crate) async fn live_stream(
             session,
             &turn_timestamps,
             &display_manager,
+            log.as_deref(),
         )
         .ok()
         .flatten()
@@ -2243,7 +2252,10 @@ pub(crate) async fn live_stream(
         );
         (snapshot_messages, false)
     };
-    let summary_count = crate::context_summary_count(&snapshot_wd, &join.binding.session_id);
+    let summary_count = match &log {
+        Some(events) => Some(atomcode_kernel::session::context_summary_count(events)),
+        None => crate::context_summary_count(&snapshot_wd, &join.binding.session_id),
+    };
     let history_seed = if q.recent {
         crate::display_history::state_seed(&snapshot_messages)
     } else {

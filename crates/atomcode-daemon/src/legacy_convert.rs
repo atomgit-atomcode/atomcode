@@ -1272,7 +1272,16 @@ pub fn load_catalog_session_view_in_project(
     project_bucket: &str,
     id: &str,
 ) -> anyhow::Result<Option<CatalogSessionView>> {
-    load_catalog_session_view_in_project_root(
+    Ok(load_catalog_session_in_project(project_bucket, id)?.map(|(view, _)| view))
+}
+
+/// The view of a stored session, and the log it was read from where it has one: a long
+/// session's is not worth reading again for every other thing said of it.
+pub fn load_catalog_session_in_project(
+    project_bucket: &str,
+    id: &str,
+) -> anyhow::Result<Option<(CatalogSessionView, SessionLog)>> {
+    load_catalog_session_in_project_root(
         &SessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
         project_bucket,
         id,
@@ -1619,11 +1628,14 @@ pub(crate) fn prepare_catalog_session_resume_in_project_root(
     }
 }
 
-fn load_catalog_session_view_in_project_root(
+/// The facts a view was folded from; `None` for a session stored some other way.
+pub type SessionLog = Option<Vec<atomcode_kernel::session::LoggedEvent>>;
+
+fn load_catalog_session_in_project_root(
     sessions_root: &std::path::Path,
     project_bucket: &str,
     id: &str,
-) -> anyhow::Result<Option<CatalogSessionView>> {
+) -> anyhow::Result<Option<(CatalogSessionView, SessionLog)>> {
     validate_project_bucket(project_bucket)?;
     let scan = SessionManager::scan_catalog(sessions_root);
     report_catalog_diagnostics(&scan.diagnostics);
@@ -1641,7 +1653,7 @@ fn load_catalog_session_view_in_project_root(
         reject_matching_catalog_diagnostic(&project_diagnostics, id)?;
     }
     entry
-        .map(|entry| load_catalog_session_view_in_root(sessions_root, entry))
+        .map(|entry| load_catalog_session_in_root(sessions_root, entry))
         .transpose()
 }
 
@@ -1649,13 +1661,20 @@ fn load_catalog_session_view_in_root(
     sessions_root: &std::path::Path,
     entry: &atomcode_capabilities::session::CatalogEntry,
 ) -> anyhow::Result<CatalogSessionView> {
+    Ok(load_catalog_session_in_root(sessions_root, entry)?.0)
+}
+
+fn load_catalog_session_in_root(
+    sessions_root: &std::path::Path,
+    entry: &atomcode_capabilities::session::CatalogEntry,
+) -> anyhow::Result<(CatalogSessionView, SessionLog)> {
     use atomcode_capabilities::session::CatalogPresence;
 
     validate_project_bucket(&entry.project_bucket)?;
     let manager = SessionManager::with_root(sessions_root.join(&entry.project_bucket));
     let meta = optional_store(manager.read_meta(&entry.id))?;
     if meta.as_ref().map(|meta| &meta.owner) == Some(&StorageOwner::Native) {
-        let mut loaded = manager.load_native_session(&entry.id)?;
+        let (mut loaded, events) = manager.load_native_session_with_events(&entry.id)?;
         let old_name = loaded.meta.name.clone();
         loaded
             .meta
@@ -1666,7 +1685,7 @@ fn load_catalog_session_view_in_root(
             })?;
             loaded.meta = manager.read_meta(&entry.id)?;
         }
-        return Ok(loaded.into());
+        return Ok((loaded.into(), events));
     }
 
     if entry.presence == CatalogPresence::NativeOnly {
@@ -1685,11 +1704,12 @@ fn load_catalog_session_view_in_root(
         // only ever receive a complete owner=native aggregate.
         let lease = manager.acquire_lease(&entry.id)?;
         let adopted = converge_session(&manager, &lease)?;
-        return Ok(CatalogSessionView {
+        let view = CatalogSessionView {
             snapshot: adopted.snapshot,
             presentation: adopted.presentation,
             meta: adopted.meta,
-        });
+        };
+        return Ok((view, None));
     }
 
     let bytes = manager.read_legacy_bytes(&entry.id)?;
@@ -1702,7 +1722,7 @@ fn load_catalog_session_view_in_root(
             legacy.id
         )
     }
-    Ok(convert_legacy_session(&legacy)?.into())
+    Ok((convert_legacy_session(&legacy)?.into(), None))
 }
 
 pub fn rename_catalog_session_in_project(
@@ -1913,7 +1933,7 @@ fn delete_catalog_session_in_root(
     Ok(())
 }
 
-fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
     if project_bucket.len() != 16 || !project_bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         anyhow::bail!("invalid project bucket {project_bucket:?}")
     }
