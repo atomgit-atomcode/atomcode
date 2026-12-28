@@ -22079,6 +22079,66 @@ mod session_mention_tests {
         );
     }
 
+    /// The suppression branch the previous review asked for: a session whose
+    /// index counted no turns (#1851 — first turn cut off before it committed,
+    /// or the log holds a conversation the index never counted) must NOT show
+    /// "0 轮" — an unknown read as a short conversation is the opposite of what
+    /// the column is for.
+    #[test]
+    fn an_uncounted_session_row_gloss_carries_no_turn_count() {
+        use atomcode_capabilities::session::CatalogEntry;
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        // Two shapes of "the index has no trustworthy count": a plain zero, and
+        // the #1851 flag with a count the log would contradict.
+        for (id, turn_count, unindexed) in [
+            ("zero-count", 0usize, false),
+            ("unindexed", 3, true),
+        ] {
+            let entry = CatalogEntry {
+                id: id.into(),
+                name: "Uncounted session".into(),
+                fork_root_id: None,
+                project_bucket: bucket.into(),
+                working_dir: PathBuf::from("/local"),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                message_count: 2,
+                turn_count,
+                presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+                needs_newer_version: false,
+                origin: Default::default(),
+                unindexed_conversation: unindexed,
+            };
+
+            let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+            {
+                let mut cache = tui.session_references.lock().unwrap();
+                cache.entries = vec![super::SessionSuggestion {
+                    entry,
+                    preview: Some("Uncounted session".into()),
+                }];
+                cache.checked = Some(std::time::Instant::now());
+            }
+            *tui.mention_kind.lock().unwrap() = 2;
+            let rows = tui.mention_rows("/local", id);
+            assert_eq!(
+                rows.len(),
+                1,
+                "the hand-built session must be offered: {:?}",
+                rows
+            );
+            assert!(
+                !rows[0].about.contains("轮") && !rows[0].about.contains("turns"),
+                "an uncounted session must not show a turn count: {:?}",
+                rows[0].about
+            );
+        }
+    }
+
     /// A session nothing was ever said in is not an `@` suggestion: with no
     /// first prompt to name it, its row is a bare `session-<id>` (issue
     /// #1832). The bar is `has_conversation` — the same one every list asks —
