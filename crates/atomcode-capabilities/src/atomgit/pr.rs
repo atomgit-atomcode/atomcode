@@ -65,7 +65,8 @@ impl AtomgitClient {
     /// pages as `limit` takes; with one, that page alone. There, `limit` is a
     /// client-side context-safety cap, and an explicit `per_page` raises it (a caller that asked the server for a page of
     /// N must not have it silently truncated below N), so the effective cap is
-    /// `max(limit, per_page)`.
+    /// `max(limit, per_page)`. A `page` alone is one of as many rows as `limit` shows: of
+    /// the server's own, longer ones the rest would be on no page at all.
     pub async fn user_pulls(
         &self,
         q: &UserPullsQuery,
@@ -87,9 +88,8 @@ impl AtomgitClient {
         if q.page.is_none() && q.per_page.is_none() {
             return self.get_list("/user/pulls", &query, limit).await;
         }
-        if let Some(p) = q.per_page {
-            query.push(("per_page", p.to_string()));
-        }
+        let per_page = q.per_page.unwrap_or(limit.clamp(1, 100) as u32);
+        query.push(("per_page", per_page.to_string()));
         if let Some(p) = q.page {
             query.push(("page", p.to_string()));
         }
@@ -498,6 +498,27 @@ mod tests {
         // per_page=50 > limit=2 → the server page is kept, not truncated to 2.
         let prs = client(&server).user_pulls(&q, 2).await.unwrap();
         assert_eq!(prs.rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_page_of_user_pulls_has_as_many_rows_as_are_shown() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/user/pulls"))
+            .and(query_param("page", "2"))
+            .and(query_param("per_page", "30"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"number":31,"title":"a","state":"open"}])),
+            )
+            .mount(&server)
+            .await;
+        let q = UserPullsQuery {
+            page: Some(2),
+            ..Default::default()
+        };
+        let prs = client(&server).user_pulls(&q, 30).await.unwrap();
+        assert_eq!(prs.rows[0].number, 31);
     }
 
     #[tokio::test]
