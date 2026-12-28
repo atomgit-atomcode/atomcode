@@ -4078,6 +4078,23 @@ async fn a_typed_command_reaches_the_model_as_what_it_says() {
     );
     turn(&mut runtime, "/plug:strict now").await;
     assert!(last(&recorder).1.contains("STRICT-TEMPLATE now"));
+    // Every round of a loop is what the command says, not only the first.
+    runtime
+        .handle
+        .start_loop("/plug:hello again", Some(1))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while last(&recorder)
+        .1
+        .matches("GREET-TEMPLATE for again")
+        .count()
+        < 2
+    {
+        assert!(tokio::time::Instant::now() < deadline, "round 2 lost it");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = runtime.handle.stop_loop().await;
     runtime.handle.shutdown().await.unwrap();
 }
 

@@ -623,7 +623,20 @@ impl Service {
             Ok(())
         };
         save(&receipt)?;
-        match Command::new(binary)
+        let mut worker = Command::new(binary);
+        // The run goes on when the terminal it was started from is closed, or stopped
+        // with Ctrl+C.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut worker, 0);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut worker,
+                0x0800_0000 | 0x0000_0200,
+            );
+        }
+        match worker
             .args([
                 "schedule",
                 "run",

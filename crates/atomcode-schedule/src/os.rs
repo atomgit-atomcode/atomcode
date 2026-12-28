@@ -150,6 +150,19 @@ impl Launchd {
         self.root.join(format!("{}.plist", Self::label(id)))
     }
 
+    /// Whether launchd is running this task now. Taking the job out would end the run.
+    fn is_running(&self, id: &str) -> bool {
+        let target = format!("gui/{}/{}", get_uid(), Self::label(id));
+        self.runner
+            .run("launchctl", &["print".into(), target])
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == "state = running")
+            })
+    }
+
     /// Renders a launchd plist for the given task.
     ///
     /// Note: launchd `StartCalendarInterval` calendar triggers are **not**
@@ -215,6 +228,31 @@ impl Launchd {
     }
 }
 
+/// Load the job of `plist`, just after an older one of the same label was taken out.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_bootstrap(
+    runner: &dyn CommandRunner,
+    plist: &std::path::Path,
+) -> anyhow::Result<()> {
+    let bootstrap = [
+        "bootstrap".to_string(),
+        format!("gui/{}", get_uid()),
+        plist.to_string_lossy().to_string(),
+    ];
+    // `bootout` returns before the old job is gone; bootstrapping the same
+    // label meanwhile fails with an I/O error, so give it a moment.
+    let mut attempt = 0;
+    loop {
+        match run_checked(runner, "launchctl", &bootstrap) {
+            Err(_) if attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(any(test, target_os = "macos"))]
 impl OsScheduler for Launchd {
     fn install(&self, task: &ScheduleTask) -> anyhow::Result<()> {
@@ -230,11 +268,17 @@ impl OsScheduler for Launchd {
         }
         let uid = get_uid();
         let domain_target = format!("gui/{uid}/{}", Self::label(id));
-        let unloaded = run_checked(
-            self.runner.as_ref(),
-            "launchctl",
-            &["bootout".to_string(), domain_target],
-        );
+        // Without its file a job in use is gone at the next login. Until then it finds
+        // its task paused or deleted, and does nothing.
+        let unloaded = if self.is_running(id) {
+            Ok(())
+        } else {
+            run_checked(
+                self.runner.as_ref(),
+                "launchctl",
+                &["bootout".to_string(), domain_target],
+            )
+        };
         let path = self.plist_path(id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -678,7 +722,8 @@ pub fn schtasks_args(s: &Schedule) -> anyhow::Result<Vec<String>> {
                 ])
                 .collect()
         }
-        Schedule::Hourly => v(&["/SC", "HOURLY"]),
+        // On the hour. Without a start it counts from the minute it was registered.
+        Schedule::Hourly => v(&["/SC", "HOURLY", "/ST", "00:00"]),
         Schedule::Interval { every_minutes } => v(&["/SC", "MINUTE", "/MO"])
             .into_iter()
             .chain([every_minutes.to_string()])
@@ -1246,6 +1291,48 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn launchd_leaves_a_run_in_progress_alone() {
+        #[derive(Default)]
+        struct Busy(std::sync::Mutex<Vec<String>>);
+        impl CommandRunner for Busy {
+            fn run(&self, _: &str, args: &[String]) -> std::io::Result<std::process::Output> {
+                self.0.lock().unwrap().push(args[0].clone());
+                Ok(std::process::Output {
+                    status: std::os::unix::process::ExitStatusExt::from_raw(0),
+                    stdout: b"gui/501/x = {\n\tactive count = 1\n\tstate = running\n}\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut task = sample_task("busy");
+        let quiet = Launchd {
+            root: tmp.path().to_path_buf(),
+            runner: FakeRunner::new(),
+        };
+        quiet.install(&task).unwrap();
+        let runner = Arc::new(Busy::default());
+        let busy = Launchd {
+            root: tmp.path().to_path_buf(),
+            runner: runner.clone(),
+        };
+        // Registered as it is: nothing to do. Under another rule: later, and said so.
+        busy.install(&task).unwrap();
+        task.schedule = Schedule::Interval { every_minutes: 10 };
+        let refused = busy.install(&task).unwrap_err().to_string();
+        assert!(refused.contains("is running"), "{refused}");
+        let plist = busy.plist_path("busy");
+        assert!(!std::fs::read_to_string(&plist)
+            .unwrap()
+            .contains("StartInterval"));
+        // Paused or deleted, it is not started again after the next login.
+        busy.uninstall("busy").unwrap();
+        assert!(!plist.exists());
+        assert!(!runner.0.lock().unwrap().iter().any(|a| a == "bootout"));
+    }
+
     // ---- TaskSched fake-runner tests ----
 
     #[test]
@@ -1447,6 +1534,15 @@ impl Launchd {
             }
             std::fs::create_dir_all(&self.root)?;
             let path = self.plist_path(&task.id);
+            if self.is_running(&task.id) {
+                if std::fs::read_to_string(&path).is_ok_and(|saved| saved == plist_content) {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "the task is running, and registering its new rule would end the run; \
+                     repair the registration when it has finished"
+                );
+            }
             std::fs::write(&path, plist_content)?;
             let uid = get_uid();
             let label = Self::label(&task.id);
@@ -1457,17 +1553,7 @@ impl Launchd {
                 "launchctl",
                 &["bootout".to_string(), format!("gui/{uid}/{label}")],
             );
-            let domain = format!("gui/{uid}");
-            run_checked(
-                self.runner.as_ref(),
-                "launchctl",
-                &[
-                    "bootstrap".to_string(),
-                    domain,
-                    path.to_string_lossy().to_string(),
-                ],
-            )?;
-            Ok(())
+            launchd_bootstrap(self.runner.as_ref(), &path)
         }
     }
 }

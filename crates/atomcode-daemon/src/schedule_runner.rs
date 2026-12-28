@@ -148,7 +148,7 @@ async fn run_due(state: &AppState, service: &Service, entry: &Entry, due_at: i64
             if let Some(session_id) = outcome.session_id.as_deref() {
                 // Best effort: the run still happened, and a metadata write failure
                 // must not turn a completed turn into an error.
-                let _ = lease.session(session_id);
+                let _ = lease.own_session(session_id);
             }
             if let Err(error) = lease.finish(outcome.status, outcome.diagnostic) {
                 tracing::warn!(%error, task = %task.id, "scheduled run result not recorded");
@@ -213,6 +213,19 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
         ..
     } = runtime;
     let session_id = session.as_ref().map(|session| session.id.clone());
+    if let Some(id) = &session_id {
+        // The mark a scheduled conversation carries in every list, as the CLI sets it.
+        let marked = crate::NativeSessionManager::for_project(
+            &working_dir,
+            &atomcode_coding::config::product_dirs_from_env(),
+        )
+        .update_meta(id, |meta| {
+            meta.origin = atomcode_capabilities::session::manager::SessionOrigin::Scheduled;
+        });
+        if let Err(error) = marked {
+            tracing::warn!(%error, session = %id, "scheduled run not marked as one");
+        }
+    }
 
     if let Err(error) = handle
         .wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT)

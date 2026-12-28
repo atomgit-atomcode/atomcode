@@ -285,6 +285,8 @@ impl GoalState {
         state.pause("目标已恢复并暂停；先核对工作进度，再发送消息继续；已完成主工作可用 /goal recheck 仅重评估。");
         if progress.report.time_limit_secs > 0 && remaining == 0 {
             state.pause_at_cap("恢复的目标已达到原时间上限；明确续接后才会获得新预算。");
+        } else if state.max_rounds.is_some_and(|max| state.round >= max) {
+            state.pause_at_cap("恢复的目标已达到原轮数上限；明确续接后才会获得新预算。");
         }
         state
     }
@@ -1978,6 +1980,21 @@ mod tests {
         restored.record_usage(50, 10, 40);
         assert_eq!(restored.progress().report.tokens, 410);
         assert_eq!(restored.progress().report.usage, None);
+    }
+
+    #[test]
+    fn a_goal_restored_at_its_round_limit_goes_on_with_new_rounds() {
+        let mut goal = GoalState::new(1, "finish".into(), 3, 0);
+        goal.round = 3;
+        goal.pause_at_cap("cap");
+        let mut restored = GoalState::restore_paused(2, &goal.progress());
+        assert_eq!(restored.phase, GoalPhase::PausedAtCap);
+        restored.resume(restored.max_rounds.unwrap());
+        assert_eq!(restored.cap_reached(), None);
+
+        goal.round = 2;
+        let restored = GoalState::restore_paused(3, &goal.progress());
+        assert_eq!(restored.phase, GoalPhase::Paused);
     }
 
     #[test]

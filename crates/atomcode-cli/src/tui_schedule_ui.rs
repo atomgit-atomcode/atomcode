@@ -366,11 +366,12 @@ impl ScheduleCommands {
                     "hourly" => tr(Msg::AutomationHourly),
                     _ => tr(Msg::AutomationInterval),
                 };
-                let mode = if answer("mode").as_deref() == Some("accept_edits") {
-                    tr(Msg::AutomationAllowEdits)
-                } else {
-                    tr(Msg::AutomationReadOnly)
-                };
+                let mode = answer("mode").unwrap_or_else(|| preview.permission_mode.clone());
+                let mode = tr(match mode.as_str() {
+                    "auto" => Msg::AutomationAuto,
+                    "accept_edits" => Msg::AutomationAllowEdits,
+                    _ => Msg::AutomationReadOnly,
+                });
                 wizard.say(vec![
                     format!(
                         "{}: {}",

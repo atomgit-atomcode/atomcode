@@ -181,24 +181,7 @@ impl LoginAgent for LaunchAgent {
         let _ = self
             .runner
             .run("launchctl", &["bootout".to_string(), target]);
-        let bootstrap = [
-            "bootstrap".to_string(),
-            format!("gui/{}", get_uid()),
-            path.to_string_lossy().to_string(),
-        ];
-        // `bootout` returns before the old job is gone; bootstrapping the same
-        // label meanwhile fails with an I/O error, so give it a moment.
-        let mut attempt = 0;
-        loop {
-            match run_checked(self.runner.as_ref(), "launchctl", &bootstrap) {
-                Ok(()) => return Ok(()),
-                Err(_) if attempt < 5 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        crate::os::launchd_bootstrap(self.runner.as_ref(), &path)
     }
 
     fn uninstall(&self) -> anyhow::Result<()> {

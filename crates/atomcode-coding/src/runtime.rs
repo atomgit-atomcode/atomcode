@@ -6903,15 +6903,33 @@ fn spawn_runtime_owner_with_optional_agent(
                             state.prompt.clone_from(&wakeup.prompt);
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
-                        let command = if pending_local_context.is_empty() {
-                            AgentCommand::SendMessage { text: wakeup.prompt, images: vec![] }
-                        } else {
-                            AgentCommand::SendMessageWithContext {
-                                text: wakeup.prompt, images: vec![],
-                                context: pending_local_context.drain(..).collect::<Vec<_>>().join("\n\n"),
+                        let said_before = pending_local_context.drain(..).collect::<Vec<_>>().join("\n\n");
+                        // A command is what its file says in every round, not only the first.
+                        let command = resources.as_ref()
+                            .and_then(|runtime| typed_command(runtime, &wakeup.prompt))
+                            .and_then(|(target, command, args)| {
+                                let prepared = command.prepare_input(&target, &args).ok().flatten()?;
+                                Some((target, prepared))
+                            });
+                        let sent = if let Some((target, prepared)) = command {
+                            let (mut context, origin) = prepared.context;
+                            if !said_before.is_empty() {
+                                context.push_str("\n\n");
+                                context.push_str(&said_before);
                             }
+                            target.send_contextual(wakeup.prompt, atomcode_harness::agent::MessageOrigin::User,
+                                vec![], None, (context, origin));
+                            true
+                        } else {
+                            send_agent_command(&agent, if said_before.is_empty() {
+                                AgentCommand::SendMessage { text: wakeup.prompt, images: vec![] }
+                            } else {
+                                AgentCommand::SendMessageWithContext {
+                                    text: wakeup.prompt, images: vec![], context: said_before,
+                                }
+                            })
                         };
-                        if send_agent_command(&agent, command) {
+                        if sent {
                             held_turn = None;
                             terminal_reason = None;
                             turn_stats = RuntimeTurnStats::default();

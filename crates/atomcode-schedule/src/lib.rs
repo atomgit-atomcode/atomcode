@@ -94,6 +94,24 @@ fn revision(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Where the last whole line ends. What follows it is a line whose write was cut short,
+/// by a full disk or lost power, and was never reported as recorded.
+fn committed_end(file: &mut File) -> Result<u64> {
+    let mut end = file.metadata()?.len();
+    let mut chunk = [0; 4096];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let part = &mut chunk[..usize::try_from(end - start)?];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        if let Some(at) = part.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 /// Read one committed JSONL record backwards without scanning older history.
 fn line_before(file: &mut File, end: u64) -> Result<Option<(Vec<u8>, u64)>> {
     if end == 0 {
@@ -360,7 +378,9 @@ impl Store {
             .write(true)
             .open(path)?;
         file.lock_exclusive()?;
-        file.seek(SeekFrom::End(0))?;
+        let end = committed_end(&mut file)?;
+        file.set_len(end)?;
+        file.seek(SeekFrom::Start(end))?;
         let mut bytes = serde_json::to_vec(event)?;
         if bytes.len() > 1024 * 1024 {
             bail!("run metadata event exceeds one MiB");
@@ -372,13 +392,15 @@ impl Store {
     }
     pub fn history(&self, id: &str) -> Result<Vec<RunEvent>> {
         self.path(id)?;
-        let file = match File::open(self.root.join("runs").join(id).join("events.jsonl")) {
+        let mut file = match File::open(self.root.join("runs").join(id).join("events.jsonl")) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        BufReader::new(file)
+        let end = committed_end(&mut file)?;
+        file.seek(SeekFrom::Start(0))?;
+        BufReader::new(file.take(end))
             .lines()
             .map(|line| Ok(serde_json::from_str(&line?)?))
             .collect()
@@ -391,7 +413,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        let end = file.metadata()?.len();
+        let end = committed_end(&mut file)?;
         Ok(line_before(&mut file, end)?
             .map(|(bytes, _)| serde_json::from_slice(&bytes))
             .transpose()?)
@@ -420,7 +442,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        let end = file.metadata()?.len();
+        let end = committed_end(&mut file)?;
         let mut cursor = before.map(|v| v as u64).unwrap_or(end);
         if cursor > end {
             bail!("invalid history cursor; refresh run history");
@@ -647,7 +669,7 @@ impl RunLease {
             .join("events.jsonl");
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         fs2::FileExt::lock_shared(&file)?;
-        let mut cursor = file.metadata()?.len();
+        let mut cursor = committed_end(&mut file)?;
         let mut selected: Option<(String, String)> = None;
         while let Some((bytes, start)) = line_before(&mut file, cursor)? {
             cursor = start;
@@ -697,6 +719,16 @@ impl RunLease {
         if bound.is_some_and(|(bound, _)| bound != session_id) {
             bail!("automation is already bound to another session");
         }
+        self.record_session(session_id)
+    }
+    /// The conversation of this run alone, for a host that starts a new one every time.
+    pub fn own_session(&self, session_id: &str) -> Result<()> {
+        if !valid_id(session_id) {
+            bail!("invalid automation session id");
+        }
+        self.record_session(session_id)
+    }
+    fn record_session(&self, session_id: &str) -> Result<()> {
         let result = self.store.append(
             &self.definition.task.id,
             &RunEvent::Session {
@@ -748,7 +780,7 @@ impl Drop for RunLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn task() -> ScheduleTask {
+    pub(super) fn task() -> ScheduleTask {
         serde_json::from_value(serde_json::json!({ "id":"daily-test", "title":"Daily review", "prompt":"Review changes", "cwd":std::env::temp_dir(), "schedule":{"kind":"daily","time":"09:00"} })).unwrap()
     }
     #[test]
@@ -1077,5 +1109,37 @@ mod persistence_failure_tests {
             assert!(!valid_id(id), "{id}");
         }
         assert!(valid_id("daily-review-abc123"));
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_stop_the_task() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let task = super::tests::task();
+        let id = task.id.clone();
+        store.put(&task, None).unwrap();
+        let first = store.begin(&id).unwrap();
+        first.own_session("first-session").unwrap();
+        first.finish("ok", None).unwrap();
+        let log = root.path().join("runs").join(&id).join("events.jsonl");
+        let whole = fs::read(&log).unwrap();
+        for torn in [
+            br#"{"kind":"started","run_id":"half"#.to_vec(),
+            vec![0; 5000],
+        ] {
+            fs::write(&log, [whole.clone(), torn].concat()).unwrap();
+            assert_eq!(store.history(&id).unwrap().len(), 3);
+            assert!(matches!(
+                store.latest_event(&id).unwrap(),
+                Some(RunEvent::Finished { .. })
+            ));
+            assert_eq!(store.history_page(&id, None, 10).unwrap().events.len(), 3);
+            let next = store.begin(&id).unwrap();
+            assert_eq!(next.bound_session().unwrap().unwrap().0, "first-session");
+            // A host that opens a conversation for every run records each of them.
+            next.own_session("second-session").unwrap();
+            next.finish("ok", None).unwrap();
+            assert_eq!(store.history(&id).unwrap().len(), 6);
+        }
     }
 }
