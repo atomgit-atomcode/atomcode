@@ -377,12 +377,16 @@ impl SessionLog {
     ///
     /// The compaction trigger reads this before every request; cloning the whole
     /// event log for one number is the wrong trade on a long session.
+    ///
+    /// `0`, not known, once history was taken out since: an undo or a compaction leaves
+    /// a smaller request, and by the old number the next one would be compacted again.
     pub fn last_prompt_tokens(&self) -> u32 {
         self.events
             .read()
             .expect("session log poisoned")
             .iter()
             .rev()
+            .take_while(|logged| !removes_history(&logged.event))
             .find_map(|logged| match &logged.event {
                 SessionEvent::Usage { usage, .. } => Some(usage.prompt),
                 SessionEvent::AssistantMessage {
@@ -648,6 +652,37 @@ pub fn commit_reply_checkpoint_reset(
     )
 }
 
+/// What a compaction decision made in `turn` is written down as.
+pub fn compaction_facts(
+    turn: u64,
+    decision: crate::seams::CompactionDecision,
+) -> Vec<SessionEvent> {
+    let mut facts = Vec::new();
+    if !decision.rewrites.is_empty() {
+        facts.push(SessionEvent::MessagesRewritten {
+            turn,
+            texts: decision.rewrites,
+        });
+    }
+    if decision.through != 0 {
+        facts.push(SessionEvent::Compacted {
+            turn,
+            through: decision.through,
+            summary: decision.summary,
+            from: decision.from,
+        });
+    }
+    if let Some(detail) = decision.note {
+        facts.push(SessionEvent::Notice {
+            turn,
+            notice: NoticeKind::CompactionDegraded,
+            detail,
+            retry: None,
+        });
+    }
+    facts
+}
+
 /// Apply a compaction decision: record what the model sees in other words, cut
 /// the history at `through`, and tell the person anything they should know.
 ///
@@ -671,39 +706,12 @@ pub fn apply_compaction(
     let summary_text_bytes = decision.summary.len();
     let folded_through = decision.through;
     let mut last = 0;
-    if !decision.rewrites.is_empty() {
-        last = commit(
-            ctx,
-            log,
-            SessionEvent::MessagesRewritten {
-                turn,
-                texts: decision.rewrites,
-            },
-        );
-    }
-    if decision.through != 0 {
-        last = commit(
-            ctx,
-            log,
-            SessionEvent::Compacted {
-                turn,
-                through: decision.through,
-                summary: decision.summary,
-                from: decision.from,
-            },
-        );
-    }
-    if let Some(note) = decision.note {
-        commit(
-            ctx,
-            log,
-            SessionEvent::Notice {
-                turn,
-                notice: NoticeKind::CompactionDegraded,
-                detail: note,
-                retry: None,
-            },
-        );
+    for fact in compaction_facts(turn, decision) {
+        let notice = matches!(fact, SessionEvent::Notice { .. });
+        let seq = commit(ctx, log, fact);
+        if !notice {
+            last = seq;
+        }
     }
     if last != 0 {
         tracing::info!(
@@ -903,6 +911,32 @@ mod prompt_anchor_tests {
 mod transient_retention_tests {
     use super::*;
     use atomcode_kernel::event::StopReason;
+
+    /// The provider measured a request that is not the next one any more.
+    #[test]
+    fn prompt_tokens_are_not_known_after_history_was_taken_out() {
+        let usage = |prompt| SessionEvent::Usage {
+            turn: 1,
+            round: 1,
+            usage: atomcode_kernel::stream::TokenUsage {
+                prompt,
+                ..Default::default()
+            },
+        };
+        let log = SessionLog::new("s");
+        assert_eq!(log.last_prompt_tokens(), 0);
+        log.append(usage(180_000));
+        assert_eq!(log.last_prompt_tokens(), 180_000);
+        log.append(SessionEvent::Compacted {
+            turn: 1,
+            through: 1,
+            summary: "short".into(),
+            from: 0,
+        });
+        assert_eq!(log.last_prompt_tokens(), 0);
+        log.append(usage(20_000));
+        assert_eq!(log.last_prompt_tokens(), 20_000);
+    }
 
     fn message(turn: u64, round: u32) -> SessionEvent {
         SessionEvent::AssistantMessage {

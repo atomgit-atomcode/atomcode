@@ -1929,11 +1929,20 @@ impl RuntimeControl {
             .ok_or(HostError::NotFound)?;
         let resumed_id = prepared.session_id.clone();
         let forked_from = prepared.forked_from;
-        let changed = self
+        let copy = forked_from.as_ref().map(|_| prepared.lease.clone());
+        let changed = match self
             .handle
             .resume_session_with_lease(resumed_id.clone(), working_dir, prepared.lease)
             .await
-            .map_err(refused)?;
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                if let Some(copy) = copy {
+                    atomcode_coding::runtime::discard_refused_copy(copy).await;
+                }
+                return Err(refused(error));
+            }
+        };
         let reply = self.changed(changed.session_id)?;
         match forked_from {
             Some(source_id) => Ok(HostReply::DoneWithNote {

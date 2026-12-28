@@ -1094,9 +1094,22 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
     let target_dir = PathBuf::from(&prepared.meta.working_dir);
     // A copy is resumed under its own id; the original stays where it is.
     let resumed_id = prepared.meta.id.clone();
-    let changed = current
+    let copy = prepared
+        .forked_from
+        .as_ref()
+        .map(|_| prepared.lease.clone());
+    let changed = match current
         .resume_session_with_lease(resumed_id, target_dir, prepared.lease)
-        .await?;
+        .await
+    {
+        Ok(changed) => changed,
+        Err(error) => {
+            if let Some(copy) = copy {
+                atomcode_coding::runtime::discard_refused_copy(copy).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(Resumed {
         changed,
         forked_from: prepared.forked_from,

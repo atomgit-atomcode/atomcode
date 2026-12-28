@@ -2179,6 +2179,10 @@ impl SessionManager {
         snap: &SessionSnapshot,
         replay_safe: bool,
     ) -> SessionResult<()> {
+        // An event session's log has the prompt already.
+        if self.is_event_session(id) {
+            return Ok(());
+        }
         validate_snapshot(snap)?;
         let checkpoint = InflightSnapshot {
             version: INFLIGHT_SNAPSHOT_VERSION,
@@ -2239,6 +2243,9 @@ impl SessionManager {
     }
 
     pub(crate) fn mark_inflight_not_replayable(&self, id: &str) -> SessionResult<()> {
+        if self.is_event_session(id) {
+            return Ok(());
+        }
         let Some(mut checkpoint) = self.load_inflight_snapshot(id)? else {
             return Ok(());
         };
@@ -2718,6 +2725,11 @@ impl SessionManager {
                 Ok(false)
             }
             Err(error) if is_file_lock_contention(&error) => Ok(true),
+            // No locks here: whoever holds it made the directory [`take_lock_dir`] does.
+            Err(error) if lock_unsupported(&error) => {
+                let dir = path.with_extension("lease.d");
+                Ok(dir.exists() && lock_dir_owner_alive(&dir))
+            }
             Err(error) => Err(io_at(&path, error)),
         }
     }
@@ -3565,7 +3577,7 @@ impl SessionManager {
                 || loaded.meta.message_count != confirmed.base_message_count
                 || loaded.meta.turn_count != confirmed.base_turn_count
                 || loaded.meta.updated_at != confirmed.forked_at_ms
-                || !self.transcript_is_empty(&candidate.id)
+                || !self.nothing_of_its_own(&candidate.id)
             {
                 continue;
             }
@@ -3573,7 +3585,20 @@ impl SessionManager {
         }
     }
 
-    fn transcript_is_empty(&self, id: &str) -> bool {
+    /// Whether nobody said anything in a fork: its log has no turn but its parent's.
+    fn nothing_of_its_own(&self, id: &str) -> bool {
+        if self.is_event_session(id) {
+            let (Ok(header), Ok(events)) = (self.read_event_header(id), self.load_events(id))
+            else {
+                return false;
+            };
+            return !events.iter().skip(header.inherited).any(|logged| {
+                matches!(
+                    logged.event,
+                    atomcode_kernel::session::SessionEvent::TurnStart { .. }
+                )
+            });
+        }
         let Ok(path) = self.jsonl_path(id) else {
             return false;
         };
@@ -4859,6 +4884,19 @@ impl SessionManager {
             super::rewind_retention::remove_session_stores(&rewind, id);
         }
         Ok(())
+    }
+
+    /// Take back a copy made for a switch that was refused, so that no conversation is
+    /// left behind that the person never saw. Nothing is deleted while anyone else has
+    /// the lease: a switch that failed late has the session open.
+    pub fn discard_copy(lease: &SessionLease) -> SessionResult<bool> {
+        let Some(root) = lease.inner.path.parent() else {
+            return Ok(false);
+        };
+        if Arc::strong_count(&lease.inner) != 1 {
+            return Ok(false);
+        }
+        Self::with_root(root).delete(lease).map(|()| true)
     }
 
     fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 18]> {
@@ -6675,6 +6713,15 @@ fn is_file_lock_contention(error: &io::Error) -> bool {
         || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
 }
 
+/// Keep writers out of a file while it is read, where the filesystem has locks: one
+/// that has none is read all the same.
+pub(super) fn lock_for_reading(file: &File) -> io::Result<()> {
+    match fs2::FileExt::try_lock_shared(file) {
+        Err(error) if lock_unsupported(&error) => Ok(()),
+        locked => locked,
+    }
+}
+
 /// Whether the filesystem refused advisory locks outright, as opposed to
 /// another process holding one.
 ///
@@ -7183,9 +7230,7 @@ pub(super) fn for_each_jsonl_line_limited(
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
     if event_log {
-        retry_transient_file_access(|| {
-            fs2::FileExt::try_lock_shared(&file).map_err(|e| io_at(path, e))
-        })?;
+        retry_transient_file_access(|| lock_for_reading(&file).map_err(|e| io_at(path, e)))?;
     }
     let size =
         usize::try_from(file.metadata().map_err(|e| io_at(path, e))?.len()).unwrap_or(usize::MAX);

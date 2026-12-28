@@ -40,10 +40,7 @@ use atomcode_kernel::event::{
     AgentCommand, AgentEvent, PolicyIntervention, PolicyRecoveryAction, RequestId, StopReason,
 };
 pub use atomcode_kernel::message::CompactTrigger;
-use atomcode_kernel::message::{
-    CompactionStrategy, CompactionView, Conversation, ImageContent, Message, MessageMeta,
-    SessionSnapshot,
-};
+use atomcode_kernel::message::{Conversation, ImageContent, Message, MessageMeta, SessionSnapshot};
 use atomcode_kernel::provider::LlmProvider;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -2279,123 +2276,91 @@ pub struct CompactionOutcome {
     pub committed_snapshot: Option<Arc<SessionSnapshot>>,
 }
 
-/// Result of compacting an already-persisted conversation without starting an
-/// agent loop. Used by stateless daemon slash-command execution.
-pub struct SnapshotCompaction {
-    pub messages: Vec<Message>,
+/// Take back the copy a refused switch was to open (see
+/// [`SessionManager::discard_copy`](atomcode_capabilities::session::SessionManager::discard_copy)).
+pub async fn discard_refused_copy(copy: SessionLease) {
+    // The refusal can arrive a moment before the runtime lets go of its own claim.
+    for _ in 0..20 {
+        match atomcode_capabilities::session::SessionManager::discard_copy(&copy) {
+            Ok(true) => return,
+            Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            Err(error) => {
+                tracing::warn!(copy = copy.id(), %error, "could not take back an unopened session copy");
+                return;
+            }
+        }
+    }
+}
+
+/// Result of compacting a stored session without starting an agent loop. Used by
+/// stateless daemon slash-command execution.
+pub struct LogCompaction {
+    /// The facts to append to the log. Empty when nothing is to change.
+    pub facts: Vec<atomcode_kernel::session::SessionEvent>,
     pub outcome: CompactionOutcome,
-    pub mutation: SnapshotCompactionMutation,
 }
 
-/// Shape of the committed snapshot mutation. Stateless drivers use this to
-/// preserve legacy-only fields on messages that survived compaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotCompactionMutation {
-    /// The kernel refused the plan or the policy proposed no changes.
-    Noop,
-    /// Existing message positions were retained; only message bodies changed
-    /// in place (and a synthetic note may have been appended).
-    RewriteOnly,
-    /// One contiguous old span was replaced by a new span.
-    Replace {
-        old_start: usize,
-        old_end: usize,
-        new_end: usize,
-    },
-}
-
-/// Apply the same v2 manual-compaction policy and kernel invariants to a
-/// persisted message list.
-pub async fn compact_snapshot(
-    messages: Vec<Message>,
+/// Decide a manual compaction of a stored session's log, the way the running one's row
+/// does (`compaction-coding`), and as the same facts. Decided on the messages alone, it
+/// had to be written down as an undo of the whole session and a new one after it.
+pub async fn compact_log(
+    id: &str,
+    events: Vec<atomcode_kernel::session::LoggedEvent>,
     provider: Arc<dyn LlmProvider>,
     focus: Option<String>,
     stub_recent_budget: Option<usize>,
-) -> SnapshotCompaction {
-    let mut conversation = Conversation {
-        messages,
+) -> LogCompaction {
+    use atomcode_harness::session::{compaction_facts, derive_messages_with_meta, SessionLog};
+    let measure = |events: &[atomcode_kernel::session::LoggedEvent]| {
+        let messages = derive_messages_with_meta(events);
+        let bytes: usize = messages.iter().map(Message::compaction_size).sum();
+        (messages, bytes)
+    };
+    let (messages, bytes_before) = measure(&events);
+    let (recorded_window, ..) = Conversation {
+        messages: messages.clone(),
         cache_epoch: 0,
-    };
-    let floor = conversation.sacred_floor();
-    let (recorded_window, used_tokens, _) = conversation.last_pressure();
+    }
+    .last_pressure();
+    let log = SessionLog::new(id);
+    log.restore(events);
     let live_window = provider.compaction_window();
-    let ctx_window = if live_window > 0 {
-        live_window
-    } else {
-        recorded_window
+    let ask = atomcode_harness::seams::CompactionAsk {
+        history_limit: None,
+        trigger: CompactTrigger::Manual { focus },
+        window: if live_window > 0 {
+            live_window
+        } else {
+            recorded_window
+        },
+        used_tokens: log.last_prompt_tokens(),
     };
-    let utilization = if ctx_window > 0 {
-        used_tokens as f32 / ctx_window as f32
-    } else {
-        0.0
-    };
-    let trigger = CompactTrigger::Manual { focus };
     let stub = match stub_recent_budget {
         Some(limit) => atomcode_capabilities::compaction::StubCompaction::new(limit, true),
         None => atomcode_capabilities::compaction::StubCompaction::default(),
     };
     let strategy = atomcode_capabilities::compaction::OverflowCompaction::new(stub, Some(provider));
-    let plan = strategy
-        .plan(&CompactionView {
-            messages: &conversation.messages,
-            trigger: trigger.clone(),
-            ctx_window,
-            used_tokens,
-            utilization,
-            sacred_floor: floor,
-            // The daemon-side snapshot path has no conversation-bound tool
-            // registry here, so the fork's warm-prefix reuse stays
-            // engine-driven until the tools are threaded through this call.
-            parent: None,
-        })
-        .await;
-    let mutation = snapshot_mutation(&conversation, &plan);
-    let diagnostic = plan.diagnostic;
-    let proposed_change = !plan.is_noop();
-    let report = conversation.apply_plan(plan, floor);
+    let attempt =
+        atomcode_harness::plugins::compaction::attempt_with_strategy(&strategy, &log, &ask).await;
+    let facts = attempt
+        .decision
+        .map(|decision| compaction_facts(log.current_turn(), decision))
+        .unwrap_or_default();
+    for fact in &facts {
+        log.append(fact.clone());
+    }
+    let (after, bytes_after) = log.read_events(measure);
     let mut outcome = CompactionOutcome::from_kernel(
-        trigger,
-        report.epoch_after,
-        report.removed,
-        report.bytes_before,
-        report.bytes_after,
-        report.committed,
-        Some(used_tokens as usize).filter(|tokens| *tokens > 0),
+        ask.trigger,
+        0,
+        messages.len().saturating_sub(after.len()),
+        bytes_before,
+        bytes_after,
+        !facts.is_empty(),
+        Some(ask.used_tokens as usize),
     );
-    outcome.diagnostic = diagnostic.or_else(|| {
-        (!report.committed && proposed_change)
-            .then_some(atomcode_kernel::message::CompactionDiagnostic::NotSmaller)
-    });
-    let mutation = if report.committed {
-        mutation
-    } else {
-        SnapshotCompactionMutation::Noop
-    };
-    SnapshotCompaction {
-        messages: conversation.messages,
-        outcome,
-        mutation,
-    }
-}
-
-fn snapshot_mutation(
-    conversation: &Conversation,
-    plan: &atomcode_kernel::message::CompactionPlan,
-) -> SnapshotCompactionMutation {
-    let len = conversation.messages.len();
-    let floor = conversation.sacred_floor().min(len);
-    let old_start = plan.drain_from.max(floor).min(len);
-    let old_end = plan.drain_to.min(len);
-    if old_start < old_end || plan.summary.is_some() {
-        let new_end = old_start + usize::from(plan.summary.is_some());
-        SnapshotCompactionMutation::Replace {
-            old_start,
-            old_end,
-            new_end,
-        }
-    } else {
-        SnapshotCompactionMutation::RewriteOnly
-    }
+    outcome.diagnostic = attempt.diagnostic;
+    LogCompaction { facts, outcome }
 }
 
 impl CompactionOutcome {
@@ -15752,7 +15717,8 @@ fn session_events(
 /// Unless it carries a workspace checkpoint: `/undo` takes the conversation
 /// back and leaves the files, so restoring the code to before that turn is
 /// still a thing a person can ask for — and it still works, since a code-only
-/// rewind does not look for the turn in the conversation.
+/// rewind does not look for the turn in the conversation. Those turns are named, for
+/// whoever offers or counts turns of the conversation.
 ///
 /// A log that cannot be read leaves the ledger as it is — the catalog is a menu,
 /// and the rewind itself checks again.
@@ -28165,40 +28131,83 @@ type = "openai"
         }
     }
 
+    /// Compacted without a runtime, a stored session is a compacted one, and not one whose
+    /// turns were all taken back.
     #[tokio::test]
-    async fn persisted_snapshot_uses_v2_strategy_and_kernel_apply() {
+    async fn a_stored_log_is_compacted_in_place() {
+        use atomcode_kernel::session::{derive_messages, visible_turns, LoggedEvent, SessionEvent};
         use atomcode_kernel::stream::StreamEvent;
         use atomcode_kernel::testkit::MockProvider;
 
-        let messages = vec![
-            Message::system("persona"),
-            Message::user("original task"),
-            Message::assistant("x".repeat(40_000), Vec::new()),
-            Message::user("follow-up"),
-            Message::assistant("y".repeat(40_000), Vec::new()),
-            Message::user("active turn"),
-        ];
-        let provider = Arc::new(
-            MockProvider::new(vec![vec![
-                StreamEvent::TextDelta("anchored summary".into()),
+        let mut events: Vec<LoggedEvent> = Vec::new();
+        let mut say = |event| {
+            let seq = events.len() as u64 + 1;
+            events.push(LoggedEvent {
+                seq,
+                at: seq,
+                event,
+            });
+        };
+        for (turn, said) in [(1, "x"), (2, "y"), (3, "z")] {
+            say(SessionEvent::TurnStart { turn });
+            say(SessionEvent::UserMessage {
+                turn,
+                text: format!("request {turn}"),
+                images: Vec::new(),
+            });
+            say(SessionEvent::AssistantMessage {
+                turn,
+                round: 1,
+                text: said.repeat(80_000),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
+        let summary = |text: &str| {
+            let said = vec![
+                StreamEvent::TextDelta(text.into()),
                 StreamEvent::Done { truncated: false },
-            ]])
-            .with_ctx_window(128_000),
+            ];
+            Arc::new(MockProvider::new(vec![said]).with_ctx_window(128_000))
+        };
+        let first = compact_log(
+            "s",
+            events.clone(),
+            summary("the first summary"),
+            None,
+            None,
+        )
+        .await;
+        assert!(first.outcome.committed);
+        assert!(first.outcome.bytes_after < first.outcome.bytes_before);
+        assert!(
+            matches!(first.facts[..], [SessionEvent::Compacted { .. }]),
+            "{:?}",
+            first.facts
         );
+        for event in first.facts {
+            let seq = events.len() as u64 + 1;
+            events.push(LoggedEvent {
+                seq,
+                at: seq,
+                event,
+            });
+        }
+        let texts = |events: &[LoggedEvent]| -> String {
+            let messages = derive_messages(events);
+            messages.iter().map(|m| format!("{}\n", m.text)).collect()
+        };
+        let shown = texts(&events);
+        assert!(shown.contains("request 1") && shown.contains("the first summary"));
+        assert!(shown.contains(&"z".repeat(80_000)) && !shown.contains("yyy"));
+        assert!(atomcode_harness::session::rewound_turns(&events).is_empty());
+        assert_eq!(visible_turns(&events), [1, 3].into());
 
-        let result = compact_snapshot(messages, provider, None, None).await;
-
-        assert!(result.outcome.committed);
-        assert!(matches!(
-            result.mutation,
-            SnapshotCompactionMutation::Replace { .. }
-        ));
-        assert_eq!(result.messages[0].text, "persona");
-        assert_eq!(result.messages[1].text, "original task");
-        assert!(result
-            .messages
-            .iter()
-            .any(|message| message.text.contains("anchored summary")));
+        // Nothing new to summarize: it stays as it is.
+        let again = compact_log("s", events, summary("the second summary"), None, None).await;
+        assert!(!again.outcome.committed && again.facts.is_empty());
     }
 
     // After the evaluator returns Met, the runtime must keep the goal registered

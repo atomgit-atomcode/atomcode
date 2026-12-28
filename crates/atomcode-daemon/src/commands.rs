@@ -232,8 +232,9 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             Ok(((plan.visible_turns(), plan.message_count()), plan.change))
         },
         |(visible, message_count), meta, presentation| {
-            meta.turn_stats.retain(|stat| {
-                !stat.position_valid || stat.turn_id == 0 || visible.contains(&stat.turn_id)
+            // Undone, and paid for all the same.
+            let _ = meta.archive_turn_stats_where(|stat| {
+                stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
             });
             let surviving_turn_ids: std::collections::BTreeSet<_> = meta
                 .turn_stats
@@ -261,39 +262,33 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     })
 }
 
+/// `facts` were decided on a log that ended at `last`.
 fn commit_native_compaction(
     session: NativeCommandSession,
-    messages: Vec<atomcode_kernel::message::Message>,
-    mutation: atomcode_coding::runtime::SnapshotCompactionMutation,
+    last: Option<atomcode_kernel::session::SeqNo>,
+    facts: Vec<atomcode_kernel::session::SessionEvent>,
 ) -> anyhow::Result<()> {
-    use atomcode_coding::runtime::SnapshotCompactionMutation;
-
-    let expected_snapshot = session.loaded.snapshot;
-    let target = messages;
     let manager = &session.manager;
     let lease = &session.lease;
     manager.commit_event_change(
         lease,
         |log| {
-            if log.snapshot != expected_snapshot {
+            if log.events.last().map(|logged| logged.seq) != last {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
-                    message: "session snapshot changed while preparing compaction".into(),
+                    message: "session log changed while preparing compaction".into(),
                 });
             }
-            let plan = log.plan_conversation_change(
-                &target,
-                &[],
+            let plan = log.plan_facts(
+                facts.clone(),
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
             );
             Ok(((plan.visible_turns(), plan.message_count()), plan.change))
         },
         |(visible, message_count), meta, presentation| {
-            if let SnapshotCompactionMutation::Replace { .. } = mutation {
-                let _ = meta.archive_turn_stats_where(|stat| {
-                    stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
-                });
-            }
+            let _ = meta.archive_turn_stats_where(|stat| {
+                stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
+            });
             let surviving_turn_ids: std::collections::BTreeSet<_> = meta
                 .turn_stats
                 .iter()
@@ -343,21 +338,34 @@ async fn exec_native_compact(
     let stub_recent_budget = coding_cfg
         .compact_stub_recent_budget
         .map(|limit| limit as usize);
+    // The summary is a paid call like any other, and `/cost` counts it.
+    let usage = atomcode_capabilities::session::DetachedUsageRecorder::new(
+        Arc::new(NativeSessionManager::with_root(session.manager.root())),
+        session.lease.id(),
+        &coding_cfg.provider_name,
+        &coding_cfg.model,
+    );
     let factory = crate::runtime_host::coding_provider_factory();
     let provider = tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None))
         .await
         .map_err(|e| anyhow::anyhow!("provider build task panicked: {e}"))?
         .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
+    let provider = Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
+        provider, usage,
+    ));
 
-    let compacted = atomcode_coding::runtime::compact_snapshot(
-        session.loaded.snapshot.messages.clone(),
+    let events = session.manager.load_events(session.lease.id())?;
+    let last = events.last().map(|logged| logged.seq);
+    let compacted = atomcode_coding::runtime::compact_log(
+        session.lease.id(),
+        events,
         provider,
         (!arg.trim().is_empty()).then(|| arg.trim().to_string()),
         stub_recent_budget,
     )
     .await;
     if compacted.outcome.committed {
-        commit_native_compaction(session, compacted.messages, compacted.mutation)?;
+        commit_native_compaction(session, last, compacted.facts)?;
     }
     Ok(CommandResult::Compact {
         diagnostic: compacted.outcome.diagnostic_message(),
@@ -1422,7 +1430,7 @@ mod tests {
         use atomcode_capabilities::session::{
             DisplayAnchor, PresentationEntry, PresentationRole, TurnStat,
         };
-        use atomcode_coding::runtime::SnapshotCompactionMutation;
+        use atomcode_kernel::session::SessionEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let manager = NativeSessionManager::with_root(dir.path());
@@ -1494,26 +1502,29 @@ mod tests {
             )
             .unwrap();
 
+        // The first two turns are folded.
+        let events = manager.load_events(id).unwrap();
+        let last = events.last().map(|logged| logged.seq);
+        let start = |wanted| {
+            let found = events.iter().find(
+                |logged| matches!(logged.event, SessionEvent::TurnStart { turn } if turn == wanted),
+            );
+            found.unwrap().seq
+        };
+        let facts = vec![SessionEvent::Compacted {
+            turn: 3,
+            from: 0,
+            through: start(3) - 1,
+            summary: "summary".into(),
+        }];
         commit_native_compaction(
             NativeCommandSession {
                 manager: NativeSessionManager::with_root(dir.path()),
                 lease,
                 loaded,
             },
-            vec![
-                {
-                    let mut summary = atomcode_kernel::message::Message::system("summary");
-                    summary.synthetic = true;
-                    summary
-                },
-                atomcode_kernel::message::Message::user("u3"),
-                atomcode_kernel::message::Message::assistant("a3", Vec::new()),
-            ],
-            SnapshotCompactionMutation::Replace {
-                old_start: 0,
-                old_end: 4,
-                new_end: 1,
-            },
+            last,
+            facts,
         )
         .unwrap();
 

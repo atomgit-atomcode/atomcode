@@ -116,7 +116,7 @@ fn first_prompt_in_prefix(
 ) -> SessionResult<Option<String>> {
     regular_file_len(path)?;
     let file = open_read_file(path)?;
-    fs2::FileExt::try_lock_shared(&file).map_err(|error| io_at(path, error))?;
+    super::manager::lock_for_reading(&file).map_err(|error| io_at(path, error))?;
     let mut reader = BufReader::new(file.take(total_limit));
     let mut line = Vec::new();
     for index in 0.. {
@@ -2227,8 +2227,13 @@ impl StoredLog {
         taken_back: &[SeqNo],
         at: u64,
     ) -> ConversationChange {
+        self.plan_facts(events_to_undo(&self.events, target, taken_back), at)
+    }
+
+    /// What appending `facts` would change, stamped `at`.
+    pub fn plan_facts(&self, facts: Vec<SessionEvent>, at: u64) -> ConversationChange {
         let next = self.events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_undo(&self.events, target, taken_back)
+        let change: Vec<LoggedEvent> = facts
             .into_iter()
             .enumerate()
             .map(|(offset, event)| LoggedEvent {
@@ -6338,6 +6343,101 @@ mod tests {
         assert_ne!(manager.load_events("s1").unwrap(), before);
         manager.truncate_events(&lease, mark).unwrap();
         assert_eq!(manager.load_events("s1").unwrap(), before);
+    }
+
+    /// Copies nobody said anything in go when the next one is made; the log each has
+    /// holds its parent's turns, and that is no use of it.
+    #[test]
+    fn an_unused_copy_goes_when_the_next_one_is_made() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        for (id, at) in [("unused", 2_000), ("used", 2_100)] {
+            let (_, copy) = manager.fork_native_session("s1", id, at).unwrap();
+            if id == "used" {
+                let next = next_seq(&manager.load_events(id).unwrap());
+                let turn = SessionEvent::TurnStart { turn: 9 };
+                manager
+                    .append_events(&copy, &[logged(next, 3_000, turn)])
+                    .unwrap();
+            }
+        }
+        let _next = manager.fork_native_session("s1", "next", 4_000).unwrap();
+        let kept = ["s1", "unused", "used", "next"].map(|id| manager.is_event_session(id));
+        assert_eq!(kept, [true, false, true, true]);
+    }
+
+    /// A fork has its parent's turns, which ran once: the day's worklog tells them once.
+    #[test]
+    fn a_turn_a_fork_copied_is_in_the_worklog_once() {
+        use super::super::worklog::collect_day_turns;
+        let (dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        manager
+            .update_meta("s1", |meta| meta.message_count = 2)
+            .unwrap();
+        let before = collect_day_turns(dir.path(), 0, i64::MAX);
+        assert_eq!(before.len(), 1, "{before:?}");
+        let _fork = manager.fork_native_session("s1", "s2", 2_000).unwrap();
+        assert_eq!(collect_day_turns(dir.path(), 0, i64::MAX), before);
+    }
+
+    /// The copy a refused switch was to open is taken back, unless it is open after all.
+    #[test]
+    fn a_copy_is_taken_back_only_when_nobody_has_it() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        let (_, copy) = manager.fork_native_session("s1", "s2", 2_000).unwrap();
+        let open = copy.clone();
+        assert!(!SessionManager::discard_copy(&copy).unwrap());
+        assert!(manager.is_event_session("s2"));
+        drop(open);
+        assert!(SessionManager::discard_copy(&copy).unwrap());
+        assert!(!manager.is_event_session("s2") && manager.is_event_session("s1"));
+    }
+
+    /// The log has the prompt from the start: there is no second copy of the
+    /// conversation to write for each turn and each answer.
+    #[test]
+    fn an_event_session_keeps_no_inflight_snapshot() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        let snapshot = manager.load_native_session("s1").unwrap().snapshot;
+        manager
+            .save_inflight_snapshot_with_lease(&lease, &snapshot, true)
+            .unwrap();
+        manager.mark_inflight_not_replayable("s1").unwrap();
+        assert!(!manager.has_inflight_snapshot("s1"));
+    }
+
+    /// A snapshot took a picture of any size; the log it becomes has one line for it.
+    #[test]
+    fn a_picture_too_large_for_a_line_does_not_keep_a_session_from_opening() {
+        let (_dir, manager) = store();
+        let lease = manager.acquire_lease("s1").unwrap();
+        let mut meta = SessionMeta::new("s1", "/project", 10);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 2;
+        let picture = atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "A".repeat(MAX_JSONL_LINE_BYTES + 4),
+        };
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user_with_images("look at this", vec![picture]),
+            Message::assistant("a cat", Vec::new()),
+        ]);
+        manager
+            .commit_native_import(&lease, Some(&snapshot), Some(&Default::default()), &meta)
+            .unwrap();
+        let (loaded, _) = manager.open_for_resume(&lease).unwrap();
+        let messages = &loaded.snapshot.messages;
+        assert!(messages[0].text.starts_with("look at this"));
+        assert!(messages[0].text.contains("1 image(s) too large to keep"));
+        assert!(messages[0].images.is_empty());
+        assert_eq!(messages[1].text, "a cat");
     }
 
     /// A fork starts from every fact of the source, under its own identity, with

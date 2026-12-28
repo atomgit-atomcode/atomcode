@@ -420,22 +420,23 @@ impl Bridge {
         let system = atomcode_harness::agent::scoped(&self.ctx)
             .service::<SystemPromptSvc>()
             .map(|prompts| prompts.render());
-        crate::native_log::conversation_from_log(system, &agent.session().events())
+        agent
+            .session()
+            .read_events(|events| crate::native_log::conversation_from_log(system, events))
     }
 
     fn turn_ctx(&self, agent: &Agent, turn: u64, round: u32) -> TurnCtx {
         let session = agent.session();
-        let request_id = session
-            .events()
-            .iter()
-            .filter_map(|logged| match &logged.event {
+        // Asked for each hook of each request: the log is read and not copied.
+        let request_id = session.read_events(|events| {
+            let answered = events.iter().filter_map(|logged| match &logged.event {
                 SessionEvent::AssistantMessage {
                     meta: Some(meta), ..
                 } => Some(meta.request_id),
                 _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+            });
+            answered.max().unwrap_or(0)
+        });
         TurnCtx {
             session_id: Some(Arc::from(session.id())),
             turn_id: turn,
