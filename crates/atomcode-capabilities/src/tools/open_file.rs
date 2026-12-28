@@ -581,7 +581,7 @@ pub async fn open_local_path(target: &Path) -> Result<String, String> {
 
     let strategy = pick_open_strategy();
     let target_str = target.to_string_lossy().to_string();
-    let mut cmd = match &strategy {
+    let cmd = match &strategy {
         OpenStrategy::MacOpen => {
             let mut c = Command::new("open");
             c.arg(&target_str);
@@ -660,7 +660,7 @@ pub async fn open_local_url(url: &str) -> Result<String, String> {
 
 fn open_local_url_impl(url: &str) -> Result<String, String> {
     let strategy = pick_open_strategy();
-    let mut cmd = match &strategy {
+    let cmd = match &strategy {
         OpenStrategy::MacOpen => {
             let mut c = Command::new("open");
             c.arg(url);

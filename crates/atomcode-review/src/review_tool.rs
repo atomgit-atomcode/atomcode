@@ -3340,6 +3340,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        // With one subscriber alive, `tracing` asks only the thread that reaches a call site
+        // first, and another test's thread, which has none, would switch it off for good.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(subscriber);
         let dir = repo_with_working_tree_change();
         let provider: SharedReviewProvider =
