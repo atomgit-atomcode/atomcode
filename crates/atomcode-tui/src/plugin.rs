@@ -12225,12 +12225,15 @@ impl Tui {
                 };
                 rows.push(
                     crate::menu::Item::new(reference.spelling(label), label)
+                        // Order matters under the row's right-edge truncation: the
+                        // turn count is short and fixed, the directory is the long
+                        // variable part. Count before directory so a narrow terminal
+                        // cuts the directory, not the column this adds.
                         .about(format!(
-                            "{} · {}{}",
+                            "{}{} · {}",
                             chrono::DateTime::from_timestamp_millis(e.updated_at_ms)
                                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_default(),
-                            e.working_dir.display(),
                             // The index counts no turn for a session whose first turn
                             // was cut off before it committed (#1851): showing "0 轮"
                             // there would misread an unknown as a short conversation.
@@ -12244,7 +12247,8 @@ impl Tui {
                                 )
                             } else {
                                 String::new()
-                            }
+                            },
+                            e.working_dir.display()
                         ))
                         .sigil("@"),
                 );
