@@ -237,10 +237,10 @@ pub fn resolve_driver_selection(
     current: &ModeSelection,
     saved: Option<&ModeSelection>,
 ) -> Result<Option<ModeSelection>> {
-    let Some(binding) = config.modes.get(mode) else {
-        return Ok(None);
-    };
-    let restore = if mode == "build" && leaving_plan && binding.model.is_none() {
+    // The other modes have no preference of their own, but Plan's ends with Plan.
+    let no_preference = ModeModelBinding::default();
+    let binding = config.modes.get(mode).unwrap_or(&no_preference);
+    let restore = if mode != "plan" && leaving_plan && binding.model.is_none() {
         saved
     } else {
         None
@@ -397,7 +397,16 @@ reasoning_effort_levels = ["low", "high"]
         assert_eq!(plan.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(
             resolve_driver_selection(&cfg, "build", true, &plan, Some(&prior)).unwrap(),
-            Some(prior)
+            Some(prior.clone())
+        );
+        assert_eq!(
+            resolve_driver_selection(&cfg, "other", true, &plan, Some(&prior)).unwrap(),
+            Some(prior.clone()),
+            "Auto and Accept Edits do not keep the planning model"
+        );
+        assert_eq!(
+            resolve_driver_selection(&cfg, "other", false, &prior, None).unwrap(),
+            None
         );
         let json = serde_json::to_string(&model_choices(&cfg)).unwrap();
         assert!(!json.contains("private-"));

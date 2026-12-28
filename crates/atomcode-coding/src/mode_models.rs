@@ -30,8 +30,10 @@ pub(crate) fn next_config(
         _ => None,
     };
     let binding = binding.filter(|b| !b.is_empty());
-    let restore = if mode == RuntimeMode::Build
-        && before == RuntimeMode::Plan
+    // Into whichever mode Plan is left: the model it was given is for planning. Only
+    // Build brought the earlier one back, and leaving by Auto or Accept Edits kept the
+    // planning model for good.
+    let restore = if before == RuntimeMode::Plan
         && binding
             .and_then(|binding| binding.model.as_deref())
             .is_none()

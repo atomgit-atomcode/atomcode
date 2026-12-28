@@ -43,7 +43,9 @@ use super::types::{ModelEntry, PlanType, StatusResponse};
 use atomcode_auth as auth;
 // Single source of truth for the CodingPlan provider-name predicate.
 use atomcode_config::config::is_codingplan_provider_name;
-use atomcode_config::config::provider::ProviderConfig;
+use atomcode_config::config::provider::{
+    ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
+};
 use atomcode_config::config::Config;
 
 /// Resolve the LLM gateway base URL for CodingPlan-managed providers, used
@@ -1503,6 +1505,46 @@ pub fn merge_successful_config(
     Ok(())
 }
 
+/// Carry over what only a person sets on a CodingPlan model. The entry is written anew
+/// from the server's list, in the background too, and a `system_prompt` or a smaller
+/// `effective_window` was gone from `config.toml` a while after it was put there.
+/// Everything the server has a say in stays the server's.
+fn keep_own_model_settings(fresh: &mut ModelProfileConfig, own: &ModelProfileConfig) {
+    fn keep<T: Clone>(fresh: &mut Option<T>, own: &Option<T>) {
+        if fresh.is_none() {
+            fresh.clone_from(own);
+        }
+    }
+    keep(&mut fresh.display_name, &own.display_name);
+    keep(&mut fresh.system_prompt, &own.system_prompt);
+    keep(&mut fresh.effective_window, &own.effective_window);
+    keep(&mut fresh.note, &own.note);
+    keep(&mut fresh.thinking_type, &own.thinking_type);
+    keep(&mut fresh.thinking_keep, &own.thinking_keep);
+    keep(&mut fresh.reasoning_history, &own.reasoning_history);
+    keep(&mut fresh.thinking_enabled, &own.thinking_enabled);
+    keep(&mut fresh.thinking_budget, &own.thinking_budget);
+    keep(&mut fresh.retry_max_attempts, &own.retry_max_attempts);
+    keep(
+        &mut fresh.response_header_timeout_secs,
+        &own.response_header_timeout_secs,
+    );
+}
+
+/// The same for the account the models hang on.
+fn keep_own_account_settings(fresh: &mut ProviderAccountConfig, own: &ProviderAccountConfig) {
+    if fresh.display_name.is_none() {
+        fresh.display_name.clone_from(&own.display_name);
+    }
+    if fresh.user_agent.is_none() {
+        fresh.user_agent.clone_from(&own.user_agent);
+    }
+    if fresh.headers.is_empty() {
+        fresh.headers = own.headers.clone();
+    }
+    fresh.skip_tls_verify |= own.skip_tls_verify;
+}
+
 /// Move the just-merged flat `AtomGit*` providers out of `[providers.*]` and
 /// into the new `provider_accounts` + `models` schema, grouped by wire format
 /// (openai → `AtomGit`, claude → `AtomGit-anthropic`).
@@ -1575,6 +1617,19 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
             ))
         })
         .collect();
+    // What the person wrote on these entries themselves, which the server never sends.
+    let own_models: std::collections::HashMap<_, _> = config
+        .models
+        .values()
+        .filter(|m| is_codingplan_provider_name(&m.account))
+        .map(|m| ((m.account.clone(), m.model.clone()), m.clone()))
+        .collect();
+    let own_accounts: std::collections::HashMap<_, _> = config
+        .provider_accounts
+        .iter()
+        .filter(|(id, _)| is_codingplan_provider_name(id))
+        .map(|(id, a)| (id.clone(), a.clone()))
+        .collect();
     // Drop any prior new-schema CodingPlan entries FIRST, so the freshly-merged
     // flat providers are the sole (authoritative) source for the projection.
     // Otherwise `logical_models`' new-schema precedence would mask updated
@@ -1598,7 +1653,10 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
     config
         .providers
         .retain(|k, _| !is_codingplan_provider_name(k));
-    for (id, a) in accounts {
+    for (id, mut a) in accounts {
+        if let Some(own) = own_accounts.get(&id) {
+            keep_own_account_settings(&mut a, own);
+        }
         config.provider_accounts.insert(id, a);
     }
     for (id, mut m) in models {
@@ -1632,6 +1690,9 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                 Some(effort),
                 m.reasoning_effort_levels.as_deref(),
             );
+        }
+        if let Some(own) = own_models.get(&(m.account.clone(), m.model.clone())) {
+            keep_own_model_settings(&mut m, own);
         }
         config.models.insert(id, m);
     }
@@ -2259,6 +2320,50 @@ mod tests {
             Some(["low".to_string(), "medium".to_string(), "xhigh".to_string()].as_slice()),
             "a fieldless refresh must not revert the persisted server list to the builtin"
         );
+    }
+
+    // What a person wrote on a managed model or its account is theirs: the background
+    // refresh rewrites the entries every so often and used to drop it.
+    #[test]
+    fn persist_keeps_what_the_person_set_on_a_managed_model() {
+        let mut cfg = blank_config();
+        cfg.provider_accounts.insert(
+            "AtomGit".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai", "base_url": "https://llm-api.atomgit.com/v1",
+                "display_name": "work", "headers": { "X-Team": "a" }
+            }))
+            .unwrap(),
+        );
+        let own = serde_json::json!({
+            "account": "AtomGit", "model": "GLM-5.2", "context_window": 1_000,
+            "display_name": "mine", "system_prompt": "be brief", "effective_window": 100_000,
+            "note": "good at Rust", "thinking_type": "enabled", "thinking_keep": "all",
+            "reasoning_history": "all", "thinking_enabled": true, "thinking_budget": 9,
+            "retry_max_attempts": 2, "response_header_timeout_secs": 30
+        });
+        cfg.models
+            .insert(pxn("GLM-5.2"), serde_json::from_value(own.clone()).unwrap());
+        let mut fresh = build_codingplan_provider(&entry("GLM-5.2"));
+        fresh.context_window = 200_000;
+        cfg.providers.insert(pxn("GLM-5.2"), fresh);
+
+        persist_codingplan_as_new_schema(&mut cfg);
+
+        let kept = serde_json::to_value(&cfg.models[&pxn("GLM-5.2")]).unwrap();
+        for (key, value) in own.as_object().unwrap() {
+            if key == "context_window" {
+                assert_eq!(
+                    kept[key], 200_000,
+                    "the server's own fields are the server's"
+                );
+            } else {
+                assert_eq!(&kept[key], value, "{key}");
+            }
+        }
+        let account = &cfg.provider_accounts["AtomGit"];
+        assert_eq!(account.display_name.as_deref(), Some("work"));
+        assert!(!account.headers.is_empty());
     }
 
     // Guard: for a model with NO builtin fallback (e.g. GLM-5.2), the fold reflects the

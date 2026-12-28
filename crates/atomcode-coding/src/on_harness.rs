@@ -1304,9 +1304,19 @@ type RequestProvider = (
     Option<atomcode_kernel::provider::ReasoningEffort>,
 );
 
+/// The entry of the person's configuration a mounted provider was built from.
+#[derive(Clone)]
+struct Selection {
+    id: String,
+    config: Option<Arc<atomcode_config::config::Config>>,
+}
+
 struct MountedProvider {
     model: String,
     request: std::sync::RwLock<RequestProvider>,
+    /// `None` for a provider that came without a configuration: the one mounted first,
+    /// which [`HostModels`] speaks for, and what a logout leaves.
+    selection: Option<Selection>,
 }
 
 impl MountedProvider {
@@ -1317,7 +1327,16 @@ impl MountedProvider {
         Self {
             model: provider.model_name().into(),
             request: std::sync::RwLock::new((provider, effort)),
+            selection: None,
         }
+    }
+
+    fn chosen_by(mut self, config: Option<&crate::CodingAgentConfig>) -> Self {
+        self.selection = config.map(|config| Selection {
+            id: config.provider_name.clone(),
+            config: config.subagent_config.clone(),
+        });
+        self
     }
 
     fn snapshot(&self) -> RequestProvider {
@@ -1415,7 +1434,8 @@ pub(crate) async fn update_provider_effort(
 pub struct HostModels {
     pub config: Arc<atomcode_config::config::Config>,
     pub providers: Arc<crate::SubagentModelProviders>,
-    /// The selection id this conversation runs on.
+    /// The selection id this conversation starts on. After `/model` the provider table
+    /// knows better.
     pub current: String,
 }
 
@@ -1432,11 +1452,26 @@ struct CodingModels {
     slots: Arc<ProviderSlots>,
 }
 
+impl CodingModels {
+    /// The id the conversation is on, together with the provider that serves it: read at
+    /// once, so a `/model` in between cannot pair one model's id with the other.
+    fn conversation(&self) -> (String, Option<Arc<MountedProvider>>) {
+        let mounted = self.slots.mounted();
+        let id = mounted
+            .as_ref()
+            .and_then(|mounted| mounted.selection.as_ref())
+            .map_or_else(|| self.host.current.clone(), |chosen| chosen.id.clone());
+        (id, mounted)
+    }
+}
+
 #[async_trait]
 impl atomcode_harness::seams::Models for CodingModels {
     fn list(&self) -> Vec<atomcode_harness::seams::ModelInfo> {
-        self.host
-            .config
+        self.slots
+            .mounted()
+            .and_then(|mounted| mounted.selection.as_ref()?.config.clone())
+            .unwrap_or_else(|| self.host.config.clone())
             .logical_models()
             .into_iter()
             .map(|(id, m)| atomcode_harness::seams::ModelInfo {
@@ -1459,7 +1494,7 @@ impl atomcode_harness::seams::Models for CodingModels {
     }
 
     fn current(&self) -> Option<String> {
-        Some(self.host.current.clone())
+        Some(self.conversation().0)
     }
 
     async fn provider(&self, id: &str) -> Result<Arc<dyn LlmProvider>, String> {
@@ -1467,13 +1502,17 @@ impl atomcode_harness::seams::Models for CodingModels {
         // collapse path the chain uses too. Serving the live slot rather than
         // building a second provider for the same endpoint keeps one set of
         // credentials in the process, which is what `/logout` relies on.
-        if id != self.host.current {
+        //
+        // The conversation's own as of now. The one it started on used to be asked for
+        // here, so after `/model` a task told to use that one ran on the new model.
+        let (current, mounted) = self.conversation();
+        if id != current {
             if let Some(built) = self.host.providers.get(id)? {
                 return Ok(built);
             }
         }
-        self.slots
-            .current()
+        mounted
+            .map(|provider| provider as Arc<dyn LlmProvider>)
             .ok_or_else(|| "no provider is behind the `llm` seam".to_string())
     }
 }
@@ -1540,7 +1579,9 @@ pub async fn swap_provider_for(
     // mounted with.
     let previous = slots.mounted();
     let effort = config.and_then(|config| config.chat_options.reasoning_effort);
-    let id = slots.insert_mounted(Arc::new(MountedProvider::new(next, effort)));
+    let id = slots.insert_mounted(Arc::new(
+        MountedProvider::new(next, effort).chosen_by(config),
+    ));
     // Three rows, one patch, and the two extras are there for the same reason:
     // `App::patch` remounts only rows whose OWN entry changed, so a row that
     // captured something from the `llm` seam keeps what it captured.
@@ -3776,6 +3817,105 @@ impl Plugin for DelegatedLlmPlugin {
             .provide::<atomcode_harness::seams::DelegatedLlmSvc>(self.0.clone())
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delegated_model_tests {
+    use super::*;
+    use atomcode_harness::seams::Models;
+
+    /// Says which configuration entry it was built for.
+    struct Named(String);
+
+    #[async_trait]
+    impl LlmProvider for Named {
+        fn model_name(&self) -> &str {
+            &self.0
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[atomcode_kernel::message::Message],
+            _tools: &[atomcode_kernel::tool::ToolDef],
+            _options: &atomcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            unreachable!("no request is made here")
+        }
+    }
+
+    struct NamedFactory;
+
+    impl crate::CodingProviderFactory for NamedFactory {
+        fn build(
+            &self,
+            config: &crate::CodingAgentConfig,
+            _session_id: Option<&str>,
+        ) -> Result<Arc<dyn LlmProvider>, crate::ProviderBuildError> {
+            Ok(Arc::new(Named(config.provider_name.clone())))
+        }
+    }
+
+    fn registry(ids: &[&str]) -> Arc<atomcode_config::config::Config> {
+        let entries: String = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "[providers.{id}]\ntype = \"openai\"\nmodel = \"{id}-wire\"\n\
+                     api_key = \"k\"\nbase_url = \"https://{id}.example/v1\"\n"
+                )
+            })
+            .collect();
+        Arc::new(toml::from_str(&entries).unwrap())
+    }
+
+    /// After `/model`, a task told which model to use gets that one, the model the
+    /// conversation was started on included.
+    #[tokio::test]
+    async fn a_task_asking_for_the_first_model_gets_it_after_a_switch() {
+        let mut first = crate::CodingAgentConfig::new(
+            "k",
+            "https://first.example/v1",
+            "first-wire",
+            ".",
+            crate::config::product_dirs_from_env(),
+        );
+        first.provider_name = "first".into();
+        let known = registry(&["first", "second"]);
+        first.subagent_config = Some(known.clone());
+        crate::install_subagent_tiers(Arc::new(NamedFactory), &mut first, &known);
+        let (slots, _) = ProviderSlots::new(Arc::new(Named("first".into())));
+        let models = CodingModels {
+            host: HostModels {
+                config: known,
+                providers: first.subagent_model_providers.clone().unwrap(),
+                current: "first".into(),
+            },
+            slots: slots.clone(),
+        };
+        for id in ["first", "second"] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), id);
+        }
+
+        let mut second = first.clone();
+        second.provider_name = "second".into();
+        second.subagent_config = Some(registry(&["first", "second", "third"]));
+        slots.insert_mounted(Arc::new(
+            MountedProvider::new(Arc::new(Named("second".into())), None).chosen_by(Some(&second)),
+        ));
+        crate::refresh_subagent_tiers(
+            Arc::new(NamedFactory),
+            &second,
+            second.subagent_config.as_ref().unwrap(),
+        );
+
+        assert_eq!(models.current().as_deref(), Some("second"));
+        assert_eq!(models.list().len(), 3, "the configuration it came with");
+        for id in ["first", "second", "third"] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), id);
+        }
     }
 }
 

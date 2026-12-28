@@ -8764,6 +8764,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Err(error) = crate::on_harness::swap_provider_for(app, slots.as_ref(), candidate.clone(), &next.model, Some(&next)).await {
                                 let _ = done.send(Err(RuntimeError::ReconfigureFailed(error))); continue;
                             }
+                            // Delegated work is told which model is the conversation's own.
+                            if let Some(config) = next.subagent_config.as_deref() {
+                                crate::provider_factory::refresh_subagent_tiers(runtime.provider_factory.clone(), &next, config);
+                            }
                             if mode == RuntimeMode::Plan {
                                 mode_model_return = Some(crate::mode_models::SavedModeModel { owner,
                                     selection: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort });
@@ -24598,6 +24602,43 @@ type = "openai"
                 .as_deref(),
             Some("low")
         );
+        runtime.handle.shutdown().await.unwrap();
+    }
+
+    /// The planning model is for Plan. Leaving by Auto or Accept Edits kept it for good.
+    #[tokio::test]
+    async fn mode_model_leaving_plan_by_any_mode_brings_the_earlier_model_back() {
+        for mode in [RuntimeMode::Auto, RuntimeMode::AcceptEdits] {
+            let runtime = CodingRuntime::start(mode_model_start(false)).await.unwrap();
+            let before = runtime.handle.model_selection().await.unwrap();
+            runtime.handle.set_mode(RuntimeMode::Plan).await.unwrap();
+            assert_eq!(
+                runtime.handle.model_selection().await.unwrap().model,
+                "planner"
+            );
+            runtime.handle.set_mode(mode).await.unwrap();
+            assert_eq!(runtime.handle.model_selection().await.unwrap(), before);
+            assert_eq!(runtime.handle.mode().await.unwrap(), mode);
+            runtime.handle.shutdown().await.unwrap();
+        }
+    }
+
+    /// A mode with a model of its own changes the conversation's as `/model` does, and a
+    /// task that asks for the earlier one by name must still get it.
+    #[tokio::test]
+    async fn mode_model_change_reaches_the_models_of_delegated_work() {
+        let runtime = CodingRuntime::start(mode_model_start(false)).await.unwrap();
+        let own = |id: &'static str| {
+            let handle = runtime.handle.clone();
+            async move {
+                let config = handle.configuration().await.unwrap();
+                let models = config.subagent_model_providers.unwrap();
+                models.get(id).unwrap().is_none()
+            }
+        };
+        assert!(own("base").await && !own("planner").await);
+        runtime.handle.set_mode(RuntimeMode::Plan).await.unwrap();
+        assert!(own("planner").await && !own("base").await);
         runtime.handle.shutdown().await.unwrap();
     }
 
