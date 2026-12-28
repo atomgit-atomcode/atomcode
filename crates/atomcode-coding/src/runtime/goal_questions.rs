@@ -162,7 +162,6 @@ impl GoalQuestions {
                 id: *id,
                 kind: REQUEST_USER_INPUT_KIND.into(),
                 payload: Self::payload(q),
-                snapshot: None,
             })
             .collect()
     }

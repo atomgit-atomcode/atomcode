@@ -3326,7 +3326,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             },
         )
@@ -3385,7 +3384,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({"tool":"bash"}),
-                    snapshot: None,
                 }),
             },
         ];
@@ -4208,7 +4206,6 @@ mod tests {
                     id: 42,
                     kind: "request_user_input".into(),
                     payload: payload.clone(),
-                    snapshot: None,
                 }),
             },
         )
@@ -4278,7 +4275,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({ "tool": "mcp__fs__read" }),
-                    snapshot: None,
                 }),
             },
         )
@@ -4317,7 +4313,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({"tool":"mcp__fs__read"}),
-                    snapshot: None,
                 }),
             },
         )
@@ -4363,7 +4358,6 @@ mod tests {
                         id,
                         kind: kind.into(),
                         payload: serde_json::json!({"question": "Pick one"}),
-                        snapshot: None,
                     }),
                 },
             )
@@ -4449,7 +4443,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             },
         )
@@ -4789,7 +4782,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             },
         )
@@ -4850,7 +4842,6 @@ mod tests {
                         id: 42,
                         kind: "approval".into(),
                         payload: serde_json::json!({"tool":"bash"}),
-                        snapshot: None,
                     }),
                 },
             ];
@@ -5134,7 +5125,6 @@ mod tests {
                     id: 71,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             },
         )
@@ -5783,7 +5773,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             },
         )

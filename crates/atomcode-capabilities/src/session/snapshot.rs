@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::rewind::{
     CaptureBudget, FileChangeSummary, MissingRewindPoint, RewindLedger, RewindPoint,
-    RewindTransactionJournal, WorkspaceRestorePlan, LEDGER_VERSION, TRANSACTION_VERSION,
-    TURN_CAPTURE_TIMEOUT,
+    RewindTransactionJournal, WorkspaceCapturePin, WorkspaceRestorePlan, LEDGER_VERSION,
+    TRANSACTION_VERSION, TURN_CAPTURE_TIMEOUT,
 };
 use super::{
     now_ms, ModelUsageStat, PresentationFile, SessionLease, SessionManager, SessionMeta,
@@ -404,27 +404,37 @@ impl SnapshotHook {
     /// `Err` is why it cannot be answered (no workspace checkpointing, or git
     /// refused); `Ok(empty)` is a session that has changed nothing, which is a
     /// different thing and must read differently on screen.
+    ///
+    /// Git reads the whole work tree for this: not a call to make where something
+    /// else is waiting.
     pub fn changes(&self) -> Result<Vec<FileChangeSummary>, String> {
         let (checkpoint, first) = self.diff_ends()?;
-        let pin = checkpoint.capture_pin();
-        let now = pin
-            .capture()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "工作区快照现在取不到".to_string())?;
+        let (_pin, now) = Self::tree_now(&checkpoint)?;
         checkpoint.diff(&first, &now).map_err(|e| e.to_string())
     }
 
     /// The unified diff of one changed file, over the same two ends.
     pub fn file_diff(&self, path: &str) -> Result<String, String> {
         let (checkpoint, first) = self.diff_ends()?;
-        let pin = checkpoint.capture_pin();
-        let now = pin
-            .capture()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "工作区快照现在取不到".to_string())?;
+        let (_pin, now) = Self::tree_now(&checkpoint)?;
         checkpoint
             .diff_text(&first, &now, path)
             .map_err(|e| e.to_string())
+    }
+
+    /// The work tree as it stands, kept for as long as the pin is. It gets the time a
+    /// turn's own capture gets, so that a git that hangs ends as an answer.
+    fn tree_now(
+        checkpoint: &Arc<WorkspaceCheckpoint>,
+    ) -> Result<(Arc<WorkspaceCapturePin>, String), String> {
+        let pin = checkpoint.capture_pin();
+        let nobody_stops_it = CancellationToken::new();
+        let budget = CaptureBudget::new(&nobody_stops_it, TURN_CAPTURE_TIMEOUT);
+        let now = pin
+            .capture_with_budget(Some(&budget))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "工作区快照现在取不到".to_string())?;
+        Ok((pin, now))
     }
 
     /// Join the owned capture without consuming its handle. A canceled waiter

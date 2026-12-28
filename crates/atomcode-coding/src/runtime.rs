@@ -785,7 +785,6 @@ pub struct RuntimeRequest {
     pub id: RequestId,
     pub kind: String,
     pub payload: serde_json::Value,
-    pub snapshot: Option<Arc<SessionSnapshot>>,
 }
 
 /// An unresolved session request survives an ordinary foreground turn boundary.
@@ -6140,7 +6139,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             pending_requests.insert(late_id, REQUEST_USER_INPUT_KIND.into());
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(RuntimeRequest {
                                 id: late_id, kind: REQUEST_USER_INPUT_KIND.into(),
-                                payload: goal_questions::GoalQuestions::payload(&question), snapshot: None,
+                                payload: goal_questions::GoalQuestions::payload(&question),
                             }));
                         } else {
                             agent_available = false;
@@ -8209,7 +8208,12 @@ fn spawn_runtime_owner_with_optional_agent(
                         // snapshots" is never its reason for having none.
                         if scope == WorkspaceScope::Git {
                             let at = runtime.config.working_dir.clone();
-                            let _ = done.send(Ok(git_workspace_changes(&at, file.as_deref())));
+                            // Off this loop, here and below: git takes as long as the
+                            // tree is big, and meanwhile nothing the model says would
+                            // be shown and no key answered.
+                            tokio::task::spawn_blocking(move || {
+                                let _ = done.send(Ok(git_workspace_changes(&at, file.as_deref())));
+                            });
                             continue;
                         }
                         let Some(hook) = runtime.parts.snapshot_hook() else {
@@ -8219,20 +8223,22 @@ fn spawn_runtime_owner_with_optional_agent(
                             }));
                             continue;
                         };
-                        let answer = match file {
-                            Some(path) => hook.file_diff(&path).map(|diff| WorkspaceChanges {
-                                diff: Some(diff),
+                        tokio::task::spawn_blocking(move || {
+                            let answer = match file {
+                                Some(path) => hook.file_diff(&path).map(|diff| WorkspaceChanges {
+                                    diff: Some(diff),
+                                    ..Default::default()
+                                }),
+                                None => hook.changes().map(|files| WorkspaceChanges {
+                                    files,
+                                    ..Default::default()
+                                }),
+                            };
+                            let _ = done.send(Ok(answer.unwrap_or_else(|why| WorkspaceChanges {
+                                unavailable: Some(why),
                                 ..Default::default()
-                            }),
-                            None => hook.changes().map(|files| WorkspaceChanges {
-                                files,
-                                ..Default::default()
-                            }),
-                        };
-                        let _ = done.send(Ok(answer.unwrap_or_else(|why| WorkspaceChanges {
-                            unavailable: Some(why),
-                            ..Default::default()
-                        })));
+                            })));
+                        });
                     }
                     Some(CodingRuntimeControl::BeginRewind {
                         generation: request_generation,
@@ -11936,10 +11942,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                         id,
                                         kind,
                                         payload,
-                                        snapshot: resources
-                                            .as_ref()
-                                            .and_then(current_runtime_snapshot)
-                                            .map(Arc::new),
                                     },
                                 ));
                             }
@@ -12122,9 +12124,11 @@ fn spawn_runtime_owner_with_optional_agent(
                                     }
                                 }
                                 let snapshot = Arc::new(snapshot);
-                                let undo_snapshot = resources
-                                    .as_ref()
-                                    .and_then(current_runtime_snapshot)
+                                // The whole log is read for this, and at the end of an
+                                // ordinary turn nobody is waiting for it.
+                                let undo_snapshot = (!snapshot_waiters.is_empty())
+                                    .then(|| resources.as_ref().and_then(current_runtime_snapshot))
+                                    .flatten()
                                     .map(Arc::new)
                                     .unwrap_or_else(|| snapshot.clone());
                                 for waiter in snapshot_waiters.drain(..) {
@@ -16212,8 +16216,9 @@ fn finish_stopped_native_turn(
     });
     if let Some(snapshot) = snapshot {
         let snapshot = Arc::new(snapshot);
-        let undo_snapshot = resources
-            .and_then(current_runtime_snapshot)
+        let undo_snapshot = (!snapshot_waiters.is_empty())
+            .then(|| resources.and_then(current_runtime_snapshot))
+            .flatten()
             .map(Arc::new)
             .unwrap_or_else(|| snapshot.clone());
         for waiter in snapshot_waiters.drain(..) {

@@ -4107,7 +4107,6 @@ mod completion_tests {
             id: 900,
             kind: "request_user_input".into(),
             payload: serde_json::json!({"question":"Which?","goal_question_pending":true}),
-            snapshot: None,
         };
         assert!(super::translate(CodingRuntimeEvent::Request(request.clone())).is_none());
         let mut ordinary = request;

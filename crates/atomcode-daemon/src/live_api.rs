@@ -4643,7 +4643,7 @@ mod tests {
     fn native_live_approval_preserves_the_reason_and_bound_project_proposal() {
         let mut projector = super::NativeLiveWireProjector::default();
         let wire = projector.project(crate::live_hub::LiveViewEvent::Runtime(atomcode_coding::CodingRuntimeEvent::Request(atomcode_coding::RuntimeRequest {
-            id:42, kind:atomcode_capabilities::tools::APPROVAL_KIND.into(), snapshot:None,
+            id:42, kind:atomcode_capabilities::tools::APPROVAL_KIND.into(),
             payload:serde_json::json!({"approval_id":"approval-42","call_id":"call-42","tool":"bash","args":"{}","reason":"specific safety reason","project_rule":{"rule":"Bash(rm -rf scratch)","file":"/project/settings.local.json"}}),
         }))).unwrap();
         let value = serde_json::to_value(wire).unwrap();
@@ -5577,7 +5577,6 @@ mod tests {
                 "mode": "single",
                 "options": [{ "label": "Red" }, { "label": "Blue" }]
             }),
-            snapshot: None,
         };
         let wire = projector
             .project(crate::live_hub::LiveViewEvent::Runtime(
@@ -5595,7 +5594,6 @@ mod tests {
             id: 43,
             kind: "unknown_future_kind".into(),
             payload: serde_json::Value::Null,
-            snapshot: None,
         };
         assert!(projector
             .project(crate::live_hub::LiveViewEvent::Runtime(

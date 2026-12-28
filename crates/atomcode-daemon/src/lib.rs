@@ -5628,7 +5628,6 @@ mod chat_event_type_tests {
                 "project_rule": {"rule":"Bash(git status)", "file":"/project/settings.local.json"},
                 "args": "{\"command\":\"git status\"}"
             }),
-            snapshot: None,
         };
         assert!(projector
             .project_runtime(
@@ -5713,7 +5712,6 @@ mod chat_event_type_tests {
                     "options": [{"label": "Red"}, {"label": "Blue"}]
                 }]
             }),
-            snapshot: None,
         };
 
         let events = projector.project_runtime(
