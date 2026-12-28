@@ -2025,8 +2025,16 @@ impl SessionManager {
         header.context = stored_prompt(&loaded.snapshot);
 
         let mut log = header_line(&header)?;
-        for logged in &events {
-            log.extend_from_slice(&record_line(logged)?);
+        for logged in &mut events {
+            let line = match record_line(logged) {
+                // A snapshot had room for pictures that a line of a log has not, and a
+                // session without them is better than one that cannot be opened.
+                Err(SessionStoreError::TooLarge { .. }) if leave_out_pictures(logged) => {
+                    record_line(logged)?
+                }
+                line => line?,
+            };
+            log.extend_from_slice(&line);
         }
         if log.len() > MAX_JSONL_BYTES {
             return Err(SessionStoreError::TooLarge {
@@ -3352,6 +3360,22 @@ fn event_of(
             }
         }
     })
+}
+
+/// Take a fact's pictures out of it, and say so in its text. Whether it had any.
+fn leave_out_pictures(logged: &mut LoggedEvent) -> bool {
+    let (text, images) = match &mut logged.event {
+        SessionEvent::UserMessage { text, images, .. } => (text, images),
+        SessionEvent::ToolResultLogged {
+            content, images, ..
+        } => (content, images),
+        _ => return false,
+    };
+    let count = std::mem::take(images).len();
+    if count > 0 {
+        text.push_str(&format!("\n\n[{count} image(s) too large to keep]"));
+    }
+    count > 0
 }
 
 /// One inline record, including its terminating newline.

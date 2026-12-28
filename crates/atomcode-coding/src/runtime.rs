@@ -7481,6 +7481,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let (Some(reply), SubmitReceipt::Started {turn_id, ..}) = (followup_terminal, receipt) {
                             *runtime_event_tx.followup_terminal.lock().unwrap() = Some((turn_id, reply));
                         }
+                        // Every front end's pictures pass here, whatever it checked itself.
+                        atomcode_capabilities::image_normalize::leave_out_oversized(
+                            &mut input.text,
+                            &mut input.images,
+                        );
                         // A steer acknowledgement is only owed when the kernel will fold
                         // this input into a live turn. With the turn HELD the agent has no
                         // turn to fold into, so no `Steered` will ever arrive — and an
@@ -13113,6 +13118,13 @@ async fn preprocess_request_response(
     if kind != REQUEST_USER_INPUT_KIND {
         return value;
     }
+    match value
+        .get_mut("responses")
+        .and_then(|item| item.as_array_mut())
+    {
+        Some(responses) => responses.iter_mut().for_each(leave_out_oversized_images),
+        None => leave_out_oversized_images(&mut value),
+    }
     let Some(runtime) = resources else {
         return value;
     };
@@ -13153,6 +13165,22 @@ async fn preprocess_request_response(
         .await;
     }
     value
+}
+
+/// As for a message: an answer's pictures are one line of the log too.
+fn leave_out_oversized_images(value: &mut serde_json::Value) {
+    let Ok(mut answer) = serde_json::from_value::<UserInputResponse>(value.clone()) else {
+        return;
+    };
+    let mut text = answer.text.take().unwrap_or_default();
+    let left_out =
+        atomcode_capabilities::image_normalize::leave_out_oversized(&mut text, &mut answer.images);
+    if left_out > 0 {
+        answer.text = Some(text);
+        if let Ok(answer) = serde_json::to_value(answer) {
+            *value = answer;
+        }
+    }
 }
 
 async fn preprocess_one_user_input_response(

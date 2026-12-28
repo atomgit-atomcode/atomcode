@@ -79,6 +79,42 @@ pub fn sendable_image(raw: &[u8]) -> Result<(String, Vec<u8>), &'static str> {
     Ok((check_image(raw)?.0.to_string(), raw.to_vec()))
 }
 
+/// The most raw bytes a picture that could not be shrunk may have: what the strictest
+/// provider takes for one.
+pub const MAX_UNSHRUNK_BYTES: usize = 5 * 1024 * 1024;
+
+/// The most base64 one message's pictures come to. A message is one line of the
+/// session's log, and a line too long for it cannot be written.
+const MAX_MESSAGE_BASE64: usize = 12 * 1024 * 1024;
+
+/// Leave out the pictures of a message that are too large to be sent or kept, and say
+/// so in its words. How many were left out.
+pub fn leave_out_oversized(
+    text: &mut String,
+    images: &mut Vec<atomcode_kernel::message::ImageContent>,
+) -> usize {
+    let attached = images.len();
+    let mut total = 0;
+    images.retain(|image| {
+        let fits = image.data.len() <= MAX_UNSHRUNK_BYTES.div_ceil(3) * 4
+            && total + image.data.len() <= MAX_MESSAGE_BASE64;
+        if fits {
+            total += image.data.len();
+        }
+        fits
+    });
+    let left_out = attached - images.len();
+    if left_out > 0 {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "[{left_out} attached image(s) left out: too large to send]"
+        ));
+    }
+    left_out
+}
+
 /// The media type base64 image data really is, if [`sendable_image`] would
 /// accept it as it is; `None` when it is not an image a model can be sent.
 pub fn base64_image_media_type(data_b64: &str) -> Option<&'static str> {
@@ -310,6 +346,34 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = decoded.into_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, rgba.into_raw()))
+}
+
+#[cfg(test)]
+mod oversized_tests {
+    use super::*;
+    use atomcode_kernel::message::ImageContent;
+
+    #[test]
+    fn a_message_keeps_the_pictures_that_fit_one_log_line() {
+        let image = |mib: usize| ImageContent {
+            media_type: "image/png".into(),
+            data: "A".repeat(mib * 1024 * 1024),
+        };
+        let mut text = "look".to_string();
+        let mut images = vec![image(1), image(5)];
+        assert_eq!(leave_out_oversized(&mut text, &mut images), 0);
+        assert_eq!((text.as_str(), images.len()), ("look", 2));
+
+        // One too large by itself, and one there is no room left for.
+        let mut images = vec![image(5), image(20), image(5), image(5), image(1)];
+        assert_eq!(leave_out_oversized(&mut text, &mut images), 2);
+        let kept: Vec<_> = images.iter().map(|image| image.data.len() >> 20).collect();
+        assert_eq!(kept, [5, 5, 1]);
+        assert_eq!(
+            text,
+            "look\n\n[2 attached image(s) left out: too large to send]"
+        );
+    }
 }
 
 #[cfg(test)]

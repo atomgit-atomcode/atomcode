@@ -377,6 +377,11 @@ pub fn load_image_file(path: &std::path::Path) -> Option<ImageContent> {
     let (media_type, data) =
         match atomcode_capabilities::image_normalize::normalize_image_raw(&bytes) {
             Some((mt, out)) => (mt, base64::engine::general_purpose::STANDARD.encode(out)),
+            // Too large and not to be made smaller: no model takes it, and its session
+            // could not keep it. Its path stays text, as with any other file.
+            None if bytes.len() > atomcode_capabilities::image_normalize::MAX_UNSHRUNK_BYTES => {
+                return None
+            }
             None => (
                 sniff_media_type(&bytes)
                     .unwrap_or(ext_media_type)
@@ -815,6 +820,16 @@ mod tests {
             image_from_path(&spaced.display().to_string().replace(' ', "\\ ")).is_some(),
             "shell-escaped spaces are unescaped"
         );
+    }
+
+    // One that cannot be shrunk is sent as it is, so a large one is not attached: the
+    // session's log had no room for it, and the session stopped there.
+    #[test]
+    fn a_large_picture_that_cannot_be_shrunk_is_not_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("huge.png");
+        std::fs::write(&file, vec![b'x'; 6 * 1024 * 1024]).unwrap();
+        assert!(image_from_path(file.to_str().unwrap()).is_none());
     }
 
     // macOS Finder-copy (and Cmd+V of a saved file) pastes a `file://` URL, and
