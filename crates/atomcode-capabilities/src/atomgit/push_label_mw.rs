@@ -12,7 +12,7 @@ use atomcode_kernel::request::RequestCtx;
 use atomcode_kernel::tool::{Tool, ToolCall, ToolResult};
 
 use super::remote::{detect_push_target, PushTarget};
-use super::{AtomgitClient, AtomgitConfig, StaticTokenProvider};
+use super::{AtomgitClient, AtomgitConfig, LiveTokenProvider};
 
 /// True when the bash args' `command` runs a `git push` — including a `git push` buried in a
 /// compound `cd … && git add … && git push` chain or prefixed with a `GIT_SSH_COMMAND=…` env var,
@@ -56,27 +56,10 @@ impl GitPushLabelMiddleware {
         {
             return;
         }
-        // Fetch the token OFF the async runtime (blocking auth I/O).
-        let user_dir = self.user_dir.clone();
-        let token = match tokio::task::spawn_blocking(move || {
-            atomcode_auth::oauth::get_valid_token(&user_dir)
-        })
-        .await
-        {
-            Ok(Ok(tok)) => tok,
-            Ok(Err(e)) => {
-                tracing::warn!("atomcode-label: no token: {e:#}");
-                return;
-            }
-            Err(e) => {
-                tracing::warn!("atomcode-label: token task failed: {e}");
-                return;
-            }
-        };
         let client = match AtomgitClient::new(AtomgitConfig {
             base_url: t.base_url.to_string(),
             user_agent: format!("atomcode/{}", env!("CARGO_PKG_VERSION")),
-            token: Arc::new(StaticTokenProvider(token)),
+            token: Arc::new(LiveTokenProvider::new(&self.user_dir)),
         }) {
             Ok(c) => c,
             Err(e) => {

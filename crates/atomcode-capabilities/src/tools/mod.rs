@@ -101,9 +101,7 @@ pub use memory::MemoryTool;
 #[cfg(feature = "atomgit")]
 pub use crate::atomgit::push_label_mw::GitPushLabelMiddleware;
 #[cfg(feature = "atomgit")]
-pub use crate::atomgit::{
-    AtomgitClient, AtomgitConfig, LiveTokenProvider, StaticTokenProvider, TokenProvider,
-};
+pub use crate::atomgit::{AtomgitClient, AtomgitConfig, LiveTokenProvider, TokenProvider};
 pub use approval::{
     parse_permission_decision, request_approval_decision, ApprovalMiddleware, ApprovalRequest,
     ApprovalResponse, InMemoryPermissionStore, PermissionDecision, PermissionStore, APPROVAL_KIND,

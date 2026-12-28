@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -144,13 +145,26 @@ impl AtomgitClient {
         format!("{}{}", self.base_url, path)
     }
 
+    /// What the token provider answers, off the async runtime.
+    async fn ask_tokens<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&dyn TokenProvider) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let tokens = self.token.clone();
+        tokio::task::spawn_blocking(move || ask(&*tokens))
+            .await
+            .map_err(|e| format!("AtomGit login could not be read: {e}"))?
+    }
+
     /// Attach auth + Accept, send, and turn transport / non-2xx into `Err(String)`.
+    /// A login the platform refuses (401) is renewed once and the request sent again; a
+    /// refused write did not happen, so that is as safe for those.
     /// A read-only (GET/HEAD) 429 that carries a valid, bounded `Retry-After` is
     /// waited out and retried (capped) before the error is surfaced — mirroring
     /// ag-cli's bounded rate-limit retry. Writes and 429s without a usable header
     /// keep the existing "report unknown recovery, do not retry" behaviour.
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<ApiResponse, String> {
-        let token = self.token.token()?;
+        let mut token = self.ask_tokens(|tokens| tokens.token()).await?;
         let mut request = req
             .bearer_auth(&token)
             .header("Accept", "application/json")
@@ -158,15 +172,11 @@ impl AtomgitClient {
             .map_err(|e| format!("AtomGit request could not be built: {}", e.without_url()))?;
         let writing =
             request.method() != reqwest::Method::GET && request.method() != reqwest::Method::HEAD;
-        // Keep a replayable copy only while a read has retries left. In
-        // particular, no write depends on its body being cloneable.
         let mut retries = 0;
+        let mut renewed = false;
         let resp = loop {
-            let next = if !writing && retries < READ_RATE_LIMIT_MAX_RETRIES {
-                request.try_clone()
-            } else {
-                None
-            };
+            // Without a copy, which a body may not allow, it is just not sent again.
+            let next = request.try_clone();
             let resp = self.http.execute(request).await.map_err(|e| {
                 let message = format!("AtomGit request failed: {}", e.without_url());
                 if writing {
@@ -175,7 +185,32 @@ impl AtomgitClient {
                     message
                 }
             })?;
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !renewed {
+                renewed = true;
+                let refused = token.clone();
+                let fresh = self.ask_tokens(move |tokens| tokens.renew(&refused)).await;
+                let fresh = fresh.map_err(|e| {
+                    format!(
+                        "AtomGit did not accept the login (401), and it could not be renewed \
+                         now: {e}. Nothing was changed. Try again later; if it stays, run \
+                         `atomcode login` again"
+                    )
+                })?;
+                if let (Some(mut next), Some(fresh)) = (next, fresh) {
+                    let mut bearer = HeaderValue::from_str(&format!("Bearer {fresh}"))
+                        .map_err(|_| "the renewed AtomGit login is not usable".to_string())?;
+                    bearer.set_sensitive(true);
+                    next.headers_mut().insert(AUTHORIZATION, bearer);
+                    token = fresh;
+                    request = next;
+                    continue;
+                }
+                break resp;
+            }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && !writing
+                && retries < READ_RATE_LIMIT_MAX_RETRIES
+            {
                 if let (Some(next), Some(delay)) = (next, retry_after_delay(resp.headers())) {
                     drop(resp);
                     retries += 1;
@@ -681,6 +716,97 @@ mod tests {
 
         let err = client(&server).delete("/x").await.unwrap_err();
         assert!(err.contains("atomcode login"), "{err}");
+    }
+
+    /// Gives `old`, then what it is told to when that is refused.
+    struct Renews {
+        to: Result<Option<String>, String>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TokenProvider for Renews {
+        fn token(&self) -> Result<String, String> {
+            Ok("old".into())
+        }
+        fn renew(&self, refused: &str) -> Result<Option<String>, String> {
+            self.asked.lock().unwrap().push(refused.into());
+            self.to.clone()
+        }
+    }
+
+    fn renewing(
+        server: &MockServer,
+        to: Result<Option<String>, String>,
+    ) -> (AtomgitClient, Arc<Renews>) {
+        let tokens = Arc::new(Renews {
+            to,
+            asked: Default::default(),
+        });
+        let client = AtomgitClient::new(AtomgitConfig {
+            base_url: format!("{}/api/v5", server.uri()),
+            user_agent: "atomcode-test".into(),
+            token: tokens.clone(),
+        });
+        (client.unwrap(), tokens)
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_renewed_once_and_the_request_sent_again() {
+        let server = MockServer::start().await;
+        let refuse = |verb: &str| {
+            Mock::given(method(verb))
+                .and(header("authorization", "Bearer old"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(1)
+        };
+        refuse("GET").mount(&server).await;
+        refuse("POST").mount(&server).await;
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer new"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "read"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer new"))
+            .and(wiremock::matchers::body_json(json!({"body": "hi"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"name": "written"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, tokens) = renewing(&server, Ok(Some("new".into())));
+        let read: Thing = client
+            .get_json("/x", &[("page", "2".to_string())])
+            .await
+            .unwrap();
+        assert_eq!(read.name, "read");
+        let body = json!({"body": "hi"});
+        let written: Thing = client.post_json("/x", &body).await.unwrap();
+        assert_eq!(written.name, "written");
+        assert_eq!(*tokens.asked.lock().unwrap(), ["old", "old"]);
+    }
+
+    #[tokio::test]
+    async fn a_login_refused_for_good_is_not_tried_on_and_on() {
+        for (to, requests, says) in [
+            (Ok(Some("new".to_string())), 2, "run `atomcode login` again"),
+            (Ok(None), 1, "run `atomcode login` again"),
+            (Err("no answer".to_string()), 1, "no answer"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(requests)
+                .mount(&server)
+                .await;
+            let (client, tokens) = renewing(&server, to);
+            let err = client.delete("/x").await.unwrap_err();
+            assert!(err.contains("401") && err.contains(says), "{err}");
+            assert!(!err.contains("unconfirmed"), "{err}");
+            assert_eq!(tokens.asked.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
