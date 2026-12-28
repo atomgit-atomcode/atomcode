@@ -243,7 +243,7 @@ pub(super) fn bare(name: &str) -> &str {
     name.split(['<', '[']).next().unwrap_or(name).trim()
 }
 
-fn is_type(kind: &SymbolKind) -> bool {
+pub(super) fn is_type(kind: &SymbolKind) -> bool {
     match kind {
         SymbolKind::Struct
         | SymbolKind::Class

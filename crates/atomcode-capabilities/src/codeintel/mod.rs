@@ -268,7 +268,7 @@ pub(crate) fn narrow_by_file<'a>(
 /// What the graph does not know, for an answer that would otherwise read as everybody.
 pub(crate) const CALLS_NOTE: &str =
     "[Calls are found from the text, without types: one on a value whose type its file does not \
-     name, or made outside a function, is not listed. find_references shows every use of a name.]";
+     name is not listed. find_references shows every use of a name.]";
 
 /// The symbols called `name`, in the files `file` lets through. A name may say where it
 /// belongs, `Client::new` or `store.load`: then only those in a type, file or directory of

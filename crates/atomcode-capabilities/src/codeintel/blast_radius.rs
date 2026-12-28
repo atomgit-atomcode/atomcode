@@ -118,7 +118,7 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     out.push_str(&format_files(&indirect, root));
     out.push_str(&format!("\nTOTAL IMPACT: {total} files\n"));
     out.push_str(
-        "\n[Counted from calls between functions. A file that only uses a type, constant or macro \
+        "\n[Counted from calls. A file that only uses a type, constant or macro \
          is not listed; find_references on the name finds it.]\n",
     );
     ok(out)

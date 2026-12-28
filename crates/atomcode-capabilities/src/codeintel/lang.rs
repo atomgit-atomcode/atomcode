@@ -32,6 +32,7 @@ type Compiled = [OnceLock<Option<Query>>; LANGS];
 
 static SYMBOL_QUERIES: Compiled = [const { OnceLock::new() }; LANGS];
 static CALL_QUERIES: Compiled = [const { OnceLock::new() }; LANGS];
+static CALLBACK_QUERIES: Compiled = [const { OnceLock::new() }; LANGS];
 
 impl Lang {
     /// [`symbols_query`](Self::symbols_query), compiled once: compiling it takes longer
@@ -46,6 +47,21 @@ impl Lang {
     pub(super) fn compiled_calls_query(self) -> Option<&'static Query> {
         CALL_QUERIES[self as usize]
             .get_or_init(|| Query::new(&self.grammar(), self.calls_query()?).ok())
+            .as_ref()
+    }
+
+    /// The query for functions that have no name but something that tells which one it is
+    /// (`@function`, with `@call` or `@name`), compiled once. `None` for a language where
+    /// they are not looked for.
+    pub(super) fn compiled_callbacks_query(self) -> Option<&'static Query> {
+        CALLBACK_QUERIES[self as usize]
+            .get_or_init(|| match self {
+                Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+                    let query = include_str!("queries/javascript_callbacks.scm");
+                    Query::new(&self.grammar(), query).ok()
+                }
+                _ => None,
+            })
             .as_ref()
     }
 
@@ -214,6 +230,13 @@ mod tests {
             "query compile failures:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn the_callbacks_query_compiles() {
+        for lang in [Lang::JavaScript, Lang::TypeScript, Lang::Tsx] {
+            assert!(lang.compiled_callbacks_query().is_some(), "{lang:?}");
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ impl Tool for FileDependenciesTool {
     }
     fn description(&self) -> &str {
         "Show a file's dependencies: which files it USES (its symbols' callees) and which \
-         files USE it (callers), counted from calls between functions. Relative paths resolve against the working directory."
+         files USE it (callers), counted from calls. Relative paths resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -114,7 +114,7 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     out.push_str(&format!("\nUSED BY ({} files):\n", used_by.len()));
     out.push_str(&format_files(&used_by, root));
     out.push_str(
-        "\n[Counted from calls between functions. A file that only uses a type, constant or macro \
+        "\n[Counted from calls. A file that only uses a type, constant or macro \
          is not listed; find_references on the name finds it.]\n",
     );
     ok(out)

@@ -5,7 +5,7 @@
 
 use super::graph::{CodeGraph, Edge, EdgeKind, SymbolId, SymbolKind, SymbolNode, Visibility};
 use super::lang::Lang;
-use super::resolve::{owners, Owner, Resolver, Said, Via};
+use super::resolve::{bare, is_type, owners, Owner, Resolver, Said, Via};
 use super::symbols::{parse, symbols_in, Symbol};
 use ignore::{DirEntry, WalkBuilder};
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
-use tree_sitter::{QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Node, QueryCursor, StreamingIterator, Tree};
 
 /// Map a tree-sitter node-kind string to a [`SymbolKind`]. From production
 /// `classify_symbol_kind`.
@@ -60,54 +60,170 @@ fn classify_symbol_kind(ts: &str) -> SymbolKind {
 }
 
 struct RawCall {
-    caller_name: String,
-    /// caller's start_line — lets the build reconstruct the caller's exact id via `make_id`
-    /// instead of a name lookup (removes a scan and fixes wrong-caller attribution).
-    caller_line: usize,
+    /// One of [`Found::nodes`] or [`Found::unnamed`].
+    caller: SymbolId,
     callee_name: String,
     via: Via,
     line: usize,
 }
 
-/// Extract raw call edges via the language's calls query (`@callee`). Each call is
-/// attributed to the innermost enclosing Function/Method symbol; self-calls are skipped.
+/// A part of a file that a call can stand in.
+enum Scope<'t> {
+    /// A function or method, by its place among the symbols.
+    Function(usize),
+    /// A type, constant or variable: what its fields and values call is called by no
+    /// function.
+    Holder(usize),
+    /// A function without a name, and what tells which one it is.
+    Unnamed {
+        function: Node<'t>,
+        call: Option<Node<'t>>,
+        name: Option<Node<'t>>,
+    },
+}
+
+/// The scopes of a file by where they start, each with the one around it.
+struct Scopes<'t> {
+    all: Vec<(std::ops::Range<usize>, Scope<'t>)>,
+    outer: Vec<Option<usize>>,
+}
+
+impl<'t> Scopes<'t> {
+    fn new(mut all: Vec<(std::ops::Range<usize>, Scope<'t>)>) -> Self {
+        all.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+        let mut open: Vec<usize> = Vec::new();
+        let mut outer = Vec::with_capacity(all.len());
+        for (i, (range, _)) in all.iter().enumerate() {
+            while open.last().is_some_and(|i| all[*i].0.end <= range.start) {
+                open.pop();
+            }
+            outer.push(open.last().copied());
+            open.push(i);
+        }
+        Self { all, outer }
+    }
+
+    /// Those that `at` is in, from the innermost one out.
+    fn around(&self, at: usize) -> impl Iterator<Item = &Scope<'t>> {
+        let started = self.all.partition_point(|(range, _)| range.start <= at);
+        std::iter::successors(started.checked_sub(1), |i| self.outer[*i])
+            .map(|i| &self.all[i])
+            .filter(move |(range, _)| at < range.end)
+            .map(|(_, scope)| scope)
+    }
+}
+
+/// The start of what stands at `node`, on one line.
+fn excerpt(node: Node, source: &str) -> String {
+    const MAX: usize = 60;
+    // A chain in a bundled script can be as long as the file.
+    let text: String = source[node.byte_range()].chars().take(MAX * 2).collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// The text a call starts with: `"renders"` of `it("renders", () => …)`.
+fn title_of(call: Node) -> Option<Node> {
+    let first = call.child_by_field_name("arguments")?.named_child(0)?;
+    matches!(first.kind(), "string" | "template_string").then_some(first)
+}
+
+/// What an unnamed function is shown as, and the line that is found at.
+fn describe_unnamed(
+    function: Node,
+    call: Option<Node>,
+    name: Option<Node>,
+    source: &str,
+) -> (String, usize) {
+    let line = |node: Node| node.start_position().row + 1;
+    if let Some(name) = name {
+        return (format!("{} function", excerpt(name, source)), line(name));
+    }
+    let Some(call) = call else {
+        return ("default export function".to_string(), line(function));
+    };
+    let called = call
+        .child_by_field_name("function")
+        .or_else(|| call.child_by_field_name("constructor"));
+    // Of a chain the last part tells, and that is where the function is.
+    let last = called.and_then(|called| called.child_by_field_name("property"));
+    let at = last.or(called).unwrap_or(call);
+    let mut shown = called.map_or_else(String::new, |called| excerpt(called, source));
+    if let Some(last) = last.filter(|_| shown.ends_with('…')) {
+        shown = format!("….{}", excerpt(last, source));
+    }
+    let title = title_of(call).map_or_else(String::new, |title| excerpt(title, source));
+    (format!("{shown}({title}) callback"), line(at))
+}
+
+fn scopes<'t>(tree: &'t Tree, source: &str, lang: Lang, found: &[Symbol]) -> Scopes<'t> {
+    let mut all: Vec<_> = found
+        .iter()
+        .enumerate()
+        .filter_map(|(i, symbol)| {
+            let scope = match classify_symbol_kind(&symbol.kind) {
+                SymbolKind::Function | SymbolKind::Method => Scope::Function(i),
+                SymbolKind::Constant | SymbolKind::Variable => Scope::Holder(i),
+                kind if is_type(&kind) => Scope::Holder(i),
+                _ => return None,
+            };
+            Some((symbol.start_byte..symbol.end_byte, scope))
+        })
+        .collect();
+    if let Some(query) = lang.compiled_callbacks_query() {
+        let index = |name| query.capture_index_for_name(name);
+        let (function_idx, call_idx, name_idx) = (index("function"), index("call"), index("name"));
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+        while let Some(m) = matches.next() {
+            let node = |index: Option<u32>| {
+                let found = m.captures.iter().find(|cap| Some(cap.index) == index);
+                found.map(|cap| cap.node)
+            };
+            if let Some(function) = node(function_idx) {
+                let (call, name) = (node(call_idx), node(name_idx));
+                let scope = Scope::Unnamed {
+                    function,
+                    call,
+                    name,
+                };
+                all.push((function.byte_range(), scope));
+            }
+        }
+    }
+    Scopes::new(all)
+}
+
+/// Extract raw call edges via the language's calls query (`@callee`), and the callers among
+/// them that no symbol stands for. A call belongs to the innermost named function around
+/// it. Outside of those it belongs to what else tells where it is: a function handed to
+/// `it("renders", …)`, the type whose field it fills, or its own line. Self-calls are
+/// skipped.
 fn extract_calls(
+    path: &Path,
     tree: &Tree,
     source: &str,
     lang: Lang,
-    syms: &[Symbol],
-    owners: &[Option<Owner>],
-) -> Vec<RawCall> {
+    (found, nodes, owners): (&[Symbol], &[SymbolNode], &[Option<Owner>]),
+) -> (Vec<RawCall>, HashMap<SymbolId, SymbolNode>) {
+    let mut calls = Vec::new();
+    let mut unnamed: HashMap<SymbolId, SymbolNode> = HashMap::new();
     let Some(query) = lang.compiled_calls_query() else {
-        return Vec::new();
+        return (calls, unnamed);
     };
     let Some(callee_idx) = query.capture_index_for_name("callee") else {
-        return Vec::new();
+        return (calls, unnamed);
     };
     let on_idx = query.capture_index_for_name("on");
     let path_idx = query.capture_index_for_name("path");
-    // Who can be a caller, by where it starts.
-    let mut callers: Vec<(&Symbol, &Option<Owner>)> = syms
-        .iter()
-        .zip(owners)
-        .filter(|(s, _)| {
-            matches!(
-                classify_symbol_kind(&s.kind),
-                SymbolKind::Function | SymbolKind::Method
-            )
-        })
-        .collect();
-    callers.sort_by_key(|(s, _)| s.start_byte);
+    let scopes = scopes(tree, source, lang, found);
 
     let mut cursor = QueryCursor::new();
-    let mut calls = Vec::new();
     let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
-    loop {
-        matches.advance();
-        let m = match matches.get() {
-            Some(m) => m,
-            None => break,
-        };
+    while let Some(m) = matches.next() {
         let text = |index: Option<u32>| {
             let found = m.captures.iter().find(|cap| Some(cap.index) == index)?;
             Some(&source[found.node.byte_range()])
@@ -116,34 +232,75 @@ fn extract_calls(
             if cap.index != callee_idx {
                 continue;
             }
-            let callee_name = source[cap.node.start_byte()..cap.node.end_byte()].to_string();
+            let callee_name = &source[cap.node.byte_range()];
             let line = cap.node.start_position().row + 1;
             let at = cap.node.start_byte();
-            // Innermost enclosing Function/Method: the last to start of those that have
-            // not ended.
-            let started = callers.partition_point(|(s, _)| s.start_byte <= at);
-            let caller = callers[..started].iter().rfind(|(s, _)| at < s.end_byte);
-            if let Some((caller, owner)) = caller {
-                // `Inner::new()` in `new` is a call of another one; so may others be, but
-                // nothing tells.
-                let via = Via::of(
-                    text(on_idx),
-                    text(path_idx),
-                    owner.as_ref().map(|o| o.name.as_str()),
-                );
-                if caller.name != callee_name || matches!(via, Via::Path(_)) {
-                    calls.push(RawCall {
-                        caller_name: caller.name.clone(),
-                        caller_line: caller.start_line,
-                        callee_name,
-                        via,
-                        line,
-                    });
+            let around = || scopes.around(at);
+            let telling = |scope: &&Scope| match scope {
+                Scope::Unnamed { call, name, .. } => {
+                    name.is_some() || call.is_some_and(|call| title_of(call).is_some())
                 }
-            }
+                _ => true,
+            };
+            let scope = around()
+                .find(|scope| matches!(scope, Scope::Function(_)))
+                .or_else(|| around().find(telling))
+                .or_else(|| around().next());
+            let owner = match scope {
+                Some(Scope::Function(i)) => owners[*i].as_ref().map(|owner| owner.name.as_str()),
+                Some(Scope::Holder(i)) if is_type(&nodes[*i].kind) => Some(bare(&nodes[*i].name)),
+                Some(Scope::Holder(i)) => owners[*i].as_ref().map(|owner| owner.name.as_str()),
+                _ => None,
+            };
+            let via = Via::of(text(on_idx), text(path_idx), owner);
+            let caller = match scope {
+                Some(Scope::Function(i) | Scope::Holder(i)) => {
+                    // `Inner::new()` in `new` is a call of another one; so may others be,
+                    // but nothing tells.
+                    if nodes[*i].name == callee_name && !matches!(via, Via::Path(_)) {
+                        continue;
+                    }
+                    nodes[*i].id
+                }
+                other => {
+                    let (name, kind, start_line, end_line) = match other {
+                        Some(Scope::Unnamed {
+                            function,
+                            call,
+                            name,
+                        }) => {
+                            let (name, line) = describe_unnamed(*function, *call, *name, source);
+                            let end = function.end_position().row + 1;
+                            (name, SymbolKind::Function, line, end)
+                        }
+                        _ => {
+                            let name = "(top-level code)".to_string();
+                            (name, SymbolKind::Module, line, line)
+                        }
+                    };
+                    let id = CodeGraph::make_id(path, &name, start_line);
+                    unnamed.entry(id).or_insert_with(|| SymbolNode {
+                        id,
+                        name,
+                        kind,
+                        visibility: Visibility::Unknown,
+                        file: path.to_path_buf(),
+                        start_line,
+                        end_line,
+                        signature: None,
+                    });
+                    id
+                }
+            };
+            calls.push(RawCall {
+                caller,
+                callee_name: callee_name.to_string(),
+                via,
+                line,
+            });
         }
     }
-    calls
+    (calls, unnamed)
 }
 
 fn parse_file(path: &Path, source: &str) -> Option<Found> {
@@ -172,8 +329,10 @@ fn parse_file(path: &Path, source: &str) -> Option<Found> {
     for s in &mut raw {
         s.name = short(&s.name);
     }
+    let (calls, unnamed) = extract_calls(path, &tree, source, lang, (&raw, &nodes, &owners));
     Some(Found {
-        calls: extract_calls(&tree, source, lang, &raw, &owners),
+        calls,
+        unnamed,
         said: Said::of(&tree, source, lang),
         owners,
         nodes,
@@ -372,6 +531,9 @@ struct Found {
     /// The type each of `nodes` is a member of.
     owners: Vec<Option<Owner>>,
     calls: Vec<RawCall>,
+    /// The callers in `calls` that are none of `nodes`. Nobody asks for these by name: they
+    /// are in the graph as far as they call something in it.
+    unnamed: HashMap<SymbolId, SymbolNode>,
     said: Said,
 }
 
@@ -453,22 +615,21 @@ fn assemble(root: &Path, files: &[Walked], parsed: &[Arc<ParsedFile>]) -> CodeGr
         root,
         found().map(|(w, file)| (w.path.as_path(), &file.nodes[..], &file.owners[..])),
     );
-    for (from, (w, file)) in found().enumerate() {
+    for (from, (_, file)) in found().enumerate() {
         // Written the same way it means the same symbol all through a file, and a common
         // one (`new`) has thousands of candidates to choose from.
         let mut callees: HashMap<(&str, &Via), Option<SymbolId>> = HashMap::new();
         for rc in &file.calls {
-            // Exact caller id: same make_id inputs as when the caller symbol was inserted.
-            let caller = CodeGraph::make_id(&w.path, &rc.caller_name, rc.caller_line);
-            if g.node(caller).is_none() {
-                continue;
-            }
             let callee = *callees
                 .entry((&rc.callee_name, &rc.via))
                 .or_insert_with(|| resolver.resolve(&rc.callee_name, &rc.via, from, &file.said));
-            if let Some(callee) = callee.filter(|callee| *callee != caller) {
+            if let Some(callee) = callee.filter(|callee| *callee != rc.caller) {
+                let unnamed = file.unnamed.get(&rc.caller);
+                if let Some(unnamed) = unnamed.filter(|_| g.node(rc.caller).is_none()) {
+                    g.add_symbol(unnamed.clone());
+                }
                 g.add_edge(
-                    caller,
+                    rc.caller,
                     Edge {
                         to: callee,
                         kind: EdgeKind::Calls,
@@ -800,6 +961,82 @@ mod tests {
         assert_eq!(
             edges("a.rs", "fn read<T>() {}\nfn main() { read::<u8>(); }\n"),
             ["main -> read"]
+        );
+    }
+
+    /// Not every call is made in a function that has a name; the answer says where it is.
+    #[test]
+    fn a_call_outside_a_named_function_has_a_caller() {
+        let test = "import { render } from './render';\n\
+                    function Panel() {}\n\
+                    describe('Panel', () => {\n  setup();\n\
+                    \x20 it(\"renders\", async () => {\n    await act(() => {\n      render(<Panel />);\n    });\n  });\n\
+                    \x20 it.each([1, 2])(`adds ${1}`, function () {\n    render();\n  });\n});\n\
+                    function setup() {}\nfunction render() {}\n\
+                    load().then(() => { setup(); });\n\
+                    export default () => { setup(); };\n\
+                    module.exports = () => { setup(); };\n\
+                    routes({ home: () => setup() });\n\
+                    class K {\n  size = setup();\n}\n\
+                    setup();\n";
+        let expected = [
+            "(top-level code) -> setup",
+            "K -> setup",
+            "default export function -> setup",
+            "describe('Panel') callback -> setup",
+            "home function -> setup",
+            "it(\"renders\") callback -> Panel",
+            "it(\"renders\") callback -> render",
+            "it.each([1, 2])(`adds ${1}`) callback -> render",
+            "load().then() callback -> setup",
+            "module.exports function -> setup",
+        ];
+        assert_eq!(edges("a.tsx", test), expected);
+        assert_eq!(edges("a.js", test), expected);
+        assert_eq!(
+            edges(
+                "cli.py",
+                "def main(): pass\ndef make(): pass\nclass A:\n    x = make()\n\
+                 if __name__ == '__main__':\n    main()\n"
+            ),
+            ["(top-level code) -> main", "A -> make"]
+        );
+        assert_eq!(
+            edges(
+                "a.rs",
+                "fn build() -> u8 { 1 }\nstatic S: L = L::new(|| build());\n"
+            ),
+            ["S -> build"]
+        );
+    }
+
+    /// Each is found at its own line, and a long chain does not become its name.
+    #[test]
+    fn an_unnamed_caller_is_shown_where_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let chain = "  .then((x) => x)\n".repeat(20);
+        let source = format!(
+            "function f() {{}}\nit('one', () => {{\n  f();\n}});\nit('one', () => {{\n  f();\n}});\n\
+             start()\n{chain}  .finally(() => {{ f(); }});\nf();\nf();\n"
+        );
+        std::fs::write(d.path().join("a.ts"), source).unwrap();
+        let g = build_graph(d.path(), &crate::product_dirs::test_dirs());
+        let callers = g.trace_callers(g.find_by_name("f")[0].id, 3);
+        let mut shown: Vec<_> = callers
+            .iter()
+            .map(|(id, _)| g.node(*id).unwrap())
+            .map(|node| (node.start_line, node.name.as_str()))
+            .collect();
+        shown.sort();
+        assert_eq!(
+            shown,
+            [
+                (2, "it('one') callback"),
+                (5, "it('one') callback"),
+                (29, "….finally() callback"),
+                (30, "(top-level code)"),
+                (31, "(top-level code)"),
+            ]
         );
     }
 
