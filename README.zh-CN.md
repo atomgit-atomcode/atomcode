@@ -332,7 +332,7 @@ curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/un
 irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1 | iex
 ```
 
-默认保留凭据（`auth.toml`、`mcp.json`、`config.toml`、`ATOMCODE.md`），传 `--purge` 才会一起清除。
+默认保留对话记录和凭据（`auth.toml`、`mcp.json`、`config.toml`、`ATOMCODE.md`），传 `--purge` 才会一起清除。
 
 ## 快速开始
 

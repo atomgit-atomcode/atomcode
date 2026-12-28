@@ -81,7 +81,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
 
     let strategy: Box<dyn SelfDeleteStrategy> = Box::new(PlatformSelfDelete);
     let outcome = super::execute(&plan, final_decisions, strategy.as_ref(), Some(ctx))?;
-    print_summary(&outcome);
+    print_summary(&outcome, args.purge);
 
     if !outcome.failed.is_empty() {
         std::process::exit(EXIT_PARTIAL_FAIL as i32);
@@ -232,6 +232,12 @@ fn print_plan(plan: &super::scan::Plan, decisions: Decisions) {
         &t(Msg::UninstallGroupStateLabel),
         decisions.state,
     );
+    print_group(
+        plan,
+        Group::Rest,
+        &t(Msg::UninstallGroupRestLabel),
+        decisions.rest && plan.owns_data_dir(),
+    );
 }
 
 fn print_group(plan: &super::scan::Plan, g: Group, label: &str, will_remove: bool) {
@@ -296,6 +302,7 @@ fn prompt_user(plan: &super::scan::Plan) -> anyhow::Result<Option<Decisions>> {
     summarize_decision(plan, Group::Binary, true);
     summarize_decision(plan, Group::Credentials, g2);
     summarize_decision(plan, Group::State, g3);
+    summarize_decision(plan, Group::Rest, false);
 
     print!("{}", t(Msg::UninstallContinuePrompt));
     std::io::stdout().flush()?;
@@ -308,6 +315,7 @@ fn prompt_user(plan: &super::scan::Plan) -> anyhow::Result<Option<Decisions>> {
         binary: true,
         credentials: g2,
         state: g3,
+        rest: false,
     }))
 }
 
@@ -365,6 +373,7 @@ fn summarize_decision(plan: &super::scan::Plan, g: Group, will_remove: bool) {
         Group::Binary => t(Msg::UninstallLabelBinary),
         Group::Credentials => t(Msg::UninstallLabelCredentials),
         Group::State => t(Msg::UninstallLabelState),
+        Group::Rest => t(Msg::UninstallLabelRest),
     };
     println!(
         "{}",
@@ -376,7 +385,7 @@ fn summarize_decision(plan: &super::scan::Plan, g: Group, will_remove: bool) {
     );
 }
 
-fn print_summary(outcome: &Outcome) {
+fn print_summary(outcome: &Outcome, purged: bool) {
     println!("\n──────────────────");
     if !outcome.removed.is_empty() {
         println!("{}", t(Msg::UninstallRemoved));
@@ -385,7 +394,12 @@ fn print_summary(outcome: &Outcome) {
         }
     }
     if !outcome.kept.is_empty() {
-        println!("{}", t(Msg::UninstallKeptPurge));
+        let why = if purged {
+            Msg::UninstallKeptOtherFolder
+        } else {
+            Msg::UninstallKeptPurge
+        };
+        println!("{}", t(why));
         for p in &outcome.kept {
             println!("  {}", p.display());
         }

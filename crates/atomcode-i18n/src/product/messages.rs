@@ -2887,6 +2887,7 @@ pub enum Msg<'a> {
     UninstallGroupBinaryLabel,
     UninstallGroupCredentialsLabel,
     UninstallGroupStateLabel,
+    UninstallGroupRestLabel,
     UninstallGroupBinaryQ,
     UninstallGroupCredentialsQ,
     UninstallGroupStateQ,
@@ -2943,8 +2944,10 @@ pub enum Msg<'a> {
     UninstallLabelBinary,
     UninstallLabelCredentials,
     UninstallLabelState,
+    UninstallLabelRest,
     UninstallRemoved,
     UninstallKeptPurge,
+    UninstallKeptOtherFolder,
     UninstallFailed,
     UninstallBackups,
 

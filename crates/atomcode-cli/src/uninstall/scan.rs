@@ -15,8 +15,16 @@ pub struct Plan {
     pub atomcode_dir: PathBuf,
 }
 
+impl Plan {
+    /// Whether the data folder is the product's from top to bottom. One of another name,
+    /// chosen with `ATOMCODE_HOME`, may hold more than its files.
+    pub fn owns_data_dir(&self) -> bool {
+        self.atomcode_dir.file_name() == Some(atomcode_config::distribution::HOME_DIR_NAME.as_ref())
+    }
+}
+
 /// Walk the filesystem and produce a Plan. Missing paths are silently skipped.
-/// Order: Group::Binary first, then Credentials, then State.
+/// Order: Group::Binary first, then Credentials, then State, then the rest.
 pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
     let mut items = Vec::new();
 
@@ -104,6 +112,19 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
                     break;
                 }
             }
+        }
+    }
+
+    // ---- Group::Rest ----
+    if atomcode_dir.exists() {
+        let mut rest: Vec<_> = fs::read_dir(atomcode_dir)?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !items.iter().any(|known| known.path == *path))
+            .collect();
+        rest.sort();
+        for path in rest {
+            items.push(item(Group::Rest, path, "data")?);
         }
     }
 

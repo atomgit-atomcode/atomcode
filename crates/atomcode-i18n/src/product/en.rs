@@ -2243,6 +2243,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::UninstallGroupBinaryLabel => "[Group 1] Binary + PATH edit".into(),
         Msg::UninstallGroupCredentialsLabel => "[Group 2] Credentials and global config".into(),
         Msg::UninstallGroupStateLabel => "[Group 3] Local state and extensions".into(),
+        Msg::UninstallGroupRestLabel => "Conversations, file history, logs and other data".into(),
         Msg::UninstallGroupBinaryQ => "[Group 1] Remove binary and PATH edit?".into(),
         Msg::UninstallGroupCredentialsQ => "[Group 2] Remove credentials and global config?".into(),
         Msg::UninstallGroupStateQ => "[Group 3] Remove local state and extensions?".into(),
@@ -2277,8 +2278,12 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::UninstallLabelBinary => "binary + PATH".into(),
         Msg::UninstallLabelCredentials => "credentials".into(),
         Msg::UninstallLabelState => "local state".into(),
+        Msg::UninstallLabelRest => "conversations, logs and other data".into(),
         Msg::UninstallRemoved => "Removed:".into(),
         Msg::UninstallKeptPurge => "Kept (use --purge to remove later):".into(),
+        Msg::UninstallKeptOtherFolder => {
+            "Kept (the data folder does not have the default name and may hold other files; remove these by hand):".into()
+        }
         Msg::UninstallFailed => "Failed:".into(),
         Msg::UninstallBackups => "Backups:".into(),
 

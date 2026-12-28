@@ -354,7 +354,7 @@ curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/un
 irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1 | iex
 ```
 
-By default credentials (`auth.toml`, `mcp.json`, `config.toml`, `ATOMCODE.md`) are kept; pass `--purge` to remove them too.
+By default your conversations and credentials (`auth.toml`, `mcp.json`, `config.toml`, `ATOMCODE.md`) are kept; pass `--purge` to remove them too.
 
 ## Quick Start
 

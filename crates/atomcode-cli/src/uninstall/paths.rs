@@ -30,6 +30,8 @@ pub fn uninstall_manifest() -> UninstallManifest {
     UninstallManifest {
         credential_files: &[
             "auth.toml",
+            "mcp_auth.toml",
+            "grape-auth.json",
             "mcp.json",
             "config.toml",
             "ATOMCODE.md",

@@ -2119,6 +2119,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::UninstallGroupBinaryLabel => "[组 1] 二进制 + PATH 修改".into(),
         Msg::UninstallGroupCredentialsLabel => "[组 2] 凭据与全局配置".into(),
         Msg::UninstallGroupStateLabel => "[组 3] 本地状态与扩展".into(),
+        Msg::UninstallGroupRestLabel => "对话记录、文件历史、日志等其他数据".into(),
         Msg::UninstallGroupBinaryQ => "[组 1] 移除二进制和 PATH 修改？".into(),
         Msg::UninstallGroupCredentialsQ => "[组 2] 移除凭据和全局配置？".into(),
         Msg::UninstallGroupStateQ => "[组 3] 移除本地状态和扩展？".into(),
@@ -2153,8 +2154,12 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::UninstallLabelBinary => "二进制 + PATH".into(),
         Msg::UninstallLabelCredentials => "凭据".into(),
         Msg::UninstallLabelState => "本地状态".into(),
+        Msg::UninstallLabelRest => "对话记录、日志等其他数据".into(),
         Msg::UninstallRemoved => "已移除：".into(),
         Msg::UninstallKeptPurge => "保留（稍后可用 --purge 移除）：".into(),
+        Msg::UninstallKeptOtherFolder => {
+            "保留（数据目录不是默认名称，里面可能有别的文件，请确认后手动删除）：".into()
+        }
         Msg::UninstallFailed => "失败：".into(),
         Msg::UninstallBackups => "备份：".into(),
 
