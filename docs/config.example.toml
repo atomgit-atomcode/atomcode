@@ -586,7 +586,7 @@ theme = "auto"
 # provider = "openai"
 # base_url = "https://your-gateway.example/v1"
 # api_key = "${MY_GATEWAY_API_KEY}"
-# [models.cheap/summary]
+# [models."cheap/summary"]
 # account = "cheap"
 # model = "your-cheap-summary-model"
 # context_window = 128000

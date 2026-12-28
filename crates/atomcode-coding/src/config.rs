@@ -222,8 +222,7 @@ pub struct CodingAgentConfig {
     /// Model selection id that writes the compaction summaries
     /// (`[compaction].summary_model`), so the drain bill lands on a cheap
     /// account instead of the conversation's paid one. None keeps the
-    /// side-provider default (conversation model, or the `llm-utility` slot
-    /// when a tree fills it).
+    /// conversation model exactly as before this setting existed.
     pub compact_summary_model: Option<String>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
