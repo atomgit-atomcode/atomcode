@@ -204,6 +204,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private _loginStartedFromCommand = false;
   private _workspacePathCache?: { root: string; builtAt: number; items: WorkspacePathItem[] };
   private _approvalModeState: ApprovalModeState = initApprovalModeState('build');
+  /** A mode picked in this window holds for its other panels too. */
+  private _approvalModeChosen = false;
   public onModelSelected?: (model: string) => void;
 
   private _settingsWatcher?: vscode.Disposable;
@@ -1280,6 +1282,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       current.recoveryLocked = false;
       this._postTerminalForSession(sid, { type: 'generationStopped' }, stopGeneration);
       this._postTerminalForSession(sid, { type: 'recoveryCleared' }, stopGeneration);
+      // What was sent while the turn was stopping, an editor command for one.
+      void this._sendNextQueuedMessage(sid);
     }).catch((error) => {
       const current = this._sessionRuntimes.get(sid);
       if (!current || current.streamGeneration !== stopGeneration) return;
@@ -2171,17 +2175,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch {}
 
     try {
-      const modeResp = await this._client.getApprovalMode();
-      if (!this._approvalModeState.pendingMode) {
-        this._approvalModeState = initApprovalModeState(modeResp.mode);
-        this._postMessage({ type: 'approvalMode', mode: modeResp.mode, pending: false }, webview);
-      } else {
-        this._postMessage({
-          type: 'approvalMode',
-          mode: this._approvalModeState.displayMode,
-          pending: true,
-        }, webview);
+      if (!this._approvalModeChosen) {
+        const modeResp = await this._client.getApprovalMode();
+        if (!this._approvalModeChosen && !this._approvalModeState.pendingMode) {
+          this._approvalModeState = initApprovalModeState(modeResp.mode);
+        }
       }
+      this._postMessage({
+        type: 'approvalMode',
+        mode: this._approvalModeState.displayMode,
+        pending: Boolean(this._approvalModeState.pendingMode),
+      }, webview);
     } catch {}
 
     this._sendEditorContext(webview);
@@ -2628,6 +2632,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const running = [...this._sessionRuntimes].filter(([, rt]) => rt.isGenerating).map(([id]) => id);
       const resp = await this._client.setApprovalMode(mode, running);
       this._approvalModeState = completeApprovalModeSwitch(this._approvalModeState, resp.mode);
+      this._approvalModeChosen = true;
       this._broadcastMessage({
         type: 'approvalMode',
         mode: this._approvalModeState.displayMode,

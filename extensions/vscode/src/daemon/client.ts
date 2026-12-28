@@ -322,8 +322,10 @@ export class DaemonClient {
     });
   }
 
+  /** The configured mode. Without `independent` it would be the one last chosen in
+   * any window or terminal this daemon serves, Auto included. */
   getApprovalMode(): Promise<ApprovalModeResponse> {
-    return this.get<ApprovalModeResponse>('/approval_mode');
+    return this.get<ApprovalModeResponse>('/approval_mode?independent=true');
   }
 
   /** `runningSessions`: this window's turns in flight, which switch as well. */

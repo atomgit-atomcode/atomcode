@@ -174,11 +174,6 @@ class StreamEventHandler(
         hasOutput = true
     }
 
-    fun onUnknown(type: String) {
-        messageView.addAssistantEvent("[Unknown event] $type")
-        hasOutput = true
-    }
-
     fun onDone(tokens: Int, toolCalls: Int) {
         flushAssistantSegment()
         messageView.finishAssistantTurn()

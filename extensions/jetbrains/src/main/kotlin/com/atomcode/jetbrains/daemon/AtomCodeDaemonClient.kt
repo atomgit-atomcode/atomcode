@@ -375,8 +375,10 @@ class AtomCodeDaemonClient(
         return future
     }
 
+    /// The configured mode. Without `independent` it would be the one last chosen in
+    /// any window or terminal this daemon serves, Auto included.
     fun getApprovalMode(): CompletableFuture<ApprovalModeResponse> =
-        send("GET", "/approval_mode").thenApply {
+        send("GET", "/approval_mode?independent=true").thenApply {
             ApprovalModeResponse(
                 ok = it.jsonBoolean("ok") ?: false,
                 mode = it.jsonString("mode").orEmpty(),

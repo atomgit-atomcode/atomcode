@@ -13,6 +13,16 @@ class ChatPanelHelpersTest {
 
 
     @Test
+    fun `permissionArgumentsPreview keeps both ends of a long command`() {
+        assertEquals("short", permissionArgumentsPreview("short"))
+        val preview = permissionArgumentsPreview("a".repeat(5000) + "; rm -rf build")
+        assertTrue(preview.startsWith("aaa"))
+        assertTrue(preview.endsWith("; rm -rf build"))
+        assertTrue(preview.contains("3814 characters not shown"))
+        assertTrue(preview.length < 1300)
+    }
+
+    @Test
     fun `decodeHistoryUserMessage preserves a plain prompt`() {
         assertEquals(
             HistoryUserMessage("How does this work?", emptyList()),

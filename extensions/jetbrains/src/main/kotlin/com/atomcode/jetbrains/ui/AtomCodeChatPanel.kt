@@ -797,10 +797,21 @@ class AtomCodeChatPanel(
 
     // ── Session management ──
 
+    /// The running reply belongs to the conversation on screen: its text, Stop and
+    /// what is sent next would end up in the wrong one of the two.
+    private fun staysForRunningReply(): Boolean {
+        if (!generating) return false
+        addSystemMessage("The current reply is still running. Stop it before opening another conversation.")
+        replaceSelectedSession(currentSession?.id)
+        return true
+    }
+
     fun startNewConversation() {
+        if (staysForRunningReply()) return
         service.createSession().whenComplete { session, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to create session"); return@invokeLater }
+                if (staysForRunningReply()) return@invokeLater
                 currentSession = session
                 persistRuntimeSession()
                 messageView.clear()
@@ -1045,9 +1056,11 @@ class AtomCodeChatPanel(
     }
 
     private fun loadSession(meta: SessionMeta) {
+        if (staysForRunningReply()) return
         service.loadSessionDetail(meta).whenComplete { detail, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to load session"); return@invokeLater }
+                if (staysForRunningReply()) return@invokeLater
                 currentSession = SessionRefView(detail.id, detail.name, detail.projectHash, detail.workingDir)
                 updateAtomCodeChatTabTitle(project, this@AtomCodeChatPanel, detail.name.ifBlank { detail.id.take(8) })
                 persistRuntimeSession()
@@ -1263,7 +1276,7 @@ class AtomCodeChatPanel(
             SwingUtilities.invokeLater {
                 if (error != null) {
                     finishPromptAndContinue(generationId)
-                } else if (session != null) {
+                } else if (session != null && (currentSession == null || currentSession?.id == session.id)) {
                     setCurrentSessionReference(session)
                     replaceSelectedSession(session.id)
                     persistRuntimeSession()
@@ -1307,7 +1320,8 @@ class AtomCodeChatPanel(
             }
             ChatEvent.Stopped -> streamHandler.onStopped()
             is ChatEvent.Error -> streamHandler.onError(event.message)
-            is ChatEvent.Unknown -> streamHandler.onUnknown(event.type)
+            // From a newer daemon: nothing the person can act on.
+            is ChatEvent.Unknown -> Unit
         }
     }
 
@@ -1415,7 +1429,9 @@ class AtomCodeChatPanel(
         // its gate using a second, incomplete list of tool names in the IDE.
         addSystemMessage("[Permission required] ${event.toolName}: ${event.reason}")
         SwingUtilities.invokeLater {
-            val args = event.arguments.take(1200)
+            val args = permissionArgumentsPreview(event.arguments)
+            // Shortened for the dialog, whole in the conversation behind it.
+            if (args != event.arguments) addSystemMessage(event.arguments)
             val message = buildString {
                 appendLine("AtomCode wants to run a tool."); appendLine()
                 appendLine("Tool: ${event.toolName}")
@@ -2256,6 +2272,15 @@ private val INTERNAL_HISTORY_USER_PREFIXES = listOf(
 
 private val HISTORY_CONTEXT_FILE_PATTERN =
     Regex("(?m)^File: (.+?)(?: \\(lines \\d+-\\d+\\))?\\r?\\n```")
+
+/// A tool call's arguments as far as an approval dialog has room for them: both ends,
+/// and how much is missing between them. Cut after the start alone, the end of a long
+/// command was approved unseen.
+internal fun permissionArgumentsPreview(arguments: String): String {
+    if (arguments.length <= 1200) return arguments
+    val hidden = arguments.length - 900 - 300
+    return arguments.take(900) + "\n\u2026 $hidden characters not shown \u2026\n" + arguments.takeLast(300)
+}
 
 internal fun slashPromptTemplate(prompt: String): String? {
     val parts = prompt.split(Regex("\\s+"), limit = 2)

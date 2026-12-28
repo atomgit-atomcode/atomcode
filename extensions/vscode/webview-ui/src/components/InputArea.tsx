@@ -293,7 +293,8 @@ export function InputArea() {
   }, [t]);
 
   const handleSend = useCallback(() => {
-    if (state.approvalModePending) return;
+    // `send` refuses then; what was typed and attached stays here.
+    if (state.approvalModePending || state.recoveryLocked) return;
     const value = textRef.current;
     const trimmed = value.trim();
     if (!trimmed && pendingImages.length === 0) return;
@@ -308,7 +309,7 @@ export function InputArea() {
       inputHistoryRef.current = [...history, trimmed].slice(-MAX_INPUT_HISTORY);
     }
     historyIndexRef.current = -1;
-  }, [pendingImages, send, state.approvalModePending]);
+  }, [pendingImages, send, state.approvalModePending, state.recoveryLocked]);
 
   const selectAtItem = useCallback((item: WorkspacePath) => {
     const el = textareaRef.current;
