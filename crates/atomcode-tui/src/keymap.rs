@@ -319,6 +319,11 @@ pub enum Action {
     /// answer with — the panel every other working surface already is, rather
     /// than a modal over the conversation.
     OpenSheet(crate::sheet::Sheet),
+    /// Ask in a disposable sheet, outside the lead's turn and history.
+    SideQuestion {
+        session: String,
+        question: String,
+    },
     /// Put the providers panel into its effort pick, for this model and these
     /// levels. What a model switch lands on when the model declares levels.
     ///

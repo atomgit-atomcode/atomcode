@@ -3476,6 +3476,44 @@ impl CodingRuntimeHandle {
         .await
     }
 
+    /// Read the current log even while a turn is open. Snapshot requests wait
+    /// for idle, which would serialize this question behind the main task.
+    /// The caller owns the request future, so closing the view drops its stream.
+    pub async fn side_question(
+        &self,
+        session: String,
+        question: String,
+    ) -> Result<Option<String>, RuntimeError> {
+        let available_generation = || {
+            let state = self.state.load(Ordering::Acquire);
+            (runtime_state_available(state) && !self.is_stopped())
+                .then(|| runtime_state_generation(state))
+                .ok_or(RuntimeError::Unavailable)
+        };
+        let generation = available_generation()?;
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::SideQuestion {
+                generation,
+                session,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        let (provider, context) = result.await.map_err(|_| RuntimeError::Unavailable)??;
+        // A reload or shutdown can begin while the log is being projected,
+        // before the generation number changes. Do not start a request then.
+        if available_generation()? != generation {
+            return Err(RuntimeError::Unavailable);
+        }
+        let answer =
+            crate::next_prompt_suggestion::answer_side_question(provider, &context, &question)
+                .await;
+        if available_generation()? != generation {
+            return Err(RuntimeError::Unavailable);
+        }
+        Ok(answer)
+    }
+
     /// One or two sentences on where the conversation stands and what is
     /// next, for a person coming back to it — `None` when the model had
     /// nothing worth saying, declined, or did not answer in time.
@@ -5222,6 +5260,11 @@ pub enum CodingRuntimeControl {
     ToolCatalog {
         generation: u64,
         done: oneshot::Sender<Result<Vec<atomcode_harness::seams::ToolListing>, RuntimeError>>,
+    },
+    SideQuestion {
+        generation: u64,
+        session: String,
+        done: oneshot::Sender<Result<(Arc<dyn LlmProvider>, String), RuntimeError>>,
     },
     /// Recap facts for one snapshot revision. Model calls, when needed, run
     /// outside the loop; the existing task fold remains the authority.
@@ -9004,6 +9047,30 @@ fn spawn_runtime_owner_with_optional_agent(
                             generation: RuntimeGeneration(generation),
                             servers,
                         }));
+                    }
+                    Some(CodingRuntimeControl::SideQuestion { generation: expected, session, done }) => {
+                        // Bind the provider and lead log in one runtime generation.
+                        // The model request itself must never occupy this control loop.
+                        let inputs = (|| {
+                            if expected != generation || !agent_available { return Err(RuntimeError::Unavailable); }
+                            let runtime = resources.as_ref().ok_or(RuntimeError::Unavailable)?;
+                            let app = runtime.harness_app.as_ref().ok_or(RuntimeError::Unavailable)?;
+                            let lead = atomcode_harness::feed::Feed::find(&app.context(), &session)
+                                .filter(|agent| agent.parent().is_none()).ok_or(RuntimeError::Unavailable)?;
+                            let provider = side_call_provider(runtime).ok_or(RuntimeError::Unavailable)?;
+                            let provider = provider.request_snapshot().map(|(p, _)| p).unwrap_or(provider);
+                            Ok((provider, lead.session()))
+                        })();
+                        // A long history may be expensive to project. Only the
+                        // bounded, read-only text crosses back to the caller.
+                        tokio::task::spawn_blocking(move || {
+                            if done.is_closed() { return; }
+                            let _ = done.send(inputs.and_then(|(provider, log)| {
+                                let context = crate::next_prompt_suggestion::side_question_context(&log.derive_messages())
+                                    .ok_or(RuntimeError::Unavailable)?;
+                                Ok((provider, context))
+                            }));
+                        });
                     }
                     Some(CodingRuntimeControl::SideCallProvider {
                         generation: request_generation,
@@ -13060,6 +13127,9 @@ fn reject_runtime_control_with_error(
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::ImportPatch { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        CodingRuntimeControl::SideQuestion { done, .. } => {
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::SideCallProvider { done, .. } => {

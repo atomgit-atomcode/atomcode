@@ -1199,6 +1199,8 @@ fn session_catalogue() -> Vec<Command> {
         Command::said("clear", t(Msg::CmdAboutClear)),
         // `/session` is the same fresh start, named the way the reference does,
         // with `/new` as its memorable alias — one row, not two.
+        Command::said_taking("btw", t(Msg::CmdTakesBtw), t(Msg::CmdAboutBtw))
+            .with_aliases(&["side"]),
         Command::said("fork", t(Msg::CmdAboutFork)),
         Command::said("session", t(Msg::CmdAboutSession)).with_aliases(&["new"]),
         Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume)),
@@ -2123,6 +2125,18 @@ impl CommandSet for SessionCommands {
                 Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(
                     crate::sheet::List::new("agents", t(Msg::AgentsPickerHint), rows),
                 )))
+            }
+            "btw" => {
+                if args.trim().is_empty() {
+                    return Outcome::Refused(t(Msg::BtwUsage).into_owned());
+                }
+                if client.session() != root {
+                    return Outcome::Refused(t(Msg::BtwLeadOnly).into_owned());
+                }
+                Outcome::Do(Action::SideQuestion {
+                    session: root,
+                    question: args.trim().to_owned(),
+                })
             }
             "fork" => {
                 if !args.trim().is_empty() {
@@ -5480,6 +5494,27 @@ mod tests {
         match all.dispatch("/resume source", &app.context()).await {
             Outcome::Said(said) => assert_eq!(said, "source 正在运行，已创建 forked"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn btw_and_its_alias_dispatch_during_a_turn_without_submitting_a_message() {
+        let host = Arc::new(Recording::default());
+        let (app, client, all) = following(&host);
+        client.status("lead", atomcode_kernel::agent::AgentStatus::Working);
+        for name in ["/btw", "/side"] {
+            assert!(matches!(
+                all.dispatch(name, &app.context()).await,
+                Outcome::Refused(_)
+            ));
+            assert_eq!(
+                all.dispatch(&format!("{name} why now?"), &app.context())
+                    .await,
+                Outcome::Do(Action::SideQuestion {
+                    session: "lead".into(),
+                    question: "why now?".into()
+                })
+            );
         }
     }
 

@@ -629,6 +629,13 @@ pub enum Msg<'a> {
     CmdAboutClear,
     CmdAboutSession,
     CmdAboutResume,
+    CmdAboutBtw,
+    CmdTakesBtw,
+    BtwUsage,
+    BtwLeadOnly,
+    BtwTitle,
+    BtwWaiting,
+    BtwUnavailable,
     CmdAboutFork,
     ForkLeadOnly,
     SessionForked {

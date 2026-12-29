@@ -2118,6 +2118,12 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
+        if m.sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.page.id() == "btw")
+        {
+            m.sheet = None;
+        }
         m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
         m.welcome_since = None;
@@ -5422,6 +5428,24 @@ impl Host {
         sheet.set_diff_wrap(!m.clip_diff);
         m.sheet = Some(sheet);
         true
+    }
+
+    /// Reuse the pick token so a late answer cannot replace another sheet.
+    pub(crate) fn open_pending_sheet(&self, mut sheet: crate::sheet::Sheet) -> Option<u64> {
+        let token = self
+            .sheet_picks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        sheet.pending = Some(token);
+        self.open_sheet(sheet).then_some(token)
+    }
+
+    pub(crate) fn sheet_pending(&self, token: u64) -> bool {
+        self.moment
+            .read()
+            .expect("moment poisoned")
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.pending == Some(token))
     }
 
     /// Put the sheet away. True when it was up.
@@ -11484,6 +11508,29 @@ mod tests {
             before,
             "and it is back as it was"
         );
+    }
+
+    #[test]
+    fn a_side_question_cannot_land_after_dismissal_or_switching_views() {
+        let h = host();
+        h.modules
+            .add_view(Arc::new(Mounted::<crate::modules::sheet::SheetView>::new()))
+            .unwrap();
+        let panel = || {
+            crate::sheet::Sheet::doc(crate::sheet::Doc::new(
+                "btw",
+                vec![],
+                vec![crate::sheet::DocTab::new("", "waiting")],
+            ))
+        };
+        let first = h.open_pending_sheet(panel()).unwrap();
+        assert!(h.close_sheet());
+        let second = h.open_pending_sheet(panel()).unwrap();
+        assert!(!h.settle_sheet_pick(first, Some(panel())));
+        assert!(h.sheet_pending(second));
+        h.switch_view();
+        assert!(!h.settle_sheet_pick(second, Some(panel())));
+        assert!(h.moment.read().unwrap().sheet.is_none());
     }
 
     /// The bottom sheet (`/agents`, `/cd`, `/diff`, `/view`) stands where the

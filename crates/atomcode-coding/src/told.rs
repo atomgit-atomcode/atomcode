@@ -365,8 +365,9 @@ mod tests {
             | C::McpDetail { .. }
             | C::PluginCommands { .. }
             | C::ToolCatalog { .. }
-            // The model a recap is written on: a read, and the recap is the
-            // screen's alone — the model never reads it back.
+            // Both read the conversation for the screen. Neither the recap
+            // nor a side question and its answer go back to the main model.
+            | C::SideQuestion { .. }
             | C::SideCallProvider { .. }
             | C::PendingPolicyIntervention { .. }
             | C::RewindCatalog { .. }

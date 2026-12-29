@@ -8574,6 +8574,75 @@ async fn a_failed_mcp_connection_is_metered() {
     );
 }
 
+/// The main stream deliberately never finishes. A side request must see its
+/// committed input and return without taking over or appending to that turn.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_side_question_can_read_a_streaming_turn_without_joining_it() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "earlier context").await;
+    runtime
+        .handle
+        .submit(UserInput::from("half"))
+        .await
+        .unwrap();
+    loop {
+        let event = runtime.events.recv().await.unwrap();
+        if matches!(event.event, CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::TextDelta(ref text)) if text.contains("I was saying"))
+        {
+            break;
+        }
+    }
+    let before = recorder.count.load(Ordering::SeqCst);
+    assert!(runtime
+        .handle
+        .side_question("wrong-session".into(), "do not send".into())
+        .await
+        .is_err());
+    assert_eq!(recorder.count.load(Ordering::SeqCst), before);
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime
+            .handle
+            .side_question(id, "temporary question".into()),
+    )
+    .await
+    .expect("side request waited for the main turn")
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer, format!("answer {}", before + 1));
+    assert_eq!(
+        runtime.handle.status().phase,
+        atomcode_coding::RuntimePhase::InTurn
+    );
+    let side = recorder.last_request();
+    let text = &side.last().unwrap().text;
+    assert!(
+        text.contains("earlier context")
+            && text.contains("half")
+            && text.contains("temporary question")
+    );
+    assert!(!text.contains("thinking half") && !text.contains("I was saying"));
+    assert!(recorder.tools.lock().unwrap().last().unwrap().is_empty());
+    runtime.handle.cancel().await.unwrap();
+    while !matches!(
+        runtime.events.recv().await.unwrap().event,
+        CodingRuntimeEvent::TurnFinished(_)
+    ) {}
+    turn(&mut runtime, "next turn").await;
+    assert!(recorder
+        .last_request()
+        .iter()
+        .all(|m| !m.text.contains("temporary question") && !m.text.contains(&answer)));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The recap is written by the model this conversation runs on — the very
 /// provider the turn just used, not one built beside it, and never the
 /// side-call model, which may be another vendor's than the one the person

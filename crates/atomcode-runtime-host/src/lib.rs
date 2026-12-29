@@ -2986,6 +2986,16 @@ impl HostControl for RuntimeControl {
                 Ok(HostReply::McpTools { tools: tools.tools })
             }
             // Read off the conversation and handed back; nothing is added to it.
+            HostCommand::SideQuestion { session, question } => {
+                self.addressed(&session)?;
+                let text = self
+                    .handle
+                    .side_question(session.clone(), question)
+                    .await
+                    .map_err(refused)?;
+                self.addressed(&session)?;
+                Ok(HostReply::SideAnswer { text })
+            }
             HostCommand::Recap { session } => {
                 self.addressed(&session)?;
                 let text = self.handle.recap().await.map_err(refused)?;

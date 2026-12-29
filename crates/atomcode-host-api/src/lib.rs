@@ -229,6 +229,8 @@ pub enum HostCommand {
     /// person coming back to it. For the screen only: nothing is added to the
     /// conversation, and the model never reads it back.
     Recap { session: String },
+    /// One tool-free question about the current conversation. Neither side is logged.
+    SideQuestion { session: String, question: String },
     /// Turn one tool off or back on for `session`. `pattern` is a tool name or
     /// a glob — `mcp__github__*` is one server's tools — so hiding a whole MCP
     /// server and hiding one of its tools are the same command. The connection
@@ -472,6 +474,7 @@ impl HostCommand {
             | Self::McpDetail { session, .. }
             | Self::McpAct { session, .. }
             | Self::ToolCatalog { session }
+            | Self::SideQuestion { session, .. }
             | Self::Recap { session }
             | Self::SwitchTool { session, .. }
             | Self::WithdrawMcpTools { session }
@@ -634,6 +637,10 @@ pub enum HostReply {
     /// The tool catalog, as a screen offering the switch needs it.
     ToolCatalog {
         tools: Vec<CatalogTool>,
+    },
+    /// Only for the requesting view. None when the model could not finish.
+    SideAnswer {
+        text: Option<String>,
     },
     /// The recap [`HostCommand::Recap`] asked for; `None` when there was
     /// nothing worth saying or no answer in time.
@@ -2122,6 +2129,10 @@ mod tests {
             HostCommand::ToolCatalog {
                 session: "a".into(),
             },
+            HostCommand::SideQuestion {
+                session: "a".into(),
+                question: "why?".into(),
+            },
             HostCommand::Recap {
                 session: "a".into(),
             },
@@ -2207,6 +2218,7 @@ mod tests {
                 | HostCommand::McpDetail { .. }
                 | HostCommand::McpAct { .. }
                 | HostCommand::ToolCatalog { .. }
+                | HostCommand::SideQuestion { .. }
                 | HostCommand::Recap { .. }
                 | HostCommand::SwitchTool { .. }
                 | HostCommand::WithdrawMcpTools { .. }
@@ -2516,6 +2528,9 @@ mod tests {
                     }],
                 }],
             },
+            HostReply::SideAnswer {
+                text: Some("because".into()),
+            },
             HostReply::Recap {
                 text: Some("在修端口绑定;下一步等你确认。".into()),
             },
@@ -2625,6 +2640,7 @@ mod tests {
                 | HostReply::Identity { .. }
                 | HostReply::Sources { .. }
                 | HostReply::ToolCatalog { .. }
+                | HostReply::SideAnswer { .. }
                 | HostReply::Recap { .. }
                 | HostReply::Backgrounded { .. }
                 | HostReply::BackgroundSessions { .. }

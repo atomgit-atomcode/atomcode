@@ -8856,6 +8856,63 @@ impl Tui {
         false
     }
 
+    fn ask_side_question(&self, session: String, question: String) {
+        use crate::sheet::{Doc, DocTab, Piece, Sheet, Tone};
+        if self.client.session() != session {
+            return;
+        }
+        let Some(control) = self.client.control() else {
+            self.say_refused(&t(Msg::NoHost));
+            return;
+        };
+        let Some(keys) = self.wake.lock().expect("wake poisoned").clone() else {
+            return;
+        };
+        let title = vec![
+            Piece::new(t(Msg::BtwTitle), Tone::Muted),
+            Piece::new(
+                format!(
+                    "  {}",
+                    crate::text::for_screen(
+                        &question.split_whitespace().collect::<Vec<_>>().join(" ")
+                    )
+                ),
+                Tone::Plain,
+            ),
+        ];
+        let panel = move |text: String| {
+            Sheet::doc(Doc::new("btw", title.clone(), vec![DocTab::new("", text)]))
+        };
+        let Some(token) = self
+            .host
+            .open_pending_sheet(panel(t(Msg::BtwWaiting).into_owned()))
+        else {
+            self.say_refused(&t(Msg::NoSheetPanel));
+            return;
+        };
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            // Closing or replacing this sheet drops only the side request.
+            let result = tokio::select! {
+                result = control.call(HostCommand::SideQuestion { session, question }) => result,
+                _ = keys.closed() => return,
+                _ = async {
+                    while host.sheet_pending(token) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => return,
+            };
+            let text = match result {
+                Ok(HostReply::SideAnswer { text: Some(text) }) => text,
+                Err(error) => crate::commands::refusal(error),
+                _ => t(Msg::BtwUnavailable).into_owned(),
+            };
+            if host.settle_sheet_pick(token, Some(panel(text))) {
+                let _ = keys.send(Wake::Fact);
+            }
+        });
+    }
+
     /// Ask for a `※ recap:` under the turn that just ended, when it is one a
     /// person needs help coming back to — see [`wants_recap`]. In the
     /// background: the side call takes seconds, and the screen paints on. What
@@ -11722,6 +11779,11 @@ impl Tui {
                 self.queue_after_turn(text);
                 return false;
             }
+            Action::SideQuestion { session, question } => {
+                drop(m);
+                self.ask_side_question(session, question);
+                return false;
+            }
             // `/agents`, `/cd`, `/diff`, `/view`: a list to pick from or text to
             // read, at the foot of the screen like every other working panel.
             Action::OpenSheet(sheet) => {
@@ -13111,6 +13173,22 @@ impl Tui {
     }
 
     fn run_typed_command(&self, line: &str) {
+        // A side question belongs only to its sheet, including while busy.
+        let name = line
+            .trim_start()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if self
+            .host
+            .commands
+            .find(name)
+            .is_some_and(|cmd| cmd.name == "btw")
+        {
+            self.run_command(line);
+            return;
+        }
         self.host.remember_command(line);
         // A successful `/goal <condition>` immediately opens a real turn whose
         // first UserMessage is that same condition. Echoing the slash command as
@@ -13165,12 +13243,20 @@ impl Tui {
         let commands = self.host.commands.clone();
         let host = self.host.clone();
         let line = line.to_string();
+        // The dispatcher reads the live client asynchronously. A switch before
+        // it runs must not send a private question to the newly selected model.
+        let submitted_in = self.client.session();
         tokio::spawn(async move {
             // Catalog dispatch only queues Invoke and returns Quiet. Its
             // asynchronous answer is handled by on_event; successful turn
             // acknowledgements belong to the transcript's durable facts.
             let outcome = match commands.dispatch(&line, &ctx).await {
                 crate::command::Outcome::Said(_) if quiet_success => crate::command::Outcome::Quiet,
+                crate::command::Outcome::Do(Action::SideQuestion { ref session, .. })
+                    if *session != submitted_in =>
+                {
+                    return
+                }
                 other => other,
             };
             if line.trim_start_matches('/').split_whitespace().next() == Some("trust") {
@@ -19631,6 +19717,31 @@ mod midturn_command_tests {
             failed: None,
         });
         assert_eq!(&kinds(&host)[before..], &["user", "command"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_side_question_typed_before_a_switch_never_follows_the_new_session() {
+        let (host, tui, mut woken) = screen();
+        host.commands
+            .add(Arc::new(crate::commands::SessionCommands))
+            .unwrap();
+        let app = App::new(PluginRegistry::new(), ConfigTree::default());
+        let _ = app
+            .context()
+            .provide::<AgentClientSvc>(tui.client.clone())
+            .unwrap();
+        *tui.ctx.lock().unwrap() = Some(app.context());
+        tui.client.follow("first");
+        tui.run_typed_command("/side private question");
+        // No await before the switch: the dispatcher has not started yet.
+        tui.client.follow("second");
+        tui.wake.lock().unwrap().take();
+        assert!(
+            woken.recv().await.is_none(),
+            "the stale command must not open a sheet"
+        );
+        assert!(host.moment.read().unwrap().history.is_empty());
+        assert!(kinds(&host).is_empty());
     }
 
     /// `/status` typed while a reply was still arriving had its echo put in at
