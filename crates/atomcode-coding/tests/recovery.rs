@@ -1289,6 +1289,61 @@ async fn a_broken_stream_keeps_what_it_produced() {
     assert!(transcript.contains("and then finished"));
 }
 
+/// The proxy cut at three minutes: the reply stream ends mid-sentence without a
+/// finish reason or `[DONE]`. That is an interrupted stream, never a clean stop
+/// the person should mistake for the model choosing to finish. With recovery
+/// disabled the turn ends as a provider failure and keeps what streamed; it does
+/// not replay the partial reply blindly.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_proxy_cut_mid_reply_is_not_a_normal_finish() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, _) = streamed_app(
+        vec![
+            vec![
+                StreamEvent::TextDelta("好的，继续处理。".into()),
+                transport(),
+            ],
+            finished(),
+        ],
+        &["[[patch]]\nid = \"llm-stream-recovery\"\nconfig = { max_recoveries = 0 }"],
+    )
+    .await;
+
+    let outcome = run_turn(&app, "继续").await.unwrap();
+    assert_eq!(
+        outcome.stop,
+        StopReason::ProviderError,
+        "a stream cut before completion must not look like a normal stop"
+    );
+    assert!(
+        outcome
+            .provider_error
+            .as_ref()
+            .and_then(|error| error.code.as_deref())
+            == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE),
+        "the interruption stays classified as a transport failure: {:?}",
+        outcome.error
+    );
+    assert_eq!(
+        provider.recorded().len(),
+        1,
+        "an unrecovered partial reply is not replayed on its own"
+    );
+    let transcript = app
+        .context()
+        .only_session()
+        .unwrap()
+        .derive_messages()
+        .iter()
+        .map(|m| m.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript.contains("好的，继续处理。"),
+        "what streamed before the cut is kept for the next turn: {transcript}"
+    );
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn stream_recovery_is_bounded() {
     let dir = scratch("partial-forever");
