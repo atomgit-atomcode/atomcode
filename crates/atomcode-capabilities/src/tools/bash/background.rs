@@ -197,18 +197,6 @@ fn tail_window_bytes(chars: usize) -> usize {
 #[derive(Clone)]
 struct OutputWindow {
     bytes: Vec<u8>,
-    /// Whether the job wrote something before them.
-    cut: bool,
-}
-
-/// Decode output of a job and take the terminal escapes out of it. `cut` as in
-/// [`OutputWindow::cut`].
-fn decode_kept(world: &dyn Shell, bytes: &[u8], cut: bool) -> String {
-    super::sanitize_terminal_output(&if cut {
-        world.decode_piece(&[], bytes)
-    } else {
-        world.decode(bytes)
-    })
 }
 
 /// Decode a window, without letting a cut leave its mark on the answer.
@@ -227,8 +215,8 @@ fn decode_kept(world: &dyn Shell, bytes: &[u8], cut: bool) -> String {
 /// They are the head, and only the head: what follows is the job's own
 /// output, and a replacement character the job really wrote stays where it
 /// was.
-fn decode_window(world: &dyn Shell, window: &OutputWindow) -> String {
-    let text = decode_kept(world, &window.bytes, window.cut);
+fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
+    let text = super::sanitize_terminal_output(&world.decode(window));
     text.trim_start_matches('\u{FFFD}').to_owned()
 }
 
@@ -245,7 +233,7 @@ fn decode_window(world: &dyn Shell, window: &OutputWindow) -> String {
 fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
     let mut window = (*first).clone();
     loop {
-        let text = decode_window(world, &window);
+        let text = decode_window(world, &window.bytes);
         let tail = tail_of(&text, chars);
         if tail.chars().count() >= chars {
             return tail;
@@ -274,7 +262,6 @@ fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
     let start = raw.len().saturating_sub(keep);
     Some(OutputWindow {
         bytes: raw[start..].to_vec(),
-        cut: output.total > raw.len() - start,
     })
 }
 
@@ -333,16 +320,6 @@ impl Buf {
             (self.tail.clone(), true)
         };
         (bytes, self.total, truncated)
-    }
-
-    /// What is kept of the last bytes before `delivered`, enough to complete a
-    /// character that [`Self::since`] begins in.
-    fn before(&self, delivered: usize) -> Vec<u8> {
-        let retained_start = self.total - self.tail.len();
-        let end = delivered
-            .saturating_sub(retained_start)
-            .min(self.tail.len());
-        self.tail[end.saturating_sub(3)..end].to_vec()
     }
 }
 
@@ -529,14 +506,13 @@ impl BackgroundCompletion {
     /// [`Self::notification`] with at most `tail_chars` of output, for a notice
     /// that shares one wakeup with others.
     pub fn notification_within(&self, tail_chars: usize) -> Option<String> {
-        let (world, raw, cut) = {
+        let (world, raw) = {
             let guard = store().lock().unwrap();
             let job = guard.get(&self.job_id)?;
-            let output = job.shared.output.lock().unwrap();
-            let cut = output.total > output.tail.len();
-            (Arc::clone(&job.world), output.tail.clone(), cut)
+            let raw = job.shared.output.lock().unwrap().tail.clone();
+            (Arc::clone(&job.world), raw)
         };
-        let text = decode_kept(world.as_ref(), &raw, cut);
+        let text = super::sanitize_terminal_output(&world.decode(&raw));
         let tail: String = text
             .chars()
             .rev()
@@ -763,10 +739,9 @@ pub(super) fn adopt(
     tail_chars: usize,
 ) -> Result<(String, String), String> {
     check_capacity()?;
-    let total = early.output.total;
-    let cut = total > early.output.tail.len();
-    let text = decode_kept(world.as_ref(), &early.output.tail, cut);
+    let text = super::sanitize_terminal_output(&world.decode(&early.output.tail));
     let tail = tail_of(&text, tail_chars);
+    let total = early.output.total;
     let whole = total == early.output.tail.len() && tail.len() == text.len();
     let id = register(
         Arc::clone(process),
@@ -932,7 +907,6 @@ fn snapshot_poll(
     let terminal = !matches!(status, Status::Running) && !left_running;
     let output = job.shared.output.lock().unwrap();
     let (raw, new_delivered, truncated) = output.since(job.delivered);
-    let before = output.before(job.delivered);
     let snapshot = if terminal || truncated {
         preview.and_then(|p| {
             output
@@ -959,11 +933,7 @@ fn snapshot_poll(
     drop(guard);
     // The world decodes (non-UTF8/GBK/UTF-16 is *its* code page); the ANSI/CSI strip is
     // ours, so a color- or cursor-emitting long-runner doesn't flood the model with escapes.
-    let mut text = super::sanitize_terminal_output(&if range.start == 0 && !truncated {
-        world.decode(&raw)
-    } else {
-        world.decode_piece(&before, &raw)
-    });
+    let mut text = super::sanitize_terminal_output(&world.decode(&raw));
     super::append_git_auth_hint(&mut text, diagnostic_code, auth_failure);
     Ok(PollResult {
         range,
@@ -1169,7 +1139,6 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
                     .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
                 OutputWindow {
                     bytes: raw[start..].to_vec(),
-                    cut: output.total > raw.len() - start,
                 }
             },
         );
@@ -1595,6 +1564,9 @@ impl Tool for BashStartTool {
                  For current progress, use {{\"job_id\":\"{id}\",\"wait_ms\":0}} once. \
                  To wait for completion, use {{\"job_id\":\"{id}\",\"wait_ms\":{MAX_POLL_WAIT_MS}}}. \
                  To return early on new output, add wait_until=\"output\" to a positive wait. \
+                 If the job is expected to run longer than that, wait the FULL cap in one call \
+                 instead of polling with a short wait_ms repeatedly — a short wait that finds no \
+                 new output just burns a round. \
                  Repeat a wait only while running. Do not sleep or restart the command. \
                  Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
                 receipt_head(&id)
@@ -1806,6 +1778,28 @@ async fn execute_poll(
         // final preview instead, leaving the terminal status line intact.
         if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
             result.content.insert_str(0, &note);
+        }
+        // Backoff guidance: a still-running job that produced NO new output since the
+        // last poll, waited LESS than the cap, is the shape of a short-wait spin (the
+        // model polling every minute for a multi-minute build). Point it at the full
+        // wait instead of repeating a wait that finds nothing. Only when the job is
+        // actually still running and the wait was below the cap — an already-exited
+        // job, a full-cap wait, or a poll that DID return new output needs no nudge.
+        if r.range.is_empty()
+            && matches!(r.status, Status::Running)
+            && !r.left_running
+            && requested_wait < MAX_POLL_WAIT_MS
+            && requested_wait > 0
+        {
+            result.content.insert_str(
+                0,
+                &format!(
+                    "[note: the job is still running and produced no new output this poll. A \
+                 wait_ms of {requested_wait} found nothing — use the full {{\"wait_ms\":{MAX_POLL_WAIT_MS}}} \
+                 in one call (or wait_until=\"output\" to return the moment output appears) instead \
+                 of repeating a short wait. Do not restart the job.]\n"
+                ),
+            );
         }
         if r.stopped_idle {
             result
@@ -4247,6 +4241,64 @@ mod store_tests {
             detail.output_tail,
             "写".repeat(DETAIL_TAIL_CHARS),
             "and it is the tail of what landed"
+        );
+        drop_job(&id).await.unwrap();
+    }
+
+    /// A still-running job polled with a SHORT wait that finds NO new output is the
+    /// shape of a spin; the result must point the model at the full wait instead.
+    /// The mirror cases (a poll that returned output, and an instant check) must
+    /// stay silent — guidance only where a short wait actually wasted a round.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_short_wait_with_no_new_output_points_at_the_full_wait() {
+        let (id, _process, tx) = running_job("long-build").await;
+        // First poll consumes the only output and ends running.
+        tx.send(Chunk::Stdout(b"building\n".to_vec())).unwrap();
+        let first = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        assert!(
+            !first.content.contains("no new output"),
+            "a poll that DID return output gets no backoff note: {}",
+            first.content
+        );
+
+        // Second poll: still running, no new output, short wait => backoff note.
+        let second = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            second.content.contains("no new output"),
+            "a short wait finding nothing must surface the backoff note: {}",
+            second.content
+        );
+        assert!(
+            second
+                .content
+                .contains(&format!("wait_ms\":{MAX_POLL_WAIT_MS}")),
+            "the note must name the full wait: {}",
+            second.content
+        );
+
+        // An instant check (wait_ms=0) is a deliberate progress read, not a spin.
+        let instant = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 0}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            !instant.content.contains("no new output"),
+            "a wait_ms=0 progress check gets no backoff note: {}",
+            instant.content
         );
         drop_job(&id).await.unwrap();
     }
