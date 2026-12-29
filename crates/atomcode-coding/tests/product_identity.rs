@@ -161,6 +161,7 @@ impl Env {
             prepare: PrepareOptions {
                 session,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,

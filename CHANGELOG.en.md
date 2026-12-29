@@ -176,6 +176,7 @@ For whoever edits this file; this block is never shown.
 - **Sessions signing in to MCP servers at once no longer overwrite each other**: refreshing the sign-in from several sessions could lose one server's token and ask you to sign in again. When the network fails during a refresh, that is what you are told, not that the sign-in expired.
 - **More accurate model request errors**: an empty 400 from the service is no longer reported as a full context when the conversation is far from the limit; a reply that is being continued after a dropped connection is no longer shown as a failed request; when the service asks for a wait, its length is shown.
 - **Safer request diagnostics**: with `ATOMCODE_WIRE_DUMP=1`, the recorded model requests can be read only by you, fields such as keys, tokens and passwords are masked, and files older than 7 days are removed. The conversation itself is still kept as it is, so check a file before sending it to anyone.
+- **Read-only `-p` runs**: with `--read-only` the model answers by reading the project, without tools that change files, run commands, or access the web, and without MCP, skill, or child-agent tools. Useful when a script or another program asks it to explain code.
 
 ## v5.3.1 (2026-12-24)
 

@@ -17,10 +17,13 @@
 
 `PrepareOptions.tools = false` 是显式的无工具运行契约（CLI 的 `--no-tools` 使用它）：运行时在用户和宿主层之后，用同一个目录策略排除所有工具。即使其他行自行挂工具、宿主层显式 include，或发生模型/能力/目录重建，也不能重新开放。普通 `tools = true` 时，仍按下文的宿主层策略组合。
 
+`PrepareOptions::into_read_only()` 是只读运行契约（CLI 的 `--read-only` 使用它），在同一个位置收口：目录只剩
+`atomcode_coding::read_only::READ_ONLY_TOOLS` 里的名字，再减去更早的层已经排除的。它是白名单，所以新增的内置工具、插件工具和 MCP 工具默认都不在其中；要加入一个工具，先确认它不写文件、不启动受项目配置影响的程序、不联网，也不读工作区以外的路径。它只限制模型能调用的工具：用户配置的 Hook 照常运行，读取 `.env` 这类敏感文件仍走审批。
+
 ## 经 `CodingRuntime` 交进来
 
 `HostPlugins` 里的插件只是「有这个名字」，挂哪几行由层决定。宿主的层排在**最后**，
-在产品自己的行和人写在 `config.toml` 里的设置之后，所以它对任何一行都说了算；唯一例外是显式 `PrepareOptions.tools=false`，此时目录最终保持关闭。
+在产品自己的行和人写在 `config.toml` 里的设置之后，所以它对任何一行都说了算；例外只有显式的 `PrepareOptions.tools=false`（目录最终保持关闭）和 `read_only`（目录最终只剩只读工具）。
 `PrepareOptions` 跟着运行时走，撤销、恢复快照、换模型、重新 prepare 重建的每一棵树都会再读它，
 宿主不用在重建后补交。同一进程里每个运行时各拿各的，不经过环境变量或全局状态。
 

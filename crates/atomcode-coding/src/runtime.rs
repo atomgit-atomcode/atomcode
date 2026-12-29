@@ -14460,9 +14460,15 @@ fn tree_inputs(
     };
     // What the person wrote in `config.toml`, as a layer of its own; then what
     // the host brought, in its order and after everything else, so a host's
-    // patch is the last word on any row — except the explicit model-only catalog
-    // closure below, which no layer may reopen.
+    // patch is the last word on any row — except the explicit model-only and
+    // read-only catalogs below, which no layer may reopen.
     let mut extra = vec![crate::on_harness::runtime_config_rows(config)?];
+    let mut prompt_overrides = prepare.prompt_overrides.clone();
+    if prepare.read_only {
+        prompt_overrides.append = Some(crate::read_only::with_note(
+            prompt_overrides.append.as_deref(),
+        ));
+    }
     if prepare.review_delegate.is_some() {
         extra.push(
             atomcode_plexus::Layer::new().insert(atomcode_plexus::Entry::named("review-handoff")),
@@ -14477,7 +14483,7 @@ fn tree_inputs(
                     "product": prepare.identity.name(),
                     "provider": prepare.identity.provider(),
                     "system_prompt": config.system_prompt,
-                    "prompt_overrides": prepare.prompt_overrides,
+                    "prompt_overrides": prompt_overrides,
                 }),
             )
             .map_err(|e| e.to_string())?,
@@ -14494,6 +14500,8 @@ fn tree_inputs(
                 .patch("tools", serde_json::json!({ "exclude": ["*"] }))
                 .map_err(|error| error.to_string())?,
         );
+    } else if prepare.read_only {
+        extra.push(crate::read_only::catalog_layer(&extra)?);
     }
     // The model catalog, when this host has one. Both halves come from what
     // `install_subagent_tiers` already put on the config, so the tree and the
@@ -14602,8 +14610,10 @@ fn harness_option_rows(
         .when(!prepare.tools, |layer| {
             // The explicit host switch disables both tools and declarations
             // of tool-backed skills, without changing ordinary embedder mounts.
+            layer.disable("memory")
+        })
+        .when(!prepare.tools || prepare.read_only, |layer| {
             layer
-                .disable("memory")
                 .disable("skills")
                 .disable("skill-catalog-inline")
                 .disable("skill-first")
@@ -16763,6 +16773,7 @@ pub mod testkit {
             request_user_input: true,
             session: crate::parts::SessionMode::Disabled,
             tools: true,
+            read_only: false,
             skill_dirs: Some(Vec::new()),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -17978,6 +17989,7 @@ mod tests {
                 request_user_input: true,
                 session: crate::SessionMode::Disabled,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,

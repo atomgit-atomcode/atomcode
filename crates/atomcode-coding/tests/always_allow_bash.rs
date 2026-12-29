@@ -32,6 +32,7 @@ fn prepare_options() -> PrepareOptions {
         prompt_overrides: Default::default(),
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: None,
         plugin_skill_dirs: Vec::new(),
         mcp: false,

@@ -182,7 +182,7 @@
       <p>When a tool result is too large, AtomCode shows a stable preview and stores the full content with the current session. The model can page through the remainder with <code>fetch_output</code>, so “output truncated” does not mean the result was lost. Stored output is removed when its session is deleted.</p>
 
       <h2 id="disabling-specific-tools">Disabling specific tools</h2>
-      <p>In the TUI, use <code>/toolbox</code> to inspect the current session’s tools. Turn matching tools off with <code>/toolbox off &lt;name-or-pattern&gt;</code> and back on with <code>/toolbox on &lt;name-or-pattern&gt;</code>. In headless mode, use <code>--no-tools</code> to remove the entire model tool catalog.</p>
+      <p>In the TUI, use <code>/toolbox</code> to inspect the current session’s tools. Turn matching tools off with <code>/toolbox off &lt;name-or-pattern&gt;</code> and back on with <code>/toolbox on &lt;name-or-pattern&gt;</code>. In headless mode, use <code>--no-tools</code> to remove the entire model tool catalog, or <code>--read-only</code> to keep only the tools that read the project.</p>
 
       <h2 id="next-steps">Next steps</h2>
       <ul>

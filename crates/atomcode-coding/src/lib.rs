@@ -66,6 +66,7 @@ pub mod plan_mode;
 pub mod plugin_hooks;
 pub mod policy_rows;
 pub mod provider_factory;
+pub mod read_only;
 pub mod review_rows;
 pub mod runtime;
 pub mod session_store;

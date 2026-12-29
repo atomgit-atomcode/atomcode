@@ -98,6 +98,7 @@
           <tr><td><code>--prompt-file PATH</code></td><td>Read the prompt from a file (good for long input; mutually exclusive with <code>-p</code>)</td></tr>
           <tr><td><code>-v, --verbose</code></td><td>Send tool-call logs, token usage, and turn summaries to <em>stderr</em>; stdout is untouched</td></tr>
           <tr><td><code>--no-tools</code></td><td>Headless only. Exposes no built-in, MCP, skill, or child-agent tools to the model.</td></tr>
+          <tr><td><code>--read-only</code></td><td>Headless only. The model can read the project, but gets no tools that change files, run commands, or access the web, and no MCP, skill, or child-agent tools.</td></tr>
           <tr><td><code>--ephemeral</code></td><td>Run without creating, resuming, or writing a persistent session.</td></tr>
           <tr><td><code>--output-format text|jsonl</code></td><td>Write assistant text by default, or versioned JSON Lines events with <code>jsonl</code>.</td></tr>
           <tr><td><code>--require-approval-hook</code></td><td>Require an enabled, catch-all required approval hook for tools.</td></tr>
@@ -113,6 +114,9 @@ atomcode -p "summarise the project structure and produce a README draft" &gt; RE
 
 # Explain existing lint output in CI without exposing tools
 atomcode --prompt-file lint-report.txt --no-tools --ephemeral
+
+# Answer a question about the code without changing anything
+atomcode -p "where are retries configured?" --read-only
 
 # Read the prompt from a file
 atomcode --prompt-file task.md -v 2&gt; run.log
@@ -132,7 +136,7 @@ atomcode -p "explain this code" --provider local --model qwen2.5:14b</code></pre
         <pre><code>[headless] auto-approved bash</code></pre>
         <p>Other requests that reach interactive approval are denied by default, for example:</p>
         <pre><code>[denied] edit_file requires interactive approval</code></pre>
-        <p>An approval denial causes a nonzero exit. Use <code>--no-tools</code> to remove the entire model tool catalog in CI. Unattended scheduled runs deny every tool call that reaches interactive approval.</p>
+        <p>An approval denial causes a nonzero exit. Use <code>--no-tools</code> to remove the entire model tool catalog in CI, or <code>--read-only</code> to let the model read the project and nothing else; reading files such as <code>.env</code> is then denied, even with <code>default_mode = "auto"</code>. Unattended scheduled runs deny every tool call that reaches interactive approval.</p>
       </div>
 
       <h2>atomcode-daemon</h2>
