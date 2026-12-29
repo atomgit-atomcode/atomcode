@@ -120,6 +120,9 @@ impl InputQueue {
             old.lease.id() == store.lease.id() && old.manager.root() == store.manager.root()
         }) {
             self.store = Some(store);
+            if let Some(error) = &self.blocked {
+                return Err(error.clone());
+            }
             return Ok(());
         }
         *self = Self {
@@ -304,9 +307,15 @@ impl InputQueue {
         if refused && self.items[at].recovered {
             return Ok(true);
         }
+        let owed_list = self.owes_list;
         self.owes_list |= refused;
-        self.items.remove(at);
-        self.save()?;
+        let item = self.items.remove(at).unwrap();
+        if let Err(error) = self.save() {
+            self.owes_list = owed_list;
+            self.items.insert(at, item);
+            self.forwarded.insert(receipt.to_string());
+            return Err(error);
+        }
         Ok(false)
     }
 
@@ -423,11 +432,33 @@ mod tests {
             std::fs::write(&path, data).unwrap();
             let mut queue = InputQueue::default();
             assert!(queue.bind(Some(&binding)).is_err());
+            assert!(
+                queue.bind(Some(&binding)).is_err(),
+                "a repeated bind reports the recorded checkpoint error"
+            );
             assert!(queue
                 .push("two".into(), UserInput::from("also unsaved"))
                 .is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn a_failed_save_after_an_answer_keeps_the_memory_and_disk_state_together() {
+        let root = tempfile::tempdir().unwrap();
+        let binding = binding(root.path(), "a");
+        let mut queue = InputQueue::default();
+        queue.bind(Some(&binding)).unwrap();
+        queue.push("q-0".into(), UserInput::from("kept")).unwrap();
+        let path = root.path().join("a.queue");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        queue.forwarded("q-0".into());
+        assert!(queue.answered("q-0", true).is_err());
+        assert!(queue.items.iter().any(|item| item.receipt == "q-0"));
+        assert!(queue.forwarded.contains("q-0"));
+        assert!(!queue.owes_list);
+        std::fs::remove_dir(&path).unwrap();
     }
 
     fn dispatched(next: NextQueued) -> String {

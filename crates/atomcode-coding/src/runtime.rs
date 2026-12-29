@@ -1733,7 +1733,8 @@ impl RuntimeEventEmitter {
         // out of the queue among them) before the turn's end: the list after
         // the end closes that batch, as it closes every other hand-back. Only
         // when one was: no list is owed after an ordinary turn.
-        if restore_draft || (turn_finished && self.queue().take_owed_list()) {
+        let owed_list = turn_finished && self.queue().take_owed_list();
+        if restore_draft || owed_list {
             self.publish_queue();
         }
         if raw_sent || tagged_sent {
