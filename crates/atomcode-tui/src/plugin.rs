@@ -4816,6 +4816,18 @@ impl UserInterface for Tui {
         // member used to stop only that member and then sit out the whole
         // timeout for a lead that was never asked. Quitting stops them all.
         let lead_busy = !client.root_settled();
+        if lead_busy {
+            // Not a stop the person asked for: a stop hands `/queue` lines back
+            // to the composer, and this one is closing. Said first, so the
+            // session keeps them for the next time it is opened.
+            if let Some(control) = client.control() {
+                let keep = atomcode_host_api::HostCommand::KeepQueue {
+                    session: client.root(),
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), control.call(keep))
+                    .await;
+            }
+        }
         if lead_busy || !client.settled() {
             client.cancel_all();
         }

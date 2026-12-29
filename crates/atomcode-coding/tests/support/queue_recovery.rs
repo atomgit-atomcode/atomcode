@@ -1,5 +1,5 @@
-//! Exercise the durability boundary with a separate process. Dropping a handle
-//! would run orderly shutdown and hand back the queued messages instead.
+//! What happens to queued messages when the runtime goes: killed, which needs a
+//! separate process, or stopped in order.
 use super::*;
 use atomcode_coding::{QueuedAction, QueuedPreview, SubmitReceipt};
 use std::{fs, path::Path, time::Duration};
@@ -202,6 +202,108 @@ async fn queued_inputs_survive_process_death_as_drafts() {
         }
         let rt = open().await.unwrap();
         assert!(previews(&rt).is_empty());
+        rt.handle.shutdown().await.unwrap();
+        rt.task.await.unwrap();
+    }
+}
+
+/// How a runtime with a turn running and two messages queued is ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Shut down with the turn still running.
+    Shutdown,
+    /// A driver leaving for good: it says so, stops the turn, shuts down.
+    Leave,
+    /// The person stops the turn, and only later closes the program.
+    StopFirst,
+}
+
+/// Leaving is not a stop. A stop hands the queue back to the composer; when the
+/// program itself goes the composer goes too, so the words stay with the
+/// session — and are not handed back as well, which would be a second copy.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn an_orderly_end_keeps_the_queue_and_a_stop_hands_it_back() {
+    for end in [End::Shutdown, End::Leave, End::StopFirst] {
+        let e = env();
+        let p = e.project.path();
+        let recorder = Arc::new(Recorder::default());
+        let mut rt = CodingRuntime::start(start_attended(p, &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+        let id = rt.session.as_ref().unwrap().id.clone();
+        turn(&mut rt, "BASE").await;
+        rt.handle
+            .submit(UserInput::from("hold queue turn"))
+            .await
+            .unwrap();
+        for (receipt, text) in [("tui-1", "first"), ("web-2", "second")] {
+            rt.handle
+                .enqueue(receipt.into(), UserInput::from(text))
+                .await
+                .unwrap();
+        }
+        if end == End::Leave {
+            rt.handle.keep_queue().await.unwrap();
+        }
+        if end != End::Shutdown {
+            rt.handle.cancel().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !matches!(
+                    rt.events.recv().await.unwrap().event,
+                    CodingRuntimeEvent::TurnFinished(_)
+                ) {}
+            })
+            .await
+            .expect("the turn stops");
+        }
+        // Only a stop answers them, after the turn it ended.
+        let mut handed_back = Vec::new();
+        if end == End::StopFirst {
+            while handed_back.len() < 2 {
+                if let CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Rejected {
+                    command,
+                    ..
+                }) = rt.events.recv().await.unwrap().event
+                {
+                    handed_back.push(command);
+                }
+            }
+        }
+        rt.handle.shutdown().await.unwrap();
+        while let Some(envelope) = rt.events.recv().await {
+            if let CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Rejected {
+                command,
+                ..
+            }) = envelope.event
+            {
+                handed_back.push(command);
+            }
+        }
+        rt.task.await.unwrap();
+
+        let recorder = Arc::new(Recorder::default());
+        let rt = CodingRuntime::start(start_attended(
+            p,
+            &recorder,
+            SessionMode::Resume(id.clone()),
+        ))
+        .await
+        .unwrap();
+        let drafts = previews(&rt);
+        let texts: Vec<_> = drafts.iter().map(|item| item.text.as_str()).collect();
+        if end == End::StopFirst {
+            assert_eq!(handed_back, ["tui-1", "web-2"], "{end:?}");
+            assert!(texts.is_empty(), "{end:?}: handed back once: {texts:?}");
+        } else {
+            assert!(handed_back.is_empty(), "{end:?}: {handed_back:?}");
+            assert_eq!(texts, ["first", "second"], "{end:?}");
+            assert!(drafts.iter().all(|item| item.recovered));
+        }
+        assert!(
+            recorder.requests.lock().unwrap().is_empty(),
+            "{end:?}: opening the session runs nothing"
+        );
         rt.handle.shutdown().await.unwrap();
         rt.task.await.unwrap();
     }

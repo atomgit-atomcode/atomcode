@@ -2295,21 +2295,24 @@ impl LiveViewHub {
                     state.queued_echo.remove(receipt);
                 }
                 for item in items {
-                    state
+                    let (_, origin) = state
                         .queued_echo
                         .entry(item.receipt.clone())
                         .or_insert_with(|| {
                             (
                                 UserInput::from(item.text.clone()),
-                                if item.recovered {
-                                    QueueOrigin::Draft
-                                } else if queued_by_browser(&item.receipt) {
+                                if queued_by_browser(&item.receipt) {
                                     QueueOrigin::Browser
                                 } else {
                                     QueueOrigin::Other
                                 },
                             )
                         });
+                    // Also one that was queued a moment ago: a runtime on its
+                    // way out keeps its queue as drafts.
+                    if item.recovered {
+                        *origin = QueueOrigin::Draft;
+                    }
                 }
             }
             CodingRuntimeEvent::Agent(AgentEvent::Accepted {
@@ -3058,6 +3061,47 @@ mod tests {
                 LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. }) if items == std::slice::from_ref(&draft))));
             assert!(!hub.work_in_progress());
         }
+    }
+
+    /// A runtime on its way out keeps its queue as drafts. The page that queued
+    /// one is told by the list; the words are not handed back to it as well,
+    /// which would leave a second copy in its composer.
+    #[test]
+    fn a_browser_message_kept_as_a_draft_is_neither_work_nor_handed_back() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut sequence = 0;
+        let mut send = |event| {
+            sequence += 1;
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: binding.generation,
+                    sequence,
+                    event,
+                },
+            )
+            .unwrap();
+        };
+        let list = |recovered| CodingRuntimeEvent::QueueChanged {
+            items: vec![atomcode_coding::QueuedPreview {
+                recovered,
+                receipt: "web-1".into(),
+                text: "unsent".into(),
+                images: 0,
+            }],
+            removed: Vec::new(),
+        };
+        send(list(false));
+        assert!(hub.work_in_progress());
+        send(list(true));
+        assert!(!hub.work_in_progress());
+        send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+            command: "web-1".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        assert!(hub.join().unwrap().withdrawn.is_empty());
     }
 
     /// A browser's queued message that went out at once, when the runtime's

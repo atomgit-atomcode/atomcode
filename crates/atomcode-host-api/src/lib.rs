@@ -74,6 +74,10 @@ pub enum HostCommand {
         receipt: String,
         discard: bool,
     },
+    /// The front end is leaving for good and is about to stop the turn: what
+    /// is queued stays with the session as drafts instead of being handed back
+    /// to a composer that is closing.
+    KeepQueue { session: String },
     /// Explicit user operations over original task specifications.
     TaskSpecs { session: String, args: String },
     /// Import explicit user file bytes without model or argv transport.
@@ -458,6 +462,7 @@ impl HostCommand {
             | Self::FollowUp { session, .. }
             | Self::Queue { session, .. }
             | Self::QueueDraft { session, .. }
+            | Self::KeepQueue { session }
             | Self::Hooks { session, .. }
             | Self::ImportPatch { session, .. }
             | Self::SetReasoningEffort { session, .. }
@@ -2187,6 +2192,9 @@ mod tests {
                 receipt: "draft-1".into(),
                 discard: true,
             },
+            HostCommand::KeepQueue {
+                session: "a".into(),
+            },
             // Issue #1909: a message to run after the turn, not into it.
             HostCommand::Queue {
                 session: "a".into(),
@@ -2199,6 +2207,7 @@ mod tests {
             match c {
                 HostCommand::Queue { .. }
                 | HostCommand::QueueDraft { .. }
+                | HostCommand::KeepQueue { .. }
                 | HostCommand::Browser { .. }
                 | HostCommand::DisplayHistory { .. }
                 | HostCommand::ListTaskSessions { .. }

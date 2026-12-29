@@ -1238,7 +1238,13 @@ async fn stop(live: &Live) {
     let handle = live.control.runtime().clone();
     if in_turn(live) {
         // 取消失败不挡停:停本身也会把回合带走,取消只是让它以「被打断」落盘。
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle.cancel()).await {
+        // 先说一声是要走,不是人按了停:否则取消会把排队的话交还输入框,而这条会话
+        // 已经没有输入框了,话就没了(issue #1935)。
+        let cancel = async {
+            let _ = handle.keep_queue().await;
+            handle.cancel().await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "background cancel failed; proceeding to runtime shutdown")
