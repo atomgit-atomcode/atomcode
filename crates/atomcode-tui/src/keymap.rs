@@ -273,6 +273,8 @@ pub enum Action {
     ToggleFolds(Vec<&'static str>),
     /// Paste arrived as one event rather than N keystrokes.
     Paste(String),
+    /// Continuation chunk of a paste split at [`crate::surface::BURST_CAP`].
+    PasteContinuation(String),
     /// Paste from a forwarded key. The composer prefers a clipboard image
     /// and falls back to text. Password fields accept only text.
     AttachImage,

@@ -1507,15 +1507,66 @@ impl Moment {
     /// the caret and within [`DOUBLE_PASTE_EXPAND_MS`], expands it in place
     /// instead. A small paste goes in raw.
     ///
+    /// A complete short single line ending in one newline (`"abc\n"`,
+    /// `"/quit\n"`, up to [`crate::surface::SINGLE_LINE_ENTER_MAX_CHARS`]
+    /// non-newline characters) lands **without** that trailing newline, so a
+    /// pasted `"/quit\n"` keeps its completion menu and a committed IME
+    /// candidate (`"好\n"`, `"你好\n"`) lands as clean text. Over the cap, a
+    /// lone `"\n"`, and `insert_paste_continuation` chunks keep theirs:
+    /// stripping there would glue a slow link's next line onto this one, or
+    /// lose a newline a capped paste needs back.
+    ///
     /// `now` is threaded in (not read from a clock) so the double-paste window
     /// stays testable, the same as everything else that needs the wall time.
     pub fn insert_paste(&mut self, text: &str, now: Timestamp) {
-        let text = normalize_newlines(text);
-        if self.expand_recent_folded_paste(&text, now) {
+        self.insert_paste_inner(text, now, false);
+    }
+
+    /// Insert a continuation chunk of a paste split at [`crate::surface::BURST_CAP`].
+    /// Unlike [`Self::insert_paste`], this chunk is explicitly marked as a
+    /// continuation, so a trailing newline on a single-line or lone-`\n` tail
+    /// is never stripped regardless of clock source or frame delay between chunks.
+    pub(crate) fn insert_paste_continuation(&mut self, text: &str, now: Timestamp) {
+        self.insert_paste_inner(text, now, true);
+    }
+
+    fn insert_paste_inner(&mut self, text: &str, now: Timestamp, continued: bool) {
+        let mut text = normalize_newlines(text);
+        let line_count = text.lines().count().max(1);
+        // Only strip a trailing newline on a complete, standalone single-line
+        // paste: not an explicit continuation chunk of a >BURST_CAP paste, not a
+        // lone "\n" whose preservation avoids silent data loss, and only within
+        // the length cap `crate::surface::is_paste_burst` uses — a line long
+        // enough that slow delivery kept it a paste over there must keep its
+        // newline here too, or the next chunk's line is glued onto this one.
+        // The cap alone already excludes a chunk at BURST_CAP (8192 chars), and
+        // the scans sit behind the cheap guards so only a strip candidate pays.
+        // The count stops one past the cap: a megabyte single line must not
+        // pay a full scan just to learn it is over the limit.
+        if !continued
+            && line_count <= 1
+            && text.ends_with('\n')
+            && text != "\n"
+            && text
+                .chars()
+                .filter(|c| *c != '\n')
+                .take(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 1)
+                .count()
+                <= crate::surface::SINGLE_LINE_ENTER_MAX_CHARS
+        {
+            text.pop();
+        }
+        if text.is_empty() {
+            self.recent_folded_paste = None;
+            return;
+        }
+        // A continuation chunk of a split >BURST_CAP paste is never a second
+        // "paste again to expand" gesture: running expand on a continuation chunk
+        // would replace the previous chunk's marker and silently discard this chunk.
+        if !continued && self.expand_recent_folded_paste(&text, now) {
             return;
         }
         self.recent_folded_paste = None;
-        let line_count = text.lines().count().max(1);
         let char_count = text.chars().count();
         let at = crate::text::snap(&self.input, self.caret);
         if line_count >= PASTE_FOLD_LINES || char_count >= PASTE_FOLD_CHARS {
@@ -1825,6 +1876,136 @@ mod tests {
         assert_eq!(m.input, "hi there");
         assert!(m.pastes.is_empty(), "nothing folded");
         assert_eq!(m.caret, "hi there".len());
+    }
+
+    #[test]
+    fn a_single_line_paste_strips_its_trailing_newline() {
+        let mut m = Moment::default();
+        m.insert_paste("/quit\n", Timestamp::millis(0));
+        assert_eq!(m.input, "/quit");
+        assert_eq!(m.caret, "/quit".len());
+
+        let mut m = Moment::default();
+        m.insert_paste("abc\r\n", Timestamp::millis(0));
+        assert_eq!(m.input, "abc");
+        assert_eq!(m.caret, "abc".len());
+
+        // A lone "\n" is preserved rather than silently dropped.
+        let mut m = Moment::default();
+        m.insert_paste("\n", Timestamp::millis(0));
+        assert_eq!(m.input, "\n");
+        assert_eq!(m.caret, 1);
+    }
+
+    /// The strip's length cap is closed: exactly `SINGLE_LINE_ENTER_MAX_CHARS`
+    /// non-newline characters is the last shape that loses its newline, one
+    /// more keeps it (long-form in `a_long_single_line_paste_keeps_its_trailing_newline`).
+    #[test]
+    fn the_trailing_newline_strip_ends_at_its_char_cap() {
+        let cap = crate::surface::SINGLE_LINE_ENTER_MAX_CHARS;
+        let mut m = Moment::default();
+        m.insert_paste(&format!("{}\n", "a".repeat(cap)), Timestamp::millis(0));
+        assert_eq!(m.input, "a".repeat(cap), "at the cap still strips");
+
+        let over = format!("{}\n", "a".repeat(cap + 1));
+        let mut m = Moment::default();
+        m.insert_paste(&over, Timestamp::millis(0));
+        assert_eq!(m.input, over, "past the cap keeps the newline");
+    }
+
+    /// What a committed IME candidate becomes: the trailing Enter's newline is
+    /// the one stripped, so the candidate lands as clean text — `"好\n"` a
+    /// JetBrains single-candidate commit, `"你好\n"` its multi-character form,
+    /// `"a\n"` the ASCII shape of the same commit.
+    #[test]
+    fn an_ime_candidate_paste_lands_without_its_trailing_newline() {
+        for (text, landed) in [("好\n", "好"), ("你好\n", "你好"), ("a\n", "a")] {
+            let mut m = Moment::default();
+            m.insert_paste(text, Timestamp::millis(0));
+            assert_eq!(m.input, landed, "{text:?}");
+            assert_eq!(m.caret, landed.len());
+        }
+    }
+
+    #[test]
+    fn a_capped_multiline_paste_preserves_trailing_newline_across_chunks() {
+        let cap = crate::surface::BURST_CAP;
+        let prefix = "x".repeat(cap);
+
+        // Case 1: 8192 chars + "\n" (lone newline continuation chunk), even across clock jump/delay.
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(1000));
+        m.insert_paste_continuation("\n", Timestamp::millis(5));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}\n"),
+            "lone newline continuation chunk must not be dropped even if now < prev"
+        );
+
+        // Case 2: 8192 chars + "abc\n" (single-line trailing newline continuation chunk), even after long delay.
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste_continuation("abc\n", Timestamp::millis(5_000));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}abc\n"),
+            "explicit continuation chunk must keep its trailing newline regardless of clock"
+        );
+
+        // Case 3: standalone single-line paste after a capped paste still strips trailing newline,
+        // even if `now` is frozen at the exact same timestamp (no cross-clock false continuation).
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste("/quit\n", Timestamp::millis(0));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}/quit"),
+            "standalone single-line paste must not be misclassified as continuation"
+        );
+
+        // Case 4: identical 8192-char continuation chunk within DOUBLE_PASTE_EXPAND_MS
+        // must NOT trigger "paste again to expand" and silently drop the second chunk.
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste_continuation(&prefix, Timestamp::millis(5));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}{prefix}"),
+            "identical continuation chunk must not trigger double-paste expand and lose 8192 chars"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_paste_keeps_its_trailing_newline() {
+        let mut m = Moment::default();
+        m.insert_paste("one\ntwo\n", Timestamp::millis(0));
+        assert_eq!(m.input, "one\ntwo\n");
+        assert_eq!(m.caret, "one\ntwo\n".len());
+    }
+
+    #[test]
+    fn a_long_single_line_paste_keeps_its_trailing_newline() {
+        let cap = crate::surface::SINGLE_LINE_ENTER_MAX_CHARS;
+        let long = format!("{}\n", "a".repeat(cap + 1));
+        let mut m = Moment::default();
+        m.insert_paste(&long, Timestamp::millis(0));
+        assert_eq!(
+            m.input, long,
+            "a line over SINGLE_LINE_ENTER_MAX_CHARS keeps its newline, the same \
+             threshold is_paste_burst uses to keep it a paste"
+        );
+
+        // The slow-link split: a long first line lands with its newline, then the
+        // next line arrives later. The newline between them must survive — without
+        // the cap it was stripped and the two lines were glued into one.
+        let mut m = Moment::default();
+        m.insert_paste(&long, Timestamp::millis(0));
+        m.insert_paste("second line", Timestamp::millis(60));
+        assert_eq!(
+            m.input,
+            format!("{long}second line"),
+            "the newline between slow-link paste chunks must survive"
+        );
     }
 
     /// One compaction can arrive as several steps — the tool output stubbed in
