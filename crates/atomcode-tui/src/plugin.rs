@@ -38,7 +38,7 @@ use crate::host::{default_layout, Host};
 use crate::keymap::{Action, Keys};
 use crate::module::Modules;
 use crate::moment::Timestamp;
-use crate::surface::{Headless, Input, Surface, Terminal};
+use crate::surface::{Headless, Input, ProbeMode, Surface, Terminal};
 
 plexus_service!(SurfaceSvc => dyn Surface, "surface", Seam, "Where a frame is painted");
 plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "tui-product-dirs", Seam, "Where the product keeps its data: the askpass socket and the sessions live under it");
@@ -1780,6 +1780,7 @@ pub(crate) struct SwitchResult {
 }
 
 enum Wake {
+    ProbeFinished,
     /// tmux was asked again whether the mouse may be ours.
     TmuxMouse,
     ResumeList {
@@ -2671,6 +2672,13 @@ impl UserInterface for Tui {
         let keys_tx = wake_tx.clone();
         let presented_approval = Arc::new(Mutex::new(None));
         let input_approval = presented_approval.clone();
+        if let Some(deadline) = self.surface.probe_deadline() {
+            let tx = wake_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                let _ = tx.send(Wake::ProbeFinished);
+            });
+        }
         let reader = match self.surface.take_input() {
             Some(mut scripted) => tokio::spawn(async move {
                 while let Some(input) = scripted.recv().await {
@@ -3286,6 +3294,13 @@ impl UserInterface for Tui {
                         && self.host.finish_resume_list(request, result)
                     {
                         self.fetch_resume_preview();
+                        stale = true;
+                    }
+                }
+                Wake::ProbeFinished => {
+                    if self.surface.finish_probe() {
+                        self.host.moment.write().expect("moment poisoned").caps =
+                            self.surface.caps();
                         stale = true;
                     }
                 }
@@ -13124,6 +13139,9 @@ impl Tui {
                 crate::command::Outcome::Said(_) if quiet_success => crate::command::Outcome::Quiet,
                 other => other,
             };
+            if line.trim_start_matches('/').split_whitespace().next() == Some("trust") {
+                host.refresh_project_trust();
+            }
             if echo
                 && !(command_starts_turn
                     && matches!(
@@ -14484,7 +14502,7 @@ impl Plugin for TerminalSurfacePlugin {
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let (theme, mouse, overrides) = surface_row(config)?;
-        let term = Terminal::enter(theme, mouse, overrides)
+        let term = Terminal::enter_with_probe(theme, mouse, overrides, ProbeMode::Provisional)
             .map_err(|e| format!("cannot take the terminal: {e}"))?;
         let _ = ctx
             .provide::<SurfaceSvc>(Arc::new(term))

@@ -2068,6 +2068,21 @@ impl Host {
     pub fn set_session_dir(&self, dir: &str) {
         *self.session_dir.write().expect("dir poisoned") = Some(Arc::from(dir));
         self.moment.write().expect("moment poisoned").cwd = dir.to_string();
+        self.refresh_project_trust();
+    }
+
+    pub(crate) fn refresh_project_trust(&self) {
+        use atomcode_capabilities::project_trust::directory;
+        let Some(dirs) = self.dirs.get() else { return };
+        let cwd = self.moment.read().expect("moment poisoned").cwd.clone();
+        let status = match directory::lookup(dirs, std::path::Path::new(&cwd)) {
+            Ok(project) => project.map(|p| p.decision == Some(directory::Decision::Trusted)),
+            Err(_) => Some(false),
+        };
+        let mut m = self.moment.write().expect("moment poisoned");
+        if m.cwd == cwd {
+            m.project_trusted = status;
+        }
     }
 
     /// The screen, emptied to draw another agent of the same session — the lead

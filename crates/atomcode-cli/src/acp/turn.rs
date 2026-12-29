@@ -613,6 +613,7 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                         let outlives = atomcode_coding::runtime::request_outlives_turn(&kind, &payload);
                         let request = requests.spawn(async move {
                             if kind == "approval" {
+                                let auto_approve = auto_approve && payload["requires_explicit_approval"] != true;
                                 request_wire.handle_approval_request(&commands, id, payload, auto_approve).await
                             } else {
                                 request_wire.handle_user_input_request(&commands, id, payload, form_supported).await;

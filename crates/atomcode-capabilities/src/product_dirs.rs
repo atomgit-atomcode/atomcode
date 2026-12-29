@@ -21,6 +21,10 @@
 
 use std::path::{Path, PathBuf};
 
+/// The write guard must recognize this file even in a tools-only build.
+#[cfg(any(feature = "tools", feature = "skills"))]
+pub(crate) const DIRECTORY_TRUST_FILE: &str = "directory_trust.json";
+
 /// The user-level tree and the per-project dir name. Cheap to clone; hand it to
 /// whatever persists.
 #[derive(Clone, Debug, PartialEq, Eq)]

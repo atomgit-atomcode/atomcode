@@ -48,6 +48,7 @@ use tokio::sync::oneshot;
 pub struct Asked {
     pub question: Question,
     authorization_required: bool,
+    pub(crate) review_reason: Option<String>,
     /// The request as the model sent it, when the question is a model's own
     /// `request_user_input` read off the wire. `None` for everything else —
     /// including a `request_user_input` the log already recorded, which is the
@@ -66,6 +67,7 @@ impl From<Question> for Asked {
         Self {
             question,
             authorization_required: false,
+            review_reason: None,
             input: None,
             from_background: None,
         }
@@ -698,11 +700,24 @@ pub fn question_for(kind: &str, payload: &Value, events: &[LoggedEvent]) -> Opti
                     about: None,
                 },
                 input: Some(request),
+                review_reason: None,
                 from_background: None,
             },
         });
     }
-    choice_for(kind, payload, events).map(Asked::from)
+    let mut asked = Asked::from(choice_for(kind, payload, events)?);
+    if kind == APPROVAL_KIND && payload["requires_explicit_approval"] == true {
+        // A matching earlier question may have offered session/project grants.
+        // This request is only good for this exact call.
+        let q = &mut asked.question;
+        q.options
+            .retain(|answer| matches!(answer.value.as_str(), "allow" | "deny"));
+        if let Some(about) = &mut q.about {
+            about.grant = None;
+        }
+        asked.review_reason = payload["reason"].as_str().map(str::to_owned);
+    }
+    Some(asked)
 }
 
 /// Every kind but `request_user_input`: a choice between named answers.
@@ -2313,6 +2328,14 @@ mod tests {
         assert_eq!(value["decision"], "allow");
         assert_eq!(value["remember"], true);
         assert_eq!(value["grant_scope"], "all");
+    }
+
+    #[test]
+    fn explicit_approval_does_not_offer_remembered_grants() {
+        let payload = serde_json::json!({"tool":"bash", "args":"{}", "call_id":"call", "reason":"one call", "requires_explicit_approval":true});
+        let page = question_for(APPROVAL_KIND, &payload, &[]).unwrap();
+        assert_eq!(page.question.values(), ["allow", "deny"]);
+        assert_eq!(page.review_reason.as_deref(), Some("one call"));
     }
 
     #[test]

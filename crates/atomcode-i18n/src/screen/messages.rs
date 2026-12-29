@@ -1893,6 +1893,28 @@ pub enum Msg<'a> {
     MarketActionRemoveAbout,
 
     // ── how the conversation reads (`content.rs`) ──
+    TrustTitle,
+    TrustWarning,
+    TrustAllow,
+    TrustRestrict,
+    TrustDetails,
+    TrustQuit,
+    TrustStandard,
+    TrustLimited,
+    TrustSeparate,
+    TrustRemember,
+    TrustKeys,
+    TrustBack,
+    TrustStatusTrusted,
+    TrustStatusRestricted,
+    TrustAbout,
+    TrustUsage,
+    TrustEmpty,
+    TrustNoProject,
+    TrustError {
+        error: &'a str,
+    },
+    TrustSmall,
     ProcessNote,
     ThoughtLines {
         gutter: &'a str,

@@ -456,7 +456,13 @@ fn grant_scope(args: &str) -> String {
 /// The uninstaller classifies the same files as credentials
 /// (`atomcode-cli/src/uninstall/paths.rs`); `mcp.json` is on its list but not on
 /// this one, because the agent reads it to help configure MCP servers.
-const HOME_CREDENTIAL_STORES: &[&str] = &["auth.toml", "auth/", "config.toml", "mcp_auth.toml"];
+const HOME_CREDENTIAL_STORES: &[&str] = &[
+    "auth.toml",
+    "auth/",
+    "config.toml",
+    "mcp_auth.toml",
+    crate::product_dirs::DIRECTORY_TRUST_FILE,
+];
 
 /// [`HOME_CREDENTIAL_STORES`] under `config_dir`, as lowercased `/`-separated substrings.
 fn credential_markers_for(config_dir: &Path) -> Vec<String> {
@@ -1318,6 +1324,7 @@ mod tests {
                 "/opt/ac/auth/".to_string(),
                 "/opt/ac/config.toml".to_string(),
                 "/opt/ac/mcp_auth.toml".to_string(),
+                "/opt/ac/directory_trust.json".to_string(),
             ],
             "lowercased so it matches the lowercased args"
         );

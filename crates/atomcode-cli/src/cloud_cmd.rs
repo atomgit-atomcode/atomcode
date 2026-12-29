@@ -5,7 +5,6 @@ use atomcode_capabilities::ProductDirs;
 use atomcode_i18n::product::{t, t_verbatim, Msg};
 use clap::Subcommand;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -130,19 +129,10 @@ fn install_dependencies(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn revision() -> String {
-    let mut hash = Sha256::new();
-    for (path, bytes) in FILES {
-        hash.update(path.as_bytes());
-        hash.update([0]);
-        hash.update(bytes);
-    }
-    format!("{:x}", hash.finalize())[..16].to_string()
-}
 fn root(dirs: &ProductDirs) -> PathBuf {
     dirs.user()
         .join("integrations")
-        .join(format!("huaweicloud-{}", revision()))
+        .join(concat!("huaweicloud-", env!("ATOMCODE_CLOUD_REVISION")))
 }
 fn skill_path(dirs: &ProductDirs) -> PathBuf {
     dirs.user().join("skills/huaweicloud-preview/SKILL.md")
@@ -503,6 +493,20 @@ fn status(dirs: &ProductDirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundled_directory_matches_the_installed_content_digest() {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for (path, bytes) in FILES {
+            hash.update(path.as_bytes());
+            hash.update([0]);
+            hash.update(bytes);
+        }
+        let digest = format!("{:x}", hash.finalize());
+        let dirs = dirs(Path::new("home"));
+        assert!(root(&dirs).ends_with(format!("huaweicloud-{}", &digest[..16])));
+    }
+
     fn fake_install(root: &Path) -> Result<()> {
         let dependency = root.join("node_modules/undici");
         std::fs::create_dir_all(&dependency)?;

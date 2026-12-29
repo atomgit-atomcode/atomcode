@@ -397,6 +397,19 @@ impl View for Status {
                     .as_ref()
                     .map(|(_, _, project, _)| Part::extra(project.clone(), dim)),
                 // In the built-in row the branch rides on the directory.
+                // Shorten a long path before dropping the approval status.
+                Field::Branch if merged && vp.moment.member_cwd.is_none() => {
+                    vp.moment.project_trusted.map(|trusted| {
+                        if trusted {
+                            Part::kept(t(Msg::TrustStatusTrusted).into_owned(), dim)
+                        } else {
+                            Part::kept(
+                                t(Msg::TrustStatusRestricted).into_owned(),
+                                theme::fg(Role::Warning),
+                            )
+                        }
+                    })
+                }
                 Field::Branch if merged => None,
                 Field::Branch => place
                     .as_ref()
@@ -2342,6 +2355,31 @@ mod tests {
             !line.contains('/'),
             "no window means no denominator: {line:?}"
         );
+    }
+
+    #[test]
+    fn project_trust_survives_a_long_directory_on_a_narrow_row() {
+        let st = State {
+            model: "demo".into(),
+            ..Default::default()
+        };
+        for (trusted, label) in [
+            (false, Msg::TrustStatusRestricted),
+            (true, Msg::TrustStatusTrusted),
+        ] {
+            let m = Moment {
+                cwd: format!("~/{}project", "long-directory/".repeat(6)),
+                project_trusted: Some(trusted),
+                ctx_window: 128_000,
+                ..Default::default()
+            };
+            let line = draw::<Status>(&st, 96, &m);
+            assert!(
+                line.contains("project") && line.contains(t(label).as_ref()),
+                "{line}"
+            );
+            assert!(!line.contains("long-directory"), "{line}");
+        }
     }
 
     /// A narrow row shrinks the cwd to its project name and then drops the

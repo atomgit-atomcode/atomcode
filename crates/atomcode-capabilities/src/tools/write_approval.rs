@@ -55,7 +55,7 @@ const WRITE_TOOLS: &[&str] = &[
     "parallel_edit_files",
 ];
 
-fn is_write_tool(name: &str) -> bool {
+pub fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name)
 }
 

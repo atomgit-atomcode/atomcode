@@ -22,6 +22,13 @@ use crate::session::{LoggedEvent, SessionLog, SessionProjections};
 pub use atomcode_capabilities::tools::Opener;
 pub use atomcode_capabilities::world::{FileSystem, Shell};
 
+/// Host policy may require a fresh answer even for calls that would otherwise
+/// be covered by session grants. The execution path owns binding it to the call.
+pub trait CallReview: Send + Sync {
+    fn reason(&self, cwd: &std::path::Path, tool: &str) -> Option<String>;
+}
+plexus_service!(CallReviewSvc => dyn CallReview, "call-review", Seam, "Host policy for one-time approval of individual calls");
+
 plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "product-dirs", Core, "Where the product keeps its data: the user tree and the per-project dir");
 plexus_service!(TurnRequestsSvc => TurnRequests, "turn-requests", Core, "Per-turn provider invocation accounting for the owning agent");
 

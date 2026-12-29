@@ -88,13 +88,26 @@ pub fn list(items: &[Choice], selected: usize, height: u16, caps: Caps) -> El {
     if items.is_empty() {
         return El::styled(t(Msg::ListEmpty), dim(caps));
     }
+    El::col(
+        list_lines(items, selected, height, caps)
+            .into_iter()
+            .map(El::text)
+            .collect(),
+    )
+}
+
+/// The same picker for a full surface before the module tree is mounted.
+pub fn list_lines(items: &[Choice], selected: usize, height: u16, caps: Caps) -> Vec<Line> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     let h = height as usize;
     let (start, end) = window(items.len(), selected.min(items.len() - 1), h.max(1));
     let hidden = items.len() - (end - start);
     let body_rows = if hidden > 0 { h.saturating_sub(1) } else { h };
     let (start, end) = window(items.len(), selected.min(items.len() - 1), body_rows.max(1));
 
-    let mut rows: Vec<El> = Vec::new();
+    let mut rows: Vec<Line> = Vec::new();
     for (i, item) in items.iter().enumerate().take(end).skip(start) {
         let picked = i == selected;
         let marker = if picked {
@@ -111,13 +124,13 @@ pub fn list(items: &[Choice], selected: usize, height: u16, caps: Caps) -> El {
         if !item.detail.is_empty() {
             spans.push(Span::styled(format!("  {}", item.detail), dim(caps)));
         }
-        rows.push(El::text(Line::from_spans(spans)));
+        rows.push(Line::from_spans(spans));
     }
     let off = items.len() - (end - start);
     if off > 0 {
-        rows.push(El::styled(t(Msg::ListMore { count: off }), dim(caps)));
+        rows.push(Line::styled(t(Msg::ListMore { count: off }), dim(caps)));
     }
-    El::col(rows)
+    rows
 }
 
 /// A body taller than its room, with the part that is showing marked.

@@ -1,5 +1,8 @@
+include!("assets/huaweicloud/files.rs");
+
 fn main() {
     watch_git_state();
+    bundled_cloud_revision();
 
     // Inject git short hash as ATOMCODE_BUILD_ID at compile time.
     let hash = std::process::Command::new("git")
@@ -74,7 +77,23 @@ fn main() {
     }
 }
 
-/// Re-run this script when the commit it stamps into `-V` moves, and only then:
+// The launcher and the installer must use the same content-addressed directory.
+// The files are part of the binary, so their digest is known before launch.
+fn bundled_cloud_revision() {
+    use sha2::{Digest, Sha256};
+    println!("cargo:rerun-if-changed=assets/huaweicloud/files.rs");
+    let mut hash = Sha256::new();
+    for (path, bytes) in FILES {
+        println!("cargo:rerun-if-changed=assets/huaweicloud/{path}");
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update(bytes);
+    }
+    let digest = format!("{:x}", hash.finalize());
+    println!("cargo:rustc-env=ATOMCODE_CLOUD_REVISION={}", &digest[..16]);
+}
+
+/// Watch the commit stamped into `-V`:
 /// every re-run rebuilds this crate and links the binary again.
 ///
 /// - Paths come from git, because in a worktree `.git` is a file and HEAD, the

@@ -629,6 +629,23 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "No session selected".into(),
         Msg::SessionPickerHint =>
             "↑↓ move · Enter open · Ctrl+D×2 delete · Type to search · Esc cancel".into(),
+        Msg::DirectoryReviewRequired => "Restricted project. Approve this command or file change once, or use /trust to review the project.".into(),
+        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("[trust] Inactive project permissions · hooks {hooks} · skills with shell commands {skills} · allow rules {rules}. Deny rules still apply. Review with `atomcode trust`, then start a new session.").into(),
+        Msg::TrustRuns => "runs:".into(),
+        Msg::TrustPreauthorizes => "preauthorizes tools:".into(),
+        Msg::TrustAllows => "allows without asking:".into(),
+        Msg::TrustRemoved => "Authorization removed for".into(),
+        Msg::TrustNothing => "Nothing was authorized for".into(),
+        Msg::TrustNone => "No project hooks, skills or permission rules here ask to run commands.".into(),
+        Msg::TrustFiles => "Commands and permissions brought by".into(),
+        Msg::TrustAuthorized => "authorized".into(),
+        Msg::TrustNotAuthorized => "NOT authorized".into(),
+        Msg::TrustAll => "Everything here is already authorized.".into(),
+        Msg::TrustExplain => "These commands will run as you without further prompts and the allow rules will take effect. Authorization applies to the exact files above. Changes to scripts they call are not checked.".into(),
+        Msg::TrustNeedsTerminal => "not authorized: run this in a terminal, or pass --yes".into(),
+        Msg::TrustConfirm => "Authorize? [y/N]".into(),
+        Msg::TrustCancelled => "not authorized".into(),
+        Msg::TrustGranted => "Authorized. Start a new session for it to take effect.".into(),
         Msg::AnsiTerminalRequired =>
             "This terminal cannot display the TUI. Use an ANSI-capable terminal such as Windows Terminal, or run with -p for headless mode.".into(),
         Msg::ClassicScreenRetired =>
@@ -750,7 +767,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ErrorDataDirElsewhere { how } => format!("Or keep the data somewhere you can write: {how}").into(),
         Msg::WelcomeTipCompact => "compact the conversation to free context".into(),
         Msg::WelcomeTipEffort => "set how hard the model thinks".into(),
-        Msg::WelcomeTipAuto => "auto-approve every tool call".into(),
+        Msg::WelcomeTipAuto => "auto-approve eligible tool calls".into(),
         Msg::WelcomeTipOpenrouter => "use free OpenRouter models".into(),
         Msg::WelcomeTipReview => "review the current changes".into(),
         Msg::WelcomeTipBg => "run sessions in the background".into(),
@@ -1658,9 +1675,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         .into(),
         // ── --dangerously-skip-permissions / -y ──
         Msg::BypassWarningBanner =>
-            "\u{26a0} --dangerously-skip-permissions is active: all tool calls are auto-approved (no permission prompts)\n".into(),
+            "\u{26a0} --dangerously-skip-permissions is active. Tool calls are auto-approved unless explicit confirmation is required.\n".into(),
         Msg::BypassWarningHeadless =>
-            "[headless] --dangerously-skip-permissions: all tool calls are auto-approved".into(),
+            "[headless] --dangerously-skip-permissions is active. Calls requiring explicit confirmation will be denied.".into(),
 
         Msg::AdminWarningBanner =>
             "\x1b[33m\u{26a0} Warning: Running with Administrator privileges.\n   The model may have access to system files.\n   Consider running without elevation, inside a scoped working directory.\x1b[39m\n".into(),
@@ -1768,7 +1785,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliHelpVerbose => "Show tool calls, token usage, and turn summary on stderr".into(),
         Msg::CliHelpDev => "Disable auto-update for this launch".into(),
         Msg::CliHelpNoTelemetry => "Disable telemetry for this invocation".into(),
-        Msg::CliHelpDangerouslySkipPermissions => "Skip all permission prompts -- auto-approve every tool call".into(),
+        Msg::CliHelpDangerouslySkipPermissions => "Skip all permission prompts -- auto-approve eligible tool calls".into(),
         Msg::CliHelpForce => "Reinstall even when already on the latest version".into(),
         Msg::CliHelpPortDaemon => "Port to listen on (default: 13456)".into(),
         Msg::CliHelpClient => "Client identifier for telemetry".into(),

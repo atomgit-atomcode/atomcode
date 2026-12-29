@@ -13,6 +13,7 @@ use atomcode_capabilities::cc_hooks::{load_project_hooks, project_hooks_path};
 use atomcode_capabilities::project_trust;
 use atomcode_capabilities::skills::{SkillRegistry, SkillRoots, SkillTrust};
 use atomcode_capabilities::ProductDirs;
+use atomcode_i18n::product::{t, Msg};
 
 struct Item {
     file: PathBuf,
@@ -70,11 +71,12 @@ fn collect(
             let mut lines: Vec<String> = skill
                 .shell_snippets()
                 .into_iter()
-                .map(|command| format!("runs: {}", visible(command)))
+                .map(|command| format!("{} {}", t(Msg::TrustRuns), visible(command)))
                 .collect();
             if !skill.allowed_tools.is_empty() {
                 lines.push(format!(
-                    "preauthorizes tools: {}",
+                    "{} {}",
+                    t(Msg::TrustPreauthorizes),
                     visible(&skill.allowed_tools.join(", "))
                 ));
             }
@@ -95,7 +97,7 @@ fn collect(
             lines: found
                 .rules
                 .iter()
-                .map(|rule| format!("allows without asking: {}", visible(rule)))
+                .map(|rule| format!("{} {}", t(Msg::TrustAllows), visible(rule)))
                 .collect(),
             trusted: found.trusted,
         });
@@ -111,57 +113,52 @@ pub fn run(
     yes: bool,
     revoke: bool,
 ) -> Result<()> {
+    let path = visible(&project.display().to_string());
     if revoke {
-        if project_trust::revoke(dirs.user(), project)? {
-            println!("Authorization removed for {}", project.display());
+        let state = if project_trust::revoke(dirs.user(), project)? {
+            Msg::TrustRemoved
         } else {
-            println!("Nothing was authorized for {}", project.display());
-        }
+            Msg::TrustNothing
+        };
+        println!("{} {path}", t(state));
         return Ok(());
     }
     let items = collect(project, dirs, home, extra)?;
     if items.is_empty() {
-        println!("No project hooks, skills or permission rules here ask to run commands.");
+        println!("{}", t(Msg::TrustNone));
         return Ok(());
     }
-    println!(
-        "Commands and permissions brought by {}:\n",
-        project.display()
-    );
+    println!("{} {path}\n", t(Msg::TrustFiles));
     for item in &items {
-        let state = if item.trusted {
-            "authorized"
+        let state = t(if item.trusted {
+            Msg::TrustAuthorized
         } else {
-            "NOT authorized"
-        };
+            Msg::TrustNotAuthorized
+        });
         println!("{}  [{state}]", visible(&item.file.display().to_string()));
         for line in &item.lines {
             println!("    {line}");
         }
     }
     if items.iter().all(|item| item.trusted) {
-        println!("\nEverything here is already authorized.");
+        println!("\n{}", t(Msg::TrustAll));
         return Ok(());
     }
-    println!(
-        "\nAuthorizing lets these run as you, without asking, and puts the allow rules into \
-         effect. It covers the exact content \
-         of the files above, not the scripts they call."
-    );
+    println!("\n{}", t(Msg::TrustExplain));
     if !yes {
         if !std::io::stdin().is_terminal() {
-            bail!("not authorized: run this in a terminal, or pass --yes");
+            bail!("{}", t(Msg::TrustNeedsTerminal));
         }
-        print!("Authorize? [y/N] ");
+        print!("{} ", t(Msg::TrustConfirm));
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer)?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            bail!("not authorized");
+            bail!("{}", t(Msg::TrustCancelled));
         }
     }
     let files: Vec<_> = items.into_iter().map(|i| (i.file, i.hash)).collect();
     project_trust::grant(dirs.user(), project, &files)?;
-    println!("Authorized. Start a new session for it to take effect.");
+    println!("{}", t(Msg::TrustGranted));
     Ok(())
 }

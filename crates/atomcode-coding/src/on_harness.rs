@@ -2418,6 +2418,19 @@ fn compose_hosted(
         .when(host.front_end.is_some(), |layer| {
             layer.insert(Entry::named("front-end-feed"))
         });
+    // The terminal can ask on first open. A subsequent /cd or resume into
+    // an undecided project must not inherit the previous project's trust.
+    if host.front_end.is_some() {
+        hosted = hosted
+            .patch(
+                "tool-write-approval",
+                serde_json::json!({
+                    "working_dir": working_dir.to_string_lossy(),
+                    "restrict_undecided": true,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(datalog) = host.datalog.as_ref() {
         hosted = hosted
             .insert(

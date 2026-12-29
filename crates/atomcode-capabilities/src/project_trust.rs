@@ -14,6 +14,8 @@
 //! What this does not cover: the scripts an authorized file calls. Only the
 //! file that holds the command is hashed.
 
+pub mod directory;
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -178,6 +180,10 @@ pub fn revoke(user_dir: &Path, project: &Path) -> std::io::Result<bool> {
 }
 
 fn save(user_dir: &Path, store: &Store) -> std::io::Result<()> {
+    save_json(user_dir, store_path(user_dir), store)
+}
+
+fn save_json(user_dir: &Path, path: PathBuf, store: &impl Serialize) -> std::io::Result<()> {
     std::fs::create_dir_all(user_dir)?;
     let bytes = serde_json::to_vec_pretty(store)?;
     // A temp file in the same directory, then a rename: a reader sees the old
@@ -185,9 +191,7 @@ fn save(user_dir: &Path, store: &Store) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(user_dir)?;
     std::io::Write::write_all(&mut file, &bytes)?;
     file.as_file().sync_all()?;
-    file.persist(store_path(user_dir))
-        .map(|_| ())
-        .map_err(|error| error.error)
+    file.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
 #[cfg(test)]

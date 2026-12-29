@@ -30,6 +30,7 @@ mod skill_cmd;
 mod status_cmd;
 mod telemetry_cmd;
 mod trust_cmd;
+mod trust_picker;
 mod vision;
 use atomcode::uninstall;
 
@@ -1401,15 +1402,14 @@ fn main() {
 ///
 /// The command line is **parsed** here rather than read as text: only the
 /// parser knows which argument is a subcommand and which is an option's value
-/// (`--resume daemon` names a session, it is not the server). The parse is the
-/// same one the run path makes a moment later; it is cheap next to the
-/// process-table probe it lets us skip.
+/// (`--resume daemon` names a session, it is not the server). Share the
+/// successful parse with early dispatch and the normal run path.
 ///
 /// The match in [`workload_of`] is exhaustive on purpose: a new subcommand does
 /// not compile until someone says whether it runs an agent, so "a local command
 /// quietly became an agent" cannot happen by omission — that direction would
 /// hand an agent every core instead of its share.
-fn workload() -> atomcode::worker_threads::Workload {
+fn workload(parsed: Option<&Cli>) -> atomcode::worker_threads::Workload {
     // The detached upgrade-prep child (see `spawn_detached_upgrade_prep`) is
     // handed no arguments — it runs this same binary with only the marker
     // variable set — so its command line is the bare launch, which by itself
@@ -1417,12 +1417,12 @@ fn workload() -> atomcode::worker_threads::Workload {
     if std::env::var(INTERNAL_PREPARE_UPGRADE_ENV).is_ok() {
         return atomcode::worker_threads::Workload::Local;
     }
-    match Cli::try_parse() {
-        Ok(cli) => workload_of(cli.command.as_ref()),
+    match parsed {
+        Some(cli) => workload_of(cli.command.as_ref()),
         // `--help` and `--version` answer and exit. Any other parse failure is
         // reported by the run path a moment later, in the localised parser —
         // and it exits there without running an agent either.
-        Err(_) => atomcode::worker_threads::Workload::Local,
+        None => atomcode::worker_threads::Workload::Local,
     }
 }
 
@@ -1494,7 +1494,8 @@ fn real_main(process_start: std::time::Instant) {
     // here it would go to a dispatcher that is still a no-op, and at `debug`
     // it would not have been written down either.
     let planning = std::time::Instant::now();
-    let plan = atomcode::worker_threads::plan(workload());
+    let parsed = Cli::try_parse().ok();
+    let plan = atomcode::worker_threads::plan(workload(parsed.as_ref()));
     let planned_in = planning.elapsed();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1504,7 +1505,7 @@ fn real_main(process_start: std::time::Instant) {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start, plan, planned_in));
+    rt.block_on(async_main(process_start, plan, planned_in, parsed));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1643,6 +1644,7 @@ async fn async_main(
     process_start: std::time::Instant,
     worker_plan: atomcode::worker_threads::WorkerPlan,
     planned_in: std::time::Duration,
+    mut parsed: Option<Cli>,
 ) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
@@ -1651,7 +1653,7 @@ async fn async_main(
     // and pending upgrades. In particular, status and a failed permission probe
     // must not create a product tree. Parse the full CLI, not an argv substring
     // that could also be a prompt or an option value.
-    if let Ok(cli) = Cli::try_parse() {
+    if let Some(cli) = parsed.as_mut() {
         if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
             eprintln!("AtomCode error: --image applies to the main headless coding agent");
             std::process::exit(2);
@@ -1666,10 +1668,10 @@ async fn async_main(
             cli.lang.as_deref(),
             early_scan.language,
         ));
-        let local_result = match cli.command {
+        let local_result = match cli.command.take() {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
-            Some(Commands::Model(command)) => Some(model_cmd::handle(command, cli.config)),
+            Some(Commands::Model(command)) => Some(model_cmd::handle(command, cli.config.take())),
             Some(Commands::Usage {
                 session: Some(id),
                 json,
@@ -1681,16 +1683,21 @@ async fn async_main(
             Some(Commands::Usage {
                 session: None,
                 json,
-            }) => Some(status_cmd::run(cli.config, json).await),
+            }) => Some(status_cmd::run(cli.config.take(), json).await),
             Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
                 command,
                 &atomcode_coding::config::product_dirs_from_env(),
             )),
-            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config, true).await),
+            Some(Commands::Status { json: true }) => {
+                Some(status_cmd::run(cli.config.take(), true).await)
+            }
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
-            _ => None,
+            command => {
+                cli.command = command;
+                None
+            }
         };
         if let Some(result) = local_result {
             match result {
@@ -1810,7 +1817,7 @@ async fn async_main(
         eprintln!("\nPlease report this at: https://atomgit.com/atomgit_atomcode/atomcode/issues");
     }));
 
-    match run(process_start).await {
+    match run(process_start, parsed).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             restore_terminal_if_tui();
@@ -1926,7 +1933,7 @@ fn set_env_command(env: &str) -> String {
     }
 }
 
-async fn run(process_start: std::time::Instant) -> Result<i32> {
+async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i32> {
     // Closing the terminal ends the process with no exit code running, a server
     // included; what it had started must not outlive it.
     #[cfg(unix)]
@@ -1970,8 +1977,8 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         // Unreachable: e.exit() prints the localised help and exits.
     }
 
-    // No --help was passed. Parse normally to get the Cli struct.
-    let mut cli = Cli::parse();
+    // Reparse only to render a clap error or version with the locale settled.
+    let mut cli = parsed.unwrap_or_else(Cli::parse);
     fold_resume_headless(&mut cli)?;
     // Headless startup can fail before the runtime is built. Keep its output
     // free of terminal restore escapes on those paths too.
@@ -2946,6 +2953,15 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 "{}",
                 atomcode_config::i18n::t(atomcode_config::i18n::Msg::AnsiTerminalRequired)
             );
+        }
+        if !cli.no_tools
+            && !trust_picker::open(
+                &working_dir,
+                &runtime_cfg.dirs,
+                screen_theme(cli.theme.as_deref(), config.ui.theme).as_deref(),
+            )?
+        {
+            return Ok(0);
         }
     }
     let tui_front_end = (!is_headless).then(atomcode_coding::front_end::FrontEnd::new);
@@ -4392,14 +4408,17 @@ pub(crate) async fn run_native_headless_detailed(
                     continue;
                 }
                 let response = if request.kind == APPROVAL_KIND {
+                    let explicit = request.payload["requires_explicit_approval"] == true;
                     serde_json::from_value::<ApprovalRequest>(request.payload)
                         .ok()
                         .map(|approval| {
-                            if headless_auto_approve(
-                                strict_unattended,
-                                skip_permissions,
-                                &approval.tool,
-                            ) {
+                            if !explicit
+                                && headless_auto_approve(
+                                    strict_unattended,
+                                    skip_permissions,
+                                    &approval.tool,
+                                )
+                            {
                                 eprintln!("[headless] auto-approved {}", approval.tool);
                                 ApprovalResponse::allow()
                             } else {

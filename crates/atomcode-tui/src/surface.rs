@@ -213,6 +213,15 @@ pub trait Surface: Send + Sync {
         crate::caps::Caps::default()
     }
 
+    /// If the first frame used a provisional palette, check once after the
+    /// original query deadline. The input stream owns all subsequent reads.
+    fn probe_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+    fn finish_probe(&self) -> bool {
+        false
+    }
+
     /// Take the pointer, or hand it back to the terminal.
     ///
     /// Runtime rather than launch-time on purpose. Reporting the pointer buys a
@@ -959,7 +968,9 @@ pub struct Terminal {
     wanted: std::sync::atomic::AtomicBool,
     /// Whether the thing that follows the pointer asked for free motion.
     hover: std::sync::atomic::AtomicBool,
-    caps: crate::caps::Caps,
+    caps: Mutex<crate::caps::Caps>,
+    #[cfg(unix)]
+    pending_probe: Mutex<Option<crossterm::event::PendingCapabilities>>,
     painted: LastPainted,
     startup: Mutex<Option<(std::time::Instant, std::time::Instant)>>,
     link_hover: Mutex<link_pointer::LinkHover>,
@@ -999,7 +1010,7 @@ impl Terminal {
     /// and clipped, which is where the per-frame cost was.
     fn patch(&self, frame: &Frame) -> String {
         let mut last = self.painted.0.lock().expect("last frame poisoned");
-        let next = ansi::Lines::of(frame, self.caps, last.as_ref());
+        let next = ansi::Lines::of(frame, self.caps(), last.as_ref());
         let out = next.patch_from(last.as_ref());
         *last = Some(next);
         out
@@ -1358,6 +1369,13 @@ fn starting_pointer(asked: bool, reported: bool) -> (ansi::Pointer, bool) {
     (pointer, mouse)
 }
 
+pub(crate) enum ProbeMode {
+    /// A synchronous caller may read capabilities only once, before drawing.
+    Complete,
+    /// The event loop can repaint, or the caller explicitly reports a snapshot.
+    Provisional,
+}
+
 impl Terminal {
     /// Take the screen. `theme` forces a palette; `None` means ask the terminal
     /// what colour it is and follow the answer. `overrides` is what this build
@@ -1366,6 +1384,15 @@ impl Terminal {
         theme: Option<Theme>,
         mouse: bool,
         overrides: crate::caps::Overrides,
+    ) -> std::io::Result<Self> {
+        Self::enter_with_probe(theme, mouse, overrides, ProbeMode::Complete)
+    }
+
+    pub(crate) fn enter_with_probe(
+        theme: Option<Theme>,
+        mouse: bool,
+        overrides: crate::caps::Overrides,
+        mode: ProbeMode,
     ) -> std::io::Result<Self> {
         // The Windows event reader consumes console records, not PTY bytes.
         // Reject a split transport before enabling mouse reports or touching
@@ -1434,10 +1461,11 @@ impl Terminal {
         // for a terminal that will not answer (some tmux and ssh setups) — and
         // it costs contrast rather than correctness, because the resolver still
         // measures against whatever background the assumption implies.
-        caps.palette = match theme {
-            Some(theme) => Palette::assumed(theme),
-            None => measure_palette(&mut caps),
+        let (palette, _pending) = match theme {
+            Some(theme) => (Palette::assumed(theme), None),
+            None => measure_palette(&mut caps, mode),
         };
+        caps.palette = palette;
         let stderr = take_stderr();
         #[cfg(unix)]
         if let Some(held) = &stderr {
@@ -1452,7 +1480,9 @@ impl Terminal {
             grab: std::sync::atomic::AtomicBool::new(mouse),
             wanted: std::sync::atomic::AtomicBool::new(wanted),
             hover: std::sync::atomic::AtomicBool::new(false),
-            caps,
+            caps: Mutex::new(caps),
+            #[cfg(unix)]
+            pending_probe: Mutex::new(_pending),
             painted: LastPainted::default(),
             startup: Mutex::new(None),
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
@@ -2540,23 +2570,15 @@ pub fn probe_report(theme: Option<Theme>) -> String {
     use std::fmt::Write as _;
 
     let mut caps = crate::caps::Caps::detect();
-    let palette = match theme {
-        Some(theme) => Palette::assumed(theme),
+    let (palette, pending) = match theme {
+        Some(theme) => (Palette::assumed(theme), None),
         None => {
             // Only Unix sends queries and needs raw input. Windows reads the
             // console palette directly: raw-mode APIs can touch a hidden
             // console even when the visible terminal is connected by pipes.
             #[cfg(unix)]
             enable_vt_output();
-            #[cfg(unix)]
-            let raw = !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
-                && crossterm::terminal::enable_raw_mode().is_ok();
-            let palette = measure_palette(&mut caps);
-            #[cfg(unix)]
-            if raw {
-                let _ = crossterm::terminal::disable_raw_mode();
-            }
-            palette
+            measure_palette(&mut caps, ProbeMode::Provisional)
         }
     };
     caps.palette = palette;
@@ -2578,6 +2600,12 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         "  colours: {:?}   unicode: {}   graphics: {:?}",
         caps.colors, caps.unicode, caps.graphics
     );
+    if pending.is_some() {
+        let _ = writeln!(
+            out,
+            "  Initial results only. Replies may still arrive. The interactive screen keeps listening for up to 200 ms from the query."
+        );
+    }
     #[cfg(windows)]
     {
         for line in win_console::diagnostics() {
@@ -2607,7 +2635,7 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         } else if theme.is_some() {
             "set by ATOMCODE_THEME, --theme or [ui] theme — the terminal was not asked"
         } else {
-            "assumed — the terminal did not answer"
+            "assumed — the terminal did not answer before this report"
         },
         palette.theme()
     );
@@ -2619,7 +2647,8 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         "  foreground: {}",
         match palette.foreground() {
             Some(fg) => format!("{} (answered by the terminal)", hex(fg)),
-            None => "assumed — the terminal did not answer".to_string(),
+            None if theme.is_some() => "assumed — the terminal was not asked".to_string(),
+            None => "assumed — the terminal did not answer before this report".to_string(),
         }
     );
     let _ = writeln!(
@@ -2669,10 +2698,24 @@ fn probes_colours(term_program: Option<&str>) -> bool {
 /// then a dark assumption. A missing slot falls back to xterm's value for it.
 /// None of that is a failure mode: the resolver checks whatever it is given, so
 /// a wrong assumption costs contrast, not correctness.
-fn measure_palette(caps: &mut crate::caps::Caps) -> Palette {
-    let (bg, fg, slots) = query_terminal(caps);
-    palette_from_colours(bg, fg, slots, colorfgbg_theme)
+fn measure_palette(
+    caps: &mut crate::caps::Caps,
+    _mode: ProbeMode,
+) -> (Palette, Option<PendingProbe>) {
+    #[cfg(unix)]
+    let ((bg, fg, slots), pending) = query_terminal(caps, _mode);
+    #[cfg(not(unix))]
+    let ((bg, fg, slots), pending) = (query_terminal(caps), None);
+    (
+        palette_from_colours(bg, fg, slots, colorfgbg_theme),
+        pending,
+    )
 }
+
+#[cfg(unix)]
+type PendingProbe = crossterm::event::PendingCapabilities;
+#[cfg(not(unix))]
+type PendingProbe = ();
 
 fn palette_from_colours(
     bg: Option<Rgb>,
@@ -2723,18 +2766,48 @@ fn theme_from_colorfgbg(raw: &str) -> Option<Theme> {
 /// Replies are parsed by that reader, including those arriving after timeout;
 /// this layer never reads OSC bytes directly or relies on DA1 reply ordering.
 #[cfg(unix)]
-fn query_terminal(caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(
+    caps: &mut crate::caps::Caps,
+    mode: ProbeMode,
+) -> (
+    (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>),
+    Option<PendingProbe>,
+) {
+    use std::time::Duration;
     if !probes_colours(std::env::var("TERM_PROGRAM").ok().as_deref()) {
-        return (None, None, Vec::new());
+        return Default::default();
     }
+    // The live screen already owns raw mode. A standalone measurement
+    // borrows it only when actually querying, and restores it on every exit.
+    struct RestoreRaw;
+    impl Drop for RestoreRaw {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    let _restore = (!crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
+        && crossterm::terminal::enable_raw_mode().is_ok())
+    .then(|| RestoreRaw);
     let probe = caps.graphics == crate::caps::Graphics::None && crate::caps::probe_kitty_graphics();
-    let (colors, kitty) =
-        crossterm::event::query_terminal_capabilities(std::time::Duration::from_millis(200), probe)
+    let total = Duration::from_millis(200);
+    let env = crate::caps::terminal_env();
+    let initial = if matches!(mode, ProbeMode::Complete)
+        || env.multiplexed
+        || env.term.starts_with("screen")
+        || env.term.starts_with("tmux")
+        || crate::caps::remote_session()
+    {
+        total
+    } else {
+        Duration::from_millis(65)
+    };
+    let (colors, kitty, pending) =
+        crossterm::event::query_terminal_capabilities_with_idle_timeout(total, initial, probe)
             .unwrap_or_default();
     if probe && kitty {
         caps.graphics = crate::caps::Graphics::Kitty;
     }
-    terminal_colours(colors)
+    (terminal_colours(colors), pending)
 }
 
 /// Map parsed OSC kinds to palette inputs; unanswered colours stay absent.
@@ -2921,7 +2994,41 @@ impl Surface for Terminal {
         changed
     }
     fn caps(&self) -> crate::caps::Caps {
-        self.caps
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(unix)]
+    fn probe_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_probe
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(PendingProbe::deadline)
+    }
+    #[cfg(unix)]
+    fn finish_probe(&self) -> bool {
+        let Some(pending) = self
+            .pending_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let (colors, kitty) = pending.finish();
+        if colors.is_empty() && !kitty {
+            return false;
+        }
+        let mut caps = self.caps();
+        if kitty {
+            caps.graphics = crate::caps::Graphics::Kitty;
+        }
+        if !colors.is_empty() {
+            let (bg, fg, slots) = terminal_colours(colors);
+            caps.palette = palette_from_colours(bg, fg, slots, colorfgbg_theme);
+        }
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
+        self.painted.forget();
+        true
     }
     fn set_mouse(&self, on: bool) {
         use std::sync::atomic::Ordering;
@@ -3023,7 +3130,7 @@ impl Surface for Terminal {
         self.link_hover.lock().expect("link hover poisoned").clear();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
-        let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         let _ = out.write_all(ansi::transcript_out().as_bytes());
         let _ = out.flush();
         console_wrap(true);
@@ -3087,7 +3194,7 @@ impl Surface for Terminal {
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
         let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
         let _ = out.write_all(crate::program_status::CLEAR.as_bytes());
-        let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         let _ = out.write_all(ansi::leave().as_bytes());
         let _ = out.flush();
         let _ = crossterm::terminal::disable_raw_mode();
@@ -3243,7 +3350,7 @@ impl Surface for Terminal {
     }
     fn restore(&self) {
         if let Some(mut out) = screen_output().filter(|_| !self.showing_transcript()) {
-            let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+            let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         }
         self.painted.forget();
         // The same path a panic takes, so an ordinary exit and a crash cannot
@@ -3775,7 +3882,9 @@ mod tests {
             grab: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicBool::new(false),
             hover: std::sync::atomic::AtomicBool::new(false),
-            caps: crate::caps::Caps::default(),
+            caps: Mutex::new(crate::caps::Caps::default()),
+            #[cfg(unix)]
+            pending_probe: Mutex::new(None),
             painted: LastPainted::default(),
             startup: Mutex::new(None),
             link_hover: Mutex::new(link_pointer::LinkHover::default()),

@@ -7,6 +7,74 @@ use crate::event::source::windows::WindowsEventSource;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{filter::Filter, source::EventSource, timeout::PollTimeout, InternalEvent};
+#[cfg(unix)]
+use std::{sync::Arc, time::Instant};
+
+#[cfg(unix)]
+type ColorReply = (u8, Option<u8>, (u8, u8, u8));
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub(crate) struct Replies {
+    colors: Vec<ColorReply>,
+    kitty: Option<bool>,
+    probe_kitty: bool,
+}
+
+#[cfg(unix)]
+impl Replies {
+    fn complete(&self) -> bool {
+        self.colors.len() == 18 && (!self.probe_kitty || self.kitty.is_some())
+    }
+
+    pub(crate) fn record(&mut self, event: &InternalEvent) {
+        if self.complete() {
+            return;
+        }
+        match *event {
+            InternalEvent::KittyGraphics(supported) if self.probe_kitty => {
+                self.kitty = Some(supported)
+            }
+            InternalEvent::TerminalColor(kind, slot, rgb) => {
+                let entry = (kind, slot, rgb);
+                if let Some(value) = self
+                    .colors
+                    .iter_mut()
+                    .find(|(k, s, _)| *k == kind && *s == slot)
+                {
+                    *value = entry;
+                } else {
+                    self.colors.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Replies collected by the existing event parser after an initial silence.
+#[cfg(unix)]
+pub struct PendingCapabilities {
+    deadline: Instant,
+    replies: Arc<parking_lot::Mutex<Replies>>,
+}
+
+#[cfg(unix)]
+impl PendingCapabilities {
+    /// Absolute end of the original query budget.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Take the replies received so far without reading or waiting on the tty.
+    pub fn finish(self) -> (Vec<ColorReply>, bool) {
+        let mut replies = self.replies.lock();
+        (
+            std::mem::take(&mut replies.colors),
+            replies.kitty.unwrap_or(false),
+        )
+    }
+}
 
 /// Can be used to read `InternalEvent`s.
 pub(crate) struct InternalEventReader {
@@ -37,9 +105,10 @@ impl InternalEventReader {
     pub(crate) fn query_colors(
         &mut self,
         timeout: Duration,
+        initial: Duration,
         probe_kitty: bool,
         send: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<(Vec<(u8, Option<u8>, (u8, u8, u8))>, bool)> {
+    ) -> io::Result<(Vec<ColorReply>, bool, Option<PendingCapabilities>)> {
         struct Colors;
         impl Filter for Colors {
             fn eval(&self, event: &InternalEvent) -> bool {
@@ -49,39 +118,47 @@ impl InternalEventReader {
                 )
             }
         }
-        if self.source.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "terminal input unavailable",
-            ));
+        let source = self.source.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "terminal input unavailable")
+        })?;
+        if let Some(parser) = source.parser() {
+            parser.late = None;
         }
-        let deadline = std::time::Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let mut until = start + initial.min(timeout);
         send()?;
-        let mut colors = Vec::new();
-        let mut kitty = None;
+        let mut replies = Replies {
+            probe_kitty,
+            ..Replies::default()
+        };
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || !self.poll(Some(left), &Colors)? {
-                break;
-            }
-            match self.read(&Colors)? {
-                InternalEvent::KittyGraphics(supported) if probe_kitty => kitty = Some(supported),
-                InternalEvent::TerminalColor(kind, slot, rgb) => {
-                    if let Some(value) =
-                        colors.iter_mut().find(|(k, s, _)| *k == kind && *s == slot)
-                    {
-                        *value = (kind, slot, rgb);
-                    } else {
-                        colors.push((kind, slot, rgb));
+                if until < deadline && Instant::now() < deadline {
+                    if let Some(parser) = self.source.as_mut().and_then(|s| s.parser()) {
+                        if parser.reply_started() {
+                            until = deadline;
+                            continue;
+                        }
+                        let replies = Arc::new(parking_lot::Mutex::new(replies));
+                        parser.late = Some((deadline, Arc::downgrade(&replies)));
+                        return Ok((
+                            Vec::new(),
+                            false,
+                            Some(PendingCapabilities { deadline, replies }),
+                        ));
                     }
                 }
-                _ => {}
+                break;
             }
-            if colors.len() == 18 && (!probe_kitty || kitty.is_some()) {
+            replies.record(&self.read(&Colors)?);
+            until = deadline;
+            if replies.complete() {
                 break;
             }
         }
-        Ok((colors, kitty.unwrap_or(false)))
+        Ok((replies.colors, replies.kitty.unwrap_or(false), None))
     }
 
     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
@@ -466,7 +543,9 @@ mod tests {
             skipped_events: Vec::new(),
         };
         let colors = reader
-            .query_colors(Duration::from_secs(1), true, || Ok(()))
+            .query_colors(Duration::from_secs(1), Duration::from_secs(1), true, || {
+                Ok(())
+            })
             .unwrap();
         assert!(colors.1);
         assert_eq!(colors.0.len(), 18);
@@ -486,38 +565,152 @@ mod tests {
             skipped_events: Vec::new(),
         };
         assert!(reader
-            .query_colors(Duration::ZERO, false, || panic!("must not send"))
+            .query_colors(Duration::ZERO, Duration::ZERO, false, || panic!(
+                "must not send"
+            ))
             .is_err());
+    }
+
+    #[cfg(unix)]
+    fn unix_reader() -> (InternalEventReader, std::os::unix::net::UnixStream) {
+        use crate::event::source::unix::UnixInternalEventSource;
+        use crate::terminal::sys::file_descriptor::FileDesc;
+        let (input, terminal) = std::os::unix::net::UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        #[cfg(not(feature = "libc"))]
+        let fd = FileDesc::Owned(input.into());
+        #[cfg(feature = "libc")]
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            FileDesc::new(input.into_raw_fd(), true)
+        };
+        let reader = InternalEventReader {
+            events: VecDeque::new(),
+            source: Some(Box::new(
+                UnixInternalEventSource::from_file_descriptor(fd).unwrap(),
+            )),
+            skipped_events: Vec::new(),
+        };
+        (reader, terminal)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_probe_collects_replies_during_normal_key_reads() {
+        use crate::event::{filter::EventFilter, KeyCode};
+        use std::io::Write;
+        let (mut reader, mut terminal) = unix_reader();
+        let (_, _, pending) = reader
+            .query_colors(
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                true,
+                || terminal.write_all(b"a"),
+            )
+            .unwrap();
+        let pending = pending.expect("ordinary keys do not extend the probe");
+        terminal
+            .write_all(b"\x1b]11;#000000\x07\x1b]11;#ffffff\x07\x1b_Gi=53101;OK\x1b\\b")
+            .unwrap();
+        for c in ['a', 'b'] {
+            assert!(reader
+                .poll(Some(Duration::from_secs(1)), &EventFilter)
+                .unwrap());
+            assert_eq!(
+                reader.read(&EventFilter).unwrap(),
+                InternalEvent::Event(Event::Key(KeyCode::Char(c).into()))
+            );
+        }
+        assert_eq!(pending.finish(), (vec![(11, None, (255, 255, 255))], true));
+        assert!(!reader.poll(Some(Duration::ZERO), &EventFilter).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_probe_consumes_replies_without_changing_capabilities() {
+        use crate::event::{filter::EventFilter, KeyCode};
+        use std::io::Write;
+        let (mut reader, mut terminal) = unix_reader();
+        let pending = reader
+            .query_colors(Duration::from_secs(2), Duration::ZERO, true, || Ok(()))
+            .unwrap()
+            .2
+            .unwrap();
+        // Expire the collector before the UI has taken its snapshot.
+        let parser = reader.source.as_mut().unwrap().parser().unwrap();
+        parser.late.as_mut().unwrap().0 = std::time::Instant::now();
+        terminal
+            .write_all(b"\x1b]11;#ffffff\x07\x1b_Gi=53101;OK\x1b\\x")
+            .unwrap();
+        assert!(reader
+            .poll(Some(Duration::from_secs(1)), &EventFilter)
+            .unwrap());
+        assert_eq!(
+            reader.read(&EventFilter).unwrap(),
+            InternalEvent::Event(Event::Key(KeyCode::Char('x').into()))
+        );
+        assert_eq!(pending.finish(), (Vec::new(), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_query_detaches_the_previous_collector() {
+        let (mut reader, _terminal) = unix_reader();
+        let pending = reader
+            .query_colors(Duration::from_secs(2), Duration::ZERO, true, || Ok(()))
+            .unwrap()
+            .2
+            .unwrap();
+        let result = reader.query_colors(Duration::from_secs(2), Duration::ZERO, true, || {
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        assert!(reader
+            .source
+            .as_mut()
+            .unwrap()
+            .parser()
+            .unwrap()
+            .late
+            .is_none());
+        assert_eq!(pending.finish(), (Vec::new(), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_string_keeps_the_full_probe_budget() {
+        use std::io::Write;
+        for prefix in [b"\x1b]11;rgb:".as_slice(), b"\x1b_Gi=53101;".as_slice()] {
+            let (mut reader, mut terminal) = unix_reader();
+            let (_, _, pending) = reader
+                .query_colors(
+                    Duration::from_millis(60),
+                    Duration::from_millis(15),
+                    true,
+                    || terminal.write_all(prefix),
+                )
+                .unwrap();
+            assert!(pending.is_none());
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn real_source_keeps_partial_and_late_colors_out_of_input() {
-        use crate::event::{filter::EventFilter, source::unix::UnixInternalEventSource, KeyCode};
-        use crate::terminal::sys::file_descriptor::FileDesc;
-        use std::{io::Write, os::unix::net::UnixStream};
+        use crate::event::{filter::EventFilter, KeyCode};
+        use std::io::Write;
         for prefix in [b"".as_slice(), b"\x1b]4;15;rgb:".as_slice()] {
-            let (input, mut terminal) = UnixStream::pair().unwrap();
-            input.set_nonblocking(true).unwrap();
-            #[cfg(not(feature = "libc"))]
-            let fd = FileDesc::Owned(input.into());
-            #[cfg(feature = "libc")]
-            let fd = {
-                use std::os::fd::IntoRawFd;
-                FileDesc::new(input.into_raw_fd(), true)
-            };
-            let mut reader = InternalEventReader {
-                events: VecDeque::new(),
-                source: Some(Box::new(
-                    UnixInternalEventSource::from_file_descriptor(fd).unwrap(),
-                )),
-                skipped_events: Vec::new(),
-            };
+            let (mut reader, mut terminal) = unix_reader();
             let colors = reader
-                .query_colors(Duration::from_millis(40), true, || {
-                    terminal.write_all(b"a")?;
-                    terminal.write_all(prefix)
-                })
+                .query_colors(
+                    Duration::from_millis(40),
+                    Duration::from_millis(40),
+                    true,
+                    || {
+                        terminal.write_all(b"a")?;
+                        terminal.write_all(prefix)
+                    },
+                )
                 .unwrap();
             assert!(colors.0.is_empty() && !colors.1);
             // Query has actually timed out; the next write is a late response,
