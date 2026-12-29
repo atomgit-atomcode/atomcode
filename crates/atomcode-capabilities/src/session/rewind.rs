@@ -24,23 +24,42 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const TURN_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const REAP_INTERVAL: Duration = Duration::from_millis(2);
 
 /// A single budget shared by lock acquisition and all Git commands in a capture.
+///
+/// It is used up when the runtime closes, too: closing waits for the thread the
+/// capture runs on, and nobody is left to use the result.
 pub(super) struct CaptureBudget<'a> {
     cancel: &'a CancellationToken,
+    closing: CancellationToken,
     deadline: Instant,
 }
 
 impl<'a> CaptureBudget<'a> {
     pub(super) fn new(cancel: &'a CancellationToken, timeout: Duration) -> Self {
+        let closing = CancellationToken::new();
+        // A runtime drops its tasks before it stops the timers and the I/O that
+        // Git is awaited with, so this is said while a wait can still end by it.
+        let ended = closing.clone();
+        let on_close = closing.clone().drop_guard();
+        tokio::spawn(async move {
+            let _on_close = on_close;
+            ended.cancelled().await;
+        });
         Self {
             cancel,
+            closing,
             deadline: Instant::now() + timeout,
         }
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.closing.is_cancelled()
+    }
+
     fn check(&self) -> Result<(), WorkspaceCheckpointError> {
-        if self.cancel.is_cancelled() {
+        if self.is_cancelled() {
             Err(WorkspaceCheckpointError::CaptureCancelled)
         } else if Instant::now() >= self.deadline {
             Err(WorkspaceCheckpointError::CaptureTimedOut)
@@ -55,6 +74,13 @@ impl<'a> CaptureBudget<'a> {
             LOCK_RETRY_INTERVAL.min(self.deadline.saturating_duration_since(Instant::now())),
         );
         Ok(())
+    }
+}
+
+impl Drop for CaptureBudget<'_> {
+    fn drop(&mut self) {
+        // Ends the task that waits for the runtime to close.
+        self.closing.cancel();
     }
 }
 
@@ -2398,6 +2424,7 @@ impl WorkspaceCheckpoint {
                     Ok(Output { status, stdout: out, stderr: err })
                 } => status.map_err(io),
                 _ = limit.cancel.cancelled() => Err(WorkspaceCheckpointError::CaptureCancelled),
+                _ = limit.closing.cancelled() => Err(WorkspaceCheckpointError::CaptureCancelled),
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(limit.deadline)) =>
                     Err(WorkspaceCheckpointError::CaptureTimedOut),
             };
@@ -2411,10 +2438,18 @@ impl WorkspaceCheckpoint {
                 });
                 #[cfg(not(any(unix, windows)))]
                 let terminated_tree = false;
-                if terminated_tree {
-                    child.wait().await.map_err(io)?;
-                } else {
-                    child.kill().await.map_err(io)?;
+                if !terminated_tree {
+                    child.start_kill().map_err(io)?;
+                }
+                // Ask until it is gone; do not await it. Where the runtime learns
+                // of an exit from SIGCHLD (macOS), a runtime that is closing no
+                // longer says so, and closing waits for this very thread.
+                while child.try_wait().map_err(io)?.is_none() {
+                    std::thread::sleep(REAP_INTERVAL);
+                }
+                // A closing runtime also fails the pipes. That is the same end.
+                if limit.is_cancelled() {
+                    return Err(WorkspaceCheckpointError::CaptureCancelled);
                 }
             }
             status
@@ -2697,6 +2732,60 @@ mod tests {
             checkpoint.capture().unwrap().is_some(),
             "a later capture still works"
         );
+    }
+
+    /// The program closes while Git is still reading the files. Closing waits for
+    /// the capture, so the capture must not wait for anything the runtime does.
+    #[test]
+    fn closing_the_runtime_ends_a_capture_that_is_running() {
+        let (worktree, _store, checkpoint) = fixture();
+        let checkpoint = std::sync::Arc::new(checkpoint);
+        let ready = worktree.path().join("slow-filter-started");
+        fs::write(
+            worktree.path().join(".gitattributes"),
+            "tracked.txt filter=slow\n",
+        )
+        .unwrap();
+        fs::write(worktree.path().join("tracked.txt"), "changed content\n").unwrap();
+        checkpoint
+            .run([
+                "config",
+                "filter.slow.clean",
+                "echo >slow-filter-started; exec sleep 60",
+            ])
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ended, outcome) = std::sync::mpsc::channel();
+        runtime.spawn_blocking({
+            let checkpoint = checkpoint.clone();
+            move || {
+                let cancel = CancellationToken::new();
+                let budget = CaptureBudget::new(&cancel, TURN_CAPTURE_TIMEOUT);
+                let _ = ended.send(checkpoint.capture_pin().capture_with_budget(Some(&budget)));
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "Git never started the slow filter");
+            std::thread::sleep(LOCK_RETRY_INTERVAL);
+        }
+        let (closed, close) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = closed.send(());
+        });
+        close
+            .recv_timeout(Duration::from_secs(10))
+            .expect("closing the runtime waited for the capture");
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            Err(WorkspaceCheckpointError::CaptureCancelled)
+        ));
+        assert!(!checkpoint.git_dir.join("index.lock").exists());
     }
 
     #[test]
