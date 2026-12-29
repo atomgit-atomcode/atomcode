@@ -98,5 +98,11 @@
   "Global version {0} differs from bundled version {1}.": "全局版本 {0} 与内置版本 {1} 不一致。",
   "Global AtomCode was not found.": "未找到全局 AtomCode。",
   "Could not connect to the global daemon.": "无法连接全局服务。",
-  "Could not verify that the global version matches.": "无法确认全局版本与内置版本一致。"
+  "Could not verify that the global version matches.": "无法确认全局版本与内置版本一致。",
+  "The message is too large to send. Compress the images, attach fewer files or shorten the message, then try again.": "消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。",
+  "Request timed out": "请求超时",
+  "Daemon not running": "后台服务未运行",
+  "Login timed out; start a new login.": "登录超时，请重新登录。",
+  "Unable to load session: {message}": "无法加载会话：{message}",
+  "Unable to confirm the turn stopped: {message}": "无法确认本轮已停止：{message}"
 }

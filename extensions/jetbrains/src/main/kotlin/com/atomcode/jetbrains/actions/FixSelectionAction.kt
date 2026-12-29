@@ -1,5 +1,7 @@
 package com.atomcode.jetbrains.actions
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
+
 class FixSelectionAction : EditorSelectionCommandAction(
-    "请修复这段代码中的错误或问题。",
+    AtomCodeBundle.message("prompt.fix"),
 )

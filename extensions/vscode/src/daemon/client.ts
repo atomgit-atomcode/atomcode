@@ -55,8 +55,9 @@ const REST_TIMEOUT = 30000;
 // to reach the editor, but keep a backstop for an unresponsive daemon.
 const CUE_TRANSPORT_TIMEOUT = 125000;
 
-const REQUEST_BODY_TOO_LARGE_MESSAGE =
-  '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。';
+/** Said in English here; the chat provider shows it in the editor's language. */
+export const REQUEST_BODY_TOO_LARGE_MESSAGE =
+  'The message is too large to send. Compress the images, attach fewer files or shorten the message, then try again.';
 
 export function formatDaemonHttpError(statusCode: number | undefined, raw: string): string {
   let message = raw;

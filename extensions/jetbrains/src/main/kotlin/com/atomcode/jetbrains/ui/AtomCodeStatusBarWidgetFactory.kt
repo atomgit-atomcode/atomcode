@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.ConnectionState
 import com.atomcode.jetbrains.services.AtomCodeProjectService
 import com.intellij.openapi.project.Project
@@ -69,15 +70,15 @@ private class AtomCodeStatusBarWidget(private val project: Project) : StatusBarW
 
     override fun getTooltipText(): String =
         when (val state = service.connectionState) {
-            is ConnectionState.Ready -> "AtomCode: Connected (${state.daemonVersion}). Click to open chat."
-            ConnectionState.Idle -> "AtomCode: Not connected. Click to open chat."
-            ConnectionState.CheckingDaemon -> "AtomCode: Checking daemon..."
-            ConnectionState.StartingDaemon -> "AtomCode: Starting daemon..."
+            is ConnectionState.Ready -> AtomCodeBundle.message("statusBar.ready", state.daemonVersion.toString())
+            ConnectionState.Idle -> AtomCodeBundle.message("statusBar.idle")
+            ConnectionState.CheckingDaemon -> AtomCodeBundle.message("statusBar.checking")
+            ConnectionState.StartingDaemon -> AtomCodeBundle.message("statusBar.starting")
             ConnectionState.Connecting -> "AtomCode: Connecting..."
-            ConnectionState.SyncingProject -> "AtomCode: Syncing project..."
-            ConnectionState.CheckingProvider -> "AtomCode: Checking provider..."
-            is ConnectionState.SetupRequired -> "AtomCode: Setup required - ${state.reason}"
-            is ConnectionState.ProviderMissing -> "AtomCode: Provider missing"
+            ConnectionState.SyncingProject -> AtomCodeBundle.message("statusBar.syncing")
+            ConnectionState.CheckingProvider -> AtomCodeBundle.message("statusBar.provider")
+            is ConnectionState.SetupRequired -> AtomCodeBundle.message("statusBar.setup", state.reason)
+            is ConnectionState.ProviderMissing -> AtomCodeBundle.message("statusBar.providerMissing")
             is ConnectionState.Error -> "AtomCode: ${state.message}"
         }
 

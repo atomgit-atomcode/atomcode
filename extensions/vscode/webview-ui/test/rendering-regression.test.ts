@@ -570,25 +570,25 @@ function testHistoryMissingImagePlaceholderIsPreserved() {
 }
 
 function testHistoryRawVisionPreprocessTextDisplaysOriginalUserInput() {
-  const state = chatReducer({
-    ...initialState,
-    messages: [],
-    queuedMessages: [],
-  }, {
-    type: 'LOAD_SESSION_MESSAGES',
-    messages: [{
-      role: 'user',
-      content: [
-        '识别图片内容',
-        '',
-        '[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]',
-        '这是一张应用程序图标。',
-      ].join('\n'),
-    }],
-  });
+  // A session keeps the marker in the language that wrote it.
+  for (const marker of [
+    '[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]\n这是一张应用程序图标。',
+    '[图片识别失败]',
+    '[what is in the picture, read by AtomGit-Qwen-Qwen3-VL-8B-Instruct]\nAn application icon.',
+    '[the picture could not be read]',
+  ]) {
+    const state = chatReducer({
+      ...initialState,
+      messages: [],
+      queuedMessages: [],
+    }, {
+      type: 'LOAD_SESSION_MESSAGES',
+      messages: [{ role: 'user', content: `识别图片内容\n\n${marker}` }],
+    });
 
-  assert.equal(state.messages[0].text, '识别图片内容');
-  assert.equal(state.messages[0].images?.[0]?.missing, true);
+    assert.equal(state.messages[0].text, '识别图片内容', marker);
+    assert.equal(state.messages[0].images?.[0]?.missing, true, marker);
+  }
 }
 
 function testHistorySyntheticUserMessagesAreHidden() {

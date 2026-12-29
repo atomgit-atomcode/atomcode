@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.MessageInfo
 import com.atomcode.jetbrains.ui.input.slashCommandPrefix
 import kotlin.test.Test
@@ -9,7 +10,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ChatPanelHelpersTest {
-    private val reviewTemplate = "请审查这段代码，重点关注潜在问题、改进建议和最佳实践。"
+    private val reviewTemplate = AtomCodeBundle.message("prompt.review")
 
 
     @Test

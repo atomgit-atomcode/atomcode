@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui.input
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.ApprovalMode
 import com.atomcode.jetbrains.daemon.ModelInfo
 import com.atomcode.jetbrains.ui.ChatContextItem
@@ -107,12 +108,12 @@ class InputPanel(
         font = font.deriveFont(font.size2D)
     }
 
-    private val sendButton = makeToolButton("↑ 发送") { fireSend() }.apply {
+    private val sendButton = makeToolButton(AtomCodeBundle.message("input.send")) { fireSend() }.apply {
         font = font.deriveFont(java.awt.Font.BOLD, font.size2D - 1f)
         preferredSize = Dimension(preferredSize.width.coerceAtLeast(92), 30)
     }
 
-    private val stopButton = JButton("⏹ 停止").apply {
+    private val stopButton = JButton(AtomCodeBundle.message("input.stop")).apply {
         font = font.deriveFont(java.awt.Font.BOLD, font.size2D - 1f)
         preferredSize = Dimension(92, 30)
         cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
@@ -145,7 +146,7 @@ class InputPanel(
         font = font.deriveFont(java.awt.Font.BOLD, font.size2D - 2f)
         isOpaque = false
         cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-        toolTipText = "模式"
+        toolTipText = AtomCodeBundle.message("input.mode")
         accessibleContext.accessibleName = "Approval mode"
         border = RoundedLineBorder()
         addMouseListener(object : MouseAdapter() {
@@ -161,7 +162,7 @@ class InputPanel(
         font = font.deriveFont(java.awt.Font.BOLD, font.size2D - 2f)
         isOpaque = false
         cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-        toolTipText = "推理强度"
+        toolTipText = AtomCodeBundle.message("input.effort")
         accessibleContext.accessibleName = "Reasoning effort"
         border = RoundedLineBorder()
         isVisible = false
@@ -205,8 +206,8 @@ class InputPanel(
             verticalScrollBarPolicy = JScrollPane.VERTICAL_SCROLLBAR_NEVER
         }
 
-        val attachButton = makeCompactToolButton("📎", "附件", onAttach)
-        val commandButton = makeCompactToolButton("/", "命令") { showSlashCommandsFromButton() }
+        val attachButton = makeCompactToolButton("📎", AtomCodeBundle.message("input.attach"), onAttach)
+        val commandButton = makeCompactToolButton("/", AtomCodeBundle.message("input.commands")) { showSlashCommandsFromButton() }
 
         // 工具栏与输入框放在同一个 composer 容器内，状态切换时布局保持稳定。
         val toolbar = object : JPanel(null) {
@@ -308,7 +309,7 @@ class InputPanel(
     override fun isPasteEnabled(dataContext: DataContext): Boolean = inputArea.isEnabled
 
     private inner class PasteAwareTextArea : JTextArea(), DataProvider, PasteProvider {
-        var placeholderText: String = "Enter 发送 · Shift+Enter 换行"
+        var placeholderText: String = AtomCodeBundle.message("input.hintEnter")
 
         override fun paintComponent(graphics: Graphics) {
             super.paintComponent(graphics)
@@ -324,7 +325,7 @@ class InputPanel(
                 var y = insets.top
 
                 graphics2D.font = baseFont
-                val primary = "输入消息"
+                val primary = AtomCodeBundle.message("input.placeholder")
                 val primaryMetrics = graphics2D.fontMetrics
                 y += primaryMetrics.ascent
                 graphics2D.color = PLACEHOLDER_FG
@@ -537,9 +538,9 @@ class InputPanel(
         })
 
         inputArea.placeholderText = if (sendWithCtrlEnter) {
-            "Ctrl+Enter 发送 · Enter 换行"
+            AtomCodeBundle.message("input.hintCtrlEnter")
         } else {
-            "Enter 发送 · Shift+Enter 换行"
+            AtomCodeBundle.message("input.hintEnter")
         }
         inputArea.repaint()
 

@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui.input
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.SkillInfo
 
 /** One row of the slash-command menu. */
@@ -15,16 +16,18 @@ internal data class SlashCommand(val name: String, val description: String)
  */
 internal object SlashCommands {
     /** Fallback description for a skill that declares none. */
-    const val SKILL_FALLBACK_DESCRIPTION = "运行该技能"
+    val SKILL_FALLBACK_DESCRIPTION: String
+        get() = AtomCodeBundle.message("command.skillFallback")
 
-    val BUILT_INS: List<SlashCommand> = listOf(
-        SlashCommand("/login", "登录 AtomGit"),
-        SlashCommand("/logout", "退出 AtomGit 登录"),
-        SlashCommand("/whoami", "显示当前登录用户"),
-        SlashCommand("/status", "显示会话状态"),
-        SlashCommand("/config", "显示配置文件路径"),
-        SlashCommand("/reload", "重新读取配置文件"),
-        SlashCommand("/review", "审查代码"),
+    val BUILT_INS: List<SlashCommand>
+        get() = listOf(
+        SlashCommand("/login", AtomCodeBundle.message("command.login")),
+        SlashCommand("/logout", AtomCodeBundle.message("command.logout")),
+        SlashCommand("/whoami", AtomCodeBundle.message("command.whoami")),
+        SlashCommand("/status", AtomCodeBundle.message("command.status")),
+        SlashCommand("/config", AtomCodeBundle.message("command.config")),
+        SlashCommand("/reload", AtomCodeBundle.message("command.reload")),
+        SlashCommand("/review", AtomCodeBundle.message("command.review")),
     )
 
     fun items(skills: List<SkillInfo>): List<SlashCommand> {

@@ -3,7 +3,7 @@ import { parseOpenFileSelection } from './filePosition';
 import * as path from 'path';
 import * as fs from 'fs';
 import { classifyAuthDisplayState } from '../auth/status';
-import { DaemonClient, DaemonHttpError, sessionInUseId } from '../daemon/client';
+import { DaemonClient, DaemonHttpError, REQUEST_BODY_TOO_LARGE_MESSAGE, sessionInUseId } from '../daemon/client';
 import {
   AuthStatusResponse,
   ChatRequest,
@@ -1304,7 +1304,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       current.terminal = {
         type: 'error',
         generation: stopGeneration,
-        message: `Unable to confirm the turn stopped: ${this._messageFromError(error)}`,
+        message: vscode.l10n.t('Unable to confirm the turn stopped: {message}', { message: this._messageFromError(error) }),
       };
       this._postTerminalForSession(sid, this._terminalForWebview(current.terminal), stopGeneration);
       this._postTerminalForSession(sid, { type: 'recoveryRequired' }, stopGeneration);
@@ -2726,7 +2726,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         } catch (e) {
           if (this._panels.get(sessionId) !== existing) return;
           if (this._panelSessions.get(sessionId)?.projectHash !== hash) return;
-          vscode.window.showErrorMessage(`Unable to load session: ${this._messageFromError(e)}`);
+          vscode.window.showErrorMessage(vscode.l10n.t('Unable to load session: {message}', { message: this._messageFromError(e) }));
           return;
         }
       }
@@ -2750,7 +2750,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const detail = await this._client.getSession(hash, sessionId);
       messages = detail?.messages;
     } catch (e) {
-      vscode.window.showErrorMessage(`Unable to load session: ${this._messageFromError(e)}`);
+      vscode.window.showErrorMessage(vscode.l10n.t('Unable to load session: {message}', { message: this._messageFromError(e) }));
       return;
     }
 
@@ -3544,7 +3544,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private _friendlyError(message: string): string {
     const sessionId = sessionInUseId(message);
-    if (!sessionId) return message;
+    if (!sessionId) {
+      // What the daemon client says itself, word for word; anything else is the server's.
+      switch (message) {
+        case REQUEST_BODY_TOO_LARGE_MESSAGE:
+          return vscode.l10n.t('The message is too large to send. Compress the images, attach fewer files or shorten the message, then try again.');
+        case 'Request timed out':
+          return vscode.l10n.t('Request timed out');
+        case 'Daemon not running':
+          return vscode.l10n.t('Daemon not running');
+        case 'Login timed out; start a new login.':
+          return vscode.l10n.t('Login timed out; start a new login.');
+        default:
+          return message;
+      }
+    }
     return vscode.l10n.t(
       'This session is in use by another client (the terminal or another IDE). Close it there or switch to a different session, then open it here. (session {0})',
       sessionId.slice(0, 8),

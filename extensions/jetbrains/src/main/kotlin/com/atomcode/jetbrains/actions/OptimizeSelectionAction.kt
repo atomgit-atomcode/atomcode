@@ -1,5 +1,7 @@
 package com.atomcode.jetbrains.actions
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
+
 class OptimizeSelectionAction : EditorSelectionCommandAction(
-    "请优化这段代码，提升性能和可读性。",
+    AtomCodeBundle.message("prompt.optimize"),
 )

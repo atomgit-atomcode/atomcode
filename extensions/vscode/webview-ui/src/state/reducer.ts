@@ -497,9 +497,15 @@ function parseAttachedMessage(rawText: string): { displayText: string; contextFi
 }
 
 function stripVisionPreprocessText(rawText: string): { displayText: string; hadVisionMarker: boolean } {
-  const markerIndex = rawText.indexOf('[图片内容（由');
-  const failureIndex = rawText.indexOf('[图片识别失败]');
-  const indexes = [markerIndex, failureIndex].filter((index) => index >= 0);
+  // A session keeps the marker in the language that wrote it.
+  const indexes = [
+    '[图片内容（由',
+    '[图片识别失败]',
+    '[what is in the picture, read by ',
+    '[the picture could not be read]',
+  ]
+    .map((marker) => rawText.indexOf(marker))
+    .filter((index) => index >= 0);
   if (indexes.length === 0) {
     return { displayText: rawText, hadVisionMarker: false };
   }

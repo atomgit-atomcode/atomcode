@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui.input
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.ApprovalMode
 import com.atomcode.jetbrains.daemon.ModelInfo
 import java.awt.Container
@@ -26,7 +27,7 @@ class InputPanelTest {
             )
             panel.setInputText("do not lose this")
 
-            findButton(panel) { it.text.contains("发送") }!!.doClick()
+            findButton(panel) { it.text == AtomCodeBundle.message("input.send") }!!.doClick()
 
             assertEquals("do not lose this", panel.getInputText())
         }
@@ -40,7 +41,7 @@ class InputPanelTest {
             panel.setGenerating(true)
             panel.setGenerating(false)
 
-            val send = findButton(panel) { it.text.contains("发送") }!!
+            val send = findButton(panel) { it.text == AtomCodeBundle.message("input.send") }!!
             assertFalse(send.isEnabled)
             assertEquals("no browser", send.toolTipText)
         }

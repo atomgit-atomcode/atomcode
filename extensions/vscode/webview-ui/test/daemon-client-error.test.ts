@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
-import { DaemonClient, classifyDaemonStreamError, formatDaemonHttpError, sessionInUseId } from '../../src/daemon/client';
+import { DaemonClient, REQUEST_BODY_TOO_LARGE_MESSAGE, classifyDaemonStreamError, formatDaemonHttpError, sessionInUseId } from '../../src/daemon/client';
 
 function testSessionInUseIsRecognised() {
   // What a runtime says when the terminal (or the other IDE) holds the lease.
@@ -22,14 +22,14 @@ function testOrdinaryErrorsAreNotMistakenForLeaseConflicts() {
 function testBodyLimitErrorIsReadable() {
   assert.equal(
     formatDaemonHttpError(413, 'Failed to buffer the request body: length limit exceeded'),
-    '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。',
+    REQUEST_BODY_TOO_LARGE_MESSAGE,
   );
 }
 
 function testJsonWrappedBodyLimitErrorIsReadable() {
   assert.equal(
     formatDaemonHttpError(413, JSON.stringify({ message: 'Failed to buffer the request body: length limit exceeded' })),
-    '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。',
+    REQUEST_BODY_TOO_LARGE_MESSAGE,
   );
 }
 
