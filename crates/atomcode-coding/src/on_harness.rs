@@ -2018,6 +2018,8 @@ pub struct HostState {
     pub web_search_api_key: Option<String>,
     /// A front end outside the App, fed by the `front-end-feed` row.
     pub front_end: Option<Arc<crate::front_end::FrontEnd>>,
+    /// See [`PrepareOptions::restrict_undecided_projects`](crate::parts::PrepareOptions).
+    pub restrict_undecided_projects: bool,
     /// The provider a delegated agent inheriting the conversation's model runs
     /// on, billed to the session apart from it.
     pub delegated_llm: Option<Arc<dyn LlmProvider>>,
@@ -2420,7 +2422,8 @@ fn compose_hosted(
         });
     // The terminal can ask on first open. A subsequent /cd or resume into
     // an undecided project must not inherit the previous project's trust.
-    if host.front_end.is_some() {
+    // Not read off `front_end`: an editor has one too, and no such question.
+    if host.restrict_undecided_projects {
         hosted = hosted
             .patch(
                 "tool-write-approval",

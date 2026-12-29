@@ -278,6 +278,7 @@ fn start(
                 rate_limit_source: None,
                 review_delegate: Some(review_home.delegate_for(&front_end)),
                 front_end: Some(front_end),
+                restrict_undecided_projects: false,
                 host_plugins: Default::default(),
                 identity: Default::default(),
             },

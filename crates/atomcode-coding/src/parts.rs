@@ -172,6 +172,10 @@ pub struct PrepareOptions {
     /// (`crate::front_end`). `None` when the driver reads the runtime's own
     /// events instead.
     pub front_end: Option<Arc<crate::front_end::FrontEnd>>,
+    /// Ask about every command and file change in a project nobody has chosen
+    /// to trust or restrict yet. Only for a driver that offers that choice (the
+    /// terminal): anywhere else there would be no way to answer it once.
+    pub restrict_undecided_projects: bool,
     /// Where `code_review` may run out of view, when the host keeps sessions
     /// running there (the terminal's background sessions). `None` reviews
     /// inline, in the turn that asked.
@@ -314,6 +318,7 @@ impl Default for PrepareOptions {
             grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: HostPlugins::default(),
             prompt_overrides: Default::default(),
@@ -3009,6 +3014,7 @@ mod tests {
             grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),
@@ -3361,6 +3367,7 @@ mod tests {
             grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),

@@ -601,7 +601,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "未选中会话".into(),
         Msg::SessionPickerHint =>
             "↑↓ 移动 · Enter 打开 · Ctrl+D×2 删除 · 输入内容搜索 · Esc 取消".into(),
-        Msg::DirectoryReviewRequired => "当前项目受限。请单次确认这条命令或文件修改，也可用 /trust 查看项目信任设置。".into(),
+        Msg::DirectoryReviewRequired => "当前项目受限，这一步需要单独确认。要解除限制，请在终端的 AtomCode 里输入 /trust allow。".into(),
         Msg::ProjectCodeWarning { hooks, skills, rules } => format!("[trust] 未授权的项目权限已停用 · 钩子 {hooks} 个 · 含命令的技能 {skills} 个 · 允许规则 {rules} 条。拒绝规则仍然生效。可运行 `atomcode trust` 审查授权，然后新建会话。").into(),
         Msg::TrustRuns => "运行命令".into(),
         Msg::TrustPreauthorizes => "预授权工具".into(),

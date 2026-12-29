@@ -1260,7 +1260,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustDetails => "View permissions".into(),
         Msg::TrustQuit => "Quit".into(),
         Msg::TrustStandard => "Trusted · Regular edits and builds use your usual permissions. Sensitive actions still follow approval rules.".into(),
-        Msg::TrustLimited => "Restricted · Shell commands and file changes require confirmation each time.".into(),
+        Msg::TrustLimited => "Restricted · Shell commands, debugging and file changes require confirmation each time.".into(),
         Msg::TrustSeparate => "Project hooks, skill commands and allow rules use `atomcode trust`. MCP uses `/mcp trust`. Existing authorizations stay in effect.".into(),
         Msg::TrustRemember => "Your choice is saved for this project. Change it with /trust.".into(),
         Msg::TrustKeys => "↑↓ select   Enter confirm   Esc quit".into(),

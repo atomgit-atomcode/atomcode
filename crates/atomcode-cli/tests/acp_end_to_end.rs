@@ -2627,6 +2627,115 @@ async fn additional_directories_round_trip_and_validation() {
     agent_task.abort();
 }
 
+/// The terminal asks whether to trust a project; an editor has no such
+/// question, so a project without a choice keeps its usual approvals there. A
+/// project the person has restricted asks, once per call, even here.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_a_restricted_project_asks_about_each_change_in_an_editor() {
+    use agent_client_protocol::schema::v1::{
+        PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    for (choice, offered) in [
+        (None, vec![]),
+        (
+            Some(Decision::Restricted),
+            vec!["allow_once", "reject_once"],
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        if let Some(choice) = choice {
+            let dirs = atomcode_coding::config::product_dirs_from_env();
+            directory::set(&dirs, &root, &root, choice).unwrap();
+        }
+        let file = root.join("made.txt");
+        let script = vec![
+            vec![
+                StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                    id: "write".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"file_path": file, "content": "x"}).to_string(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("written".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        ];
+        let (agent, client) = Channel::duplex();
+        let agent_task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(
+                    MockProvider::new(script).with_ctx_window(200_000),
+                )))),
+                auto_approve: true,
+                ..Default::default()
+            },
+            agent,
+        ));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asking = asked.clone();
+        let client_run = Client
+            .builder()
+            .on_receive_request(
+                move |request: RequestPermissionRequest,
+                      responder: agent_client_protocol::Responder<RequestPermissionResponse>,
+                      _| {
+                    asking.lock().unwrap().extend(
+                        request
+                            .options
+                            .iter()
+                            .map(|option| option.option_id.0.to_string()),
+                    );
+                    async move {
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                PermissionOptionId::new("allow_once"),
+                            )),
+                        ))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client, |cx: ConnectionTo<_>| async move {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(root))
+                    .block_task()
+                    .await?
+                    .session_id;
+                cx.send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![ContentBlock::Text(TextContent::new("write it"))],
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(CloseSessionRequest::new(session))
+                    .block_task()
+                    .await?;
+                Ok(())
+            });
+        tokio::time::timeout(Duration::from_secs(30), client_run)
+            .await
+            .expect("the turn did not end")
+            .unwrap();
+        agent_task.await.unwrap().unwrap();
+        assert_eq!(*asked.lock().unwrap(), offered, "{choice:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    }
+}
+
 #[cfg(unix)]
 fn live_shell_provider() -> MockProvider {
     let script = vec![

@@ -11,43 +11,45 @@ use atomcode_tui::surface::{from_crossterm, Input, Key, Mods, Surface, Terminal}
 use atomcode_tui::theme::{self, Role};
 use atomcode_tui::{widget, width};
 
-fn failure(error: std::io::Error) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{}",
-        t(Msg::TrustError {
-            error: &error.to_string()
-        })
-    )
+pub enum Opened {
+    /// The person left without opening the project.
+    Quit,
+    /// Go on, with a line for the opening screen when the choice could not be
+    /// read or kept. The project is restricted until that is repaired, so a
+    /// damaged record costs questions rather than the terminal itself.
+    Go(Option<String>),
 }
 
-pub fn open(cwd: &Path, dirs: &ProductDirs, theme_name: Option<&str>) -> Result<bool> {
+fn unsaved(error: std::io::Error) -> Opened {
+    let error = error.to_string();
+    Opened::Go(Some(t(Msg::TrustError { error: &error }).into_owned()))
+}
+
+pub fn open(cwd: &Path, dirs: &ProductDirs, theme_name: Option<&str>) -> Result<Opened> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Ok(true);
+        return Ok(Opened::Go(None));
     }
-    let Some(project) = directory::lookup(dirs, cwd).map_err(failure)? else {
-        return Ok(true);
+    let project = match directory::lookup(dirs, cwd) {
+        Ok(Some(project)) if project.decision.is_none() => project,
+        Ok(_) => return Ok(Opened::Go(None)),
+        Err(error) => return Ok(unsaved(error)),
     };
-    if project.decision.is_some() {
-        return Ok(true);
-    }
     let theme = theme::forced(theme_name).map_err(anyhow::Error::msg)?;
     let choice = {
         let term = Terminal::enter(theme, false, Default::default())?;
         choose(&term, &project.root)?
     };
     let Some(choice) = choice else {
-        return Ok(false);
+        return Ok(Opened::Quit);
     };
-    directory::set(dirs, cwd, &project.root, choice).map_err(failure)?;
-    Ok(true)
+    Ok(match directory::set(dirs, cwd, &project.root, choice) {
+        Ok(()) => Opened::Go(None),
+        Err(error) => unsaved(error),
+    })
 }
 
 fn choose(term: &dyn Surface, root: &Path) -> Result<Option<Decision>> {
-    let path = root
-        .to_str()
-        .ok_or_else(|| failure(std::io::ErrorKind::InvalidInput.into()))?
-        .escape_debug()
-        .to_string();
+    let path = directory::shown(root);
     let caps = term.caps();
     let options = [
         Msg::TrustAllow,

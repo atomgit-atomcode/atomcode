@@ -59,17 +59,21 @@ loads only after you authorize it, and is then added to the global ones.
 ### Directory trust in the terminal
 
 When you first open a project, check the absolute path before choosing **Trust
-and continue**. Git subdirectories share the nearest worktree's decision.
-Trust keeps the usual approval rules for edits and commands. **Open in
-restricted mode** asks for each file mutation and shell command, including
-background commands. Esc exits without saving a choice.
+and continue**. Subdirectories share their repository's decision, and so does
+every worktree added from it, `/worktree` included, until you choose otherwise
+there. Trust keeps the usual approval rules for edits and commands. **Open in
+restricted mode** asks for each file change and for each step that starts a
+program: shell commands, background commands, the debugger, opening a file, and
+external agents that may write. A restriction also covers repositories inside
+the project, such as submodules. Esc exits without saving a choice.
 
 Use `/trust` to see the current project and its permissions, `/trust allow` to
 trust it, `/trust revoke` to switch to restricted mode, or `/trust list` to
 list saved choices. The user directory holds these choices in
-`directory_trust.json`. Other drivers honor saved restrictions without
-showing the startup picker. With no choice on file they keep their existing
-approval policies.
+`directory_trust.json`. If that file cannot be read, the terminal still opens,
+names the file, and treats projects as restricted until it is repaired. Other
+drivers honor saved restrictions without showing the startup picker. With no
+choice on file they keep their existing approval policies.
 
 Project hook files, skill commands and permission rules still need the
 separate review below. MCP servers use `/mcp trust`. Switching directory

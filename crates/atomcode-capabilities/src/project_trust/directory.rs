@@ -16,17 +16,38 @@ pub enum Decision {
     Restricted,
 }
 
+/// A failure names the file: the person has to repair or remove it by hand,
+/// because a choice that cannot be read is never overwritten.
 pub fn list(dirs: &ProductDirs) -> io::Result<BTreeMap<PathBuf, Decision>> {
-    match fs::read(dirs.user().join(FILE)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+    let file = dirs.user().join(FILE);
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", shown(&file)));
+    match fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| named(e.into())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(e),
+        Err(e) => Err(named(e)),
     }
+}
+
+/// A directory as its owner writes it. Windows canonical paths lose their
+/// `\\?\` prefix; what would redraw the line or hide in it is spelled out.
+pub fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    let text = crate::pathnorm::strip_verbatim(&text);
+    // `escape_debug` also doubles separators and quotes, which are plain here.
+    let plain = ['\\', '\'', '"'];
+    text.split_inclusive(plain)
+        .flat_map(|piece| {
+            let body = piece.trim_end_matches(plain);
+            [body.escape_debug().to_string(), piece[body.len()..].into()]
+        })
+        .collect()
 }
 
 #[derive(Debug)]
 pub struct Project {
     pub root: PathBuf,
+    /// The choice in force here: the root's own, else a restriction on a
+    /// directory above it, else that of the repository it is a worktree of.
     pub decision: Option<Decision>,
 }
 
@@ -38,27 +59,58 @@ fn marker(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Find the nearest worktree without executing Git or following a gitdir
-/// pointer. Non-Git markers only identify the directory opened by the user.
+/// The main checkout `dir` is a linked worktree of. The pointer in `dir/.git`
+/// arrived with the directory and proves nothing by itself: it is believed only
+/// when the repository it names lists this very checkout, which whoever made
+/// the directory cannot arrange.
+fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let link = dir.join(".git");
+    if !fs::symlink_metadata(&link).ok()?.is_file() {
+        return None;
+    }
+    let pointer = fs::read_to_string(&link).ok()?;
+    let entry = dir.join(pointer.trim().strip_prefix("gitdir:")?.trim());
+    let entry = entry.canonicalize().ok()?;
+    let worktrees = entry.parent()?;
+    let common = worktrees.parent()?;
+    if worktrees.file_name()? != "worktrees" || common.file_name()? != ".git" {
+        return None;
+    }
+    let back = fs::read_to_string(entry.join("gitdir")).ok()?;
+    (entry.join(back.trim()).canonicalize().ok()? == link)
+        .then(|| common.parent())?
+        .map(Path::to_owned)
+}
+
+/// Find the nearest worktree without executing Git. Non-Git markers only
+/// identify the directory opened by the user.
 pub fn lookup(dirs: &ProductDirs, cwd: &Path) -> io::Result<Option<Project>> {
     let cwd = fs::canonicalize(cwd)?;
     let home = crate::pathutil::home_dir().and_then(|p| p.canonicalize().ok());
     let choices = list(dirs)?;
+    let below_home = |path: &Path| path.parent().is_some() && Some(path) != home.as_deref();
+    // A restriction covers what is inside it: a submodule or an unpacked
+    // repository is not a way out. Trust stays with the directory it was given to.
+    let decision = |path: &Path| {
+        choices.get(path).copied().or_else(|| {
+            path.ancestors()
+                .take_while(|dir| below_home(dir))
+                .any(|dir| choices.get(dir) == Some(&Decision::Restricted))
+                .then_some(Decision::Restricted)
+        })
+    };
     let project = |path: &Path| {
         Some(Project {
             root: path.to_owned(),
-            decision: choices.get(path).copied(),
+            decision: decision(path).or_else(|| decision(&main_checkout(path)?)),
         })
     };
-    for dir in cwd.ancestors().take_while(|p| p.parent().is_some()) {
-        if Some(dir) == home.as_deref() {
-            break;
-        }
+    for dir in cwd.ancestors().take_while(|dir| below_home(dir)) {
         if marker(&dir.join(".git"))? || choices.get(dir) == Some(&Decision::Restricted) {
             return Ok(project(dir));
         }
     }
-    if cwd.parent().is_some() && Some(&cwd) != home.as_ref() {
+    if below_home(&cwd) {
         let local = dirs.project(&cwd);
         if choices.contains_key(&cwd)
             || marker(&local.join("settings.json"))?
@@ -134,13 +186,108 @@ mod tests {
         assert!(!super::super::store_path(dirs.user()).exists());
     }
 
+    /// `git worktree add`, as Git writes it on disk.
+    fn worktree(repo: &Path, at: &Path) {
+        let entry = repo.join(".git/worktrees").join(at.file_name().unwrap());
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(at).unwrap();
+        let link = at.join(".git");
+        fs::write(&link, format!("gitdir: {}\n", entry.display())).unwrap();
+        fs::write(entry.join("gitdir"), format!("{}\n", link.display())).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_follows_its_repository_until_it_has_a_choice_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dirs = ProductDirs::new(root.join("user"), ".test");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let (inside, beside) = (repo.join(".worktrees/a"), root.join("b"));
+        worktree(&repo, &inside);
+        worktree(&repo, &beside);
+        let choice = |dir: &Path| lookup(&dirs, dir).unwrap().unwrap().decision;
+        for dir in [&inside, &beside] {
+            assert_eq!(choice(dir), None);
+            assert_eq!(&lookup(&dirs, dir).unwrap().unwrap().root, dir);
+        }
+        for decision in [Decision::Trusted, Decision::Restricted] {
+            set(&dirs, &repo, &repo, decision).unwrap();
+            assert_eq!(choice(&inside), Some(decision));
+            assert_eq!(choice(&beside), Some(decision));
+        }
+        set(&dirs, &beside, &beside, Decision::Trusted).unwrap();
+        assert_eq!(choice(&beside), Some(Decision::Trusted));
+        assert_eq!(choice(&inside), Some(Decision::Restricted));
+    }
+
+    /// The pointer travels with the directory, so anyone can write one.
+    #[test]
+    fn pointing_at_a_trusted_repository_earns_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dirs = ProductDirs::new(root.join("user"), ".test");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let real = root.join("real");
+        worktree(&repo, &real);
+        set(&dirs, &repo, &repo, Decision::Trusted).unwrap();
+        assert_eq!(
+            lookup(&dirs, &real).unwrap().unwrap().decision,
+            Some(Decision::Trusted)
+        );
+        let unpacked = root.join("unpacked");
+        fs::create_dir(&unpacked).unwrap();
+        fs::copy(real.join(".git"), unpacked.join(".git")).unwrap();
+        assert_eq!(lookup(&dirs, &unpacked).unwrap().unwrap().decision, None);
+        #[cfg(unix)]
+        {
+            fs::remove_file(unpacked.join(".git")).unwrap();
+            std::os::unix::fs::symlink(real.join(".git"), unpacked.join(".git")).unwrap();
+            assert_eq!(lookup(&dirs, &unpacked).unwrap().unwrap().decision, None);
+        }
+    }
+
+    #[test]
+    fn a_restriction_covers_the_repositories_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dirs = ProductDirs::new(root.join("user"), ".test");
+        let repo = root.join("repo");
+        let module = repo.join("vendor/lib");
+        fs::create_dir_all(repo.join(".git/modules/lib")).unwrap();
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../../.git/modules/lib").unwrap();
+        let found = || lookup(&dirs, &module).unwrap().unwrap();
+        set(&dirs, &repo, &repo, Decision::Trusted).unwrap();
+        assert_eq!(found().decision, None, "trust stays where it was given");
+        set(&dirs, &repo, &repo, Decision::Restricted).unwrap();
+        assert_eq!(found().decision, Some(Decision::Restricted));
+        assert_eq!(found().root, module);
+        set(&dirs, &module, &module, Decision::Trusted).unwrap();
+        assert_eq!(found().decision, Some(Decision::Trusted));
+    }
+
+    #[test]
+    fn a_directory_is_shown_the_way_its_owner_writes_it() {
+        for (path, text) in [
+            (r"\\?\C:\Users\me\proj", r"C:\Users\me\proj"),
+            (r"\\?\UNC\host\share\proj", r"\\host\share\proj"),
+            ("/home/me/it's \"here\"/项目", "/home/me/it's \"here\"/项目"),
+            ("/a\u{1b}[2J/b\u{202e}c\nd", r"/a\u{1b}[2J/b\u{202e}c\nd"),
+        ] {
+            assert_eq!(shown(Path::new(path)), text);
+        }
+    }
+
     #[test]
     fn malformed_choices_cannot_be_silently_replaced() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = ProductDirs::new(tmp.path(), ".test");
         let file = tmp.path().join(FILE);
         fs::write(&file, "{").unwrap();
-        assert!(lookup(&dirs, tmp.path()).is_err());
+        let error = lookup(&dirs, tmp.path()).unwrap_err().to_string();
+        assert!(error.contains(FILE), "{error}");
         assert!(set(&dirs, tmp.path(), tmp.path(), Decision::Trusted).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), "{");
     }

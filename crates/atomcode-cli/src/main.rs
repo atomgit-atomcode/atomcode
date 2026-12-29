@@ -2953,6 +2953,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
         interactive_provider_bootstrap(&runtime_cfg)
     };
     let runtime_start = std::time::Instant::now();
+    let mut trust_notice = None;
     // One screen and one runtime owner. Older classic inputs remain readable,
     // but never select a second frontend or a fallback runtime.
     if !is_headless {
@@ -2968,14 +2969,12 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 atomcode_config::i18n::t(atomcode_config::i18n::Msg::AnsiTerminalRequired)
             );
         }
-        if !cli.no_tools
-            && !trust_picker::open(
-                &working_dir,
-                &runtime_cfg.dirs,
-                screen_theme(cli.theme.as_deref(), config.ui.theme).as_deref(),
-            )?
-        {
-            return Ok(0);
+        if !cli.no_tools {
+            let theme = screen_theme(cli.theme.as_deref(), config.ui.theme);
+            match trust_picker::open(&working_dir, &runtime_cfg.dirs, theme.as_deref())? {
+                trust_picker::Opened::Quit => return Ok(0),
+                trust_picker::Opened::Go(notice) => trust_notice = notice,
+            }
         }
     }
     let tui_front_end = (!is_headless).then(atomcode_coding::front_end::FrontEnd::new);
@@ -3059,6 +3058,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
             &[],
         )
         .into_iter()
+        .chain(trust_notice)
         .chain(plugin_hook_notices())
         .collect(),
     );
@@ -3963,6 +3963,9 @@ pub(crate) async fn spawn_native_cli_runtime(
         (Some(home), Some(front_end)) => Some(home.delegate_for(front_end)),
         _ => None,
     };
+    // The screen is the driver that asks whether to trust a project, and the
+    // only one here with a front end.
+    prepare.restrict_undecided_projects = front_end.is_some();
     prepare.front_end = front_end;
     let start = atomcode_coding::CodingRuntimeStart {
         agent: agent.clone(),
@@ -4461,6 +4464,12 @@ pub(crate) async fn run_native_headless_detailed(
                                     "[denied] {} requires interactive approval",
                                     approval.tool
                                 );
+                                // Skipping permissions does not cover these, so
+                                // say what does.
+                                let why = approval.reason.filter(|_| explicit);
+                                for line in why.iter().flat_map(|why| why.lines()) {
+                                    eprintln!("[denied] {line}");
+                                }
                                 ApprovalResponse::deny()
                             }
                         })

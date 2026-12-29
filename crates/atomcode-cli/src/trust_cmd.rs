@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use atomcode_capabilities::cc_hooks::{load_project_hooks, project_hooks_path};
-use atomcode_capabilities::project_trust;
+use atomcode_capabilities::project_trust::{self, directory};
 use atomcode_capabilities::skills::{SkillRegistry, SkillRoots, SkillTrust};
 use atomcode_capabilities::ProductDirs;
 use atomcode_i18n::product::{t, Msg};
@@ -113,7 +113,7 @@ pub fn run(
     yes: bool,
     revoke: bool,
 ) -> Result<()> {
-    let path = visible(&project.display().to_string());
+    let path = directory::shown(project);
     if revoke {
         let state = if project_trust::revoke(dirs.user(), project)? {
             Msg::TrustRemoved
@@ -135,7 +135,7 @@ pub fn run(
         } else {
             Msg::TrustNotAuthorized
         });
-        println!("{}  [{state}]", visible(&item.file.display().to_string()));
+        println!("{}  [{state}]", directory::shown(&item.file));
         for line in &item.lines {
             println!("    {line}");
         }

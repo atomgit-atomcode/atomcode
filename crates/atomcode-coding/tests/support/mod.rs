@@ -199,6 +199,7 @@ pub fn quiet_options() -> PrepareOptions {
         grants: None,
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         identity: Default::default(),

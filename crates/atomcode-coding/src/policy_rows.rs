@@ -334,21 +334,30 @@ struct DirectoryReview {
     restrict_undecided: bool,
 }
 
+/// What a restricted project asks about every time: tools that change files or
+/// start a program. The debugger starts what it is pointed at, opening a script
+/// may run it, and an outside agent allowed to write does both on its own.
+fn changes_or_runs(tool: &dyn Tool) -> bool {
+    use atomcode_capabilities::tools;
+    let name = tool.name();
+    tools::write_approval::is_write_tool(name)
+        || tools::is_command_shell_tool(name)
+        || matches!(name, "debug" | "open_file")
+        || (name.starts_with("subagent_") && !tool.read_only_hint())
+}
+
 impl atomcode_harness::seams::CallReview for DirectoryReview {
-    fn reason(&self, cwd: &std::path::Path, tool: &str) -> Option<String> {
-        use atomcode_capabilities::{project_trust::directory, tools};
+    fn reason(&self, cwd: &std::path::Path, tool: &dyn Tool) -> Option<String> {
+        use atomcode_capabilities::project_trust::directory;
         use atomcode_config::i18n::{t, Msg};
-        if !tools::write_approval::is_write_tool(tool)
-            && !matches!(tool, "bash" | "bash_start")
-            && !tools::powershell::is_powershell_tool(tool)
-        {
+        if !changes_or_runs(tool) {
             return None;
         }
         // Resolve at execution, including queued calls, /cd and revocations.
         match directory::lookup(&self.dirs, cwd) {
             Ok(None) => None,
-            // Drivers without the startup picker keep their existing policy
-            // until a person makes a choice. Recorded restrictions apply to all.
+            // A driver that cannot offer the choice keeps its existing policy
+            // until a person makes one. Recorded restrictions apply to all.
             Ok(Some(project)) if project.decision.is_none() && !self.restrict_undecided => None,
             Ok(Some(project)) if project.decision == Some(directory::Decision::Trusted) => None,
             _ => Some(t(Msg::DirectoryReviewRequired).into_owned()),
@@ -545,7 +554,29 @@ mod directory_tests {
     use atomcode_capabilities::project_trust::directory::{self, Decision};
     use atomcode_capabilities::ProductDirs;
     use atomcode_harness::seams::CallReview;
+    use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
     use std::sync::Arc;
+
+    struct Named(&'static str, bool);
+
+    #[async_trait::async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn read_only_hint(&self) -> bool {
+            self.1
+        }
+        async fn execute(&self, _: &str, _: &ToolContext) -> ToolResult {
+            unreachable!("only the policy is asked")
+        }
+    }
 
     #[test]
     fn directory_review_follows_the_executing_path_and_live_revocation() {
@@ -553,17 +584,21 @@ mod directory_tests {
         let project = tmp.path().canonicalize().unwrap();
         std::fs::create_dir(project.join(".git")).unwrap();
         let dirs = Arc::new(ProductDirs::new(project.join("home"), ".test"));
-        let policy = DirectoryReview {
+        let policy = |restrict_undecided| DirectoryReview {
             dirs: dirs.clone(),
-            restrict_undecided: true,
+            restrict_undecided,
         };
-        assert!(policy.reason(&project, "read_file").is_none());
-        assert!(policy.reason(&project, "bash_poll").is_none());
-        assert!(policy.reason(&project, "bash_start").is_some());
-        directory::set(&dirs, &project, &project, Decision::Trusted).unwrap();
-        assert!(policy.reason(&project, "bash_start").is_none());
-        directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
-        for name in [
+        let asks = |name, read_only, restrict_undecided| {
+            policy(restrict_undecided)
+                .reason(&project, &Named(name, read_only))
+                .is_some()
+        };
+        let open = [
+            ("read_file", true),
+            ("bash_poll", true),
+            ("subagent_reader", true),
+        ];
+        let guarded = [
             "bash",
             "bash_start",
             "pwsh",
@@ -573,8 +608,24 @@ mod directory_tests {
             "write_file",
             "search_replace",
             "parallel_edit_files",
-        ] {
-            assert!(policy.reason(&project, name).is_some(), "{name}");
+            "debug",
+            "open_file",
+            "subagent_writer",
+        ];
+        for name in guarded {
+            assert!(asks(name, false, true), "{name}: no choice yet");
+            assert!(!asks(name, false, false), "{name}: nobody could choose");
+        }
+        directory::set(&dirs, &project, &project, Decision::Trusted).unwrap();
+        for name in guarded {
+            assert!(!asks(name, false, true), "{name}: trusted");
+        }
+        directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
+        for name in guarded {
+            assert!(asks(name, false, false), "{name}: restricted");
+        }
+        for (name, read_only) in open {
+            assert!(!asks(name, read_only, true), "{name}");
         }
     }
 }

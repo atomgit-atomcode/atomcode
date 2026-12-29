@@ -25,7 +25,11 @@ pub use atomcode_capabilities::world::{FileSystem, Shell};
 /// Host policy may require a fresh answer even for calls that would otherwise
 /// be covered by session grants. The execution path owns binding it to the call.
 pub trait CallReview: Send + Sync {
-    fn reason(&self, cwd: &std::path::Path, tool: &str) -> Option<String>;
+    fn reason(
+        &self,
+        cwd: &std::path::Path,
+        tool: &dyn atomcode_kernel::tool::Tool,
+    ) -> Option<String>;
 }
 plexus_service!(CallReviewSvc => dyn CallReview, "call-review", Seam, "Host policy for one-time approval of individual calls");
 

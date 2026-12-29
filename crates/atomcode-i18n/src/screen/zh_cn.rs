@@ -1200,7 +1200,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustDetails => "查看权限详情".into(),
         Msg::TrustQuit => "退出".into(),
         Msg::TrustStandard => "信任后，常规编辑和构建沿用现有权限，敏感操作仍按规则审批。".into(),
-        Msg::TrustLimited => "受限模式下，每次执行命令或修改文件都需确认。".into(),
+        Msg::TrustLimited => "受限模式下，每次执行命令、调试程序或修改文件都需确认。".into(),
         Msg::TrustSeparate => "项目钩子、技能命令和允许规则由 `atomcode trust` 单独管理，MCP 由 `/mcp trust` 管理。已有授权保持生效。".into(),
         Msg::TrustRemember => "选择仅对此项目生效，下次自动沿用。可用 /trust 更改。".into(),
         Msg::TrustKeys => "↑↓ 选择   Enter 确认   Esc 退出".into(),

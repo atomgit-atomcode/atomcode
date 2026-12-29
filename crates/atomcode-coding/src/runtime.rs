@@ -14284,6 +14284,7 @@ fn harness_host_state(
         ),
         rate_limit_source: parts.rate_limit_source(&config.base_url).cloned(),
         front_end: prepare.front_end.clone(),
+        restrict_undecided_projects: prepare.restrict_undecided_projects,
         delegated_llm: parts.delegated_provider(),
         team_events: parts.subagent_knobs().map(|_| {
             let manager = parts.team_manager.clone();
@@ -16789,6 +16790,7 @@ pub mod testkit {
             grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),
@@ -18005,6 +18007,7 @@ mod tests {
                 grants: None,
                 rate_limit_source: None,
                 front_end: None,
+                restrict_undecided_projects: false,
                 review_delegate: None,
                 host_plugins: Default::default(),
                 prompt_overrides: Default::default(),

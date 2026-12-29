@@ -629,7 +629,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "No session selected".into(),
         Msg::SessionPickerHint =>
             "↑↓ move · Enter open · Ctrl+D×2 delete · Type to search · Esc cancel".into(),
-        Msg::DirectoryReviewRequired => "Restricted project. Approve this command or file change once, or use /trust to review the project.".into(),
+        Msg::DirectoryReviewRequired => "Restricted project. This step needs its own approval. To lift the restriction, enter /trust allow in the AtomCode terminal.".into(),
         Msg::ProjectCodeWarning { hooks, skills, rules } => format!("[trust] Inactive project permissions · hooks {hooks} · skills with shell commands {skills} · allow rules {rules}. Deny rules still apply. Review with `atomcode trust`, then start a new session.").into(),
         Msg::TrustRuns => "runs:".into(),
         Msg::TrustPreauthorizes => "preauthorizes tools:".into(),

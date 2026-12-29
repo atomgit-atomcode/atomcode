@@ -137,6 +137,7 @@ fn start(
                 subagents: SubagentPolicy::Disabled,
                 grants: None,
                 rate_limit_source: None,
+                restrict_undecided_projects: front_end.is_some(),
                 front_end,
                 review_delegate: None,
                 host_plugins: Default::default(),

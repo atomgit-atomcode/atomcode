@@ -3822,7 +3822,7 @@ fn directory_command(
             Decision::Trusted => Msg::TrustStatusTrusted,
             Decision::Restricted => Msg::TrustStatusRestricted,
         });
-        format!("{status} · {}", path.display().to_string().escape_debug())
+        format!("{status} · {}", directory::shown(path))
     };
     if action == "list" {
         let choices = directory::list(dirs)?;

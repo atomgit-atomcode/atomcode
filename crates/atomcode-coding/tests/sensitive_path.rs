@@ -90,6 +90,7 @@ async fn sensitive_read_is_gated_and_fails_closed_through_full_assembly() {
         grants: None,
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         prompt_overrides: Default::default(),

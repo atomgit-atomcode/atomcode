@@ -44,6 +44,7 @@ fn prepare_options() -> PrepareOptions {
         grants: None,
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         prompt_overrides: Default::default(),
@@ -616,4 +617,25 @@ async fn restricted_approval_in_auto_records_only_the_actual_answer() {
         .collect();
     assert_eq!(answers, [Some(ANSWER_DENY)]);
     mounted.shutdown().await;
+}
+
+/// Having a front end is not having the question: an editor has one too. Only a
+/// driver that says it offers the choice restricts a project without one.
+#[tokio::test]
+async fn a_project_without_a_choice_asks_only_where_the_choice_is_offered() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs);
+    for offered in [false, true] {
+        let mut opts = prepare_options();
+        opts.front_end = Some(atomcode_coding::front_end::FrontEnd::new());
+        opts.restrict_undecided_projects = offered;
+        let parts = prepare(&cfg, opts.clone()).await.unwrap();
+        let mut mounted = mount_parts(&parts, &cfg, &opts, bash_provider("pwd")).await;
+        let turn = support::turn(&mut mounted.handle, "run it", None).await;
+        assert_eq!(turn.asked.len(), usize::from(offered), "offered: {offered}");
+        mounted.shutdown().await;
+    }
 }

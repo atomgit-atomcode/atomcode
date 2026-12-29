@@ -323,9 +323,11 @@ async fn execute(
             }
         }
     }
+    // A call no tool answers to is refused below, before anything runs.
     let host_reason = ctx
         .service::<crate::seams::CallReviewSvc>()
-        .and_then(|policy| policy.reason(&working_dir, &exec.call.name));
+        .zip(expected_tool.as_ref())
+        .and_then(|(policy, tool)| policy.reason(&working_dir, tool.as_ref()));
     let explicit_review = match (explicit_review, host_reason) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
         (Some(a), None) => Some(a.to_owned()),

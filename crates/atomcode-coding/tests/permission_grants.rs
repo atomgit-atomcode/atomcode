@@ -60,6 +60,7 @@ async fn always_allow_grants_survive_reassembly() {
         grants: Some(Default::default()),
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         prompt_overrides: Default::default(),

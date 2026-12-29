@@ -45,7 +45,7 @@ function Invoke-AtomCodeUninstall {
     $ErrorActionPreference = "Stop"
     $script:UninstallExit = 0
 
-    $Group2Files = @("auth.toml","mcp_auth.toml","grape-auth.json","mcp.json","config.toml","ATOMCODE.md","auth/ssh-keys.json","auth/ssh-keys.lock")
+    $Group2Files = @("auth.toml","mcp_auth.toml","grape-auth.json","mcp.json","mcp_trust.json","project_trust.json","directory_trust.json","config.toml","ATOMCODE.md","auth/ssh-keys.json","auth/ssh-keys.lock")
     $Group3Files = @("history","input_history.txt","recent_dirs.txt","codingplan_sync.json","device_id")
     $Group3Dirs  = @("staged","telemetry","plugins","commands","skills")
     $Group3Prefixes = @("notice.")
