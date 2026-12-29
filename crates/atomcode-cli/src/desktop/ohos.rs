@@ -45,6 +45,7 @@ impl Launch {
 
 #[cfg(target_env = "ohos")]
 async fn run(tool: &str, args: &[&str]) -> Result<(bool, String), String> {
+    use atomcode_config::i18n::{t as pt, Msg as PMsg};
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -52,7 +53,12 @@ async fn run(tool: &str, args: &[&str]) -> Result<(bool, String), String> {
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
-        .map_err(|_| format!("{tool} timed out"))?
+        .map_err(|_| {
+            pt(PMsg::CliTimedOut {
+                tool: &tool.to_string(),
+            })
+            .into_owned()
+        })?
         .map_err(|e| format!("{tool}: {e}"))?;
     Ok((
         output.status.success(),

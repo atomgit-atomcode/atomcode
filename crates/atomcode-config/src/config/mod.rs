@@ -4,6 +4,7 @@ pub mod prompt_sections;
 pub mod provider;
 pub mod provider_preset;
 
+use crate::i18n::{t, Msg};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -276,35 +277,47 @@ impl SearchToolConfig {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.clone()),
-            Err(e) => anyhow::bail!("cannot read project search config {}: {e}", path.display()),
+            Err(e) => anyhow::bail!(t(Msg::ConfigCannotReadProjectSearchConfig {
+                path: &path.display().to_string(),
+                error: &e.to_string()
+            })),
         };
         let mut text = String::new();
         file.take(64 * 1024 + 1)
             .read_to_string(&mut text)
-            .map_err(|_| anyhow::anyhow!("cannot read project search config {}", path.display()))?;
+            .map_err(|_| {
+                anyhow::anyhow!(t(Msg::ConfigCannotReadProjectSearchConfig2 {
+                    path: &path.display().to_string()
+                }))
+            })?;
         if text.len() > 64 * 1024 {
-            anyhow::bail!("project search config is too large: {}", path.display());
+            anyhow::bail!(t(Msg::ConfigProjectSearchConfigTooLarge {
+                path: &path.display().to_string()
+            }));
         }
         let overrides: toml::Value = toml::from_str(&text).map_err(|e: toml::de::Error| {
-            anyhow::anyhow!(
-                "invalid project search config {}: {}",
-                path.display(),
-                e.message()
-            )
+            anyhow::anyhow!(t(Msg::ConfigInvalidProjectSearchConfig {
+                path: &path.display().to_string(),
+                message: &e.message().to_string()
+            }))
         })?;
         let mut merged = serde_json::to_value(self)?;
         let fields = merged.as_object_mut().expect("search options are a table");
         for (key, value) in overrides
             .as_table()
-            .ok_or_else(|| anyhow::anyhow!("project search config must be a table"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProjectSearchConfigTable)))?
         {
             if !fields.contains_key(key) {
-                anyhow::bail!("unknown project search setting: {key}");
+                anyhow::bail!(t(Msg::ConfigUnknownProjectSearchSetting {
+                    key: &key.to_string()
+                }));
             }
             fields.insert(key.clone(), serde_json::to_value(value)?);
         }
         serde_json::from_value(merged).map_err(|_| {
-            anyhow::anyhow!("invalid project search setting type in {}", path.display())
+            anyhow::anyhow!(t(Msg::ConfigInvalidProjectSearchSettingType {
+                path: &path.display().to_string()
+            }))
         })
     }
 }
@@ -1471,48 +1484,82 @@ impl Config {
         let mut diags = Vec::new();
         for (id, account) in &self.provider_accounts {
             if account.provider.trim().is_empty() {
-                diags.push(format!("provider account `{id}` is missing `provider`"));
+                diags.push(
+                    t(Msg::ConfigProviderAccountMissingProvider {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
                 continue;
             }
             // A preset (or the custom-compatible fallback) without a built-in
             // base URL needs one supplied on the account.
             let preset = provider_preset::preset_or_compatible(&account.provider);
             if preset.default_base_url.is_none() && account.base_url.is_none() {
-                diags.push(format!(
-                    "provider account `{id}` uses `{}`, which has no default endpoint; set `base_url`",
-                    account.provider
-                ));
+                diags.push(
+                    t(Msg::ConfigProviderAccountUsesWhichDefaultEndpoint {
+                        id: &id.to_string(),
+                        provider: &account.provider.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         for (id, model) in &self.models {
             if model.model.trim().is_empty() {
-                diags.push(format!("model `{id}` is missing `model`"));
+                diags.push(
+                    t(Msg::ConfigModelMissingModel {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             if model.account.trim().is_empty() {
-                diags.push(format!("model `{id}` is missing `account`"));
+                diags.push(
+                    t(Msg::ConfigModelMissingAccount {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             } else if !self.provider_accounts.contains_key(&model.account)
                 // A model may reference a legacy provider (which projects to a
                 // synthetic account of the same id) — that resolves, so accept it.
                 && !self.providers.contains_key(&model.account)
             {
-                diags.push(format!(
-                    "model `{id}` references unknown account `{}`",
-                    model.account
-                ));
+                diags.push(
+                    t(Msg::ConfigModelReferencesUnknownAccount {
+                        id: &id.to_string(),
+                        account: &model.account.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             if model.context_window == 0 {
-                diags.push(format!("model `{id}` has context_window = 0"));
+                diags.push(
+                    t(Msg::ConfigModelContextWindow {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             diags.extend(model.effective_window_problem(id));
             if model.max_tokens == Some(0) {
-                diags.push(format!("model `{id}` has max_tokens = 0"));
+                diags.push(
+                    t(Msg::ConfigModelMaxTokens {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         if let Some(sel) = &self.default_model {
             if !self.models.contains_key(sel) {
-                diags.push(format!(
-                    "default_model `{sel}` does not match any model profile"
-                ));
+                diags.push(
+                    t(Msg::ConfigDefaultModelMatchAnyModelProfile {
+                        sel: &sel.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         diags
@@ -1666,16 +1713,22 @@ impl Config {
         let mut diags = Vec::new();
         for id in self.provider_accounts.keys() {
             if self.providers.contains_key(id) {
-                diags.push(format!(
-                    "provider account `{id}` collides with a legacy provider of the same name; the new-schema account wins"
-                ));
+                diags.push(
+                    t(Msg::ConfigProviderAccountCollidesLegacyProviderSame {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         for id in self.models.keys() {
             if self.providers.contains_key(id) {
-                diags.push(format!(
-                    "model `{id}` collides with a legacy provider of the same name; the new-schema model wins"
-                ));
+                diags.push(
+                    t(Msg::ConfigModelCollidesLegacyProviderSameName {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         diags
@@ -1697,14 +1750,15 @@ impl Config {
     /// mutation; the caller persists it through `ConfigStore` CAS. Errors if the
     /// provider is unknown or the target ids already exist in the new schema.
     pub fn upgrade_legacy_provider(&mut self, name: &str) -> Result<()> {
-        let provider = self
-            .providers
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("legacy provider `{name}` not found"))?;
+        let provider = self.providers.get(name).ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::ConfigLegacyProviderNotFound {
+                name: &name.to_string()
+            }))
+        })?;
         if self.provider_accounts.contains_key(name) || self.models.contains_key(name) {
-            anyhow::bail!(
-                "cannot upgrade `{name}`: a new-schema account or model already uses that id"
-            );
+            anyhow::bail!(t(Msg::ConfigUpgradeNewSchemaAccountModelAlready {
+                name: &name.to_string()
+            }));
         }
         let account = project_legacy_account(provider);
         let model = project_legacy_model(name, provider);
@@ -1762,19 +1816,19 @@ impl Config {
         let selection_id = selection
             .map(str::to_string)
             .or_else(|| self.effective_model_selection())
-            .ok_or_else(|| {
-                anyhow::anyhow!("no model selected (set `default_model` or `default_provider`)")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigModelSelectedSetDefaultModelDefault)))?;
         let models = self.logical_models();
-        let model = models
-            .get(&selection_id)
-            .ok_or_else(|| anyhow::anyhow!("model `{selection_id}` not found"))?;
+        let model = models.get(&selection_id).ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::ConfigModelNotFound {
+                selection_id: &selection_id.to_string()
+            }))
+        })?;
         let accounts = self.logical_accounts();
         let account = accounts.get(&model.account).ok_or_else(|| {
-            anyhow::anyhow!(
-                "model `{selection_id}` references unknown account `{}`",
-                model.account
-            )
+            anyhow::anyhow!(t(Msg::ConfigModelReferencesUnknownAccount2 {
+                selection_id: &selection_id.to_string(),
+                account: &model.account.to_string()
+            }))
         })?;
         let preset = provider_preset::preset_or_compatible(&account.provider);
         let base_url = account
@@ -1941,11 +1995,9 @@ pub struct MissingBoundApiKey(String);
 
 impl std::fmt::Display for MissingBoundApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "account `{}` has no value for its configured API key",
-            self.0
-        )
+        f.write_str(&crate::i18n::t(
+            crate::i18n::Msg::ConfigAccountHasNoApiKeyValue { id: &self.0 },
+        ))
     }
 }
 
@@ -3011,8 +3063,12 @@ impl Config {
     /// Use this at persistence and seed-import boundaries where accepting a
     /// partially valid document would incorrectly bless malformed input.
     pub fn load_strict(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
+        let content = std::fs::read_to_string(path).with_context(|| {
+            t(Msg::ConfigFailedReadConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         Self::parse_disk_content(&content, path)
     }
 
@@ -3026,15 +3082,24 @@ impl Config {
         // legacy tables; keep startup readable when the file is read-only.
         let _ = crate::store::ConfigStore::new(path).remove_legacy_pricing();
         let _ = crate::store::ConfigStore::new(path).migrate_web_search_default();
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
+        let content = std::fs::read_to_string(path).with_context(|| {
+            t(Msg::ConfigFailedReadConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         Self::parse_disk_content_tolerant(&content, path)
     }
 
     pub(crate) fn parse_disk_content(content: &str, path: &Path) -> Result<Self> {
         let mut config: Config = toml::from_str(content)
             .map_err(|e: toml::de::Error| anyhow::anyhow!("{}", e.message()))
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+            .with_context(|| {
+                t(Msg::ConfigFailedParseConfig {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
         migrate_legacy_lsp_default(&mut config);
         migrate_legacy_coding_round_default(&mut config);
         config.web_search.migrate_auto_default();
@@ -3048,7 +3113,12 @@ impl Config {
     ) -> Result<(Self, Vec<String>)> {
         let mut document: toml::Value = toml::from_str(content)
             .map_err(|e: toml::de::Error| anyhow::anyhow!("{}", e.message()))
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+            .with_context(|| {
+                t(Msg::ConfigFailedParseConfig {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
         let mut warnings = Vec::new();
         let mut quarantined: std::collections::BTreeMap<String, toml::Value> =
             std::collections::BTreeMap::new();
@@ -3066,15 +3136,24 @@ impl Config {
                 // be quarantined verbatim on the error path.
                 if let Err(error) = value.clone().try_into::<ProviderConfig>() {
                     providers.remove(&name);
-                    warnings.push(format!("[providers.{name}] was ignored: {error}"));
+                    warnings.push(
+                        t(Msg::ConfigProvidersIgnored {
+                            name: &name.to_string(),
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                    );
                     quarantined.insert(name, value);
                 }
             }
         }
 
-        let mut config: Config = document
-            .try_into()
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+        let mut config: Config = document.try_into().with_context(|| {
+            t(Msg::ConfigFailedParseConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         config.quarantined_providers = quarantined;
         migrate_legacy_lsp_default(&mut config);
         migrate_legacy_coding_round_default(&mut config);
@@ -3087,13 +3166,20 @@ impl Config {
             let unavailable = config.default_provider.clone();
             if let Some(fallback) = config.providers.keys().min().cloned() {
                 config.default_provider = fallback.clone();
-                warnings.push(format!(
-                    "default_provider \"{unavailable}\" was unavailable; using \"{fallback}\""
-                ));
+                warnings.push(
+                    t(Msg::ConfigDefaultProviderUnavailableUsing {
+                        unavailable: &unavailable.to_string(),
+                        fallback: &fallback.to_string(),
+                    })
+                    .into_owned(),
+                );
             } else {
-                warnings.push(format!(
-                    "default_provider \"{unavailable}\" was unavailable; no valid providers remain"
-                ));
+                warnings.push(
+                    t(Msg::ConfigDefaultProviderUnavailableValidProvidersRemain {
+                        unavailable: &unavailable.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         Ok((config, warnings))
@@ -3170,9 +3256,9 @@ impl Config {
         let name = selection
             .filter(|s| self.selection_exists(s))
             .or_else(first_catalog)
-            .ok_or_else(|| anyhow::anyhow!("No providers configured — run /login or /provider"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProvidersConfiguredRunLoginProvider)))?;
         self.provider_config_for_selection(&name)
-            .ok_or_else(|| anyhow::anyhow!("No providers configured — run /login or /provider"))
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProvidersConfiguredRunLoginProvider)))
     }
 
     /// Resolve the atomcode config dir. Pure function for testability —
@@ -3239,10 +3325,12 @@ impl Config {
             return SeedOutcome::Invalid("seed config has no default_provider set".to_string());
         }
         if !seed.providers.contains_key(&seed.default_provider) {
-            return SeedOutcome::Invalid(format!(
-                "seed config default_provider \"{}\" does not match any [providers.*] entry",
-                seed.default_provider
-            ));
+            return SeedOutcome::Invalid(
+                t(Msg::ConfigSeedConfigDefaultProviderMatchAny {
+                    default_provider: &seed.default_provider.to_string(),
+                })
+                .into_owned(),
+            );
         }
         if let Some(parent) = config_path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -6168,12 +6256,10 @@ impl QualityConfig {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.gates.is_empty() {
-            return Err(
-                "Quality has no configured gates. Configure [[quality.gates]] first.".into(),
-            );
+            return Err(t(Msg::ConfigQualityConfiguredGatesConfigureQualityGates).into());
         }
         if self.gates.len() > 16 {
-            return Err("Quality supports at most 16 gates.".into());
+            return Err(t(Msg::ConfigQualitySupportsMostGates).into());
         }
         let mut names = std::collections::HashSet::new();
         for gate in &self.gates {
@@ -6181,12 +6267,10 @@ impl QualityConfig {
                 || gate.command.trim().is_empty()
                 || !names.insert(&gate.name)
             {
-                return Err(
-                    "Quality gates need unique nonempty names and nonempty commands.".into(),
-                );
+                return Err(t(Msg::ConfigQualityGatesNeedUniqueNonemptyNames).into());
             }
             if !(1..=300).contains(&gate.timeout_secs) {
-                return Err("Quality timeout_secs must be between 1 and 300.".into());
+                return Err(t(Msg::ConfigQualityTimeoutSecsBetween).into());
             }
         }
         Ok(())

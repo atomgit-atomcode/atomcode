@@ -23,6 +23,7 @@
 //! would have to be edited every time a setting was added.
 
 use crate::i18n::{t, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::sync::Arc;
 
 /// The id of the setting that decides whether the window title carries a light.
@@ -157,7 +158,12 @@ impl KeybindingEditor {
                 } else if press.key == Key::Enter {
                     let name = crate::keymap::chord_name(key);
                     if self.keys.contains(&name) {
-                        self.error = Some(format!("duplicate shortcut {name}"));
+                        self.error = Some(
+                            pt(PMsg::TuiDuplicateShortcut2 {
+                                name: &name.to_string(),
+                            })
+                            .into_owned(),
+                        );
                     } else {
                         let mut keys = self.keys.clone();
                         keys.push(name);

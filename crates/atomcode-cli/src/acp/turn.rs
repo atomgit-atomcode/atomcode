@@ -1,5 +1,6 @@
 //! ACP session event delivery and prompt completion shared by v1 and v2.
 
+use atomcode_config::i18n::{t, Msg};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -818,16 +819,24 @@ fn runtime_notice(event: &AgentEvent) -> Option<String> {
             max_attempts,
             backoff_secs,
             ..
-        } => Some(format!(
-            "Retrying the provider in {backoff_secs}s (attempt {attempt} of {max_attempts})."
-        )),
+        } => Some(
+            t(Msg::AcpRetrying {
+                seconds: &backoff_secs.to_string(),
+                attempt: &attempt.to_string(),
+                of: &max_attempts.to_string(),
+            })
+            .into_owned(),
+        ),
         AgentEvent::RateLimited {
             auto_resuming: true,
             secs_until_reset,
             ..
         } => Some(match secs_until_reset {
-            Some(seconds) => format!("Rate limited. Retrying in {seconds}s."),
-            None => "Rate limited. Waiting to retry.".into(),
+            Some(seconds) => t(Msg::AcpRateLimitedFor {
+                seconds: &seconds.to_string(),
+            })
+            .into_owned(),
+            None => t(Msg::AcpRateLimited).into_owned(),
         }),
         _ => None,
     }
@@ -1025,22 +1034,22 @@ mod tests {
         for (event, text, facts) in [
             (
                 started,
-                "Compacting conversation context (requested).",
+                "正在压缩对话上下文（手动请求）。",
                 json!({"phase": "started", "trigger": "manual"}),
             ),
             (
                 committed,
-                "Conversation context compacted: 7 messages removed, 4096 → 1024 bytes.",
+                "对话上下文已压缩：移除 7 条消息，4096 → 1024 字节。",
                 json!({"phase": "finished", "trigger": "auto", "committed": true, "removed": 7, "bytesBefore": 4096, "bytesAfter": 1024}),
             ),
             (
                 refused,
-                "Compaction ended without changing the conversation.",
+                "压缩结束，对话没有变化。",
                 json!({"phase": "finished", "trigger": "overflow", "committed": false, "removed": 0, "bytesBefore": 4096, "bytesAfter": 4096}),
             ),
             (
                 failed,
-                "Conversation compaction failed.",
+                "压缩对话失败。",
                 json!({"phase": "failed", "trigger": "manual", "committed": false}),
             ),
         ] {
@@ -1078,7 +1087,7 @@ mod tests {
         };
         assert_eq!(
             super::runtime_notice(&event).as_deref(),
-            Some("Retrying the provider in 8s (attempt 2 of 3).")
+            Some("8 秒后重试模型服务（第 2 次，共 3 次）。")
         );
     }
 

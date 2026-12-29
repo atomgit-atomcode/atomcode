@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 // The Unix and Windows writers both flush a temporary file before replacing the destination.
 #[cfg(any(unix, target_os = "windows"))]
 use std::io::Write;
@@ -42,53 +43,69 @@ pub fn write_auth_file_secure(path: &Path, content: &str) -> Result<()> {
             .mode(0o600)
             .open(&tmp_path)
             .with_context(|| {
-                format!("Failed to create temp auth file at {}", tmp_path.display())
+                t(Msg::AuthFailedCreateTempAuthFile {
+                    tmp_path: &tmp_path.display().to_string(),
+                })
+                .into_owned()
             })?;
 
         file.write_all(content.as_bytes())
-            .context("Failed to write auth content")?;
-        file.sync_all().context("Failed to sync auth file")?;
+            .context(t(Msg::AuthFailedWriteAuthContent))?;
+        file.sync_all().context(t(Msg::AuthFailedSyncAuthFile))?;
         drop(file);
 
         std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "Failed to atomically replace auth file from {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
+            t(Msg::AuthFailedAtomicallyReplaceAuthFile {
+                tmp_path: &tmp_path.display().to_string(),
+                path: &path.display().to_string(),
+            })
+            .into_owned()
         })?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to chmod 600 {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                t(Msg::AuthFailedChmod {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            },
+        )?;
     }
 
     #[cfg(target_os = "windows")]
     {
         let parent = path
             .parent()
-            .context("Invalid auth file path — please use /login again")?;
+            .context(t(Msg::AuthInvalidAuthFilePathPleaseUse))?;
         let mut temp =
             atomcode_config::windows_private_file::tempfile_in(parent).with_context(|| {
-                format!("Failed to create temp auth file beside {}", path.display())
+                t(Msg::AuthFailedCreateTempAuthFileBeside {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
             })?;
         temp.write_all(content.as_bytes())
-            .context("Failed to write auth content")?;
+            .context(t(Msg::AuthFailedWriteAuthContent))?;
         temp.as_file()
             .sync_all()
-            .context("Failed to sync auth file")?;
+            .context(t(Msg::AuthFailedSyncAuthFile))?;
         temp.persist(path)
             .map_err(|error| error.error)
             .with_context(|| {
-                format!(
-                    "Failed to atomically replace auth file at {}",
-                    path.display()
-                )
+                t(Msg::AuthFailedAtomicallyReplaceAuthFile2 {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
             })?;
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        std::fs::write(path, content)
-            .with_context(|| format!("Failed to write auth file at {}", path.display()))?;
+        std::fs::write(path, content).with_context(|| {
+            t(Msg::AuthFailedWriteAuthFile {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
     }
 
     Ok(())
@@ -101,33 +118,53 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     if path.is_dir() {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("Failed to chmod 700 {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                t(Msg::AuthFailedChmod2 {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            },
+        )?;
         return Ok(());
     }
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory for {}", path.display())
+                t(Msg::AuthFailedCreateParentDirectory {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
             })?;
         }
     }
 
     let mut builder = DirBuilder::new();
     builder.mode(0o700);
-    builder
-        .create(path)
-        .with_context(|| format!("Failed to create auth directory {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("Failed to chmod 700 {}", path.display()))?;
+    builder.create(path).with_context(|| {
+        t(Msg::AuthFailedCreateAuthDirectory {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).with_context(|| {
+        t(Msg::AuthFailedChmod2 {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("Failed to create auth directory {}", path.display()))?;
+    std::fs::create_dir_all(path).with_context(|| {
+        t(Msg::AuthFailedCreateAuthDirectory {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(())
 }
 

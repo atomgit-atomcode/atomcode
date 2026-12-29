@@ -1047,7 +1047,7 @@ pub trait Plugins: Send + Sync {
     async fn untrust(&self, plugin: &str, marketplace: &str) -> Result<String, String>;
 
     async fn dsh_index(&self, _url: &str) -> Result<String, String> {
-        Err("DSH index unavailable".to_owned())
+        Err(pt(PMsg::TuiDshIndexUnavailable).into_owned())
     }
 
     async fn dsh_install(
@@ -1058,7 +1058,7 @@ pub trait Plugins: Send + Sync {
         builds: Vec<String>,
     ) -> Result<String, String> {
         if registry.is_some() || !builds.is_empty() {
-            return Err("DSH install options unavailable".to_owned());
+            return Err(pt(PMsg::TuiDshInstallOptionsUnavailable).into_owned());
         }
         self.install(spec, DSH_SOURCE, scope).await
     }

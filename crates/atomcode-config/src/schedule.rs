@@ -1,3 +1,4 @@
+use crate::i18n::{t as pt, Msg as PMsg};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -100,7 +101,10 @@ fn task_path_in(root: &std::path::Path, id: &str) -> std::io::Result<PathBuf> {
     if !valid_id(id) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("invalid scheduled task id {id:?}"),
+            pt(PMsg::ConfigInvalidScheduledTaskId {
+                id: &format!("{:?}", id),
+            })
+            .into_owned(),
         ));
     }
     Ok(root.join(format!("{id}.json")))
@@ -222,14 +226,16 @@ pub fn auto_was_downgraded(task: &ScheduleTask) -> bool {
 /// runner and the CLI's — say the same thing. A task that asked for `auto` and
 /// did not get it is otherwise indistinguishable from one that ran as asked,
 /// and the difference is exactly "shell commands will be refused".
-pub const AUTO_DOWNGRADED_NOTE: &str = "permission mode `auto` was downgraded to `accept_edits` \
-     for this unattended run (set allow_unattended_auto to keep `auto`)";
+fn auto_downgraded_note() -> std::borrow::Cow<'static, str> {
+    crate::i18n::t(crate::i18n::Msg::ScheduleAutoDowngraded)
+}
 
-/// Put [`AUTO_DOWNGRADED_NOTE`] in front of whatever the run already reported.
+/// Put [`auto_downgraded_note`] in front of whatever the run already reported.
 pub fn with_auto_downgrade_note(existing: Option<String>) -> Option<String> {
+    let note = auto_downgraded_note();
     Some(match existing {
-        Some(text) => format!("{AUTO_DOWNGRADED_NOTE}; {text}"),
-        None => AUTO_DOWNGRADED_NOTE.to_string(),
+        Some(text) => format!("{note}; {text}"),
+        None => note.into_owned(),
     })
 }
 

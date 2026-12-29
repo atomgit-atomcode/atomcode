@@ -10,6 +10,7 @@
 //! control need it, and neither should have to depend on the other to ask.
 
 use crate::config::Config;
+use crate::i18n::{t, Msg};
 use sha2::{Digest, Sha256};
 
 /// The fingerprint of the configuration `provider_name` names, as configured
@@ -17,7 +18,10 @@ use sha2::{Digest, Sha256};
 /// compare equal to another fingerprint of nothing.
 pub fn provider_fingerprint(config: &Config, provider_name: &str) -> Result<String, String> {
     if !config.selection_exists(provider_name) {
-        return Err(format!("provider {provider_name:?} not found"));
+        return Err(t(Msg::ConfigProviderNotFound {
+            provider_name: &format!("{:?}", provider_name),
+        })
+        .into_owned());
     }
     let mut normalized = config.clone();
     normalized.default_provider = provider_name.to_string();
@@ -29,11 +33,19 @@ pub fn provider_fingerprint(config: &Config, provider_name: &str) -> Result<Stri
     // Config contains HashMaps whose iteration order differs from one load to
     // the next. A Value alone does not settle it: a dependency can turn on
     // `serde_json/preserve_order`, and then it keeps that order.
-    let mut canonical = serde_json::to_value(&normalized)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
+    let mut canonical = serde_json::to_value(&normalized).map_err(|error| {
+        t(Msg::ConfigSerializeProviderConfigurationFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     canonical.sort_all_objects();
-    let bytes = serde_json::to_vec(&canonical)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
+    let bytes = serde_json::to_vec(&canonical).map_err(|error| {
+        t(Msg::ConfigSerializeProviderConfigurationFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 

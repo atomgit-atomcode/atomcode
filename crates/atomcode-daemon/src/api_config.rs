@@ -1,5 +1,6 @@
 use atomcode_config::config::provider::ProviderConfig;
 use atomcode_config::config::Config;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::ConfigStore;
 use axum::{response::IntoResponse, Json};
 
@@ -39,7 +40,10 @@ pub(crate) fn load_config() -> Result<Config, String> {
             if is_missing {
                 Ok(empty_config())
             } else {
-                Err(format!("Failed to load config: {:#}", e))
+                Err(t(Msg::WebFailedLoadConfig {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned())
             }
         }
     }
@@ -261,10 +265,10 @@ pub(crate) fn provider_info(
 pub(crate) fn validate_provider_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("Provider name cannot be empty".into());
+        return Err(t(Msg::WebProviderNameCannotEmpty).into());
     }
     if trimmed == "." || trimmed == ".." {
-        return Err("Provider name cannot be '.' or '..'".into());
+        return Err(t(Msg::WebProviderNameCannot).into());
     }
     if trimmed.contains('/')
         || trimmed.contains('\\')
@@ -273,9 +277,7 @@ pub(crate) fn validate_provider_name(name: &str) -> Result<String, String> {
         || trimmed.contains('\r')
         || trimmed.contains('\t')
     {
-        return Err(
-            "Provider name cannot contain /, \\, NUL, newline, carriage return, or tab".into(),
-        );
+        return Err(t(Msg::WebProviderNameContainNulNewlineCarriage).into());
     }
     Ok(trimmed.to_string())
 }
@@ -289,7 +291,12 @@ pub(crate) fn update_config(
     ConfigStore::default_store()
         .update(mutate)
         .map(|commit| commit.snapshot.config)
-        .map_err(|e| format!("Failed to update config: {e:#}"))
+        .map_err(|e| {
+            t(Msg::WebFailedUpdateConfig {
+                error: &format!("{:#}", e),
+            })
+            .into_owned()
+        })
 }
 
 // ============================================================================
@@ -575,12 +582,19 @@ pub(crate) async fn set_mode_models(
         atomcode_config::mode_models::patch_bindings(document, &bindings)
     });
     match result {
-        Ok(_) => {
-            match crate::native_live::update_mode_bindings(bindings).await {
-                Ok(())|Err(crate::live_hub::HubError::Unbound)=>get_mode_models().await,
-                Err(error)=>json_error(axum::http::StatusCode::CONFLICT, format!("Mode preferences saved, but live application failed: {error:?}. Reload before switching modes.")).into_response(),
-            }
+        Ok(_) => match crate::native_live::update_mode_bindings(bindings).await {
+            Ok(()) | Err(crate::live_hub::HubError::Unbound) => get_mode_models().await,
+            Err(error) => json_error(
+                axum::http::StatusCode::CONFLICT,
+                t(Msg::WebModePreferencesSavedLiveApplicationFailed {
+                    error: &format!("{:?}", error),
+                })
+                .into_owned(),
+            )
+            .into_response(),
         },
-        Err(error) => json_error(axum::http::StatusCode::BAD_REQUEST, format!("{error:#}")).into_response(),
+        Err(error) => {
+            json_error(axum::http::StatusCode::BAD_REQUEST, format!("{error:#}")).into_response()
+        }
     }
 }

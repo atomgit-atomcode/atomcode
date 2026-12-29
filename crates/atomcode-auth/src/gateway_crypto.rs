@@ -4,6 +4,7 @@
 //! requires both the `codingplan-crypto` feature and a nonzero algorithm version;
 //! enabling the feature with the public placeholder still leaves signing unavailable.
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use thiserror::Error;
 
 pub trait RequestSigner: Send + Sync {
@@ -28,9 +29,9 @@ pub struct SignOutput {
 
 #[derive(Debug, Error)]
 pub enum SignError {
-    #[error("signer unavailable in this build")]
+    #[error("{}", pt(PMsg::AuthSignerUnavailable))]
     Unavailable,
-    #[error("signing-key derivation failed: {0}")]
+    #[error("{}", pt(PMsg::AuthSigningKeyDerivationFailed { error: &.0 }))]
     Derive(String),
 }
 

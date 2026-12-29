@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_kernel::message::{
     ImageContent, Message as KernelMessage, Role as KernelRole, LEGACY_COLD_SUMMARY_ORIGIN,
     LEGACY_COLD_SUMMARY_PREFIX,
@@ -54,12 +55,12 @@ pub enum CatalogSessionPreviewError {
 
 impl std::fmt::Display for CatalogSessionPreviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::InvalidLocation => "invalid session preview location",
-            Self::Corrupt => "session preview data is corrupt",
-            Self::TooLarge => "session preview data is too large",
-            Self::Unavailable => "session preview is unavailable",
-        })
+        f.write_str(&pt(match self {
+            Self::InvalidLocation => PMsg::WebPreviewInvalidLocation,
+            Self::Corrupt => PMsg::WebPreviewCorrupt,
+            Self::TooLarge => PMsg::WebPreviewTooLarge,
+            Self::Unavailable => PMsg::WebPreviewUnavailable,
+        }))
     }
 }
 
@@ -435,7 +436,7 @@ fn normalize_legacy_turns(session: &LegacySession) -> anyhow::Result<NormalizedL
 
         let turn_id = u64::try_from(turn_stats.len())?
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("legacy turn id overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebLegacyTurnIdOverflow)))?;
         boundaries.push(LegacyTurnBoundary {
             after_message: stat.after_message,
             turn_id,
@@ -501,7 +502,7 @@ fn convert_legacy_session_with_diagnostic(
     let working_dir = session
         .working_dir
         .to_str()
-        .ok_or_else(|| anyhow::anyhow!("legacy working directory is not valid UTF-8"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebLegacyWorkingDirectoryNotValidUtf)))?
         .to_string();
     let created_at = seconds_to_millis(session.created_at, "created_at")?;
     let updated_at = seconds_to_millis(session.updated_at, "updated_at")?;
@@ -516,19 +517,19 @@ fn convert_legacy_session_with_diagnostic(
             .iter()
             .map(|display| {
                 if display.after_message > session.messages.len() {
-                    anyhow::bail!("legacy presentation position is outside the message history")
+                    anyhow::bail!(pt(PMsg::WebLegacyPresentationPositionOutsideMessageHistory))
                 }
                 let role = match display.message.role.as_str() {
                     "User" => PresentationRole::User,
                     "Assistant" => PresentationRole::Assistant,
                     role => {
-                        anyhow::bail!(
-                            "legacy presentation role {role:?} is not supported by schema v1"
-                        )
+                        anyhow::bail!(pt(PMsg::WebLegacyPresentationRoleSupportedSchemaV1 {
+                            role: &format!("{:?}", role)
+                        }))
                     }
                 };
                 let LegacyContent::Text(text) = &display.message.content else {
-                    anyhow::bail!("legacy presentation content is not plain text")
+                    anyhow::bail!(pt(PMsg::WebLegacyPresentationContentNotPlainText))
                 };
                 Ok(PresentationEntry {
                     anchor: anchor_from_normalized_legacy_position(
@@ -626,16 +627,14 @@ fn adopt_unconfirmed_native(
     for _ in 0..MAX_IMPORT_CAS_RETRIES {
         if expected_meta.owner == StorageOwner::Native {
             let snapshot = expected_snapshot.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "owner=native session {:?} is missing its snapshot",
-                    lease.id()
-                )
+                anyhow::anyhow!(pt(PMsg::WebOwnerNativeSessionMissingSnapshot {
+                    id: &format!("{:?}", lease.id())
+                }))
             })?;
             let presentation = expected_presentation.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "owner=native session {:?} is missing presentation",
-                    lease.id()
-                )
+                anyhow::anyhow!(pt(PMsg::WebOwnerNativeSessionMissingPresentation {
+                    id: &format!("{:?}", lease.id())
+                }))
             })?;
             return Ok(ImportOutcome {
                 status: ImportStatus::AlreadyNative,
@@ -646,17 +645,15 @@ fn adopt_unconfirmed_native(
             });
         }
         if expected_meta.owner != StorageOwner::Unconfirmed {
-            anyhow::bail!(
-                "session {:?} changed owner to {:?} during native adoption",
-                lease.id(),
-                expected_meta.owner
-            )
+            anyhow::bail!(pt(PMsg::WebSessionChangedOwnerDuringNativeAdoption {
+                id: &format!("{:?}", lease.id()),
+                owner: &format!("{:?}", expected_meta.owner)
+            }))
         }
         let snapshot = expected_snapshot.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "session {:?} lost its snapshot during native adoption",
-                lease.id()
-            )
+            anyhow::anyhow!(pt(PMsg::WebSessionLostSnapshotDuringNativeAdoption {
+                id: &format!("{:?}", lease.id())
+            }))
         })?;
         let presentation = expected_presentation.clone().unwrap_or_default();
         let mut committed_meta = expected_meta.clone();
@@ -694,10 +691,9 @@ fn adopt_unconfirmed_native(
             }
         }
     }
-    anyhow::bail!(
-        "session {:?} changed repeatedly during native adoption; retry",
-        lease.id()
-    )
+    anyhow::bail!(pt(PMsg::WebSessionChangedRepeatedlyDuringNativeAdoption {
+        id: &format!("{:?}", lease.id())
+    }))
 }
 
 fn import_metadata_only_with_cas(
@@ -712,17 +708,15 @@ fn import_metadata_only_with_cas(
 ) -> anyhow::Result<ImportOutcome> {
     for _ in 0..MAX_IMPORT_CAS_RETRIES {
         if expected_meta.owner != StorageOwner::Unconfirmed {
-            anyhow::bail!(
-                "session {:?} changed owner to {:?} during metadata-only import",
-                lease.id(),
-                expected_meta.owner
-            )
+            anyhow::bail!(pt(PMsg::WebSessionChangedOwnerDuringMetadataImport {
+                id: &format!("{:?}", lease.id()),
+                owner: &format!("{:?}", expected_meta.owner)
+            }))
         }
         let original_snapshot = expected_snapshot.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "session {:?} lost its snapshot during metadata-only import",
-                lease.id()
-            )
+            anyhow::anyhow!(pt(PMsg::WebSessionLostSnapshotDuringMetadataImport {
+                id: &format!("{:?}", lease.id())
+            }))
         })?;
         let mut rebased = converted.clone();
         rebase_converted_turn_ids(&mut rebased, original_snapshot.turn_counter)?;
@@ -747,7 +741,7 @@ fn import_metadata_only_with_cas(
             meta.turn_stats.extend(native_suffix);
         }
         meta.turn_count = u32::try_from(meta.turn_stats.len())
-            .map_err(|_| anyhow::anyhow!("native turn stat count exceeds u32"))?;
+            .map_err(|_| anyhow::anyhow!(pt(PMsg::WebNativeTurnStatCountExceedsU32)))?;
         snapshot.turn_counter = snapshot.turn_counter.max(
             meta.turn_stats
                 .iter()
@@ -756,7 +750,7 @@ fn import_metadata_only_with_cas(
                 .unwrap_or(0),
         );
         meta.message_count = u32::try_from(snapshot.messages.len())
-            .map_err(|_| anyhow::anyhow!("native snapshot message count exceeds u32"))?;
+            .map_err(|_| anyhow::anyhow!(pt(PMsg::WebNativeSnapshotMessageCountExceedsU32)))?;
         meta.owner = StorageOwner::Native;
         meta.import_info = Some(ImportInfo {
             legacy_schema: LEGACY_SCHEMA.into(),
@@ -798,10 +792,9 @@ fn import_metadata_only_with_cas(
             }
         }
     }
-    anyhow::bail!(
-        "session {:?} changed repeatedly during metadata-only import; retry",
-        lease.id()
-    )
+    anyhow::bail!(pt(PMsg::WebSessionChangedRepeatedlyDuringMetadataImport {
+        id: &format!("{:?}", lease.id())
+    }))
 }
 
 /// Resolve a session's storage state and, when needed, publish native ownership.
@@ -860,13 +853,17 @@ fn converge_session_with_retries(
                     info.kind == ImportKind::MetadataOnly && info.source_sha256 == sha256_hex(bytes)
                 });
             if recoverable_empty_import {
-                let legacy: LegacySession = serde_json::from_slice(bytes)
-                    .map_err(|error| anyhow::anyhow!("invalid legacy session {id:?}: {error}"))?;
+                let legacy: LegacySession = serde_json::from_slice(bytes).map_err(|error| {
+                    anyhow::anyhow!(pt(PMsg::WebInvalidLegacySession {
+                        id: &format!("{:?}", id),
+                        error: &error.to_string()
+                    }))
+                })?;
                 if legacy.id != id {
-                    anyhow::bail!(
-                        "legacy filename id {id:?} does not match stored id {:?}",
-                        legacy.id
-                    )
+                    anyhow::bail!(pt(PMsg::WebLegacyFilenameIdMatchStoredId {
+                        id: &format!("{:?}", id),
+                        id2: &format!("{:?}", legacy.id)
+                    }))
                 }
                 let (converted, diagnostic) = convert_legacy_session_with_diagnostic(&legacy)?;
                 if !converted.snapshot.messages.is_empty() {
@@ -880,7 +877,7 @@ fn converge_session_with_retries(
                     recovered_meta.updated_at = recovered_meta.updated_at.max(meta.updated_at);
                     recovered_meta.message_count = u32::try_from(converted.snapshot.messages.len())
                         .map_err(|_| {
-                            anyhow::anyhow!("native snapshot message count exceeds u32")
+                            anyhow::anyhow!(pt(PMsg::WebNativeSnapshotMessageCountExceedsU32))
                         })?;
                     recovered_meta.owner = StorageOwner::Native;
                     recovered_meta.import_info = Some(ImportInfo {
@@ -910,9 +907,11 @@ fn converge_session_with_retries(
                         }
                         NativeImportCommitOutcome::Conflict { .. } => {
                             if remaining_retries == 0 {
-                                anyhow::bail!(
-                                    "session {id:?} changed repeatedly during empty import recovery; retry"
-                                )
+                                anyhow::bail!(pt(
+                                    PMsg::WebSessionChangedRepeatedlyDuringEmptyImport {
+                                        id: &format!("{:?}", id)
+                                    }
+                                ))
                             }
                             return converge_session_with_retries(
                                 manager,
@@ -997,9 +996,9 @@ fn converge_session_with_retries(
     };
 
     if legacy_bytes.is_some() && existing_snapshot.is_some() && existing_meta.is_none() {
-        anyhow::bail!(
-            "session {id:?} has an ambiguous native snapshot without storage ownership metadata; refusing automatic legacy cutover"
-        )
+        anyhow::bail!(pt(PMsg::WebSessionAmbiguousNativeSnapshotWithoutStorage {
+            id: &format!("{:?}", id)
+        }))
     }
 
     let Some(legacy_bytes) = legacy_bytes else {
@@ -1013,20 +1012,28 @@ fn converge_session_with_retries(
                     existing_presentation,
                 )
             }
-            (None, None) => Err(anyhow::anyhow!("session {id:?} was not found")),
-            _ => Err(anyhow::anyhow!(
-                "session {id:?} has incomplete native storage and no legacy source"
-            )),
+            (None, None) => Err(anyhow::anyhow!(pt(PMsg::WebSessionNotFound7 {
+                id: &format!("{:?}", id)
+            }))),
+            _ => Err(anyhow::anyhow!(pt(
+                PMsg::WebSessionIncompleteNativeStorageLegacySource {
+                    id: &format!("{:?}", id)
+                }
+            ))),
         };
     };
 
-    let legacy: LegacySession = serde_json::from_slice(&legacy_bytes)
-        .map_err(|error| anyhow::anyhow!("invalid legacy session {id:?}: {error}"))?;
+    let legacy: LegacySession = serde_json::from_slice(&legacy_bytes).map_err(|error| {
+        anyhow::anyhow!(pt(PMsg::WebInvalidLegacySession {
+            id: &format!("{:?}", id),
+            error: &error.to_string()
+        }))
+    })?;
     if legacy.id != id {
-        anyhow::bail!(
-            "legacy filename id {id:?} does not match stored id {:?}",
-            legacy.id
-        )
+        anyhow::bail!(pt(PMsg::WebLegacyFilenameIdMatchStoredId {
+            id: &format!("{:?}", id),
+            id2: &format!("{:?}", legacy.id)
+        }))
     }
     let (converted, diagnostic) = convert_legacy_session_with_diagnostic(&legacy)?;
     let empty_unconfirmed_stub = existing_meta
@@ -1042,7 +1049,9 @@ fn converge_session_with_retries(
         existing_snapshot.is_some() && !force_legacy && !empty_unconfirmed_stub;
     if preserve_native_snapshot {
         let meta = existing_meta.ok_or_else(|| {
-            anyhow::anyhow!("session {id:?} has a native snapshot without ownership metadata")
+            anyhow::anyhow!(pt(PMsg::WebSessionNativeSnapshotWithoutOwnershipMetadata {
+                id: &format!("{:?}", id)
+            }))
         })?;
         return import_metadata_only_with_cas(
             manager,
@@ -1075,7 +1084,7 @@ fn converge_session_with_retries(
             .unwrap_or(0),
     );
     meta.message_count = u32::try_from(snapshot.messages.len())
-        .map_err(|_| anyhow::anyhow!("native snapshot message count exceeds u32"))?;
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::WebNativeSnapshotMessageCountExceedsU32)))?;
     meta.owner = StorageOwner::Native;
     meta.import_info = Some(ImportInfo {
         legacy_schema: LEGACY_SCHEMA.into(),
@@ -1098,7 +1107,9 @@ fn converge_session_with_retries(
         &intent,
     )? {
         if remaining_retries == 0 {
-            anyhow::bail!("session {id:?} changed repeatedly during full legacy import; retry")
+            anyhow::bail!(pt(PMsg::WebSessionChangedRepeatedlyDuringFullLegacy {
+                id: &format!("{:?}", id)
+            }))
         }
         return converge_session_with_retries(manager, lease, remaining_retries - 1);
     }
@@ -1689,14 +1700,16 @@ fn load_catalog_session_in_root(
     }
 
     if entry.presence == CatalogPresence::NativeOnly {
-        let meta =
-            meta.ok_or_else(|| anyhow::anyhow!("native session {:?} has no metadata", entry.id))?;
+        let meta = meta.ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::WebNativeSessionNoMetadata {
+                id: &format!("{:?}", entry.id)
+            }))
+        })?;
         if meta.owner != StorageOwner::Unconfirmed {
-            anyhow::bail!(
-                "native-only session {:?} has incompatible owner {:?}",
-                entry.id,
-                meta.owner
-            )
+            anyhow::bail!(pt(PMsg::WebNativeSessionIncompatibleOwner {
+                id: &format!("{:?}", entry.id),
+                owner: &format!("{:?}", meta.owner)
+            }))
         }
         // Pre-owner native sessions have a valid meta + snapshot but no
         // presentation sidecar. Resolve that historical state through the same
@@ -1713,14 +1726,17 @@ fn load_catalog_session_in_root(
     }
 
     let bytes = manager.read_legacy_bytes(&entry.id)?;
-    let legacy: LegacySession = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow::anyhow!("invalid legacy session {:?}: {error}", entry.id))?;
+    let legacy: LegacySession = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!(pt(PMsg::WebInvalidLegacySession {
+            id: &format!("{:?}", entry.id),
+            error: &error.to_string()
+        }))
+    })?;
     if legacy.id != entry.id {
-        anyhow::bail!(
-            "legacy filename id {:?} does not match stored id {:?}",
-            entry.id,
-            legacy.id
-        )
+        anyhow::bail!(pt(PMsg::WebLegacyFilenameIdMatchStoredId {
+            id: &format!("{:?}", entry.id),
+            id2: &format!("{:?}", legacy.id)
+        }))
     }
     Ok((convert_legacy_session(&legacy)?.into(), None))
 }
@@ -1738,7 +1754,10 @@ pub fn rename_catalog_session_in_project(
         false,
     )?
     .ok_or_else(|| {
-        anyhow::anyhow!("session {project_bucket}/{id} rejected a user rename unexpectedly")
+        anyhow::anyhow!(pt(PMsg::WebSessionRejectedUserRenameUnexpectedly {
+            project_bucket: &project_bucket.to_string(),
+            id: &id.to_string()
+        }))
     })
 }
 
@@ -1780,7 +1799,12 @@ fn rename_catalog_session_in_project_root(
                 .collect();
             reject_matching_catalog_diagnostic(&project_diagnostics, id)
                 .err()
-                .unwrap_or_else(|| anyhow::anyhow!("session {project_bucket}/{id} not found"))
+                .unwrap_or_else(|| {
+                    anyhow::anyhow!(pt(PMsg::WebSessionNotFound6 {
+                        project_bucket: &project_bucket.to_string(),
+                        id: &id.to_string()
+                    }))
+                })
         })?;
     rename_catalog_entry_in_root(sessions_root, entry, new_name, ai)
 }
@@ -1897,7 +1921,10 @@ fn append_catalog_presentation_in_root(
             converge_session(&manager, &lease)?;
             cutover_lease = Some(lease);
         }
-        None => anyhow::bail!("session {project_bucket}/{id} not found"),
+        None => anyhow::bail!(pt(PMsg::WebSessionNotFound6 {
+            project_bucket: &project_bucket.to_string(),
+            id: &id.to_string()
+        })),
     }
     let count = manager.append_presentation_at_latest_valid_turn(id, messages)?;
     drop(cutover_lease);
@@ -1935,7 +1962,9 @@ fn delete_catalog_session_in_root(
 
 pub(crate) fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
     if project_bucket.len() != 16 || !project_bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("invalid project bucket {project_bucket:?}")
+        anyhow::bail!(pt(PMsg::WebInvalidProjectBucket {
+            project_bucket: &format!("{:?}", project_bucket)
+        }))
     }
     Ok(())
 }
@@ -1956,7 +1985,9 @@ fn reject_matching_catalog_diagnostic(
         return Ok(());
     };
     if matches.next().is_some() {
-        anyhow::bail!("session query {query:?} matches multiple damaged catalog entries")
+        anyhow::bail!(pt(PMsg::WebSessionQueryMatchesMultipleDamagedCatalog {
+            query: &format!("{:?}", query)
+        }))
     }
     anyhow::bail!("{}: {}", first.path.display(), first.message)
 }
@@ -1982,8 +2013,11 @@ fn rename_catalog_entry_in_root(
         || native_meta.as_ref().map(|meta| &meta.owner) == Some(&StorageOwner::Native);
     let mut cutover_lease = None;
     let meta = if use_native {
-        native_meta
-            .ok_or_else(|| anyhow::anyhow!("native session {:?} has no metadata", entry.id))?
+        native_meta.ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::WebNativeSessionNoMetadata {
+                id: &format!("{:?}", entry.id)
+            }))
+        })?
     } else {
         let lease = manager.acquire_lease(&entry.id)?;
         let outcome = converge_session(&manager, &lease)?;
@@ -2046,7 +2080,7 @@ fn rebase_converted_turn_ids(
         stat.turn_id = stat
             .turn_id
             .checked_add(base)
-            .ok_or_else(|| anyhow::anyhow!("imported turn id overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebImportedTurnIdOverflow)))?;
     }
     for entry in &mut converted.presentation.entries {
         if let atomcode_capabilities::session::DisplayAnchor::AfterTurn { turn_id } =
@@ -2054,14 +2088,14 @@ fn rebase_converted_turn_ids(
         {
             *turn_id = turn_id
                 .checked_add(base)
-                .ok_or_else(|| anyhow::anyhow!("presentation turn id overflow"))?;
+                .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebPresentationTurnIdOverflow)))?;
         }
     }
     converted.snapshot.turn_counter = converted
         .snapshot
         .turn_counter
         .checked_add(base)
-        .ok_or_else(|| anyhow::anyhow!("snapshot turn counter overflow"))?;
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSnapshotTurnCounterOverflow)))?;
     Ok(())
 }
 
@@ -2087,14 +2121,17 @@ fn repair_metadata_only_sidecars(
             "re-auditing metadata-only importer v3 output; presentation removed by the old v3 importer cannot be reconstructed automatically"
         );
     }
-    let legacy: LegacySession = serde_json::from_slice(legacy_bytes)
-        .map_err(|error| anyhow::anyhow!("invalid legacy session {:?}: {error}", meta.id))?;
+    let legacy: LegacySession = serde_json::from_slice(legacy_bytes).map_err(|error| {
+        anyhow::anyhow!(pt(PMsg::WebInvalidLegacySession {
+            id: &format!("{:?}", meta.id),
+            error: &error.to_string()
+        }))
+    })?;
     if legacy.id != meta.id {
-        anyhow::bail!(
-            "legacy filename id {:?} does not match stored id {:?}",
-            meta.id,
-            legacy.id
-        )
+        anyhow::bail!(pt(PMsg::WebLegacyFilenameIdMatchStoredId {
+            id: &format!("{:?}", meta.id),
+            id2: &format!("{:?}", legacy.id)
+        }))
     }
     let (converted, _) = convert_legacy_session_with_diagnostic(&legacy)?;
     let expected = &converted.meta.turn_stats;
@@ -2177,11 +2214,19 @@ fn seconds_to_millis(seconds: u64, field: &str) -> anyhow::Result<i64> {
     i64::try_from(seconds)
         .ok()
         .and_then(|seconds| seconds.checked_mul(1_000))
-        .ok_or_else(|| anyhow::anyhow!("legacy {field} overflows epoch milliseconds"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::WebLegacyOverflowsEpochMilliseconds {
+                field: &field.to_string()
+            }))
+        })
 }
 
 fn checked_u32(value: usize, field: &str) -> anyhow::Result<u32> {
-    u32::try_from(value).map_err(|_| anyhow::anyhow!("legacy {field} exceeds u32"))
+    u32::try_from(value).map_err(|_| {
+        anyhow::anyhow!(pt(PMsg::WebLegacyExceedsU32 {
+            field: &field.to_string()
+        }))
+    })
 }
 
 fn validate_tool_pairing(messages: &[KernelMessage]) -> anyhow::Result<()> {
@@ -2194,24 +2239,28 @@ fn validate_tool_pairing(messages: &[KernelMessage]) -> anyhow::Result<()> {
             let call_id = message
                 .tool_call_id
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("legacy tool pairing has a result without id"))?;
+                .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebLegacyToolPairingResultWithoutId)))?;
             if !pending.remove(call_id) {
-                anyhow::bail!("legacy tool pairing has an orphan or duplicate result: {call_id}")
+                anyhow::bail!(pt(PMsg::WebLegacyToolPairingOrphanDuplicateResult {
+                    call_id: &call_id.to_string()
+                }))
             }
             continue;
         }
 
         if !pending.is_empty() {
-            anyhow::bail!("legacy tool pairing has dangling calls before the next message")
+            anyhow::bail!(pt(PMsg::WebLegacyToolPairingDanglingCallsBefore))
         }
         for call in &message.tool_calls {
             if !seen.insert(call.id.as_str()) || !pending.insert(call.id.as_str()) {
-                anyhow::bail!("legacy tool pairing has a duplicate call id: {}", call.id)
+                anyhow::bail!(pt(PMsg::WebLegacyToolPairingDuplicateCallId {
+                    id: &call.id.to_string()
+                }))
             }
         }
     }
     if !pending.is_empty() {
-        anyhow::bail!("legacy tool pairing has dangling calls at end of history")
+        anyhow::bail!(pt(PMsg::WebLegacyToolPairingDanglingCallsEnd))
     }
     Ok(())
 }

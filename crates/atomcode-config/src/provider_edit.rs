@@ -13,6 +13,7 @@
 //! default dangling are all questions about the configuration as a value. This
 //! module only knows how to put an answer into the file.
 
+use crate::i18n::{t as pt, Msg as PMsg};
 use anyhow::Result;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike, Value};
 
@@ -341,7 +342,9 @@ fn sub_table<'a>(
     }
     let parent_item = &mut root[parent];
     let Some(parent_table) = parent_item.as_table_like_mut() else {
-        anyhow::bail!("`{parent}` in the config file is not a table");
+        anyhow::bail!(pt(PMsg::ConfigConfigFileNotTable {
+            parent: &parent.to_string()
+        }));
     };
     if !parent_table.contains_key(id) {
         // In an inline parent this becomes an inline table of its own.
@@ -350,7 +353,12 @@ fn sub_table<'a>(
     parent_table
         .get_mut(id)
         .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| anyhow::anyhow!("`{parent}.{id}` in the config file is not a table"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::ConfigConfigFileNotTable2 {
+                parent: &parent.to_string(),
+                id: &id.to_string()
+            }))
+        })
 }
 
 fn existing_sub_table<'a>(
@@ -733,7 +741,7 @@ pub fn put_headers(
         let value = value
             .as_deref()
             .or(stored)
-            .ok_or_else(|| anyhow::anyhow!("Cannot preserve a header that is not stored"))?;
+            .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ConfigCannotPreserveHeaderNotStored)))?;
         next.insert(name, value.into());
     }
     if next.is_empty() {

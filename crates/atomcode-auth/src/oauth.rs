@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -117,14 +118,17 @@ fn network_connect_hint(err: &reqwest::Error) -> Option<std::borrow::Cow<'static
 /// network hint as INNER context (below `ctx`) when the error is
 /// connect/timeout — so the display leads with `ctx` and supplements with
 /// proxy guidance. Shared by the login GET/exchange calls.
-fn with_login_context<T>(result: reqwest::Result<T>, ctx: &'static str) -> Result<T> {
+fn with_login_context<T>(
+    result: reqwest::Result<T>,
+    ctx: impl Into<std::borrow::Cow<'static, str>>,
+) -> Result<T> {
     result.map_err(|e| {
         let hint = network_connect_hint(&e);
         let mut err = anyhow::Error::new(e);
         if let Some(h) = hint {
             err = err.context(h.into_owned());
         }
-        err.context(ctx)
+        err.context(ctx.into())
     })
 }
 
@@ -380,12 +384,14 @@ fn check_once(client: &crate::http::BrokerClient, url: &str, state: &str) -> Res
         client
             .send(|http| http.get(url).query(&[("state", state)]))
             .map_err(reqwest::Error::without_url),
-        "Failed to call /auth/check",
+        pt(PMsg::AuthFailedCallAuthCheck),
     )?;
     let status = response.status();
     anyhow::ensure!(
         status.is_success(),
-        "OAuth login check failed (HTTP {status})"
+        pt(PMsg::AuthOauthLoginCheckFailedHttp {
+            status: &status.to_string()
+        })
     );
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(PollOutcome::Pending);
@@ -393,7 +399,7 @@ fn check_once(client: &crate::http::BrokerClient, url: &str, state: &str) -> Res
     let result = response
         .json::<PlatformCheckResponse>()
         .map_err(reqwest::Error::without_url)
-        .context("Invalid /auth/check response")?;
+        .context(pt(PMsg::AuthInvalidAuthCheckResponse))?;
     Ok(if result.valid {
         PollOutcome::Authorized
     } else {
@@ -418,9 +424,12 @@ fn drive_login_poller(
             Err(error) => {
                 consecutive_failures += 1;
                 if consecutive_failures == MAX_CONSECUTIVE_POLL_FAILURES {
-                    Err(error.context(format!(
-                        "OAuth login check failed after {consecutive_failures} consecutive attempts"
-                    )))
+                    Err(error.context(
+                        pt(PMsg::AuthOauthLoginCheckFailedAfterConsecutive {
+                            consecutive_failures: &consecutive_failures.to_string(),
+                        })
+                        .into_owned(),
+                    ))
                 } else {
                     tracing::debug!(consecutive_failures, "Retrying OAuth login check");
                     Ok(PollOutcome::Pending)
@@ -496,7 +505,7 @@ impl LoginSession {
             )
         })
         .join()
-        .map_err(|_| anyhow::anyhow!("poll_once thread panicked"))?
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::AuthPollOnceThreadPanicked)))?
     }
 
     /// Spawn a DETACHED background thread that polls `/auth/check` every
@@ -562,11 +571,11 @@ impl LoginSession {
                 client
                     .send(|http| http.get(platform_token_url()).query(&[("state", &state)]))
                     .map_err(reqwest::Error::without_url),
-                "Failed to call /auth/token",
+                pt(PMsg::AuthFailedCallAuthToken),
             )?;
             let token_resp: PlatformTokenResponse = resp
                 .json()
-                .context("Failed to parse /auth/token response")?;
+                .context(pt(PMsg::AuthFailedParseAuthTokenResponse))?;
 
             // `duration_since(UNIX_EPOCH)` only fails when the wall clock
             // is before 1970 — a misconfigured VM clock at boot is the
@@ -618,7 +627,7 @@ impl LoginSession {
             Ok(auth_info)
         })
         .join()
-        .map_err(|_| anyhow::anyhow!("finish thread panicked"))?
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::AuthFinishThreadPanicked)))?
     }
 }
 
@@ -649,14 +658,14 @@ pub fn start_login() -> Result<LoginSession> {
                         atomcode_config::tls::latch_managed_tls12();
                         Ok(session)
                     }
-                    Err(fallback) => Err(fallback.context("TLS 1.2 fallback also failed")),
+                    Err(fallback) => Err(fallback.context(pt(PMsg::AuthTlsFallbackAlsoFailed))),
                 }
             }
             other => other,
         }
     })
     .join()
-    .map_err(|_| anyhow::anyhow!("start_login thread panicked"))?
+    .map_err(|_| anyhow::anyhow!(pt(PMsg::AuthStartLoginThreadPanicked)))?
 }
 
 /// One `/auth/login` round-trip with a freshly built client (so a retry picks up
@@ -669,10 +678,10 @@ fn attempt_login(force_tls12: bool) -> Result<LoginSession> {
         http.get(platform_login_url())
             .query(&[("provider", "atomgit")])
     });
-    let resp = with_login_context(sent, "Failed to call /auth/login")?;
+    let resp = with_login_context(sent, pt(PMsg::AuthFailedCallAuthLogin))?;
     let resp: PlatformLoginResponse = resp
         .json()
-        .context("Failed to parse /auth/login response")?;
+        .context(pt(PMsg::AuthFailedParseAuthLoginResponse))?;
     Ok(LoginSession {
         state: resp.state,
         login_url: strip_force_login(&resp.login_url),
@@ -720,7 +729,7 @@ pub fn login(user_dir: &Path, tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> 
     // Always print the URL — `xdg-open` on Linux/WSL silently fails
     // often enough that we can't rely on it. On the desktop happy path
     // the browser opens *and* the URL stays in scrollback as a backup.
-    println!("  Browser didn't open? Open the URL below in any browser to sign in:");
+    println!("{}", pt(PMsg::AuthBrowserDidnTOpenOpenUrl));
     println!("  {}", session.url());
 
     // Try to enter cbreak so we can detect a bare-ESC keypress. None
@@ -729,7 +738,7 @@ pub fn login(user_dir: &Path, tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> 
     let cbreak = CbreakGuard::new();
     if cbreak.is_some() {
         println!();
-        println!("  Press ESC to cancel");
+        println!("{}", pt(PMsg::AuthPressEscCancel));
     }
 
     session.open_browser_best_effort();
@@ -745,12 +754,12 @@ pub fn login(user_dir: &Path, tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> 
             Ok(Ok(PollOutcome::Pending)) => {}
             Ok(Err(e)) => return Err(e),
             Err(mpsc::TryRecvError::Disconnected) => {
-                anyhow::bail!("login poller stopped unexpectedly")
+                anyhow::bail!(pt(PMsg::AuthLoginPollerStoppedUnexpectedly))
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
         match wait_for_esc_or_timeout(&cbreak, Duration::from_millis(100)) {
-            EscOutcome::Cancelled => anyhow::bail!("login cancelled by user"),
+            EscOutcome::Cancelled => anyhow::bail!(pt(PMsg::AuthLoginCancelledUser)),
             EscOutcome::Timeout | EscOutcome::OtherInput => {}
         }
     }
@@ -773,7 +782,7 @@ pub fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("open")
         .arg(url)
         .spawn()
-        .context("Failed to open browser")?;
+        .context(pt(PMsg::AuthFailedOpenBrowser))?;
     Ok(())
 }
 
@@ -794,7 +803,7 @@ pub fn open_browser(url: &str) -> Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .context("Failed to open browser")?;
+        .context(pt(PMsg::AuthFailedOpenBrowser))?;
     Ok(())
 }
 
@@ -809,7 +818,7 @@ pub fn open_browser(url: &str) -> Result<()> {
 /// so the person can open it from there.
 #[cfg(target_os = "android")]
 pub fn open_browser(_url: &str) -> Result<()> {
-    anyhow::bail!("Android: open the authorization URL shown on screen in a browser")
+    anyhow::bail!(pt(PMsg::AuthAndroidOpenAuthorizationUrlShownScreen))
 }
 
 #[cfg(target_os = "windows")]
@@ -825,7 +834,7 @@ pub fn open_browser(url: &str) -> Result<()> {
     // rule the MCP OAuth opener enforces.
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        anyhow::bail!("refusing to open a non-web authorization URL");
+        anyhow::bail!(pt(PMsg::AuthRefusingOpenNonWebAuthorizationUrl));
     }
 
     // NUL-terminated UTF-16 for the Win32 `W` API.
@@ -869,10 +878,9 @@ pub fn open_browser(url: &str) -> Result<()> {
     }
     // `rc` is an HINSTANCE (`*mut c_void`) in this crate's windows-sys — the
     // same reason the success check above casts it; pointers carry no Display.
-    anyhow::bail!(
-        "could not open the browser: ShellExecuteW returned {}",
-        rc as isize
-    );
+    anyhow::bail!(pt(PMsg::AuthNotOpenBrowserShellexecutewReturned {
+        code: &(rc as isize).to_string()
+    }));
 }
 
 #[cfg(not(any(
@@ -882,7 +890,7 @@ pub fn open_browser(url: &str) -> Result<()> {
     target_os = "windows"
 )))]
 pub fn open_browser(_url: &str) -> Result<()> {
-    anyhow::bail!("Unsupported platform for browser auto-open");
+    anyhow::bail!(pt(PMsg::AuthUnsupportedPlatformBrowserAutoOpen));
 }
 
 /// Refresh the currently-stored auth via Platform Broker and save it to disk.
@@ -898,15 +906,15 @@ pub fn refresh_access_token(user_dir: &Path, auth: &AuthInfo) -> Result<AuthInfo
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("No refresh_token available — please /login again")]
+#[error("{}", pt(PMsg::AuthNoRefreshTokenLoginAgain))]
 struct MissingRefreshToken;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Invalid auth.toml — please use /login first")]
+#[error("{}", pt(PMsg::AuthInvalidAuthTomlLoginFirst))]
 struct EmptyAccessToken;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Token refresh failed ({status}): {body}")]
+#[error("{}", pt(PMsg::AuthTokenRefreshFailedStatus { status: &.status.to_string(), body: &.body }))]
 struct RefreshHttpStatus {
     status: u16,
     body: String,
@@ -917,7 +925,7 @@ struct RefreshHttpStatus {
 /// re-authentication prompt rather than a transient decode failure that would
 /// retry-loop forever against a bad response.
 #[derive(Debug, thiserror::Error)]
-#[error("Unexpected broker response — please /login again")]
+#[error("{}", pt(PMsg::AuthUnexpectedBrokerResponse))]
 struct UnexpectedBrokerResponse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -983,13 +991,13 @@ fn refresh_access_token_unlocked(user_dir: &Path, auth: &AuthInfo) -> Result<Aut
                 http.post(platform_refresh_url())
                     .json(&serde_json::json!({ "refresh_token": refresh_token }))
             }),
-            "Failed to send refresh token request to broker",
+            pt(PMsg::AuthFailedSendRefreshTokenRequestBroker),
         )?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                "Proxy authentication required — check /proxy".to_owned()
+                pt(PMsg::AuthProxyAuthenticationRequiredCheckProxy).into_owned()
             } else {
                 response.text().unwrap_or_default()
             };
@@ -1014,7 +1022,7 @@ fn refresh_access_token_unlocked(user_dir: &Path, auth: &AuthInfo) -> Result<Aut
         // loop against a deterministically-bad response.
         let body_text = response
             .text()
-            .context("Failed to read broker response body")?;
+            .context(pt(PMsg::AuthFailedReadBrokerResponseBody))?;
         let broker_resp: BrokerResponse = serde_json::from_str(&body_text)
             .map_err(|_| anyhow::Error::new(UnexpectedBrokerResponse))?;
 
@@ -1052,7 +1060,7 @@ fn refresh_access_token_unlocked(user_dir: &Path, auth: &AuthInfo) -> Result<Aut
         Ok(new_auth)
     })
     .join()
-    .map_err(|_| anyhow::anyhow!("refresh_access_token thread panicked"))?
+    .map_err(|_| anyhow::anyhow!(pt(PMsg::AuthRefreshAccessTokenThreadPanicked)))?
 }
 
 /// Recover from a server-side 401 for a token that the local expiry clock still
@@ -1069,7 +1077,7 @@ pub fn recover_auth_after_unauthorized(
 ) -> Result<ValidAuthSession> {
     let auth = refresh_auth_if_current(user_dir, rejected_access_token, Some(expected_user_id))?;
     if auth.access_token.trim().is_empty() || auth.user.id.trim().is_empty() {
-        anyhow::bail!("Invalid auth.toml — please use /login first");
+        anyhow::bail!(pt(PMsg::AuthInvalidAuthTomlPleaseUseLogin));
     }
     Ok(ValidAuthSession {
         access_token: auth.access_token,
@@ -1086,14 +1094,14 @@ fn refresh_auth_if_current(
     expected_user_id: Option<&str>,
 ) -> Result<AuthInfo> {
     with_auth_lock(user_dir, || {
-        let auth = get_stored_auth(user_dir).context("Not logged in — please use /login first")?;
+        let auth = get_stored_auth(user_dir).context(pt(PMsg::AuthLoggedPleaseUseLoginFirst))?;
         // Only the account-checked recovery entry point enforces identity. The
         // proactive-refresh path passes `None`: it just needs any currently-valid
         // stored token, so a concurrent login as a different account should be
         // adopted, not turned into a spurious "Login account changed" hard failure.
         if let Some(expected) = expected_user_id {
             if auth.user.id != expected {
-                anyhow::bail!("Login account changed — please retry the request");
+                anyhow::bail!(pt(PMsg::AuthLoginAccountChangedPleaseRetryRequest));
             }
         }
         if auth.access_token != rejected_access_token {
@@ -1128,7 +1136,7 @@ fn get_valid_auth_info_with(
     user_dir: &Path,
     refresh: impl Fn(&str) -> Result<AuthInfo>,
 ) -> Result<AuthInfo> {
-    let auth = get_stored_auth(user_dir).context("Not logged in — please use /login first")?;
+    let auth = get_stored_auth(user_dir).context(pt(PMsg::AuthLoggedPleaseUseLoginFirst))?;
 
     // Check if token is expired (with 5-minute safety margin)
     if let Some(expires_in) = auth.expires_in {
@@ -1164,7 +1172,7 @@ fn get_valid_auth_info_with(
                 );
                 return Ok(auth);
             }
-            return Err(error.context("Token expired and refresh failed"));
+            return Err(error.context(pt(PMsg::AuthTokenExpiredRefreshFailed)));
         }
     } else if auth.created_at == 0 {
         // Legacy auth.toml without created_at — no way to know if expired,
@@ -1185,7 +1193,7 @@ fn get_valid_auth_info_with(
 pub fn get_valid_auth_session(user_dir: &Path) -> Result<ValidAuthSession> {
     let auth = get_valid_auth_info(user_dir)?;
     if auth.access_token.trim().is_empty() || auth.user.id.trim().is_empty() {
-        anyhow::bail!("Invalid auth.toml — please use /login first");
+        anyhow::bail!(pt(PMsg::AuthInvalidAuthTomlPleaseUseLogin));
     }
     Ok(ValidAuthSession {
         access_token: auth.access_token,
@@ -1222,7 +1230,7 @@ pub fn logout(user_dir: &Path) -> Result<()> {
     }
     with_auth_lock(user_dir, || {
         if auth_path.exists() {
-            std::fs::remove_file(&auth_path).context("Failed to remove auth file")?;
+            std::fs::remove_file(&auth_path).context(pt(PMsg::AuthFailedRemoveAuthFile))?;
         }
         Ok(())
     })
@@ -1246,13 +1254,20 @@ fn read_stored_auth_at(auth_path: &std::path::Path) -> Result<Option<AuthInfo>> 
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to read auth file at {}", auth_path.display()));
+            return Err(error).with_context(|| {
+                pt(PMsg::AuthFailedReadAuthFile {
+                    auth_path: &auth_path.display().to_string(),
+                })
+                .into_owned()
+            });
         }
     };
-    toml::from_str(&content)
-        .map(Some)
-        .with_context(|| format!("Failed to parse auth file at {}", auth_path.display()))
+    toml::from_str(&content).map(Some).with_context(|| {
+        pt(PMsg::AuthFailedParseAuthFile {
+            auth_path: &auth_path.display().to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// Save auth info to file
@@ -1267,8 +1282,8 @@ fn with_auth_lock<T>(user_dir: &Path, operation: impl FnOnce() -> Result<T>) -> 
     let auth_path = auth_file_path(user_dir);
     let parent = auth_path
         .parent()
-        .context("Invalid auth file path — please use /login again")?;
-    std::fs::create_dir_all(parent).context("Failed to create auth directory")?;
+        .context(pt(PMsg::AuthInvalidAuthFilePathPleaseUse))?;
+    std::fs::create_dir_all(parent).context(pt(PMsg::AuthFailedCreateAuthDirectory2))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1295,24 +1310,25 @@ fn with_auth_lock_file<T>(
         .read(true)
         .write(true)
         .open(lock_path)
-        .context("Failed to open auth refresh lock")?;
+        .context(pt(PMsg::AuthFailedOpenAuthRefreshLock))?;
     lock.lock_exclusive()
-        .context("Failed to acquire auth refresh lock")?;
+        .context(pt(PMsg::AuthFailedAcquireAuthRefreshLock))?;
     operation()
 }
 
 /// Caller must hold `auth-refresh.lock`.
 fn save_auth_unlocked(user_dir: &Path, auth: &AuthInfo) -> Result<()> {
     let auth_path = auth_file_path(user_dir);
-    let content = toml::to_string_pretty(auth).context("Failed to serialize auth info")?;
-    super::write_auth_file_secure(&auth_path, &content).context("Failed to write auth file")?;
+    let content = toml::to_string_pretty(auth).context(pt(PMsg::AuthFailedSerializeAuthInfo))?;
+    super::write_auth_file_secure(&auth_path, &content)
+        .context(pt(PMsg::AuthFailedWriteAuthFile2))?;
 
     // Set file permissions to 0o600 (owner read/write only) on Unix
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
-            .context("Failed to set auth file permissions")?;
+            .context(pt(PMsg::AuthFailedSetAuthFilePermissions))?;
     }
 
     // No stdout output here. `save_auth` is called from CLI flows, TUI

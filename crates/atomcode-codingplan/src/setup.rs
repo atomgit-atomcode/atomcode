@@ -34,6 +34,7 @@
 //     available model in API order.
 
 use anyhow::{Context, Result};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::sync::Arc;
 
 use super::client::{is_auth_expired, Client};
@@ -647,7 +648,7 @@ pub fn run(
                 error_data: Some(
                     serde_json::json!({
                         "step": "login",
-                        "message": "Not logged in",
+                        "message": pt(PMsg::PlanLogged),
                     })
                     .to_string(),
                 ),
@@ -721,7 +722,7 @@ pub fn run(
                 error_data: Some(
                     serde_json::json!({
                         "step": "models",
-                        "message": "Failed to fetch model list",
+                        "message": pt(PMsg::PlanFailedFetchModelList),
                     })
                     .to_string(),
                 ),
@@ -893,7 +894,10 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
         Err(e) => {
             return RefreshOutcome::Failed {
                 auth_expired: is_auth_expired(&e),
-                error: format!("build client: {e:#}"),
+                error: pt(PMsg::PlanBuildClient {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned(),
             }
         }
     };
@@ -919,7 +923,7 @@ pub(crate) fn fetch_catalog(
     };
     let all_models = match client.list_models_v3(plan_type) {
         Ok(v) => v,
-        Err(e) => return failed("list models-v3", e),
+        Err(e) => return failed(&pt(PMsg::PlanListModelsV32), e),
     };
     install_models(
         config,
@@ -973,8 +977,18 @@ pub(crate) fn install_models(
     }
     *config = prepared;
     RefreshOutcome::Refreshed(SetupReport {
-        login: StepResult::Skipped(format!("already logged in as {username}")),
-        claim: StepResult::Skipped(format!("plan in force ({})", plan_type.as_str())),
+        login: StepResult::Skipped(
+            pt(PMsg::PlanAlreadyLogged {
+                username: &username.to_string(),
+            })
+            .into_owned(),
+        ),
+        claim: StepResult::Skipped(
+            pt(PMsg::PlanPlanForce {
+                plan_type: &plan_type.as_str().to_string(),
+            })
+            .into_owned(),
+        ),
         claim_attempts: Vec::new(),
         models,
         status: StepResult::Ok(status),
@@ -1045,11 +1059,16 @@ fn step_login(
                 }
                 _ => info.user.username.clone(),
             };
-            return StepResult::Skipped(format!("already logged in as {}", display));
+            return StepResult::Skipped(
+                pt(PMsg::PlanAlreadyLogged2 {
+                    display: &display.to_string(),
+                })
+                .into_owned(),
+            );
         }
         // Weird: is_logged_in said yes but stored auth is None. Treat
         // as "login succeeded, details unavailable" rather than failing.
-        return StepResult::Skipped("already logged in".into());
+        return StepResult::Skipped(pt(PMsg::PlanAlreadyLogged3).into());
     }
     // Not logged in — run OAuth. This prints to stdout + opens a browser.
     // Callers in TUI context must have already suspended raw mode before
@@ -1060,7 +1079,12 @@ fn step_login(
             display_name: auth_info.user.name.clone(),
             email: auth_info.user.email.clone(),
         }),
-        Err(e) => StepResult::Err(format!("login failed: {:#}", e)),
+        Err(e) => StepResult::Err(
+            pt(PMsg::PlanLoginFailed {
+                error: &format!("{:#}", e),
+            })
+            .into_owned(),
+        ),
     }
 }
 
@@ -1103,7 +1127,12 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("build client: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanBuildClient {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 Vec::new(),
                 auth_expired,
             );
@@ -1123,10 +1152,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                         },
                     });
                     let skipped = StepResult::Skipped(if resp.message.is_empty() {
-                        format!(
-                            "already claimed (or under review) — using {}",
-                            tier.as_str()
-                        )
+                        pt(PMsg::PlanAlreadyClaimedUnderReviewUsing {
+                            tier: &tier.as_str().to_string(),
+                        })
+                        .into_owned()
                     } else {
                         format!("{} ({})", resp.message, tier.as_str())
                     });
@@ -1142,7 +1171,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     });
                     let ok = StepResult::Ok(ClaimInfo {
                         message: if resp.message.is_empty() {
-                            format!("claimed {}", tier.as_str())
+                            pt(PMsg::PlanClaimed {
+                                tier: &tier.as_str().to_string(),
+                            })
+                            .into_owned()
                         } else {
                             resp.message
                         },
@@ -1160,7 +1192,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     },
                 });
                 last_msg = if resp.message.is_empty() {
-                    format!("{} claim refused", tier.as_str())
+                    pt(PMsg::PlanClaimRefused {
+                        tier: &tier.as_str().to_string(),
+                    })
+                    .into_owned()
                 } else {
                     format!("{}: {}", tier.as_str(), resp.message)
                 };
@@ -1179,7 +1214,13 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     },
                 });
                 return (
-                    StepResult::Err(format!("claim {} request: {}", tier.as_str(), err_text)),
+                    StepResult::Err(
+                        pt(PMsg::PlanClaimRequest {
+                            tier: &tier.as_str().to_string(),
+                            error: &err_text.to_string(),
+                        })
+                        .into_owned(),
+                    ),
                     attempts,
                     auth_expired,
                 );
@@ -1207,7 +1248,12 @@ fn step_models_and_register(
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("build client: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanBuildClient {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 auth_expired,
             );
         }
@@ -1217,7 +1263,12 @@ fn step_models_and_register(
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("list models-v3: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanListModelsV3 {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 auth_expired,
             );
         }
@@ -1238,9 +1289,7 @@ fn register_models(
     default_policy: DefaultModelPolicy,
 ) -> StepResult<ModelsInfo> {
     if all_models.is_empty() {
-        return StepResult::Err(
-            "server returned an empty model list — cannot set up any provider".into(),
-        );
+        return StepResult::Err(pt(PMsg::PlanServerReturnedEmptyModelListSet).into());
     }
 
     // Available subset — only these become providers. Locked ones
@@ -1250,11 +1299,13 @@ fn register_models(
     // first request.
     let available: Vec<&ModelEntry> = all_models.iter().filter(|m| m.plan_available).collect();
     if available.is_empty() {
-        return StepResult::Err(format!(
-            "no models available on plan {} — server returned {} locked entries",
-            plan_type.as_str(),
-            all_models.len()
-        ));
+        return StepResult::Err(
+            pt(PMsg::PlanModelsAvailablePlanServerReturnedLocked {
+                plan_type: &plan_type.as_str().to_string(),
+                all_models: &all_models.len().to_string(),
+            })
+            .into_owned(),
+        );
     }
 
     // Use the canonical active selection (default_model → default_provider) so a
@@ -1433,7 +1484,7 @@ pub fn merge_successful_config(
     default_policy: DefaultModelPolicy,
 ) -> Result<()> {
     let StepResult::Ok(models) = &report.models else {
-        anyhow::bail!("CodingPlan model refresh did not complete");
+        anyhow::bail!(pt(PMsg::PlanCodingplanModelRefreshNotComplete));
     };
     let providers = models
         .provider_names
@@ -1443,7 +1494,11 @@ pub fn merge_successful_config(
                 .providers
                 .get(name)
                 .map(|provider| (name.clone(), provider.clone()))
-                .ok_or_else(|| anyhow::anyhow!("prepared provider {name:?} is missing"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(pt(PMsg::PlanPreparedProviderMissing {
+                        name: &format!("{:?}", name)
+                    }))
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let previous_default = latest.effective_model_selection().unwrap_or_default();
@@ -1721,7 +1776,7 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
 
 fn fetch_status(user_dir: &std::path::Path) -> Result<StatusResponse> {
     Client::from_stored_auth(user_dir)
-        .context("build client")?
+        .context(pt(PMsg::PlanBuildClient2))?
         .status_v2()
         .context("status-v2")
 }

@@ -11,6 +11,7 @@ function testSessionInUseIsRecognised() {
     sessionInUseId('session s1 is already in use by another runtime'),
     's1',
   );
+  assert.equal(sessionInUseId('准备运行环境失败：会话 s1 已被另一个运行环境使用'), 's1');
 }
 
 function testOrdinaryErrorsAreNotMistakenForLeaseConflicts() {

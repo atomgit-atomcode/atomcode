@@ -4,11 +4,14 @@ use atomcode_capabilities::{
     setup::{fs_atomic::atomic_write, lock::SetupLock},
     ProductDirs,
 };
+use atomcode_config::i18n::{t, Msg};
 use std::path::Path;
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => {
-            bail!("refusing non-regular file: {}", path.display())
+            bail!(t(Msg::CliRefusingNonRegularFile {
+                path: &path.display().to_string()
+            }))
         }
         Ok(_) => Ok(Some(std::fs::read_to_string(path)?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -18,7 +21,9 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
 
 pub(crate) fn write_checked(path: &Path, before: &Option<String>, text: &str) -> Result<()> {
     if &read_optional(path)? != before {
-        bail!("{} changed; retry without overwriting it", path.display());
+        bail!(t(Msg::CliChangedRetryWithoutOverwriting {
+            path: &path.display().to_string()
+        }));
     }
     atomic_write(path, text.as_bytes(), 0o600)
 }

@@ -174,7 +174,10 @@ impl crate::host::HostConfig for AcpHost {
             .resolve_model
             .as_ref()
             .ok_or("this host does not resolve models")?;
-        let mut next = resolve(model).ok_or_else(|| format!("model `{model}` is not available"))?;
+        let mut next = resolve(model).ok_or_else(|| {
+            atomcode_config::i18n::t(atomcode_config::i18n::Msg::AcpModelMissing { model })
+                .into_owned()
+        })?;
         // The session's working directory stays authoritative across a switch —
         // the same rule the option handler kept when it resolved configs itself.
         next.working_dir = self.current.working_dir.clone();
@@ -727,8 +730,9 @@ pub async fn handle_delete_session(
     let lease = match manager.acquire_lease(native_id) {
         Ok(lease) => lease,
         Err(SessionStoreError::SessionInUse { .. }) => {
-            return Err(AcpError::invalid_params()
-                .data("session is active in another atomcode process; close it before deleting"));
+            return Err(AcpError::invalid_params().data(atomcode_config::i18n::t(
+                atomcode_config::i18n::Msg::AcpInUseDelete,
+            )));
         }
         Err(e) => {
             return Err(agent_client_protocol::util::internal_error(format!(
@@ -736,9 +740,13 @@ pub async fn handle_delete_session(
             )));
         }
     };
-    manager
-        .delete(&lease)
-        .map_err(|e| agent_client_protocol::util::internal_error(format!("delete failed: {e}")))?;
+    manager.delete(&lease).map_err(|e| {
+        agent_client_protocol::util::internal_error(atomcode_config::i18n::t(
+            atomcode_config::i18n::Msg::AcpDeleteFailed {
+                error: &e.to_string(),
+            },
+        ))
+    })?;
     Ok(DeleteSessionResponse::new())
 }
 

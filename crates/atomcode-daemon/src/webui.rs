@@ -6,6 +6,7 @@
 //! 前端开发时设置 `ATOMCODE_WEBUI_DIST=<目录>`，改为每次请求都从该目录读文件，
 //! 重新构建前端后刷新浏览器即可，不必重编 Rust。
 
+use atomcode_config::i18n::{t, Msg};
 use axum::{
     extract::Request,
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
@@ -59,20 +60,13 @@ pub fn is_built() -> bool {
 /// 资源缺失时的说明，含修复步骤。命令启动前与运行期 404 共用同一段文案。
 pub fn not_built_help() -> String {
     match dist_dir() {
-        Some(dir) => format!(
-            "No index.html in {} (ATOMCODE_WEBUI_DIST).\n\
-             Build the frontend into that directory, or unset the variable to use the embedded page.\n",
-            dir.display()
-        ),
-        None => NOT_BUILT_HELP.to_string(),
+        Some(dir) => t(Msg::WebIndexHtmlAtomcodeWebuiDistBuild {
+            dir: &dir.display().to_string(),
+        })
+        .into_owned(),
+        None => t(Msg::WebAssetsNotEmbedded).into_owned(),
     }
 }
-
-const NOT_BUILT_HELP: &str = "webui assets are not embedded in this binary.\n\
-     Build the frontend first, then rebuild:\n\
-     \n\
-     \x20   cd webui && npm install && npm run build\n\
-     \x20   cargo build -p atomcode\n";
 
 /// Browser policy for the embedded UI.
 ///
@@ -263,7 +257,7 @@ pub async fn serve_webui(uri: Uri, request: HeaderMap) -> Response {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
-                "error": "Unknown API endpoint. Check the server address and relay routing.",
+                "error": t(Msg::WebUnknownApiEndpointCheckServerAddress),
                 "code": "unknown_api_endpoint"
             })),
         )
@@ -473,7 +467,7 @@ mod tests {
     #[test]
     fn unknown_path_falls_back_to_index_when_assets_are_embedded() {
         // 未知路径回退 index.html 内容（SPA 路由）。带资源的二进制必须回退成功；
-        // 未带资源时 `asset_or_index` 返回 None，由调用方给出 NOT_BUILT_HELP。
+        // 未带资源时 `asset_or_index` 返回 None，由调用方给出 `not_built_help`。
         assert_eq!(asset_or_index("some/spa/route").is_some(), is_built());
     }
 }

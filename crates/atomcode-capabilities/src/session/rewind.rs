@@ -8,6 +8,7 @@
 
 mod turn_sync;
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use atomcode_kernel::message::SessionSnapshot;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -261,19 +262,20 @@ impl RewindLedger {
         // Accept any version up to ours so an upgraded binary still reads older
         // ledgers; only an unknown-newer (or zero) version is rejected.
         if self.version == 0 || self.version > LEDGER_VERSION {
-            return Err(format!(
-                "unsupported version {} (maximum {LEDGER_VERSION})",
-                self.version
-            ));
+            return Err(pt(PMsg::CapUnsupportedVersionMaximum {
+                version: &self.version.to_string(),
+                ledger_version: &LEDGER_VERSION.to_string(),
+            })
+            .into_owned());
         }
         if self.points.len() > 100 {
-            return Err("more than 100 rewind points".into());
+            return Err(pt(PMsg::CapMoreRewindPoints).into());
         }
         let mut previous_turn = 0;
         for point in &self.points {
             if let Some(totals) = &point.file_totals {
                 if totals.count == 0 || totals.binary > totals.count || !point.files.is_empty() {
-                    return Err("invalid rewind file totals".into());
+                    return Err(pt(PMsg::CapInvalidRewindFileTotals).into());
                 }
             }
             match (&point.before_tree, &point.after_tree) {
@@ -282,10 +284,10 @@ impl RewindLedger {
                     validate_object_id(after).map_err(|error| error.to_string())?;
                 }
                 (None, None) => {}
-                _ => return Err("rewind point has only one workspace tree".into()),
+                _ => return Err(pt(PMsg::CapRewindPointOneWorkspaceTree).into()),
             }
             if point.turn_id == 0 || point.turn_id <= previous_turn {
-                return Err("rewind turn ids are not strictly increasing".into());
+                return Err(pt(PMsg::CapRewindTurnIdsNotStrictlyIncreasing).into());
             }
             previous_turn = point.turn_id;
         }
@@ -383,30 +385,62 @@ pub enum WorkspaceCheckpointError {
 impl fmt::Display for WorkspaceCheckpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CaptureCancelled => f.write_str("workspace checkpoint cancelled"),
-            Self::CaptureTimedOut => f.write_str("workspace checkpoint timed out"),
+            Self::CaptureCancelled => f.write_str(&pt(PMsg::CapWorkspaceCheckpointCancelled)),
+            Self::CaptureTimedOut => f.write_str(&pt(PMsg::CapWorkspaceCheckpointTimedOut)),
             Self::Unsupported(reason) => write!(f, "{reason}"),
             Self::InsufficientDisk(reason) => write!(f, "{reason}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Git { operation, stderr } => write!(f, "{operation} failed: {stderr}"),
-            Self::InvalidPath(path) => write!(f, "unsafe workspace checkpoint path: {path}"),
-            Self::Persistence(message) => write!(f, "rewind ledger persistence failed: {message}"),
+            Self::Git { operation, stderr } => write!(
+                f,
+                "{}",
+                pt(PMsg::CapFailed {
+                    operation: &operation.to_string(),
+                    stderr: &stderr.to_string()
+                })
+            ),
+            Self::InvalidPath(path) => write!(
+                f,
+                "{}",
+                pt(PMsg::CapUnsafeWorkspaceCheckpointPath {
+                    path: &path.to_string()
+                })
+            ),
+            Self::Persistence(message) => write!(
+                f,
+                "{}",
+                pt(PMsg::CapRewindLedgerPersistenceFailed {
+                    message: &message.to_string()
+                })
+            ),
             Self::Compensation {
                 operation,
                 compensation,
-            } => write!(f, "{operation}; rewind compensation failed: {compensation}"),
+            } => write!(
+                f,
+                "{}",
+                pt(PMsg::CapRewindCompensationFailed {
+                    operation: &operation.to_string(),
+                    compensation: &compensation.to_string()
+                })
+            ),
             Self::Conflicts(paths) => {
                 write!(
                     f,
-                    "workspace changed after checkpoint: {}",
-                    paths.join(", ")
+                    "{}",
+                    pt(PMsg::CapWorkspaceChangedAfterCheckpoint {
+                        paths: &paths.join(", ").to_string()
+                    })
                 )
             }
-            Self::RewindConfirmationExpired => f.write_str("rewind confirmation expired; request a new preview"),
+            Self::RewindConfirmationExpired => {
+                f.write_str(&pt(PMsg::RunRewindConfirmationExpiredRequestNewPreview))
+            }
             Self::OtherEdits { files, .. } => write!(
                 f,
-                "these files may hold changes not made in a turn, and going back undoes those too: {}",
-                files.join(", ")
+                "{}",
+                pt(PMsg::RunTheseFilesHoldChangesMadeTurn {
+                    files: &files.join(", ").to_string()
+                })
             ),
         }
     }
@@ -450,10 +484,11 @@ pub(crate) struct RewindTransactionJournal {
 impl RewindTransactionJournal {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.version != TRANSACTION_VERSION {
-            return Err(format!(
-                "unsupported version {} (maximum {TRANSACTION_VERSION})",
-                self.version
-            ));
+            return Err(pt(PMsg::CapUnsupportedVersionMaximum2 {
+                version: &self.version.to_string(),
+                transaction_version: &TRANSACTION_VERSION.to_string(),
+            })
+            .into_owned());
         }
         RewindLedger {
             version: LEDGER_VERSION,
@@ -466,12 +501,12 @@ impl RewindTransactionJournal {
         }
         .validate()?;
         if !self.previous_points.starts_with(&self.retained_points) {
-            return Err("retained rewind points are not a prefix of previous points".into());
+            return Err(pt(PMsg::CapRetainedRewindPointsPrefixPreviousPoints).into());
         }
         if let Some(tree) = self.recovery_tree.as_deref() {
             validate_object_id(tree).map_err(|error| error.to_string())?;
         } else if !self.restored_files.is_empty() {
-            return Err("restored files require a recovery tree".into());
+            return Err(pt(PMsg::CapRestoredFilesRequireRecoveryTree).into());
         }
         for path in &self.restored_files {
             validate_relative_path(path).map_err(|error| error.to_string())?;
@@ -516,8 +551,10 @@ impl fmt::Display for CaptureSkipped {
             ),
             Self::StoreFull => write!(
                 f,
-                "code snapshots for this session reached their {limit} MB limit; from here on \
-                 `/rewind` restores only the conversation, not the code"
+                "{}",
+                pt(PMsg::CapCodeSnapshotsSessionReachedTheirMb {
+                    limit: &limit.to_string()
+                })
             ),
             Self::TooMuchNew(bytes) if chinese => write!(
                 f,
@@ -527,10 +564,11 @@ impl fmt::Display for CaptureSkipped {
             ),
             Self::TooMuchNew(bytes) => write!(
                 f,
-                "this project has {} MB of files Git does not have, over the {limit} MB a code \
-                 snapshot may take, so `/rewind` restores only the conversation; list generated \
-                 files and data in `.gitignore` to get code snapshots back",
-                bytes / MIB
+                "{}",
+                pt(PMsg::CapProjectMbFilesGitOverMb {
+                    mib: &(bytes / MIB).to_string(),
+                    limit: &limit.to_string()
+                })
             ),
         }
     }
@@ -644,17 +682,21 @@ impl WorkspaceCheckpoint {
             || !regular_file(&git_dir.join("HEAD"))
             || !regular_dir(&git_dir.join("objects"))
         {
-            return Err(WorkspaceCheckpointError::Unsupported(format!(
-                "legacy rewind store is unavailable at {}",
-                git_dir.display()
-            )));
+            return Err(WorkspaceCheckpointError::Unsupported(
+                pt(PMsg::CapLegacyRewindStoreUnavailable {
+                    git_dir: &git_dir.display().to_string(),
+                })
+                .into_owned(),
+            ));
         }
         let marker = git_dir.join("atomcode-rewind-version");
         if !regular_file(&marker) {
-            return Err(WorkspaceCheckpointError::Unsupported(format!(
-                "legacy rewind store marker is unsafe at {}",
-                marker.display()
-            )));
+            return Err(WorkspaceCheckpointError::Unsupported(
+                pt(PMsg::CapLegacyRewindStoreMarkerUnsafe {
+                    marker: &marker.display().to_string(),
+                })
+                .into_owned(),
+            ));
         }
         let version =
             fs::read_to_string(&marker).map_err(|source| WorkspaceCheckpointError::Io {
@@ -662,18 +704,23 @@ impl WorkspaceCheckpoint {
                 source,
             })?;
         if version != STORE_VERSION {
-            return Err(WorkspaceCheckpointError::Unsupported(format!(
-                "unsupported legacy rewind store version {version:?}"
-            )));
+            return Err(WorkspaceCheckpointError::Unsupported(
+                pt(PMsg::CapUnsupportedLegacyRewindStoreVersion {
+                    version: &format!("{:?}", version),
+                })
+                .into_owned(),
+            ));
         }
         let process_lock_path = git_dir.join("operation.lock");
         match fs::symlink_metadata(&process_lock_path) {
             Ok(metadata) if metadata.file_type().is_file() => {}
             Ok(_) => {
-                return Err(WorkspaceCheckpointError::Unsupported(format!(
-                    "legacy rewind operation lock is unsafe at {}",
-                    process_lock_path.display()
-                )))
+                return Err(WorkspaceCheckpointError::Unsupported(
+                    pt(PMsg::CapLegacyRewindOperationLockUnsafe {
+                        process_lock_path: &process_lock_path.display().to_string(),
+                    })
+                    .into_owned(),
+                ))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
@@ -778,7 +825,7 @@ impl WorkspaceCheckpoint {
             Ok(())
         } else {
             Err(WorkspaceCheckpointError::InsufficientDisk(
-                "insufficient free disk for a safe rewind (need ≥2 GiB)".into(),
+                pt(PMsg::CapInsufficientFreeDiskSafeRewindNeed).into(),
             ))
         }
     }
@@ -1313,10 +1360,10 @@ impl WorkspaceCheckpoint {
             if !allow_missing && !report.is_empty() {
                 return Err(WorkspaceCheckpointError::Git {
                     operation: "retain rewind roots",
-                    stderr: format!(
-                        "workspace snapshot objects are missing for turn {}",
-                        report[0].turn_id
-                    ),
+                    stderr: pt(PMsg::CapWorkspaceSnapshotObjectsMissingTurn {
+                        turn_id: &report[0].turn_id.to_string(),
+                    })
+                    .into_owned(),
                 });
             }
             let missing = report
@@ -2094,7 +2141,10 @@ impl WorkspaceCheckpoint {
         if output.stdout != expected.as_bytes() || !output.stderr.is_empty() {
             return Err(WorkspaceCheckpointError::Git {
                 operation: "validate rewind objects",
-                stderr: format!("snapshot {tree} contains missing or unreadable objects; workspace was not restored"),
+                stderr: pt(PMsg::CapSnapshotContainsMissingUnreadableObjectsWorkspace {
+                    tree: &tree.to_string(),
+                })
+                .into_owned(),
             });
         }
         Ok(())
@@ -2503,7 +2553,7 @@ fn ensure_git_worktree(path: &Path) -> Result<(), WorkspaceCheckpointError> {
         })?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
         return Err(WorkspaceCheckpointError::Unsupported(
-            "code rewind requires a Git worktree".into(),
+            pt(PMsg::CapCodeRewindRequiresGitWorktree).into(),
         ));
     }
     Ok(())

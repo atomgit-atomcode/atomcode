@@ -18,6 +18,7 @@
 //! Streamed chunks are never written — the complete message follows them
 //! (`docs/adr/0024` §7) — so the numbering on disk has gaps.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -208,7 +209,10 @@ impl SessionManager {
             {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session events",
-                    message: format!("legacy member occupies {session:?}"),
+                    message: pt(PMsg::CapLegacyMemberOccupies {
+                        session: &format!("{:?}", session),
+                    })
+                    .into_owned(),
                 });
             }
             return Ok(key);
@@ -232,7 +236,10 @@ impl SessionManager {
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("stored identity does not match {session:?}"),
+                message: pt(PMsg::CapStoredIdentityNotMatch {
+                    session: &format!("{:?}", session),
+                })
+                .into_owned(),
             });
         }
         Ok(id.clone())
@@ -358,10 +365,12 @@ impl SessionManager {
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!(
-                    "creating {id:?} with header {:?} and meta {:?}",
-                    header.id, meta.id
-                ),
+                message: pt(PMsg::CapCreatingHeaderMeta {
+                    id: &format!("{:?}", id),
+                    other: &format!("{:?}", header.id),
+                    id3: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         if meta.owner != StorageOwner::Native {
@@ -382,7 +391,10 @@ impl SessionManager {
                 if fs::symlink_metadata(&existing).is_ok() {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
-                        message: format!("{} already exists", existing.display()),
+                        message: pt(PMsg::CapAlreadyExists {
+                            existing: &existing.display().to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
             }
@@ -635,7 +647,10 @@ impl SessionManager {
         let Some(position) = buffer.iter().rposition(|byte| *byte == b'\n') else {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("{}: unreadable last record", path.display()),
+                message: pt(PMsg::CapUnreadableLastRecord {
+                    path: &path.display().to_string(),
+                })
+                .into_owned(),
             });
         };
         let keep = start + position as u64 + 1;
@@ -681,7 +696,10 @@ impl SessionManager {
         }
         let corrupt = || SessionStoreError::Corrupt {
             kind: "session events",
-            message: format!("{}: unreadable last record", path.display()),
+            message: pt(PMsg::CapUnreadableLastRecord {
+                path: &path.display().to_string(),
+            })
+            .into_owned(),
         };
         let parse = |line: &[u8]| {
             serde_json::from_slice::<SeqRecord>(line)
@@ -1245,7 +1263,11 @@ impl SessionManager {
             }
             Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("{}:{}: invalid preview record", path.display(), index + 1),
+                message: pt(PMsg::CapInvalidPreviewRecord {
+                    path: &path.display().to_string(),
+                    index: &(index + 1).to_string(),
+                })
+                .into_owned(),
             })
         })
     }
@@ -1469,11 +1491,13 @@ impl SessionManager {
                     if let Some(count) = line.image_count {
                         let invalid = |message: &str| SessionStoreError::Corrupt {
                             kind: "tool images",
-                            message: format!(
-                                "{}:{} (seq {seq}): {message}",
-                                path.display(),
-                                index + 1
-                            ),
+                            message: pt(PMsg::CapSeq {
+                                path: &path.display().to_string(),
+                                index: &(index + 1).to_string(),
+                                seq: &seq.to_string(),
+                                message: &message.to_string(),
+                            })
+                            .into_owned(),
                         };
                         let (images, words) = match &mut event {
                             // The first v16 writer also moved inline user pictures
@@ -1796,10 +1820,12 @@ impl SessionManager {
         if mark > len {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!(
-                    "{}: cannot cut a {len}-byte log back to {mark} bytes",
-                    path.display()
-                ),
+                message: pt(PMsg::CapCannotCutByteLogBackBytes {
+                    path: &path.display().to_string(),
+                    size: &len.to_string(),
+                    mark: &mark.to_string(),
+                })
+                .into_owned(),
             });
         }
         file.set_len(mark).map_err(|error| io_at(&path, error))?;
@@ -1856,7 +1882,10 @@ impl SessionManager {
         let (header, events) = self.read_event_log_bounded(id, MAX_JSONL_BYTES)?;
         let header = header.ok_or_else(|| SessionStoreError::Corrupt {
             kind: "session events",
-            message: format!("{id}: missing header"),
+            message: pt(PMsg::CapMissingHeader {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         })?;
         Ok(StoredLog {
             snapshot: snapshot_of(&events),
@@ -2195,7 +2224,10 @@ fn read_log_window(
     let len =
         usize::try_from(end.saturating_sub(start)).map_err(|_| SessionStoreError::Corrupt {
             kind: "session events",
-            message: format!("{}: unreadable last record", path.display()),
+            message: pt(PMsg::CapUnreadableLastRecord {
+                path: &path.display().to_string(),
+            })
+            .into_owned(),
         })?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| io_at(path, error))?;
@@ -2326,7 +2358,10 @@ fn read_event_header_from(file: impl Read, path: &Path) -> SessionResult<Session
     }
     let missing = || SessionStoreError::Corrupt {
         kind: "session events",
-        message: format!("{}: no header", path.display()),
+        message: pt(PMsg::CapNoHeader {
+            path: &path.display().to_string(),
+        })
+        .into_owned(),
     };
     if bytes.last() != Some(&b'\n') {
         return Err(missing());
@@ -3899,7 +3934,10 @@ fn scan_activity_backwards(
                 if reversed_line.len() >= MAX_JSONL_LINE_BYTES {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session activity",
-                        message: format!("{}: event line exceeds size limit", path.display()),
+                        message: pt(PMsg::CapEventLineExceedsSizeLimit {
+                            path: &path.display().to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
                 reversed_line.push(*byte);

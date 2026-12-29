@@ -4,6 +4,7 @@ mod loader;
 mod vault;
 
 use anyhow::{bail, Result};
+use atomcode_config::i18n::{t, Msg};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,15 +50,15 @@ fn read_registry(root: &Path) -> Result<Registry> {
                 keys: Vec::new(),
             })
         }
-        Err(_) => bail!("Cannot inspect SSH registrations"),
+        Err(_) => bail!(t(Msg::AuthInspectSshRegistrations)),
     };
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 65536 {
-        bail!("Invalid SSH registration file");
+        bail!(t(Msg::AuthInvalidSshRegistrationFile));
     }
     let registry: Registry = serde_json::from_slice(&fs::read(path)?)
-        .map_err(|_| anyhow::anyhow!("Invalid SSH registration metadata"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidSshRegistrationMetadata)))?;
     if registry.version != 1 || registry.keys.len() > 8 {
-        bail!("Unsupported SSH registration metadata");
+        bail!(t(Msg::AuthUnsupportedSshRegistrationMetadata));
     }
     for key in &registry.keys {
         validate_lifetime(key.lifetime_secs)?;
@@ -68,7 +69,7 @@ fn lock(root: &Path) -> Result<File> {
     let directory = root.join("auth");
     fs::create_dir_all(&directory)?;
     if fs::symlink_metadata(&directory)?.file_type().is_symlink() {
-        bail!("SSH registration directory cannot be a symlink");
+        bail!(t(Msg::AuthSshRegistrationDirectoryCannotSymlink));
     }
     #[cfg(unix)]
     {
@@ -77,7 +78,7 @@ fn lock(root: &Path) -> Result<File> {
     }
     let path = directory.join("ssh-keys.lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
-        bail!("Invalid SSH registration lock");
+        bail!(t(Msg::AuthInvalidSshRegistrationLock));
     }
     let file = OpenOptions::new()
         .read(true)
@@ -86,7 +87,7 @@ fn lock(root: &Path) -> Result<File> {
         .truncate(false)
         .open(path)?;
     file.try_lock_exclusive()
-        .map_err(|_| anyhow::anyhow!("SSH registrations are busy"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthSshRegistrationsBusy)))?;
     Ok(file)
 }
 fn write_registry(root: &Path, registry: &Registry) -> Result<()> {
@@ -101,26 +102,26 @@ fn write_registry(root: &Path, registry: &Registry) -> Result<()> {
     temp.write_all(&serde_json::to_vec_pretty(registry)?)?;
     temp.as_file().sync_all()?;
     temp.persist(path)
-        .map_err(|_| anyhow::anyhow!("Cannot commit SSH registrations"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthCommitSshRegistrations)))?;
     Ok(())
 }
 fn validate_lifetime(seconds: Option<u32>) -> Result<()> {
     if seconds.is_some_and(|seconds| !(60..=86400).contains(&seconds)) {
-        bail!("SSH key lifetime must be 60..86400 seconds");
+        bail!(t(Msg::AuthSshKeyLifetimeSeconds));
     }
     Ok(())
 }
 fn digest(path: &Path) -> Result<String> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() || meta.len() > 256 * 1024 {
-        bail!("SSH key must be a regular file of at most 256 KiB");
+        bail!(t(Msg::AuthSshKeyRegularFileMostKib));
     }
     let mut bytes = Zeroizing::new(Vec::new());
     File::open(path)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > 256 * 1024 {
-        bail!("SSH key is too large");
+        bail!(t(Msg::AuthSshKeyTooLarge));
     }
     Ok(format!("{:x}", Sha256::digest(&*bytes)))
 }
@@ -140,7 +141,7 @@ fn verified(root: &Path, binding: &Binding) -> Result<()> {
         || fs::canonicalize(&binding.path)? != binding.path
         || digest(&binding.path)? != binding.digest
     {
-        bail!("Registered SSH key changed; forget it and register it again");
+        bail!(t(Msg::AuthRegisteredSshKeyChangedForgetRegister));
     }
     Ok(())
 }
@@ -197,7 +198,7 @@ fn remember_with_cancellation(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     if cancelled() {
-        bail!("SSH registration cancelled");
+        bail!(t(Msg::AuthSshRegistrationCancelled));
     }
     validate_lifetime(lifetime)?;
     loader::validate_passphrase(&secret)?;
@@ -205,10 +206,10 @@ fn remember_with_cancellation(
     let mut registry = read_registry(root)?;
     let path = fs::canonicalize(key)?;
     if registry.keys.iter().any(|k| k.path == path) {
-        bail!("SSH key is already registered; forget it before replacing its registration");
+        bail!(t(Msg::AuthSshKeyAlreadyRegisteredForgetBefore));
     }
     if registry.keys.len() >= 8 {
-        bail!("At most eight SSH keys can be registered");
+        bail!(t(Msg::AuthMostEightSshKeysRegistered));
     }
     let mut binding = Binding {
         digest: digest(&path)?,
@@ -218,11 +219,11 @@ fn remember_with_cancellation(
         active: true,
     };
     if cancelled() {
-        bail!("SSH registration cancelled");
+        bail!(t(Msg::AuthSshRegistrationCancelled));
     }
     load(&binding.path, lifetime, &secret)?;
     if cancelled() {
-        bail!("SSH registration cancelled; the agent key may remain loaded until expiry");
+        bail!(t(Msg::AuthSshRegistrationCancelledAgentKeyRemain));
     }
     verified(root, &binding)?;
     let account = account(&binding)?;
@@ -232,15 +233,19 @@ fn remember_with_cancellation(
     registry.keys.push(binding);
     write_registry(root, &registry)?;
     if cancelled() {
-        bail!("SSH registration cancelled; automatic loading is disabled. Check pending cleanup records");
+        bail!(t(Msg::AuthSshRegistrationCancelledAutomaticLoadingDisabled));
     }
-    vault.set(&account, &secret).map_err(|_| anyhow::anyhow!("OS keyring save failed; automatic loading is disabled. Retry forget to clean up; the agent key may remain loaded until removed or expired"))?;
+    vault
+        .set(&account, &secret)
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthOsKeyringSaveFailedAutomaticLoading)))?;
     if cancelled() {
         if vault.delete(&account).is_ok() {
             registry.keys.pop();
             write_registry(root, &registry)?;
         }
-        bail!("SSH registration cancelled; automatic loading is disabled. Check pending cleanup records and loaded agent keys");
+        bail!(t(
+            Msg::AuthSshRegistrationCancelledAutomaticLoadingDisabled2
+        ));
     }
     registry.keys.last_mut().unwrap().active = true;
     if write_registry(root, &registry).is_err() {
@@ -248,9 +253,9 @@ fn remember_with_cancellation(
         // if deleting the keyring item fails; never lose the account binding.
         let cleared = vault.delete(&account).is_ok();
         bail!(if cleared {
-            "SSH registration commit failed; saved passphrase removed (agent key may remain loaded until removed or expired)"
+            t(Msg::AuthSshRegistrationCommitFailedSavedPassphrase)
         } else {
-            "SSH registration commit failed; automatic loading remains disabled. Retry forget for keyring cleanup"
+            t(Msg::AuthSshRegistrationCommitFailedAutomaticLoading)
         });
     }
     Ok(())
@@ -263,7 +268,7 @@ pub fn forget(root: &Path, key: &Path) -> Result<()> {
 }
 fn forget_with(root: &Path, key: &Path, vault: &dyn Vault) -> Result<()> {
     if read_registry(root)?.keys.is_empty() {
-        bail!("SSH key is not registered");
+        bail!(t(Msg::AuthSshKeyNotRegistered));
     }
     let _lock = lock(root)?;
     let mut registry = read_registry(root)?;
@@ -276,15 +281,13 @@ fn forget_with(root: &Path, key: &Path, vault: &dyn Vault) -> Result<()> {
         .keys
         .iter()
         .position(|k| k.path == path)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "SSH key is not registered (use its absolute registered path if it was deleted)"
-            )
-        })?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshKeyRegisteredUseAbsoluteRegistered)))?;
     registry.keys[index].active = false;
     let account = account(&registry.keys[index])?;
     write_registry(root, &registry)?;
-    vault.delete(&account).map_err(|_| anyhow::anyhow!("Automatic loading disabled, but keyring deletion failed; retry forget to remove the saved item"))?;
+    vault
+        .delete(&account)
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthAutomaticLoadingDisabledKeyringDeletionFailed)))?;
     registry.keys.remove(index);
     write_registry(root, &registry)
 }
@@ -334,7 +337,7 @@ pub fn registered_count(root: &Path) -> Result<usize> {
 
 fn unlock_worker(root: &Path, index: usize) -> Result<()> {
     if registered_count(root)? <= index {
-        bail!("SSH registration no longer exists");
+        bail!(t(Msg::AuthSshRegistrationNoLongerExists));
     }
     agent::verify(None)?;
     unlock_with(root, index, &SystemVault, loader::load)
@@ -352,7 +355,7 @@ fn unlock_with(
         .nth(index)
         .is_none()
     {
-        bail!("SSH registration no longer exists");
+        bail!(t(Msg::AuthSshRegistrationNoLongerExists));
     }
     let _lock = lock(root)?;
     let registry = read_registry(root)?;
@@ -361,7 +364,7 @@ fn unlock_with(
         .iter()
         .filter(|k| k.active)
         .nth(index)
-        .ok_or_else(|| anyhow::anyhow!("SSH registration no longer exists"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshRegistrationNoLongerExists)))?;
     verified(root, key)?;
     let secret = vault.get(&account(key)?)?;
     loader::validate_passphrase(&secret)?;
@@ -438,7 +441,7 @@ pub fn unlock_registered_cancellable(
     let count = registered_count(root)?;
     for index in 0..count {
         if cancelled() {
-            bail!("SSH loading cancelled; already-loaded identities may remain in the agent");
+            bail!(t(Msg::AuthSshLoadingCancelledAlreadyLoadedIdentities));
         }
         let mut command = Command::new(executable);
         command
@@ -476,7 +479,7 @@ pub fn unlock_registered_cancellable(
         }
         let mut child = command
             .spawn()
-            .map_err(|_| anyhow::anyhow!("Cannot start SSH key-loading worker"))?;
+            .map_err(|_| anyhow::anyhow!(t(Msg::AuthStartSshKeyLoadingWorker)))?;
         let deadline = Instant::now() + Duration::from_secs(35);
         let success = loop {
             match child.try_wait() {
@@ -504,7 +507,7 @@ pub fn unlock_registered_cancellable(
             std::thread::sleep(Duration::from_millis(10));
         };
         if !success {
-            bail!("SSH key loading failed: check the agent, unlocked OS keyring, saved passphrase and unchanged key. No interactive fallback or automatic retry was attempted");
+            bail!(t(Msg::AuthSshKeyLoadingFailedCheckAgent));
         }
     }
     Ok(count)

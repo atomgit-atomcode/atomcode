@@ -4,6 +4,7 @@ use atomcode_coding::config::CodingAgentConfig;
 use atomcode_coding::parts::SessionMode;
 use atomcode_coding::runtime::CodingRuntimeEvent;
 use atomcode_coding::CodingRuntimeConfig;
+use atomcode_config::i18n::{t, Msg};
 use tokio::sync::{mpsc, watch};
 
 struct DaemonVlImagePreprocessor {
@@ -207,7 +208,7 @@ async fn start_native_runtime_with_session_bootstrap(
                 meta.message_count = u32::try_from(snapshot.messages.len()).map_err(|_| {
                     atomcode_coding::RuntimeStartError::Prepare(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "external snapshot has too many messages",
+                        t(Msg::WebExternalSnapshotTooManyMessages),
                     ))
                 })?;
                 manager
@@ -354,7 +355,10 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
                         &mut output_sequence,
                         0,
                         CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Error {
-                            message: format!("runtime unavailable: {message}"),
+                            message: t(Msg::WebRuntimeUnavailable {
+                                message: &message.to_string(),
+                            })
+                            .into_owned(),
                             http_status: None,
                             code: None,
                             retryable: None,

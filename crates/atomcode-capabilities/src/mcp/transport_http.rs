@@ -1,5 +1,6 @@
 //! HTTP transport for MCP servers.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -483,12 +484,9 @@ impl HttpClient {
                     || status == reqwest::StatusCode::FORBIDDEN)
                     && self.auth.is_some()
                 {
-                    bail!(
-                    "MCP server {} requires OAuth; run `atomcode mcp login {}` or `/mcp login {}`",
-                    self.server_name,
-                    self.server_name,
-                    self.server_name
-                );
+                    bail!(pt(PMsg::CapMcpServerRequiresOauthRunAtomcode {
+                        server_name: &self.server_name.to_string()
+                    }));
                 }
                 let body = read_limited_response_text(response, &self.server_name).await?;
                 return Err(anyhow::Error::new(HttpRefusal {
@@ -578,7 +576,10 @@ impl HttpClient {
                 Err(error) => error,
             };
             if error.is::<reqwest::Error>() {
-                bail!("could not refresh the login of MCP server {server}: {error:#}");
+                bail!(pt(PMsg::CapNotRefreshLoginMcpServer {
+                    server: &server.to_string(),
+                    error: &format!("{:#}", error)
+                }));
             }
             // Another process may have refreshed first, which uses this refresh token
             // up. Its new token is in the store, or about to be.
@@ -588,10 +589,10 @@ impl HttpClient {
             }) {
                 return Ok(Some(newer.access_token));
             }
-            bail!(
-                "MCP server {server} OAuth token is expired; run `atomcode mcp login {server}` \
-                 ({error:#})"
-            )
+            bail!(pt(PMsg::CapMcpServerOauthTokenExpiredRun {
+                server: &server.to_string(),
+                error: &format!("{:#}", error)
+            }))
         })
         .await
         .context("MCP OAuth token task failed")?

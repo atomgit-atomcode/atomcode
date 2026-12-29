@@ -86,11 +86,11 @@ pub fn parse_key_response(body: &str) -> Result<String> {
     struct KeyResp {
         key: Option<String>,
     }
-    let parsed: KeyResp = serde_json::from_str(body).context("parse /auth/keys response")?;
+    let parsed: KeyResp = serde_json::from_str(body).context(t(Msg::AuthParseAuthKeysResponse))?;
     parsed
         .key
         .filter(|k| !k.trim().is_empty())
-        .context("/auth/keys response missing `key`")
+        .context(t(Msg::AuthAuthKeysResponseMissingKey))
 }
 
 /// Every model id `/api/v1/models` lists — what OpenRouter offers at all, free
@@ -104,7 +104,8 @@ pub fn listed_model_ids(models_json: &str) -> Result<std::collections::HashSet<S
     struct Listed {
         id: String,
     }
-    let resp: ModelsResp = serde_json::from_str(models_json).context("parse /models response")?;
+    let resp: ModelsResp =
+        serde_json::from_str(models_json).context(t(Msg::AuthParseModelsResponse))?;
     Ok(resp.data.into_iter().map(|m| m.id).collect())
 }
 
@@ -175,7 +176,8 @@ pub fn select_top_free_models_ranked(
         p.trim().parse::<f64>().map(|v| v == 0.0).unwrap_or(false)
     }
 
-    let resp: ModelsResp = serde_json::from_str(models_json).context("parse /models response")?;
+    let resp: ModelsResp =
+        serde_json::from_str(models_json).context(t(Msg::AuthParseModelsResponse))?;
     let mut free: Vec<FreeModel> = resp
         .data
         .into_iter()
@@ -652,10 +654,11 @@ pub struct LocalCallback {
 }
 
 pub fn start_local_callback() -> Result<LocalCallback> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).context("bind loopback callback port")?;
+    let listener =
+        TcpListener::bind(("127.0.0.1", 0)).context(t(Msg::AuthBindLoopbackCallbackPort))?;
     listener
         .set_nonblocking(true)
-        .context("set callback listener non-blocking")?;
+        .context(t(Msg::AuthSetCallbackListenerNonBlocking))?;
     Ok(LocalCallback { listener })
 }
 
@@ -779,7 +782,9 @@ impl LocalCallback {
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => return Err(anyhow::Error::new(e).context("accept callback connection")),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(t(Msg::AuthAcceptCallbackConnection)))
+                }
             }
         }
     }

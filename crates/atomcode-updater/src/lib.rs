@@ -24,6 +24,7 @@
 //! always points to "the other version" — the user can toggle by
 //! alternating `/upgrade` and `/upgrade rollback`.
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -285,7 +286,7 @@ pub fn binary_url(version: &str, target: &str) -> String {
 /// Path the running `atomcode` was installed at. Resolved once at the
 /// start of an upgrade so we know what to replace.
 pub fn current_exe_path() -> Result<PathBuf> {
-    atomcode_config::util::installed_exe().context("could not resolve current executable path")
+    atomcode_config::util::installed_exe().context(pt(PMsg::UpdaterNotResolveCurrentExecutablePath))
 }
 
 /// Sibling path used to stash the previous binary.
@@ -429,12 +430,8 @@ fn remove_once(path: &Path) -> bool {
 /// Controlled Folder Access, an EDR hook, a scanner holding it open), a
 /// permission policy on the install dir — or, rarely, a second upgrade running
 /// at the same moment. So the hint names both.
-fn step_one_hint(error: &std::io::Error) -> Option<&'static str> {
-    held_or_guarded(error).then_some(
-        "the file is held or guarded — security software (antivirus, Controlled Folder \
-         Access) or another atomcode upgrading at the same time; allow atomcode in the \
-         security software, close other atomcode windows, and try again",
-    )
+fn step_one_hint(error: &std::io::Error) -> Option<std::borrow::Cow<'static, str>> {
+    held_or_guarded(error).then_some(pt(PMsg::UpdaterFileHeldGuardedSecuritySoftwareAntivirus))
 }
 
 /// A refusal because something else has the file: access denied — or, on
@@ -475,22 +472,21 @@ fn step_one_error(error: std::io::Error, what: String) -> anyhow::Error {
 /// false positives from filesystems that claim metadata writability
 /// but reject opens.
 pub fn ensure_writable(exe: &Path) -> Result<()> {
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow!("executable has no parent directory: {}", exe.display()))?;
+    let dir = exe.parent().ok_or_else(|| {
+        anyhow!(pt(PMsg::UpdaterExecutableNoParentDirectory {
+            exe: &exe.display().to_string()
+        }))
+    })?;
     let probe = dir.join(atomcode_config::distribution::update_probe_name());
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             Ok(())
         }
-        Err(e) => Err(anyhow!(
-            "{} is not writable by the current user ({}).\n\
-             Re-run with elevated privileges:  sudo atomcode upgrade\n\
-             Or reinstall into a user-writable location (e.g. ~/.local/bin).",
-            dir.display(),
-            e
-        )),
+        Err(e) => Err(anyhow!(pt(PMsg::UpdaterWritableCurrentUserReRunElevated {
+            dir: &dir.display().to_string(),
+            error: &e.to_string()
+        }))),
     }
 }
 
@@ -499,7 +495,7 @@ struct ManifestRequestFailed;
 
 impl std::fmt::Display for ManifestRequestFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("failed to fetch latest.json")
+        f.write_str(&pt(PMsg::UpdaterFailedFetchLatestJson))
     }
 }
 
@@ -541,14 +537,20 @@ async fn fetch_manifest_at(client: &reqwest::Client, url: &str) -> Result<Manife
         })
         .context(ManifestRequestFailed)?;
     if !resp.status().is_success() {
-        return Err(anyhow!(
-            "fetching latest.json returned HTTP {}",
-            resp.status()
-        ));
+        return Err(anyhow!(pt(PMsg::UpdaterFetchingLatestJsonReturnedHttp {
+            status: &resp.status().to_string()
+        })));
     }
-    let body = resp.text().await.context("reading latest.json body")?;
-    serde_json::from_str(&body)
-        .with_context(|| format!("parsing latest.json (body: {:?})", truncate(&body, 200)))
+    let body = resp
+        .text()
+        .await
+        .context(pt(PMsg::UpdaterReadingLatestJsonBody))?;
+    serde_json::from_str(&body).with_context(|| {
+        pt(PMsg::UpdaterParsingLatestJsonBody {
+            body: &format!("{:?}", truncate(&body, 200)),
+        })
+        .into_owned()
+    })
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -614,17 +616,22 @@ async fn download_archive_and_verify(
         .await
         .with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
-        return Err(anyhow!("downloading {url} returned HTTP {}", resp.status()));
+        return Err(anyhow!(pt(PMsg::UpdaterDownloadingReturnedHttp {
+            url: &url.to_string(),
+            status: &resp.status().to_string()
+        })));
     }
 
     let total = resp.content_length().unwrap_or(expected_size);
     let mut archive = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading response chunk")?;
+        let chunk = chunk.context(pt(PMsg::UpdaterReadingResponseChunk))?;
         // Bounds the memory: an archive larger than what it holds is not one.
         if (archive.len() + chunk.len()) as u64 > expected_size {
-            return Err(anyhow!("{url} is larger than the binary it should hold"));
+            return Err(anyhow!(pt(PMsg::UpdaterLargerBinaryShouldHold {
+                url: &url.to_string()
+            })));
         }
         archive.extend_from_slice(&chunk);
         let _ = progress.send(UpgradeEvent::Downloading {
@@ -644,7 +651,7 @@ async fn download_archive_and_verify(
         unpacked
     })
     .await
-    .context("unpacking the download")?
+    .context(pt(PMsg::UpdaterUnpackingDownload))?
 }
 
 /// Write the first file in `archive` to `dest` if it is the published binary.
@@ -658,40 +665,49 @@ fn unpack_binary(
     use std::io::{Read, Write};
 
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    for entry in archive.entries().context("reading archive")? {
-        let mut entry = entry.context("reading archive")?;
+    for entry in archive.entries().context(pt(PMsg::UpdaterReadingArchive))? {
+        let mut entry = entry.context(pt(PMsg::UpdaterReadingArchive))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
         // Checked before writing, so a small archive cannot fill the disk.
         if entry.size() != expected_size {
-            return Err(anyhow!(
-                "archive holds {} bytes, expected {expected_size}",
-                entry.size()
-            ));
+            return Err(anyhow!(pt(PMsg::UpdaterArchiveHoldsBytesExpected {
+                size: &entry.size().to_string(),
+                expected_size: &expected_size.to_string()
+            })));
         }
-        let mut file =
-            std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+        let mut file = std::fs::File::create(dest).with_context(|| {
+            pt(PMsg::UpdaterCreating {
+                dest: &dest.display().to_string(),
+            })
+            .into_owned()
+        })?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
-            let read = entry.read(&mut buffer).context("unpacking archive")?;
+            let read = entry
+                .read(&mut buffer)
+                .context(pt(PMsg::UpdaterUnpackingArchive))?;
             if read == 0 {
                 break;
             }
             hasher.update(&buffer[..read]);
             file.write_all(&buffer[..read])
-                .context("writing download to disk")?;
+                .context(pt(PMsg::UpdaterWritingDownloadDisk))?;
         }
         let got = hex_encode(&hasher.finalize());
         if !got.eq_ignore_ascii_case(expected_sha256) {
-            return Err(anyhow!(
-                "archive checksum mismatch: expected {expected_sha256}, got {got}"
-            ));
+            return Err(anyhow!(pt(
+                PMsg::UpdaterArchiveChecksumMismatchExpectedGot {
+                    expected_sha256: &expected_sha256.to_string(),
+                    got: &got.to_string()
+                }
+            )));
         }
         return Ok(());
     }
-    Err(anyhow!("archive holds no file"))
+    Err(anyhow!(pt(PMsg::UpdaterArchiveHoldsNoFile)))
 }
 
 /// Download `url` to `dest`, streaming SHA256 as bytes arrive.
@@ -725,11 +741,12 @@ async fn download_and_verify(
         .await
         .with_context(|| format!("GET {}", url))?;
     if !resp.status().is_success() {
-        return Err(anyhow!(
-            "downloading {} returned HTTP {} — release may not exist for this platform",
-            url,
-            resp.status()
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterDownloadingReturnedHttpReleaseExistPlatform {
+                url: &url.to_string(),
+                status: &resp.status().to_string()
+            }
+        )));
     }
 
     // Don't bail on Content-Length mismatches.  The Content-Length
@@ -745,18 +762,21 @@ async fn download_and_verify(
     // These two checks are sufficient; an early Content-Length gate
     // causes false-negative aborts (see issue #380).
 
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .with_context(|| format!("creating {}", dest.display()))?;
+    let mut file = tokio::fs::File::create(dest).await.with_context(|| {
+        pt(PMsg::UpdaterCreating {
+            dest: &dest.display().to_string(),
+        })
+        .into_owned()
+    })?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading response chunk")?;
+        let chunk = chunk.context(pt(PMsg::UpdaterReadingResponseChunk))?;
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
-            .context("writing download to disk")?;
+            .context(pt(PMsg::UpdaterWritingDownloadDisk))?;
         written += chunk.len() as u64;
         // Ignore send errors — receiver may have been dropped.
         let _ = progress.send(UpgradeEvent::Downloading {
@@ -764,27 +784,29 @@ async fn download_and_verify(
             total: expected_size,
         });
     }
-    file.flush().await.context("flushing download to disk")?;
+    file.flush()
+        .await
+        .context(pt(PMsg::UpdaterFlushingDownloadDisk))?;
     drop(file);
 
     if written != expected_size {
         let _ = std::fs::remove_file(dest);
-        return Err(anyhow!(
-            "short download: got {} bytes, expected {}",
-            written,
-            expected_size
-        ));
+        return Err(anyhow!(pt(PMsg::UpdaterShortDownloadGotBytesExpected {
+            written: &written.to_string(),
+            expected_size: &expected_size.to_string()
+        })));
     }
 
     let _ = progress.send(UpgradeEvent::Verifying);
     let got = hex_encode(&hasher.finalize());
     if !got.eq_ignore_ascii_case(expected_sha256) {
         let _ = std::fs::remove_file(dest);
-        return Err(anyhow!(
-            "checksum mismatch — possible corruption or tampering.\n  expected: {}\n  got:      {}",
-            expected_sha256,
-            got
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterChecksumMismatchPossibleCorruptionTamperingExpected {
+                expected_sha256: &expected_sha256.to_string(),
+                got: &got.to_string()
+            }
+        )));
     }
 
     Ok(())
@@ -995,11 +1017,20 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mut perm = std::fs::metadata(new_bin)
-            .with_context(|| format!("stat {}", new_bin.display()))?
+            .with_context(|| {
+                pt(PMsg::UpdaterStat {
+                    new_bin: &new_bin.display().to_string(),
+                })
+                .into_owned()
+            })?
             .permissions();
         perm.set_mode(0o755);
-        std::fs::set_permissions(new_bin, perm)
-            .with_context(|| format!("chmod {}", new_bin.display()))?;
+        std::fs::set_permissions(new_bin, perm).with_context(|| {
+            pt(PMsg::UpdaterChmod {
+                new_bin: &new_bin.display().to_string(),
+            })
+            .into_owned()
+        })?;
     }
 
     let backup = backup_path(exe);
@@ -1013,11 +1044,11 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
     robust_rename(exe, &rolling).map_err(|e| {
         step_one_error(
             e,
-            format!(
-                "renaming current binary {} -> {} (swap step 1)",
-                exe.display(),
-                rolling.display()
-            ),
+            pt(PMsg::UpdaterRenamingCurrentBinarySwapStep {
+                exe: &exe.display().to_string(),
+                rolling: &rolling.display().to_string(),
+            })
+            .into_owned(),
         )
     })?;
 
@@ -1026,10 +1057,11 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
         // Best-effort unwind of step 1 so the user isn't left without
         // a live binary.
         let _ = std::fs::rename(&rolling, exe);
-        return Err(anyhow!(
-            "moving new binary into place failed ({}). Previous version restored.",
-            e
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterMovingNewBinaryPlaceFailedPrevious {
+                error: &e.to_string()
+            }
+        )));
     }
 
     // Step 3: best-effort — remove old .bak so we can rename .rolling→.bak.
@@ -1043,8 +1075,10 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
             // as .bak. The .rolling file lingers; next upgrade will
             // clean it up. Rollback won't be available this session.
             eprintln!(
-                "Note: could not preserve previous version as backup ({}). Rollback unavailable until next upgrade.",
-                e
+                "{}",
+                pt(PMsg::UpdaterNotePreservePreviousVersionBackupRollback {
+                    error: &e.to_string()
+                })
             );
         }
     } else {
@@ -1053,9 +1087,11 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
         // it up. Rollback points to the version before this upgrade's
         // predecessor, which is still better than failing the upgrade.
         eprintln!(
-            "Note: could not remove old backup {}. Rollback may point to an older version.\n  The .rolling file at {} will be cleaned up on the next upgrade.",
-            backup.display(),
-            rolling.display()
+            "{}",
+            pt(PMsg::UpdaterNoteRemoveOldBackupRollbackPoint {
+                backup: &backup.display().to_string(),
+                rolling: &rolling.display().to_string()
+            })
         );
     }
 
@@ -1076,11 +1112,10 @@ pub async fn run_upgrade(
 ) -> Result<UpgradeSummary> {
     let current_version = current_version.as_str();
     let target = detect_target().ok_or_else(|| {
-        anyhow!(
-            "this platform has no published atomcode release ({}/{})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
+        anyhow!(pt(PMsg::UpdaterPlatformNoPublishedAtomcodeRelease {
+            os: &std::env::consts::OS.to_string(),
+            arch: &std::env::consts::ARCH.to_string()
+        }))
     })?;
     let exe = current_exe_path()?;
     ensure_writable(&exe)?;
@@ -1101,10 +1136,9 @@ pub async fn run_upgrade(
     }
 
     let entry = manifest.binaries.get(target).ok_or_else(|| {
-        anyhow!(
-            "manifest has no entry for target {} — this platform may not be in this release",
-            target
-        )
+        anyhow!(pt(PMsg::UpdaterManifestNoEntryTargetPlatformNot {
+            target: &target.to_string()
+        }))
     })?;
 
     // Another window may have installed it since this one started. Installing it over
@@ -1281,7 +1315,12 @@ fn pending_json_path() -> PathBuf {
 /// Their file writes and file-only cleanup both fail while the directory exists.
 fn block_pending_upgrades(path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| {
+            pt(PMsg::UpdaterCreating2 {
+                dir: &dir.display().to_string(),
+            })
+            .into_owned()
+        })?;
     }
     // A worker may publish between removing its pointer and creating the fence.
     for _ in 0..3 {
@@ -1295,19 +1334,30 @@ fn block_pending_upgrades(path: &Path) -> Result<()> {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(error).with_context(|| format!("clearing {}", path.display()))
+                        return Err(error).with_context(|| {
+                            pt(PMsg::UpdaterClearing {
+                                path: &path.display().to_string(),
+                            })
+                            .into_owned()
+                        })
                     }
                 }
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("blocking {}", path.display()))
+                return Err(error).with_context(|| {
+                    pt(PMsg::UpdaterBlocking {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned()
+                })
             }
         }
     }
-    Err(anyhow!(
-        "could not block updates at {}: the pointer kept changing",
-        path.display()
-    ))
+    Err(anyhow!(pt(
+        PMsg::UpdaterNotBlockUpdatesPointerKeptChanging {
+            path: &path.display().to_string()
+        }
+    )))
 }
 
 /// Remove only an empty fence. A regular pending record belongs to the updater.
@@ -1318,7 +1368,12 @@ fn unblock_pending_upgrades(path: &Path) -> Result<()> {
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("unblocking {}", path.display())),
+        Err(error) => Err(error).with_context(|| {
+            pt(PMsg::UpdaterUnblocking {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        }),
     }
 }
 
@@ -1351,10 +1406,18 @@ pub fn read_pending() -> Result<Option<PendingUpgrade>> {
     if !path.exists() || path.is_dir() {
         return Ok(None);
     }
-    let body =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let pending: PendingUpgrade =
-        serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))?;
+    let body = std::fs::read_to_string(&path).with_context(|| {
+        pt(PMsg::UpdaterReading {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    let pending: PendingUpgrade = serde_json::from_str(&body).with_context(|| {
+        pt(PMsg::UpdaterParsing {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(Some(pending))
 }
 
@@ -1365,10 +1428,21 @@ pub fn read_pending_newer_than(current_version: &str) -> Result<Option<PendingUp
 
 fn write_pending(pending: &PendingUpgrade) -> Result<()> {
     let dir = staged_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let body = serde_json::to_string_pretty(pending).context("serializing pending.json")?;
+    std::fs::create_dir_all(&dir).with_context(|| {
+        pt(PMsg::UpdaterCreating2 {
+            dir: &dir.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    let body =
+        serde_json::to_string_pretty(pending).context(pt(PMsg::UpdaterSerializingPendingJson))?;
     let path = pending_json_path();
-    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(&path, body).with_context(|| {
+        pt(PMsg::UpdaterWriting {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })
 }
 
 fn clear_pending_pointer() {
@@ -1408,11 +1482,10 @@ pub async fn prepare_deferred_upgrade(
         return Ok(None);
     }
     let target = detect_target().ok_or_else(|| {
-        anyhow!(
-            "this platform has no published atomcode release ({}/{})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
+        anyhow!(pt(PMsg::UpdaterPlatformNoPublishedAtomcodeRelease {
+            os: &std::env::consts::OS.to_string(),
+            arch: &std::env::consts::ARCH.to_string()
+        }))
     })?;
 
     let manifest = fetch_manifest().await?;
@@ -1442,14 +1515,18 @@ pub async fn prepare_deferred_upgrade(
     }
 
     let entry = manifest.binaries.get(target).ok_or_else(|| {
-        anyhow!(
-            "manifest has no entry for target {} — this platform may not be in this release",
-            target
-        )
+        anyhow!(pt(PMsg::UpdaterManifestNoEntryTargetPlatformNot {
+            target: &target.to_string()
+        }))
     })?;
 
     let dir = staged_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| {
+        pt(PMsg::UpdaterCreating2 {
+            dir: &dir.display().to_string(),
+        })
+        .into_owned()
+    })?;
 
     let staged_path = staged_binary_path(&manifest.version, target);
     let url = binary_url(&manifest.version, target);
@@ -1525,32 +1602,43 @@ pub fn apply_pending_upgrade(current_version: &str) -> Result<Option<AppliedUpgr
     }
 
     let actual_size = std::fs::metadata(&pending.staged_path)
-        .with_context(|| format!("stat {}", pending.staged_path.display()))?
+        .with_context(|| {
+            pt(PMsg::UpdaterStat2 {
+                staged_path: &pending.staged_path.display().to_string(),
+            })
+            .into_owned()
+        })?
         .len();
     if actual_size != pending.size {
         let _ = std::fs::remove_file(&pending.staged_path);
         clear_pending_pointer();
-        return Err(anyhow!(
-            "staged binary size changed between sessions (expected {}, got {}). Discarded.",
-            pending.size,
-            actual_size
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterStagedBinarySizeChangedBetweenSessions {
+                size: &pending.size.to_string(),
+                actual_size: &actual_size.to_string()
+            }
+        )));
     }
 
     let mut hasher = Sha256::new();
-    let mut file = std::fs::File::open(&pending.staged_path)
-        .with_context(|| format!("opening {}", pending.staged_path.display()))?;
-    std::io::copy(&mut file, &mut hasher).context("hashing staged binary")?;
+    let mut file = std::fs::File::open(&pending.staged_path).with_context(|| {
+        pt(PMsg::UpdaterOpening {
+            staged_path: &pending.staged_path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    std::io::copy(&mut file, &mut hasher).context(pt(PMsg::UpdaterHashingStagedBinary))?;
     drop(file);
     let got = hex_encode(&hasher.finalize());
     if !got.eq_ignore_ascii_case(&pending.sha256) {
         let _ = std::fs::remove_file(&pending.staged_path);
         clear_pending_pointer();
-        return Err(anyhow!(
-            "staged binary sha256 drifted between sessions (expected {}, got {}). Discarded.",
-            pending.sha256,
-            got
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterStagedBinarySha256DriftedBetweenSessions {
+                sha256: &pending.sha256.to_string(),
+                got: &got.to_string()
+            }
+        )));
     }
 
     let exe = current_exe_path()?;
@@ -1619,7 +1707,9 @@ fn exec_with(exe: &Path, args: &[std::ffi::OsString]) -> Result<std::convert::In
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(exe).args(args).exec();
         // `exec` only returns on failure.
-        Err(anyhow!("re-exec failed: {}", err))
+        Err(anyhow!(pt(PMsg::UpdaterReExecFailed {
+            error: &err.to_string()
+        })))
     }
 
     #[cfg(windows)]
@@ -1631,9 +1721,14 @@ fn exec_with(exe: &Path, args: &[std::ffi::OsString]) -> Result<std::convert::In
         let status = std::process::Command::new(exe)
             .args(args)
             .spawn()
-            .with_context(|| format!("spawning new binary {}", exe.display()))?
+            .with_context(|| {
+                pt(PMsg::UpdaterSpawningNewBinary {
+                    exe: &exe.display().to_string(),
+                })
+                .into_owned()
+            })?
             .wait()
-            .with_context(|| "waiting for spawned binary to exit")?;
+            .with_context(|| pt(PMsg::UpdaterWaitingSpawnedBinaryExit))?;
         std::process::exit(status.code().unwrap_or(0));
     }
 }
@@ -1676,10 +1771,9 @@ pub fn run_rollback() -> Result<RollbackSummary> {
     // go back to — not a reason to say there is nothing.
     settle_leftover_slots(&exe);
     if !backup.exists() {
-        return Err(anyhow!(
-            "no backup found at {} — nothing to roll back to",
-            backup.display()
-        ));
+        return Err(anyhow!(pt(PMsg::UpdaterNoBackupFoundNothingRollBack {
+            backup: &backup.display().to_string()
+        })));
     }
     ensure_writable(&exe)?;
 
@@ -1689,31 +1783,33 @@ pub fn run_rollback() -> Result<RollbackSummary> {
     robust_rename(&exe, &rolling).map_err(|e| {
         step_one_error(
             e,
-            format!(
-                "renaming {} -> {} (swap step 1)",
-                exe.display(),
-                rolling.display()
-            ),
+            pt(PMsg::UpdaterRenamingSwapStep {
+                exe: &exe.display().to_string(),
+                rolling: &rolling.display().to_string(),
+            })
+            .into_owned(),
         )
     })?;
     // Step 2: backup -> live
     if let Err(e) = robust_rename(&backup, &exe) {
         // Best-effort unwind of step 1.
         let _ = std::fs::rename(&rolling, &exe);
-        return Err(anyhow!("rollback failed at step 2 ({}); state restored", e));
+        return Err(anyhow!(pt(PMsg::UpdaterRollbackFailedStepStateRestored {
+            error: &e.to_string()
+        })));
     }
     // Step 3: rolling -> backup
     if let Err(e) = std::fs::rename(&rolling, &backup) {
         // Can't cleanly unwind — the live file is already the old
         // version, which is the user-visible outcome they asked for.
         // Surface the orphan so they can clean up manually.
-        return Err(anyhow!(
-            "rollback succeeded but tmp file {} could not be moved to {} ({}).\n\
-             Delete it manually; next /upgrade will overwrite it.",
-            rolling.display(),
-            backup.display(),
-            e
-        ));
+        return Err(anyhow!(pt(
+            PMsg::UpdaterRollbackSucceededTmpFileMovedDelete {
+                rolling: &rolling.display().to_string(),
+                backup: &backup.display().to_string(),
+                error: &e.to_string()
+            }
+        )));
     }
 
     // Whatever was staged is the version being rolled back from, or newer:
@@ -1854,7 +1950,7 @@ fn write_auto_update(config_path: &Path, on: bool) -> std::result::Result<(), St
     let spec = atomcode_config::settings::SETTINGS
         .iter()
         .find(|spec| spec.id == "auto_update")
-        .ok_or_else(|| "the settings catalogue has no `auto_update`".to_string())?;
+        .ok_or_else(|| pt(PMsg::UpdaterSettingsCatalogueNoAutoUpdate).into_owned())?;
     atomcode_config::ConfigStore::new(config_path.to_path_buf())
         .update_document(|document| spec.patch(document, if on { "true" } else { "false" }))
         .map(|_| ())

@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -47,18 +48,18 @@ pub(crate) fn handle(command: ModelCli, path: Option<PathBuf>) -> Result<()> {
             let commit = ConfigStore::new(path)
                 .update_document_with_snapshot(|doc, snapshot| {
                     let Some(snapshot) = snapshot else {
-                        bail!("Missing configuration");
+                        bail!(t(Msg::CliMissingConfiguration));
                     };
                     // ConfigStore isolates malformed legacy providers. The read-only
                     // commands use strict parsing, so refuse an unreadable result.
                     if !snapshot.config.quarantined_providers.is_empty() {
-                        bail!("Invalid provider configuration");
+                        bail!(t(Msg::CliInvalidProviderConfiguration));
                     }
                     snapshot.config.resolve_model(Some(&id))?;
                     provider_edit::set_default_model(doc, Some(&id));
                     Ok(())
                 })
-                .map_err(|_| anyhow::anyhow!("Cannot save default model. Check the selection ID, provider configuration and file permissions."))?;
+                .map_err(|_| anyhow::anyhow!(t(Msg::CliSaveDefaultModelCheckSelectionId)))?;
             (commit.snapshot.config, json)
         }
         ModelCli::List { json } | ModelCli::Current { json } => {
@@ -66,7 +67,7 @@ pub(crate) fn handle(command: ModelCli, path: Option<PathBuf>) -> Result<()> {
                 Config::default()
             } else {
                 Config::load_strict(&path)
-                    .map_err(|_| anyhow::anyhow!("Cannot read or parse model configuration"))?
+                    .map_err(|_| anyhow::anyhow!(t(Msg::CliReadParseModelConfiguration)))?
             };
             (config, json)
         }
@@ -90,7 +91,7 @@ pub(crate) fn handle(command: ModelCli, path: Option<PathBuf>) -> Result<()> {
     if !list {
         models.retain(|m| m.is_default);
         if current.is_some() && models.is_empty() {
-            bail!("Configured default model is missing from the catalog");
+            bail!(t(Msg::CliConfiguredDefaultModelMissingCatalog));
         }
     }
     if json {
@@ -105,9 +106,9 @@ pub(crate) fn handle(command: ModelCli, path: Option<PathBuf>) -> Result<()> {
             out,
             "{}",
             if list {
-                "No configured models."
+                t(Msg::CliConfiguredModels)
             } else {
-                "No default model."
+                t(Msg::CliDefaultModel)
             }
         )?;
     } else {

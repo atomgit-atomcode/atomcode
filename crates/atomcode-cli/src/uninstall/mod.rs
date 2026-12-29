@@ -29,7 +29,7 @@ pub struct Item {
     pub group: Group,
     pub path: PathBuf,
     pub size_bytes: u64,
-    pub note: &'static str,
+    pub note: std::borrow::Cow<'static, str>,
     pub needs_privilege: bool,
 }
 

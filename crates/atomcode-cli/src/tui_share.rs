@@ -779,9 +779,12 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
                 if launched.relay_target.is_none() {
                     if let Some(Attachment::NewlyShared(binding)) = attachment {
                         if let Err(error) = detach_binding(Some(&binding)) {
-                            launched
-                                .message
-                                .push_str(&format!("\nFailed to stop session sharing: {error}"));
+                            launched.message.push_str(
+                                &pt(PMsg::CliFailedStopSessionSharing {
+                                    error: &error.to_string(),
+                                })
+                                .into_owned(),
+                            );
                         }
                     }
                     return Outcome::Refused(launched.message);

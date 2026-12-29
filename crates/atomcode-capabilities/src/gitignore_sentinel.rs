@@ -25,6 +25,7 @@
 //! are already tracked bypass ignore rules. It only reduces *accidental*
 //! additions.
 
+use atomcode_i18n::product::{t, Msg};
 use std::io;
 use std::path::Path;
 
@@ -44,7 +45,7 @@ pub fn ensure_gitignore_sentinel(dir: &Path) -> std::io::Result<()> {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "machine-local .gitignore must be a regular file",
+                t(Msg::CapMachineLocalGitignoreRegularFile),
             ))
         }
     };
@@ -74,7 +75,10 @@ pub(crate) fn require_wildcard(dir: &Path) -> std::io::Result<()> {
     if !wildcard {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{} needs a wildcard ignore rule (*) without later exceptions to protect setup state", path.display()),
+            t(Msg::CapNeedsWildcardIgnoreRuleWithoutLater {
+                path: &path.display().to_string(),
+            })
+            .into_owned(),
         ));
     }
     Ok(())

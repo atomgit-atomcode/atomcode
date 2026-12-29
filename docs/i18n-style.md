@@ -146,6 +146,7 @@ crates/atomcode-i18n/
   product/      产品说的话：CLI、daemon、setup、/login、tuix
   screen/       屏幕说的话：atomcode-tui 与它在 cli 里的启动器行
   cli_help.rs   `--help` 的中文；英文就是 clap 定义上的文档注释
+  cli_chrome.rs clap 自己的话（用法、选项、参数写错时的提示）的中文
 ```
 
 - **零 atomcode 依赖**，所以两边都能读它而不破分层：`atomcode-config` 依赖它并按旧路径
@@ -182,6 +183,21 @@ pt(PMsg::ApprovalAllowOnce)
 
 会话会把说过的话原样存下来。代码要认出某句话时（例如「正在重试」的通知、图片说明的标记），
 必须**两种语言都认**，并保留旧版本写过的那一种；不要拿当前语言的 `t(..)` 去比对。
+
+错误也一样：**不要按错误文字做判断**。调用方要分情况处理时，给错误一个类型再
+`downcast`（例如 `atomcode_schedule::Conflict`、`atomcode_codingplan::NotLoggedIn`）。
+跨进程、只剩一句话可读时（网页端和编辑器插件认「会话已被另一个运行环境使用」），两种语言
+都要认，改这句话时一起改读它的地方。
+
+### 有意保留英文的
+
+- 工具说明、工具结果、团队与子 agent 的消息、`/review` 的提示词：读者是模型。
+- kernel 的提示，以及 DSH、ACP、harness 自带终端的协议错误和诊断日志。
+- `--probe-terminal` 的报告：字段名和环境变量是给排查问题的人对照的。
+- MCP 传输层的协议错误（JSON-RPC、响应体过大等）：会作为工具结果交给模型。
+- 别的程序会解析的文字：`already on … (latest is …)`、`cannot replace an active live
+  runtime …`、`Image input rejected: `、代理错误的开头。显示给人之前由前端换成词表里的话。
+- 配置文件模板里的注释、日志文件。
 
 ## 新增翻译的流程
 
@@ -242,10 +258,12 @@ pt(PMsg::ApprovalAllowOnce)
 | --- | --- | --- |
 | `hardcoded_cjk` | `gates/tui-i18n.sh` | 屏幕与启动器的生产代码里还有几处写死的中文字面量（棘轮，只能降） |
 | `hardcoded_cjk_engine` | 同上 | 同一口径数引擎侧的 crate；关键词表、提示词和双语错误是既有存量，只挡新增 |
+| `hardcoded_english` | 同上 | 直接写在 `bail!`、`anyhow!`、`ensure!`、`println!`、`eprintln!`、`.context(…)` 里的英文句子，只挡新增；给模型或日志看的在行上写 `// i18n-exempt: <理由>` |
 | `said_twice` | 同上 | 同一句话（中英都相同）在两张表里各写了一遍（基线 0） |
 | `no_english_arm_is_left_in_chinese` | `atomcode-i18n/tests/tables.rs` | 英文表里还留着中文的条目——复制上一行忘了改后半句 |
 | `the_two_tables_say_nothing_twice` | 同上 | 与 `said_twice` 同一条规则，跟着测试跑 |
 | `help_is_in_the_language_in_use` | `atomcode-cli/src/main.rs` | 每个子命令和参数的 `--help` 在中文下是中文、英文下没有中文 |
+| `clap_speaks_chinese_too` | 同上 | 帮助页的标题和方括号、各种参数错误在中文下没有剩下 clap 的英文 |
 | `AtomCodeBundleTest` | `extensions/jetbrains` | JetBrains 两份文案的键与占位符一致，英文里没有中文 |
 | `atomcode-tui/tests/language.rs` | 五条 | 同一批界面画两遍，必须读起来不同、而且各自是对的文字系统 |
 

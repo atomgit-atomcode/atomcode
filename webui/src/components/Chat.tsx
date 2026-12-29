@@ -3087,7 +3087,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!images.length || !message.startsWith(IMAGE_REJECTED)) return false;
     restoreDraft(text, images);
     const reason = message.slice(IMAGE_REJECTED.length);
-    if (reason === 'no vision model configured') {
+    // The daemon answers in its own language, which need not be this page's.
+    if (reason === 'no vision model configured' || reason === '没有配置识图模型') {
       setAttachError(t('attach.visionRequired'));
     } else {
       setAttachError(t('attach.visionFailed', { reason }));

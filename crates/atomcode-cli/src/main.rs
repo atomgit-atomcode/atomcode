@@ -530,6 +530,9 @@ fn with_chinese_help(mut cmd: clap::Command, path: &str) -> clap::Command {
     if let Some((summary, whole)) = said(path) {
         cmd = cmd.about(summary).long_about(whole);
     }
+    if cmd.has_subcommands() {
+        cmd = cmd.subcommand_value_name(atomcode_i18n::cli_chrome::COMMAND);
+    }
     cmd = cmd.mut_args(|arg| match said(&help_path(path, &arg)) {
         Some((summary, whole)) => arg.help(summary).long_help(whole),
         None => arg,
@@ -547,6 +550,45 @@ fn help_path(path: &str, arg: &clap::Arg) -> String {
         None => format!("<{}>", arg.get_id()),
     };
     format!("{path} {name}").trim_start().to_owned()
+}
+
+/// Settle the language and the names a help text may mention, from the flag,
+/// the environment and the default config file. For what is said before the
+/// authoritative configuration is read.
+fn settle_words_before_config() {
+    let pre_scan = scan_config_pre();
+    atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
+        scan_argv_for_lang().as_deref(),
+        pre_scan.language,
+    ));
+    atomcode_config::i18n::set_brand(&pre_scan.brand_name, &pre_scan.oauth_provider_name);
+    atomcode_coding::config::settle_dir_names(&atomcode_coding::config::product_dirs_from_env());
+}
+
+/// Print what the parser has to say (a help page, the version, a complaint
+/// about the arguments) in the person's language, and exit as clap would.
+///
+/// `error` came from the parser with the English definitions. The arguments are
+/// read again with the localised ones, because some of its pages (a command
+/// that needs another one after it) quote them.
+fn exit_with_parser_words(error: clap::Error) -> ! {
+    use std::io::Write as _;
+    settle_words_before_config();
+    let error = match build_i18n_command().try_get_matches_from(std::env::args_os()) {
+        Err(localised) => localised,
+        Ok(_) => error,
+    };
+    if atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::En {
+        error.exit();
+    }
+    let said = atomcode_i18n::cli_chrome::zh(&error.render().ansi().to_string());
+    // A closed pipe is no reason to fail: clap ignores it as well.
+    let _ = if error.use_stderr() {
+        write!(anstream::stderr().lock(), "{said}")
+    } else {
+        write!(anstream::stdout().lock(), "{said}")
+    };
+    std::process::exit(error.exit_code());
 }
 
 /// Body of the detached upgrade-prep worker. One call to
@@ -1102,7 +1144,7 @@ fn try_print_shell_completion() -> bool {
             true
         }
         Ok(_) => false,
-        Err(error) => error.exit(),
+        Err(error) => exit_with_parser_words(error),
     }
 }
 
@@ -1374,9 +1416,11 @@ fn warn_console_encoding() {
         let (input, output) = unsafe { (GetConsoleCP(), GetConsoleOutputCP()) };
         if input != CP_UTF8 || output != CP_UTF8 {
             eprintln!(
-                "Console code pages before TUI setup: input {input}, output {output} (UTF-8 is 65001).\n\
-                 The TUI will request UTF-8 and verify it before accepting input. Legacy console paths may alter pasted Unicode, including emoji, not just its display. If setup fails, use Windows Terminal or launch with:\n\
-                 cmd.exe /c \"chcp 65001 >nul & atomcode\""
+                "{}",
+                t(Msg::CliConsoleCodePagesBeforeTuiSetup {
+                    input: &input.to_string(),
+                    output: &output.to_string()
+                })
             );
         }
     }
@@ -1684,7 +1728,7 @@ async fn load_saved_git_auth() -> Result<()> {
     })
     .await;
     if !matches!(loaded, Ok(Ok(_))) {
-        eprintln!("SSH automatic key loading failed. Run `atomcode git-auth unlock` externally to diagnose; no password prompt or retry was attempted.");
+        eprintln!("{}", t(Msg::CliSshAutomaticKeyLoadingFailedRun));
     }
     Ok(())
 }
@@ -1704,7 +1748,7 @@ async fn async_main(
     // that could also be a prompt or an option value.
     if let Some(cli) = parsed.as_mut() {
         if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
-            eprintln!("AtomCode error: --image applies to the main headless coding agent");
+            eprintln!("{}", t(Msg::CliAtomcodeErrorImageAppliesMainHeadless));
             std::process::exit(2);
         }
         // The early-dispatch subcommands (git-auth, browser, sessions, skill)
@@ -1752,7 +1796,12 @@ async fn async_main(
             match result {
                 Ok(()) => std::process::exit(0),
                 Err(error) => {
-                    eprintln!("AtomCode error: {}", error_report(&error));
+                    eprintln!(
+                        "{}",
+                        t(Msg::CliAtomcodeError {
+                            error: &error_report(&error).to_string()
+                        })
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1800,7 +1849,7 @@ async fn async_main(
     let is_backup = is_running_as_backup();
     let dev_mode = is_dev_mode();
     if dev_mode {
-        eprintln!("[dev] auto-update disabled");
+        eprintln!("{}", t(Msg::CliDevAutoUpdateDisabled));
     }
 
     // Bootstrap: if a prior session staged an upgrade, apply it NOW — before
@@ -1816,7 +1865,12 @@ async fn async_main(
         let current_version = format!("v{}", env!("CARGO_PKG_VERSION"));
         match atomcode_updater::apply_pending_upgrade(&current_version) {
             Ok(Some(applied)) => {
-                eprintln!("✓ Upgrading to {}...", applied.version);
+                eprintln!(
+                    "{}",
+                    t(Msg::CliUpgrading {
+                        version: &applied.version.to_string()
+                    })
+                );
                 // Pass the CURRENT version (before upgrade) to the re-exec'd child so the TUI
                 // can surface a welcome-screen confirmation exactly once.
                 std::env::set_var(UPGRADED_FROM_ENV, &current_version);
@@ -1824,9 +1878,11 @@ async fn async_main(
                     Ok(_infallible) => unreachable!("re_exec_self returned Ok"),
                     Err(e) => {
                         eprintln!(
-                        "Upgrade applied but re-exec failed ({}). The new version will be used on the next launch.",
-                        e
-                    );
+                            "{}",
+                            t(Msg::CliUpgradeAppliedReExecFailedNew {
+                                error: &e.to_string()
+                            })
+                        );
                         std::env::remove_var(UPGRADED_FROM_ENV);
                         std::process::exit(1);
                     }
@@ -1838,7 +1894,12 @@ async fn async_main(
                 // up this launch; an unreachable mirror must not delay the UI.
             }
             Err(e) => {
-                eprintln!("Note: pending upgrade could not be applied ({}). Continuing with current version.", e);
+                eprintln!(
+                    "{}",
+                    t(Msg::CliNotePendingUpgradeAppliedContinuingCurrent {
+                        error: &e.to_string()
+                    })
+                );
             }
         }
         tracing::info!(
@@ -1854,23 +1915,35 @@ async fn async_main(
     std::panic::set_hook(Box::new(|info| {
         write_crash_log(info);
         restore_terminal_if_tui();
-        eprintln!("\nAtomCode crashed: {}", info);
+        eprintln!(
+            "{}",
+            t(Msg::CliAtomcodeCrashed {
+                info: &info.to_string()
+            })
+        );
         if let Some(location) = info.location() {
             eprintln!(
-                "  at {}:{}:{}",
-                location.file(),
-                location.line(),
-                location.column()
+                "{}",
+                t(Msg::CliAt {
+                    file: &location.file().to_string(),
+                    line: &location.line().to_string(),
+                    column: &location.column().to_string()
+                })
             );
         }
-        eprintln!("\nPlease report this at: https://atomgit.com/atomgit_atomcode/atomcode/issues");
+        eprintln!("{}", t(Msg::CliPleaseReportHttpsAtomgitComAtomgit));
     }));
 
     match run(process_start, parsed).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             restore_terminal_if_tui();
-            eprintln!("\nAtomCode error: {}", error_report(&e));
+            eprintln!(
+                "{}",
+                t(Msg::CliAtomcodeError2 {
+                    error: &error_report(&e).to_string()
+                })
+            );
             std::process::exit(1);
         }
     }
@@ -1887,17 +1960,29 @@ fn prepare_config_file(
         atomcode_config::config::SeedOutcome::Seeded => {
             if let Some(src) = seed_source {
                 eprintln!(
-                    "[seed] initialized {} from {}",
-                    config_path.display(),
-                    src.display()
+                    "{}",
+                    t(Msg::CliSeedInitialized {
+                        config_path: &config_path.display().to_string(),
+                        src: &src.display().to_string()
+                    })
                 );
             }
         }
         atomcode_config::config::SeedOutcome::Invalid(e) => {
-            eprintln!("Warning: --seed-config ignored (not a valid config): {e}");
+            eprintln!(
+                "{}",
+                t(Msg::CliWarningSeedConfigIgnoredValidConfig {
+                    error: &e.to_string()
+                })
+            );
         }
         atomcode_config::config::SeedOutcome::IoError(e) => {
-            eprintln!("Warning: --seed-config could not be applied: {e}");
+            eprintln!(
+                "{}",
+                t(Msg::CliWarningSeedConfigNotApplied {
+                    error: &e.to_string()
+                })
+            );
         }
         // AlreadyConfigured / NoSource → nothing to do, stay quiet.
         _ => {}
@@ -1905,13 +1990,17 @@ fn prepare_config_file(
 
     if explicit {
         let exists = config_path.try_exists().map_err(|error| {
-            anyhow::Error::new(error).context(format!(
-                "failed to inspect config file: {}",
-                config_path.display()
-            ))
+            anyhow::Error::new(error).context(
+                t(Msg::CliFailedInspectConfigFile {
+                    config_path: &config_path.display().to_string(),
+                })
+                .into_owned(),
+            )
         })?;
         if !exists {
-            anyhow::bail!("config file not found: {}", config_path.display());
+            anyhow::bail!(t(Msg::CliConfigFileNotFound {
+                config_path: &config_path.display().to_string()
+            }));
         }
     }
     Ok(())
@@ -2011,23 +2100,23 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
         .skip(1)
         .any(|a| a == "--help" || a == "-h")
     {
-        // --help renders BEFORE the authoritative Config load, so settle the
-        // brand from the pre-scan (default config path + env) just for this
+        // --help renders BEFORE the authoritative Config load, so the brand
+        // comes from the pre-scan (default config path + env) just for this
         // branch. The normal launch path does NOT call set_brand here — it
         // waits for the authoritative Config load in run() so --config
         // / --seed-config custom paths surface the real brand, not the
         // default-path pre-scan value.
-        atomcode_config::i18n::set_brand(&pre_scan.brand_name, &pre_scan.oauth_provider_name);
-        atomcode_coding::config::settle_dir_names(&atomcode_coding::config::product_dirs_from_env());
-        let help_cmd = build_i18n_command();
-        help_cmd
-            .try_get_matches_from(std::env::args_os())
-            .unwrap_or_else(|e| e.exit());
-        // Unreachable: e.exit() prints the localised help and exits.
+        if let Err(page) = Cli::try_parse() {
+            exit_with_parser_words(page);
+        }
+        // A `-h` that belongs to another argument's value: go on as usual.
     }
 
     // Reparse only to render a clap error or version with the locale settled.
-    let mut cli = parsed.unwrap_or_else(Cli::parse);
+    let mut cli = match parsed {
+        Some(cli) => cli,
+        None => Cli::try_parse().unwrap_or_else(|error| exit_with_parser_words(error)),
+    };
     fold_resume_headless(&mut cli)?;
     // Headless startup can fail before the runtime is built. Keep its output
     // free of terminal restore escapes on those paths too.
@@ -2044,7 +2133,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     if matches!(&cli.command, Some(Commands::AcpLogin)) {
         HEADLESS_MODE.store(true, Ordering::Relaxed);
         if !atomcode_auth::gateway_crypto::signer_available() {
-            anyhow::bail!("CodingPlan authentication is unavailable in this build");
+            anyhow::bail!(t(Msg::CliCodingplanAuthenticationUnavailableBuild));
         }
         let path = cli.config.unwrap_or_else(Config::default_path);
         tokio::task::spawn_blocking(move || run_codingplan_core(&path, None, true)).await??;
@@ -2077,7 +2166,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
             || cli.follow_up.is_some()
             || cli.follow_up_new_file.is_some())
     {
-        anyhow::bail!("Root prompt/follow-up flags apply to the main coding agent; use subcommand-specific options where available");
+        anyhow::bail!(t(Msg::CliRootPromptFollowUpFlagsApply));
     }
     // OS schedulers do not inherit a terminal's custom product home. Resolve
     // that explicit host input before loading config, auth or session services.
@@ -2091,11 +2180,11 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 Some("schedules" | "followups")
             )
         {
-            anyhow::bail!("--store must be an absolute schedules or followups directory");
+            anyhow::bail!(t(Msg::CliStoreAbsoluteSchedulesFollowupsDirectory));
         }
         let home = root
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("schedule store has no product directory"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::CliScheduleStoreNoProductDirectory)))?;
         std::env::set_var("ATOMCODE_HOME", home);
     }
     // Scheduled execution owns its configuration error boundary: admit a run
@@ -2148,7 +2237,10 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
         };
         return Ok(match atomcode_tui::launch::audit(&screen).await {
             Ok(findings) if findings.is_empty() => {
-                println!("composition is consistent: every declared role matches the running tree");
+                println!(
+                    "{}",
+                    t(Msg::CliCompositionConsistentEveryDeclaredRoleMatches)
+                );
                 0
             }
             Ok(findings) => {
@@ -2158,7 +2250,12 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 }
                 let defects = findings.iter().filter(|f| f.defect).count();
                 if defects == 0 {
-                    println!("\nno defects; {} note(s) above", findings.len());
+                    println!(
+                        "{}",
+                        t(Msg::CliNoDefectsNoteSAbove {
+                            findings: &findings.len().to_string()
+                        })
+                    );
                     0
                 } else {
                     1
@@ -2198,10 +2295,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 // report would say "did not answer" about a terminal that would
                 // have. Say so instead of printing a wrong report.
                 Ok(None) if !std::io::IsTerminal::is_terminal(&std::io::stdout()) => {
-                    eprintln!(
-                        "--probe-terminal asks the terminal itself, so its output cannot be \
-                         redirected. Run it in the terminal and copy what it prints."
-                    );
+                    eprintln!("{}", t(Msg::CliProbeTerminalAsksTerminalItselfOutput));
                     2
                 }
                 Ok(theme) => {
@@ -2252,7 +2346,10 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     // First-run notice: only show when telemetry would be active.
     if resolved.state.is_enabled() {
         if let Ok(true) = notice::should_show_and_mark(&resolved.atomcode_dir) {
-            eprintln!("{}", notice::NOTICE_TEXT);
+            eprintln!(
+                "{}",
+                atomcode_config::i18n::t(atomcode_config::i18n::Msg::TelemetryNotice)
+            );
         }
     }
 
@@ -2366,17 +2463,26 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                         })
                     })
                     .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("codingplan login task failed: {e}")))
+                    .unwrap_or_else(|e| {
+                        Err(anyhow::anyhow!(t(Msg::CliCodingplanLoginTaskFailed {
+                            error: &e.to_string()
+                        })))
+                    })
                 };
                 match outcome {
                     Ok(report) => {
                         print!("{}", report);
                     }
                     Err(e) => {
-                        eprintln!("login setup failed: {:#}", e);
+                        eprintln!(
+                            "{}",
+                            t(Msg::CliLoginSetupFailed {
+                                error: &format!("{:#}", e)
+                            })
+                        );
                     }
                 }
-                println!("\n  Starting AtomCode...\n");
+                println!("{}", t(Msg::CliStarting));
                 HEADLESS_MODE.store(false, Ordering::Relaxed);
                 // Fall through to TUI startup below
             }
@@ -2404,8 +2510,13 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 // one history with the app. Read where the host resolves its
                 // directories (`product_dirs_from_env`), not pinned here: a
                 // process-global would also move every other runtime's sessions root.
-                eprintln!("Starting AtomCode daemon on port {}...", port);
-                eprintln!("Press Ctrl+C to stop.");
+                eprintln!(
+                    "{}",
+                    t(Msg::CliStartingAtomcodeDaemonPort {
+                        port: &port.to_string()
+                    })
+                );
+                eprintln!("{}", t(Msg::CliPressCtrlCStop));
                 // Run the bundled server IN-PROCESS (same `run_server` the webui uses),
                 // instead of re-exec'ing into a separate `atomcode-daemon` binary that
                 // may not be installed. This is an equivalent daemon entrypoint to the
@@ -2430,9 +2541,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     std::env::var("ATOMCODE_DAEMON_TOKEN").ok(),
                 );
                 if no_auth {
-                    eprintln!(
-                        "WARNING: daemon authentication is disabled; all API endpoints are accessible without a token"
-                    );
+                    eprintln!("{}", t(Msg::CliWarningDaemonAuthenticationDisabledAllApi));
                 }
                 let res = atomcode_daemon::run_server(atomcode_daemon::ServerOpts {
                     host: "127.0.0.1".to_string(),
@@ -2455,7 +2564,12 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     .shutdown(std::time::Duration::from_millis(500))
                     .await;
                 if let Err(e) = res {
-                    eprintln!("Fatal: daemon server error: {e:#}");
+                    eprintln!(
+                        "{}",
+                        t(Msg::CliFatalDaemonServerError {
+                            error: &format!("{:#}", e)
+                        })
+                    );
                     return Ok(1);
                 }
                 return Ok(0);
@@ -2690,10 +2804,9 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 .with_session_settings(move |cwd| {
                     let mut config = match std::fs::metadata(&config_path) {
                         Ok(_) => Config::load(&config_path).map_err(|_| {
-                            anyhow::anyhow!(
-                                "invalid ACP configuration at {}",
-                                config_path.display()
-                            )
+                            anyhow::anyhow!(t(Msg::CliInvalidAcpConfiguration {
+                                config_path: &config_path.display().to_string()
+                            }))
                         })?,
                         Err(error)
                             if error.kind() == std::io::ErrorKind::NotFound && !explicit_config =>
@@ -2783,20 +2896,31 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     .map(|warning| format!("  - {warning}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let notice = format!(
-                    "Some provider sections in {} could not be loaded:\n{}",
-                    config_path.display(),
-                    warning_list
+                let notice = t(Msg::CliSomeProviderSectionsNotLoaded {
+                    config_path: &config_path.display().to_string(),
+                    warning_list: &warning_list.to_string(),
+                })
+                .into_owned();
+                eprintln!(
+                    "{}",
+                    t(Msg::CliWarning {
+                        notice: &notice.to_string()
+                    })
                 );
-                eprintln!("Warning: {notice}");
                 (config, Some(notice))
             }
             Err(error) => {
-                let notice = format!(
-                    "Failed to load {} ({error}); using default configuration.",
-                    config_path.display()
+                let notice = t(Msg::CliFailedLoadUsingDefaultConfiguration {
+                    config_path: &config_path.display().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned();
+                eprintln!(
+                    "{}",
+                    t(Msg::CliWarning {
+                        notice: &notice.to_string()
+                    })
                 );
-                eprintln!("Warning: {notice}");
                 (Config::default(), Some(notice))
             }
         }
@@ -2910,24 +3034,28 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                         // away. Nothing to switch to.
                         ResumeElsewhere::SwitchTo { id, dir } if dir == working_dir => Some(id),
                         ResumeElsewhere::SwitchTo { id, dir } => {
-                            let notice = format!(
-                                "Resumed a session from another project — working directory switched to {} (was {}).",
-                                dir.display(),
-                                working_dir.display()
-                            );
+                            let notice = t(Msg::CliResumedSessionAnotherProjectWorkingDirectory {
+                                dir: &dir.display().to_string(),
+                                working_dir: &working_dir.display().to_string(),
+                            })
+                            .into_owned();
                             eprintln!("{BIN_NAME}: {notice}");
                             resume_switch_notice = Some(notice);
                             working_dir = dir;
                             Some(id)
                         }
-                        ResumeElsewhere::DirMissing { dir } => anyhow::bail!(
-                            "session {sel:?} belongs to {} which no longer exists — cd into an existing copy of that project, or start fresh",
-                            dir.display()
-                        ),
-                        ResumeElsewhere::NotFound => anyhow::bail!(
-                            "no session matches id or name {sel:?} in any project — run `{} resume` to list",
-                            BIN_NAME
-                        ),
+                        ResumeElsewhere::DirMissing { dir } => {
+                            anyhow::bail!(t(Msg::CliSessionBelongsWhichLongerExistsCd {
+                                sel: &format!("{:?}", sel),
+                                dir: &dir.display().to_string()
+                            }))
+                        }
+                        ResumeElsewhere::NotFound => {
+                            anyhow::bail!(t(Msg::CliSessionMatchesIdNameAnyProject {
+                                sel: &format!("{:?}", sel),
+                                bin_name: &BIN_NAME.to_string()
+                            }))
+                        }
                     }
                 }
             }
@@ -3037,14 +3165,14 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     .await?;
     if let Some(path) = &cli.follow_up_new_file {
         use anyhow::Context;
-        let file = std::fs::File::open(path).context("cannot open follow-up specification")?;
+        let file = std::fs::File::open(path).context(t(Msg::CliCannotOpenFollowUpSpecification))?;
         use std::io::Read;
         let mut bytes = Vec::new();
         file.take(128 * 1024 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > 128 * 1024 {
-            anyhow::bail!("follow-up specification exceeds 128 KiB");
+            anyhow::bail!(t(Msg::CliFollowUpSpecificationExceedsKib));
         }
-        let json = String::from_utf8(bytes).context("follow-up specification must be UTF-8")?;
+        let json = String::from_utf8(bytes).context(t(Msg::CliFollowUpSpecificationUtf))?;
         native_runtime
             .handle
             .follow_up(None, format!("new {json}"))
@@ -3141,9 +3269,11 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!(
-                    "error: failed to read --prompt-file {}: {}",
-                    path.display(),
-                    e
+                    "{}",
+                    t(Msg::CliErrorFailedReadPromptFile {
+                        path: &path.display().to_string(),
+                        error: &e.to_string()
+                    })
                 );
                 std::process::exit(2);
             }
@@ -3427,7 +3557,10 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                         atomcode_capabilities::tools::bash::kill_running_commands();
                         let Err(error) = atomcode_updater::restart_fresh(&restart.exe);
                         eprintln!(
-                            "Rolled back, but the previous version could not be started ({error:#}). Run `atomcode` to start it."
+                            "{}",
+                            t(Msg::CliRolledBackPreviousVersionStartedRun {
+                                error: &format!("{:#}", error)
+                            })
                         );
                     } else {
                         // The version we leave rides along so the new process
@@ -3441,8 +3574,10 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                         atomcode_capabilities::tools::bash::kill_running_commands();
                         let Err(e) = atomcode_updater::re_exec_self(Some(&restart.exe));
                         eprintln!(
-                            "Upgrade applied but re-exec failed ({}). The new version will be used on the next launch.",
-                            e
+                            "{}",
+                            t(Msg::CliUpgradeAppliedReExecFailedNew {
+                                error: &e.to_string()
+                            })
                         );
                         std::env::remove_var(UPGRADED_FROM_ENV);
                     }
@@ -3619,9 +3754,7 @@ fn fold_resume_headless(cli: &mut Cli) -> anyhow::Result<()> {
     // `atomcode -p a resume <id> -p b` names two different prompts for one
     // launch; refuse instead of silently picking one.
     if cli.prompt.is_some() || cli.prompt_file.is_some() {
-        anyhow::bail!(
-            "headless prompt given twice: pass `-p` either before `resume` or after it, not both"
-        );
+        anyhow::bail!(t(Msg::CliHeadlessPromptGivenTwicePassP));
     }
     cli.prompt = prompt;
     cli.prompt_file = prompt_file;
@@ -3636,12 +3769,15 @@ fn resolve_prompt_overrides(cli: &Cli) -> anyhow::Result<atomcode_coding::host::
         let value = match (text, file) {
             (Some(text), _) => Some(text.clone()),
             (_, Some(path)) => Some(std::fs::read_to_string(path).map_err(|e| {
-                anyhow::anyhow!("Cannot read system prompt file {}: {e}", path.display())
+                anyhow::anyhow!(t(Msg::CliReadSystemPromptFile {
+                    path: &path.display().to_string(),
+                    error: &e.to_string()
+                }))
             })?),
             _ => None,
         };
         if value.as_ref().is_some_and(|text| text.trim().is_empty()) {
-            anyhow::bail!("System prompt overrides must not be empty");
+            anyhow::bail!(t(Msg::CliSystemPromptOverridesNotEmpty));
         }
         Ok(value)
     }
@@ -3686,9 +3822,10 @@ fn apply_cli_runtime_overrides(
                         .resolve_model(None)
                         .is_ok_and(|active| active.account_id != account)
                 {
-                    anyhow::bail!(
-                        "model `{model}` belongs to account `{account}`, while the active model uses another account; use `--provider <selection>` to switch the complete provider route"
-                    );
+                    anyhow::bail!(t(Msg::CliModelBelongsAccountWhileActiveModel {
+                        model: &model.to_string(),
+                        account: &account.to_string()
+                    }));
                 }
             }
         }
@@ -3796,13 +3933,11 @@ fn acp_session_settings(
         options.push(
             SessionConfigOption::select(
                 atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
-                "Reasoning effort",
+                t(Msg::AcpEffort),
                 current_effort,
                 atomcode::acp::options::REASONING_EFFORT_TIERS
                     .into_iter()
-                    .map(|(value, name)| {
-                        SessionConfigSelectOption::new(value.to_string(), name.to_string())
-                    })
+                    .map(|(value, name)| SessionConfigSelectOption::new(value.to_string(), t(name)))
                     .collect::<Vec<_>>(),
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
@@ -4446,8 +4581,10 @@ pub(crate) async fn run_native_headless_detailed(
                 let is_coding_plan = !reset_at_display.is_empty() || !reset_label.is_empty();
                 if auto_resuming {
                     eprintln!(
-                        "[rate-limited] auto-continuing in {}s…",
-                        secs_until_reset.unwrap_or(0)
+                        "{}",
+                        t(Msg::CliRateLimitedAutoContinuingS {
+                            secs_until_reset: &secs_until_reset.unwrap_or(0).to_string()
+                        })
                     );
                 } else if !is_coding_plan {
                     let reason = match server_message.as_deref() {
@@ -4458,22 +4595,37 @@ pub(crate) async fn run_native_headless_detailed(
                     };
                     match secs_until_reset {
                         Some(seconds) => eprintln!(
-                            "[rate-limited] HTTP 429{reason} — retry later (in {seconds}s)"
+                            "{}",
+                            t(Msg::CliRateLimitedHttpRetryLaterS {
+                                reason: &reason.to_string(),
+                                seconds: &seconds.to_string()
+                            })
                         ),
                         None => {
-                            eprintln!("[rate-limited] HTTP 429{reason} — paused, retry later")
+                            eprintln!(
+                                "{}",
+                                t(Msg::CliRateLimitedHttpPausedRetryLater {
+                                    reason: &reason.to_string()
+                                })
+                            )
                         }
                     }
                 } else if !reset_at_display.is_empty() {
                     eprintln!(
-                        "[rate-limited] 5h window exhausted — resets around {reset_at_display}"
+                        "{}",
+                        t(Msg::CliRateLimitedHWindowExhaustedResets {
+                            reset_at_display: &reset_at_display.to_string()
+                        })
                     );
                 } else if let Some(seconds) = secs_until_reset {
                     eprintln!(
-                        "[rate-limited] 5h window exhausted — resets in {seconds}s, retry later"
+                        "{}",
+                        t(Msg::CliRateLimitedHWindowExhaustedResets2 {
+                            seconds: &seconds.to_string()
+                        })
                     );
                 } else {
-                    eprintln!("[rate-limited] 5h window exhausted — paused, retry later");
+                    eprintln!("{}", t(Msg::CliRateLimitedHWindowExhaustedPaused));
                 }
             }
             CodingRuntimeEvent::Request(request) => {
@@ -4496,13 +4648,20 @@ pub(crate) async fn run_native_headless_detailed(
                                     &approval.tool,
                                 )
                             {
-                                eprintln!("[headless] auto-approved {}", approval.tool);
+                                eprintln!(
+                                    "{}",
+                                    t(Msg::CliHeadlessAutoApproved {
+                                        tool: &approval.tool.to_string()
+                                    })
+                                );
                                 ApprovalResponse::allow()
                             } else {
                                 had_denial = true;
                                 eprintln!(
-                                    "[denied] {} requires interactive approval",
-                                    approval.tool
+                                    "{}",
+                                    t(Msg::CliDeniedRequiresInteractiveApproval {
+                                        tool: &approval.tool.to_string()
+                                    })
                                 );
                                 // Skipping permissions does not cover these, so
                                 // say what does.
@@ -4623,14 +4782,14 @@ pub(crate) async fn run_native_headless_detailed(
         if jsonl {
             write_headless_json_event(&headless_json::HeadlessEvent::RunFailed {
                 exit_code,
-                message: "runtime stopped before a turn terminal".into(),
+                message: t(Msg::CliRuntimeStoppedBeforeTurnTerminal).into(),
             })?;
         }
     }
     let _ = handle.shutdown().await;
     let _ = task.await;
     if exit_code != 0 && exit_code != 130 && failure_diagnostic.is_none() {
-        failure_diagnostic = Some("Run failed; see the execution session for details".into());
+        failure_diagnostic = Some(t(Msg::CliRunFailedSeeExecutionSessionDetails).into());
     }
     Ok((exit_code, captured, failure_diagnostic))
 }
@@ -4686,7 +4845,12 @@ async fn run_import_command(
             }
         }
         Err(error) => {
-            eprintln!("import: {error}");
+            eprintln!(
+                "{}",
+                t(Msg::CliImport {
+                    error: &error.to_string()
+                })
+            );
             1
         }
     }
@@ -4722,7 +4886,7 @@ async fn run_setup_command(
             }
             let result = tokio::select! {
                 result = service.apply(id, &plan.token) => result?,
-                _ = tokio::signal::ctrl_c() => anyhow::bail!("Setup cancelled; inspect the package manager before retrying"),
+                _ = tokio::signal::ctrl_c() => anyhow::bail!(t(Msg::CliSetupCancelledInspectPackageManagerBefore)),
             };
             println!("{result}");
             return Ok(());
@@ -4747,7 +4911,12 @@ async fn run_setup_command(
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("setup: {e:#}");
+            eprintln!(
+                "{}",
+                t(Msg::CliSetup {
+                    error: &format!("{:#}", e)
+                })
+            );
             1
         }
     }
@@ -4790,7 +4959,7 @@ async fn handle_command(
         Commands::Logout => {
             auth::logout(atomcode_coding::config::product_dirs_from_env().user())?;
             telemetry.set_account_id(None);
-            println!("  You have been logged out.");
+            println!("{}", t(Msg::CliYouLoggedOut));
             Ok(())
         }
         Commands::Model(_) | Commands::Usage { .. } => unreachable!("handled in async_main"),
@@ -4801,23 +4970,31 @@ async fn handle_command(
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             {
                 println!(
-                    "\n  Logged in as: {} ({})",
-                    auth.user.username, auth.user.id
+                    "{}",
+                    t(Msg::CliLogged {
+                        username: &auth.user.username.to_string(),
+                        id: &auth.user.id.to_string()
+                    })
                 );
                 if let Some(name) = auth.user.name {
-                    println!("  Name: {}", name);
+                    println!("{}", t(Msg::CliUserName { name: &name }));
                 }
                 if let Some(email) = auth.user.email {
-                    println!("  Email: {}", email);
+                    println!("{}", t(Msg::CliUserEmail { email: &email }));
                 }
                 println!(
-                    "  Auth file: {}\n",
-                    auth::auth_file_path(atomcode_coding::config::product_dirs_from_env().user())
+                    "{}",
+                    t(Msg::CliAuthFile {
+                        user: &auth::auth_file_path(
+                            atomcode_coding::config::product_dirs_from_env().user()
+                        )
                         .display()
+                        .to_string()
+                    })
                 );
             } else {
-                println!("\n  Not logged in.");
-                println!("  Run 'atomcode login' to authenticate.\n");
+                println!("{}", t(Msg::CliLogged2));
+                println!("{}", t(Msg::CliRunAtomcodeLoginAuthenticate));
             }
             Ok(())
         }
@@ -4880,30 +5057,34 @@ async fn handle_command(
             match transport {
                 McpAddTransport::Stdio => {
                     if !headers.is_empty() {
-                        anyhow::bail!("--header requires --transport http");
+                        anyhow::bail!(t(Msg::CliHeaderRequiresTransportHttp));
                     }
                     merge_stdio_mcp_server_into_json_file(&path, &name, target, args)?;
                     println!(
-                        "  Added MCP server {:?} → {} (stdio: {} + {} arg(s))",
-                        name,
-                        path.display(),
-                        target,
-                        args.len()
+                        "{}",
+                        t(Msg::CliAddedMcpServerStdioArgS {
+                            name: &format!("{:?}", name),
+                            path: &path.display().to_string(),
+                            target: &target.to_string(),
+                            args: &args.len().to_string()
+                        })
                     );
                 }
                 McpAddTransport::Http => {
                     if !args.is_empty() {
-                        anyhow::bail!("--transport http requires exactly one URL");
+                        anyhow::bail!(t(Msg::CliTransportHttpRequiresExactlyOneUrl));
                     }
                     merge_http_mcp_server_into_json_file(&path, &name, target, &headers)?;
                     println!(
-                        "  Added MCP server {:?} → {} (http, {} header(s))",
-                        name,
-                        path.display(),
-                        headers.len()
+                        "{}",
+                        t(Msg::CliAddedMcpServerHttpHeaderS {
+                            name: &format!("{:?}", name),
+                            path: &path.display().to_string(),
+                            headers: &headers.len().to_string()
+                        })
                     );
                     if !headers.is_empty() {
-                        eprintln!("HTTP headers are stored in JSON. Use environment references like ${{TOKEN}} for secrets.");
+                        eprintln!("{}", t(Msg::CliHttpHeadersStoredJsonUseEnvironment));
                     }
                 }
             }
@@ -4923,9 +5104,11 @@ async fn handle_command(
                 "github",
             )?;
             println!(
-                "  Added GitHub OAuth MCP server {:?} → {}",
-                name,
-                path.display()
+                "{}",
+                t(Msg::CliAddedGithubOauthMcpServer {
+                    name: &format!("{:?}", name),
+                    path: &path.display().to_string()
+                })
             );
             Ok(())
         }
@@ -4943,7 +5126,11 @@ async fn handle_command(
             let server = configs
                 .into_iter()
                 .find(|config| config.name == name)
-                .ok_or_else(|| anyhow::anyhow!("MCP server {:?} not found in config", name))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!(t(Msg::CliMcpServerNotFoundConfig {
+                        name: &format!("{:?}", name)
+                    }))
+                })?;
             let is_github_server = matches!(
                 &server.config,
                 McpTransportConfig::Http {
@@ -4972,21 +5159,31 @@ async fn handle_command(
                 atomcode_coding::config::product_dirs_from_env().user(),
                 &|step| match step {
                     McpOAuthStep::Asking { host } => {
-                        println!("  Asking {host} for its OAuth metadata...")
+                        println!(
+                            "{}",
+                            t(Msg::CliAskingOauthMetadata {
+                                host: &host.to_string()
+                            })
+                        )
                     }
                     McpOAuthStep::WaitingForBrowser { url } => {
                         println!(
-                            "  Browser didn't open? Open the URL below to authorize MCP server {name:?}:"
+                            "{}",
+                            t(Msg::CliBrowserDidnTOpenOpenUrl {
+                                name: &format!("{:?}", name)
+                            })
                         );
                         println!("  {url}");
                     }
                 },
             )?;
             println!(
-                "  Saved {} OAuth token for MCP server {:?} with {} scope(s)",
-                token.provider,
-                name,
-                token.scopes.len()
+                "{}",
+                t(Msg::CliSavedOauthTokenMcpServerScope {
+                    provider: &token.provider.to_string(),
+                    name: &format!("{:?}", name),
+                    scopes: &token.scopes.len().to_string()
+                })
             );
             Ok(())
         }
@@ -4995,9 +5192,19 @@ async fn handle_command(
                 McpTokenStore::in_tree(atomcode_coding::config::product_dirs_from_env().user())
                     .delete_token(&name)?;
             if removed {
-                println!("  Removed saved OAuth token for MCP server {:?}", name);
+                println!(
+                    "{}",
+                    t(Msg::CliRemovedSavedOauthTokenMcpServer {
+                        name: &format!("{:?}", name)
+                    })
+                );
             } else {
-                println!("  No saved OAuth token found for MCP server {:?}", name);
+                println!(
+                    "{}",
+                    t(Msg::CliSavedOauthTokenFoundMcpServer {
+                        name: &format!("{:?}", name)
+                    })
+                );
             }
             Ok(())
         }
@@ -5033,6 +5240,12 @@ async fn handle_command(
 }
 
 /// One line of `atomcode hooks list/paths`: a hooks file and what reading it came to.
+/// `word` filled up to the twenty cells of the table's first column.
+fn column(word: &str) -> String {
+    let cells: usize = word.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    format!("{word}{}", " ".repeat(20_usize.saturating_sub(cells)))
+}
+
 fn hooks_file_line(
     label: &str,
     path: &std::path::Path,
@@ -5041,31 +5254,61 @@ fn hooks_file_line(
     use atomcode_capabilities::cc_hooks::HooksFileStatus;
     let path = path.display();
     match status {
-        HooksFileStatus::Missing => format!("  ✗ {label} {path}  (not found)"),
-        HooksFileStatus::Unreadable { error } => {
-            format!("  ⚠ {label} {path}  — cannot read: {error} · none of its hooks run")
-        }
-        HooksFileStatus::Malformed { error } => {
-            format!("  ⚠ {label} {path}  — parse error: {error} · none of its hooks run")
-        }
+        HooksFileStatus::Missing => t(Msg::CliNotFound {
+            label: &label.to_string(),
+            path: &path.to_string(),
+        })
+        .into_owned(),
+        HooksFileStatus::Unreadable { error } => t(Msg::CliCannotReadNoneHooksRun {
+            label: &label.to_string(),
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned(),
+        HooksFileStatus::Malformed { error } => t(Msg::CliParseErrorNoneHooksRun {
+            label: &label.to_string(),
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned(),
         HooksFileStatus::Loaded {
             hooks,
             disabled,
             unknown_events,
         } => {
-            let mut counts = format!("{hooks} hook{}", if *hooks == 1 { "" } else { "s" });
+            let mut counts = if *hooks == 1 {
+                t(Msg::CliHooksOne)
+            } else {
+                t(Msg::CliHooksCount {
+                    hooks: &hooks.to_string(),
+                })
+            };
             if *disabled > 0 {
-                counts.push_str(&format!(", {disabled} disabled"));
+                counts = t(Msg::CliHooksDisabled {
+                    counts: &counts,
+                    disabled: &disabled.to_string(),
+                });
             }
             if unknown_events.is_empty() {
-                return format!("  ✓ {label} {path}  ({counts})");
+                return t(Msg::CliHooksFileLoaded {
+                    label,
+                    path: &path.to_string(),
+                    counts: &counts,
+                })
+                .into_owned();
             }
             let names = unknown_events
                 .iter()
                 .map(|event| format!("\"{event}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("  ⚠ {label} {path}  ({counts}; skipped unknown event {names} — not run)")
+            t(Msg::CliSkippedUnknownEventNotRun {
+                label: &label.to_string(),
+                path: &path.to_string(),
+                counts: &counts.to_string(),
+                names: &names.to_string(),
+            })
+            .into_owned()
         }
     }
 }
@@ -5113,14 +5356,14 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
         )) {
             Some(g) => println!(
                 "{}",
-                hooks_file_line("Global:  ", &g, &hooks_file_status(&g))
+                hooks_file_line(&t(Msg::CliHooksGlobal), &g, &hooks_file_status(&g))
             ),
-            None => println!("  ✗ Global:   (no home directory)"),
+            None => println!("{}", t(Msg::CliGlobalNoHomeDirectory)),
         }
         println!(
             "{}",
             hooks_file_line(
-                "Project: ",
+                &t(Msg::CliHooksProject),
                 &project_hooks,
                 &hooks_file_status(&project_hooks)
             )
@@ -5132,7 +5375,12 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
         .withheld
         .len();
         if withheld > 0 {
-            println!("    {withheld} project hook(s) NOT authorized, so not loaded · run: atomcode trust");
+            println!(
+                "{}",
+                t(Msg::CliProjectHookSAuthorizedLoadedRun {
+                    withheld: &withheld.to_string()
+                })
+            );
         }
     };
 
@@ -5142,25 +5390,29 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 &cwd,
                 atomcode_coding::config::product_dirs_from_env().user(),
             );
-            println!("\nLoaded Hooks:");
+            println!("{}", t(Msg::CliLoadedHooks));
             println!("─────────────────────────────────────────────");
             if hooks.is_empty() {
-                println!("  (No hooks loaded)");
+                println!("{}", t(Msg::CliHooksLoaded));
             } else {
                 let mut by_event: std::collections::BTreeMap<&str, usize> =
                     std::collections::BTreeMap::new();
                 for h in &hooks {
                     *by_event.entry(event_name(h.event)).or_insert(0) += 1;
                 }
-                println!("  {:<20} {:>5}", "Event", "Count");
+                println!(
+                    "  {} {:>5}",
+                    column(&t(Msg::CliHookEvent)),
+                    t(Msg::CliHookCount)
+                );
                 println!("  {:<20} {:>5}", "─".repeat(20), "─".repeat(5));
                 for (ev, n) in &by_event {
                     println!("  {:<20} {:>5}", ev, n);
                 }
                 println!("  {:<20} {:>5}", "─".repeat(20), "─".repeat(5));
-                println!("  {:<20} {:>5}", "Total", hooks.len());
+                println!("  {} {:>5}", column(&t(Msg::CliHookTotal)), hooks.len());
             }
-            println!("\nHook Config Files:");
+            println!("{}", t(Msg::CliHookConfigFiles));
             println!("─────────────────────────────────────────────");
             print_paths();
             println!();
@@ -5209,22 +5461,42 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             });
             match found {
                 None => {
-                    println!("❌ No hook matching '{}' found.", name);
+                    println!(
+                        "{}",
+                        t(Msg::CliHookMatchingFound {
+                            name: &name.to_string()
+                        })
+                    );
                     if hooks.is_empty() {
-                        println!("\n  (No hooks loaded. Check hooks.json / .hooks.json.)");
+                        println!("{}", t(Msg::CliHooksLoadedCheckHooksJsonHooks));
                     } else {
-                        println!("\nAvailable hooks (test by event name or a command substring):");
+                        println!("{}", t(Msg::CliAvailableHooksTestEventNameCommand));
                         for h in &hooks {
                             println!("  🔹 {:<16} {}", event_name(h.event), h.command);
                         }
                     }
                 }
                 Some(hook) => {
-                    println!("\n🔧 Testing Hook ({})", event_name(hook.event));
-                    println!("  Command:   {}", hook.command);
-                    println!("  Timeout:   {} ms", hook.timeout_ms);
+                    println!(
+                        "{}",
+                        t(Msg::CliTestingHook {
+                            event: &event_name(hook.event).to_string()
+                        })
+                    );
+                    println!(
+                        "{}",
+                        t(Msg::CliHookCommand {
+                            command: &hook.command
+                        })
+                    );
+                    println!(
+                        "{}",
+                        t(Msg::CliHookTimeout {
+                            ms: &hook.timeout_ms.to_string()
+                        })
+                    );
                     if let Some(ref m) = hook.matcher {
-                        println!("  Matcher:   {}", m);
+                        println!("{}", t(Msg::CliHookMatcher { matcher: m }));
                     }
                     println!();
                     // CC stdin payload — event-shaped to MATCH what the live runtime pipes
@@ -5235,21 +5507,39 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                     let start = std::time::Instant::now();
                     match run_hook_for_test(hook, &cwd, &payload).await {
                         Some(out) => {
-                            println!("📋 Result:");
-                            println!("  Duration:  {:?}", start.elapsed());
+                            println!("{}", t(Msg::CliHookResult));
+                            println!(
+                                "{}",
+                                t(Msg::CliHookDuration {
+                                    time: &format!("{:?}", start.elapsed())
+                                })
+                            );
                             // CC exit-code contract: 0 = ok, 2 = DELIBERATE block (not a
                             // failure), other/signal = the hook broke.
                             let (label, detail) = match out.exit_code {
-                                Some(0) => ("✅ SUCCESS", "exit code 0".to_string()),
+                                Some(0) => {
+                                    (t(Msg::CliHookSuccess), t(Msg::CliExitCode2).into_owned())
+                                }
                                 Some(2) => (
-                                    "⛔ BLOCK",
-                                    "exit code 2 — hook requested a block (CC contract)"
-                                        .to_string(),
+                                    t(Msg::CliHookBlock),
+                                    t(Msg::CliExitCodeHookRequestedBlockCc).into_owned(),
                                 ),
-                                Some(c) => ("❌ FAILURE", format!("exit code {}", c)),
-                                None => ("❌ FAILURE", "terminated by signal".to_string()),
+                                Some(c) => (
+                                    t(Msg::CliHookFailure),
+                                    t(Msg::CliExitCode { c: &c.to_string() }).into_owned(),
+                                ),
+                                None => (
+                                    t(Msg::CliHookFailure),
+                                    t(Msg::CliTerminatedSignal).into_owned(),
+                                ),
                             };
-                            println!("  Status:    {} ({})", label, detail);
+                            println!(
+                                "{}",
+                                t(Msg::CliHookStatus {
+                                    status: &label,
+                                    detail: &detail
+                                })
+                            );
                             if !out.stdout.is_empty() {
                                 println!("  ── stdout ──");
                                 for l in out.stdout.trim_end().lines() {
@@ -5264,10 +5554,12 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                             }
                         }
                         None => {
-                            println!("📋 Result:");
+                            println!("{}", t(Msg::CliHookResult));
                             println!(
-                                "  ❌ Hook did not complete: it timed out (>{} ms) or failed to spawn.",
-                                hook.timeout_ms
+                                "{}",
+                                t(Msg::CliHookCompleteTimedOutMsFailed {
+                                    timeout_ms: &hook.timeout_ms.to_string()
+                                })
                             );
                         }
                     }
@@ -5276,12 +5568,12 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             Ok(())
         }
         HookCommands::Paths => {
-            println!("\nHook Configuration Files:");
+            println!("{}", t(Msg::CliHookConfigFiles));
             println!("─────────────────────────────────────────────");
             print_paths();
-            println!("\nDocumentation:");
+            println!("{}", t(Msg::CliDocumentation));
             println!("─────────────────────────────────────────────");
-            println!("  docs/hooks.md - Hook usage guide");
+            println!("{}", t(Msg::CliDocsHooksMdHookUsageGuide));
             println!();
             Ok(())
         }
@@ -5298,7 +5590,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             atomcode_capabilities::plugin::dsh_trust::install_runtime(
                 &atomcode_coding::config::product_dirs_from_env(),
             )?;
-            println!("Pinned DSH runtime is ready.");
+            println!("{}", t(Msg::CliPinnedDshRuntimeReady));
             Ok(())
         }
         PluginCli::Marketplace(MarketplaceCli::DshIndex { url }) => {
@@ -5315,12 +5607,18 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &atomcode_coding::config::product_dirs_from_env(),
                 &url,
             )
-            .map_err(|e| anyhow::anyhow!("add marketplace: {:#}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(t(Msg::CliAddMarketplace {
+                    error: &format!("{:#}", e)
+                }))
+            })?;
             println!(
-                "  marketplace `{}` added at {} ({} plugins)",
-                info.name,
-                &info.git_commit[..7.min(info.git_commit.len())],
-                info.plugins.len()
+                "{}",
+                t(Msg::CliMarketplaceAddedPlugins {
+                    name: &info.name.to_string(),
+                    git_commit: &(&info.git_commit[..7.min(info.git_commit.len())]).to_string(),
+                    plugins: &info.plugins.len().to_string()
+                })
             );
             Ok(())
         }
@@ -5329,8 +5627,17 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &atomcode_coding::config::product_dirs_from_env(),
                 &name,
             )
-            .map_err(|e| anyhow::anyhow!("remove marketplace: {:#}", e))?;
-            println!("  marketplace `{}` removed", name);
+            .map_err(|e| {
+                anyhow::anyhow!(t(Msg::CliRemoveMarketplace {
+                    error: &format!("{:#}", e)
+                }))
+            })?;
+            println!(
+                "{}",
+                t(Msg::CliMarketplaceRemoved {
+                    name: &name.to_string()
+                })
+            );
             Ok(())
         }
         PluginCli::Marketplace(MarketplaceCli::Update { name }) => {
@@ -5338,11 +5645,17 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &atomcode_coding::config::product_dirs_from_env(),
                 &name,
             )
-            .map_err(|e| anyhow::anyhow!("update marketplace: {:#}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(t(Msg::CliUpdateMarketplace {
+                    error: &format!("{:#}", e)
+                }))
+            })?;
             println!(
-                "  marketplace `{}` updated to {}",
-                info.name,
-                &info.git_commit[..7.min(info.git_commit.len())]
+                "{}",
+                t(Msg::CliMarketplaceUpdated {
+                    name: &info.name.to_string(),
+                    git_commit: &(&info.git_commit[..7.min(info.git_commit.len())]).to_string()
+                })
             );
             Ok(())
         }
@@ -5350,15 +5663,17 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             let items =
                 marketplace::list_marketplaces(&atomcode_coding::config::product_dirs_from_env())?;
             if items.is_empty() {
-                println!("  no marketplaces registered");
+                println!("{}", t(Msg::CliNoMarketplacesRegistered));
             } else {
                 for m in items {
                     println!(
-                        "  {}  {}  {}  ({} plugins)",
-                        m.name,
-                        m.source,
-                        &m.git_commit[..7.min(m.git_commit.len())],
-                        m.plugins.len()
+                        "{}",
+                        t(Msg::CliMarketplaceLine {
+                            name: &m.name,
+                            source: &m.source.to_string(),
+                            commit: &m.git_commit[..7.min(m.git_commit.len())],
+                            plugins: &m.plugins.len().to_string(),
+                        })
                     );
                 }
             }
@@ -5381,7 +5696,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             anyhow::ensure!(
                 approved_builds.is_empty(),
-                "--approve-build requires a DSH installation"
+                t(Msg::CliApproveBuildRequiresDshInstallation)
             );
             let installed_plugin_name: String;
             match parse_plugin_spec(&spec)? {
@@ -5396,7 +5711,13 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         atomcode_capabilities::plugin::InstallScope::User,
                     )
                     .map_err(|e| anyhow::anyhow!("install: {:#}", e))?;
-                    println!("  installed `{}@{}`", info.plugin, info.marketplace);
+                    println!(
+                        "{}",
+                        t(Msg::CliInstalled {
+                            plugin: &info.plugin.to_string(),
+                            marketplace: &info.marketplace.to_string()
+                        })
+                    );
                     installed_plugin_name = info.plugin;
                 }
                 PluginSpec::Bare { plugin } => {
@@ -5417,14 +5738,20 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                                 atomcode_capabilities::plugin::InstallScope::User,
                             )
                             .map_err(|e| anyhow::anyhow!("install: {:#}", e))?;
-                            println!("  installed `{}@{}`", info.plugin, info.marketplace);
+                            println!(
+                                "{}",
+                                t(Msg::CliInstalled {
+                                    plugin: &info.plugin.to_string(),
+                                    marketplace: &info.marketplace.to_string()
+                                })
+                            );
                             installed_plugin_name = info.plugin;
                         }
                         matches if matches.len() > 1 => {
-                            let mut msg = format!(
-                                "plugin `{}` found in multiple marketplaces, please specify:\n",
-                                plugin
-                            );
+                            let mut msg = t(Msg::CliPluginFoundMultipleMarketplacesPleaseSpecify {
+                                plugin: &plugin.to_string(),
+                            })
+                            .into_owned();
                             for m in &matches {
                                 msg.push_str(&format!(
                                     "  atomcode plugin install {}@{}\n",
@@ -5434,7 +5761,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                             anyhow::bail!(msg.trim().to_string());
                         }
                         _ => {
-                            anyhow::bail!("plugin `{}` not found in any marketplace", plugin);
+                            anyhow::bail!(t(Msg::CliPluginNotFoundAnyMarketplace {
+                                plugin: &plugin.to_string()
+                            }));
                         }
                     }
                 }
@@ -5448,8 +5777,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             ) {
                 if !s.trusted && s.plugin == installed_plugin_name {
                     println!(
-                        "Plugin `{}` ships {} hook(s) on [{}]. They will NOT run until trusted:\n  atomcode plugin trust {}",
-                        s.plugin, s.hook_count, s.events.join(", "), s.plugin
+                        "{}",
+                        t(Msg::CliPluginShipsHookSTheyRun {
+                            plugin: &s.plugin.to_string(),
+                            hook_count: &s.hook_count.to_string(),
+                            events: &s.events.join(", ").to_string()
+                        })
                     );
                 }
             }
@@ -5479,7 +5812,13 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         atomcode_capabilities::plugin::InstallScope::User,
                     )
                     .map_err(|e| anyhow::anyhow!("uninstall: {:#}", e))?;
-                    println!("  uninstalled `{}@{}`", plugin, mp);
+                    println!(
+                        "{}",
+                        t(Msg::CliUninstalled {
+                            plugin: &plugin.to_string(),
+                            mp: &mp.to_string()
+                        })
+                    );
                 }
                 PluginSpec::Bare { plugin } => {
                     let installed = installer::list_installed(
@@ -5497,7 +5836,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         })
                         .collect();
                     match matches.len() {
-                        0 => anyhow::bail!("plugin `{}` is not installed", plugin),
+                        0 => anyhow::bail!(t(Msg::CliPluginNotInstalled {
+                            plugin: &plugin.to_string()
+                        })),
                         1 => {
                             let p = &matches[0];
                             installer::uninstall(
@@ -5507,22 +5848,27 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                                 p.scope.clone(),
                             )
                             .map_err(|e| anyhow::anyhow!("uninstall: {:#}", e))?;
-                            println!("  uninstalled `{}@{}`", p.plugin, p.marketplace);
+                            println!(
+                                "{}",
+                                t(Msg::CliUninstalled2 {
+                                    plugin: &p.plugin.to_string(),
+                                    marketplace: &p.marketplace.to_string()
+                                })
+                            );
                         }
                         _ => {
-                            let mut msg = format!(
-                                "plugin `{}` installed from multiple marketplaces, please specify:\n",
-                                plugin
-                            );
+                            let mut msg =
+                                t(Msg::CliPluginInstalledMultipleMarketplacesPleaseSpecify {
+                                    plugin: &plugin.to_string(),
+                                })
+                                .into_owned();
                             for p in &matches {
                                 msg.push_str(&format!(
                                     "  {}@{} ({})\n",
                                     p.plugin, p.marketplace, p.scope
                                 ));
                             }
-                            msg.push_str(
-                                "Use /plugin to select the installation scope to remove.\n",
-                            );
+                            msg.push_str(&t(Msg::CliUsePluginSelectInstallationScopeRemove));
                             anyhow::bail!(msg.trim().to_string());
                         }
                     }
@@ -5577,10 +5923,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 );
                 return Ok(());
             }
-            anyhow::ensure!(
-                digest.is_none(),
-                "--digest applies to DSH packages (dsh:<npm-name>) only"
-            );
+            anyhow::ensure!(digest.is_none(), t(Msg::CliDigestAppliesDshPackagesDshNpm));
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -5590,7 +5933,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 status.iter().filter(|s| s.plugin == name).collect()
             };
             match matches.as_slice() {
-                [] => anyhow::bail!("plugin `{name}` has no hooks (or is not installed)"),
+                [] => anyhow::bail!(t(Msg::CliPluginNoHooksNotInstalled {
+                    name: &name.to_string()
+                })),
                 [s] => {
                     atomcode_capabilities::plugin::hook_trust::trust(
                         atomcode_coding::config::product_dirs_from_env().user(),
@@ -5609,11 +5954,14 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     );
                 }
                 many => {
-                    let mut msg = format!("plugin `{name}` has hooks in multiple installations:\n");
+                    let mut msg = t(Msg::CliPluginHooksMultipleInstallations {
+                        name: &name.to_string(),
+                    })
+                    .into_owned();
                     for s in many {
                         msg.push_str(&format!("  {}@{} ({})\n", s.plugin, s.marketplace, s.scope));
                     }
-                    msg.push_str("Use /plugin to inspect the installation scopes.\n");
+                    msg.push_str(&t(Msg::CliUsePluginInspectInstallationScopes));
                     anyhow::bail!(msg);
                 }
             }
@@ -5642,7 +5990,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 status.iter().filter(|s| s.plugin == name).collect()
             };
             match matches.as_slice() {
-                [] => anyhow::bail!("plugin `{name}` has no hooks (or is not installed)"),
+                [] => anyhow::bail!(t(Msg::CliPluginNoHooksNotInstalled {
+                    name: &name.to_string()
+                })),
                 [s] => {
                     atomcode_capabilities::plugin::hook_trust::untrust(
                         atomcode_coding::config::product_dirs_from_env().user(),
@@ -5651,11 +6001,14 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     println!("{}", t(Msg::UntrustedHooksUntrusted { name: &name }));
                 }
                 many => {
-                    let mut msg = format!("plugin `{name}` has hooks in multiple installations:\n");
+                    let mut msg = t(Msg::CliPluginHooksMultipleInstallations {
+                        name: &name.to_string(),
+                    })
+                    .into_owned();
                     for s in many {
                         msg.push_str(&format!("  {}@{} ({})\n", s.plugin, s.marketplace, s.scope));
                     }
-                    msg.push_str("Use /plugin to inspect the installation scopes.\n");
+                    msg.push_str(&t(Msg::CliUsePluginInspectInstallationScopes));
                     anyhow::bail!(msg);
                 }
             }
@@ -5666,7 +6019,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             let items = installer::list_installed(&dirs)?;
             let bundles = atomcode_coding::dsh_packages(&dirs).map_err(anyhow::Error::msg)?;
             if items.is_empty() && bundles.is_empty() {
-                println!("  no installed plugins");
+                println!("{}", t(Msg::CliNoInstalledPlugins));
             } else {
                 for p in items {
                     println!("  {}@{}  {}", p.plugin, p.marketplace, p.plugin_dir);
@@ -5674,13 +6027,24 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             for bundle in bundles {
                 let status = match bundle.error {
-                    Some(error) => format!("unavailable ({})", error.escape_debug()),
-                    None if bundle.trusted => "trusted".to_owned(),
-                    None => "requires trust".to_owned(),
+                    Some(error) => t(Msg::CliUnavailable {
+                        reason: &error.escape_debug().to_string(),
+                    })
+                    .into_owned(),
+                    None if bundle.trusted => {
+                        atomcode_i18n::screen::t(atomcode_i18n::screen::Msg::TrustStatusTrusted)
+                            .into_owned()
+                    }
+                    None => t(Msg::CliRequiresTrust).into_owned(),
                 };
                 println!("  dsh:{}  {status}", bundle.name.escape_debug());
                 if let Some(digest) = &bundle.installed_digest {
-                    println!("    digest {digest}");
+                    println!(
+                        "{}",
+                        t(Msg::CliDigest {
+                            digest: &digest.to_string()
+                        })
+                    );
                 }
                 if bundle.missing_runtime {
                     use atomcode_i18n::screen::{t, Msg};
@@ -5710,11 +6074,13 @@ enum PluginSpec {
 fn parse_plugin_spec(s: &str) -> Result<PluginSpec> {
     let s = s.trim();
     if s.is_empty() {
-        anyhow::bail!("expected <plugin> or <plugin>@<marketplace>, got empty string");
+        anyhow::bail!(t(Msg::CliExpectedPluginPluginMarketplaceGotEmpty));
     }
     if let Some((plugin, mp)) = s.split_once('@') {
         if plugin.trim().is_empty() || mp.trim().is_empty() {
-            anyhow::bail!("plugin/marketplace name must not be empty in `{}`", s);
+            anyhow::bail!(t(Msg::CliPluginMarketplaceNameNotEmpty {
+                s: &s.to_string()
+            }));
         }
         Ok(PluginSpec::Qualified {
             plugin: plugin.trim().to_string(),
@@ -5773,22 +6139,22 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
         }
         match ev {
             UpgradeEvent::ManifestFetched { version } => {
-                println!("==> Latest: {}", version);
+                println!("{}", t(Msg::CliLatestVersion { version: &version }));
             }
             UpgradeEvent::Downloading { bytes, total } => {
                 if started.is_none() {
                     started = Some(tokio::time::Instant::now());
                     if !interactive {
-                        println!("==> Downloading update");
+                        println!("{}", t(Msg::CliDownloadingUpdate));
                     }
                 }
                 meter.update(bytes, total);
             }
             UpgradeEvent::Verifying => {
-                println!("\n==> Verifying SHA256");
+                println!("{}", t(Msg::CliVerifying));
             }
             UpgradeEvent::Replacing => {
-                println!("==> Replacing binary");
+                println!("{}", t(Msg::CliReplacingBinary));
             }
             UpgradeEvent::Done {
                 version,
@@ -5796,24 +6162,33 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
                 exe: _,
             } => {
                 println!(
-                    "\n✓ Upgraded to {} (previous version kept at {})",
-                    version,
-                    backup.display()
+                    "{}",
+                    t(Msg::CliUpgradedPreviousVersionKept {
+                        version: &version.to_string(),
+                        backup: &backup.display().to_string()
+                    })
                 );
-                println!("  Run `atomcode` to start the new version.");
+                println!("{}", t(Msg::CliRunAtomcodeStartNewVersion));
             }
             // CLI path never spawns a rollback via this channel and the
             // driver below translates errors into the returned Result
             // (not a Failed event) — these arms exist only to keep the
             // match exhaustive if the TUI path ever reuses this code.
             UpgradeEvent::Failed(msg) => {
-                eprintln!("\nupgrade failed: {}", msg);
+                eprintln!(
+                    "{}",
+                    t(Msg::CliUpgradeFailed {
+                        msg: &msg.to_string()
+                    })
+                );
             }
             UpgradeEvent::RolledBack { exe, backup, .. } => {
                 println!(
-                    "\n✓ Rolled back. exe={}, backup={}",
-                    exe.display(),
-                    backup.display()
+                    "{}",
+                    t(Msg::CliRolledBackExeBackup {
+                        exe: &exe.display().to_string(),
+                        backup: &backup.display().to_string()
+                    })
                 );
             }
         }
@@ -5843,7 +6218,9 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
                 Err(e)
             }
         }
-        Err(e) => Err(anyhow::anyhow!("upgrade task panicked: {}", e)),
+        Err(e) => Err(anyhow::anyhow!(t(Msg::CliUpgradeTaskPanicked {
+            error: &e.to_string()
+        }))),
     }
 }
 
@@ -5851,14 +6228,16 @@ fn run_rollback_cli() -> Result<()> {
     // With the pause: a bare swap is undone by the next launch's auto-update.
     let summary = atomcode_updater::rollback_and_pause()?;
     println!(
-        "✓ Rolled back. Previous binary is now at {}, other version saved at {}",
-        summary.exe.display(),
-        summary.backup.display()
+        "{}",
+        t(Msg::CliRolledBackPreviousBinaryNowOther {
+            exe: &summary.exe.display().to_string(),
+            backup: &summary.backup.display().to_string()
+        })
     );
     for note in atomcode_updater::rollback_notes(&summary.updates) {
         println!("  {note}");
     }
-    println!("  Run `atomcode` to start the rolled-back version.");
+    println!("{}", t(Msg::CliRunAtomcodeStartRolledBackVersion));
     Ok(())
 }
 
@@ -5882,7 +6261,7 @@ fn run_codingplan_core(
     if require_setup {
         atomcode_config::config::offline::seed_offline_from_config(Some(&config));
         if atomcode_config::config::offline::is_offline_active() {
-            anyhow::bail!("CodingPlan sign-in requires network access");
+            anyhow::bail!(t(Msg::CliCodingplanSignRequiresNetworkAccess));
         }
     }
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
@@ -5929,14 +6308,16 @@ fn run_codingplan_core(
                 // dead, etc.). Print the *original* report so users
                 // still see what triggered the retry, then bail.
                 println!("{}", report.render());
-                anyhow::bail!("re-authentication failed: {:#}", e);
+                anyhow::bail!(t(Msg::CliReAuthenticationFailed {
+                    error: &format!("{:#}", e)
+                }));
             }
         }
     }
 
     let should_persist = report.should_persist_config();
     if require_setup && !should_persist {
-        anyhow::bail!("CodingPlan sign-in or model setup failed");
+        anyhow::bail!(t(Msg::CliCodingplanSignModelSetupFailed));
     }
     if should_persist {
         let persisted = match atomcode_config::ConfigStore::new(path).update(|latest| {
@@ -5950,7 +6331,13 @@ fn run_codingplan_core(
             Ok(_) => true,
             Err(e) if require_setup => return Err(e.into()),
             Err(e) => {
-                eprintln!("  ⚠ Failed to save config to {}: {:#}", path.display(), e);
+                eprintln!(
+                    "{}",
+                    t(Msg::CliFailedSaveConfig {
+                        path: &path.display().to_string(),
+                        error: &format!("{:#}", e)
+                    })
+                );
                 false
             }
         };
@@ -5964,7 +6351,12 @@ fn run_codingplan_core(
             if let Err(e) = atomcode_codingplan::write_last_sync_now(
                 atomcode_coding::config::product_dirs_from_env().user(),
             ) {
-                eprintln!("  ⚠ Failed to write codingplan sync marker: {:#}", e);
+                eprintln!(
+                    "{}",
+                    t(Msg::CliFailedWriteCodingplanSyncMarker {
+                        error: &format!("{:#}", e)
+                    })
+                );
             }
         }
     }
@@ -6128,6 +6520,75 @@ mod tests {
             );
             found.retain(|(_, text)| chinese(text) != zh);
             assert!(found.is_empty(), "Chinese expected: {zh}: {found:#?}");
+        }
+    }
+
+    /// clap's own words — headings, notes in brackets, complaints about an
+    /// argument — are Chinese as well when the interface is.
+    ///
+    /// They are replaced in the rendered text, so a clap release that words
+    /// something differently brings the English back; this is where it shows.
+    #[test]
+    fn clap_speaks_chinese_too() {
+        fn paths(cmd: &clap::Command, at: &[String], found: &mut Vec<Vec<String>>) {
+            found.push(at.to_vec());
+            for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+                let mut at = at.to_vec();
+                at.push(sub.get_name().to_owned());
+                paths(sub, &at, found);
+            }
+        }
+        let said = |args: &[String]| {
+            let all = std::iter::once("atomcode".to_owned()).chain(args.iter().cloned());
+            let error = super::build_i18n_command()
+                .try_get_matches_from(all)
+                .expect_err("clap has something to say");
+            atomcode_i18n::cli_chrome::zh(&error.render().to_string())
+        };
+        let _guard = atomcode_i18n::test_lock();
+        let mut commands = Vec::new();
+        paths(&super::build_i18n_command(), &[], &mut commands);
+        assert!(commands.len() > 40, "only {} commands", commands.len());
+        for mut args in commands {
+            for flag in ["-h", "--help"] {
+                args.push(flag.to_owned());
+                let page = said(&args);
+                for english in [
+                    "Usage:",
+                    "Commands:",
+                    "Arguments:",
+                    "Options:",
+                    "ossible values:",
+                    "[default:",
+                    "[aliases:",
+                    "[OPTIONS]",
+                    "COMMAND]",
+                    "Print ",
+                ] {
+                    assert!(!page.contains(english), "{args:?}: {english}\n{page}");
+                }
+                args.pop();
+            }
+        }
+        for (wrong, expected) in [
+            ("--resme", "无法识别的参数「--resme」"),
+            ("mcp ad", "没有「ad」这个命令"),
+            ("mcp add", "缺少以下必需的参数："),
+            (
+                "--festive nope",
+                "「nope」不能用作「--festive <HOLIDAY>」的值",
+            ),
+            ("--prompt", "「--prompt <PROMPT>」需要一个值"),
+            ("completion bash more", "无法识别的参数「more」"),
+        ] {
+            let args: Vec<String> = wrong.split(' ').map(str::to_owned).collect();
+            let said = said(&args);
+            assert!(said.starts_with(&format!("错误：{expected}")), "{said}");
+            for english in [
+                "error:", "tip:", "similar", "Usage:", "possible", "For more",
+            ] {
+                assert!(!said.contains(english), "{wrong}: {english}\n{said}");
+            }
         }
     }
 
@@ -6388,7 +6849,7 @@ mod tests {
         let error = super::prepare_config_file(&path, true, None).unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("config file not found: {}", path.display())
+            format!("找不到配置文件：{}", path.display())
         );
         super::prepare_config_file(&path, false, None).unwrap();
         assert!(!path.exists());
@@ -6421,7 +6882,7 @@ mod tests {
         std::os::unix::fs::symlink("loop", &path).unwrap();
         let error = super::prepare_config_file(&path, true, None).unwrap_err();
         assert!(error.to_string().contains(&path.display().to_string()));
-        assert!(error.to_string().contains("failed to inspect"));
+        assert!(error.to_string().contains("无法检查"));
         assert!(error
             .chain()
             .last()
@@ -6510,31 +6971,31 @@ mod tests {
     fn a_hooks_file_line_says_whether_its_hooks_run() {
         use atomcode_capabilities::cc_hooks::HooksFileStatus;
         let path = std::path::Path::new("/w/.hooks.json");
-        let line = |status| super::hooks_file_line("Project: ", path, &status);
+        let line = |status| super::hooks_file_line("项目：", path, &status);
         assert_eq!(
             line(HooksFileStatus::Missing),
-            "  ✗ Project:  /w/.hooks.json  (not found)"
+            "  ✗ 项目： /w/.hooks.json  （未找到）"
         );
         let broken = line(HooksFileStatus::Malformed {
             error: "expected value at line 2 column 3".into(),
         });
-        assert!(broken.starts_with("  ⚠ Project:"), "{broken}");
-        assert!(broken.contains("line 2 column 3") && broken.contains("none of its hooks run"));
+        assert!(broken.starts_with("  ⚠ 项目："), "{broken}");
+        assert!(broken.contains("line 2 column 3") && broken.contains("都不会运行"));
         assert_eq!(
             line(HooksFileStatus::Loaded {
                 hooks: 3,
                 disabled: 1,
                 unknown_events: Vec::new()
             }),
-            "  ✓ Project:  /w/.hooks.json  (3 hooks, 1 disabled)"
+            "  ✓ 项目： /w/.hooks.json  （3 个 hook，停用 1 个）"
         );
         let skipped = line(HooksFileStatus::Loaded {
             hooks: 1,
             disabled: 0,
             unknown_events: vec!["OnUserPromptSubmit".into()],
         });
-        assert!(skipped.starts_with("  ⚠ Project:"), "{skipped}");
-        assert!(skipped.contains("1 hook;") && skipped.contains("\"OnUserPromptSubmit\""));
+        assert!(skipped.starts_with("  ⚠ 项目："), "{skipped}");
+        assert!(skipped.contains("1 个 hook；") && skipped.contains("\"OnUserPromptSubmit\""));
     }
     use super::{
         apply_cli_runtime_overrides, atomcode_log_path, close_thinking_chunk, fold_resume_headless,
@@ -7487,7 +7948,7 @@ mod tests {
             apply_cli_runtime_overrides(&mut config, None, Some("qianwenai/unconfigured-model"))
                 .unwrap_err();
 
-        assert!(error.to_string().contains("use `--provider <selection>`"));
+        assert!(error.to_string().contains("`--provider <"));
         assert_eq!(config.default_model.as_deref(), Some("deepseek/flash"));
     }
 

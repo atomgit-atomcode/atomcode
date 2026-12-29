@@ -28,6 +28,7 @@ pub mod product;
 pub mod screen;
 
 /// `--help` in Chinese.
+pub mod cli_chrome;
 pub mod cli_help;
 
 /// The locale and the distribution's names — shared by both tables.

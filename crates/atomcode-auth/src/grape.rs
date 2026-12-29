@@ -1,5 +1,6 @@
 //! Grape device consent and origin-bound private credentials. No model-visible secrets.
 use anyhow::{bail, Context, Result};
+use atomcode_config::i18n::{t, Msg};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::Path, time::Duration};
@@ -30,9 +31,9 @@ impl Connection {
 
 pub fn server_url(raw: &str) -> Result<Url> {
     if raw.len() > 2048 {
-        bail!("Grape URL is too long");
+        bail!(t(Msg::AuthGrapeUrlTooLong));
     }
-    let mut url = Url::parse(raw).context("Use a complete Grape HTTPS URL")?;
+    let mut url = Url::parse(raw).context(t(Msg::AuthUseCompleteGrapeHttpsUrl))?;
     let loopback = matches!(
         url.host_str(),
         Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
@@ -44,7 +45,7 @@ pub fn server_url(raw: &str) -> Result<Url> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("Grape requires HTTPS (HTTP is allowed only for literal loopback); no credentials, query or fragment in its URL");
+        bail!(t(Msg::AuthGrapeRequiresHttpsHttpAllowedLiteral));
     }
     let path = format!("{}/", url.path().trim_end_matches('/'));
     url.set_path(&path);
@@ -59,20 +60,20 @@ pub fn load(user_dir: &Path) -> Result<Option<Connection>> {
         Err(e) => return Err(e.into()),
     };
     if !meta.is_file() || meta.len() > 8192 {
-        bail!("Invalid Grape credential file; reconnect");
+        bail!(t(Msg::AuthInvalidGrapeCredentialFileReconnect));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            bail!("Grape credentials must be private (chmod 600)");
+            bail!(t(Msg::AuthGrapeCredentialsPrivateChmod));
         }
     }
     let connection: Connection = serde_json::from_str(&std::fs::read_to_string(path)?)
-        .map_err(|_| anyhow::anyhow!("Invalid Grape credentials; reconnect"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidGrapeCredentialsReconnect)))?;
     server_url(&connection.server)?;
     if !connection.secret.starts_with("grape_") || connection.secret.len() > 256 {
-        bail!("Invalid Grape credentials; reconnect");
+        bail!(t(Msg::AuthInvalidGrapeCredentialsReconnect));
     }
     Ok(Some(connection))
 }
@@ -103,7 +104,7 @@ pub fn lease(user_dir: &Path) -> Result<Lease> {
     }
     let file = options.open(user_dir.join("grape-auth.lock"))?;
     fs2::FileExt::try_lock_exclusive(&file)
-        .context("Another Grape connection operation is already in progress")?;
+        .context(t(Msg::AuthAnotherGrapeConnectionOperationAlreadyProgress))?;
     Ok(Lease { _file: file })
 }
 
@@ -129,10 +130,10 @@ fn read<T: serde::de::DeserializeOwned>(response: reqwest::blocking::Response) -
     let mut bytes = Vec::new();
     response.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LIMIT {
-        bail!("Grape response exceeds its limit");
+        bail!(t(Msg::AuthGrapeResponseExceedsLimit));
     }
     serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("Invalid Grape authorization response"))
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidGrapeAuthorizationResponse)))
 }
 
 #[derive(Deserialize)]
@@ -163,15 +164,16 @@ pub fn start(raw: &str) -> Result<Pending> {
         .post(server.join("api/auth/device/start")?)
         .json(&serde_json::json!({"client_id":"atomcode"}))
         .send()
-        .context("Cannot reach Grape authorization service")?;
+        .context(t(Msg::AuthReachGrapeAuthorizationService))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("Grape authorization is not available on this service yet. The server must deploy AtomCode authorization support. Cloud login / beta application: {CLOUD_APP}");
+        bail!(t(Msg::AuthGrapeAuthorizationAvailableServiceYetServer {
+            cloud_app: &CLOUD_APP.to_string()
+        }));
     }
     if !response.status().is_success() {
-        bail!(
-            "Grape authorization unavailable (HTTP {})",
-            response.status().as_u16()
-        );
+        bail!(t(Msg::AuthGrapeAuthorizationUnavailableHttp {
+            status: &response.status().as_u16().to_string()
+        }));
     }
     let grant: Grant = read(response)?;
     let verification = Url::parse(&grant.verification_uri_complete)?;
@@ -196,7 +198,7 @@ pub fn start(raw: &str) -> Result<Pending> {
         || !(1..=600).contains(&grant.expires_in)
         || !(1..=60).contains(&grant.interval)
     {
-        bail!("Grape returned an invalid authorization grant");
+        bail!(t(Msg::AuthGrapeReturnedInvalidAuthorizationGrant));
     }
     Ok(Pending {
         server,
@@ -216,7 +218,9 @@ impl Pending {
                 "grant_type":"urn:ietf:params:oauth:grant-type:device_code"}),
             )
             .send()
-            .context("Grape authorization polling failed; the previous connection is unchanged")?;
+            .context(t(
+                Msg::AuthGrapeAuthorizationPollingFailedPreviousConnection,
+            ))?;
         let status = response.status();
         if status.as_u16() == 429 {
             return Ok(Poll::SlowDown);
@@ -226,16 +230,22 @@ impl Pending {
             struct Failure {
                 error: String,
             }
-            let failure: Failure = read(response)
-                .with_context(|| format!("Grape authorization failed (HTTP {status})"))?;
+            let failure: Failure = read(response).with_context(|| {
+                t(Msg::AuthGrapeAuthorizationFailedHttp {
+                    status: &status.to_string(),
+                })
+                .into_owned()
+            })?;
             return match failure.error.as_str() {
                 "authorization_pending" => Ok(Poll::Pending),
                 "slow_down" => Ok(Poll::SlowDown),
-                "access_denied" => anyhow::bail!("Grape authorization was denied"),
+                "access_denied" => anyhow::bail!(t(Msg::AuthGrapeAuthorizationDenied)),
                 "expired_token" => {
-                    anyhow::bail!("Grape authorization expired or was already consumed")
+                    anyhow::bail!(t(Msg::AuthGrapeAuthorizationExpiredAlreadyConsumed))
                 }
-                _ => anyhow::bail!("Grape authorization failed (HTTP {status})"),
+                _ => anyhow::bail!(t(Msg::AuthGrapeAuthorizationFailedHttp {
+                    status: &status.to_string()
+                })),
             };
         }
         #[derive(Deserialize)]
@@ -259,7 +269,7 @@ impl Pending {
             || token.username.len() > 256
             || token.username.chars().any(char::is_control)
         {
-            bail!("Grape returned an invalid credential");
+            bail!(t(Msg::AuthGrapeReturnedInvalidCredential));
         }
         Ok(Poll::Connected(Connection {
             server: self.server.to_string(),
@@ -284,12 +294,11 @@ pub fn revoke(connection: &Connection) -> Result<()> {
         .post(server_url(&connection.server)?.join("api/auth/device/revoke")?)
         .bearer_auth(connection.bearer())
         .send()
-        .context("Grape revocation failed; local connection retained")?;
+        .context(t(Msg::AuthGrapeRevocationFailedLocalConnectionRetained))?;
     if !response.status().is_success() && response.status().as_u16() != 401 {
-        bail!(
-            "Grape revocation failed (HTTP {}); local connection retained",
-            response.status().as_u16()
-        );
+        bail!(t(Msg::AuthGrapeRevocationFailedHttpLocalConnection {
+            status: &response.status().as_u16().to_string()
+        }));
     }
     Ok(())
 }

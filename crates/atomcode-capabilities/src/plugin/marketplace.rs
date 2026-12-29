@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -47,25 +48,20 @@ fn resolve_git(
     probe: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
     // The hook is also how QA simulates "no git" without uninstalling it — the
-    // path has to be absent to reach GIT_NOT_FOUND, `/dev/null` exists:
+    // path has to be absent to reach the "git not found" error, `/dev/null` exists:
     //   ATOMCODE_GIT_PATH=/nonexistent/git atomcode
     if let Some(custom) = hook {
         let p = PathBuf::from(custom);
         if p.exists() {
             return Ok(p);
         }
-        bail!(GIT_NOT_FOUND);
+        bail!("{}", pt(PMsg::CapGitNotFound));
     }
 
     cell.get_or_init(|| probe().map_err(|e| format!("{e:#}")))
         .clone()
         .map_err(anyhow::Error::msg)
 }
-
-const GIT_NOT_FOUND: &str = "git is not installed or not on PATH. \
-     AtomCode requires git to manage plugin marketplaces. \
-     Please install git (e.g. `xcode-select --install` on macOS, \
-     `sudo apt install git` on Ubuntu) and restart AtomCode.";
 
 /// The uncached probe behind [`find_git`].
 fn probe_git() -> Result<PathBuf> {
@@ -102,7 +98,7 @@ fn probe_git() -> Result<PathBuf> {
         }
     }
 
-    bail!(GIT_NOT_FOUND)
+    bail!("{}", pt(PMsg::CapGitNotFound))
 }
 
 /// Simple `which`-like resolution for an executable name.
@@ -110,9 +106,11 @@ fn which_git(name: &str) -> Result<PathBuf> {
     let out = Command::new(name)
         .arg("--version")
         .output()
-        .context("spawn git")?;
+        .context(t(Msg::CapSpawnGit))?;
     if !out.status.success() {
-        bail!("`{} --version` exited with error", name);
+        bail!(t(Msg::CapVersionExitedError {
+            name: &name.to_string()
+        }));
     }
     // The command ran, so the executable is reachable.  On Unix we can
     // ask `which` for the absolute path; on failure we fall back to the
@@ -168,6 +166,19 @@ pub struct MarketplaceInfo {
     pub plugins: Vec<String>,
 }
 
+/// The marketplace, or its directory, is already here. For a caller that only
+/// needs it present; the text is for a person and in their language.
+#[derive(Debug)]
+pub(super) struct MarketplaceExists(String);
+
+impl std::fmt::Display for MarketplaceExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MarketplaceExists {}
+
 /// Clone a marketplace, parse its manifest, and persist registration.
 /// Caller is responsible for showing UX (spinner). This call blocks on git.
 pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo> {
@@ -175,7 +186,8 @@ pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo>
     validate_git_url(url)?;
     let url_tail = infer_marketplace_name_from_url(url)?;
 
-    let mp_root = paths::marketplaces_root(user_dir).ok_or_else(|| anyhow!("no plugin home"))?;
+    let mp_root =
+        paths::marketplaces_root(user_dir).ok_or_else(|| anyhow!(t(Msg::CapNoPluginHome)))?;
     std::fs::create_dir_all(&mp_root).ok();
 
     // Clone into a temp directory inside marketplaces/ so we can read the
@@ -202,7 +214,12 @@ pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo>
 
     if let Err(e) = git_clone(url, &tmp_dir, user_dir) {
         cleanup(&tmp_dir);
-        return Err(e).with_context(|| format!("clone {}", url));
+        return Err(e).with_context(|| {
+            t(Msg::CapClone {
+                url: &url.to_string(),
+            })
+            .into_owned()
+        });
     }
 
     let commit = match git_rev_parse(&tmp_dir) {
@@ -227,10 +244,9 @@ pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo>
     let mp_name = sanitize_name(&raw_mp_name);
     if mp_name.is_empty() {
         cleanup(&tmp_dir);
-        bail!(
-            "marketplace name `{}` sanitized to empty string",
-            raw_mp_name
-        );
+        bail!(t(Msg::CapMarketplaceNameSanitizedEmptyString {
+            raw_mp_name: &raw_mp_name.to_string()
+        }));
     }
 
     let target = mp_root.join(&mp_name);
@@ -239,24 +255,30 @@ pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo>
     let mut state = load_marketplaces_file(&mp_file)?;
     if state.marketplaces.contains_key(&mp_name) {
         cleanup(&tmp_dir);
-        bail!("marketplace `{}` already exists; remove first", mp_name);
+        bail!(MarketplaceExists(
+            t(Msg::CapMarketplaceAlreadyExistsRemoveFirst {
+                mp_name: &mp_name.to_string()
+            })
+            .into_owned()
+        ));
     }
     if target.exists() {
         cleanup(&tmp_dir);
-        bail!(
-            "directory {} already exists but is not registered; remove it manually",
-            target.display()
-        );
+        bail!(MarketplaceExists(
+            t(Msg::CapDirectoryAlreadyExistsRegisteredRemoveManually {
+                target: &target.display().to_string()
+            })
+            .into_owned()
+        ));
     }
 
     if let Err(e) = std::fs::rename(&tmp_dir, &target) {
         cleanup(&tmp_dir);
-        return Err(anyhow!(
-            "rename {} -> {}: {}",
-            tmp_dir.display(),
-            target.display(),
-            e
-        ));
+        return Err(anyhow!(t(Msg::CapRename {
+            tmp_dir: &tmp_dir.display().to_string(),
+            target: &target.display().to_string(),
+            error: &e.to_string()
+        })));
     }
 
     let plugins_list = plugins
@@ -431,7 +453,7 @@ pub(super) fn clone_with_optional_auth(
             cmd.args(e);
         }
         add_args(&mut cmd);
-        cmd.output().context("spawn git clone")
+        cmd.output().context(t(Msg::CapSpawnGitClone))
     };
 
     let out = run(None)?;
@@ -461,7 +483,9 @@ pub(super) fn clone_with_optional_auth(
             user_dir
         ));
     }
-    bail!("git clone failed: {}", summarize_git_stderr(&stderr));
+    bail!(t(Msg::CapGitCloneFailed {
+        stderr: &summarize_git_stderr(&stderr).to_string()
+    }));
 }
 
 /// `git pull --ff-only` in `repo`, anonymously first; on auth failure for a
@@ -475,7 +499,7 @@ pub(super) fn git_pull_ff(repo: &Path, source_url: &str, user_dir: &Path) -> Res
             cmd.args(e);
         }
         cmd.args(["pull", "--ff-only"]).current_dir(repo);
-        cmd.output().context("spawn git pull")
+        cmd.output().context(t(Msg::CapSpawnGitPull))
     };
 
     let out = run(None)?;
@@ -501,7 +525,9 @@ pub(super) fn git_pull_ff(repo: &Path, source_url: &str, user_dir: &Path) -> Res
             user_dir
         ));
     }
-    bail!("git pull failed: {}", summarize_git_stderr(&stderr));
+    bail!(t(Msg::CapGitPullFailed {
+        stderr: &summarize_git_stderr(&stderr).to_string()
+    }));
 }
 
 /// True when `git`'s stderr indicates it failed because it needed interactive
@@ -609,12 +635,11 @@ fn git_rev_parse(repo: &Path) -> Result<String> {
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
         .output()
-        .context("spawn git rev-parse")?;
+        .context(t(Msg::CapSpawnGitRevParse))?;
     if !out.status.success() {
-        bail!(
-            "git rev-parse failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        bail!(t(Msg::CapGitRevParseFailed {
+            stderr: &String::from_utf8_lossy(&out.stderr).to_string()
+        }));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -647,15 +672,14 @@ fn git_ls_remote_head(url: &str) -> Result<String> {
     let out = git_command(&git)
         .args(["ls-remote", url, "HEAD"])
         .output()
-        .context("spawn git ls-remote")?;
+        .context(t(Msg::CapSpawnGitLsRemote))?;
     if !out.status.success() {
-        bail!(
-            "git ls-remote failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        bail!(t(Msg::CapGitLsRemoteFailed {
+            stderr: &String::from_utf8_lossy(&out.stderr).to_string()
+        }));
     }
     parse_ls_remote_head(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| anyhow!("git ls-remote returned no HEAD sha"))
+        .ok_or_else(|| anyhow!(t(Msg::CapGitLsRemoteReturnedHeadSha)))
 }
 
 fn now_rfc3339() -> String {
@@ -664,20 +688,22 @@ fn now_rfc3339() -> String {
 
 pub fn remove_marketplace(dirs: &ProductDirs, name: &str) -> Result<()> {
     let user_dir = dirs.user();
-    let mp_file = paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!("no plugin home"))?;
+    let mp_file =
+        paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!(t(Msg::CapNoPluginHome)))?;
     let mut state = load_marketplaces_file(&mp_file)?;
     if !state.marketplaces.contains_key(name) {
-        bail!("marketplace `{}` not found", name);
+        bail!(t(Msg::CapMarketplaceNotFound {
+            name: &name.to_string()
+        }));
     }
     // Refuse if any installed plugin still references this marketplace.
     let installed = super::state::load_installed_plugins_file(
         &paths::installed_plugins_file(user_dir).unwrap(),
     )?;
     if installed.plugins.values().any(|p| p.marketplace == name) {
-        bail!(
-            "marketplace `{}` has installed plugins; uninstall them first",
-            name
-        );
+        bail!(t(Msg::CapMarketplaceInstalledPluginsUninstallThemFirst {
+            name: &name.to_string()
+        }));
     }
     let target = paths::marketplaces_root(user_dir).unwrap().join(name);
     if target.exists() {
@@ -690,12 +716,17 @@ pub fn remove_marketplace(dirs: &ProductDirs, name: &str) -> Result<()> {
 
 pub fn update_marketplace(dirs: &ProductDirs, name: &str) -> Result<MarketplaceInfo> {
     let user_dir = dirs.user();
-    let mp_file = paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!("no plugin home"))?;
+    let mp_file =
+        paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!(t(Msg::CapNoPluginHome)))?;
     let mut state = load_marketplaces_file(&mp_file)?;
     let entry = state
         .marketplaces
         .get(name)
-        .ok_or_else(|| anyhow!("marketplace `{}` not found", name))?
+        .ok_or_else(|| {
+            anyhow!(t(Msg::CapMarketplaceNotFound {
+                name: &name.to_string()
+            }))
+        })?
         .clone();
     let target = paths::marketplaces_root(user_dir).unwrap().join(name);
 
@@ -703,8 +734,12 @@ pub fn update_marketplace(dirs: &ProductDirs, name: &str) -> Result<MarketplaceI
     // clone failed), re-clone from the registered source URL instead of
     // failing with "No such file or directory" on `current_dir`.
     if !target.exists() {
-        git_clone(&entry.source, &target, user_dir)
-            .with_context(|| format!("re-clone marketplace `{}`", name))?;
+        git_clone(&entry.source, &target, user_dir).with_context(|| {
+            t(Msg::CapReCloneMarketplace2 {
+                name: &name.to_string(),
+            })
+            .into_owned()
+        })?;
     } else {
         // Cheap remote check first: if the remote HEAD already matches the SHA
         // we recorded last time, nothing upstream changed — return early and
@@ -749,7 +784,8 @@ pub fn update_marketplace(dirs: &ProductDirs, name: &str) -> Result<MarketplaceI
 
 pub fn list_marketplaces(dirs: &ProductDirs) -> Result<Vec<MarketplaceInfo>> {
     let user_dir = dirs.user();
-    let mp_file = paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!("no plugin home"))?;
+    let mp_file =
+        paths::marketplaces_file(user_dir).ok_or_else(|| anyhow!(t(Msg::CapNoPluginHome)))?;
     let state = load_marketplaces_file(&mp_file)?;
     Ok(state
         .marketplaces
@@ -798,7 +834,7 @@ mod tests {
         for _ in 0..3 {
             let err = resolve_git(None, &CELL, || {
                 probes.fetch_add(1, Ordering::SeqCst);
-                bail!(GIT_NOT_FOUND)
+                bail!("{}", pt(PMsg::CapGitNotFound))
             })
             .expect_err("no git on this machine");
             assert!(err.to_string().contains("not installed"), "{err}");

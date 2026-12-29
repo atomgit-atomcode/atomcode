@@ -25,6 +25,7 @@
 //! does not run: its creation is refused. A failed write stops that agent, not
 //! the session it was delegated from.
 
+use atomcode_config::i18n::{t, Msg};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -143,10 +144,10 @@ impl Store {
             .map_err(|e| e.to_string())?
             != id
         {
-            return Err(format!(
-                "session {} changed while acquiring its lease",
-                header.id
-            ));
+            return Err(t(Msg::RunSessionChangedWhileAcquiringLease {
+                id: &header.id.to_string(),
+            })
+            .into_owned());
         }
         if !store.is_event_session(&id) {
             let working_dir = store
@@ -277,9 +278,10 @@ impl Store {
         let mut delegated = self.delegated.lock().expect("delegated sessions poisoned");
         let kept = delegated.get_mut(session_id)?;
         if kept.broken {
-            return Some(Err(format!(
-                "session {session_id}: an earlier write failed; nothing more is kept"
-            )));
+            return Some(Err(t(Msg::RunSessionEarlierWriteFailedNothingMore {
+                session_id: &session_id.to_string(),
+            })
+            .into_owned()));
         }
         Some(
             self.session
@@ -292,7 +294,11 @@ impl Store {
                 })
                 .map_err(|error| {
                     kept.broken = true;
-                    format!("session {session_id}: writing its log failed: {error}")
+                    t(Msg::RunSessionWritingLogFailed {
+                        session_id: &session_id.to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
                 }),
         )
     }
@@ -308,10 +314,10 @@ impl Store {
 
     fn append_now(&self, events: &[LoggedEvent]) -> Result<(), String> {
         if self.broken.load(Ordering::SeqCst) {
-            return Err(format!(
-                "session {}: an earlier write failed; nothing more is kept",
-                self.id()
-            ));
+            return Err(t(Msg::RunSessionEarlierWriteFailedNothingMore2 {
+                id: &self.id().to_string(),
+            })
+            .into_owned());
         }
         self.session
             .store
@@ -323,7 +329,11 @@ impl Store {
             })
             .map_err(|error| {
                 self.broken.store(true, Ordering::SeqCst);
-                let message = format!("session {}: writing its log failed: {error}", self.id());
+                let message = t(Msg::RunSessionWritingLogFailed2 {
+                    id: &self.id().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned();
                 if let Some(status) = &self.session.status {
                     status.report_uncertain_commit(message.clone());
                 }
@@ -370,9 +380,10 @@ impl SessionPersistence for Store {
         }
         self.append_delegated(session_id, events)
             .unwrap_or_else(|| {
-                Err(format!(
-                    "session {session_id}: this runtime holds no lease on it"
-                ))
+                Err(t(Msg::RunSessionRuntimeHoldsNoLease {
+                    session_id: &session_id.to_string(),
+                })
+                .into_owned())
             })
     }
 
@@ -523,10 +534,13 @@ impl Plugin for SessionStorePlugin {
                 return;
             }
             if let Err(e) = created_store.keep(&agent) {
-                created_store.warn(format!(
-                    "session {}: its log cannot be kept, so it does not run: {e}",
-                    agent.session_id()
-                ));
+                created_store.warn(
+                    t(Msg::RunSessionLogCannotKeptNotRun {
+                        session_id: &agent.session_id().to_string(),
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                );
                 agent.reject_creation(e);
             }
         });
@@ -557,7 +571,12 @@ impl Plugin for SessionStorePlugin {
                 match written {
                     Some(Ok(())) => {}
                     Some(Err(e)) => {
-                        store.warn(format!("{e}; stopping it"));
+                        store.warn(
+                            t(Msg::RunStopping {
+                                error: &e.to_string(),
+                            })
+                            .into_owned(),
+                        );
                         agent.cancel();
                     }
                     // Its log could not be kept when it was created.
@@ -582,9 +601,12 @@ impl Plugin for SessionStorePlugin {
                             text,
                             images,
                         ) {
-                            store.warn(format!(
-                                "original images could not be kept for display: {error}"
-                            ));
+                            store.warn(
+                                t(Msg::RunOriginalImagesNotKeptDisplay {
+                                    error: &error.to_string(),
+                                })
+                                .into_owned(),
+                            );
                         }
                     }
                     atomcode_harness::session::SessionEvent::TurnEnd { turn, .. } => {

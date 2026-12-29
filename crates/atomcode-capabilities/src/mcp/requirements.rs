@@ -1,4 +1,5 @@
 //! Required server declarations are a connection contract, never tool authority.
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
@@ -7,7 +8,7 @@ use super::types::ServerCapabilities;
 
 pub(crate) fn validate(requirements: &BTreeMap<String, u64>) -> Result<()> {
     if requirements.len() > 64 {
-        bail!("too many required MCP experimental capabilities (maximum 64)");
+        bail!(t(Msg::CapTooManyRequiredMcpExperimentalCapabilities));
     }
     for (name, version) in requirements {
         if name.is_empty()
@@ -15,7 +16,9 @@ pub(crate) fn validate(requirements: &BTreeMap<String, u64>) -> Result<()> {
             || name.chars().any(char::is_control)
             || *version == 0
         {
-            bail!("invalid required MCP experimental capability {name:?}: use a bounded nonempty name and positive integer version");
+            bail!(t(Msg::CapInvalidRequiredMcpExperimentalCapabilityUse {
+                name: &format!("{:?}", name)
+            }));
         }
     }
     Ok(())
@@ -33,7 +36,10 @@ pub(crate) fn check(
             .and_then(|declaration| declaration.get("version"))
             .and_then(serde_json::Value::as_u64);
         if actual != Some(*expected) {
-            bail!("MCP server does not satisfy required experimental capability {name:?} version {expected}");
+            bail!(t(Msg::CapMcpServerSatisfyRequiredExperimentalCapability {
+                name: &format!("{:?}", name),
+                expected: &expected.to_string()
+            }));
         }
     }
     Ok(())

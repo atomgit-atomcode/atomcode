@@ -741,13 +741,15 @@ impl ActiveChatRegistry {
         let mut index = self.inner.write().await;
         if let Some(owner) = index.aliases.get(session_id) {
             if owner != operation_id {
-                anyhow::bail!("chat session {session_id} became active while this turn started");
+                anyhow::bail!(t(Msg::WebChatSessionBecameActiveWhileTurn {
+                    session_id: &session_id.to_string()
+                }));
             }
         }
         let operation = index
             .operations
             .get_mut(operation_id)
-            .ok_or_else(|| anyhow::anyhow!("chat operation is no longer active"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::WebChatOperationNoLongerActive)))?;
         operation.session_id = Some(session_id.to_string());
         if !operation.aliases.iter().any(|alias| alias == session_id) {
             operation.aliases.push(session_id.to_string());
@@ -1971,7 +1973,7 @@ async fn same_origin_guard(
         {
             return (
                 StatusCode::FORBIDDEN,
-                "request refused: this server answers on localhost only",
+                t(Msg::WebRequestRefusedServerAnswersLocalhost),
             )
                 .into_response();
         }
@@ -2010,7 +2012,7 @@ async fn same_origin_guard(
             if !allowed {
                 return (
                     StatusCode::FORBIDDEN,
-                    "cross-origin request refused: this origin is not the server's own",
+                    t(Msg::WebCrossOriginRequestRefusedOriginServer),
                 )
                     .into_response();
             }
@@ -2096,13 +2098,11 @@ fn remote_no_auth_refuse_message(bound: &str) -> String {
 
 /// Loud runtime warning when the operator opted in to unauthenticated-remote.
 fn remote_no_auth_warn_message(bound: &str) -> String {
-    format!(
-        "⚠ SECURITY: starting UNAUTHENTICATED (--no-auth) on {bound} — the full agent-control \
-         / filesystem / config API is reachable with NO auth. {ALLOW_REMOTE_NO_AUTH_ENV} is set, \
-         so this is allowed; ensure real network isolation (K8s NetworkPolicy / private network), \
-         else anyone who can reach this port can read/write files, steal API keys, and run tasks \
-         as you."
-    )
+    t(Msg::WebSecurityStartingUnauthenticatedAuthFullAgent {
+        bound: &bound.to_string(),
+        allow_remote_no_auth_env: &ALLOW_REMOTE_NO_AUTH_ENV.to_string(),
+    })
+    .into_owned()
 }
 
 /// Whether this client can receive interactive approval prompts.
@@ -2482,14 +2482,26 @@ where
     T: Send + 'static,
 {
     let permit = SESSION_CATALOG_IO.acquire().await.map_err(|error| {
-        std::io::Error::other(format!("session catalog coordinator closed: {error}"))
+        std::io::Error::other(
+            t(Msg::WebSessionCatalogCoordinatorClosed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
     })?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()
     })
     .await
-    .map_err(|error| std::io::Error::other(format!("session catalog task failed: {error}")))?
+    .map_err(|error| {
+        std::io::Error::other(
+            t(Msg::WebSessionCatalogTaskFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
+    })?
 }
 
 /// List sessions for a project
@@ -2958,39 +2970,51 @@ pub(crate) fn update_project_state(project: &mut ProjectState, new_path: &std::p
 fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) -> String {
     use crate::live_hub::HubError;
     let (verdict, reason) = match error {
-        // "not applied", not "deferred": nothing queues the switch — the
+        // t(Msg::WebNavigationNotApplied), not "deferred": nothing queues the switch — the
         // client must issue it again once the turn is done.
         HubError::ActiveTurn => (
-            "not applied",
-            "The current session is still working (a turn or a compaction). Try again in a moment.",
+            t(Msg::WebNavigationNotApplied),
+            t(Msg::WebCurrentSessionStillWorkingTurnCompaction),
         ),
-        HubError::RuntimeRejected(reason) => ("rejected", reason.as_str()),
+        HubError::RuntimeRejected(reason) => {
+            (t(Msg::WebNavigationRejected), reason.as_str().into())
+        }
         HubError::Unbound => (
-            "rejected",
-            "No coding runtime is attached to this project yet. Start a session first, then try again.",
+            t(Msg::WebNavigationRejected),
+            t(Msg::WebCodingRuntimeAttachedProjectYetStart),
         ),
         HubError::RuntimeUnavailable => (
-            "rejected",
-            "The coding runtime is unavailable. Restart the daemon or open a new session, then try again.",
+            t(Msg::WebNavigationRejected),
+            t(Msg::WebCodingRuntimeUnavailableRestartDaemonOpen),
         ),
         HubError::StaleBinding => (
-            "rejected",
-            "The runtime binding is stale: the session may have been replaced. Refresh and try again.",
+            t(Msg::WebNavigationRejected),
+            t(Msg::WebRuntimeBindingStaleSessionReplacedRefresh),
         ),
         HubError::RuntimeGenerationChanged { .. } => (
-            "rejected",
-            "The runtime state changed while this request was in flight. Try again.",
+            t(Msg::WebNavigationRejected),
+            t(Msg::WebRuntimeStateChangedWhileRequestFlight),
         ),
-        HubError::SnapshotUnavailable(reason) => ("rejected", reason.as_str()),
+        HubError::SnapshotUnavailable(reason) => {
+            (t(Msg::WebNavigationRejected), reason.as_str().into())
+        }
         // Keep the shape out of the client message, as on the
         // embedded-navigation side (issue #1740); the diagnostic goes to the
         // log. Only variants that cannot reach the /cd paths land here.
         other => {
             tracing::warn!(?other, "live navigation: unmapped hub error");
-            return format!("{action} rejected: the runtime could not perform the request. Try again.");
+            return t(Msg::WebRejectedRuntimePerformRequestTryAgain {
+                action: &action.to_string(),
+            })
+            .into_owned();
         }
     };
-    format!("{action} {verdict}: {reason}")
+    t(Msg::WebNavigationRefused {
+        action,
+        verdict: &verdict,
+        reason: &reason,
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -3055,7 +3079,7 @@ async fn change_dir(
                     return Json(ChangeDirResponse {
                         session_id: None,
                         success: false,
-                        message: "No previous directory to go back to".to_string(),
+                        message: t(Msg::WebPreviousDirectoryGoBack).into_owned(),
                         current_dir: project.working_dir.clone(),
                         project_hash: hash_path(&project.working_dir),
                     });
@@ -3089,7 +3113,10 @@ async fn change_dir(
                 return Json(ChangeDirResponse {
                     session_id: None,
                     success: false,
-                    message: format!("Directory does not exist: {}", resolved.display()),
+                    message: t(Msg::WebDirectoryNotExist {
+                        resolved: &resolved.display().to_string(),
+                    })
+                    .into_owned(),
                     current_dir: project.working_dir.clone(),
                     project_hash: hash_path(&project.working_dir),
                 });
@@ -3099,7 +3126,10 @@ async fn change_dir(
                 return Json(ChangeDirResponse {
                     session_id: None,
                     success: false,
-                    message: format!("Not a directory: {}", resolved.display()),
+                    message: t(Msg::WebDirectory {
+                        resolved: &resolved.display().to_string(),
+                    })
+                    .into_owned(),
                     current_dir: project.working_dir.clone(),
                     project_hash: hash_path(&project.working_dir),
                 });
@@ -3140,14 +3170,14 @@ async fn change_dir(
                         .as_deref()
                         .is_some_and(|id| !id.trim().is_empty())
                     {
-                        "Session switch"
+                        t(Msg::WebSessionSwitch)
                     } else {
-                        "Directory change"
+                        t(Msg::WebDirectoryChange)
                     };
                     return Json(ChangeDirResponse {
                         session_id: None,
                         success: false,
-                        message: format_navigation_rejection(&error, action),
+                        message: format_navigation_rejection(&error, &action),
                         current_dir: project.working_dir.clone(),
                         project_hash: hash_path(&project.working_dir),
                     });
@@ -3183,7 +3213,10 @@ async fn change_dir(
         Json(ChangeDirResponse {
             session_id: opened_session,
             success: true,
-            message: format!("Changed to {}", new_path.display()),
+            message: t(Msg::WebChanged {
+                new_path: &new_path.display().to_string(),
+            })
+            .into_owned(),
             current_dir: new_path,
             project_hash: hash,
         })
@@ -3203,7 +3236,10 @@ async fn get_projects() -> impl IntoResponse {
     {
         Ok(projects) => Json(projects).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list projects: {}", e);
+            let msg = t(Msg::WebFailedListProjects {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3216,7 +3252,11 @@ async fn patch_project(
     Json(patch): Json<project_preferences::Patch>,
 ) -> axum::response::Response {
     if !valid_project_bucket(&hash) {
-        return (StatusCode::BAD_REQUEST, "Invalid workspace identifier").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            t(Msg::WebInvalidWorkspaceIdentifier),
+        )
+            .into_response();
     }
     let current = state.project.read().await.working_dir.clone();
     match run_session_catalog_io(move || {
@@ -3229,7 +3269,7 @@ async fn patch_project(
         if dir.is_none() && !project_preferences::read(root.user())?.contains_key(&hash) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "workspace not found",
+                t(Msg::WebWorkspaceNotFound),
             ));
         }
         project_preferences::update(root.user(), &hash, patch, dir)
@@ -3243,7 +3283,10 @@ async fn patch_project(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
-            format!("Failed to update workspace: {error}"),
+            t(Msg::WebFailedUpdateWorkspace {
+                error: &error.to_string(),
+            })
+            .into_owned(),
         )
             .into_response(),
     }
@@ -3269,7 +3312,10 @@ async fn get_project_sessions(Path(hash): Path<String>) -> impl IntoResponse {
     match run_session_catalog_io(move || list_sessions(&hash)).await {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3282,7 +3328,7 @@ async fn get_project_sessions(Path(hash): Path<String>) -> impl IntoResponse {
 async fn resolve_session(Path(id): Path<String>) -> impl IntoResponse {
     match resolve_session_by_id(&id) {
         Ok(Some(s)) => Json(s).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response(),
         Err(atomcode_capabilities::session::SessionStoreError::AmbiguousId { query, matches }) => {
             let locations: Vec<String> = matches
                 .iter()
@@ -3290,16 +3336,22 @@ async fn resolve_session(Path(id): Path<String>) -> impl IntoResponse {
                 .collect();
             (
                 StatusCode::CONFLICT,
-                Json(format!(
-                    "session query {query:?} is ambiguous across {} locations: {}",
-                    locations.len(),
-                    locations.join(", ")
-                )),
+                Json(
+                    t(Msg::WebSessionQueryAmbiguousAcrossLocations {
+                        query: &format!("{:?}", query),
+                        count: &locations.len().to_string(),
+                        places: &locations.join(", ").to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response()
         }
         Err(e) => {
-            let msg = format!("Failed to resolve session: {}", e);
+            let msg = t(Msg::WebFailedResolveSession {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3323,7 +3375,10 @@ async fn get_sessions_by_working_dir(
             Json(sessions).into_response()
         }
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3367,7 +3422,8 @@ fn todo_sources_view(
     use atomcode_capabilities::tools::todo_sources::{
         list_sources, read_source, source_plan, SourceSession,
     };
-    let invalid = |message: &str| (StatusCode::BAD_REQUEST, message.to_string());
+    let invalid =
+        |message: std::borrow::Cow<'static, str>| (StatusCode::BAD_REQUEST, message.into_owned());
     if hash.len() != 16
         || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         || id.is_empty()
@@ -3376,14 +3432,17 @@ fn todo_sources_view(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
     {
-        return Err(invalid("invalid session identity"));
+        return Err(invalid(t(Msg::WebInvalidSessionIdentity)));
     }
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let manager = NativeSessionManager::with_root(root.join(hash));
-    let header = manager
-        .read_event_header(id)
-        .map_err(|_| (StatusCode::NOT_FOUND, "native session not found".into()))?;
+    let header = manager.read_event_header(id).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            t(Msg::WebNativeSessionNotFound).into(),
+        )
+    })?;
     // `parent` is the fork origin too (`SessionHeader.parent` = "the session
     // this one was forked from"), and a forked session is a normal session
     // whose todo sources must stay readable. Team members and delegated
@@ -3391,13 +3450,13 @@ fn todo_sources_view(
     if header.member.is_some() || header.label.is_some() {
         return Err((
             StatusCode::FORBIDDEN,
-            "member sessions are not independently readable".into(),
+            t(Msg::WebMemberSessionsNotIndependentlyReadable).into(),
         ));
     }
     let events = manager.load_events(id).map_err(|_| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "cannot read native session events".into(),
+            t(Msg::WebCannotReadNativeSessionEvents).into(),
         )
     })?;
     let plan = source_plan(&events);
@@ -3408,7 +3467,7 @@ fn todo_sources_view(
         {
             return Err((
                 StatusCode::CONFLICT,
-                "the plan or its source references changed; reload the source list".into(),
+                t(Msg::WebPlanSourceReferencesChangedReloadSource).into(),
             ));
         }
         let session = SourceSession {
@@ -3421,7 +3480,7 @@ fn todo_sources_view(
             query.offset.unwrap_or(0),
             query.limit.unwrap_or(4096),
         )
-        .map_err(|error| invalid(&error))?;
+        .map_err(|error| invalid(error.into()))?;
         return Ok(
             serde_json::json!({"batch_seq":plan.batch_seq,"batch_index":plan.batch_index,"sources":[],"todos":[],"page":page}),
         );
@@ -3457,7 +3516,7 @@ async fn get_todo_sources(
         }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":"source reader unavailable"})),
+            Json(serde_json::json!({"error":t(Msg::WebSourceReaderUnavailable)})),
         )
             .into_response(),
     }
@@ -3472,7 +3531,7 @@ async fn get_todo_sources(
 /// process holds; the listing answers the same for every row at once.
 async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl IntoResponse {
     if !valid_project_bucket(&hash) {
-        return (StatusCode::BAD_REQUEST, Json("invalid project")).into_response();
+        return (StatusCode::BAD_REQUEST, Json(t(Msg::WebInvalidProject))).into_response();
     }
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
@@ -3492,7 +3551,10 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         }))
         .into_response(),
         Err(error) => {
-            let msg = format!("Failed to read session activity: {error}");
+            let msg = t(Msg::WebFailedReadSessionActivity {
+                error: &error.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3517,7 +3579,10 @@ async fn get_session_detail(
     match tokio::task::spawn_blocking(move || session_detail(&hash, &id, query)).await {
         Ok(response) => response,
         Err(error) => {
-            let msg = format!("Failed to load session: {error}");
+            let msg = t(Msg::WebFailedLoadSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3548,7 +3613,10 @@ fn session_detail(hash: &str, id: &str, query: DisplayHistoryQuery) -> Response 
             ) {
                 Ok(messages) => messages,
                 Err(error) => {
-                    let msg = format!("Failed to load session: {error}");
+                    let msg = t(Msg::WebFailedLoadSession {
+                        error: &error.to_string(),
+                    })
+                    .into_owned();
                     return (StatusCode::NOT_FOUND, Json(msg)).into_response();
                 }
             };
@@ -3561,7 +3629,10 @@ fn session_detail(hash: &str, id: &str, query: DisplayHistoryQuery) -> Response 
             {
                 Ok(c) => c,
                 Err(_) => {
-                    return (StatusCode::BAD_REQUEST, Json("Invalid history cursor"))
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(t(Msg::WebInvalidHistoryCursor)),
+                    )
                         .into_response()
                 }
             };
@@ -3615,9 +3686,12 @@ fn session_detail(hash: &str, id: &str, query: DisplayHistoryQuery) -> Response 
             };
             Json(detail).into_response()
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response(),
         Err(e) => {
-            let msg = format!("Failed to load session: {}", e);
+            let msg = t(Msg::WebFailedLoadSession {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::NOT_FOUND, Json(msg)).into_response()
         }
     }
@@ -3648,16 +3722,16 @@ struct TranscriptQuery {
 }
 
 impl TranscriptQuery {
-    fn selected_turns(&self) -> Result<Vec<u64>, &'static str> {
+    fn selected_turns(&self) -> Result<Vec<u64>, std::borrow::Cow<'static, str>> {
         if self
             .tool_call_id
             .as_ref()
             .is_some_and(|id| id.is_empty() || self.turn_ids.is_some() || self.turn_id.is_some())
         {
-            return Err("Select one nonempty call ID or select turns");
+            return Err(t(Msg::WebSelectOneNonemptyCallIdSelect));
         }
         match (&self.turn_ids, self.turn_id) {
-            (Some(_), Some(_)) => Err("Use turn_id or turn_ids, not both"),
+            (Some(_), Some(_)) => Err(t(Msg::WebUseTurnIdTurnIdsBoth)),
             (None, one) => Ok(one.into_iter().collect()),
             (Some(ids), None) => {
                 let parsed = ids
@@ -3665,9 +3739,9 @@ impl TranscriptQuery {
                     .take(7)
                     .map(str::parse::<u64>)
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "Invalid turn_ids")?;
+                    .map_err(|_| t(Msg::WebInvalidTurnIds))?;
                 if parsed.is_empty() || parsed.len() > 6 {
-                    return Err("Select between one and six turns");
+                    return Err(t(Msg::WebSelectBetweenOneSixTurns));
                 }
                 Ok(parsed)
             }
@@ -3722,11 +3796,18 @@ async fn get_session_transcript(
     // Gate on the session resolving, mirroring `get_session_detail`'s 404 semantics.
     match crate::legacy_convert::load_catalog_session_view_in_project(&hash, &id) {
         Ok(Some(_)) => {}
-        Ok(None) => return (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response()
+        }
         Err(e) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(format!("Failed to load session: {e}")),
+                Json(
+                    t(Msg::WebFailedLoadSession {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response();
         }
@@ -3760,12 +3841,22 @@ async fn get_session_transcript(
         .into_response(),
         Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(format!("transcript unavailable: {error}")),
+            Json(
+                t(Msg::WebTranscriptUnavailable {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ),
         )
             .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(format!("transcript task failed: {error}")),
+            Json(
+                t(Msg::WebTranscriptTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ),
         )
             .into_response(),
     }
@@ -3958,7 +4049,11 @@ pub(crate) fn session_turn_timestamps(
             // Transcript is auxiliary. A damaged/missing timestamp source must not make
             // the authoritative native snapshot unavailable; omit the label instead.
             eprintln!(
-                "[session-display] transcript timestamps unavailable for {session_id}: {error}"
+                "{}",
+                t(Msg::WebSessionDisplayTranscriptTimestampsUnavailable {
+                    session_id: &session_id.to_string(),
+                    error: &error.to_string()
+                })
             );
             TurnTimestamps::new()
         }
@@ -4191,7 +4286,9 @@ fn merge_session_messages_for_display(
                 .find(|stat| stat.position_valid && stat.turn_id == turn_id)
                 .map(|stat| stat.after_message)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("presentation references missing turn id {turn_id}")
+                    anyhow::anyhow!(t(Msg::WebPresentationReferencesMissingTurnId {
+                        turn_id: &turn_id.to_string()
+                    }))
                 })?,
         };
         presentation.entry(after_message).or_default().push(entry);
@@ -4333,7 +4430,10 @@ async fn get_all_sessions() -> impl IntoResponse {
     match run_session_catalog_io(list_all_sessions).await {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -4378,9 +4478,13 @@ async fn create_session(
         if let Err(error) = std::fs::create_dir_all(&working_dir) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(format!(
-                    "Failed to create working directory {working_dir:?}: {error}"
-                )),
+                Json(
+                    t(Msg::WebFailedCreateWorkingDirectory {
+                        working_dir: &format!("{:?}", working_dir),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response();
         }
@@ -4393,7 +4497,10 @@ async fn create_session(
     let lease = match manager.acquire_lease(&id) {
         Ok(lease) => lease,
         Err(error) => {
-            let msg = format!("Failed to create session: {error}");
+            let msg = t(Msg::WebFailedCreateSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
         }
     };
@@ -4410,7 +4517,10 @@ async fn create_session(
     if let Err(e) =
         manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
     {
-        let msg = format!("Failed to save session: {}", e);
+        let msg = t(Msg::WebFailedSaveSession {
+            error: &e.to_string(),
+        })
+        .into_owned();
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
     }
     drop(lease);
@@ -4434,7 +4544,10 @@ async fn create_session(
     // its runtime) instead of moving the terminal to an empty session.
     if req.sync && crate::native_live::embedded_binding().is_none() {
         if let Err(error) = crate::live_api::live_switch_session(id).await {
-            let message = format!("Session created, but live switch failed: {error:?}");
+            let message = t(Msg::WebSessionCreatedLiveSwitchFailed {
+                error: &format!("{:?}", error),
+            })
+            .into_owned();
             return (StatusCode::CONFLICT, Json(message)).into_response();
         }
     }
@@ -4462,7 +4575,10 @@ async fn append_session_messages(
             "user" => atomcode_capabilities::session::PresentationRole::User,
             "assistant" => atomcode_capabilities::session::PresentationRole::Assistant,
             _ => {
-                let err = format!("Unsupported message role: {}", msg.role);
+                let err = t(Msg::WebUnsupportedMessageRole {
+                    role: &msg.role.to_string(),
+                })
+                .into_owned();
                 return (StatusCode::BAD_REQUEST, Json(err)).into_response();
             }
         };
@@ -4477,7 +4593,10 @@ async fn append_session_messages(
     ) {
         Ok(count) => count,
         Err(error) => {
-            let msg = format!("Failed to save session: {error}");
+            let msg = t(Msg::WebFailedSaveSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
         }
     };
@@ -4583,7 +4702,7 @@ async fn session_reference_candidates(
         Ok(Ok(entries)) => (StatusCode::OK, Json(entries)).into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json("Could not read session references"),
+            Json(t(Msg::WebNotReadSessionReferences)),
         )
             .into_response(),
     }
@@ -4594,7 +4713,7 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     if query.q.trim().is_empty() && !query.include_unavailable {
         return (
             StatusCode::BAD_REQUEST,
-            Json("Search keyword cannot be empty"),
+            Json(t(Msg::WebSearchKeywordCannotEmpty)),
         )
             .into_response();
     }
@@ -4607,7 +4726,10 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to search sessions: {}", e);
+            let msg = t(Msg::WebFailedSearchSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -4630,13 +4752,13 @@ fn valid_project_bucket(project_bucket: &str) -> bool {
 fn delete_session_api_error(
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 ) -> (StatusCode, Json<ApiError>) {
     (
         status,
         Json(ApiError {
             success: false,
-            error: message.to_string(),
+            error: message.into_owned(),
             code: Some(code.to_string()),
             retryable: Some(false),
         }),
@@ -4648,24 +4770,24 @@ fn classify_delete_session_error(error: &anyhow::Error) -> (StatusCode, Json<Api
         Some(SessionStoreError::SessionInUse { .. }) => delete_session_api_error(
             StatusCode::CONFLICT,
             "SESSION_IN_USE",
-            "This session is open elsewhere: in another atomcode process, or still running a task here. Close it there or let the task finish, then try again.",
+            t(Msg::WebSessionOpenElsewhereAnotherAtomcodeProcess),
         ),
         Some(SessionStoreError::NotFound { .. }) => delete_session_api_error(
             StatusCode::NOT_FOUND,
             "SESSION_NOT_FOUND",
-            "The session was not found.",
+            t(Msg::WebSessionNotFound5),
         ),
         Some(SessionStoreError::InvalidId { .. } | SessionStoreError::AmbiguousId { .. }) => {
             delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The session identifier is invalid.",
+                t(Msg::WebSessionIdentifierInvalid),
             )
         }
         _ => delete_session_api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "DELETE_FAILED",
-            "Failed to delete the session. Check the AtomCode logs for details.",
+            t(Msg::WebFailedDeleteSessionCheckAtomcodeLogs),
         ),
     }
 }
@@ -4835,7 +4957,7 @@ fn classify_repair_session_error(
         SessionStoreError::SessionInUse { .. } => delete_session_api_error(
             StatusCode::CONFLICT,
             "SESSION_IN_USE",
-            "This session is open elsewhere: in another atomcode process, or still running a task here. Close it there or let the task finish, then try again.",
+            t(Msg::WebSessionOpenElsewhereAnotherAtomcodeProcess),
         )
         .into_response(),
         SessionStoreError::NotFound { path }
@@ -4844,7 +4966,7 @@ fn classify_repair_session_error(
             delete_session_api_error(
                 StatusCode::NOT_FOUND,
                 "SESSION_NOT_FOUND",
-                "The session metadata was not found.",
+                t(Msg::WebSessionMetadataNotFound),
             )
             .into_response()
         }
@@ -4852,7 +4974,7 @@ fn classify_repair_session_error(
             delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The project or session identifier is invalid.",
+                t(Msg::WebProjectSessionIdentifierInvalid),
             )
             .into_response()
         }
@@ -4867,7 +4989,7 @@ fn classify_repair_session_error(
         _ => delete_session_api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "REPAIR_FAILED",
-            "Failed to inspect or repair the session. Check the AtomCode logs for details.",
+            t(Msg::WebFailedInspectRepairSessionCheckAtomcode),
         )
         .into_response(),
     }
@@ -4882,7 +5004,7 @@ async fn repair_session(
         return delete_session_api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_SESSION",
-            "The project or session identifier is invalid.",
+            t(Msg::WebProjectSessionIdentifierInvalid),
         )
         .into_response();
     }
@@ -4898,7 +5020,7 @@ async fn repair_session(
             delete_session_api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "REPAIR_FAILED",
-                "Failed to inspect or repair the session. Check the AtomCode logs for details.",
+                t(Msg::WebFailedInspectRepairSessionCheckAtomcode),
             )
             .into_response()
         }
@@ -4919,7 +5041,7 @@ async fn delete_session(
             return delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The project or session identifier is invalid.",
+                t(Msg::WebProjectSessionIdentifierInvalid),
             )
             .into_response();
         }
@@ -4981,7 +5103,7 @@ async fn delete_session(
                         return delete_session_api_error(
                             StatusCode::CONFLICT,
                             "SESSION_BUSY",
-                            "This session has an active turn. Stop it, then try again.",
+                            t(Msg::WebSessionActiveTurnStopTryAgain),
                         )
                         .into_response();
                     }
@@ -5001,7 +5123,7 @@ async fn delete_session(
                         return delete_session_api_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "DELETE_FAILED",
-                            "Failed to release the current session before deleting it.",
+                            t(Msg::WebFailedReleaseCurrentSessionBeforeDeleting),
                         )
                         .into_response();
                     }
@@ -5022,7 +5144,10 @@ async fn delete_session(
                     error_kind: None,
                     error_data: None,
                 });
-                let msg = format!("Session {} deleted successfully", id);
+                let msg = t(Msg::WebSessionDeletedSuccessfully {
+                    id: &id.to_string(),
+                })
+                .into_owned();
                 (StatusCode::OK, Json(msg)).into_response()
             }
             Ok(Err(e)) => {
@@ -5047,7 +5172,7 @@ async fn delete_session(
                 delete_session_api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "DELETE_FAILED",
-                    "Failed to delete the session. Check the AtomCode logs for details.",
+                    t(Msg::WebFailedDeleteSessionCheckAtomcodeLogs),
                 )
                 .into_response()
             }
@@ -5091,11 +5216,18 @@ async fn rename_session(
                     error_kind: None,
                     error_data: None,
                 });
-                let msg = format!("Session {} renamed to '{}'", id, req.name);
+                let msg = t(Msg::WebSessionRenamed {
+                    id: &id.to_string(),
+                    name: &req.name.to_string(),
+                })
+                .into_owned();
                 (StatusCode::OK, Json(msg)).into_response()
             }
             Err(e) => {
-                let msg = format!("Failed to rename session: {}", e);
+                let msg = t(Msg::WebFailedRenameSession {
+                    error: &e.to_string(),
+                })
+                .into_owned();
                 (StatusCode::NOT_FOUND, Json(msg)).into_response()
             }
         }
@@ -5204,10 +5336,14 @@ fn resolve_chat_provider(
 ) -> anyhow::Result<(String, atomcode_config::config::provider::ProviderConfig)> {
     let selection = requested
         .or_else(|| config.effective_model_selection())
-        .ok_or_else(|| anyhow::anyhow!("no model selected"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::WebNoModelSelected)))?;
     let provider = config
         .provider_config_for_selection(&selection)
-        .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", selection))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::WebProviderNotFound7 {
+                selection: &selection.to_string()
+            }))
+        })?;
     Ok((selection, provider))
 }
 
@@ -6431,7 +6567,7 @@ impl ChatRuntimeProjector {
                     tool_name: approval.tool,
                     reason: approval
                         .reason
-                        .unwrap_or_else(|| "Requires approval".into()),
+                        .unwrap_or_else(|| t(Msg::WebRequiresApproval).into()),
                     call_id: approval.call_id,
                     arguments: approval.args,
                     allow_all_bash: approval.allow_all_bash,
@@ -6479,7 +6615,10 @@ impl ChatRuntimeProjector {
                         error,
                     },
             } => vec![ChatEvent::Error {
-                message: format!("compact failed: {error}"),
+                message: t(Msg::WebCompactFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             }],
             CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
                 turn_id,
@@ -6677,9 +6816,11 @@ impl ChatRuntimeProjector {
                 reason,
             } => vec![ChatEvent::Warning {
                 message: reason.unwrap_or_else(|| {
-                    format!(
-                        "output limit reached; automatically continuing ({attempt}/{max_attempts})"
-                    )
+                    t(Msg::WebOutputLimitReachedAutomaticallyContinuing {
+                        attempt: &attempt.to_string(),
+                        max_attempts: &max_attempts.to_string(),
+                    })
+                    .into_owned()
                 }),
             }],
             Agent::PolicyIntervention { intervention } => {
@@ -6779,7 +6920,7 @@ impl ChatRuntimeProjector {
     fn unterminated_reason(&mut self) -> String {
         self.last_error
             .take()
-            .unwrap_or_else(|| "coding runtime event stream closed before turn terminal".into())
+            .unwrap_or_else(|| t(Msg::WebCodingRuntimeEventStreamClosedBefore).into())
     }
 }
 
@@ -6810,7 +6951,7 @@ async fn chat_stream(
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
-                        "error": format!("failed to create isolated workspace dir: {e}")
+                        "error": t(Msg::WebFailedCreateIsolatedWorkspaceDir { error: &e.to_string() }).into_owned()
                     })),
                 )
                     .into_response();
@@ -6827,7 +6968,7 @@ async fn chat_stream(
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                         axum::Json(serde_json::json!({
-                            "error": format!("failed to create session: {e}")
+                            "error": t(Msg::WebFailedCreateSession2 { error: &e.to_string() }).into_owned()
                         })),
                     )
                         .into_response();
@@ -6845,7 +6986,7 @@ async fn chat_stream(
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
-                        "error": format!("failed to save session: {e}")
+                        "error": t(Msg::WebFailedSaveSession2 { error: &e.to_string() }).into_owned()
                     })),
                 )
                     .into_response();
@@ -6866,13 +7007,12 @@ async fn chat_stream(
         Ok(admission) => admission,
         Err(error) => {
             let (code, message) = match error {
-                ActiveChatAdmissionError::SessionBusy => (
-                    "session_busy",
-                    "This session already has an active chat operation",
-                ),
+                ActiveChatAdmissionError::SessionBusy => {
+                    ("session_busy", t(Msg::WebSessionAlreadyActiveChatOperation))
+                }
                 ActiveChatAdmissionError::RequestBusy => (
                     "request_busy",
-                    "This request id already has an active chat operation",
+                    t(Msg::WebRequestIdAlreadyActiveChatOperation),
                 ),
             };
             return (
@@ -7042,7 +7182,7 @@ async fn finalize_chat_task(
                 "chat task failed"
             );
             let _ = event_tx.send(ChatEvent::Error {
-                message: "chat task failed".into(),
+                message: t(Msg::WebChatTaskFailed).into(),
             });
             if !terminal_sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 let session_id = cleanup_chats
@@ -7055,7 +7195,7 @@ async fn finalize_chat_task(
                     session_id,
                     stats: None,
                     stop_reason: Some("internal_error".into()),
-                    message: Some("chat task failed".into()),
+                    message: Some(t(Msg::WebChatTaskFailed).into()),
                 });
             }
         }
@@ -7110,23 +7250,26 @@ fn resolve_chat_session(
         None => {
             let resolved = resolve_session_by_id(session_id_str)
                 .map_err(|error| {
-                    anyhow::anyhow!("session {session_id_str:?} could not be resolved: {error}")
+                    anyhow::anyhow!(t(Msg::WebSessionNotResolved {
+                        session_id_str: &format!("{:?}", session_id_str),
+                        error: &error.to_string()
+                    }))
                 })?
                 .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "session {session_id_str:?} not found in project bucket {project_bucket}"
-                    )
+                    anyhow::anyhow!(t(Msg::WebSessionNotFoundProjectBucket {
+                        session_id_str: &format!("{:?}", session_id_str),
+                        project_bucket: &project_bucket.to_string()
+                    }))
                 })?;
             let session = crate::legacy_convert::load_catalog_session_view_in_project(
                 &resolved.project_hash,
                 &resolved.meta.id,
             )?
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "session {:?} resolved to bucket {} but could not be loaded",
-                    resolved.meta.id,
-                    resolved.project_hash
-                )
+                anyhow::anyhow!(t(Msg::WebSessionResolvedBucketNotLoaded {
+                    id: &format!("{:?}", resolved.meta.id),
+                    project_hash: &resolved.project_hash.to_string()
+                }))
             })?;
             return Ok(ChatSessionResolution {
                 session_id: session.meta.id,
@@ -7277,7 +7420,12 @@ async fn process_chat_request(
                 &session_id,
                 &snapshot,
             ) {
-                eprintln!("Warning: Failed to save native session after early stop: {e}");
+                eprintln!(
+                    "{}",
+                    t(Msg::WebWarningFailedSaveNativeSessionAfter {
+                        error: &e.to_string()
+                    })
+                );
             }
         }
         let _ = event_tx.send(ChatEvent::Stopped);
@@ -7530,7 +7678,10 @@ async fn stop_chat(
                 axum::http::StatusCode::OK,
                 Json(StopChatResponse {
                     success: true,
-                    message: format!("Chat session {} stopped", req.session_id),
+                    message: t(Msg::WebChatSessionStopped {
+                        session_id: &req.session_id.to_string(),
+                    })
+                    .into_owned(),
                 }),
             )
         } else {
@@ -7544,7 +7695,10 @@ async fn stop_chat(
                 axum::http::StatusCode::OK,
                 Json(StopChatResponse {
                     success: true,
-                    message: format!("Chat session {} was not running", req.session_id),
+                    message: t(Msg::WebChatSessionNotRunning {
+                        session_id: &req.session_id.to_string(),
+                    })
+                    .into_owned(),
                 }),
             )
         }
@@ -7619,7 +7773,7 @@ async fn chat_permission(
         Json(serde_json::json!({ "success": true }))
     } else {
         Json(
-            serde_json::json!({ "success": false, "error": "no matching pending approval; echo its current call_id and approval_id" }),
+            serde_json::json!({ "success": false, "error": t(Msg::WebMatchingPendingApprovalEchoCurrentCall) }),
         )
     }
 }
@@ -8345,13 +8499,23 @@ where
     let try_dynamic = windows && dynamic_fallback && start_port != 0 && last_err.is_some();
     let scan_error = last_err
         .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("no ports attempted"))
-        .context(format!(
-            "no free port after at most {max_tries} attempts from {host}:{start_port}"
-        ));
+        .unwrap_or_else(|| anyhow::anyhow!(t(Msg::WebNoPortsAttempted)))
+        .context(
+            t(Msg::WebNoFreePortAfterMostAttempts {
+                max_tries: &max_tries.to_string(),
+                host: &host.to_string(),
+                start_port: &start_port.to_string(),
+            })
+            .into_owned(),
+        );
     if try_dynamic {
         let listener = bind(webui_authority(host, 0)).await.map_err(|error| {
-            scan_error.context(format!("failed to bind a system-assigned port: {error}"))
+            scan_error.context(
+                t(Msg::WebFailedBindSystemAssignedPort {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
         })?;
         let actual = listener.local_addr()?.port();
         return Ok((listener, actual));
@@ -8678,7 +8842,12 @@ pub async fn launch_webui_page(
         let task = tokio::spawn(async move {
             if let Err(e) = run_server(opts).await {
                 tracing::error!(target: "atomcode::webui", error = %e, "webui server stopped with an error");
-                eprintln!("webui server error: {e}");
+                eprintln!(
+                    "{}",
+                    t(Msg::WebWebuiServerError {
+                        error: &e.to_string()
+                    })
+                );
             }
         });
         {
@@ -9000,7 +9169,12 @@ pub async fn ensure_app_server(
     };
     let task = tokio::spawn(async move {
         if let Err(e) = run_server(opts).await {
-            eprintln!("app server error: {e}");
+            eprintln!(
+                "{}",
+                t(Msg::WebAppServerError {
+                    error: &e.to_string()
+                })
+            );
         }
     });
     {
@@ -9506,7 +9680,7 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
 /// useful to something that is not a folder picker, and enumerating them widens
 /// what a compromised page can learn. This is an enumeration bound, not a
 /// sandbox — the agent's own tools keep their full authority.
-fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
+fn fs_browse_refused(path: &std::path::Path) -> Option<std::borrow::Cow<'static, str>> {
     let text = path
         .to_string_lossy()
         .replace('\\', "/")
@@ -9514,7 +9688,7 @@ fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
     let text = text.trim_end_matches('/');
     let denied: &[(&str, &str)] = if cfg!(windows) {
         &[
-            ("c:/windows", "the Windows directory"),
+            ("c:/windows", ""),
             ("c:/program files", "Program Files"),
             ("c:/program files (x86)", "Program Files"),
         ]
@@ -9532,7 +9706,10 @@ fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
     denied
         .iter()
         .find(|(prefix, _)| text == *prefix || text.starts_with(&format!("{prefix}/")))
-        .map(|(_, label)| *label)
+        .map(|(_, label)| match *label {
+            "" => t(Msg::WebWindowsDirectory),
+            label => label.into(),
+        })
 }
 
 #[cfg(test)]
@@ -9594,7 +9771,10 @@ async fn fs_list(
     if let Some(what) = fs_browse_refused(&dir) {
         return json_error(
             StatusCode::FORBIDDEN,
-            format!("refusing to browse {what}: the folder picker works on your files"),
+            t(Msg::WebRefusingBrowseFolderPickerWorksYour {
+                what: &what.to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -9787,7 +9967,7 @@ fn resolve_workspace_file(root: &std::path::Path, requested: &str) -> std::io::R
     if requested.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "file path is empty",
+            t(Msg::WebFilePathEmpty),
         ));
     }
     let root = std::fs::canonicalize(root)?;
@@ -9800,7 +9980,7 @@ fn resolve_workspace_file(root: &std::path::Path, requested: &str) -> std::io::R
     if !target.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "only regular files can be opened",
+            t(Msg::WebRegularFilesOpened),
         ));
     }
     Ok(target)
@@ -9821,11 +10001,17 @@ fn resolve_session_workspace_file(
                     .map_err(|error| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            format!("cannot resolve session working directory: {error}"),
+                            t(Msg::WebCannotResolveSessionWorkingDirectory {
+                                error: &error.to_string(),
+                            })
+                            .into_owned(),
                         )
                     })?
                     .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            t(Msg::WebSessionNotFound4),
+                        )
                     })?
                     .meta
                     .working_dir
@@ -9870,12 +10056,22 @@ async fn fs_open(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            return json_error(status, format!("cannot open file: {error}")).into_response();
+            return json_error(
+                status,
+                t(Msg::WebCannotOpenFile {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+            .into_response();
         }
         Err(error) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("file resolution task failed: {error}"),
+                t(Msg::WebFileResolutionTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             )
             .into_response();
         }
@@ -9896,7 +10092,10 @@ async fn fs_mkdir(
     if let Some(what) = fs_browse_refused(&dir) {
         return json_error(
             StatusCode::FORBIDDEN,
-            format!("refusing to create a folder under {what}"),
+            t(Msg::WebRefusingCreateFolderUnder {
+                what: &what.to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -9908,10 +10107,10 @@ async fn fs_mkdir(
         _ => {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "cannot create {}: its parent folder does not exist",
-                    dir.display()
-                ),
+                t(Msg::WebCannotCreateParentFolderNotExist {
+                    dir: &dir.display().to_string(),
+                })
+                .into_owned(),
             )
             .into_response()
         }
@@ -9999,7 +10198,11 @@ fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> S
         })
         .into_owned()
     } else {
-        format!("Fatal: failed to bind to {addr}: {err}")
+        t(Msg::WebFatalFailedBind {
+            addr: &addr.to_string(),
+            error: &err.to_string(),
+        })
+        .into_owned()
     }
 }
 
@@ -10077,7 +10280,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
     })
     .await;
     if !matches!(loaded, Ok(Ok(_))) {
-        eprintln!("SSH automatic key loading failed. Use `atomcode git-auth unlock` in the daemon's environment to diagnose; no interactive fallback was attempted.");
+        eprintln!("{}", t(Msg::WebSshAutomaticKeyLoadingFailedUse));
     }
     use axum::routing::patch;
 
@@ -10690,10 +10893,10 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
     // 进程内 webui 恒为 127.0.0.1）。
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
         eprintln!(
-            "Warning: binding to non-loopback address '{}'. \
-            The daemon exposes sensitive endpoints (chat, file-edit, tool-execution). \
-            Ensure the network is trusted or use a reverse proxy with authentication.",
-            host
+            "{}",
+            t(Msg::WebWarningBindingNonLoopbackAddressDaemon {
+                host: &host.to_string()
+            })
         );
     }
     // 启动横幅（监听地址 + API 端点清单）仅在非 quiet 模式打印。TUI 内 `/webui`
@@ -10707,42 +10910,40 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             "{}",
             atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonApiEndpoints)
         );
-        println!("  GET    /health                        - Health check");
-        println!("  GET    /project                        - Get current working directory");
-        println!(
-            "  POST   /cd                             - Change working directory (like /cd command)"
-        );
-        println!("  GET    /projects                       - List historical projects");
-        println!("  GET    /projects/:hash/sessions        - List sessions in a project");
-        println!("  GET    /projects/:hash/sessions/:id    - Get session detail");
-        println!("  DELETE /projects/:hash/sessions/:id    - Delete a session");
-        println!("  PATCH  /projects/:hash/sessions/:id/rename - Rename a session");
-        println!("  POST   /projects/:hash/sessions/:id/repair - Inspect or repair a session");
-        println!("  GET    /sessions                       - List all sessions (cross-project)");
-        println!("  GET    /sessions/search?q=<keyword>    - Search sessions by name");
-        println!("  GET    /models                         - List available models");
-        println!("  POST   /chat                           - Stream chat response (SSE)");
-        println!("  GET    /config                         - Get sanitized config");
-        println!("  POST   /config/reload                  - Reload config from disk");
-        println!("  GET    /providers                      - List providers");
-        println!("  POST   /providers                      - Create/replace provider");
-        println!("  PATCH  /providers/:name                - Partially update provider");
-        println!("  DELETE /providers/:name                - Delete provider");
-        println!("  POST   /providers/:name/default        - Set default provider");
-        println!("  PATCH  /providers/:name/thinking       - Update thinking settings");
-        println!("  GET    /skills                         - List user-invocable skills");
-        println!("  GET    /auth/status                    - Auth status");
-        println!("  POST   /auth/login/start               - Start OAuth login");
-        println!("  POST   /auth/login/:login_id/poll      - Poll login session");
-        println!("  DELETE /auth/login/:login_id           - Cancel login session");
+        println!("{}", t(Msg::WebGetHealthHealthCheck));
+        println!("{}", t(Msg::WebGetProjectGetCurrentWorkingDirectory));
+        println!("{}", t(Msg::WebPostCdChangeWorkingDirectoryLike));
+        println!("{}", t(Msg::WebGetProjectsListHistoricalProjects));
+        println!("{}", t(Msg::WebGetProjectsHashSessionsListSessions));
+        println!("{}", t(Msg::WebGetProjectsHashSessionsIdGet));
+        println!("{}", t(Msg::WebDeleteProjectsHashSessionsIdDelete));
+        println!("{}", t(Msg::WebPatchProjectsHashSessionsIdRename));
+        println!("{}", t(Msg::WebPostProjectsHashSessionsIdRepair));
+        println!("{}", t(Msg::WebGetSessionsListAllSessionsCross));
+        println!("{}", t(Msg::WebGetSessionsSearchQKeywordSearch));
+        println!("{}", t(Msg::WebGetModelsListAvailableModels));
+        println!("{}", t(Msg::WebPostChatStreamChatResponseSse));
+        println!("{}", t(Msg::WebGetConfigGetSanitizedConfig));
+        println!("{}", t(Msg::WebPostConfigReloadReloadConfigDisk));
+        println!("{}", t(Msg::WebGetProvidersListProviders));
+        println!("{}", t(Msg::WebPostProvidersCreateReplaceProvider));
+        println!("{}", t(Msg::WebPatchProvidersNamePartiallyUpdateProvider));
+        println!("{}", t(Msg::WebDeleteProvidersNameDeleteProvider));
+        println!("{}", t(Msg::WebPostProvidersNameDefaultSetDefault));
+        println!("{}", t(Msg::WebPatchProvidersNameThinkingUpdateThinking));
+        println!("{}", t(Msg::WebGetSkillsListUserInvocableSkills));
+        println!("{}", t(Msg::WebGetAuthStatusAuthStatus));
+        println!("{}", t(Msg::WebPostAuthLoginStartStartOauth));
+        println!("{}", t(Msg::WebPostAuthLoginLoginIdPoll));
+        println!("{}", t(Msg::WebDeleteAuthLoginLoginIdCancel));
         println!("  POST   /auth/logout                    - Logout");
-        println!("  POST   /codingplan/setup               - Run CodingPlan setup");
-        println!("  GET    /codingplan/usage/summary       - CodingPlan quota summary");
-        println!("  GET    /codingplan/usage/daily         - CodingPlan daily usage");
-        println!("\nChange directory body:");
-        println!("  {{\"path\": \"/path/to/project\"}}  or {{\"path\": \"-\"}} to go back");
-        println!("\nChat request body:");
-        println!("  {{\"message\": \"your question\", \"provider\": \"optional\"}}");
+        println!("{}", t(Msg::WebPostCodingplanSetupRunCodingplanSetup));
+        println!("{}", t(Msg::WebGetCodingplanUsageSummaryCodingplanQuota));
+        println!("{}", t(Msg::WebGetCodingplanUsageDailyCodingplanDaily));
+        println!("{}", t(Msg::WebChangeDirectoryBody));
+        println!("{}", t(Msg::WebPathPathProjectPathGoBack));
+        println!("{}", t(Msg::WebChatRequestBody));
+        println!("{}", t(Msg::WebMessageYourQuestionProviderOptional));
     }
 
     // Step 9: Bind listener (R4.1 gate). 进程内 webui 已预先绑定并传入 listener
@@ -10785,10 +10986,12 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             Err(e) => {
                 let path = daemon_token_file::token_file_path(daemon_token_port);
                 telemetry.shutdown(Duration::from_millis(500)).await;
-                return Err(anyhow::Error::new(e).context(format!(
-                    "Failed to publish the private daemon token at {}. IDE clients require this file. Check the directory permissions and use a filesystem that supports Windows ACLs",
-                    path.display()
-                )));
+                return Err(anyhow::Error::new(e).context(
+                    t(Msg::WebFailedPublishPrivateDaemonTokenIde {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
             #[cfg(not(windows))]
             Err(e) => tracing::warn!("failed to write daemon token file: {e}"),

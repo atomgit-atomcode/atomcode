@@ -1628,7 +1628,10 @@ async fn session_config_options_mode_and_effort() {
                 atomcode::acp::options::REASONING_EFFORT_TIERS
                     .into_iter()
                     .map(|(value, name)| {
-                        SessionConfigSelectOption::new(value.to_string(), name.to_string())
+                        SessionConfigSelectOption::new(
+                            value.to_string(),
+                            atomcode_config::i18n::t(name),
+                        )
                     })
                     .collect::<Vec<_>>(),
             )

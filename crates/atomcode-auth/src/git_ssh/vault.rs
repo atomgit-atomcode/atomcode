@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use atomcode_config::i18n::{t, Msg};
 use zeroize::Zeroizing;
 
 pub(super) trait Vault {
@@ -14,7 +15,7 @@ impl Vault for SystemVault {
     fn set(&self, account: &str, secret: &str) -> Result<()> {
         keyring::Entry::new(SERVICE, account)
             .and_then(|entry| entry.set_password(secret))
-            .map_err(|_| anyhow::anyhow!("Cannot save SSH passphrase in the OS keyring"))
+            .map_err(|_| anyhow::anyhow!(t(Msg::AuthSaveSshPassphraseOsKeyring)))
     }
     fn get(&self, account: &str) -> Result<Zeroizing<String>> {
         // Only called in the isolated worker, never in the live host. This API
@@ -22,18 +23,16 @@ impl Vault for SystemVault {
         #[cfg(target_os = "macos")]
         let _no_ui =
             security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
-                .map_err(|_| anyhow::anyhow!("Cannot disable keyring interaction"))?;
+                .map_err(|_| anyhow::anyhow!(t(Msg::AuthDisableKeyringInteraction)))?;
         keyring::Entry::new(SERVICE, account)
             .and_then(|entry| entry.get_password())
             .map(Zeroizing::new)
-            .map_err(|_| {
-                anyhow::anyhow!("OS keyring is locked, unavailable, or has no saved passphrase")
-            })
+            .map_err(|_| anyhow::anyhow!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)))
     }
     fn delete(&self, account: &str) -> Result<()> {
         match keyring::Entry::new(SERVICE, account).and_then(|entry| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => bail!("Cannot delete SSH passphrase from the OS keyring"),
+            Err(_) => bail!(t(Msg::AuthDeleteSshPassphraseOsKeyring)),
         }
     }
 }
@@ -48,9 +47,7 @@ fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>>
     let program = ["/usr/bin/secret-tool", "/bin/secret-tool"]
         .into_iter()
         .find(|p| std::path::Path::new(p).is_file())
-        .ok_or_else(|| {
-            anyhow::anyhow!("Secret Service requires the system libsecret secret-tool utility")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSecretServiceRequiresSystemLibsecretSecret)))?;
     let mut command = Command::new(program);
     command.env_clear().env("PATH", "/usr/bin:/bin");
     // Preserve the user's OS credential-store session, not loader/module hooks.
@@ -75,7 +72,7 @@ fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| anyhow::anyhow!("Cannot start system Secret Service client"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthStartSystemSecretServiceClient)))?;
     let mut stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut bytes = Zeroizing::new(Vec::new());
@@ -95,7 +92,7 @@ fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>>
         {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Cannot provide passphrase to Secret Service");
+            bail!(t(Msg::AuthProvidePassphraseSecretService));
         }
     } else {
         drop(child.stdin.take());
@@ -118,9 +115,9 @@ fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>>
         .join()
         .ok()
         .and_then(Result::ok)
-        .ok_or_else(|| anyhow::anyhow!("Invalid Secret Service response"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthInvalidSecretServiceResponse)))?;
     if !success || bytes.len() > 32768 {
-        bail!("Secret Service is unavailable, locked, or returned an invalid response");
+        bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid));
     }
     Ok(bytes)
 }
@@ -149,15 +146,15 @@ impl Vault for SystemVault {
             None,
         )?;
         let text = std::str::from_utf8(&bytes)
-            .map_err(|_| anyhow::anyhow!("Invalid stored passphrase"))?;
+            .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidStoredPassphrase)))?;
         let mut values = text
             .lines()
             .filter_map(|line| line.strip_prefix("secret = "));
         let value = values
             .next()
-            .ok_or_else(|| anyhow::anyhow!("Secret Service item is locked or missing"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSecretServiceItemLockedMissing)))?;
         if values.next().is_some() {
-            bail!("Ambiguous Secret Service entries");
+            bail!(t(Msg::AuthAmbiguousSecretServiceEntries));
         }
         Ok(Zeroizing::new(value.to_owned()))
     }
@@ -170,12 +167,12 @@ impl Vault for SystemVault {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl Vault for SystemVault {
     fn set(&self, _: &str, _: &str) -> Result<()> {
-        bail!("OS keyring unsupported on this platform")
+        bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
     }
     fn get(&self, _: &str) -> Result<Zeroizing<String>> {
-        bail!("OS keyring unsupported on this platform")
+        bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
     }
     fn delete(&self, _: &str) -> Result<()> {
-        bail!("OS keyring unsupported on this platform")
+        bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
     }
 }

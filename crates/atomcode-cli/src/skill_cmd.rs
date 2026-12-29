@@ -5,6 +5,7 @@
 //! same loader over the same directories and prints every finding with its
 //! file and line.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 
 use atomcode_capabilities::skills::{
@@ -49,7 +50,12 @@ pub fn run(command: SkillCli, config_path: Option<&Path>) -> i32 {
                 match serde_json::to_string_pretty(&report) {
                     Ok(text) => println!("{text}"),
                     Err(error) => {
-                        eprintln!("skill check: cannot encode the report: {error}");
+                        eprintln!(
+                            "{}",
+                            t(Msg::CliSkillCheckCannotEncodeReport {
+                                error: &error.to_string()
+                            })
+                        );
                         return 1;
                     }
                 }
@@ -126,7 +132,10 @@ fn read_skill_config(
             return Err(config_failure(
                 path.to_owned(),
                 None,
-                format!("cannot read config: {error}"),
+                t(Msg::CliCannotReadConfig {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             ))
         }
     };
@@ -142,7 +151,10 @@ fn read_skill_config(
             config_failure(
                 path.to_owned(),
                 line,
-                format!("cannot parse config: {}", error.message()),
+                t(Msg::CliCannotParseConfig {
+                    message: &error.message().to_string(),
+                })
+                .into_owned(),
             )
         })
 }
@@ -164,16 +176,23 @@ fn print_text(report: &SkillCheckReport) {
     let errors = report.errors();
     let warnings = report.warnings();
     println!(
-        "skill check: {} checked, {} loaded, {} error(s), {} warning(s)",
-        report.checked, report.loaded, errors, warnings
+        "{}",
+        t(Msg::CliSkillCheckCheckedLoadedErrorS {
+            checked: &report.checked.to_string(),
+            loaded: &report.loaded.to_string(),
+            errors: &errors.to_string(),
+            warnings: &warnings.to_string()
+        })
     );
     for finding in &report.findings {
         println!("{}", format_finding(finding));
     }
     for path in &report.withheld {
         println!(
-            "info    {}: [trust] shell snippets and tool grants need project authorization",
-            path.display()
+            "{}",
+            t(Msg::CliInfoTrustShellSnippetsToolGrants {
+                path: &path.display().to_string()
+            })
         );
     }
 }

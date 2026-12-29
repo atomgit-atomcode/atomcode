@@ -1,6 +1,7 @@
 //! Self-contained configuration helpers. Home resolution honors a sudo caller
 //! only for a root process; ordinary users retain their own home directory.
 
+use crate::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 
 /// Where this program is installed: the path it had when it was first asked, which a host
@@ -234,7 +235,7 @@ pub fn read_bounded_utf8_file(path: &Path, limit: usize) -> std::io::Result<(Str
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "not a regular file",
+                t(Msg::ConfigNotRegularFile),
             ))
         }
     };

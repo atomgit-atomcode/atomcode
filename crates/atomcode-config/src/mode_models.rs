@@ -1,4 +1,5 @@
 //! Optional execution-mode model preferences. Selection IDs, never credentials.
+use crate::i18n::{t, Msg};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use toml_edit::{value, DocumentMut};
@@ -69,13 +70,15 @@ pub fn supported_efforts(resolved: &crate::config::provider::ResolvedModelConfig
 }
 pub fn validate_binding(config: &Config, binding: &ModeModelBinding) -> Result<()> {
     let resolved = match binding.model.as_deref() {
-        Some(id) if id.trim().is_empty() => bail!("Mode model selection cannot be empty"),
+        Some(id) if id.trim().is_empty() => bail!(t(Msg::ConfigModeModelSelectionCannotEmpty)),
         Some(id) => Some(config.resolve_model(Some(id))?),
         None => None,
     };
     if let Some(effort) = binding.reasoning_effort.as_deref() {
         if effort != "default" && !crate::config::REASONING_EFFORT_LEVELS.contains(&effort) {
-            bail!("Unknown reasoning effort: {effort}");
+            bail!(t(Msg::ConfigUnknownReasoningEffort {
+                effort: &effort.to_string()
+            }));
         }
         if let Some(resolved) = resolved {
             let levels = supported_efforts(&resolved);
@@ -84,10 +87,10 @@ pub fn validate_binding(config: &Config, binding: &ModeModelBinding) -> Result<(
                 resolved.reasoning_effort_levels.as_deref(),
             ) || (effort != "default" && !levels.iter().any(|level| level == effort))
             {
-                bail!(
-                    "Model {} does not support reasoning effort {effort}",
-                    resolved.selection_id
-                );
+                bail!(t(Msg::ConfigModelNotSupportReasoningEffort {
+                    selection_id: &resolved.selection_id.to_string(),
+                    effort: &effort.to_string()
+                }));
             }
         }
     }
@@ -102,7 +105,9 @@ pub fn patch_setting(document: &mut DocumentMut, id: &str, input: Option<&str>) 
         || !["plan", "build"].contains(&bits[1])
         || !["model", "reasoning_effort"].contains(&bits[2])
     {
-        bail!("Unknown mode setting: {id}");
+        bail!(t(Msg::ConfigUnknownModeSetting {
+            id: &id.to_string()
+        }));
     }
     let mut candidate = document.clone();
     if let Some(input) = input.filter(|s| !s.trim().is_empty()) {

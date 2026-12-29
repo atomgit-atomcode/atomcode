@@ -2404,7 +2404,10 @@ struct PendingBackgroundSwitch {
 #[async_trait]
 impl UserInterface for Tui {
     fn describe(&self) -> String {
-        format!("full-screen terminal on {}", self.surface.describe())
+        pt(PMsg::TuiFullScreenTerminal {
+            describe: &self.surface.describe().to_string(),
+        })
+        .into_owned()
     }
 
     /// Run a slash command the way a person typing it would — the screen's own
@@ -2451,7 +2454,7 @@ impl UserInterface for Tui {
         } = ctx
             .service::<ConnectionSvc>()
             .and_then(|slot| slot.take())
-            .ok_or("no connection to an agent: the launcher provides `agent-connection`")?;
+            .ok_or_else(|| pt(PMsg::TuiConnectionAgentLauncherProvidesAgentConnection))?;
         let client = self.client.clone();
         let mut host_events = control.subscribe();
         // Kept before the connection takes it: the one question asked of the
@@ -4874,7 +4877,10 @@ impl UserInterface for Tui {
         events_pump.abort();
         self.host.overlays.close_all();
         let result = match terminal_input_error {
-            Some(error) => Err(format!("terminal input failed: {error}")),
+            Some(error) => Err(pt(PMsg::TuiTerminalInputFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()),
             None => Ok(()),
         };
         self.surface.restore();
@@ -14759,7 +14765,12 @@ fn surface_row(
         Some("16") => Some(crate::caps::Colors::Ansi16),
         Some("256") => Some(crate::caps::Colors::Ansi256),
         Some("true") => Some(crate::caps::Colors::True),
-        Some(other) => return Err(format!("colors `{other}` is not none, 16, 256 or true")),
+        Some(other) => {
+            return Err(pt(PMsg::TuiColorsNotNoneTrue {
+                value: &other.to_string(),
+            })
+            .into_owned())
+        }
     };
     let overrides = crate::caps::Overrides {
         unicode: row.unicode,
@@ -14785,7 +14796,12 @@ impl Plugin for TerminalSurfacePlugin {
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let (theme, mouse, overrides) = surface_row(config)?;
         let term = Terminal::enter_with_probe(theme, mouse, overrides, ProbeMode::Provisional)
-            .map_err(|e| format!("cannot take the terminal: {e}"))?;
+            .map_err(|e| {
+                pt(PMsg::TuiCannotTakeTerminal {
+                    error: &e.to_string(),
+                })
+                .into_owned()
+            })?;
         let _ = ctx
             .provide::<SurfaceSvc>(Arc::new(term))
             .map_err(|e| e.to_string())?;

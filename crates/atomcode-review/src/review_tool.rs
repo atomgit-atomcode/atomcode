@@ -97,7 +97,9 @@ impl ReviewProgressHook {
 #[async_trait]
 impl LifecycleHooks for ReviewProgressHook {
     async fn pre_request(&self, _messages: &mut Vec<Message>, _ctx: &TurnCtx) {
-        self.emit("thinking");
+        self.emit(&atomcode_i18n::screen::t(
+            atomcode_i18n::screen::Msg::LiveThinking,
+        ));
     }
 
     async fn on_model_response(&self, response: &mut Message) {
@@ -115,7 +117,7 @@ impl LifecycleHooks for ReviewProgressHook {
             return;
         };
         let tail = if call.name == "report_finding" {
-            "reporting finding".to_string()
+            t(Msg::ReviewActivityReporting).into_owned()
         } else {
             summarize_review_tool_call(&call.name, &call.arguments)
         };
@@ -131,20 +133,32 @@ impl LifecycleHooks for ReviewProgressHook {
 /// separator. The round/round-cap is intentionally NOT shown.
 fn review_activity_line(label: Option<&str>, findings: u32, tail: &str) -> String {
     let head = match label.filter(|l| !l.is_empty()) {
-        Some(label) => format!("review [{label}]"),
-        None => "review".to_string(),
+        Some(label) => format!("{} [{label}]", t(Msg::ReviewActivity)),
+        None => t(Msg::ReviewActivity).into_owned(),
     };
     let mut segments = vec![head];
     if findings > 0 {
-        segments.push(format!(
-            "{findings} finding{}",
-            if findings == 1 { "" } else { "s" }
-        ));
+        segments.push(if findings == 1 {
+            t(Msg::ReviewActivityFindingOne).into_owned()
+        } else {
+            t(Msg::ReviewActivityFindings {
+                findings: &findings.to_string(),
+            })
+            .into_owned()
+        });
     }
     if !tail.is_empty() {
         segments.push(tail.to_string());
     }
     segments.join(" · ")
+}
+
+/// A progress line about the review as a whole: the marker, and what it is doing.
+fn review_step(doing: &str) -> String {
+    format!(
+        "{REVIEW_ACTIVITY_MARKER}{}",
+        review_activity_line(None, 0, doing)
+    )
 }
 
 fn summarize_review_tool_call(name: &str, arguments: &str) -> String {
@@ -598,7 +612,7 @@ impl Tool for ReviewTool {
         // 1. Compute the exact diff in the LIVE working dir (follows /cd), then stop before
         // launching the child when the deterministic preflight says the scope is large.
         ctx.progress
-            .emit(format!("{REVIEW_ACTIVITY_MARKER}review · preparing diff"));
+            .emit(review_step(&t(Msg::ReviewActivityPreparing)));
         let preparing = tokio::time::Instant::now();
         // Off the async worker: listing the new files walks the whole working tree.
         let (dir, wanted, paths) = (ctx.working_dir.clone(), scope.clone(), a.paths.clone());
@@ -653,10 +667,10 @@ impl Tool for ReviewTool {
             }
         }
 
-        ctx.progress.emit(format!(
-            "{REVIEW_ACTIVITY_MARKER}review · analyzing {} file(s)",
-            manifest.files
-        ));
+        ctx.progress
+            .emit(review_step(&t(Msg::ReviewActivityAnalyzing {
+                files: &manifest.files.to_string(),
+            })));
 
         let instructions = review_instructions(a.instructions.as_deref());
         let annotated = annotate_diff_line_numbers(&diff);
@@ -781,11 +795,18 @@ impl Tool for ReviewTool {
                 let (stop, run_error, report, _) =
                     run_review_pass(&cfg, provider, &deadline, &cancel, &pass, task, None).await;
                 let completed = stop == StopReason::Stopped && run_error.is_none();
-                let status = if completed { "finished" } else { "incomplete" };
-                let elapsed = dimension_started.elapsed().as_secs_f64();
+                let seconds = format!("{:.1}", dimension_started.elapsed().as_secs_f64());
                 progress.emit(format!(
-                    "{REVIEW_ACTIVITY_MARKER}review [{}] · {status} in {elapsed:.1}s",
-                    dim.id
+                    "{REVIEW_ACTIVITY_MARKER}{}",
+                    review_activity_line(
+                        Some(dim.id),
+                        0,
+                        &t(if completed {
+                            Msg::ReviewActivityFinished { seconds: &seconds }
+                        } else {
+                            Msg::ReviewActivityIncomplete { seconds: &seconds }
+                        }),
+                    )
                 ));
                 DimensionOutcome {
                     dimension: dim.id,
@@ -803,10 +824,10 @@ impl Tool for ReviewTool {
         let mut verify_dropped = None;
         let mut verify_incomplete = 0;
         if a.wants_verify() && !merged.is_empty() {
-            ctx.progress.emit(format!(
-                "{REVIEW_ACTIVITY_MARKER}review · verifying {} finding(s)",
-                merged.len()
-            ));
+            ctx.progress
+                .emit(review_step(&t(Msg::ReviewActivityVerifying {
+                    findings: &merged.len().to_string(),
+                })));
             let candidates: Vec<Finding> = merged.iter().map(|m| m.finding.clone()).collect();
             let verification_diffs = VerificationDiffs::new(&annotated);
             let full: Arc<str> = Arc::from(annotated.as_str());
@@ -1006,8 +1027,12 @@ async fn run_batched_review(
             async move {
                 let label = format!("batch {}/{}", index + 1, total);
                 let scope_files = batch.describe();
-                ctx.progress
-                    .emit(format!("{REVIEW_ACTIVITY_MARKER}review · {label}"));
+                // The label itself goes to the reviewer; the person reads this.
+                let shown = t(Msg::ReviewActivityBatch {
+                    at: &(index + 1).to_string(),
+                    of: &total.to_string(),
+                });
+                ctx.progress.emit(review_step(&shown));
                 if budget.stopped(ctx) {
                     return (
                         index,
@@ -1054,7 +1079,11 @@ async fn run_batched_review(
                                 break;
                             }
                             ctx.progress
-                                .emit(format!("{REVIEW_ACTIVITY_MARKER}review · {part_label}"));
+                                .emit(review_step(&t(Msg::ReviewActivityRetryPart {
+                                    batch: &shown,
+                                    at: &(part_index + 1).to_string(),
+                                    of: &parts.len().to_string(),
+                                })));
                             let retried = review_batch(
                                 part,
                                 &part_label,

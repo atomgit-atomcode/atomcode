@@ -14,6 +14,7 @@
 //! (`Subscribe { from: 0 }`)。唯一记着的是「挂着没答的那个 `Request`」——它不是
 //! 日志里的事实,重订阅不会再发一次。
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1832,7 +1833,7 @@ impl Background {
         if live.control.session_id().is_empty() {
             stop(&live).await;
             return Err(HostError::Failed {
-                message: "the new runtime has no session".into(),
+                message: pt(PMsg::CliNewRuntimeNoSession).into(),
             });
         }
         Ok((live, pumps))
@@ -2247,7 +2248,7 @@ impl Background {
                     || SessionManager::project_hash(&cwd, &dirs) != entry.project_bucket
                 {
                     return Err(HostError::Failed {
-                        message: "The session's project directory is unavailable or belongs to another storage bucket.".into(),
+                        message: pt(PMsg::CliSessionSProjectDirectoryUnavailableBelongs).into(),
                     });
                 }
             }
@@ -2751,38 +2752,45 @@ fn embedded_navigation_error(error: HostError) -> atomcode_daemon::live_hub::Hub
         // session is gone — the variant reaches here from the target lookup
         // AND from the source/front checks, where the session exists but the
         // front moved on (issue #1740).
-        HostError::NotFound => HubError::RuntimeRejected(
-            "Session not found: one of the sessions involved in this switch is no longer available. Refresh the session list and try again."
-                .into(),
+        HostError::NotFound => {
+            HubError::RuntimeRejected(pt(PMsg::CliSessionFoundOneSessionsInvolvedSwitch).into())
+        }
+        HostError::SessionInUse { id } => HubError::RuntimeRejected(
+            pt(PMsg::CliSessionAlreadyOpenAnotherAtomcodeWindow {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
-        HostError::SessionInUse { id } => HubError::RuntimeRejected(format!(
-            "Session {id} is already open in another AtomCode window; close it there before switching."
-        )),
         // Typed, so /cd renders the shared RuntimeUnavailable wording (with
         // the restart action) instead of a shorter second copy living here.
         HostError::Unavailable => HubError::RuntimeUnavailable,
-        HostError::Cancelled => HubError::RuntimeRejected(
-            "The session switch was cancelled before it finished.".into(),
-        ),
+        HostError::Cancelled => {
+            HubError::RuntimeRejected(pt(PMsg::CliSessionSwitchCancelledBeforeFinished).into())
+        }
         HostError::ProviderUnavailable { reason } => {
             let message = match reason {
                 ProviderUnavailableReason::NotConfigured => {
-                    "No model provider is configured. Configure one, then try the switch again."
+                    pt(PMsg::CliModelProviderConfiguredConfigureOneTry)
                 }
                 ProviderUnavailableReason::AuthenticationRequired => {
-                    "The model provider needs authentication. Sign in or set its credentials, then try again."
+                    pt(PMsg::CliModelProviderNeedsAuthenticationSignSet)
                 }
                 ProviderUnavailableReason::UnsupportedBuild => {
-                    "The configured model provider is not supported on this build."
+                    pt(PMsg::CliConfiguredModelProviderNotSupportedBuild)
                 }
-                _ => "The model provider is unavailable. Check the provider setup and try again.",
+                _ => pt(PMsg::CliModelProviderUnavailableCheckProviderSetup),
             };
             HubError::RuntimeRejected(message.into())
         }
-        HostError::UndoOutOfRange { requested, available } => {
-            let reason = format!(
-                "Undo history does not extend that far: {requested} requested, {available} available. Try again with a smaller step."
-            );
+        HostError::UndoOutOfRange {
+            requested,
+            available,
+        } => {
+            let reason = pt(PMsg::CliUndoHistoryExtendFarRequestedAvailable {
+                requested: &requested.to_string(),
+                available: &available.to_string(),
+            })
+            .into_owned();
             HubError::RuntimeRejected(reason)
         }
         // The session moved on since the switch was started. Typed, so /cd
@@ -2798,10 +2806,7 @@ fn embedded_navigation_error(error: HostError) -> atomcode_daemon::live_hub::Hub
             // this is the only place the unmapped variant and its payload are
             // kept at all.
             tracing::warn!(?error, "embedded navigation: unmapped host error");
-            HubError::RuntimeRejected(
-                "The switch was rejected for an unexpected reason. Try again; if it persists, open a new session."
-                    .into(),
-            )
+            HubError::RuntimeRejected(pt(PMsg::CliSwitchRejectedUnexpectedReasonTryAgain).into())
         }
     }
 }
@@ -2953,7 +2958,7 @@ mod tests {
         };
         let not_found = reason(HostError::NotFound);
         assert_ne!(not_found, "NotFound");
-        assert!(not_found.contains("not found"), "{not_found}");
+        assert!(not_found.contains("找不到会话"), "{not_found}");
         assert_eq!(
             reason(HostError::Failed {
                 message: "hold on".into()
@@ -2978,7 +2983,7 @@ mod tests {
         let provider = reason(HostError::ProviderUnavailable {
             reason: ProviderUnavailableReason::NotConfigured,
         });
-        assert!(provider.contains("No model"), "{provider}");
+        assert!(provider.contains("没有配置模型"), "{provider}");
         assert!(!provider.contains("ProviderUnavailable"), "{provider}");
         let undo = reason(HostError::UndoOutOfRange {
             requested: 5,

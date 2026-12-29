@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::sync::Arc;
 
 use atomcode_capabilities::provider::{
@@ -24,7 +25,10 @@ impl std::fmt::Display for ProviderBuildError {
             Self::Adapter(message) | Self::Authentication(message) => f.write_str(message),
             Self::SourceBuildGatewayUnsupported { base_url } => write!(
                 f,
-                "gateway authentication is unavailable in this build: {base_url}"
+                "{}",
+                t(Msg::RunGatewayAuthenticationUnavailableBuild {
+                    base_url: &base_url.to_string()
+                })
             ),
         }
     }
@@ -295,7 +299,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url, &cfg.dirs)?;
                     if pc.request_signer.is_some() && !pc.headers.is_empty() {
                         return Err(ProviderBuildError::Authentication(
-                            "Managed signed accounts do not support custom HTTP headers".into(),
+                            t(Msg::RunManagedSignedAccountsSupportCustomHttp).into(),
                         ));
                     }
                 }
@@ -331,7 +335,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url, &cfg.dirs)?;
                     if pc.request_signer.is_some() && !pc.headers.is_empty() {
                         return Err(ProviderBuildError::Authentication(
-                            "Managed signed accounts do not support custom HTTP headers".into(),
+                            t(Msg::RunManagedSignedAccountsSupportCustomHttp).into(),
                         ));
                     }
                 }
@@ -394,7 +398,7 @@ fn retry_policy_for(max_attempts: Option<u32>) -> Result<RetryPolicy, ProviderBu
     match max_attempts {
         None => Ok(RetryPolicy::default_policy()),
         Some(0) => Err(ProviderBuildError::Adapter(
-            "invalid retry_max_attempts: expected at least 1 (1 disables automatic retries)".into(),
+            t(Msg::RunInvalidRetryMaxAttemptsExpectedLeast).into(),
         )),
         Some(n) => Ok(RetryPolicy {
             max_attempts: n,

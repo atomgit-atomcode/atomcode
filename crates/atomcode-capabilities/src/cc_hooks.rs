@@ -23,6 +23,7 @@
 
 pub mod inspection;
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -480,7 +481,7 @@ async fn read_into(pipe: Option<impl tokio::io::AsyncRead + Unpin>, heard: &Mute
 fn plugin_interpreter(name: &str) -> Result<PathBuf, String> {
     if matches!(name, "bash" | "sh") {
         let bash = crate::tools::bash::detect_windows_bash()
-            .ok_or("this plugin hook needs bash; install Git for Windows (WSL cannot run it)")?;
+            .ok_or_else(|| t(Msg::CapPluginHookNeedsBashInstallGit))?;
         let sh = bash.with_file_name("sh.exe");
         return Ok(if name == "sh" && sh.is_file() {
             sh
@@ -491,8 +492,9 @@ fn plugin_interpreter(name: &str) -> Result<PathBuf, String> {
     let program = crate::tools::bash::programs_on_path(name)
         .into_iter()
         .next()
-        .ok_or("plugin interpreter was not found in an absolute PATH directory")?;
-    crate::pathnorm::canonicalize(&program).map_err(|_| "plugin interpreter is unavailable".into())
+        .ok_or_else(|| t(Msg::CapPluginInterpreterFoundAbsolutePathDirectory))?;
+    crate::pathnorm::canonicalize(&program)
+        .map_err(|_| t(Msg::CapPluginInterpreterUnavailable).into())
 }
 
 /// PATH with `shell`'s own directory first, so a `bash` the hook script starts in turn is
@@ -561,12 +563,14 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         .or_else(|| import_wrapper_path(original))
         .map(|path| format!("node \"${{CLAUDE_PLUGIN_ROOT}}/{path}\""));
     if let Some(expected) = &hook.plugin_content_hash {
-        let current = crate::plugin::hook_trust::plugin_content_hash(root)
-            .map_err(|error| format!("plugin content cannot be verified: {error:#}"))?;
+        let current = crate::plugin::hook_trust::plugin_content_hash(root).map_err(|error| {
+            t(Msg::CapPluginContentCannotVerified {
+                error: &format!("{:#}", error),
+            })
+            .into_owned()
+        })?;
         if &current != expected {
-            return Err(
-                "plugin content changed since authorization; reload and re-trust the plugin".into(),
-            );
+            return Err(t(Msg::CapPluginContentChangedSinceAuthorizationReload).into());
         }
     }
     let text = normalized.as_deref().unwrap_or(original);
@@ -584,9 +588,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
                 ';' | '|' | '&' | '`' | '$' | '(' | ')' | '>' | '<' | '\n' | '\r' | '%' | '^'
             )
     }) {
-        return Err(
-            "plugin hooks require a script entry point; shell expressions are not allowed".into(),
-        );
+        return Err(t(Msg::CapPluginHooksRequireScriptEntryPoint).into());
     }
     let mut words = Vec::new();
     let mut word = String::new();
@@ -613,16 +615,16 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         }
     }
     if quote.is_some() {
-        return Err("unclosed quote in plugin hook".into());
+        return Err(t(Msg::CapUnclosedQuotePluginHook).into());
     }
     if present {
         words.push(word);
     }
     if words.is_empty() {
-        return Err("empty plugin hook command".into());
+        return Err(t(Msg::CapEmptyPluginHookCommand).into());
     }
     if hook.args.iter().any(|arg| arg.contains('\0')) {
-        return Err("plugin hook arguments cannot contain NUL".into());
+        return Err(t(Msg::CapPluginHookArgumentsCannotContainNul).into());
     }
     words.extend(hook.args.iter().cloned());
     let mut interpreter = match words[0].as_str() {
@@ -630,7 +632,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         _ => None,
     };
     if words.is_empty() {
-        return Err("plugin hook interpreter requires a script".into());
+        return Err(t(Msg::CapPluginHookInterpreterRequiresScript).into());
     }
     let mut script = words.remove(0);
     for prefix in [
@@ -665,13 +667,13 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
             )
         })
     {
-        return Err("plugin hook script must be relative to its plugin directory".into());
+        return Err(t(Msg::CapPluginHookScriptRelativePluginDirectory).into());
     }
-    let root = std::fs::canonicalize(root).map_err(|_| "plugin directory is unavailable")?;
+    let root = std::fs::canonicalize(root).map_err(|_| t(Msg::CapPluginDirectoryUnavailable))?;
     let script = std::fs::canonicalize(root.join(relative))
-        .map_err(|_| "plugin hook script is unavailable")?;
+        .map_err(|_| t(Msg::CapPluginHookScriptUnavailable))?;
     if !script.starts_with(&root) || !script.is_file() {
-        return Err("plugin hook script escapes its plugin directory or is not a file".into());
+        return Err(t(Msg::CapPluginHookScriptEscapesPluginDirectory).into());
     }
     if script
         .strip_prefix(&root)
@@ -679,10 +681,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         .components()
         .any(|part| part.as_os_str() == ".git")
     {
-        return Err(
-            "plugin hook entry points cannot reside in Git metadata outside the trusted bundle"
-                .into(),
-        );
+        return Err(t(Msg::CapPluginHookEntryPointsResideGit).into());
     }
     // A batch/bash polyglot is a checked bash script, not a cmd /C command. Its first
     // line hides the bash half from cmd: a heredoc over the batch half, or `:;` lines,
@@ -721,7 +720,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
         {
-            return Err("plugin batch hooks require a supported script interpreter".into());
+            return Err(t(Msg::CapPluginBatchHooksRequireSupportedScript).into());
         }
         tokio::process::Command::new(&script)
     };
@@ -787,8 +786,11 @@ async fn run_command_hook(
         .await
         {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(format!("plugin verification failed: {error}")),
-            Err(_) => Err("plugin verification timed out; hook was not executed".into()),
+            Ok(Err(error)) => Err(t(Msg::CapPluginVerificationFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()),
+            Err(_) => Err(t(Msg::CapPluginVerificationTimedOutHookExecuted).into()),
         }
     } else {
         plugin_hook_command(hook)
@@ -796,7 +798,10 @@ async fn run_command_hook(
     let mut cmd = match prepared {
         Ok(command) => command,
         Err(reason) => {
-            let reason = format!("plugin hook rejected: {}", reason.escape_debug());
+            let reason = t(Msg::CapPluginHookRejected {
+                reason: &reason.escape_debug().to_string(),
+            })
+            .into_owned();
             tracing::warn!("{reason}");
             // A deliberate rejection, not a missing/failed hook: gate callers
             // must see the block instead of silently proceeding.
@@ -1198,10 +1203,11 @@ impl CCExternalHooks {
         }) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "--require-approval-hook requires an enabled catch-all PreToolUse hook with required_approval in {} ({status:?})",
-                    path.display()
-                ),
+                t(Msg::CapRequireApprovalHookRequiresEnabledCatch {
+                    path: &path.display().to_string(),
+                    status: &format!("{:?}", status),
+                })
+                .into_owned(),
             ));
         }
         let project = load_project_hooks(project_dir, user_dir);

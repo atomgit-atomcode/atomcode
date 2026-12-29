@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -828,7 +829,7 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
     // The conversations the WebUI runs beside it are the daemon's, and a wedged
     // one still needs this way out.
     if embedded_binding().is_some_and(|binding| binding.session_id == session) {
-        return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
+        return Err(t(Msg::WebLiveRuntimeOwnedProcessTuiForce).into());
     }
     let _start = session_start(&session).await;
     let old = {
@@ -1103,7 +1104,12 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
             return tokio::spawn(async move { owner.switch(binding.session_id, session_id).await })
                 .await
                 .map_err(|error| {
-                    HubError::RuntimeRejected(format!("session navigation failed: {error}"))
+                    HubError::RuntimeRejected(
+                        t(Msg::WebSessionNavigationFailed {
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                    )
                 })?;
         }
     }
@@ -1130,7 +1136,12 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
         Ok(None) => prepare_any(&session_id)
             .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
             .ok_or_else(|| {
-                HubError::RuntimeRejected(format!("session {session_id:?} not found in catalog"))
+                HubError::RuntimeRejected(
+                    t(Msg::WebSessionNotFoundCatalog {
+                        session_id: &format!("{:?}", session_id),
+                    })
+                    .into_owned(),
+                )
             })?,
     };
     let target_dir = PathBuf::from(&prepared.meta.working_dir);
@@ -1202,9 +1213,12 @@ pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resum
                         .await,
                     Ok(Ok(_))
                 ) {
-                    return Err(HubError::RuntimeRejected(format!(
-                        "session {session} could not be handed to the terminal"
-                    )));
+                    return Err(HubError::RuntimeRejected(
+                        t(Msg::WebSessionNotHandedTerminal {
+                            session: &session.to_string(),
+                        })
+                        .into_owned(),
+                    ));
                 }
             }
         }
@@ -1214,7 +1228,14 @@ pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resum
         }
     })
     .await
-    .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?
+    .map_err(|error| {
+        HubError::RuntimeRejected(
+            t(Msg::WebSessionNavigationFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
+    })?
 }
 
 /// The session a conversation opened beside the terminal runs in: `session`
@@ -1237,7 +1258,12 @@ pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside
             crate::legacy_convert::prepare_catalog_session_resume_or_fork_any_project(session)
                 .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
                 .ok_or_else(|| {
-                    HubError::RuntimeRejected(format!("session {session:?} not found in catalog"))
+                    HubError::RuntimeRejected(
+                        t(Msg::WebSessionNotFoundCatalog2 {
+                            session: &format!("{:?}", session),
+                        })
+                        .into_owned(),
+                    )
                 })?
         }
     };
@@ -1442,7 +1468,12 @@ fn load_snapshot(working_dir: &Path, session_id: &str) -> Result<SessionSnapshot
     crate::legacy_convert::load_catalog_session_view_in_project(&bucket, session_id)
         .map_err(|error| error.to_string())?
         .map(|session| session.snapshot)
-        .ok_or_else(|| format!("session {session_id:?} not found"))
+        .ok_or_else(|| {
+            t(Msg::WebSessionNotFound3 {
+                session_id: &format!("{:?}", session_id),
+            })
+            .into_owned()
+        })
 }
 
 async fn bind_after_mcp_ready<T, E>(
@@ -1452,9 +1483,12 @@ async fn bind_after_mcp_ready<T, E>(
 where
     E: std::fmt::Debug,
 {
-    readiness
-        .await
-        .map_err(|error| format!("MCP readiness wait failed: {error:?}"))?;
+    readiness.await.map_err(|error| {
+        t(Msg::WebMcpReadinessWaitFailed {
+            error: &format!("{:?}", error),
+        })
+        .into_owned()
+    })?;
     bind()
 }
 
@@ -1601,8 +1635,13 @@ pub(crate) async fn ensure_headless_with_lease(
             // Join the embedded session's own hub, not the registry's current
             // one: serving another session headlessly moves `current` there,
             // and an unscoped request (`GET /live`) still means the TUI's view.
-            return join_for(&binding.session_id)
-                .map_err(|error| format!("live hub join failed: {error:?}").into());
+            return join_for(&binding.session_id).map_err(|error| {
+                t(Msg::WebLiveHubJoinFailed {
+                    error: &format!("{:?}", error),
+                })
+                .into_owned()
+                .into()
+            });
         }
     }
 
@@ -1674,7 +1713,13 @@ pub(crate) async fn ensure_headless_with_lease(
             }
         }
         hubs().set_current(&id);
-        return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
+        return join_for(&id).map_err(|error| {
+            t(Msg::WebLiveHubJoinFailed {
+                error: &format!("{:?}", error),
+            })
+            .into_owned()
+            .into()
+        });
     }
 
     // The session's own runtime, if it had one: it is replaced, but only that
@@ -1698,7 +1743,7 @@ pub(crate) async fn ensure_headless_with_lease(
         old.handle
             .shutdown()
             .await
-            .map_err(|_| "failed to stop previous live runtime".to_string())?;
+            .map_err(|_| t(Msg::WebFailedStopPreviousLiveRuntime).into_owned())?;
         // Shut down, so there is no turn left to protect: a `turn_active` the
         // hub still holds only means the terminal event never reached it, and
         // the plain `unbind` would refuse — leaving this dead runtime bound and
@@ -1711,7 +1756,11 @@ pub(crate) async fn ensure_headless_with_lease(
         match old.hub.unbind_retired(&old.binding) {
             Ok(()) | Err(HubError::Unbound) | Err(HubError::StaleBinding) => {}
             Err(error) => {
-                return Err(format!("failed to unbind previous live runtime: {error:?}").into())
+                return Err(t(Msg::WebFailedUnbindPreviousLiveRuntime {
+                    error: &format!("{:?}", error),
+                })
+                .into_owned()
+                .into())
             }
         }
     } else {
@@ -1722,7 +1771,11 @@ pub(crate) async fn ensure_headless_with_lease(
         atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())
             .map_err(|error| error.to_string())?;
     if !config.selection_exists(&provider_name) {
-        return Err(format!("provider {provider_name:?} not found").into());
+        return Err(t(Msg::ConfigProviderNotFound {
+            provider_name: &format!("{:?}", provider_name),
+        })
+        .into_owned()
+        .into());
     }
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
     let runtime_config: CodingRuntimeConfig = crate::live_api::live_runtime_config(
@@ -1735,10 +1788,10 @@ pub(crate) async fn ensure_headless_with_lease(
         let lease = copy
             .pending_lease
             .as_ref()
-            .ok_or_else(|| "missing pending fork lease".to_string())?;
+            .ok_or_else(|| t(Msg::WebMissingPendingForkLease).into_owned())?;
         if requested_session_id.as_deref() != Some(lease.id()) {
-            return Err("fork lease does not match requested session"
-                .to_string()
+            return Err(t(Msg::WebForkLeaseNotMatchRequestedSession)
+                .into_owned()
                 .into());
         }
         crate::kernel_runtime::start_fork_runtime(runtime_config, lease.clone()).await
@@ -1764,10 +1817,12 @@ pub(crate) async fn ensure_headless_with_lease(
     // given up there would leave a bound runtime nobody owns.
     let mut owner = None;
     let binding = async {
-        handle
-            .set_mode(mode)
-            .await
-            .map_err(|error| format!("failed to set live mode: {error}"))?;
+        handle.set_mode(mode).await.map_err(|error| {
+            t(Msg::WebFailedSetLiveMode {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         // Publish the initial runtime view only after MCP is ready or has timed
         // out. Use the session's own hub, never an alias bound to another agent.
         bind_after_mcp_ready(
@@ -1799,7 +1854,12 @@ pub(crate) async fn ensure_headless_with_lease(
                         Arc::new(handle.clone()),
                     )
                     .map(|binding| (binding, session_hub))
-                    .map_err(|error| format!("live hub bind failed: {error:?}"))
+                    .map_err(|error| {
+                        t(Msg::WebLiveHubBindFailed {
+                            error: &format!("{:?}", error),
+                        })
+                        .into_owned()
+                    })
             },
         )
         .await
@@ -1889,7 +1949,13 @@ pub(crate) async fn ensure_headless_with_lease(
     if headless_over_limit().await {
         evict_idle_runtimes(Some(&runtime_session)).await;
     }
-    join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
+    join_for(&runtime_session).map_err(|error| {
+        t(Msg::WebLiveHubJoinFailed {
+            error: &format!("{:?}", error),
+        })
+        .into_owned()
+        .into()
+    })
 }
 
 #[cfg(test)]

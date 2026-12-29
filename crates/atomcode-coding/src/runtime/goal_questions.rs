@@ -2,6 +2,7 @@
 //! facts; this map only routes live requests and never owns another agent.
 use super::*;
 use atomcode_capabilities::tools::request_user_input::PendingUserQuestion;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::message::Role;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -296,7 +297,7 @@ impl GoalQuestions {
             .enumerate()
             .map(|(index, answer)| {
                 let text = if answer.declined {
-                    "No answer (declined).".to_string()
+                    t(Msg::RunAnswerDeclined).into_owned()
                 } else {
                     let mut parts = answer.selected;
                     if let Some(text) = answer.text.filter(|text| !text.trim().is_empty()) {

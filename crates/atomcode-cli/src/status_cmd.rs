@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -54,45 +55,65 @@ pub(crate) async fn run(config: Option<PathBuf>, json: bool) -> anyhow::Result<(
     } else if let Some(plan) = status.codingplan {
         writeln!(
             out,
-            "CodingPlan {} (expires {})",
-            plan.plan.escape_debug(),
-            plan.expires_at
-                .as_deref()
-                .unwrap_or("unknown")
-                .escape_debug()
+            "{}",
+            t(Msg::CliPlanLine {
+                plan: &plan.plan.escape_debug().to_string(),
+                expires: &date(plan.expires_at.as_deref()),
+            })
         )?;
         if plan.usage_windows.is_empty() {
-            writeln!(out, "No quota windows reported.")?;
+            writeln!(out, "{}", t(Msg::CliQuotaWindowsReported))?;
         }
         for window in plan.usage_windows {
+            let hours = window.window_hours.to_string();
+            let metric = t(Msg::PlanStatusWord {
+                code: window.metric,
+            });
+            let percent = format!("{:.2}", window.used_percent);
+            let resets = date(window.resets_at.as_deref());
+            let (hours, metric, percent, resets) = (&*hours, &*metric, &*percent, &*resets);
             writeln!(
                 out,
-                "{}h {}  {:.2}% used{}  resets {}",
-                window.window_hours,
-                window.metric,
-                window.used_percent,
-                if window.quota_exhausted {
-                    " (exhausted)"
+                "{}",
+                t(if window.quota_exhausted {
+                    Msg::CliPlanWindowUsedUp {
+                        hours,
+                        metric,
+                        percent,
+                        resets,
+                    }
                 } else {
-                    ""
-                },
-                window
-                    .resets_at
-                    .as_deref()
-                    .unwrap_or("unknown")
-                    .escape_debug()
+                    Msg::CliPlanWindow {
+                        hours,
+                        metric,
+                        percent,
+                        resets,
+                    }
+                })
             )?;
         }
     } else {
         writeln!(
             out,
-            "CodingPlan: {}",
-            serde_json::to_value(status.codingplan_status)?
-                .as_str()
-                .unwrap_or("unknown")
+            "{}",
+            t(Msg::CliPlanStatus {
+                status: &t(Msg::PlanStatusWord {
+                    code: serde_json::to_value(status.codingplan_status)?
+                        .as_str()
+                        .unwrap_or("unknown"),
+                }),
+            })
         )?;
     }
     Ok(())
+}
+
+/// A date the service gave, or the word for not having one.
+fn date(at: Option<&str>) -> String {
+    match at {
+        Some(at) => at.escape_debug().to_string(),
+        None => t(Msg::PlanStatusWord { code: "unknown" }).into_owned(),
+    }
 }
 
 fn query(user_dir: &Path, config: Option<&Path>) -> Status {

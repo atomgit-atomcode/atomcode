@@ -280,28 +280,44 @@ async fn fetch_relay_manifest() -> Result<RelayManifest, String> {
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(60))
         .build()
-        .map_err(|e| format!("http client: {e}"))?;
+        .map_err(|e| {
+            pt(PMsg::CliHttpClient {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
 
     let resp = client
         .get(RELAY_MANIFEST_URL)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token))
         .send()
         .await
-        .map_err(|e| format!("fetching the manifest: {e}"))?;
+        .map_err(|e| {
+            pt(PMsg::CliFetchingManifest {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
 
     if !resp.status().is_success() {
-        return Err(format!(
-            "fetching the manifest: HTTP {}",
-            resp.status().as_u16()
-        ));
+        return Err(pt(PMsg::CliFetchingManifestHttp {
+            status: &resp.status().as_u16().to_string(),
+        })
+        .into_owned());
     }
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("reading the manifest: {e}"))?;
-    let manifest: RelayManifest =
-        serde_json::from_str(&body).map_err(|e| format!("parsing the manifest: {e}"))?;
+    let body = resp.text().await.map_err(|e| {
+        pt(PMsg::CliReadingManifest {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
+    let manifest: RelayManifest = serde_json::from_str(&body).map_err(|e| {
+        pt(PMsg::CliParsingManifest {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
 
     Ok(manifest)
 }
@@ -541,7 +557,7 @@ async fn install_client(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
     {
-        return Err("invalid relay release version".into());
+        return Err(pt(PMsg::CliInvalidRelayReleaseVersion).into());
     }
     if cache_path.is_file()
         && !managed_version(version_path).is_some_and(|v| is_newer_version(&manifest.version, &v))
@@ -553,10 +569,11 @@ async fn install_client(
     let entry = match manifest.binaries.get(target) {
         Some(e) => e,
         None => {
-            return Err(format!(
-                "release {} has no binary for {target}",
-                manifest.version
-            ));
+            return Err(pt(PMsg::CliReleaseNoBinary {
+                version: &manifest.version.to_string(),
+                target: &target.to_string(),
+            })
+            .into_owned());
         }
     };
 
@@ -598,8 +615,12 @@ async fn download_relay_client(
 ) -> Result<(), String> {
     // 确保缓存目录存在
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating the cache directory: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            pt(PMsg::CliCreatingCacheDirectory {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
     }
 
     // 获取 GitCode OAuth token（用户需先 /login）
@@ -611,23 +632,33 @@ async fn download_relay_client(
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(60))
         .build()
-        .map_err(|e| format!("http client: {e}"))?;
+        .map_err(|e| {
+            pt(PMsg::CliHttpClient {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
 
     let resp = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token))
         .send()
         .await
-        .map_err(|e| format!("download request: {e}"))?;
+        .map_err(|e| {
+            pt(PMsg::CliDownloadRequest {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(tr(SMsg::RelayNeedsLogin).into_owned());
     }
     if !resp.status().is_success() {
-        return Err(format!(
-            "download: HTTP {} (no such release, or no access)",
-            resp.status().as_u16()
-        ));
+        return Err(pt(PMsg::CliDownloadHttpNoSuchReleaseNo {
+            status: &resp.status().as_u16().to_string(),
+        })
+        .into_owned());
     }
 
     save_relay_download(resp, dest, expected_sha256, expected_size).await
@@ -654,36 +685,56 @@ async fn save_relay_download(
         .create_new(true)
         .open(&pending.0)
         .await
-        .map_err(|e| format!("creating the file: {e}"))?;
+        .map_err(|e| {
+            pt(PMsg::CliCreatingFile {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("reading the download: {e}"))?;
+        let chunk = chunk.map_err(|e| {
+            pt(PMsg::CliReadingDownload {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
         hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("writing the file: {e}"))?;
+        file.write_all(&chunk).await.map_err(|e| {
+            pt(PMsg::CliWritingFile {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })?;
         written += chunk.len() as u64;
     }
-    file.flush()
-        .await
-        .map_err(|e| format!("flushing the file: {e}"))?;
+    file.flush().await.map_err(|e| {
+        pt(PMsg::CliFlushingFile {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     drop(file);
 
     // 校验文件大小
     if expected_size > 0 && written != expected_size {
-        return Err(format!(
-            "size mismatch: expected {expected_size} bytes, got {written}"
-        ));
+        return Err(pt(PMsg::CliSizeMismatchExpectedBytesGot {
+            expected_size: &expected_size.to_string(),
+            written: &written.to_string(),
+        })
+        .into_owned());
     }
 
     // 校验 SHA256
     let got = hex_encode(&hasher.finalize());
     if !got.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "sha256 mismatch: expected {expected_sha256}, got {got}"
-        ));
+        return Err(pt(PMsg::CliSha256MismatchExpectedGot {
+            expected_sha256: &expected_sha256.to_string(),
+            got: &got.to_string(),
+        })
+        .into_owned());
     }
 
     #[cfg(unix)]
@@ -691,11 +742,19 @@ async fn save_relay_download(
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&pending.0, std::fs::Permissions::from_mode(0o755))
             .await
-            .map_err(|e| format!("making the verified download executable: {e}"))?;
+            .map_err(|e| {
+                pt(PMsg::CliMakingVerifiedDownloadExecutable {
+                    error: &e.to_string(),
+                })
+                .into_owned()
+            })?;
     }
-    tokio::fs::rename(&pending.0, dest)
-        .await
-        .map_err(|e| format!("publishing the verified download: {e}"))?;
+    tokio::fs::rename(&pending.0, dest).await.map_err(|e| {
+        pt(PMsg::CliPublishingVerifiedDownload {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(())
 }
 

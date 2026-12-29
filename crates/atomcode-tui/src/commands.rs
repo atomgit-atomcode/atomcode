@@ -9,6 +9,7 @@
 //! host control offers (`docs/adr/0022` §7).
 
 use crate::i18n::{t, t_verbatim, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -1507,7 +1508,12 @@ impl CommandSet for SessionCommands {
                 {
                     Ok(HostReply::Hooks { value }) => value,
                     Ok(other) => {
-                        return Outcome::Refused(format!("unexpected host reply: {other:?}"))
+                        return Outcome::Refused(
+                            pt(PMsg::TuiUnexpectedHostReply {
+                                value: &format!("{:?}", other),
+                            })
+                            .into_owned(),
+                        )
                     }
                     Err(e) => return Outcome::Refused(refusal(e)),
                 };
@@ -1647,7 +1653,12 @@ impl CommandSet for SessionCommands {
                             )
                         }
                     }
-                    Ok(other) => Outcome::Refused(format!("unexpected host reply: {other:?}")),
+                    Ok(other) => Outcome::Refused(
+                        pt(PMsg::TuiUnexpectedHostReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    ),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }
@@ -1698,21 +1709,24 @@ impl CommandSet for SessionCommands {
                                 item["preview"].as_str().unwrap_or("").replace('\n', " "),
                             )
                             .marked(pinned)
-                            .about(format!(
-                                "#{} · {} bytes · {}",
-                                seq,
-                                item["bytes"],
-                                item["at"]
-                                    .as_u64()
-                                    .and_then(|at| chrono::DateTime::from_timestamp_millis(
-                                        at as i64
-                                    ))
-                                    .map(|at| at
-                                        .with_timezone(&chrono::Local)
-                                        .format("%m-%d %H:%M")
-                                        .to_string())
-                                    .unwrap_or_default()
-                            ))
+                            .about(
+                                pt(PMsg::TuiSpecLine {
+                                    seq: &seq.to_string(),
+                                    bytes: &item["bytes"].to_string(),
+                                    note: &item["at"]
+                                        .as_u64()
+                                        .and_then(|at| {
+                                            chrono::DateTime::from_timestamp_millis(at as i64)
+                                        })
+                                        .map(|at| {
+                                            at.with_timezone(&chrono::Local)
+                                                .format("%m-%d %H:%M")
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default(),
+                                })
+                                .into_owned(),
+                            )
                             .preview(vec![item["preview"].as_str().unwrap_or("").into()]),
                         );
                     }
@@ -1728,12 +1742,12 @@ impl CommandSet for SessionCommands {
                     return Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(
                         crate::sheet::List::new(
                             "spec",
-                            format!(
-                                "{} · {} / {} bytes",
-                                t(Msg::SpecTitle),
-                                value["pinned_bytes"],
-                                value["budget_bytes"]
-                            ),
+                            pt(PMsg::TuiSpecBudget {
+                                title: &t(Msg::SpecTitle),
+                                used: &value["pinned_bytes"].to_string(),
+                                budget: &value["budget_bytes"].to_string(),
+                            })
+                            .into_owned(),
                             rows,
                         ),
                     )));
@@ -1744,12 +1758,12 @@ impl CommandSet for SessionCommands {
                     let mut read = crate::sheet::Read::file(
                         "spec",
                         vec![crate::sheet::Piece::new(
-                            format!(
-                                "#{} · {} bytes · {}",
-                                seq,
-                                value["bytes"],
-                                t(Msg::SpecReview)
-                            ),
+                            pt(PMsg::TuiSpecLine {
+                                seq: &seq.to_string(),
+                                bytes: &value["bytes"].to_string(),
+                                note: &t(Msg::SpecReview),
+                            })
+                            .into_owned(),
                             crate::sheet::Tone::Plain,
                         )],
                         text,
@@ -1795,10 +1809,12 @@ impl CommandSet for SessionCommands {
                     .await
                     .is_ok_and(|info| info.is_file())
                 {
-                    return Outcome::Refused(format!(
-                        "{}: expected a readable regular file",
-                        full.display()
-                    ));
+                    return Outcome::Refused(
+                        pt(PMsg::TuiExpectedReadableRegularFile {
+                            full: &full.display().to_string(),
+                        })
+                        .into_owned(),
+                    );
                 }
                 let bytes = match tokio::fs::File::open(&full).await {
                     Ok(file) => {
@@ -2456,9 +2472,12 @@ impl CommandSet for SessionCommands {
                         })
                         .into_owned(),
                     ),
-                    Ok(other) => Outcome::Refused(crate::rewind::failure(&format!(
-                        "unexpected rewind reply: {other:?}"
-                    ))),
+                    Ok(other) => Outcome::Refused(crate::rewind::failure(
+                        &pt(PMsg::TuiUnexpectedRewindReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    )),
                     Err(HostError::Failed { message }) => {
                         Outcome::Refused(crate::rewind::failure(&message))
                     }
@@ -3265,7 +3284,7 @@ impl CommandSet for SessionCommands {
                         return Outcome::Said(t(Msg::BrowserHelp).into_owned())
                     }
                     "reload" => {
-                        if let Some(why) = waits_for_the_turn("browser reload") {
+                        if let Some(why) = waits_for_the_turn(&pt(PMsg::TuiBrowserReload)) {
                             return why;
                         }
                         let control = match host(control) {
@@ -3327,7 +3346,12 @@ impl CommandSet for SessionCommands {
                     .await
                 {
                     Ok(HostReply::DoneWithNote { note }) => Outcome::Said(note),
-                    Ok(other) => Outcome::Refused(format!("unexpected host reply: {other:?}")),
+                    Ok(other) => Outcome::Refused(
+                        pt(PMsg::TuiUnexpectedHostReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    ),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }

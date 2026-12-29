@@ -1,4 +1,5 @@
 //! Editable VL fallback selection shared by terminal and web settings.
+use crate::i18n::{t, Msg};
 use crate::Config;
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
@@ -30,10 +31,10 @@ pub fn select_vision_preprocessor(config: &mut Config, selection: &str) -> anyho
     if !selection.is_empty() {
         let model = config
             .provider_config_for_selection(selection)
-            .ok_or_else(|| anyhow::anyhow!("Vision preprocessing model does not resolve"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigVisionPreprocessingModelNotResolve)))?;
         anyhow::ensure!(
             model.accepts_images(),
-            "Vision preprocessing model must support image input"
+            t(Msg::ConfigVisionPreprocessingModelSupportImageInput)
         );
     }
     config.vision_preprocessor_provider = (!selection.is_empty()).then(|| selection.to_owned());

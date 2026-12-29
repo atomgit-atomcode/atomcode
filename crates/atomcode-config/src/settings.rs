@@ -8,6 +8,7 @@
 //! below instead of entering the static catalog, because its TOML path depends
 //! on whether the active selection uses the legacy or account/model schema.
 
+use crate::i18n::{t, Msg};
 use anyhow::{bail, Result};
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
@@ -901,7 +902,7 @@ impl SettingSpec {
                 let mut keys = toml_edit::Array::new();
                 if !input.trim().is_empty() {
                     for key in input.split(',').map(str::trim) {
-                        anyhow::ensure!(!key.is_empty(), "empty shortcut name");
+                        anyhow::ensure!(!key.is_empty(), t(Msg::ConfigEmptyShortcutName));
                         keys.push(key);
                     }
                 }
@@ -941,7 +942,7 @@ impl SettingSpec {
         if self.id == "ui.truncate_resumed_history" {
             let enabled = input
                 .parse::<bool>()
-                .map_err(|_| anyhow::anyhow!("expected true or false"))?;
+                .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedTrueFalse)))?;
             set_path(document, self.path, value(enabled));
             if enabled && integer_at_path(document, &["ui", "history_replay_max_rows"]) == Some(0) {
                 remove_path(document, &["ui", "history_replay_max_rows"]);
@@ -952,7 +953,7 @@ impl SettingSpec {
             SettingKind::Boolean => value(
                 input
                     .parse::<bool>()
-                    .map_err(|_| anyhow::anyhow!("expected true or false"))?,
+                    .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedTrueFalse)))?,
             ),
             SettingKind::OptionalBoolean => match input {
                 "auto" => {
@@ -961,7 +962,7 @@ impl SettingSpec {
                 }
                 "enabled" => value(true),
                 "disabled" => value(false),
-                _ => bail!("expected one of: auto, enabled, disabled"),
+                _ => bail!(t(Msg::ConfigExpectedOneAutoEnabledDisabled)),
             },
             SettingKind::Integer { min, max } => {
                 // Empty input clears the key (→ struct default / `None`), mirroring
@@ -976,15 +977,20 @@ impl SettingSpec {
                 }
                 let parsed = input
                     .parse::<i64>()
-                    .map_err(|_| anyhow::anyhow!("expected an integer"))?;
+                    .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedInteger)))?;
                 if !(min..=max).contains(&parsed) {
-                    bail!("value must be between {min} and {max}");
+                    bail!(t(Msg::ConfigValueBetween {
+                        min: &min.to_string(),
+                        max: &max.to_string()
+                    }));
                 }
                 value(parsed)
             }
             SettingKind::Choice(values) => {
                 if !values.contains(&input) {
-                    bail!("expected one of: {}", values.join(", "));
+                    bail!(t(Msg::ConfigExpectedOne {
+                        values: &values.join(", ").to_string()
+                    }));
                 }
                 if self.id == "language" && input == "auto" {
                     self.reset(document);
@@ -1048,7 +1054,7 @@ fn has_proxy_address(document: &DocumentMut, section: &str) -> bool {
 fn pin_launch_proxy(document: &mut DocumentMut) -> Result<()> {
     let captured = crate::proxy::ProxyConfig::capture_from_env();
     if !captured.has_address() {
-        bail!("there is no proxy to pin: none was set when this program started");
+        bail!(t(Msg::ConfigThereProxyPinNoneSetWhen));
     }
     for (key, address) in [
         ("http", captured.http),
@@ -1078,7 +1084,7 @@ fn patch_model_proxy_address(document: &mut DocumentMut, input: &str) -> Result<
     let address = match current {
         Some(current) if crate::proxy::masked_address(&current) == input => current,
         _ if input.contains("***@") => {
-            bail!("enter the account in full; the shown address hides it")
+            bail!(t(Msg::ConfigEnterAccountFullShownAddressHides))
         }
         _ => crate::proxy::check_address(input)?,
     };
@@ -1198,18 +1204,22 @@ pub fn patch_selection_retry_max_attempts(
     } else if contains("providers") {
         "providers"
     } else {
-        bail!("active model selection `{selection}` is temporary or not persisted in config.toml");
+        bail!(t(Msg::ConfigActiveModelSelectionTemporaryPersistedConfig {
+            selection: &selection.to_string()
+        }));
     };
     let path = [parent, selection, "retry_max_attempts"];
     let Some(input) = input.map(str::trim).filter(|input| !input.is_empty()) else {
         remove_path(document, &path);
         return Ok(());
     };
-    let attempts = input
-        .parse::<u32>()
-        .map_err(|_| anyhow::anyhow!("expected an integer between 1 and {}", u32::MAX))?;
+    let attempts = input.parse::<u32>().map_err(|_| {
+        anyhow::anyhow!(t(Msg::ConfigExpectedIntegerBetween {
+            max: &u32::MAX.to_string()
+        }))
+    })?;
     if attempts == 0 {
-        bail!("value must be at least 1; use 1 to disable automatic retries");
+        bail!(t(Msg::ConfigValueLeastUseDisableAutomaticRetries));
     }
     set_path(document, &path, value(i64::from(attempts)));
     Ok(())

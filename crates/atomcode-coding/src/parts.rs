@@ -16,6 +16,7 @@
 //! A `/mcp reload` rebuilds parts (`prepare` again — reconnect is the point) and
 //! respawns; a model swap reuses the SAME parts with a new provider.
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -372,17 +373,22 @@ pub fn external_subagent_profiles(
             continue;
         }
         let Some(kind) = SubagentKind::from_config_str(&c.kind) else {
-            warnings.push(format!(
-                "subagent: skipping external agent `{}` — unknown kind `{}`",
-                c.name, c.kind
-            ));
+            warnings.push(
+                pt(PMsg::RunSubagentSkippingExternalAgentUnknownKind {
+                    name: &c.name.to_string(),
+                    kind: &c.kind.to_string(),
+                })
+                .into_owned(),
+            );
             continue;
         };
         if c.timeout_secs == Some(0) {
-            warnings.push(format!(
-                "subagent: skipping `{}`: timeout_secs must be positive",
-                c.name
-            ));
+            warnings.push(
+                pt(PMsg::RunSubagentSkippingTimeoutSecsPositive {
+                    name: &c.name.to_string(),
+                })
+                .into_owned(),
+            );
             continue;
         }
         let options = atomcode_capabilities::subagent::RunOptions {
@@ -390,15 +396,24 @@ pub fn external_subagent_profiles(
             ..Default::default()
         };
         if let Err(reason) = options.validate(kind) {
-            warnings.push(format!("subagent: skipping `{}`: {reason}", c.name));
+            warnings.push(
+                pt(PMsg::RunSubagentSkipping {
+                    name: &c.name.to_string(),
+                    reason: &reason.to_string(),
+                })
+                .into_owned(),
+            );
             continue;
         }
         let mut permission = match &c.permission {
             Some(p) => PermissionMode::from_config_str(p).unwrap_or_else(|| {
-                warnings.push(format!(
-                    "subagent: `{}` has unknown permission `{p}`; using read-only",
-                    c.name
-                ));
+                warnings.push(
+                    pt(PMsg::RunSubagentUnknownPermissionUsingRead {
+                        name: &c.name.to_string(),
+                        p: &p.to_string(),
+                    })
+                    .into_owned(),
+                );
                 PermissionMode::ReadOnly
             }),
             None => PermissionMode::ReadOnly,
@@ -407,11 +422,12 @@ pub fn external_subagent_profiles(
         // context permits. Otherwise downgrade to the fail-closed default.
         let allow_dangerous = c.allow_dangerous && allow_dangerous_context;
         if permission.is_dangerous() && !allow_dangerous {
-            warnings.push(format!(
-                "subagent: `{}` requested bypass without allowance in this context; \
-                 downgrading to read-only",
-                c.name
-            ));
+            warnings.push(
+                pt(PMsg::RunSubagentRequestedBypassWithoutAllowanceContext {
+                    name: &c.name.to_string(),
+                })
+                .into_owned(),
+            );
             permission = PermissionMode::ReadOnly;
         }
         out.push(ExternalSubagentProfile {
@@ -675,16 +691,12 @@ pub fn resolve_skill_dirs_from(
     for value in extra_dirs {
         let path = if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
             let Some(home) = home else {
-                warnings.push(
-                    "[skills] cannot expand ~ in extra_dirs: user home is unavailable".into(),
-                );
+                warnings.push(pt(PMsg::RunSkillsExpandExtraDirsUserHome).into());
                 continue;
             };
             home.join(value.get(2..).unwrap_or(""))
         } else if value.is_empty() || value.starts_with('~') {
-            warnings.push(
-                "[skills] extra_dirs entries must be nonempty paths; ~user is not supported".into(),
-            );
+            warnings.push(pt(PMsg::RunSkillsExtraDirsEntriesNonemptyPaths).into());
             continue;
         } else {
             let path = PathBuf::from(value);
@@ -1044,15 +1056,28 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     #[cfg(feature = "atomgit")]
     if atomgit_enabled {
         let before = names.len();
-        register_atomgit_capabilities(&mut registry, &mut names, &cfg.dirs)
-            .map_err(|error| io::Error::other(format!("AtomGit tool setup failed: {error}")))?;
+        register_atomgit_capabilities(&mut registry, &mut names, &cfg.dirs).map_err(|error| {
+            io::Error::other(
+                pt(PMsg::RunAtomgitToolSetupFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
         host_only_tools.extend(names[before..].iter().cloned());
     }
 
     #[cfg(feature = "grape")]
     if opts.tools && !atomcode_config::config::offline::is_offline_active() {
         atomcode_capabilities::tools::grape::register_grape_tools(&mut registry, cfg.dirs.user())
-            .map_err(|error| io::Error::other(format!("Grape tool setup failed: {error}")))?;
+            .map_err(|error| {
+            io::Error::other(
+                pt(PMsg::RunGrapeToolSetupFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
         let grape_names = atomcode_capabilities::tools::grape::GRAPE_TOOLS
             .iter()
             .map(|name| (*name).to_string());
@@ -1406,9 +1431,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             ) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "external snapshot for session {id:?} does not match the canonical native snapshot"
-                    ),
+                    pt(PMsg::RunExternalSnapshotSessionMatchCanonicalNative {
+                        id: &format!("{:?}", id),
+                    })
+                    .into_owned(),
                 ));
             }
             Some(SessionBinding {
@@ -1507,9 +1533,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     if cfg.todo.eager == atomcode_config::config::TodoEagerness::Always
         && cfg.provider_type.eq_ignore_ascii_case("ollama")
     {
-        startup_warnings.push(
-            "[todo] eager=always is unsupported by provider type ollama; using preferred".into(),
-        );
+        startup_warnings.push(pt(PMsg::RunTodoEagerAlwaysUnsupportedProviderType).into());
     }
 
     let grants = opts.grants.unwrap_or_default();
@@ -1630,7 +1654,7 @@ impl LlmProvider for SlotProvider {
             Some(provider) => provider.chat_stream(messages, tools, options).await,
             None => Err(atomcode_kernel::stream::ProviderError {
                 retryable: false,
-                message: "no model is signed in for delegated work".into(),
+                message: pt(PMsg::RunNoModelSignedDelegatedWork).into(),
                 http_status: None,
                 code: None,
                 retry_after_secs: None,
@@ -1966,12 +1990,10 @@ impl CodingParts {
                 .load(std::sync::atomic::Ordering::Acquire)
                 != 0
         {
-            return Err(
-                "MCP tool discovery is still running; try reconnect after it finishes".into(),
-            );
+            return Err(pt(PMsg::RunMcpToolDiscoveryStillRunningTry).into());
         }
         self.mcp_republication()
-            .ok_or_else(|| "MCP is not enabled".into())
+            .ok_or_else(|| pt(PMsg::RunMcpNotEnabled).into())
     }
 
     /// Where this session's MCP tools are published, whatever stage they are at.
@@ -2309,12 +2331,17 @@ pub async fn mcp_set_enabled_in(
     let configs = storage
         .load_including_disabled()
         .map_err(|e| e.to_string())?;
-    let config = configs
-        .iter()
-        .find(|c| c.name == server)
-        .ok_or_else(|| format!("MCP server '{server}' is not configured"))?;
+    let config = configs.iter().find(|c| c.name == server).ok_or_else(|| {
+        pt(PMsg::RunMcpServerNotConfigured {
+            server: &server.to_string(),
+        })
+        .into_owned()
+    })?;
     if config.source == McpConfigSource::Driver {
-        return Err(format!("MCP server '{server}' has no config file to edit"));
+        return Err(pt(PMsg::RunMcpServerNoConfigFileEdit {
+            server: &server.to_string(),
+        })
+        .into_owned());
     }
 
     storage
@@ -2563,12 +2590,11 @@ fn check_snapshot_version(snap: &SessionSnapshot) -> io::Result<()> {
     if snap.version != atomcode_kernel::message::SNAPSHOT_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "session snapshot version {} unsupported (this kernel supports {}); \
-                 refusing to rebind the session id to an empty conversation",
-                snap.version,
-                atomcode_kernel::message::SNAPSHOT_VERSION
-            ),
+            pt(PMsg::RunSessionSnapshotVersionUnsupportedKernelSupports {
+                version: &snap.version.to_string(),
+                snapshot_version: &atomcode_kernel::message::SNAPSHOT_VERSION.to_string(),
+            })
+            .into_owned(),
         ));
     }
     Ok(())

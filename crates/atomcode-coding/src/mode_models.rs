@@ -3,6 +3,7 @@ use crate::{
     runtime::{RuntimeError, RuntimeMode},
     CodingAgentConfig,
 };
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::provider::ReasoningEffort;
 
 #[derive(Clone)]
@@ -50,7 +51,13 @@ pub(crate) fn next_config(
         .or_else(|| restore.map(|r| r.selection.as_str()));
     let mut next = if let Some(selection) = selection {
         let resolved = registry.resolve_model(Some(selection)).map_err(|error| {
-            RuntimeError::ReconfigureFailed(format!("Mode model {selection}: {error}"))
+            RuntimeError::ReconfigureFailed(
+                t(Msg::RunModeModel {
+                    selection: &selection.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
         })?;
         let mut next = crate::provider_factory::derive_tier_config_from_resolved(base, &resolved);
         // Never inherit a credential or URL across provider boundaries.
@@ -70,10 +77,13 @@ pub(crate) fn next_config(
         if !next.supports_reasoning_effort
             || (effort != "default" && !next.effort_levels.iter().any(|v| v == effort))
         {
-            return Err(RuntimeError::ReconfigureFailed(format!(
-                "Model {} does not support reasoning effort {effort}",
-                next.provider_name
-            )));
+            return Err(RuntimeError::ReconfigureFailed(
+                t(Msg::RunModelNotSupportReasoningEffort {
+                    provider_name: &next.provider_name.to_string(),
+                    effort: &effort.to_string(),
+                })
+                .into_owned(),
+            ));
         }
         next.chat_options.reasoning_effort = ReasoningEffort::from_config(Some(effort));
     }
@@ -82,11 +92,13 @@ pub(crate) fn next_config(
             || (!next.effort_levels.is_empty()
                 && !next.effort_levels.iter().any(|v| v == effort.as_str()))
         {
-            return Err(RuntimeError::ReconfigureFailed(format!(
-                "Model {} does not support restored reasoning effort {}",
-                next.provider_name,
-                effort.as_str()
-            )));
+            return Err(RuntimeError::ReconfigureFailed(
+                t(Msg::RunModelNotSupportRestoredReasoningEffort {
+                    provider_name: &next.provider_name.to_string(),
+                    effort: &effort.as_str().to_string(),
+                })
+                .into_owned(),
+            ));
         }
     }
     Ok(Some(next))

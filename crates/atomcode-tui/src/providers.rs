@@ -24,6 +24,7 @@
 //! query, and the key that turned it on ate the character that turned it on.
 //! Here the arrows are always the tabs and typing is always the filter.
 
+use atomcode_i18n::product::{t, Msg};
 use std::sync::Arc;
 
 use crate::surface::{Key, KeyPress, Mods};
@@ -2769,7 +2770,7 @@ pub trait Providers: Send + Sync {
 
     /// Save a selection in one transaction; ports must not partially write a batch.
     fn add_models(&self, _drafts: &[ModelDraft]) -> Result<Vec<String>, String> {
-        Err("Batch model saving is unavailable".into())
+        Err(t(Msg::TuiBatchModelSavingUnavailable).into())
     }
 
     /// Resolve public catalog metadata before the synchronous config write.

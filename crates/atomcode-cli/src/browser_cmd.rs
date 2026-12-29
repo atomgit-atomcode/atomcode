@@ -1,4 +1,5 @@
 //! Host-local setup of an externally installed browser MCP. No browser is launched here.
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -89,7 +90,7 @@ fn managed_env(dirs: &ProductDirs) -> Result<Value> {
         json!(
             std::path::absolute(dirs.user().join("integrations/browser-use/artifacts"))?
                 .to_str()
-                .context("output path must be UTF-8")?
+                .context(t(Msg::CliOutputPathUtf))?
         ),
     );
     env.insert("PLAYWRIGHT_MCP_OUTPUT_MAX_SIZE".into(), json!("16777216"));
@@ -146,7 +147,7 @@ fn prepare_artifacts(dirs: &ProductDirs) -> Result<()> {
     let path = dirs.user().join("integrations/browser-use/artifacts");
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if !meta.file_type().is_dir() => {
-            bail!("refusing non-directory browser artifacts path")
+            bail!(t(Msg::CliRefusingNonDirectoryBrowserArtifactsPath))
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -168,22 +169,18 @@ fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
         None => json!({}),
     };
     if !root.is_object() {
-        bail!("MCP config must be an object");
+        bail!(t(Msg::CliMcpConfigObject));
     }
     let mut found = None;
     for key in ["servers", "mcpServers"] {
         if let Some(map) = root.get(key) {
-            let map = map
-                .as_object()
-                .context("MCP server map must be an object")?;
+            let map = map.as_object().context(t(Msg::CliMcpServerMapObject))?;
             if let Some(entry) = map.get(SERVER) {
                 if entry.get("managedBy").and_then(Value::as_str) != Some(OWNER) {
-                    bail!("MCP server 'browser-use' is not managed by this integration; inspect /mcp instead of overwriting it");
+                    bail!(t(Msg::CliMcpServerBrowserUseManagedIntegration));
                 }
                 if found.is_some() {
-                    bail!(
-                        "duplicate managed browser-use entries; keep a single entry before setup"
-                    );
+                    bail!(t(Msg::CliDuplicateManagedBrowserUseEntriesKeep));
                 }
                 found = Some(entry.clone());
             }
@@ -197,16 +194,21 @@ pub async fn execute(dirs: &ProductDirs, command: BrowserCli) -> Result<String> 
         BrowserCli::Status => {
             let entry = owned_entry(read_optional(&config_path(dirs))?.as_deref())?;
             let state = match entry.as_ref() {
-                None => "not configured",
-                Some(v) if v["disabled"] == true => "disabled in configuration",
-                Some(_) => "enabled in configuration (live connection not queried)",
+                None => t(Msg::CliNotConfigured),
+                Some(v) if v["disabled"] == true => t(Msg::CliDisabledConfiguration),
+                Some(_) => t(Msg::CliEnabledConfigurationLiveConnectionNotQueried),
             };
             let scope = origin::describe(entry.as_ref(), dirs)?;
-            Ok(format!("Browser Use: {state}\n{scope}\nBackend: external @playwright/mcp {VERSION}; Node 20+.\nFirst setup: atomcode browser enable --server <absolute-path-to-cli.js>\nUse /mcp to inspect live connection and project overrides. Browsers are not bundled or installed automatically."))
+            Ok(t(Msg::CliBrowserUseBackendExternalPlaywrightMcp {
+                state: &state.to_string(),
+                scope: &scope.to_string(),
+                version: &VERSION.to_string(),
+            })
+            .into_owned())
         }
         BrowserCli::Disable => {
             disable(dirs)?;
-            Ok("Browser Use disabled in configuration. Reload with /browser reload. Disabling cannot interrupt or undo dispatched browser operations.".into())
+            Ok(t(Msg::CliBrowserUseDisabledConfigurationReloadBrowser).into())
         }
         BrowserCli::Enable {
             server,
@@ -224,7 +226,10 @@ pub async fn execute(dirs: &ProductDirs, command: BrowserCli) -> Result<String> 
             )?;
             plan.check(dirs).await?;
             enable_prepared(dirs, &plan, &before)?;
-            Ok(format!("{}\nBrowser Use configured with native MCP approvals and an isolated profile. Restart or /browser reload, then describe a webpage task; browser guidance loads automatically. $browser-use remains available explicitly. No browser was launched or installed by setup. Configuration is not live activation; read-only hints and Always grants do not replace backend origin policy.", plan.summary()))
+            Ok(t(Msg::CliBrowserUseConfiguredNativeMcpApprovals {
+                summary: &plan.summary().to_string(),
+            })
+            .into_owned())
         }
         BrowserCli::Doctor { server, node } => {
             let before = read_optional(&config_path(dirs))?;
@@ -237,7 +242,11 @@ pub async fn execute(dirs: &ProductDirs, command: BrowserCli) -> Result<String> 
                 &OriginArgs::default(),
             )?;
             plan.check(dirs).await?;
-            Ok(format!("Node: {}\n{}\nBackend contract check passed; no browser was opened. Browser binaries and live connection were not checked.", plan.node.to_string_lossy().escape_debug(), plan.summary()))
+            Ok(t(Msg::CliNodeBackendContractCheckPassedBrowser {
+                reason: &plan.node.to_string_lossy().escape_debug().to_string(),
+                summary: &plan.summary().to_string(),
+            })
+            .into_owned())
         }
     }
 }
@@ -268,18 +277,21 @@ async fn diagnostic_with_deadline(
     command.process_group(0);
     let mut child = command
         .spawn()
-        .context("could not start browser diagnostic")?;
+        .context(t(Msg::CliNotStartBrowserDiagnostic))?;
     #[cfg(unix)]
     let mut group = crate::mcp_setup::ProbeGroup(child.id().and_then(|id| i32::try_from(id).ok()));
-    let mut stdout = child.stdout.take().context("missing diagnostic stdout")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context(t(Msg::CliMissingDiagnosticStdout))?;
     let result = tokio::time::timeout(deadline, async {
         let mut bytes = Vec::new();
         (&mut stdout).take(16385).read_to_end(&mut bytes).await?;
         if bytes.len() > 16384 {
-            bail!("browser diagnostic exceeded output limit");
+            bail!(t(Msg::CliBrowserDiagnosticExceededOutputLimit));
         }
         if !child.wait().await?.success() {
-            bail!("browser diagnostic failed; configuration unchanged");
+            bail!(t(Msg::CliBrowserDiagnosticFailedConfigurationUnchanged));
         }
         Ok::<_, anyhow::Error>(String::from_utf8(bytes)?.trim().to_string())
     })
@@ -298,7 +310,7 @@ async fn diagnostic_with_deadline(
             let _ = child.kill().await;
             match other {
                 Ok(Err(error)) => Err(error),
-                _ => bail!("browser diagnostic timed out; configuration unchanged"),
+                _ => bail!(t(Msg::CliBrowserDiagnosticTimedOutConfigurationUnchanged)),
             }
         }
     }
@@ -312,7 +324,7 @@ async fn check_node(node: &Path) -> Result<()> {
         .and_then(|v| v.parse::<u32>().ok())
         .is_none_or(|v| v < 20)
     {
-        bail!("Node 20 or later is required by the pinned Playwright runtime");
+        bail!(t(Msg::CliNodeLaterRequiredPinnedPlaywrightRuntime));
     }
     Ok(())
 }
@@ -320,17 +332,18 @@ async fn check_stock(node: &Path, server: &Path) -> Result<()> {
     let value = diagnostic(
         node,
         &[
-            server
-                .to_str()
-                .context("backend path must be UTF-8")?
-                .into(),
+            server.to_str().context(t(Msg::CliBackendPathUtf))?.into(),
             "--version".into(),
         ],
         &Default::default(),
     )
     .await?;
     if value != format!("Version {VERSION}") {
-        bail!("unsupported browser backend version; expected @playwright/mcp {VERSION}");
+        bail!(t(
+            Msg::CliUnsupportedBrowserBackendVersionExpectedPlaywright {
+                version: &VERSION.to_string()
+            }
+        ));
     }
     Ok(())
 }
@@ -380,7 +393,7 @@ fn enable_prepared(
     let path = config_path(dirs);
     let before = read_optional(&path)?;
     if &before != expected {
-        bail!("browser MCP configuration changed during diagnosis; retry without overwriting it");
+        bail!(t(Msg::CliBrowserMcpConfigurationChangedDuringDiagnosis));
     }
     let prior = owned_entry(before.as_deref())?;
     if !plan.scoped() && !plan.remove_scope {
@@ -389,19 +402,19 @@ fn enable_prepared(
             .as_ref()
             .is_some_and(|entry| entry.get("originScope").is_some())
         {
-            bail!("explicit --unrestricted-origins is required to remove saved scope");
+            bail!(t(Msg::CliExplicitUnrestrictedOriginsRequiredRemoveSaved));
         }
     }
     let skill = skill_path(dirs);
     let prior_skill = read_optional(&skill)?;
     if prior_skill.as_deref().is_some_and(|s| !bundled_skill(s)) {
-        bail!("browser-use skill has local changes; preserve or rename it before enabling");
+        bail!(t(Msg::CliBrowserUseSkillLocalChangesPreserve));
     }
     let args = plan.args(dirs)?;
     let text = merge_stdio_mcp_server_into_text(
         before.as_deref(),
         SERVER,
-        plan.node.to_str().context("Node path must be UTF-8")?,
+        plan.node.to_str().context(t(Msg::CliNodePathUtf))?,
         &args,
     )?;
     let mut root: Value = serde_json::from_str(&text)?;
@@ -409,21 +422,21 @@ fn enable_prepared(
     if let Some(prior) = prior.as_ref() {
         *entry = prior.clone();
     }
-    entry["command"] = json!(plan.node.to_str().context("Node path must be UTF-8")?);
+    entry["command"] = json!(plan.node.to_str().context(t(Msg::CliNodePathUtf))?);
     entry["args"] = json!(args);
     entry["managedBy"] = json!(OWNER);
     entry["disabled"] = json!(false);
     entry["trust"] = json!(false);
     entry["autoApprove"] = json!([]);
     if entry.get("allowedTools").is_some() && entry.get("allowed_tools").is_some() {
-        bail!("duplicate browser tool restrictions");
+        bail!(t(Msg::CliDuplicateBrowserToolRestrictions));
     }
     let tools: Vec<String> = match entry
         .get("allowedTools")
         .or_else(|| entry.get("allowed_tools"))
     {
         Some(value) if !value.is_null() => serde_json::from_value::<Vec<String>>(value.clone())
-            .context("invalid saved browser tool restrictions")?
+            .context(t(Msg::CliInvalidSavedBrowserToolRestrictions))?
             .into_iter()
             .filter(|name| {
                 ALLOWED_TOOLS.contains(&name.as_str())
@@ -448,11 +461,11 @@ fn enable_prepared(
     entry["allowedTools"] = json!(tools);
     entry
         .as_object_mut()
-        .context("browser entry must be an object")?
+        .context(t(Msg::CliBrowserEntryObject))?
         .remove("allowed_tools");
     entry
         .as_object_mut()
-        .context("browser entry must be an object")?
+        .context(t(Msg::CliBrowserEntryObject))?
         .remove("auto_approve");
     let mut required = origin::requirements(prior.as_ref())?;
     if let Some(version) = plan.scope_version() {
@@ -462,17 +475,17 @@ fn enable_prepared(
         required.remove(origin::CAPABILITY);
         entry
             .as_object_mut()
-            .context("browser entry must be an object")?
+            .context(t(Msg::CliBrowserEntryObject))?
             .remove("originScope");
     }
     entry
         .as_object_mut()
-        .context("browser entry must be an object")?
+        .context(t(Msg::CliBrowserEntryObject))?
         .remove("required_experimental_capabilities");
     if required.is_empty() {
         entry
             .as_object_mut()
-            .context("browser entry must be an object")?
+            .context(t(Msg::CliBrowserEntryObject))?
             .remove("requiredExperimentalCapabilities");
     } else {
         entry["requiredExperimentalCapabilities"] = json!(required);
@@ -502,9 +515,11 @@ fn disable(dirs: &ProductDirs) -> Result<()> {
     }
     let _lock = lock_mcp_setup(dirs)?;
     let before = read_optional(&path)?;
-    owned_entry(before.as_deref())?.context("managed browser configuration disappeared")?;
+    owned_entry(before.as_deref())?.context(t(Msg::CliManagedBrowserConfigurationDisappeared))?;
     let after = set_mcp_server_disabled_in_text(
-        before.as_deref().context("missing configuration")?,
+        before
+            .as_deref()
+            .context(t(Msg::CliMissingConfiguration2))?,
         SERVER,
         true,
     )?;
@@ -591,7 +606,7 @@ mod tests {
         assert!(enable(&dirs, Path::new("/node"), Path::new("/server"))
             .unwrap_err()
             .to_string()
-            .contains("local changes"));
+            .contains("本地改动"));
         assert_eq!(
             read_optional(&skill_path(&dirs)).unwrap().as_deref(),
             Some(opted_out.as_str())
@@ -714,7 +729,7 @@ mod tests {
         assert!(execute(&dirs, BrowserCli::Status)
             .await
             .unwrap()
-            .contains("downloads: 1 origin(s)"));
+            .contains("下载：1 个来源"));
         // A v1 doctor cannot satisfy the saved v2 connection contract.
         fake_node(temp.path(), &scope_report(1), 22);
         let before = read_optional(&config_path(&dirs)).unwrap();
@@ -797,7 +812,7 @@ mod tests {
         assert!(execute(&dirs, BrowserCli::Status)
             .await
             .unwrap()
-            .contains("staged uploads: 1 origin(s)"));
+            .contains("暂存上传：1 个来源"));
         // A v1 doctor cannot satisfy the saved v3 connection contract.
         fake_node(temp.path(), &scope_report(1), 22);
         let before = read_optional(&config_path(&dirs)).unwrap();
@@ -954,7 +969,7 @@ mod tests {
         assert!(execute(&dirs, BrowserCli::Status)
             .await
             .unwrap()
-            .contains("deny all origins"));
+            .contains("禁止全部来源"));
         execute(
             &dirs,
             BrowserCli::Enable {
@@ -1111,7 +1126,7 @@ mod tests {
         .await
         .unwrap_err()
         .to_string()
-        .contains("timed out"));
+        .contains("超时"));
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(!temp.path().join("late diagnostic.effect").exists());
         assert!(!dirs.user().exists());
@@ -1152,7 +1167,7 @@ mod tests {
         assert!(execute(&dirs, BrowserCli::Status)
             .await
             .unwrap()
-            .contains("not configured"));
+            .contains("未配置"));
         execute(&dirs, BrowserCli::Disable).await.unwrap();
         assert!(execute(
             &dirs,

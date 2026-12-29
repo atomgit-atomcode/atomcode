@@ -8,6 +8,7 @@
 //! they can only take permission away; their allows count only while the person
 //! has authorized that exact content ([`project_trust`]).
 
+use atomcode_config::i18n::{t, Msg};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,10 +46,10 @@ pub(crate) fn project_rule_store(
 impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
     fn explanation(&self, call: &atomcode_kernel::tool::ToolCall) -> String {
         let Ok(cwd) = self.cwd.read() else {
-            return "Working directory is unavailable; approval required.".into();
+            return t(Msg::RunWorkingDirectoryUnavailableApprovalRequired).into();
         };
         if *cwd != self.root {
-            return "The project changed; this approval is stale.".into();
+            return t(Msg::RunProjectChangedApprovalStale).into();
         }
         let cause = serde_json::from_str::<serde_json::Value>(&call.arguments)
             .ok()
@@ -57,9 +58,7 @@ impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
                     .and_then(|c| c.as_str())
                     .and_then(atomcode_capabilities::tools::bash::check_destructive_command)
             })
-            .unwrap_or_else(|| {
-                "This tool requires approval under the ordinary safety policy.".into()
-            });
+            .unwrap_or_else(|| t(Msg::RunToolRequiresApprovalUnderOrdinarySafety).into());
         format!(
             "{cause}\n{}",
             self.active.explanation(
@@ -139,7 +138,7 @@ impl atomcode_capabilities::tools::approval::ProjectRuleStore for ProjectRules {
         proposal: &atomcode_capabilities::tools::approval::ProjectRuleProposal,
     ) -> Result<(), String> {
         if self.propose(call).await.as_ref() != Some(proposal) {
-            return Err("the project or policy changed; this proposal is stale".into());
+            return Err(t(Msg::RunProjectPolicyChangedProposalStale).into());
         }
         let path = PathBuf::from(&proposal.file);
         let rule = proposal.rule.clone();
@@ -191,19 +190,21 @@ fn save_exact_rule(
 ) -> Result<(), String> {
     use std::io::Write;
     let operation = || -> Result<(), Box<dyn std::error::Error>> {
-        let directory = path.parent().ok_or("missing project settings directory")?;
+        let directory = path
+            .parent()
+            .ok_or_else(|| t(Msg::RunMissingProjectSettingsDirectory))?;
         std::fs::create_dir_all(directory)?;
         if std::fs::symlink_metadata(directory)?
             .file_type()
             .is_symlink()
         {
-            return Err("project settings directory is a symlink".into());
+            return Err(t(Msg::RunProjectSettingsDirectorySymlink).into());
         }
         let lock_path = directory.join("permission-rules.lock");
         if std::fs::symlink_metadata(&lock_path)
             .is_ok_and(|m| !m.is_file() || m.file_type().is_symlink())
         {
-            return Err("invalid permission writer lock".into());
+            return Err(t(Msg::RunInvalidPermissionWriterLock).into());
         }
         let _lock = WriterLock::take(&lock_path)?;
         let needs_trust = !same_directory(directory, user_dir);
@@ -224,9 +225,7 @@ fn save_exact_rule(
                     );
                 serde_json::from_slice::<serde_json::Value>(&bytes)?
             }
-            Ok(_) => {
-                return Err("settings must be a regular, non-symlink JSON file under 2 MiB".into())
-            }
+            Ok(_) => return Err(t(Msg::RunSettingsRegularNonSymlinkJsonFile).into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
             Err(e) => return Err(e.into()),
         };
@@ -234,14 +233,12 @@ fn save_exact_rule(
         let (rules, invalid) =
             PermissionRules::parse(&settings.permissions.allow, &settings.permissions.deny);
         if !invalid.is_empty() {
-            return Err("settings contain malformed permission rules".into());
+            return Err(t(Msg::RunSettingsContainMalformedPermissionRules).into());
         }
         // Checked again here, under the lock: the file may have changed since
         // the rule was offered.
         if !trusted && !settings.permissions.allow.is_empty() {
-            return Err(
-                "the file has allow rules that are not authorized; review them first".into(),
-            );
+            return Err(t(Msg::RunFileAllowRulesAuthorizedReviewThem).into());
         }
         let command: String = if let Some(encoded) = rule
             .strip_prefix("BashExact(")
@@ -252,14 +249,14 @@ fn save_exact_rule(
             let command = rule
                 .strip_prefix("Bash(")
                 .and_then(|s| s.strip_suffix(')'))
-                .ok_or("expected an exact Bash rule")?;
+                .ok_or_else(|| t(Msg::RunExpectedExactBashRule))?;
             if command.contains(['*', '?']) {
-                return Err("project save cannot broaden a command into a wildcard".into());
+                return Err(t(Msg::RunProjectSaveCannotBroadenCommandWildcard).into());
             }
             command.to_owned()
         };
         if command.trim().is_empty() {
-            return Err("empty command".into());
+            return Err(t(Msg::RunEmptyCommand).into());
         }
         if rules.decide(
             sensitive,
@@ -268,21 +265,23 @@ fn save_exact_rule(
             cwd,
         ) == atomcode_capabilities::tools::permission_rules::RuleDecision::Deny
         {
-            return Err("a deny rule now blocks this command".into());
+            return Err(t(Msg::RunDenyRuleNowBlocksCommand).into());
         }
-        let root = value.as_object_mut().ok_or("settings must be an object")?;
+        let root = value
+            .as_object_mut()
+            .ok_or_else(|| t(Msg::RunSettingsObject))?;
         let permissions = root
             .entry("permissions")
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
-            .ok_or("permissions must be an object")?;
+            .ok_or_else(|| t(Msg::RunPermissionsObject))?;
         let allows = permissions
             .entry("allow")
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .ok_or("permissions.allow must be an array")?;
+            .ok_or_else(|| t(Msg::RunPermissionsAllowArray))?;
         if !allows.iter().all(|v| v.is_string()) {
-            return Err("permissions.allow contains a non-string rule".into());
+            return Err(t(Msg::RunPermissionsAllowContainsNonStringRule).into());
         }
         if allows.iter().any(|v| v.as_str() == Some(rule)) {
             return Ok(());
@@ -382,49 +381,65 @@ fn read_settings(path: &Path) -> Result<Option<SettingsFile>, String> {
             return Ok(None);
         }
         Err(error) => {
-            return Err(format!(
-                "cannot read permissions from {}: {error}",
-                path.display()
-            ))
+            return Err(t(Msg::RunCannotReadPermissions {
+                path: &path.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned())
         }
     };
     // A present but broken link is an unreadable policy, not an absent
     // one. Reject non-files before reading so a FIFO cannot park start.
     if !metadata.is_file() {
-        return Err(format!(
-            "invalid permission settings in {}: expected a regular file",
-            path.display()
-        ));
+        return Err(t(Msg::RunInvalidPermissionSettingsExpectedRegularFile {
+            path: &path.display().to_string(),
+        })
+        .into_owned());
     }
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("cannot read permissions from {}: {error}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid permission settings in {}: {error}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        t(Msg::RunCannotReadPermissions {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        t(Msg::RunInvalidPermissionSettings {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !value.is_object() {
-        return Err(format!(
-            "invalid permission settings in {}: expected a JSON object",
-            path.display()
-        ));
+        return Err(t(Msg::RunInvalidPermissionSettingsExpectedJsonObject {
+            path: &path.display().to_string(),
+        })
+        .into_owned());
     }
     if value
         .get("permissions")
         .is_some_and(|permissions| !permissions.is_object())
     {
-        return Err(format!(
-            "invalid permission settings in {}: permissions must be an object",
-            path.display()
-        ));
+        return Err(t(Msg::RunInvalidPermissionSettingsPermissionsObject {
+            path: &path.display().to_string(),
+        })
+        .into_owned());
     }
-    let settings: Settings = serde_json::from_value(value)
-        .map_err(|error| format!("invalid permission settings in {}: {error}", path.display()))?;
+    let settings: Settings = serde_json::from_value(value).map_err(|error| {
+        t(Msg::RunInvalidPermissionSettings {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let (_, invalid) =
         PermissionRules::parse(&settings.permissions.allow, &settings.permissions.deny);
     if !invalid.is_empty() {
         // Include the source, not arbitrary settings content, in the error.
-        return Err(format!(
-            "invalid permission rule in {} (expected Tool or Tool(pattern))",
-            path.display()
-        ));
+        return Err(t(Msg::RunInvalidPermissionRuleExpectedToolTool {
+            path: &path.display().to_string(),
+        })
+        .into_owned());
     }
     Ok(Some(SettingsFile {
         hash: project_trust::digest(&bytes),

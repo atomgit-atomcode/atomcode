@@ -893,7 +893,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::McpLoginUsage => "用法:/mcp login <服务器名>\n示例:/mcp login github".into(),
         Msg::McpLogoutUsage => "用法:/mcp logout <服务器名>\n示例:/mcp logout github".into(),
         Msg::McpLoggedOut { server } => format!(
-            "已注销 MCP 服务 '{server}':保存的 OAuth Token 已移除(如有),正在重载 MCP。"
+            "已注销 MCP 服务器 '{server}':保存的 OAuth Token 已移除(如有),正在重载 MCP。"
         )
         .into(),
         Msg::Reloaded => "重新加载完成；已加载的指令来源可在 /status 查看。轻量 skill 重载不刷新指令正文".into(),

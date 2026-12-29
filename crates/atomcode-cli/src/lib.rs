@@ -159,6 +159,7 @@ pub mod background;
 /// `atomcode --tui`: the full-screen UI of `atomcode-tui`, in an App of its own,
 /// driving the product runtime through the handle protocol and host control.
 pub mod tui_front {
+    use atomcode_config::i18n::{t as pt, Msg as PMsg};
     use std::sync::Arc;
 
     use atomcode_coding::front_end::FrontEnd;
@@ -509,30 +510,46 @@ pub mod tui_front {
                     {
                         "providers"
                     } else {
-                        anyhow::bail!("no persistent configuration entry for model `{selection}`");
+                        anyhow::bail!(pt(PMsg::CliNoPersistentConfigurationEntryModel {
+                            selection: &selection.to_string()
+                        }));
                     };
                     if key == "reasoning_effort" {
                         let effort = value.as_str().expect("effort is stored as a string");
                         let provider = snapshot
-                            .and_then(|snapshot| snapshot.config.provider_config_for_selection(selection))
-                            .ok_or_else(|| anyhow::anyhow!("cannot resolve persistent model `{selection}`"))?;
+                            .and_then(|snapshot| {
+                                snapshot.config.provider_config_for_selection(selection)
+                            })
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(pt(PMsg::CliCannotResolvePersistentModel {
+                                    selection: &selection.to_string()
+                                }))
+                            })?;
                         // Resetting an unconfigured endpoint must not create a capability flag.
                         if effort == "auto" && provider.reasoning_effort.is_none() {
                             return Ok(());
                         }
                         if atomcode_config::config::clamp_effort_to_levels(
-                            Some(effort), provider.reasoning_effort_levels.as_deref(),
-                        ).is_none() {
-                            anyhow::bail!("reasoning effort `{effort}` is no longer allowed for model `{selection}`");
+                            Some(effort),
+                            provider.reasoning_effort_levels.as_deref(),
+                        )
+                        .is_none()
+                        {
+                            anyhow::bail!(pt(PMsg::CliReasoningEffortNoLongerAllowedModel {
+                                effort: &effort.to_string(),
+                                selection: &selection.to_string()
+                            }));
                         }
                     }
                     document[section][selection][key] = value;
                     Ok(())
                 })
-                .map(|(base, commit)| base.map(|base| crate::host::ConfigFingerprintChange {
-                    before: self.fingerprint_for(Some(base)),
-                    after: self.fingerprint_for(Some(commit.snapshot.revision)),
-                }))
+                .map(|(base, commit)| {
+                    base.map(|base| crate::host::ConfigFingerprintChange {
+                        before: self.fingerprint_for(Some(base)),
+                        after: self.fingerprint_for(Some(commit.snapshot.revision)),
+                    })
+                })
                 .map_err(|error| format!("{error:#}"))
         }
 
@@ -558,9 +575,12 @@ pub mod tui_front {
             // A file edited by hand takes effect on `/reload` like the rest of it.
             atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
             if let Some(model) = model {
-                config
-                    .resolve_model(Some(model))
-                    .map_err(|_| format!("no model `{model}` is configured"))?;
+                config.resolve_model(Some(model)).map_err(|_| {
+                    pt(PMsg::CliNoModelConfigured {
+                        model: &model.to_string(),
+                    })
+                    .into_owned()
+                })?;
             }
             let runtime = atomcode_coding::CodingRuntimeConfig::from_config(
                 &config,
@@ -932,7 +952,7 @@ model = "vendor-b"
                 }).unwrap();
                 let before = std::fs::read_to_string(&path).unwrap();
                 let error = file.set_reasoning_effort(selection, Some(ReasoningEffort::High)).unwrap_err();
-                assert!(error.contains("no longer allowed"), "{error}");
+                assert!(error.contains("不再允许"), "{error}");
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
                 file.set_reasoning_effort(selection, Some(ReasoningEffort::Low)).unwrap();
                 assert_eq!(file.for_model(selection).unwrap().chat_options.reasoning_effort, Some(ReasoningEffort::Low));

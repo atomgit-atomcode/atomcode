@@ -16,6 +16,7 @@ use crate::os::CommandRunner;
 use crate::os::InstallState;
 #[cfg(any(test, not(target_os = "windows")))]
 use crate::os::{query_registration, run_checked};
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -522,7 +523,7 @@ pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> 
     #[cfg(target_os = "macos")]
     {
         let root = dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleCannotDetermineHomeDirectory)))?
             .join("Library/LaunchAgents");
         Ok(Box::new(LaunchAgent {
             root,
@@ -540,7 +541,7 @@ pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let root = dirs::config_dir()
-            .ok_or_else(|| anyhow::anyhow!("cannot determine config directory"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleCannotDetermineConfigDirectory)))?
             .join("systemd/user");
         Ok(Box::new(SystemdUserService {
             root,

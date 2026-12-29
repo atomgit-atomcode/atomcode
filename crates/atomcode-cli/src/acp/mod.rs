@@ -283,7 +283,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         );
                         response = response.auth_methods(vec![AuthMethod::Agent(
                             AuthMethodAgent::new(authentication::METHOD, authentication::NAME)
-                                .description(authentication::DESCRIPTION),
+                                .description(authentication::description()),
                         )]);
                     }
                     responder.respond(response.agent_capabilities(capabilities))

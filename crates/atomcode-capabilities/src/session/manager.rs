@@ -4,6 +4,7 @@
 //! The hooks (snapshot / transcript) and the recall tool call into this; the manager
 //! itself does only file IO, so it is fully unit-testable with a temp root.
 
+use atomcode_i18n::product::{t, Msg};
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -211,15 +212,37 @@ impl SessionStoreError {
 impl fmt::Display for SessionStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidId { id, reason } => write!(f, "invalid session id {id:?}: {reason}"),
-            Self::NotFound { path } => write!(f, "session file not found: {}", path.display()),
+            Self::InvalidId { id, reason } => write!(
+                f,
+                "{}",
+                t(Msg::CapInvalidSessionId {
+                    id: &format!("{:?}", id),
+                    reason: &t(Msg::SessionStoreWords { words: reason })
+                })
+            ),
+            Self::NotFound { path } => write!(
+                f,
+                "{}",
+                t(Msg::CapSessionFileNotFound {
+                    path: &path.display().to_string()
+                })
+            ),
             Self::SessionInUse { id, .. } => {
-                write!(f, "session {id:?} is already in use by another runtime")
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::RunSessionAlreadyUseAnotherRuntime {
+                        id: &format!("{:?}", id)
+                    })
+                )
             }
             Self::AmbiguousId { query, matches } => write!(
                 f,
-                "session query {query:?} is ambiguous across {} locations",
-                matches.len()
+                "{}",
+                t(Msg::CapSessionQueryAmbiguousAcrossLocations {
+                    query: &format!("{:?}", query),
+                    matches: &matches.len().to_string()
+                })
             ),
             Self::LeaseMismatch {
                 id,
@@ -227,9 +250,12 @@ impl fmt::Display for SessionStoreError {
                 actual,
             } => write!(
                 f,
-                "session lease for {id:?} belongs to {}, expected {}",
-                actual.display(),
-                expected.display()
+                "{}",
+                t(Msg::CapSessionLeaseBelongsExpected {
+                    id: &format!("{:?}", id),
+                    actual: &actual.display().to_string(),
+                    expected: &expected.display().to_string()
+                })
             ),
             Self::OwnershipConflict {
                 id,
@@ -237,7 +263,12 @@ impl fmt::Display for SessionStoreError {
                 operation,
             } => write!(
                 f,
-                "session {id:?} is owned by {owner:?}; {operation} is not allowed"
+                "{}",
+                t(Msg::CapSessionOwnedNotAllowed {
+                    id: &format!("{:?}", id),
+                    owner: &format!("{:?}", owner),
+                    operation: &operation.to_string()
+                })
             ),
             Self::TooLarge {
                 kind,
@@ -252,10 +283,23 @@ impl fmt::Display for SessionStoreError {
                     // No unit: some kinds count bytes, others items or lines.
                     write!(
                         f,
-                        "{kind} over budget: limit {limit}, got {actual} (over by {over})"
+                        "{}",
+                        t(Msg::CapOverBudgetLimitGotOver {
+                            kind: &t(Msg::SessionStoreWords { words: kind }),
+                            limit: &limit.to_string(),
+                            actual: &actual.to_string(),
+                            over: &over.to_string()
+                        })
                     )
                 } else {
-                    write!(f, "{kind} size exceeds the addressable range: got {actual}")
+                    write!(
+                        f,
+                        "{}",
+                        t(Msg::CapSizeExceedsAddressableRangeGot {
+                            kind: &t(Msg::SessionStoreWords { words: kind }),
+                            actual: &actual.to_string()
+                        })
+                    )
                 }
             }
             Self::FutureSchema {
@@ -263,11 +307,33 @@ impl fmt::Display for SessionStoreError {
                 found,
                 supported,
             } => {
-                write!(f, "{kind} schema v{found} > supported v{supported}")
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::CapSchemaVSupportedV {
+                        kind: &t(Msg::SessionStoreWords { words: kind }),
+                        found: &found.to_string(),
+                        supported: &supported.to_string()
+                    })
+                )
             }
-            Self::Corrupt { kind, message } => write!(f, "corrupt {kind}: {message}"),
+            Self::Corrupt { kind, message } => write!(
+                f,
+                "{}",
+                t(Msg::CapCorrupt {
+                    kind: &t(Msg::SessionStoreWords { words: kind }),
+                    message: &message.to_string()
+                })
+            ),
             Self::UnsafeFile { path, reason } => {
-                write!(f, "unsafe session file {}: {reason}", path.display())
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::CapUnsafeSessionFile {
+                        path: &path.display().to_string(),
+                        reason: &t(Msg::SessionStoreWords { words: reason })
+                    })
+                )
             }
             Self::Io { path, source } => {
                 write!(f, "{}: {source}", path.display())?;
@@ -286,8 +352,12 @@ impl fmt::Display for SessionStoreError {
                 rollback_errors,
             } => write!(
                 f,
-                "session {id:?} commit failed ({commit_error}) and rollback was incomplete: {}",
-                rollback_errors.join("; ")
+                "{}",
+                t(Msg::CapSessionCommitFailedRollbackIncomplete {
+                    id: &format!("{:?}", id),
+                    commit_error: &commit_error.to_string(),
+                    rollback_errors: &rollback_errors.join("; ").to_string()
+                })
             ),
         }
     }
@@ -1095,9 +1165,12 @@ impl DetachedUsageRecorder {
         });
         if let Err(error) = &result {
             if let Some(status) = &self.persistence_status {
-                status.report_cost_warning(format!(
-                    "model usage could not be persisted; /cost may be incomplete: {error}"
-                ));
+                status.report_cost_warning(
+                    t(Msg::CapModelUsageNotPersistedCostIncomplete {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         result
@@ -2246,10 +2319,11 @@ impl SessionManager {
                 if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
                     return Err(SessionStoreError::Corrupt {
                         kind: "inflight snapshot",
-                        message: format!(
-                            "unsupported version {} (expected {})",
-                            checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
-                        ),
+                        message: t(Msg::CapUnsupportedVersionExpected {
+                            version: &checkpoint.version.to_string(),
+                            inflight_snapshot_version: &INFLIGHT_SNAPSHOT_VERSION.to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
                 validate_snapshot(&checkpoint.snapshot)?;
@@ -2334,11 +2408,13 @@ impl SessionManager {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => return Ok((loaded, None)),
             Err(error) => {
-                notes.push(format!(
-                    "the prompt session {} was answering when it stopped could not be read \
-                     and was dropped: {error}",
-                    lease.id()
-                ));
+                notes.push(
+                    t(Msg::CapPromptSessionAnsweringWhenStoppedRead {
+                        id: &lease.id().to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
                 self.clear_inflight_snapshot(lease.id());
                 return Ok((loaded, None));
             }
@@ -2364,11 +2440,12 @@ impl SessionManager {
             self.clear_inflight_snapshot(lease.id());
             // This can also be a stale checkpoint from a completed turn;
             // its presence cannot prove a crash or loss of committed history.
-            notes.push(format!(
-                "a stale or unsafe checkpoint for session {} was not replayed; \
-                 the committed conversation was retained",
-                lease.id()
-            ));
+            notes.push(
+                t(Msg::CapStaleUnsafeCheckpointSessionReplayedCommitted {
+                    id: &lease.id().to_string(),
+                })
+                .into_owned(),
+            );
             Ok((loaded, None))
         }
     }
@@ -2424,10 +2501,13 @@ impl SessionManager {
                 // keeps that replacement possible. Naming the rewind's author
                 // would take a new fact or a field on `Rewound` — a log format
                 // change of its own.
-                notes.push(format!(
-                    "the pending replay of session {id} could not be read; its retraction, \
-                     if any, will not be replayed: {error}"
-                ));
+                notes.push(
+                    t(Msg::CapPendingReplaySessionReadRetractionAny {
+                        id: &id.to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
 
@@ -2443,11 +2523,13 @@ impl SessionManager {
         // sending state as a provider outage.
         let Some((to, turn, prompt)) = super::events::unanswered_prompt(own_events) else {
             if let Some(turn) = super::events::unterminated_turn(own_events) {
-                notes.push(format!(
-                    "the previous run of session {id} stopped mid-turn: turn {turn} never \
-                     recorded its end, so the conversation resumes with that turn left \
-                     unfinished"
-                ));
+                notes.push(
+                    t(Msg::CapPreviousRunSessionStoppedMidTurn {
+                        id: &id.to_string(),
+                        turn: &turn.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             return Ok((loaded, None, super::events::OpenedLog::new(events, bytes)));
         };
@@ -2461,10 +2543,13 @@ impl SessionManager {
             rewound: None,
         };
         if let Err(error) = self.write_resume_replay(id, &replay) {
-            notes.push(format!(
-                "the prompt session {id} accepted before its turn was answered \
-                 could not be marked for replay: {error}"
-            ));
+            notes.push(
+                t(Msg::CapPromptSessionAcceptedBeforeTurnAnswered {
+                    id: &id.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
         // The returned snapshot is the pending view, not the log: the prompt is
         // handed back separately and will start a new turn. Leaving it in the
@@ -3205,7 +3290,11 @@ impl SessionManager {
         if meta.id != id {
             return Err(SessionStoreError::Corrupt {
                 kind: "session meta",
-                message: format!("file id {id:?} does not match stored id {:?}", meta.id),
+                message: t(Msg::CapFileIdNotMatchStoredId {
+                    id: &format!("{:?}", id),
+                    other: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         #[cfg(test)]
@@ -3663,11 +3752,11 @@ impl SessionManager {
         if meta.id != lease.id() {
             return Err(SessionStoreError::Corrupt {
                 kind: "session import",
-                message: format!(
-                    "lease id {:?} does not match imported meta id {:?}",
-                    lease.id(),
-                    meta.id
-                ),
+                message: t(Msg::CapLeaseIdMatchImportedMetaId {
+                    id: &format!("{:?}", lease.id()),
+                    other: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         if meta.owner != StorageOwner::Native {
@@ -4246,7 +4335,10 @@ impl SessionManager {
             if !super::events::matches_storage_id(&header, id) {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session events",
-                    message: format!("{}: header belongs to a different session", path.display()),
+                    message: t(Msg::CapHeaderBelongsDifferentSession {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned(),
                 });
             }
             let version = meta
@@ -6041,7 +6133,10 @@ fn finalize_catalog_scan(
                 project_bucket: Some(key.0),
                 path,
                 kind: CatalogDiagnosticKind::Corrupt,
-                message: format!("native session {:?} has sidecars but no metadata", key.1),
+                message: t(Msg::CapNativeSessionSidecarsNoMetadata {
+                    key: &format!("{:?}", key.1),
+                })
+                .into_owned(),
             });
         }
     }
@@ -6159,10 +6254,11 @@ fn read_legacy_catalog_meta(path: &Path, expected_id: &str) -> SessionResult<Leg
     if meta.id != expected_id {
         return Err(SessionStoreError::Corrupt {
             kind: "legacy session",
-            message: format!(
-                "file id {expected_id:?} does not match stored id {:?}",
-                meta.id
-            ),
+            message: t(Msg::CapFileIdNotMatchStoredId2 {
+                expected_id: &format!("{:?}", expected_id),
+                id: &format!("{:?}", meta.id),
+            })
+            .into_owned(),
         });
     }
     checked_legacy_millis(meta.created_at)?;
@@ -6176,7 +6272,10 @@ fn checked_legacy_millis(seconds: u64) -> SessionResult<i64> {
         .and_then(|millis| i64::try_from(millis).ok())
         .ok_or_else(|| SessionStoreError::Corrupt {
             kind: "legacy session",
-            message: format!("timestamp {seconds} seconds does not fit epoch milliseconds"),
+            message: t(Msg::CapTimestampSecondsNotFitEpochMilliseconds {
+                seconds: &seconds.to_string(),
+            })
+            .into_owned(),
         })
 }
 
@@ -6500,10 +6599,11 @@ fn ensure_meta_id(expected: &str, meta: &SessionMeta) -> SessionResult<()> {
     } else {
         Err(SessionStoreError::Corrupt {
             kind: "session meta",
-            message: format!(
-                "mutation changed session id from {expected:?} to {:?}",
-                meta.id
-            ),
+            message: t(Msg::CapMutationChangedSessionId {
+                expected: &format!("{:?}", expected),
+                id: &format!("{:?}", meta.id),
+            })
+            .into_owned(),
         })
     }
 }
@@ -7387,26 +7487,34 @@ fn denied_text(layer: &Layer<'_>, me: u32, group: u32, home: Option<&Path>) -> O
     if layer.owner != me {
         let inside_home = home.is_some_and(|home| layer.at != home && layer.at.starts_with(home));
         return Some(if inside_home {
-            format!(
-                "{at} belongs to uid {}, not to uid {me} this runs as; \
-                 to take it back: sudo chown -R {me}:{group} {at}",
-                layer.owner
-            )
+            t(Msg::CapBelongsUidUidRunsTakeBack {
+                at: &at.to_string(),
+                owner: &layer.owner.to_string(),
+                me: &me.to_string(),
+                group: &group.to_string(),
+            })
+            .into_owned()
         } else {
-            format!(
-                "{at} belongs to uid {}, not to uid {me} this runs as",
-                layer.owner
-            )
+            t(Msg::CapBelongsUidNotUidRuns {
+                at: &at.to_string(),
+                owner: &layer.owner.to_string(),
+                me: &me.to_string(),
+            })
+            .into_owned()
         });
     }
     if layer.mode & 0o200 != 0 {
         return None;
     }
     let bits = if layer.dir { "u+rwx" } else { "u+w" };
-    Some(format!(
-        "{at} is not writable (mode {:o}); to fix it: chmod {bits} {at}",
-        layer.mode & 0o7777
-    ))
+    Some(
+        t(Msg::CapNotWritableModeFixChmod {
+            at: &at.to_string(),
+            mode: &format!("{:o}", layer.mode & 0o7777),
+            bits: &bits.to_string(),
+        })
+        .into_owned(),
+    )
 }
 
 pub(super) fn io_at(path: &Path, source: io::Error) -> SessionStoreError {

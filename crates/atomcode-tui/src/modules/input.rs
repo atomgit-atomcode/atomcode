@@ -1229,7 +1229,7 @@ mod tests {
         );
         let top = &tip[0];
         let plain = top.plain();
-        assert!(plain.contains("Goal active"), "{plain:?}");
+        assert!(plain.contains("目标进行中"), "{plain:?}");
         assert!(!plain.contains("分析当前项目死代码"), "{plain:?}");
         assert!(!plain.contains("0/240"), "{plain:?}");
         assert!(
@@ -1239,7 +1239,7 @@ mod tests {
         let badge = top
             .spans
             .iter()
-            .find(|span| span.text.contains("Goal active"))
+            .find(|span| span.text.contains("目标进行中"))
             .expect("goal badge");
         assert_eq!(badge.style.fg, theme::fg(Role::Accent).fg, "{top:?}");
 
@@ -1273,12 +1273,12 @@ mod tests {
             &Viewport::new(Rect::sized(40, 1), &m),
         );
         let top = &rendered[0];
-        assert!(top.plain().contains("Goal paused"), "{top:?}");
-        assert!(!top.plain().contains("active"), "{top:?}");
+        assert!(top.plain().contains("目标已暂停"), "{top:?}");
+        assert!(!top.plain().contains("进行中"), "{top:?}");
         let badge = top
             .spans
             .iter()
-            .find(|span| span.text.contains("Goal paused"))
+            .find(|span| span.text.contains("目标已暂停"))
             .expect("paused badge");
         assert_eq!(badge.style.fg, theme::fg(Role::Warning).fg, "{top:?}");
     }

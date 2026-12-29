@@ -1,6 +1,7 @@
 //! Calendar previews use the execution host's local zone, matching OS adapters.
 //! They are estimates, not claims that an OS registration will actually fire.
 use anyhow::{bail, Result};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::{Schedule, ScheduleTask};
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
@@ -14,22 +15,22 @@ pub struct NextRun {
 
 pub fn validate(task: &ScheduleTask) -> Result<()> {
     if task.title.trim().is_empty() || task.title.chars().count() > 120 {
-        bail!("title must contain 1–120 characters");
+        bail!(t(Msg::ScheduleTitleContainCharacters));
     }
     if task.prompt.trim().is_empty() || task.prompt.len() > 65536 {
-        bail!("instruction must contain 1–65536 bytes");
+        bail!(t(Msg::ScheduleInstructionContainBytes));
     }
     if !std::path::Path::new(&task.cwd).is_absolute() {
-        bail!("working directory must be absolute");
+        bail!(t(Msg::ScheduleWorkingDirectoryAbsolute));
     }
     if !matches!(
         task.permission_mode.as_str(),
         "plan" | "accept_edits" | "auto"
     ) {
-        bail!("invalid permission mode");
+        bail!(t(Msg::ScheduleInvalidPermissionMode));
     }
     if !matches!(task.notify.as_str(), "off" | "important" | "all") {
-        bail!("invalid notification level");
+        bail!(t(Msg::ScheduleInvalidNotificationLevel));
     }
     if let Some(follow_up) = &task.follow_up {
         if !matches!(task.schedule, Schedule::Manual)
@@ -41,7 +42,7 @@ pub fn validate(task: &ScheduleTask) -> Result<()> {
                 .as_ref()
                 .is_some_and(|text| text.len() > 65536)
         {
-            bail!("invalid one-shot follow-up execution options");
+            bail!(t(Msg::ScheduleInvalidOneShotFollowUpExecution));
         }
     }
     match &task.schedule {
@@ -51,15 +52,13 @@ pub fn validate(task: &ScheduleTask) -> Result<()> {
         Schedule::Weekly { weekday, time } => {
             clock(time)?;
             if !(1..=7).contains(weekday) {
-                bail!("weekday must be 1–7");
+                bail!(t(Msg::ScheduleWeekday));
             }
         }
         Schedule::Interval { every_minutes } if *every_minutes == 0 => {
-            bail!("interval must be at least one minute")
+            bail!(t(Msg::ScheduleIntervalLeastOneMinute))
         }
-        Schedule::Cron { .. } => bail!(
-            "cron is not supported by the OS adapters; choose daily, weekly, hourly or an interval"
-        ),
+        Schedule::Cron { .. } => bail!(t(Msg::ScheduleCronSupportedOsAdaptersChooseDaily)),
         _ => {}
     }
     Ok(())
@@ -71,7 +70,7 @@ fn clock(time: &str) -> Result<(u32, u32)> {
     let h: u32 = h.parse()?;
     let m: u32 = m.parse()?;
     if h > 23 || m > 59 {
-        bail!("time must be between 00:00 and 23:59");
+        bail!(t(Msg::ScheduleTimeBetween));
     }
     Ok((h, m))
 }
@@ -94,7 +93,10 @@ pub fn next(task: &ScheduleTask, now: i64) -> Option<NextRun> {
     let at = next_in(task, current)?;
     Some(NextRun {
         at,
-        time_zone: format!("host local ({})", current.offset()),
+        time_zone: t(Msg::ScheduleHostLocal {
+            offset: &current.offset().to_string(),
+        })
+        .into_owned(),
         estimated: true,
     })
 }

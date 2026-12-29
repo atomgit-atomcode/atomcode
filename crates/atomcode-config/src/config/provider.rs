@@ -1,3 +1,4 @@
+use crate::i18n::{t, Msg};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,14 +287,20 @@ impl ModelProfileConfig {
     /// cannot be a budget and is therefore ignored. `id` is the selection id.
     pub fn effective_window_problem(&self, id: &str) -> Option<String> {
         match self.effective_window? {
-            0 => Some(format!(
-                "model `{id}` has effective_window = 0; it is ignored"
-            )),
-            budget if budget > self.context_window => Some(format!(
-                "model `{id}` has effective_window = {budget}, above its context_window = {}; \
-                 it is ignored",
-                self.context_window
-            )),
+            0 => Some(
+                t(Msg::ConfigModelEffectiveWindowIgnored {
+                    id: &id.to_string(),
+                })
+                .into_owned(),
+            ),
+            budget if budget > self.context_window => Some(
+                t(Msg::ConfigModelEffectiveWindowAboveContextWindow {
+                    id: &id.to_string(),
+                    budget: &budget.to_string(),
+                    context_window: &self.context_window.to_string(),
+                })
+                .into_owned(),
+            ),
             _ => None,
         }
     }

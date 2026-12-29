@@ -56,7 +56,9 @@ pub(crate) fn listing(tasks: &[ScheduleTask], now: i64) -> String {
         let next = schedule::next_run(&task.schedule, now)
             .map(when)
             .unwrap_or_else(|| "-".to_string());
-        let last = task.last_status.clone().unwrap_or_else(|| "-".to_string());
+        let last = atomcode_config::i18n::t(atomcode_config::i18n::Msg::ScheduleStatusWord {
+            code: task.last_status.as_deref().unwrap_or("-"),
+        });
         if !out.is_empty() {
             out.push('\n');
         }

@@ -733,10 +733,19 @@ impl LlmProvider for MeteredProvider {
 /// `spawn failed: connection refused` is a network error first — and the value
 /// set is what two years of stored rows are bucketed by. A tidier
 /// classification here would silently split every existing series.
+///
+/// Our own sentences reach this in the person's language, so each branch also
+/// knows the Chinese wording of the ones it has always caught.
 fn classify_mcp_error(error: &str) -> atomcode_telemetry::McpErrorKind {
     use atomcode_telemetry::McpErrorKind;
+    // i18n-exempt: read, not said — what our own Chinese errors contain
+    let [network, spawn, timeout, server] = ["网络", "无法启动", "超时", "服务器"];
     let e = error.to_lowercase();
-    if e.contains("connection refused") || e.contains("dns") || e.contains("network") {
+    if e.contains("connection refused")
+        || e.contains("dns")
+        || e.contains("network")
+        || e.contains(network)
+    {
         McpErrorKind::NetworkError
     } else if e.contains("401")
         || e.contains("403")
@@ -748,11 +757,16 @@ fn classify_mcp_error(error: &str) -> atomcode_telemetry::McpErrorKind {
         || e.contains("no such")
         || e.contains("path")
         || e.contains("spawn")
+        || e.contains(spawn)
     {
         McpErrorKind::ExecutionFailed
-    } else if e.contains("timeout") || e.contains("timed out") {
+    } else if e.contains("timeout") || e.contains("timed out") || e.contains(timeout) {
         McpErrorKind::Timeout
-    } else if e.contains("server") || e.contains("-326") || e.contains("mcp error") {
+    } else if e.contains("server")
+        || e.contains(server)
+        || e.contains("-326")
+        || e.contains("mcp error")
+    {
         McpErrorKind::ServerError
     } else {
         McpErrorKind::Other
@@ -870,6 +884,27 @@ fn transport_str(transport: atomcode_telemetry::McpTransport) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// The rows are counted by kind, so the language a person reads the error in
+    /// must not move it to another one.
+    #[test]
+    fn an_mcp_error_is_the_same_kind_in_both_languages() {
+        use atomcode_config::i18n::{t_with, Msg};
+        use atomcode_config::locale::Locale;
+        for msg in [
+            Msg::CapFailedSpawnMcpServer { command: "x" },
+            Msg::CapMcpServerInitializeTimedOut { name: "x" },
+            Msg::CapMcpServerExitedWhileStarting { status: "1" },
+            Msg::CapMcpFailedConnectServer { error: "x" },
+            Msg::CapMcpServerOauthTokenExpiredRun {
+                server: "x",
+                error: "x",
+            },
+        ] {
+            let kind = |locale| format!("{:?}", super::classify_mcp_error(&t_with(locale, msg)));
+            assert_eq!(kind(Locale::En), kind(Locale::ZhCn), "{msg:?}");
+        }
+    }
+
     #[test]
     fn phased_stream_deadlines_remain_stream_timeouts_in_telemetry() {
         for reason in [

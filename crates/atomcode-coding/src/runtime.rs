@@ -11,6 +11,7 @@ mod goal_recovery_tests;
 mod loop_quota_tests;
 
 mod live_view;
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 pub use live_view::RuntimeLiveView;
 mod queue;
 pub use queue::{QueuedAction, QueuedPreview};
@@ -517,7 +518,7 @@ impl CodeUnavailable {
             Self::NotEnabled => {
                 atomcode_capabilities::session::CodeRewindUnavailable::NotEnabled.to_string()
             }
-            Self::NoSession => "rewind requires a persistent session".to_string(),
+            Self::NoSession => pt(PMsg::RunRewindRequiresPersistentSession).into_owned(),
             Self::SetupFailed(why) => {
                 atomcode_capabilities::session::CodeRewindUnavailable::SetupFailed(why.clone())
                     .to_string()
@@ -1111,23 +1112,23 @@ pub trait RuntimeCommands: Send + Sync {
         self.quality(args).await
     }
     async fn quality(&self, _args: String) -> Result<String, String> {
-        Err("Quality is unavailable in this host.".into())
+        Err(pt(PMsg::RunQualityUnavailableHost).into())
     }
     /// Work towards `condition` on its own until it holds.
     async fn start_goal(&self, condition: String) -> Result<(), String>;
     /// Stop the goal that is running.
     async fn stop_goal(&self) -> Result<(), String>;
     async fn recheck_goal(&self) -> Result<(), String> {
-        Err("goal recheck is unavailable".into())
+        Err(pt(PMsg::RunGoalRecheckUnavailable).into())
     }
     async fn goal_report(&self) -> Result<String, String> {
-        Err("goal report is unavailable".into())
+        Err(pt(PMsg::RunGoalReportUnavailable).into())
     }
     async fn goal_questions(&self) -> Result<Vec<RuntimeRequest>, String> {
-        Err("goal questions are unavailable".into())
+        Err(pt(PMsg::RunGoalQuestionsUnavailable).into())
     }
     async fn answer_goal_question(&self, _id: RequestId, _text: String) -> Result<(), String> {
-        Err("goal questions are unavailable".into())
+        Err(pt(PMsg::RunGoalQuestionsUnavailable).into())
     }
     /// Leave the goal where it is; it can be taken up again.
     async fn pause_goal(&self) -> Result<(), String>;
@@ -1238,29 +1239,65 @@ impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GoalUnavailable(message) | Self::CommandRefused(message) => f.write_str(message),
-            Self::Busy => f.write_str("coding runtime is busy"),
+            Self::Busy => f.write_str(&pt(PMsg::RunCodingRuntimeBusy)),
             Self::BackgroundJobsRunning { jobs } => f.write_str(&jobs_in_the_way(jobs)),
-            Self::CancellationPending => f.write_str("the previous turn is still stopping"),
-            Self::Cancelled => f.write_str("coding runtime operation was cancelled"),
+            Self::CancellationPending => f.write_str(&pt(PMsg::RunPreviousTurnStillStopping)),
+            Self::Cancelled => f.write_str(&pt(PMsg::RunCodingRuntimeOperationCancelled)),
             Self::SessionInUse { id } => {
-                write!(f, "session {id:?} is already in use by another runtime")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunSessionAlreadyUseAnotherRuntime {
+                        id: &format!("{:?}", id)
+                    })
+                )
             }
-            Self::StaleRequest { id } => write!(f, "runtime request {id} is stale"),
+            Self::StaleRequest { id } => write!(
+                f,
+                "{}",
+                pt(PMsg::RunRuntimeRequestStale {
+                    id: &id.to_string()
+                })
+            ),
             Self::NoPendingPolicyIntervention => {
-                f.write_str("no security policy intervention is pending")
+                f.write_str(&pt(PMsg::RunNoSecurityPolicyInterventionPending))
             }
             Self::InvalidPolicyRecoveryAction => {
-                f.write_str("security policy recovery action is not available")
+                f.write_str(&pt(PMsg::RunSecurityPolicyRecoveryActionNotAvailable))
             }
-            Self::DeliveryFailed => f.write_str("kernel command delivery failed"),
-            Self::Unavailable => f.write_str("coding runtime is unavailable"),
-            Self::ProviderUnavailable(reason) => write!(f, "provider unavailable: {reason}"),
+            Self::DeliveryFailed => f.write_str(&pt(PMsg::RunKernelCommandDeliveryFailed)),
+            Self::Unavailable => f.write_str(&pt(PMsg::RunCodingRuntimeUnavailable)),
+            Self::ProviderUnavailable(reason) => write!(
+                f,
+                "{}",
+                pt(PMsg::RunProviderUnavailable {
+                    reason: &reason.to_string()
+                })
+            ),
             Self::SessionReferenceUnavailable(message) => {
-                write!(f, "session reference unavailable: {message}")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunSessionReferenceUnavailable {
+                        message: &message.to_string()
+                    })
+                )
             }
-            Self::SnapshotUnavailable(message) => write!(f, "snapshot unavailable: {message}"),
+            Self::SnapshotUnavailable(message) => write!(
+                f,
+                "{}",
+                pt(PMsg::WebSnapshotUnavailable {
+                    message: &message.to_string()
+                })
+            ),
             Self::ReconfigureFailed(message) => {
-                write!(f, "runtime reconfiguration failed: {message}")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunRuntimeReconfigurationFailed {
+                        message: &message.to_string()
+                    })
+                )
             }
             Self::InvalidWorkingDirectory(message) => f.write_str(message),
             Self::UndoOutOfRange {
@@ -1268,19 +1305,39 @@ impl fmt::Display for RuntimeError {
                 available,
             } => write!(
                 f,
-                "cannot undo prompt {requested}; only {available} user prompts are available"
+                "{}",
+                pt(PMsg::RunCannotUndoPromptUserPromptsAvailable {
+                    requested: &requested.to_string(),
+                    available: &available.to_string()
+                })
             ),
             Self::RewindPointUnavailable { turn_id } => {
-                write!(f, "rewind point for turn {turn_id} is unavailable")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunRewindPointTurnUnavailable {
+                        turn_id: &turn_id.to_string()
+                    })
+                )
             }
             Self::CodeRewindUnavailable(reason) => {
-                write!(f, "code rewind is unavailable: {reason}")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunCodeRewindUnavailable {
+                        reason: &reason.to_string()
+                    })
+                )
             }
-            Self::RewindConfirmationExpired => f.write_str("rewind confirmation expired; request a new preview"),
+            Self::RewindConfirmationExpired => {
+                f.write_str(&pt(PMsg::RunRewindConfirmationExpiredRequestNewPreview))
+            }
             Self::RewindTakesOtherEdits { files, .. } => write!(
                 f,
-                "these files may hold changes not made in a turn, and going back undoes those too: {}",
-                files.join(", ")
+                "{}",
+                pt(PMsg::RunTheseFilesHoldChangesMadeTurn {
+                    files: &files.join(", ").to_string()
+                })
             ),
         }
     }
@@ -1307,14 +1364,14 @@ pub enum ProviderUnavailableReason {
 impl fmt::Display for ProviderUnavailableReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotConfigured => f.write_str("no provider configured — run /login or /provider"),
-            Self::SignedOut => f.write_str("signed out — run /login or /provider"),
+            Self::NotConfigured => f.write_str(&pt(PMsg::RunNoProviderConfiguredRunLoginProvider)),
+            Self::SignedOut => f.write_str(&pt(PMsg::RunSignedOutRunLoginProvider)),
             Self::AuthenticationRequired => {
-                f.write_str("provider authentication required — run /login")
+                f.write_str(&pt(PMsg::RunProviderAuthenticationRequiredRunLogin))
             }
-            Self::UnsupportedBuild => f.write_str(
-                "this build cannot access the AtomGit gateway — use an official build or switch provider",
-            ),
+            Self::UnsupportedBuild => {
+                f.write_str(&pt(PMsg::RunBuildAccessAtomgitGatewayUseOfficial))
+            }
         }
     }
 }
@@ -1921,11 +1978,17 @@ fn prepare_mcp_reconnect(
         .into_iter()
         .rev()
         .find(|config| config.name == server)
-        .ok_or_else(|| format!("MCP server '{server}' is not configured"))?;
+        .ok_or_else(|| {
+            pt(PMsg::RunMcpServerNotConfigured {
+                server: &server.to_string(),
+            })
+            .into_owned()
+        })?;
     if config.disabled {
-        return Err(format!(
-            "MCP server '{server}' is disabled; enable it first"
-        ));
+        return Err(pt(PMsg::RunMcpServerDisabledEnableFirst {
+            server: &server.to_string(),
+        })
+        .into_owned());
     }
     if config.source == McpConfigSource::Project
         && !atomcode_capabilities::mcp::trust::is_project_trusted(
@@ -1964,7 +2027,12 @@ fn mcp_action_config(
         .map_err(|e| format!("{e:#}"))?
         .into_iter()
         .find(|config| config.name == server)
-        .ok_or_else(|| format!("MCP server '{server}' is not configured"))
+        .ok_or_else(|| {
+            pt(PMsg::RunMcpServerNotConfigured {
+                server: &server.to_string(),
+            })
+            .into_owned()
+        })
 }
 
 async fn retained_mcp_connection(
@@ -2259,12 +2327,36 @@ pub enum RuntimeStartError {
 impl fmt::Display for RuntimeStartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Prepare(error) => write!(f, "coding runtime prepare failed: {error}"),
+            Self::Prepare(error) => write!(
+                f,
+                "{}",
+                pt(PMsg::RunCodingRuntimePrepareFailed {
+                    error: &error.to_string()
+                })
+            ),
             Self::SessionInUse { id } => {
-                write!(f, "session {id:?} is already in use by another runtime")
+                write!(
+                    f,
+                    "{}",
+                    pt(PMsg::RunSessionAlreadyUseAnotherRuntime {
+                        id: &format!("{:?}", id)
+                    })
+                )
             }
-            Self::Provider(error) => write!(f, "coding runtime provider failed: {error}"),
-            Self::Assemble(error) => write!(f, "coding runtime assemble failed: {error}"),
+            Self::Provider(error) => write!(
+                f,
+                "{}",
+                pt(PMsg::RunCodingRuntimeProviderFailed {
+                    error: &error.to_string()
+                })
+            ),
+            Self::Assemble(error) => write!(
+                f,
+                "{}",
+                pt(PMsg::RunCodingRuntimeAssembleFailed {
+                    error: &error.to_string()
+                })
+            ),
         }
     }
 }
@@ -3521,10 +3613,12 @@ impl CodingRuntimeHandle {
         }
         match self.reload_capabilities().await {
             Ok(changed) => Ok(Some(changed)),
-            Err(RuntimeError::Busy) => Err(RuntimeError::ReconfigureFailed(format!(
-                "the change to MCP server '{server}' is saved, but a turn started before it \
-                 could be applied; run /mcp reload when the turn ends"
-            ))),
+            Err(RuntimeError::Busy) => Err(RuntimeError::ReconfigureFailed(
+                pt(PMsg::RunChangeMcpServerSavedTurnStarted {
+                    server: &server.to_string(),
+                })
+                .into_owned(),
+            )),
             Err(error) => Err(error),
         }
     }
@@ -3698,7 +3792,7 @@ impl CodingRuntimeHandle {
                 c.describe().name == name && c.external_instance().as_deref() == Some(instance)
             })
             .ok_or_else(|| {
-                RuntimeError::CommandRefused("Plugin command changed or is unavailable".into())
+                RuntimeError::CommandRefused(pt(PMsg::RunPluginCommandChangedUnavailable).into())
             })?;
         Ok((agent, command))
     }
@@ -4118,7 +4212,7 @@ impl CodingRuntimeHandle {
     ) -> Result<String, RuntimeError> {
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(RuntimeError::CommandRefused(
-                "patch exceeds 8 MiB import limit".into(),
+                pt(PMsg::RunPatchExceedsMibImportLimit).into(),
             ));
         }
         let state = self.state.load(Ordering::Acquire);
@@ -4276,9 +4370,13 @@ impl CodingRuntimeHandle {
                     .await
                 {
                     Ok(()) => Err(error),
-                    Err(compensation) => Err(RuntimeError::ReconfigureFailed(format!(
-                        "{error}; rewind compensation failed: {compensation}"
-                    ))),
+                    Err(compensation) => Err(RuntimeError::ReconfigureFailed(
+                        pt(PMsg::RunRewindCompensationFailed {
+                            error: &error.to_string(),
+                            compensation: &compensation.to_string(),
+                        })
+                        .into_owned(),
+                    )),
                 }
             }
         }
@@ -6580,7 +6678,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(mut state) = loop_state.take() {
                             state.cancel.cancel();
                             state.active = false;
-                            state.last_reason = Some("runtime shutdown".into());
+                            state.last_reason = Some(pt(PMsg::RunRuntimeShutdown).into());
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
@@ -6652,7 +6750,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     if let Some(wakeup) = wakeup {
                         if loop_state.as_ref().is_some_and(|state| state.active) {
                             if let Some(state) = loop_state.as_mut() {
-                                state.last_reason = Some(format!("scheduled in {}s: {}", wakeup.delay_seconds, wakeup.reason));
+                                state.last_reason = Some(pt(PMsg::RunScheduledS { delay_seconds: &wakeup.delay_seconds.to_string(), reason: &wakeup.reason.to_string() }).into_owned());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
                             pending_wakeup = Some(wakeup);
@@ -6723,7 +6821,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // after the existing bounded number of stagnant rounds.
                             if let Some(until) = background_jobs.goal_waits_until() {
                                 if let Some(state) = goal.as_mut() {
-                                    state.last_reason = Some("waiting for explicitly requested background completion".into());
+                                    state.last_reason = Some(pt(PMsg::RunWaitingExplicitlyRequestedBackgroundCompletion).into());
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                     if let Some(until) = until {
                                         let again = EvalOutcome { result: GoalResult::NotMet(verdict), usage: None, requests: 0, ..outcome };
@@ -6739,7 +6837,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // without one is noticed here.
                             if let Some(agents) = resources.as_ref().and_then(members_at_work) {
                                 if let Some(state) = goal.as_mut() {
-                                    state.last_reason = Some("waiting for the team members still working".into());
+                                    state.last_reason = Some(pt(PMsg::RunWaitingTeamMembersStillWorking).into());
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                     let again = EvalOutcome { result: GoalResult::NotMet(verdict), usage: None, requests: 0, ..outcome };
                                     look_again(state, &goal_eval_tx, again, async move {
@@ -6769,14 +6867,11 @@ fn spawn_runtime_owner_with_optional_agent(
                                 if state.note_not_met(made_progress) {
                                     // Terminal stall — finish WITHOUT bumping `round` (mirrors the
                                     // Inconclusive/Error arms; the stalled round isn't a new run).
-                                    let note = format!(
-                                        "stopped: no new tool evidence for {} consecutive rounds and the goal is still unmet. Check the blocker and provide a concrete next step.",
-                                        state.no_progress
-                                    );
+                                    let note = pt(PMsg::RunStoppedNewToolEvidenceConsecutiveRounds { no_progress: &state.no_progress.to_string() }).into_owned();
                                     state.finish(GoalTerminal::Stopped, note.clone());
                                     finish_reason = Some(StopReason::Stopped);
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!("goal {note}")));
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(pt(PMsg::RunGoal { note: &note.to_string() }).into_owned()));
                                 } else {
                                     // A new round begins — count it, then re-inject continuation.
                                     state.round = state.round.saturating_add(1);
@@ -6788,7 +6883,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         GoalResult::Inconclusive(detail) if outcome.evidence_exhausted => {
                             if let Some(state) = goal.as_mut() {
-                                state.pause_for_recovery(format!("bounded logged evidence remains insufficient; goal retained: {detail}"));
+                                state.pause_for_recovery(pt(PMsg::RunBoundedLoggedEvidenceRemainsInsufficientGoal { detail: &detail.to_string() }).into_owned());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             finish_reason = Some(StopReason::Stopped);
@@ -6806,7 +6901,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     tracing::info!(generation, goal_id=state.id, delay_secs=delay.as_secs(), "goal evaluator recovery scheduled");
                                     continue;
                                 }
-                                state.pause_for_recovery(format!("evaluation recovery budget exhausted; goal retained: {detail}"));
+                                state.pause_for_recovery(pt(PMsg::RunEvaluationRecoveryBudgetExhaustedGoalRetained { detail: &detail.to_string() }).into_owned());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             finish_reason = Some(StopReason::Stopped);
@@ -6816,11 +6911,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             // it: a key, a balance, the model's name. Kept, like a goal
                             // whose own round fails that way, for when that is put right.
                             if let Some(state) = goal.as_mut() {
-                                state.pause_for_recovery(format!("evaluator failed; goal retained: {error}"));
+                                state.pause_for_recovery(pt(PMsg::RunEvaluatorFailedGoalRetained { error: &error.to_string() }).into_owned());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             finish_reason = Some(StopReason::ProviderError);
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!("goal evaluator failed: {error}")));
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(pt(PMsg::RunGoalEvaluatorFailed { error: &error.to_string() }).into_owned()));
                         }
                     }
                     if let Some(reason) = finish_reason {
@@ -6851,12 +6946,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.cancel.cancel();
                                 state.finish(
                                     GoalTerminal::Failed,
-                                    "continuation dispatch failed",
+                                    pt(PMsg::RunContinuationDispatchFailed),
                                 );
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                "goal stopped: continuation dispatch failed".into(),
+                                pt(PMsg::RunGoalStoppedContinuationDispatchFailed).into(),
                             ));
                             if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
                                 active_turn = None;
@@ -6885,16 +6980,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         let bound = state.quota_account.clone();
                         let (changed, windows) = match quota {
                             QuotaCheck::Windows { account, windows } => (bound.as_ref() != Some(&account) || source.as_ref().and_then(|source| source.account_id()).as_ref() != Some(&account), windows),
-                            QuotaCheck::AccountChanged => (true, Err("account changed".into())),
+                            QuotaCheck::AccountChanged => (true, Err(pt(PMsg::RunAccountChanged).into())),
                         };
                         let allowed = agent_available && !controls.stop_now().is_cancelled() && persistence_failure.is_none() && pending_policy_intervention.is_none() && pending_requests.is_empty() && state.quota_window_open()
                             && (state.max_rounds == 0 || state.round <= state.max_rounds);
-                        let mut note = "loop quota recovery blocked or budget exhausted";
+                        let mut note = pt(PMsg::RunLoopQuotaRecoveryBlockedBudgetExhausted);
                         if allowed && !changed {
                             let available = windows.as_ref().is_ok_and(|windows| !windows.is_empty() && windows.iter().all(|window| !window.quota_exhausted));
                             if available {
                                 state.invalidate_quota();
-                                state.last_reason = Some("quota restored; continuing the interrupted iteration".into());
+                                state.last_reason = Some(pt(PMsg::RunQuotaRestoredContinuingInterruptedIteration).into());
                                 if send_agent_command(&agent, AgentCommand::SendSyntheticMessage { text: "[Loop quota recovery] Continue the interrupted iteration from the progress already retained in this conversation. Do not restart completed steps. This is the same iteration; the loop's normal cadence applies after it finishes.".into() }) {
                                     held_turn = None;
                                     terminal_reason = None;
@@ -6903,7 +6998,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     continue;
                                 }
                                 agent_available = false;
-                                note = "loop quota continuation dispatch failed";
+                                note = pt(PMsg::RunLoopQuotaContinuationDispatchFailed);
                             } else {
                                 let reset = windows.as_ref().ok().and_then(|windows| windows.iter().filter(|window| window.quota_exhausted).map(|window| window.seconds_until_reset.max(0) as u64).max());
                                 if let Some((source, account)) = source.zip(bound) {
@@ -6913,12 +7008,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                         continue;
                                     }
                                 }
-                                note = "loop quota unavailable or unknown; recovery budget exhausted";
+                                note = pt(PMsg::RunLoopQuotaUnavailableUnknownRecoveryBudget);
                             }
-                        } else if changed { note = "loop quota account changed or signed out"; }
+                        } else if changed { note = pt(PMsg::RunLoopQuotaAccountChangedSignedOut); }
                         state.active = false;
                         state.cancel.cancel();
-                        state.last_reason = Some(note.into());
+                        state.last_reason = Some(note.clone().into());
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(note.into()));
                         loop_state = None;
@@ -6935,7 +7030,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     let Some(state) = goal.as_mut().filter(|state| state.active && state.id == controller_id && state.async_epoch == epoch && state.recovery.is_some()) else { continue };
                     if !same_agent(retry_generation, generation, &model_generations) || held_turn.is_none() { continue; }
                     if !agent_available || persistence_failure.is_some() || pending_policy_intervention.is_some() {
-                        state.pause_for_recovery("automatic recovery blocked; resolve the runtime or pending policy first");
+                        state.pause_for_recovery(pt(PMsg::RunAutomaticRecoveryBlockedResolveRuntimePending));
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                         if let Some((turn_id, reason, snapshot, stats)) = held_turn.take() {
                             active_turn = None;
@@ -6950,7 +7045,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(why) = state.cap_reached() {
                             state.pause_at_cap(goal_cap_stop_note(why, state.max_rounds));
                         } else {
-                            state.pause_for_recovery("recovery time budget exhausted; goal retained");
+                            state.pause_for_recovery(pt(PMsg::RunRecoveryTimeBudgetExhaustedGoalRetained));
                         }
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                         if let Some((turn_id, reason, snapshot, stats)) = held_turn.take() {
@@ -6969,21 +7064,21 @@ fn spawn_runtime_owner_with_optional_agent(
                                 bound_account.as_deref() != Some(account.as_str()) || source.as_ref().and_then(|source| source.account_id()).as_deref() != Some(account.as_str()),
                                 windows,
                             ),
-                            QuotaCheck::AccountChanged => (true, Err("quota account changed".into())),
+                            QuotaCheck::AccountChanged => (true, Err(pt(PMsg::RunQuotaAccountChanged).into())),
                         };
                         let available = !account_changed && source.is_some() && quota.as_ref().is_ok_and(|windows| !windows.is_empty() && windows.iter().all(|window| !window.quota_exhausted));
                         if !available {
                             let reset = quota.as_ref().ok().and_then(|windows| windows.iter().filter(|window| window.quota_exhausted).map(|window| window.seconds_until_reset.max(0) as u64).max());
                             if let Some((source, account, delay)) = source.filter(|_| !account_changed).zip(bound_account).and_then(|(source, account)| state.schedule_recovery(GoalRecoveryKind::Provider, reset).map(|delay| (source, account, delay))) {
-                                state.last_reason = Some("waiting for quota recovery; allowance will be checked before continuing".into());
+                                state.last_reason = Some(pt(PMsg::RunWaitingQuotaRecoveryAllowanceCheckedBefore).into());
                                 arm_goal_quota_retry(&controller_retry_tx, generation, state, delay, source, account);
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                 continue;
                             }
                             state.pause_for_recovery(if account_changed {
-                                "quota account changed or signed out; automatic recovery paused; goal retained"
+                                pt(PMsg::RunQuotaAccountChangedSignedOutAutomatic)
                             } else {
-                                "quota still unavailable or unknown; recovery budget exhausted; goal retained"
+                                pt(PMsg::RunQuotaStillUnavailableUnknownRecoveryBudget)
                             });
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             if let Some((turn_id, reason, snapshot, stats)) = held_turn.take() {
@@ -6996,7 +7091,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                     }
                     state.begin_retry_attempt();
-                    state.last_reason = Some("automatic goal recovery in progress".into());
+                    state.last_reason = Some(pt(PMsg::RunAutomaticGoalRecoveryProgress).into());
                     let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                     if kind == GoalRecoveryKind::Evaluator {
                         let snapshot = &held_turn.as_ref().expect("held turn present").2;
@@ -7010,7 +7105,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             turn_stats = RuntimeTurnStats::default();
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                         } else {
-                            state.finish(GoalTerminal::Failed, "continuation dispatch failed");
+                            state.finish(GoalTerminal::Failed, pt(PMsg::RunContinuationDispatchFailed));
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
                                 active_turn = None;
@@ -7037,7 +7132,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     if at_limit {
                         if let Some(mut state) = loop_state.take() {
                             state.active = false;
-                            state.last_reason = Some("round limit".into());
+                            state.last_reason = Some(pt(PMsg::RunRoundLimit).into());
                             state.cancel.cancel();
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                         }
@@ -7094,14 +7189,14 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(mut state) = loop_state.take() {
                                 state.cancel.cancel();
                                 state.active = false;
-                                state.last_reason = Some("continuation dispatch failed".into());
+                                state.last_reason = Some(pt(PMsg::RunContinuationDispatchFailed).into());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.loop_active.store(false, Ordering::Release);
                             }
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                "loop stopped: continuation dispatch failed".into(),
+                                pt(PMsg::RunLoopStoppedContinuationDispatchFailed).into(),
                             ));
                             if let Some((turn_id, _held_reason, snapshot, stats)) = held_turn.take() {
                                 active_turn = None;
@@ -7137,7 +7232,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             Ok(Err(error)) => Err(RuntimeError::ReconfigureFailed(error)),
                             Err(error) => {
                                 crate::host_rows::cancel_mcp_reconnect(&pending.publication, &pending.server).await;
-                                Err(RuntimeError::ReconfigureFailed(format!("MCP reconnect task failed: {error}")))
+                                Err(RuntimeError::ReconfigureFailed(pt(PMsg::RunMcpReconnectTaskFailed { error: &error.to_string() }).into_owned()))
                             }
                         }
                     };
@@ -7440,11 +7535,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         } else if let Some((session, name)) = invocation {
                             let prepared = resources.as_ref().and_then(|r| r.harness_app.as_ref())
-                                .ok_or_else(|| "catalog unavailable".to_string())
+                                .ok_or_else(|| pt(PMsg::RunCatalogUnavailable).into_owned())
                                 .and_then(|app| atomcode_harness::plugins::handle::catalog_command(&app.context(), &session, &name)
                                     .map_err(|e| format!("{e:?}")))
                                 .and_then(|(target, command)| command.prepare_input(&target, &input.text)
-                                    .and_then(|prepared| prepared.ok_or_else(|| "This command does not accept images".into()))
+                                    .and_then(|prepared| prepared.ok_or_else(|| pt(PMsg::RunCommandNotAcceptImages).into()))
                                     .map(|prepared| (target, prepared)));
                             match prepared {
                                 Ok((target, prepared)) => {
@@ -7482,7 +7577,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             match result {
                                                 Ok(Ok(Ok(context))) => Ok(context),
                                                 Ok(Ok(Err(reason))) => Err(RuntimeError::SessionReferenceUnavailable(reason)),
-                                                _ => Err(RuntimeError::SessionReferenceUnavailable("reading source timed out or failed".into())),
+                                                _ => Err(RuntimeError::SessionReferenceUnavailable(pt(PMsg::RunReadingSourceTimedOutFailed).into())),
                                             }
                                         }
                                     };
@@ -7531,7 +7626,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 Some(GoalPhase::Paused | GoalPhase::PausedAtCap)
                             );
                         if reengage && resources.as_ref().is_some_and(|runtime| runtime.parts.quality.enabled()) {
-                            let _ = done.send(Err(RuntimeError::CommandRefused("Stop the paused goal before using quality for ordinary tasks.".into()))); continue;
+                            let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunStopPausedGoalBeforeUsingQuality).into()))); continue;
                         }
                         if reengage {
                             if let Some(state) = goal.as_mut() {
@@ -7605,7 +7700,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         // registered while a turn is held, because no `Steered` is coming).
                         if from.is_none() && loop_state.as_ref().is_some_and(|state| state.quota_recovery.is_some()) {
                             cancel_controllers_and_finish_held(&mut goal, &mut loop_state, &mut pending_wakeup, &mut held_turn, &mut active_turn, &mut terminal_reason,
-                                resources.as_ref().map(|runtime| runtime.loop_active.as_ref()), controls.state.as_ref(), generation, RuntimePhase::Ready, &runtime_event_tx, ControllersEnd::Replaced, "quota wait superseded by user input");
+                                resources.as_ref().map(|runtime| runtime.loop_active.as_ref()), controls.state.as_ref(), generation, RuntimePhase::Ready, &runtime_event_tx, ControllersEnd::Replaced, &pt(PMsg::RunQuotaWaitSupersededUserInput));
                         }
                         if from.is_none() {
                             if let Some(state) = goal.as_mut().filter(|state| state.active) {
@@ -7732,7 +7827,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     // ends the turn this arm opened.
                                     let _ = runtime_event_tx.send(
                                         CodingRuntimeEvent::VisionPreprocessFailed {
-                                            reason: "stopped before the picture was read".into(),
+                                            reason: pt(PMsg::RunStoppedBeforePictureRead).into(),
                                         },
                                     );
                                     // 提交到此为止、什么都没进 agent。这件事只说一趟:
@@ -8123,9 +8218,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // stops the runtime, as it does in `ApplyUndo`.
                             Err(error) => {
                                 if let Some(health) = native_session_health_error(runtime).await {
-                                    let message = format!(
-                                        "the session log could not be read for an undo; runtime stopped: {error}; canonical native session health check failed: {health}"
-                                    );
+                                    let message = pt(PMsg::RunSessionLogReadUndoRuntimeStopped { error: &error.to_string(), health: &health.to_string() }).into_owned();
                                     persistence_failure = Some(message.clone());
                                     let _ = send_agent_command(&agent, AgentCommand::Shutdown);
                                     agent = None;
@@ -8180,14 +8273,14 @@ fn spawn_runtime_owner_with_optional_agent(
                         let Some(source) = source else { let _ = done.send(Ok(false)); continue; };
                         if let Some(state) = goal.as_mut().filter(|state| state.active && state.recovery.as_ref().is_some_and(|r| r.waiting_for_quota) && held_turn.is_some()) {
                             if let Some(account) = state.expedite_quota_check() {
-                                state.last_reason = Some("checking refreshed quota before continuing".into());
+                                state.last_reason = Some(pt(PMsg::RunCheckingRefreshedQuotaBeforeContinuing).into());
                                 arm_goal_quota_retry(&controller_retry_tx, generation, state, std::time::Duration::ZERO, source, account);
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             let _ = done.send(Ok(true));
                         } else if let Some(state) = loop_state.as_mut().filter(|state| state.active && state.quota_recovery.is_some() && held_turn.is_some()) {
                             if state.expedite_quota_check() {
-                                state.last_reason = Some("checking refreshed quota before continuing".into());
+                                state.last_reason = Some(pt(PMsg::RunCheckingRefreshedQuotaBeforeContinuing).into());
                                 arm_loop_quota_retry(&controller_retry_tx, generation, state, std::time::Duration::ZERO, source);
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
@@ -8274,7 +8367,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             if requested != generation { return Err(RuntimeError::Busy); }
                             let runtime = resources.as_ref().ok_or(RuntimeError::Unavailable)?;
                             if session.as_deref().is_some_and(|session| runtime.parts.session.as_ref().map(|b| b.id.as_str()) != Some(session)) {
-                                return Err(RuntimeError::CommandRefused("follow-up belongs to a different session".into()));
+                                return Err(RuntimeError::CommandRefused(pt(PMsg::RunFollowUpBelongsDifferentSession).into()));
                             }
                             let arg = args.trim_start();
                             if arg.trim() == "history" || arg.starts_with("history ") {
@@ -8287,15 +8380,15 @@ fn spawn_runtime_owner_with_optional_agent(
                                 _ => {
                                     let new_session = arg.strip_prefix("new ").map(|json| crate::follow_up::NewSession::parse(json, &runtime.config)).transpose().map_err(RuntimeError::CommandRefused)?;
                                     if new_session.is_some() && (runtime.parts.session.is_none() || runtime.config.follow_up_service.is_none()) {
-                                        return Err(RuntimeError::CommandRefused("new-session follow-up requires a persistent source session and host dispatcher".into()));
+                                        return Err(RuntimeError::CommandRefused(pt(PMsg::RunNewSessionFollowUpRequiresPersistent).into()));
                                     }
-                                    let prompt = if let Some(options) = &new_session { options.prompt.as_str() } else { arg.split_once(char::is_whitespace).filter(|(action,_)| *action == "set").map(|(_,prompt)|prompt).ok_or_else(|| RuntimeError::CommandRefused("usage: /followup set <prompt> | new <JSON> | show | clear | history [id]".into()))? };
+                                    let prompt = if let Some(options) = &new_session { options.prompt.as_str() } else { arg.split_once(char::is_whitespace).filter(|(action,_)| *action == "set").map(|(_,prompt)|prompt).ok_or_else(|| RuntimeError::CommandRefused(pt(PMsg::RunUsageFollowupSetPromptNewJson).into()))? };
                                     if prompt.trim().is_empty() || prompt.len() > 16 * 1024 {
-                                        return Err(RuntimeError::CommandRefused("follow-up prompt must contain 1..16384 UTF-8 bytes".into()));
+                                        return Err(RuntimeError::CommandRefused(pt(PMsg::RunFollowUpPromptContainUtfBytes).into()));
                                     }
                                     if !agent_available || compaction_suspended || cancel_pending || controls.stop_now().is_cancelled()
                                         || goal.is_some() || loop_state.is_some() || pending_policy_intervention.is_some() || persistence_failure.is_some() {
-                                        return Err(RuntimeError::CommandRefused("follow-up requires an available ordinary task; clear goal/loop first".into()));
+                                        return Err(RuntimeError::CommandRefused(pt(PMsg::RunFollowUpRequiresAvailableOrdinaryTask).into()));
                                     }
                                     follow_up = Some(PendingFollowUp { generation, session: runtime.parts.session.as_ref().map(|binding|binding.id.clone()), turn: active_turn, prompt: prompt.into(), new_session });
                                 }
@@ -8368,7 +8461,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let app = runtime.harness_app.as_ref().ok_or(RuntimeError::Unavailable)?;
                             let context = app.context();
                             let agents = context.service::<atomcode_harness::seams::AgentsSvc>().ok_or(RuntimeError::Unavailable)?;
-                            if !agents.list().iter().any(|agent| agent.parent().is_none() && agent.session_id() == session) { return Err(RuntimeError::CommandRefused("patch belongs to a different session".into())); }
+                            if !agents.list().iter().any(|agent| agent.parent().is_none() && agent.session_id() == session) { return Err(RuntimeError::CommandRefused(pt(PMsg::RunPatchBelongsDifferentSession).into())); }
                             let world = context.service::<atomcode_harness::seams::FsSvc>().ok_or(RuntimeError::Unavailable)?;
                             let store = context.service::<atomcode_harness::seams::OutputArtifactsSvc>().ok_or(RuntimeError::Unavailable)?;
                             let store = Arc::new(store.scoped_inputs(&session));
@@ -8387,7 +8480,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 result = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task) => match result {
                                     Ok(Ok(result)) => result.map_err(RuntimeError::CommandRefused),
                                     Ok(Err(error)) => Err(RuntimeError::CommandRefused(error.to_string())),
-                                    Err(_) => { operation_cancel.cancel(); task.abort(); Err(RuntimeError::CommandRefused("patch import timed out; no workspace files were written".into())) },
+                                    Err(_) => { operation_cancel.cancel(); task.abort(); Err(RuntimeError::CommandRefused(pt(PMsg::RunPatchImportTimedOutWorkspaceFiles).into())) },
                                 },
                             }
                         }.await;
@@ -8473,7 +8566,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         };
                         let Some(hook) = runtime.parts.snapshot_hook() else {
                             let _ = done.send(Err(RuntimeError::CodeRewindUnavailable(
-                                "rewind requires a persistent session".into(),
+                                pt(PMsg::RunRewindRequiresPersistentSession).into(),
                             )));
                             continue;
                         };
@@ -8531,9 +8624,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     error if restore_code => {
                                         RuntimeError::CodeRewindUnavailable(error.to_string())
                                     }
-                                    error => RuntimeError::ReconfigureFailed(format!(
-                                        "rewind checkpoint update failed: {error}"
-                                    )),
+                                    error => RuntimeError::ReconfigureFailed(pt(PMsg::RunRewindCheckpointUpdateFailed { error: &error.to_string() }).into_owned()),
                                 };
                                 let _ = done.send(Err(error));
                                 continue;
@@ -8550,7 +8641,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 let _ = send_agent_command(&agent, AgentCommand::Shutdown);
                                 agent = None;
                                 let _ = done.send(Err(RuntimeError::CodeRewindUnavailable(
-                                    format!("rewind checkpoint task failed: {error}"),
+                                    pt(PMsg::RunRewindCheckpointTaskFailed { error: &error.to_string() }).into_owned(),
                                 )));
                                 continue;
                             }
@@ -8588,7 +8679,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = send_agent_command(&agent, AgentCommand::Shutdown);
                             agent = None;
                             let _ = done.send(Err(RuntimeError::CodeRewindUnavailable(
-                                "rewind finalization lost its session checkpoint".into(),
+                                pt(PMsg::RunRewindFinalizationLostSessionCheckpoint).into(),
                             )));
                             continue;
                         };
@@ -8606,22 +8697,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         .await;
                         let failure = match result {
                             Ok(Ok(())) => None,
-                            Ok(Err(error)) => Some(format!(
-                                "rewind {} failed: {error}",
-                                match outcome {
+                            Ok(Err(error)) => Some(pt(PMsg::RunRewindFailed { recover: &(match outcome {
                                     RewindFinalization::Commit => "commit",
                                     RewindFinalization::Compensate => "compensation",
                                     RewindFinalization::Recover => "recovery",
-                                }
-                            )),
-                            Err(error) => Some(format!(
-                                "rewind {} task failed: {error}",
-                                match outcome {
+                                }).to_string(), error: &error.to_string() }).into_owned()),
+                            Err(error) => Some(pt(PMsg::RunRewindTaskFailed { recover: &(match outcome {
                                     RewindFinalization::Commit => "commit",
                                     RewindFinalization::Compensate => "compensation",
                                     RewindFinalization::Recover => "recovery",
-                                }
-                            )),
+                                }).to_string(), error: &error.to_string() }).into_owned()),
                         };
                         if let Some(message) = failure {
                             // The durable journal remains authoritative and will
@@ -8668,7 +8753,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     }) => {
                         if let CancelTarget::Turn(turn) = target {
                             if request_generation != generation || active_turn != Some(turn) || cancel_pending || !pending_requests.is_empty() {
-                                let _ = done.send(Err(RuntimeError::CommandRefused("turn is no longer current".into())));
+                                let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunTurnNoLongerCurrent).into())));
                                 continue;
                             }
                         }
@@ -8737,13 +8822,13 @@ fn spawn_runtime_owner_with_optional_agent(
                         {
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
+                                state.finish(GoalTerminal::Cancelled, pt(PMsg::RunCancelledUser));
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             if let Some(mut state) = loop_state.take() {
                                 state.cancel.cancel();
                                 state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
+                                state.last_reason = Some(pt(PMsg::RunCancelledUser).into());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
                             if let Some(runtime) = resources.as_ref() {
@@ -8768,14 +8853,14 @@ fn spawn_runtime_owner_with_optional_agent(
                         } else if active_turn.is_none() {
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
+                                state.finish(GoalTerminal::Cancelled, pt(PMsg::RunCancelledUser));
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             if let Some(mut state) = loop_state.take() {
                                 state.cancel.cancel();
                                 state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
+                                state.last_reason = Some(pt(PMsg::RunCancelledUser).into());
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
@@ -8788,13 +8873,13 @@ fn spawn_runtime_owner_with_optional_agent(
                         } else {
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
-                                state.finish(GoalTerminal::Cancelled, "cancelled by user");
+                                state.finish(GoalTerminal::Cancelled, pt(PMsg::RunCancelledUser));
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             if let Some(mut state) = loop_state.take() {
                                 state.cancel.cancel();
                                 state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
+                                state.last_reason = Some(pt(PMsg::RunCancelledUser).into());
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
                             if let Some(runtime) = resources.as_ref() {
@@ -8848,10 +8933,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         };
                         if control_id.is_some_and(|id| id != state.control_id || !state.active) {
-                            let _ = done.send(Err(RuntimeError::CommandRefused("The active goal has changed".into())));
+                            let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunActiveGoalChanged).into())));
                             continue;
                         }
-                        state.pause("paused by user; continue the conversation to resume");
+                        state.pause(pt(PMsg::RunPausedUserContinueConversationResume));
                         let _ = runtime_event_tx
                             .send(CodingRuntimeEvent::GoalChanged(state.progress()));
                         pending_wakeup = None;
@@ -8905,7 +8990,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 if let Some(mut state) = goal.take() {
                                     state.finish(
                                         GoalTerminal::Failed,
-                                        "pause failed: cancel delivery failed",
+                                        pt(PMsg::RunPauseFailedCancelDeliveryFailed),
                                     );
                                     let _ = runtime_event_tx.send(
                                         CodingRuntimeEvent::GoalChanged(state.progress()),
@@ -8933,7 +9018,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         }
                         if mutation && (active_turn.is_some() || held_turn.is_some() || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
-                            let _ = done.send(Err(RuntimeError::CommandRefused("Change quality policy only while idle, with goal/loop stopped.".into()))); continue;
+                            let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunChangeQualityPolicyWhileIdleGoal).into()))); continue;
                         }
                         // Policy switches must remain usable even if an older audit file is corrupt.
                         let needs_evidence = matches!(args.trim(), "" | "status" | "evidence") || args.trim().starts_with("waive ");
@@ -8972,7 +9057,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // Not `next_prompt_task`: suggesting the next prompt has a
                             // provider of its own, and its handle outlives the work.
                             if active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some() || pending_wakeup.is_some() {
-                                let _ = done.send(Err(RuntimeError::ReconfigureFailed("Stop the current task before changing a mode-bound model".into()))); continue;
+                                let _ = done.send(Err(RuntimeError::ReconfigureFailed(pt(PMsg::WebStopCurrentTaskBeforeChangingMode).into()))); continue;
                             }
                             if agent.is_none() || !agent_available { let _ = done.send(Err(RuntimeError::Unavailable)); continue; }
                             let session_id = runtime.parts.session.as_ref().map(|s| s.id.as_str());
@@ -9395,7 +9480,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if runtime.prepare.mcp_paused
                             && !matches!(action, crate::parts::McpAction::Disable | crate::parts::McpAction::Retire)
                         {
-                            let _ = done.send(Err(RuntimeError::ReconfigureFailed("MCP is paused for this session; resume MCP first".into())));
+                            let _ = done.send(Err(RuntimeError::ReconfigureFailed(pt(PMsg::RunMcpPausedSessionResumeMcpFirst).into())));
                             continue;
                         }
                         if action == crate::parts::McpAction::CancelReconnect {
@@ -9894,7 +9979,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             && had_active_turn
                             && !stop_report.has_verified_turn_terminal()
                         {
-                            let message = "provider reconfiguration timed out while stopping the active agent; the latest conversation snapshot could not be verified".to_string();
+                            let message = pt(PMsg::RunProviderReconfigurationTimedOutWhileStopping).into_owned();
                             fail_close_after_forced_provider_stop(
                                 &message,
                                 Some(&runtime),
@@ -10096,9 +10181,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         );
                                         let _ = runtime_event_tx.send(
                                             CodingRuntimeEvent::Agent(AgentEvent::Error {
-                                                message: format!(
-                                                    "provider reconfigure rollback failed: {rollback_error}"
-                                                ),
+                                                message: pt(PMsg::RunProviderReconfigureRollbackFailed { rollback_error: &rollback_error.to_string() }).into_owned(),
                                                 http_status: None,
                                                 code: None,
                                                 retryable: None,
@@ -10175,7 +10258,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             RuntimePhase::Reconfiguring,
                             &runtime_event_tx,
                             ControllersEnd::Rebuild,
-                            "provider deactivated",
+                            &pt(PMsg::RunProviderDeactivated),
                         );
                         fail_close_pending_requests(
                             &agent,
@@ -10529,7 +10612,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 if runtime.parts.session_context_hook.take_change_notice() {
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                        "[instructions] Files on disk changed; skill reload kept this session's loaded instructions. Resume the session to load the edited instructions.".into()
+                                        pt(PMsg::RunInstructionsFilesDiskChangedSkillReload).into()
                                     ));
                                 }
                                 let _ = runtime_event_tx.send(
@@ -10654,7 +10737,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     ) => match result {
                                         Ok(result) => result.map_err(runtime_prepare_error),
                                         Err(_) => Err(RuntimeError::ReconfigureFailed(
-                                            "session resume preflight timed out after 30 seconds"
+                                            pt(PMsg::RunSessionResumePreflightTimedOutAfter)
                                                 .to_string(),
                                         )),
                                     },
@@ -10791,7 +10874,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             } else {
                                 ControllersEnd::Rebuild
                             },
-                            "runtime reconfigured",
+                            &pt(PMsg::RunRuntimeReconfigured),
                         );
                         fail_close_pending_requests(
                             &agent,
@@ -10848,9 +10931,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 discard_uncommitted_session(operation, &candidate).err();
                             resources = Some(runtime);
                             let error = match cleanup_error {
-                                Some(cleanup_error) => RuntimeError::ReconfigureFailed(format!(
-                                    "{error}; candidate cleanup failed: {cleanup_error}"
-                                )),
+                                Some(cleanup_error) => RuntimeError::ReconfigureFailed(pt(PMsg::RunCandidateCleanupFailed { error: &error.to_string(), cleanup_error: &cleanup_error.to_string() }).into_owned()),
                                 None => error,
                             };
                             let _ = done.send(Err(error));
@@ -11032,9 +11113,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     let detail = health_error
                                         .as_deref()
                                         .map(|health| {
-                                            format!(
-                                                "; canonical native session health check failed: {health}"
-                                            )
+                                            pt(PMsg::RunCanonicalNativeSessionHealthCheckFailed { health: &health.to_string() }).into_owned()
                                         })
                                         .unwrap_or_default();
                                     persistence_failure = Some(format!("{error}{detail}"));
@@ -11047,9 +11126,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
                                         AgentEvent::Error {
-                                            message: format!(
-                                                "undo persistence could not be proven safe; runtime stopped: {error}{detail}"
-                                            ),
+                                            message: pt(PMsg::RunUndoPersistenceProvenSafeRuntimeStopped { error: &error.to_string(), detail: &detail.to_string() }).into_owned(),
                                             http_status: None,
                                             code: None,
                                             retryable: None,
@@ -11193,9 +11270,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 )
                                 .err();
                                 if let Some(error) = restore_error.as_ref() {
-                                    persistence_failure = Some(format!(
-                                        "undo rollback persistence failed: {error}"
-                                    ));
+                                    persistence_failure = Some(pt(PMsg::RunUndoRollbackPersistenceFailed { error: &error.to_string() }).into_owned());
                                     agent = None;
                                     agent_available = false;
                                     controls.state.store(
@@ -11204,9 +11279,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
                                         AgentEvent::Error {
-                                            message: format!(
-                                                "undo rollback persistence failed; runtime stopped: {error}"
-                                            ),
+                                            message: pt(PMsg::RunUndoRollbackPersistenceFailedRuntimeStopped { error: &error.to_string() }).into_owned(),
                                             http_status: None,
                                             code: None,
                                             retryable: None,
@@ -11239,9 +11312,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             );
                                             let _ = runtime_event_tx.send(
                                                 CodingRuntimeEvent::Agent(AgentEvent::Error {
-                                                    message: format!(
-                                                        "undo rollback failed: {rollback_error}"
-                                                    ),
+                                                    message: pt(PMsg::RunUndoRollbackFailed { rollback_error: &rollback_error.to_string() }).into_owned(),
                                                     http_status: None,
                                                     code: None,
                                                     retryable: None,
@@ -11254,7 +11325,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 resources = Some(runtime);
                                 let detail = restore_error
-                                    .map(|error| format!("; snapshot restore failed: {error}"))
+                                    .map(|error| pt(PMsg::RunSnapshotRestoreFailed { error: &error.to_string() }).into_owned())
                                     .unwrap_or_default();
                                 let _ = done.send(Err(RuntimeError::ReconfigureFailed(format!(
                                     "{candidate_error}{detail}"
@@ -11479,9 +11550,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
                                         AgentEvent::Error {
-                                            message: format!(
-                                                "conversation restore persistence failed; runtime stopped: {reason}"
-                                            ),
+                                            message: pt(PMsg::RunConversationRestorePersistenceFailedRuntimeStopped { reason: &reason.to_string() }).into_owned(),
                                             http_status: None,
                                             code: None,
                                             retryable: None,
@@ -11514,9 +11583,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             );
                                             let _ = runtime_event_tx.send(
                                                 CodingRuntimeEvent::Agent(AgentEvent::Error {
-                                                    message: format!(
-                                                        "conversation restore rollback failed: {rollback_error}"
-                                                    ),
+                                                    message: pt(PMsg::RunConversationRestoreRollbackFailed { rollback_error: &rollback_error.to_string() }).into_owned(),
                                                     http_status: None,
                                                     code: None,
                                                     retryable: None,
@@ -11529,7 +11596,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 resources = Some(runtime);
                                 let detail = restore_error
-                                    .map(|error| format!("; snapshot restore failed: {error}"))
+                                    .map(|error| pt(PMsg::RunSnapshotRestoreFailed { error: &error.to_string() }).into_owned())
                                     .unwrap_or_default();
                                 let _ = done.send(Err(RuntimeError::ReconfigureFailed(format!(
                                     "{candidate_error}{detail}"
@@ -11580,8 +11647,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _ = done.send(Ok(()));
                     }
                     Some(CodingRuntimeControl::StartGoal { generation: request_generation, condition, images, done, recovery_tx }) => {
-                        if resources.as_ref().is_some_and(|r| r.parts.quality.enabled()) { let _ = done.send(Err(RuntimeError::CommandRefused("Quality currently supports ordinary tasks only; disable it before starting goal/loop.".into()))); continue; }
-                        if follow_up.is_some() { let _ = done.send(Err(RuntimeError::CommandRefused("clear the pending follow-up before starting goal/loop".into()))); continue; }
+                        if resources.as_ref().is_some_and(|r| r.parts.quality.enabled()) { let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunQualityCurrentlySupportsOrdinaryTasksDisable).into()))); continue; }
+                        if follow_up.is_some() { let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunClearPendingFollowUpBeforeStarting).into()))); continue; }
                         if let Err(error) = goal_checkpoints.available() { let _ = done.send(Err(error)); continue; }
                         if !native_protocol || request_generation != generation || compaction_suspended {
                             let _ = done.send(Err(RuntimeError::Busy));
@@ -11618,7 +11685,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             RuntimePhase::Ready,
                             &runtime_event_tx,
                             ControllersEnd::Replaced,
-                            "superseded by /goal",
+                            &pt(PMsg::RunSupersededGoal),
                         );
                         if let Some(runtime) = resources.as_ref() {
                             next_controller_id = next_controller_id.wrapping_add(1);
@@ -11743,7 +11810,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         if control_id.is_some_and(|id| goal.as_ref().is_none_or(|goal| goal.control_id != id)) {
-                            let _ = done.send(Err(RuntimeError::CommandRefused("The goal has changed".into())));
+                            let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunGoalChanged).into())));
                             continue;
                         }
                         // What it stops is the goal. Without one there is nothing to
@@ -11760,7 +11827,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         goal_questions.close(resources.as_ref(), &mut pending_requests, &runtime_event_tx);
                         if let Some(mut current) = goal.take() {
                             current.cancel.cancel();
-                            current.finish(GoalTerminal::Cancelled, "cleared by user");
+                            current.finish(GoalTerminal::Cancelled, pt(PMsg::RunClearedUser));
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
                         }
                         if clear_only {
@@ -11797,8 +11864,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _ = done.send(goal_checkpoints.commit(&runtime_event_tx));
                     }
                     Some(CodingRuntimeControl::StartLoop { generation: request_generation, prompt, every, done, recovery_tx }) => {
-                        if resources.as_ref().is_some_and(|r| r.parts.quality.enabled()) { let _ = done.send(Err(RuntimeError::CommandRefused("Quality currently supports ordinary tasks only; disable it before starting goal/loop.".into()))); continue; }
-                        if follow_up.is_some() { let _ = done.send(Err(RuntimeError::CommandRefused("clear the pending follow-up before starting goal/loop".into()))); continue; }
+                        if resources.as_ref().is_some_and(|r| r.parts.quality.enabled()) { let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunQualityCurrentlySupportsOrdinaryTasksDisable).into()))); continue; }
+                        if follow_up.is_some() { let _ = done.send(Err(RuntimeError::CommandRefused(pt(PMsg::RunClearPendingFollowUpBeforeStarting).into()))); continue; }
                         if !native_protocol || request_generation != generation || compaction_suspended {
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
@@ -11832,7 +11899,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             RuntimePhase::Ready,
                             &runtime_event_tx,
                             ControllersEnd::Replaced,
-                            "superseded by /loop",
+                            &pt(PMsg::RunSupersededLoop),
                         );
                         while loop_fire_rx.try_recv().is_ok() {}
                         while wakeup_rx.try_recv().is_ok() {}
@@ -11879,7 +11946,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(mut current) = loop_state.take() {
                             current.cancel.cancel();
                             current.active = false;
-                            current.last_reason = Some("cleared by user".into());
+                            current.last_reason = Some(pt(PMsg::RunClearedUser).into());
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
                         }
                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
@@ -12049,9 +12116,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         );
                         if let Some(error) = uncertain_compaction {
                             persistence_failure = Some(error.clone());
-                            let message = format!(
-                                "compaction persistence became uncertain; runtime stopped: {error}"
-                            );
+                            let message = pt(PMsg::RunCompactionPersistenceBecameUncertainRuntimeStopped { error: &error.to_string() }).into_owned();
                             pending_requests.clear();
                             pending_wakeup = None;
                             terminal_reason = None;
@@ -12060,7 +12125,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.cancel.cancel();
                                 state.finish(
                                     GoalTerminal::Failed,
-                                    "ended: compaction persistence became uncertain",
+                                    pt(PMsg::RunEndedCompactionPersistenceBecameUncertain),
                                 );
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
@@ -12069,7 +12134,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.cancel.cancel();
                                 state.active = false;
                                 state.last_reason = Some(
-                                    "ended: compaction persistence became uncertain".into(),
+                                    pt(PMsg::RunEndedCompactionPersistenceBecameUncertain).into(),
                                 );
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::LoopChanged(state.progress()));
@@ -12242,7 +12307,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         state.cancel.cancel();
                                         state.finish(
                                             GoalTerminal::Failed,
-                                            "ended: session persistence became uncertain",
+                                            pt(PMsg::RunEndedSessionPersistenceBecameUncertain),
                                         );
                                         let _ = runtime_event_tx.send(
                                             CodingRuntimeEvent::GoalChanged(state.progress()),
@@ -12252,7 +12317,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         state.cancel.cancel();
                                         state.active = false;
                                         state.last_reason = Some(
-                                            "ended: session persistence became uncertain".into(),
+                                            pt(PMsg::RunEndedSessionPersistenceBecameUncertain).into(),
                                         );
                                         let _ = runtime_event_tx.send(
                                             CodingRuntimeEvent::LoopChanged(state.progress()),
@@ -12261,9 +12326,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     if let Some(runtime) = resources.as_ref() {
                                         runtime.loop_active.store(false, Ordering::Release);
                                     }
-                                    let message = format!(
-                                        "session persistence became uncertain; runtime stopped: {error}"
-                                    );
+                                    let message = pt(PMsg::RunSessionPersistenceBecameUncertainRuntimeStopped { error: &error.to_string() }).into_owned();
                                     for waiter in snapshot_waiters.drain(..) {
                                         let _ = waiter.send(Err(RuntimeError::SnapshotUnavailable(
                                             message.clone(),
@@ -12312,7 +12375,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             state.cancel.cancel();
                                             state.finish(
                                                 GoalTerminal::Failed,
-                                                "ended: kernel snapshot command delivery failed",
+                                                pt(PMsg::RunEndedKernelSnapshotCommandDeliveryFailed),
                                             );
                                             let _ = runtime_event_tx.send(
                                                 CodingRuntimeEvent::GoalChanged(state.progress()),
@@ -12322,8 +12385,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             state.cancel.cancel();
                                             state.active = false;
                                             state.last_reason = Some(
-                                                "ended: kernel snapshot command delivery failed"
-                                                    .into(),
+                                                pt(PMsg::RunEndedKernelSnapshotCommandDeliveryFailed).into(),
                                             );
                                             let _ = runtime_event_tx.send(
                                                 CodingRuntimeEvent::LoopChanged(state.progress()),
@@ -12335,7 +12397,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 .store(false, Ordering::Release);
                                         }
                                         let error = RuntimeSnapshotError {
-                                            message: "kernel snapshot command delivery failed".into(),
+                                            message: pt(PMsg::RunKernelSnapshotCommandDeliveryFailed).into(),
                                         };
                                         let unavailable = RuntimeError::SnapshotUnavailable(
                                             error.message.clone(),
@@ -12452,7 +12514,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 _ => StopReason::ProviderError,
                                             };
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!("goal {note}")));
+                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(pt(PMsg::RunGoal { note: &note.to_string() }).into_owned()));
                                         } else if evaluate {
                                             state.begin_evaluation();
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
@@ -12465,7 +12527,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             if let Some(delay) = state.schedule_recovery(GoalRecoveryKind::Provider, retry_after) {
                                                 held_turn = Some((turn_id, reason, snapshot.clone(), stats));
                                                 if let Some((_, source, account)) = quota_source {
-                                                    state.last_reason = Some("waiting for quota recovery; allowance will be checked before continuing".into());
+                                                    state.last_reason = Some(pt(PMsg::RunWaitingQuotaRecoveryAllowanceCheckedBefore).into());
                                                     arm_goal_quota_retry(&controller_retry_tx, generation, state, delay, source, account);
                                                 } else {
                                                     arm_goal_retry(&controller_retry_tx, generation, state, delay);
@@ -12475,16 +12537,16 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 continue;
                                             }
                                             state.pause_for_recovery(if checking_quota {
-                                                "quota reset exceeds the recovery budget; goal retained"
+                                                pt(PMsg::RunQuotaResetExceedsRecoveryBudgetGoal)
                                             } else {
-                                                "provider recovery budget exhausted; goal retained; check provider/network and send a message to continue"
+                                                pt(PMsg::RunProviderRecoveryBudgetExhaustedGoalRetained)
                                             });
                                             keep_goal_registered = true;
                                             held_turn = None;
                                             completion_reason = if checking_quota { StopReason::RateLimited } else { StopReason::ProviderError };
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
-                                            state.pause_for_recovery("quota account unavailable; automatic recovery paused; goal retained");
+                                            state.pause_for_recovery(pt(PMsg::RunQuotaAccountUnavailableAutomaticRecoveryPaused));
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else if matches!(
@@ -12498,15 +12560,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                             // Retrying blind would fail the same way, but ending
                                             // it threw away hours of goal state over one bad
                                             // request: the person's next message resumes it.
-                                            state.pause_for_recovery(format!(
-                                                "turn failed ({reason:?}); goal retained; send a message to continue"
-                                            ));
+                                            state.pause_for_recovery(pt(PMsg::RunTurnFailedGoalRetainedSendMessage { reason: &format!("{:?}", reason) }).into_owned());
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else {
                                             state.finish(
                                                 GoalTerminal::Failed,
-                                                format!("ended: {reason:?}"),
+                                                pt(PMsg::RunEnded { reason: &format!("{:?}", reason) }).into_owned(),
                                             );
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         }
@@ -12574,8 +12634,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                             pending_wakeup = None;
                                             state.active = false;
                                             state.last_reason = Some(if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
-                                                "loop quota recovery not scheduled: account binding or recovery budget unavailable".into()
-                                            } else { format!("ended: {reason:?}") });
+                                                pt(PMsg::RunLoopQuotaRecoveryScheduledAccountBinding).into()
+                                            } else { pt(PMsg::RunEnded { reason: &format!("{:?}", reason) }).into_owned() });
                                             if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(state.last_reason.clone().unwrap_or_default()));
                                             } else if matches!(reason, StopReason::ProviderError | StopReason::Timeout | StopReason::RateLimited) {
@@ -12625,8 +12685,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                             && !background_jobs.uncollected() && agent_available
                                         {
                                             if let Some(options) = pending.new_session {
-                                                let result = resources.as_ref().ok_or_else(|| "runtime unavailable".to_string()).and_then(|runtime| {
-                                                    let session = pending.session.as_deref().ok_or_else(|| "follow-up requires a persistent source session".to_string())?;
+                                                let result = resources.as_ref().ok_or_else(|| pt(PMsg::RunRuntimeUnavailable).into_owned()).and_then(|runtime| {
+                                                    let session = pending.session.as_deref().ok_or_else(|| pt(PMsg::RunFollowUpRequiresPersistentSourceSession).into_owned())?;
                                                     options.launch(&runtime.config, session, turn_id, &controls.stop_now())
                                                 });
                                                 let message = result.unwrap_or_else(|error| i18n_text(Msg::FollowUpUnconfirmed { id: &options.id, error: &error }));
@@ -12751,7 +12811,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // Human submissions already end the hold at Submit.
                                 if let Some(state) = loop_state.as_mut().filter(|state| state.quota_recovery.is_some()) {
                                     state.invalidate_quota();
-                                    state.last_reason = Some("continuing after an autonomous wakeup".into());
+                                    state.last_reason = Some(pt(PMsg::RunContinuingAfterAutonomousWakeup).into());
                                     held_turn = None;
                                     terminal_reason = None;
                                     turn_stats = RuntimeTurnStats::default();
@@ -12882,8 +12942,8 @@ fn spawn_runtime_owner_with_optional_agent(
                     },
                     None => {
                         if native_protocol {
-                            let message = "kernel event stream closed before snapshot terminal";
-                            let unavailable = RuntimeError::SnapshotUnavailable(message.into());
+                            let message = pt(PMsg::RunKernelEventStreamClosedBeforeSnapshot);
+                            let unavailable = RuntimeError::SnapshotUnavailable(message.clone().into());
                             for waiter in snapshot_waiters.drain(..) {
                                 let _ = waiter.send(Err(unavailable.clone()));
                             }
@@ -12892,7 +12952,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.cancel.cancel();
                                 state.finish(
                                     GoalTerminal::Failed,
-                                    "ended: kernel event stream closed",
+                                    pt(PMsg::RunEndedKernelEventStreamClosed),
                                 );
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
@@ -12900,7 +12960,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(mut state) = loop_state.take() {
                                 state.cancel.cancel();
                                 state.active = false;
-                                state.last_reason = Some("ended: kernel event stream closed".into());
+                                state.last_reason = Some(pt(PMsg::RunEndedKernelEventStreamClosed).into());
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::LoopChanged(state.progress()));
                             }
@@ -13058,7 +13118,7 @@ fn spawn_runtime_owner_with_optional_agent(
         if let Some(mut state) = loop_state.take() {
             state.cancel.cancel();
             state.active = false;
-            state.last_reason = Some("runtime exited".into());
+            state.last_reason = Some(pt(PMsg::RunRuntimeExited).into());
             let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
         }
         if let Some(runtime) = resources.as_ref() {
@@ -13121,9 +13181,12 @@ fn spawn_runtime_owner_with_optional_agent(
         {
             let timed_out = registry.shutdown().await;
             if timed_out != 0 {
-                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!(
-                    "MCP cleanup exceeded its shutdown budget for {timed_out} server(s); external resources may still be running."
-                )));
+                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
+                    pt(PMsg::RunMcpCleanupExceededShutdownBudgetServer {
+                        timed_out: &timed_out.to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
         }
         // Release the active-session lease before publishing the shutdown terminal,
@@ -13549,7 +13612,7 @@ fn replay_pending_resume_prompt(
         Ok(atomcode_capabilities::session::manager::PrepareResumeReplay::Prepared) => {}
         Ok(atomcode_capabilities::session::manager::PrepareResumeReplay::Obsolete) => {
             let _ = event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                "the resumed prompt was not replayed because the conversation moved on".into(),
+                pt(PMsg::RunResumedPromptReplayedBecauseConversationMoved).into(),
             ));
             return ResumeReplayOutcome::Obsolete;
         }
@@ -13566,10 +13629,12 @@ fn replay_pending_resume_prompt(
             // (`/model`, a provider reload, a resume) retries the prepare when it
             // builds a new generation.
             binding.pending_resume_prompt = Some(prompt);
-            let _ = event_tx.send(CodingRuntimeEvent::ControllerWarning(format!(
-                "the resumed prompt could not be prepared for replay: {error}; \
-                 it stays pending and will be replayed when the runtime is rebuilt"
-            )));
+            let _ = event_tx.send(CodingRuntimeEvent::ControllerWarning(
+                pt(PMsg::RunResumedPromptPreparedReplayStaysPending {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ));
             *agent_available = false;
             runtime_state.store(
                 runtime_phase_state(generation, RuntimePhase::Failed),
@@ -13599,9 +13664,7 @@ fn replay_pending_resume_prompt(
         // field the pending prompt carries.
         binding.pending_resume_prompt = Some(prompt);
         let _ = event_tx.send(CodingRuntimeEvent::ControllerWarning(
-            "the resumed prompt could not be handed to the agent; \
-             it will be replayed when the runtime is rebuilt"
-                .into(),
+            pt(PMsg::RunResumedPromptHandedAgentReplayedWhen).into(),
         ));
         *agent_available = false;
         *active_turn = None;
@@ -13671,12 +13734,12 @@ fn resolve_reprepare_input(
                 .is_some_and(|agents| agents.list().iter().any(|a| a.parent().is_some()))
             {
                 return Err(RuntimeError::CommandRefused(
-                    "Stop delegated agents before pausing or resuming all MCP servers".into(),
+                    pt(PMsg::RunStopDelegatedAgentsBeforePausingResuming).into(),
                 ));
             }
             if !runtime.prepare.mcp || !runtime.prepare.tools {
                 return Err(RuntimeError::ReconfigureFailed(
-                    "MCP is unavailable in this runtime".into(),
+                    pt(PMsg::RunMcpUnavailableRuntime).into(),
                 ));
             }
             if runtime.prepare.mcp_paused == paused {
@@ -13724,9 +13787,7 @@ fn resolve_reprepare_input(
             config.working_dir = runtime.config.working_dir.clone();
             if runtime.parts.session.is_some() && config.dirs != runtime.config.dirs {
                 return Err(RuntimeError::ReconfigureFailed(
-                    "cannot change product data directories while keeping an active session; \
-                     restart with the intended data directory and explicitly resume the session"
-                        .to_string(),
+                    pt(PMsg::RunChangeProductDataDirectoriesWhileKeeping).into_owned(),
                 ));
             }
             let mut prepare = runtime.prepare.clone();
@@ -13760,11 +13821,11 @@ fn resolve_reprepare_input(
         }
         ReprepareTarget::Fork { source, id } => {
             let binding = runtime.parts.session.as_ref().ok_or_else(|| {
-                RuntimeError::ReconfigureFailed("fork requires a persisted session".into())
+                RuntimeError::ReconfigureFailed(pt(PMsg::RunForkRequiresPersistedSession).into())
             })?;
             if binding.id != source {
                 return Err(RuntimeError::ReconfigureFailed(
-                    "fork source is no longer the current session".into(),
+                    pt(PMsg::RunForkSourceNoLongerCurrentSession).into(),
                 ));
             }
             let (_, lease) = binding
@@ -13775,7 +13836,12 @@ fn resolve_reprepare_input(
                     atomcode_capabilities::session::now_ms(),
                 )
                 .map_err(|error| {
-                    RuntimeError::ReconfigureFailed(format!("cannot fork session: {error}"))
+                    RuntimeError::ReconfigureFailed(
+                        pt(PMsg::RunCannotForkSession {
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                    )
                 })?;
             let mut prepare = runtime.prepare.clone();
             prepare.session = crate::SessionMode::Resume(id);
@@ -13810,23 +13876,29 @@ fn resolve_reprepare_input(
             cancel,
         } => {
             if lease.id() != id {
-                return Err(RuntimeError::ReconfigureFailed(format!(
-                    "prepared session lease is for {:?}, not {:?}",
-                    lease.id(),
-                    id
-                )));
+                return Err(RuntimeError::ReconfigureFailed(
+                    pt(PMsg::RunPreparedSessionLeaseNot {
+                        id: &format!("{:?}", lease.id()),
+                        other: &format!("{:?}", id),
+                    })
+                    .into_owned(),
+                ));
             }
             if !working_dir.is_absolute() {
-                return Err(RuntimeError::InvalidWorkingDirectory(format!(
-                    "session working directory is not absolute: {}",
-                    working_dir.display()
-                )));
+                return Err(RuntimeError::InvalidWorkingDirectory(
+                    pt(PMsg::RunSessionWorkingDirectoryNotAbsolute {
+                        working_dir: &working_dir.display().to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
             if !working_dir.is_dir() {
-                return Err(RuntimeError::InvalidWorkingDirectory(format!(
-                    "session working directory is not a directory: {}",
-                    working_dir.display()
-                )));
+                return Err(RuntimeError::InvalidWorkingDirectory(
+                    pt(PMsg::RunSessionWorkingDirectoryNotDirectory {
+                        working_dir: &working_dir.display().to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
             let mut config = runtime.config.clone();
             // Do not canonicalize here. The persisted project bucket is keyed by
@@ -13854,16 +13926,21 @@ fn resolve_reprepare_input(
             };
             let canonical =
                 atomcode_capabilities::pathnorm::canonicalize(&target).map_err(|e| {
-                    RuntimeError::InvalidWorkingDirectory(format!(
-                        "cannot change directory to {}: {e}",
-                        target.display()
-                    ))
+                    RuntimeError::InvalidWorkingDirectory(
+                        pt(PMsg::RunCannotChangeDirectory {
+                            target: &target.display().to_string(),
+                            error: &e.to_string(),
+                        })
+                        .into_owned(),
+                    )
                 })?;
             if !canonical.is_dir() {
-                return Err(RuntimeError::InvalidWorkingDirectory(format!(
-                    "working directory is not a directory: {}",
-                    canonical.display()
-                )));
+                return Err(RuntimeError::InvalidWorkingDirectory(
+                    pt(PMsg::RunWorkingDirectoryNotDirectory {
+                        canonical: &canonical.display().to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
             let current =
                 atomcode_capabilities::pathnorm::canonicalize(&runtime.config.working_dir)
@@ -13923,10 +14000,11 @@ fn discard_uncommitted_session(
         return Ok(());
     };
     binding.manager.delete(&binding.lease).map_err(|error| {
-        format!(
-            "failed to discard uncommitted session {}: {error}",
-            binding.id
-        )
+        pt(PMsg::RunFailedDiscardUncommittedSession {
+            id: &binding.id.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
     })
 }
 
@@ -13985,7 +14063,7 @@ async fn checked_quota(
     }
     let windows = tokio::time::timeout(std::time::Duration::from_secs(3), source.fetch_windows())
         .await
-        .unwrap_or_else(|_| Err("quota check timed out".into()))
+        .unwrap_or_else(|_| Err(pt(PMsg::RunQuotaCheckTimedOut).into()))
         .map(|windows| {
             windows
                 .into_iter()
@@ -14143,7 +14221,7 @@ fn launch_goal_evaluation(
             generation,
             controller_id,
             async_epoch,
-            result: GoalResult::Error("could not build evaluator provider".into()),
+            result: GoalResult::Error(pt(PMsg::RunNotBuildEvaluatorProvider).into()),
             usage: None,
             evidence_expanded: false,
             evidence_exhausted: false,
@@ -14188,7 +14266,7 @@ fn launch_goal_evaluation(
             generation,
             controller_id,
             async_epoch,
-            result: GoalResult::Error("evaluator task failed".into()),
+            result: GoalResult::Error(pt(PMsg::RunEvaluatorTaskFailed).into()),
             usage: None,
             evidence_expanded: false,
             evidence_exhausted: false,
@@ -15022,7 +15100,12 @@ fn persistence_fail_close_reason(
     if candidate_error.requires_fail_close() {
         Some(candidate_error.to_string())
     } else {
-        restore_error.map(|error| format!("snapshot rollback persistence failed: {error}"))
+        restore_error.map(|error| {
+            pt(PMsg::RunSnapshotRollbackPersistenceFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })
     }
 }
 
@@ -15191,10 +15274,10 @@ impl RuntimeCommands for CodingRuntimeHandle {
                 target: CancelTarget::Followup(owner),
                 done,
             })
-            .map_err(|_| "runtime closed")?;
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?;
         result
             .await
-            .map_err(|_| "runtime closed")?
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?
             .map_err(|e| e.to_string())
     }
 
@@ -15216,10 +15299,10 @@ impl RuntimeCommands for CodingRuntimeHandle {
                 stop,
                 done,
             })
-            .map_err(|_| "runtime closed")?;
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?;
         result
             .await
-            .map_err(|_| "runtime closed")?
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?
             .map_err(|e| e.to_string())
     }
     async fn approved_member_turn(
@@ -15246,10 +15329,10 @@ impl RuntimeCommands for CodingRuntimeHandle {
                 admission,
                 done,
             })
-            .map_err(|_| "runtime closed")?;
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?;
         let turn = receipt
             .await
-            .map_err(|_| "runtime closed")?
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?
             .map_err(|e| e.to_string())?;
         tokio::select! {
             biased;
@@ -15290,16 +15373,16 @@ impl RuntimeCommands for CodingRuntimeHandle {
                 }),
                 done,
             })
-            .map_err(|_| "runtime closed")?;
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?;
         match receipt
             .await
-            .map_err(|_| "runtime closed")?
+            .map_err(|_| pt(PMsg::RunRuntimeClosed))?
             .map_err(|e| e.to_string())?
         {
-            SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. } => {
-                finished.await.map_err(|_| "runtime replaced".to_string())
-            }
-            _ => Err("followup did not start a new turn".into()),
+            SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. } => finished
+                .await
+                .map_err(|_| pt(PMsg::RunRuntimeReplaced).into_owned()),
+            _ => Err(pt(PMsg::RunFollowupNotStartNewTurn).into()),
         }
     }
 
@@ -15336,10 +15419,10 @@ impl RuntimeCommands for CodingRuntimeHandle {
                 value: serde_json::json!({"declined":false,"text":text}),
                 done,
             })
-            .map_err(|_| "runtime unavailable".to_string())?;
+            .map_err(|_| pt(PMsg::RunRuntimeUnavailable).into_owned())?;
         result
             .await
-            .map_err(|_| "runtime unavailable".to_string())?
+            .map_err(|_| pt(PMsg::RunRuntimeUnavailable).into_owned())?
             .map_err(|error| error.to_string())
     }
     async fn recheck_goal(&self) -> Result<(), String> {
@@ -15612,7 +15695,7 @@ fn persist_runtime_undo(
     })?;
     let conflict = || SessionStoreError::Corrupt {
         kind: "session mutation conflict",
-        message: "canonical snapshot changed before undo commit".into(),
+        message: pt(PMsg::RunCanonicalSnapshotChangedBeforeUndoCommit).into(),
     };
     let unexpected = |current: &SessionSnapshot| {
         expected_snapshot.is_some_and(|expected| {
@@ -15699,7 +15782,7 @@ fn restore_runtime_undo(
         return persist_runtime_snapshot(runtime, snapshot);
     };
     let binding = runtime.parts.session.as_ref().ok_or_else(|| {
-        NativePersistenceError::certain("native undo rollback lost its session binding")
+        NativePersistenceError::certain(pt(PMsg::RunNativeUndoRollbackLostSessionBinding))
     })?;
     let NativeUndoSidecars {
         message_count,
@@ -15725,7 +15808,7 @@ fn restore_runtime_undo(
                     snapshot_conflict = true;
                     return Err(SessionStoreError::Corrupt {
                         kind: "session mutation conflict",
-                        message: "canonical snapshot changed before undo rollback".into(),
+                        message: pt(PMsg::RunCanonicalSnapshotChangedBeforeUndoRollback).into(),
                     });
                 }
                 meta.message_count = message_count;
@@ -15841,7 +15924,7 @@ async fn native_session_health_error(runtime: &RuntimeResources) -> Option<Strin
         Ok(health) => health,
         // The probe panicked on the blocking pool — treat as a health failure so the
         // caller fail-closes rather than proceeding past an unverified session.
-        Err(_join) => Some("native session health probe panicked".to_string()),
+        Err(_join) => Some(pt(PMsg::RunNativeSessionHealthProbePanicked).into_owned()),
     }
 }
 
@@ -16020,7 +16103,12 @@ fn session_events(
     match runtime.parts.session.as_ref() {
         Some(binding) if binding.manager.is_event_session(&binding.id) => {
             binding.manager.load_events(&binding.id).map_err(|error| {
-                RuntimeError::ReconfigureFailed(format!("could not read the session log: {error}"))
+                RuntimeError::ReconfigureFailed(
+                    pt(PMsg::RunNotReadSessionLog {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                )
             })
         }
         _ => live_root_agent(runtime)
@@ -16500,9 +16588,10 @@ fn finish_stopped_native_turn(
         *conversation_revision = (*conversation_revision).wrapping_add(1);
     }
     if let Some(error) = report.persistence_failure.as_ref() {
-        let message = format!(
-            "session persistence became uncertain while stopping the current agent: {error}"
-        );
+        let message = pt(PMsg::RunSessionPersistenceBecameUncertainWhileStopping {
+            error: &error.to_string(),
+        })
+        .into_owned();
         for waiter in snapshot_waiters.drain(..) {
             let _ = waiter.send(Err(RuntimeError::SnapshotUnavailable(message.clone())));
         }
@@ -16557,7 +16646,7 @@ fn finish_stopped_native_turn(
             ));
         }
     } else {
-        let message = "runtime stopped before a canonical snapshot was available".to_string();
+        let message = pt(PMsg::RunRuntimeStoppedBeforeCanonicalSnapshotAvailable).into_owned();
         for waiter in snapshot_waiters.drain(..) {
             let _ = waiter.send(Err(RuntimeError::SnapshotUnavailable(message.clone())));
         }
@@ -16611,14 +16700,14 @@ fn fail_close_after_stopped_persistence(
         current.cancel.cancel();
         current.finish(
             GoalTerminal::Failed,
-            "ended: session persistence became uncertain",
+            pt(PMsg::RunEndedSessionPersistenceBecameUncertain),
         );
         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
     }
     if let Some(mut current) = loop_state.take() {
         current.cancel.cancel();
         current.active = false;
-        current.last_reason = Some("ended: session persistence became uncertain".into());
+        current.last_reason = Some(pt(PMsg::RunEndedSessionPersistenceBecameUncertain).into());
         let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
     }
     if let Some(runtime) = resources {
@@ -16633,9 +16722,10 @@ fn fail_close_after_stopped_persistence(
         runtime_phase_state(generation, RuntimePhase::Failed),
         Ordering::Release,
     );
-    let message = format!(
-        "session persistence became uncertain while stopping the current agent; runtime stopped: {error}"
-    );
+    let message = pt(PMsg::RunSessionPersistenceBecameUncertainWhileStopping2 {
+        error: &error.to_string(),
+    })
+    .into_owned();
     let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(AgentEvent::Error {
         message: message.clone(),
         http_status: None,
@@ -16687,14 +16777,14 @@ fn fail_close_after_forced_provider_stop(
         current.cancel.cancel();
         current.finish(
             GoalTerminal::Failed,
-            "ended: active agent did not stop safely",
+            pt(PMsg::RunEndedActiveAgentNotStopSafely),
         );
         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
     }
     if let Some(mut current) = loop_state.take() {
         current.cancel.cancel();
         current.active = false;
-        current.last_reason = Some("ended: active agent did not stop safely".into());
+        current.last_reason = Some(pt(PMsg::RunEndedActiveAgentNotStopSafely).into());
         let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
     }
     if let Some(runtime) = resources {
@@ -16814,7 +16904,7 @@ pub struct RuntimeUnavailable;
 
 impl fmt::Display for RuntimeUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("coding runtime is unavailable")
+        f.write_str(&pt(PMsg::RunCodingRuntimeUnavailable))
     }
 }
 

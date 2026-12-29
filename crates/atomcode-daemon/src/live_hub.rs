@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1652,7 +1653,7 @@ impl LiveViewHub {
         let (binding, handle) = self.bound_handle()?;
         if binding.session_id != session {
             return Err(HubError::RuntimeRejected(
-                "Quality command targets a different session.".into(),
+                t(Msg::WebQualityCommandTargetsDifferentSession).into(),
             ));
         }
         handle
@@ -2529,14 +2530,14 @@ impl LiveViewHub {
                 // A stop with no turn in flight is not a finished turn — only report
                 // one that was actually running.
                 let was_active = state.turn_active;
-                state.snapshot_error = Some("runtime stopped".into());
+                state.snapshot_error = Some(t(Msg::WebRuntimeStopped).into());
                 state.pending_requests.clear();
                 state.pending_web_steers.clear();
                 state.turn_active = false;
                 if was_active {
                     crate::turn_outcome::record_failed(
                         atomcode_kernel::event::StopReason::InternalError,
-                        Some("runtime stopped".into()),
+                        Some(t(Msg::WebRuntimeStopped).into()),
                         state
                             .binding
                             .as_ref()
@@ -2588,7 +2589,7 @@ impl LiveViewHub {
                     // session's snapshot during that window.
                     state.model = None;
                     state.pending_turn_model = None;
-                    state.snapshot_error = Some("session snapshot pending".into());
+                    state.snapshot_error = Some(t(Msg::WebSessionSnapshotPending).into());
                     state.replay.clear();
                     state.goal_progress = None;
                     state.loop_progress = None;
@@ -2909,7 +2910,7 @@ impl LiveViewHub {
         let session_id = changed
             .session_id
             .clone()
-            .ok_or_else(|| HubError::SnapshotUnavailable("runtime has no session id".into()))?;
+            .ok_or_else(|| HubError::SnapshotUnavailable(t(Msg::WebRuntimeNoSessionId).into()))?;
         self.commit_runtime_snapshot(
             binding,
             session_id,

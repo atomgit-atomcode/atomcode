@@ -1,5 +1,6 @@
 //! Configuration for assembling a coding agent.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -551,10 +552,10 @@ pub fn permission_rules_from_config(
     let warnings = invalid
         .iter()
         .map(|raw| {
-            format!(
-                "[permissions] ignoring malformed rule {raw:?} \
-                 (expected `Tool` or `Tool(pattern)`, e.g. `Bash(git *)`)"
-            )
+            t(Msg::RunPermissionsIgnoringMalformedRuleExpectedTool {
+                raw: &format!("{:?}", raw),
+            })
+            .into_owned()
         })
         .collect();
     (rules, warnings)

@@ -3,12 +3,10 @@ use agent_client_protocol::schema::v1::{
     TextContent, ToolCall as AcpToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::event::AgentEvent;
 use atomcode_kernel::message::CompactTrigger;
 use serde_json::{json, Map, Value};
-
-const POLICY_INTERVENTION_NOTICE: &str =
-    "Credential protection blocked an unsafe shell operation. Complete the authenticated step in a separate terminal and then ask AtomCode to continue, skip the blocked step, or end the task. Do not paste credentials into chat.";
 
 use super::tool_display::{Kind, ToolDisplay};
 
@@ -90,9 +88,9 @@ pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, 
         AgentEvent::CompactionStarted { trigger } => (
             trigger,
             if matches!(trigger, CompactTrigger::Manual { .. }) {
-                "Compacting conversation context (requested).".into()
+                t(Msg::AcpCompactingRequested).into_owned()
             } else {
-                "Compacting conversation context.".into()
+                t(Msg::AcpCompacting).into_owned()
             },
             json!({"phase": "started"}),
         ),
@@ -106,11 +104,14 @@ pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, 
         } => (
             trigger,
             if *committed {
-                format!(
-                    "Conversation context compacted: {removed} messages removed, {bytes_before} → {bytes_after} bytes."
-                )
+                t(Msg::AcpCompacted {
+                    removed: &removed.to_string(),
+                    before: &bytes_before.to_string(),
+                    after: &bytes_after.to_string(),
+                })
+                .into_owned()
             } else {
-                "Compaction ended without changing the conversation.".into()
+                t(Msg::AcpCompactNoChange).into_owned()
             },
             json!({
                 "phase": "finished",
@@ -122,7 +123,7 @@ pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, 
         ),
         AgentEvent::CompactionFailed { trigger, .. } => (
             trigger,
-            "Conversation compaction failed.".into(),
+            t(Msg::AcpCompactionFailed).into_owned(),
             json!({"phase": "failed", "committed": false}),
         ),
         _ => return None,
@@ -201,7 +202,7 @@ pub(super) fn event_to_update_at(
         AgentEvent::ToolResult { result } => Some(tool_result_update(result, Vec::new(), true)),
         AgentEvent::PolicyIntervention { .. } => Some(SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(
-                POLICY_INTERVENTION_NOTICE.to_string(),
+                t(Msg::AcpCredentialBlocked).to_string(),
             )))
             .message_id(msg),
         )),
@@ -244,7 +245,7 @@ pub(super) fn tool_result_update(
         // Policy or catalog lookup can return a result before dispatch. A v1
         // update needs a record on the client, even for a call that never ran.
         return SessionUpdate::ToolCall(
-            AcpToolCall::new(id, "Tool call")
+            AcpToolCall::new(id, t(Msg::AcpToolCall))
                 .status(status)
                 .content(content),
         );
@@ -259,7 +260,7 @@ use agent_client_protocol::schema::v1::StopReason as AcpStop;
 use agent_client_protocol::schema::v1::ToolCallContent;
 use atomcode_kernel::event::StopReason as KStop;
 
-pub fn stop_reason(r: KStop) -> Result<AcpStop, &'static str> {
+pub fn stop_reason(r: KStop) -> Result<AcpStop, std::borrow::Cow<'static, str>> {
     match r {
         KStop::Stopped => Ok(AcpStop::EndTurn),
         KStop::MaxRounds
@@ -268,10 +269,10 @@ pub fn stop_reason(r: KStop) -> Result<AcpStop, &'static str> {
         | KStop::ToolLoopDetected => Ok(AcpStop::MaxTurnRequests),
         KStop::Cancelled => Ok(AcpStop::Cancelled),
         KStop::PromptRejected | KStop::PolicyDenied => Ok(AcpStop::Refusal),
-        KStop::ProviderError => Err("provider error"),
-        KStop::InternalError => Err("internal agent error"),
-        KStop::Timeout => Err("turn timed out"),
-        _ => Err("turn ended abnormally"),
+        KStop::ProviderError => Err(t(Msg::AcpStopProvider)),
+        KStop::InternalError => Err(t(Msg::AcpStopInternal)),
+        KStop::Timeout => Err(t(Msg::AcpStopTimeout)),
+        _ => Err(t(Msg::AcpStopOther)),
     }
 }
 
@@ -376,8 +377,8 @@ mod tests {
         let update = event_to_update(&event, None).expect("policy recovery notice");
         let value = serde_json::to_value(update).unwrap();
         let text = value["content"]["text"].as_str().unwrap();
-        assert!(text.contains("separate terminal"));
-        assert!(text.contains("skip"));
+        assert!(text.contains("另一个终端"));
+        assert!(text.contains("跳过"));
         assert!(!text.contains("TOKEN="));
     }
 
@@ -501,7 +502,7 @@ mod tests {
         use agent_client_protocol::schema::v1::StopReason as Acp;
         use atomcode_kernel::event::StopReason as K;
         assert_eq!(stop_reason(K::Stopped).unwrap(), Acp::EndTurn);
-        assert_eq!(stop_reason(K::InternalError), Err("internal agent error"));
+        assert_eq!(stop_reason(K::InternalError), Err(t(Msg::AcpStopInternal)));
         assert_eq!(stop_reason(K::MaxRounds).unwrap(), Acp::MaxTurnRequests);
         assert_eq!(
             stop_reason(K::MaxContinuations).unwrap(),

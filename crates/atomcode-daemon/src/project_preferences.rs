@@ -1,4 +1,5 @@
 //! WebUI catalog preferences, separate from session storage and runtime ownership.
+use atomcode_config::i18n::{t, Msg};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -39,9 +40,9 @@ pub(crate) fn read(root: &Path) -> io::Result<BTreeMap<String, Preference>> {
     };
     let file: File = serde_json::from_slice(&bytes)?;
     if file.version != 1 {
-        return Err(io::Error::other(
-            "unsupported workspace preferences version",
-        ));
+        return Err(io::Error::other(t(
+            Msg::WebUnsupportedWorkspacePreferencesVersion,
+        )));
     }
     Ok(file.projects)
 }
@@ -55,7 +56,7 @@ pub(crate) fn update(
     if !super::valid_project_bucket(hash) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid workspace identifier",
+            t(Msg::WebInvalidWorkspaceIdentifier2),
         ));
     }
     std::fs::create_dir_all(root)?;

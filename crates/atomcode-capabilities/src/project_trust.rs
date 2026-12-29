@@ -16,6 +16,7 @@
 
 pub mod directory;
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -98,7 +99,10 @@ pub fn grant(user_dir: &Path, project: &Path, files: &[(PathBuf, String)]) -> st
     let refused = |what: &Path| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("cannot authorize {}", what.display()),
+            t(Msg::CapCannotAuthorize {
+                what: &what.display().to_string(),
+            })
+            .into_owned(),
         )
     };
     let key = project_key(project).ok_or_else(|| refused(project))?;
@@ -122,7 +126,10 @@ pub fn grant_file(user_dir: &Path, project: &Path, file: &Path, hash: &str) -> s
     let refused = |what: &Path| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("cannot authorize {}", what.display()),
+            t(Msg::CapCannotAuthorize {
+                what: &what.display().to_string(),
+            })
+            .into_owned(),
         )
     };
     let project_key = project_key(project).ok_or_else(|| refused(project))?;

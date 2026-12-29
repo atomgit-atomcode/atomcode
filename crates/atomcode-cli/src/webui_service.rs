@@ -541,7 +541,7 @@ fn place_binary() -> anyhow::Result<PathBuf> {
     }
     let dir = target
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("service directory has no parent"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CliServiceDirectoryNoParent)))?;
     std::fs::create_dir_all(dir)?;
     let staged = dir.join(if cfg!(windows) {
         "atomcode.new.exe"

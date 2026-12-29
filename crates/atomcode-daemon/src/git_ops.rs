@@ -17,6 +17,7 @@
 //! command output before it reaches a response, and [`redact_url`] does the same
 //! for the remote list.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -45,8 +46,9 @@ const CREDENTIAL_HELPER: &str =
 /// is where git puts the reason a command failed.
 const MAX_OUTPUT_CHARS: usize = 4000;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
-const CONFLICT_ERROR: &str = "repository has unresolved conflicts";
-const DIFF_STATE_CHANGED: &str = "the path no longer has the requested kind of diff";
+/// Codes the handlers below tell apart; the person reads the sentence instead.
+const CONFLICT_ERROR: &str = "unresolved_conflicts";
+const DIFF_STATE_CHANGED: &str = "diff_state_changed";
 
 /// One changed path, as `git status --porcelain=v1 -z` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -188,9 +190,9 @@ pub(crate) async fn status(
     };
     let Some(root) = repo_root(&cwd).await else {
         let error = if git_available().await {
-            "current directory is not a git repository".to_string()
+            t(Msg::WebCurrentDirectoryNotGitRepository).into_owned()
         } else {
-            "git is not installed or cannot be executed in this build".to_string()
+            t(Msg::WebGitNotInstalledCannotExecutedBuild).into_owned()
         };
         return Json(serde_json::json!({
             "success": true,
@@ -238,7 +240,7 @@ pub(crate) async fn diff(
     match diff_at(&root, &req.path, req.kind).await {
         Ok(diff) => Json(diff).into_response(),
         Err(error) if error == DIFF_STATE_CHANGED => {
-            json_error(StatusCode::CONFLICT, error).into_response()
+            json_error(StatusCode::CONFLICT, t(Msg::WebGitDiffKindChanged)).into_response()
         }
         Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
     }
@@ -336,7 +338,7 @@ pub(crate) async fn commit(
     };
     let message = req.message.trim();
     if message.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "commit message is empty").into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebCommitMessageEmpty)).into_response();
     }
     match commit_at(&root, message).await {
         Ok((output, commit)) => Json(serde_json::json!({
@@ -346,7 +348,7 @@ pub(crate) async fn commit(
         }))
         .into_response(),
         Err(error) if error == CONFLICT_ERROR => {
-            json_error(StatusCode::CONFLICT, error).into_response()
+            json_error(StatusCode::CONFLICT, t(Msg::WebGitUnresolvedConflicts)).into_response()
         }
         Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
     }
@@ -406,7 +408,7 @@ pub(crate) async fn clone(
     };
     let url = req.url.trim();
     if url.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "clone URL is empty").into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebCloneUrlEmpty)).into_response();
     }
     // The destination is a relative path under the project directory — never an
     // absolute one, and never a `..` escape. Empty derives it from the URL.
@@ -416,7 +418,10 @@ pub(crate) async fn clone(
             None => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!("clone destination must be a relative path inside the project: {dir}"),
+                    t(Msg::WebCloneDestinationRelativePathInsideProject {
+                        dir: &dir.to_string(),
+                    })
+                    .into_owned(),
                 )
                 .into_response()
             }
@@ -426,9 +431,10 @@ pub(crate) async fn clone(
             None => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!(
-                        "cannot derive a destination directory from {url}; pass one explicitly"
-                    ),
+                    t(Msg::WebDeriveDestinationDirectoryPassOneExplicitly {
+                        url: &url.to_string(),
+                    })
+                    .into_owned(),
                 )
                 .into_response()
             }
@@ -438,7 +444,10 @@ pub(crate) async fn clone(
     if target.exists() {
         return json_error(
             StatusCode::BAD_REQUEST,
-            format!("clone destination already exists: {}", dir.display()),
+            t(Msg::WebCloneDestinationAlreadyExists {
+                dir: &dir.display().to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -469,7 +478,7 @@ fn target_conflict() -> Response {
     crate::coded_json_error(
         StatusCode::CONFLICT,
         "git_target_changed",
-        "Git target is missing or has changed. Refresh and check the directory.",
+        t(Msg::WebGitTargetMissingChangedRefreshCheck),
         false,
     )
     .into_response()
@@ -632,7 +641,12 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
         ],
     )
     .await
-    .map_err(|error| format!("git status failed: {error}"))?;
+    .map_err(|error| {
+        t(Msg::WebGitStatusFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut status = parse_status(&raw);
     status.repo = true;
     status.root = Some(root.to_string_lossy().to_string());
@@ -646,7 +660,12 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
 async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, String> {
     let relative = inside(path)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .ok_or_else(|| format!("path must be relative and inside the repository: {path}"))?;
+        .ok_or_else(|| {
+            t(Msg::WebPathRelativeInsideRepository {
+                path: &path.to_string(),
+            })
+            .into_owned()
+        })?;
     let status = status_at(root).await?;
     let change = status
         .changes
@@ -676,17 +695,31 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
     }
     if kind == DiffKind::Untracked {
         let target = root.join(&relative);
-        let metadata = std::fs::symlink_metadata(&target)
-            .map_err(|error| format!("cannot inspect untracked file {relative}: {error}"))?;
+        let metadata = std::fs::symlink_metadata(&target).map_err(|error| {
+            t(Msg::WebCannotInspectUntrackedFile {
+                relative: &relative.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         if !metadata.file_type().is_file() {
-            return Err("untracked diff requires a regular file inside the repository".into());
+            return Err(t(Msg::WebUntrackedDiffRequiresRegularFileInside).into());
         }
-        let canonical_root = std::fs::canonicalize(root)
-            .map_err(|error| format!("cannot resolve repository root: {error}"))?;
-        let canonical_target = std::fs::canonicalize(&target)
-            .map_err(|error| format!("cannot resolve untracked file {relative}: {error}"))?;
+        let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+            t(Msg::WebCannotResolveRepositoryRoot {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
+        let canonical_target = std::fs::canonicalize(&target).map_err(|error| {
+            t(Msg::WebCannotResolveUntrackedFile {
+                relative: &relative.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         if !canonical_target.starts_with(canonical_root) {
-            return Err("untracked file resolves outside the repository".into());
+            return Err(t(Msg::WebUntrackedFileResolvesOutsideRepository).into());
         }
         args.push("--no-index".to_string());
         args.push("--".to_string());
@@ -719,7 +752,10 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
                 message.push_str(&stderr);
             }
             return Err(if message.trim().is_empty() {
-                format!("git diff exited with {status}")
+                t(Msg::WebGitDiffExited {
+                    status: &status.to_string(),
+                })
+                .into_owned()
             } else {
                 trim_output(&message)
             });
@@ -859,18 +895,30 @@ async fn git_output<S: AsRef<std::ffi::OsStr>>(
     if args.iter().any(|arg| arg.as_ref() == "--") && args[0].as_ref() != "clone" {
         command.env("GIT_LITERAL_PATHSPECS", "1");
     }
-    let child = command
-        .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
+    let child = command.spawn().map_err(|error| {
+        t(Msg::WebFailedRunGit {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(error)) => return Err(format!("failed to run git: {error}")),
+        Ok(Err(error)) => {
+            return Err(t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned())
+        }
         Err(_) => {
             let what = args
                 .first()
                 .map(|arg| arg.as_ref().to_string_lossy().to_string())
                 .unwrap_or_default();
-            return Err(format!("git {what} timed out after {}s", timeout.as_secs()));
+            return Err(t(Msg::WebGitTimedOutAfterS {
+                what: &what.to_string(),
+                seconds: &timeout.as_secs().to_string(),
+            })
+            .into_owned());
         }
     };
     Ok(output)
@@ -909,7 +957,10 @@ fn shown(output: &std::process::Output) -> Result<String, String> {
     if output.status.success() {
         Ok(combined)
     } else if combined.trim().is_empty() {
-        Err(format!("git exited with {}", output.status))
+        Err(t(Msg::WebGitExited {
+            status: &output.status.to_string(),
+        })
+        .into_owned())
     } else {
         Err(trim_output(&combined))
     }
@@ -927,7 +978,12 @@ async fn change_git<S: AsRef<std::ffi::OsStr>>(
     let args: Vec<std::ffi::OsString> = args.iter().map(|arg| arg.as_ref().to_owned()).collect();
     tokio::spawn(async move { run_git(&cwd, &args, timeout).await })
         .await
-        .unwrap_or_else(|error| Err(format!("failed to run git: {error}")))
+        .unwrap_or_else(|error| {
+            Err(t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned())
+        })
 }
 
 struct BoundedGitOutput {
@@ -958,7 +1014,12 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
+        .map_err(|error| {
+            t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let execution = async {
@@ -979,10 +1040,10 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
             }
             tokio::select! {
                 status = child.wait(), if result.status.is_none() => {
-                    result.status = Some(status.map_err(|error| format!("failed to wait for git: {error}"))?);
+                    result.status = Some(status.map_err(|error| t(Msg::WebFailedWaitGit { error: &error.to_string() }).into_owned())?);
                 }
                 read = stdout.read(&mut stdout_buffer), if stdout_open => {
-                    let count = read.map_err(|error| format!("failed to read git diff: {error}"))?;
+                    let count = read.map_err(|error| t(Msg::WebFailedReadGitDiff { error: &error.to_string() }).into_owned())?;
                     if count == 0 {
                         stdout_open = false;
                         continue;
@@ -991,13 +1052,13 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
                     let remaining = MAX_DIFF_BYTES.saturating_sub(result.stdout.len() + result.stderr.len());
                     result.stdout.extend_from_slice(&stdout_buffer[..count.min(remaining)]);
                     if seen > MAX_DIFF_BYTES {
-                        child.kill().await.map_err(|error| format!("failed to stop oversized git diff: {error}"))?;
+                        child.kill().await.map_err(|error| t(Msg::WebFailedStopOversizedGitDiff { error: &error.to_string() }).into_owned())?;
                         result.truncated = true;
                         return Ok(result);
                     }
                 }
                 read = stderr.read(&mut stderr_buffer), if stderr_open => {
-                    let count = read.map_err(|error| format!("failed to read git diff error: {error}"))?;
+                    let count = read.map_err(|error| t(Msg::WebFailedReadGitDiffError { error: &error.to_string() }).into_owned())?;
                     if count == 0 {
                         stderr_open = false;
                         continue;
@@ -1006,7 +1067,7 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
                     let remaining = MAX_DIFF_BYTES.saturating_sub(result.stdout.len() + result.stderr.len());
                     result.stderr.extend_from_slice(&stderr_buffer[..count.min(remaining)]);
                     if seen > MAX_DIFF_BYTES {
-                        child.kill().await.map_err(|error| format!("failed to stop oversized git diff: {error}"))?;
+                        child.kill().await.map_err(|error| t(Msg::WebFailedStopOversizedGitDiff { error: &error.to_string() }).into_owned())?;
                         result.truncated = true;
                         return Ok(result);
                     }
@@ -1018,10 +1079,10 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
         Ok(result) => result,
         Err(_) => {
             let _ = child.kill().await;
-            Err(format!(
-                "git diff timed out after {}s",
-                LOCAL_TIMEOUT.as_secs()
-            ))
+            Err(t(Msg::WebGitDiffTimedOutAfterS {
+                seconds: &LOCAL_TIMEOUT.as_secs().to_string(),
+            })
+            .into_owned())
         }
     }
 }
@@ -1165,14 +1226,19 @@ fn parse_remotes(raw: &str) -> Vec<GitRemote> {
 /// to git, which would happily operate outside the repository.
 fn validated_paths(paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
-        return Err("no paths given".to_string());
+        return Err(t(Msg::WebNoPathsGiven).into_owned());
     }
     paths
         .iter()
         .map(|raw| {
             inside(raw)
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .ok_or_else(|| format!("path must be relative and inside the repository: {raw}"))
+                .ok_or_else(|| {
+                    t(Msg::WebPathRelativeInsideRepository2 {
+                        raw: &raw.to_string(),
+                    })
+                    .into_owned()
+                })
         })
         .collect()
 }
@@ -1803,7 +1869,7 @@ mod tests {
         let error = commit_at(&root, "must not commit")
             .await
             .expect_err("conflict guard");
-        assert_eq!(error, "repository has unresolved conflicts");
+        assert_eq!(error, CONFLICT_ERROR);
         let diff = diff_at(&root, "a.txt", DiffKind::Conflict)
             .await
             .expect("conflict diff");

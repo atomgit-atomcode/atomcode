@@ -2,6 +2,7 @@
 use super::AppState;
 use anyhow::{ensure, Context, Result};
 use atomcode_capabilities::mcp::{self, McpConfigSource};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -103,9 +104,7 @@ pub(crate) async fn installed(State(state): State<AppState>) -> Json<Value> {
 // Never echo command arguments, headers, environment values or URLs from disk.
 // Only connection fields can be submitted. A pasted definition cannot grant trust.
 fn connection(name: &str, entry: &Value) -> Result<Value> {
-    let invalid = || {
-        anyhow::anyhow!("Invalid MCP connection / 请检查命令、参数、环境变量或 HTTP 地址和请求头")
-    };
+    let invalid = || anyhow::anyhow!(pt(PMsg::WebInvalidMcpConnection));
     let fields = entry.as_object().ok_or_else(invalid)?;
     let stdio = fields.contains_key("command");
     let allowed = if stdio {
@@ -116,7 +115,7 @@ fn connection(name: &str, entry: &Value) -> Result<Value> {
     ensure!(
         fields.keys().all(|k| allowed.contains(&k.as_str())
             || matches!(k.as_str(), "type" | "timeout_ms" | "disabled")),
-        "Unsupported MCP field / 不支持此配置字段或授权设置"
+        pt(PMsg::WebUnsupportedMcpField)
     );
     if let Some(hint) = entry.get("type") {
         ensure!(
@@ -125,20 +124,20 @@ fn connection(name: &str, entry: &Value) -> Result<Value> {
             } else {
                 hint == "http" || hint == "streamable-http"
             },
-            "Transport mismatch / 连接方式不匹配"
+            pt(PMsg::WebTransportMismatch)
         );
     }
     if stdio {
         let cmd = entry["command"].as_str().ok_or_else(invalid)?;
         ensure!(
             !cmd.trim().is_empty() && !cmd.contains('\0'),
-            "Invalid command / 命令无效"
+            pt(PMsg::WebInvalidCommand)
         );
     } else {
         let mut headers = Vec::new();
         if let Some(values) = entry.get("headers") {
             for (k, v) in values.as_object().ok_or_else(invalid)? {
-                ensure!(!k.contains(':'), "Invalid header name / 请求头名称无效");
+                ensure!(!k.contains(':'), pt(PMsg::WebInvalidHeaderName));
                 headers.push(format!("{k}: {}", v.as_str().ok_or_else(invalid)?));
             }
         }
@@ -167,8 +166,10 @@ fn rewrite(
     configs: &[mcp::McpServerConfig],
 ) -> Result<String> {
     let mut root: Value = serde_json::from_str(before.unwrap_or("{}"))
-        .map_err(|_| anyhow::anyhow!("Cannot rewrite commented JSON / 请先处理配置文件中的注释"))?;
-    let obj = root.as_object_mut().context("Invalid MCP configuration")?;
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::WebRewriteCommentedJson)))?;
+    let obj = root
+        .as_object_mut()
+        .context(pt(PMsg::WebInvalidMcpConfiguration))?;
     let key = if obj.contains_key("servers") {
         "servers"
     } else {
@@ -178,40 +179,35 @@ fn rewrite(
         .entry(key)
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .context("Invalid MCP server list")?;
+        .context(pt(PMsg::WebInvalidMcpServerList))?;
     let batch = if let Some(name) = edit {
         json!({(name):config})
     } else {
         let input = config
             .as_object()
-            .context("Expected a JSON object / 请输入 JSON 对象")?;
+            .context(pt(PMsg::WebExpectedJsonObject))?;
         if input.contains_key("mcpServers") || input.contains_key("servers") {
-            ensure!(
-                input.len() == 1,
-                "Unexpected top-level fields / 请只提供服务列表"
-            );
+            ensure!(input.len() == 1, pt(PMsg::WebUnexpectedTopLevelFields));
             input.values().next().unwrap().clone()
         } else {
             config.clone()
         }
     };
-    let batch = batch
-        .as_object()
-        .context("Expected a server map / 请输入服务名称和配置")?;
-    ensure!(!batch.is_empty(), "No servers / 服务列表为空");
+    let batch = batch.as_object().context(pt(PMsg::WebExpectedServerMap))?;
+    ensure!(!batch.is_empty(), pt(PMsg::WebServers));
     for (name, definition) in batch {
         let existing = configs.iter().find(|c| c.name == *name);
         if edit.is_some() {
             ensure!(
                 existing.is_some_and(|c| c.source == McpConfigSource::User)
                     && servers.contains_key(name),
-                "Not a user server / 不是用户服务"
+                pt(PMsg::WebUserServer)
             );
         } else {
-            ensure!(valid(name), "Invalid server name / 服务名称无效");
+            ensure!(valid(name), pt(PMsg::WebInvalidServerName));
             ensure!(
                 existing.is_none() && !servers.contains_key(name),
-                "Server already exists / 存在重名服务，未导入"
+                pt(PMsg::WebServerAlreadyExists)
             );
         }
         let mut next = connection(name, definition)?;
@@ -237,7 +233,7 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
     let user = dirs.user();
     let name: &str = match &op {
         Change::ImportMcp { .. } => "",
-        Change::ReconnectMcp { .. } => anyhow::bail!("Live session required"),
+        Change::ReconnectMcp { .. } => anyhow::bail!(pt(PMsg::WebLiveSessionRequired)),
         Change::EditMcp { name, .. }
         | Change::ToggleMcp { name, .. }
         | Change::AddStdio { name, .. }
@@ -261,23 +257,20 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
                     && !name.starts_with('-')
                     && !name.ends_with('-')
                     && !name.contains("--"),
-                "Invalid skill name / 技能名称限 1–64 个字母、汉字、数字、下划线或短横线"
+                pt(PMsg::WebInvalidSkillName)
             );
             ensure!(
                 skill_registry(dirs, cwd).get(name).is_none(),
-                "Skill already exists / 技能已存在"
+                pt(PMsg::WebSkillAlreadyExists)
             );
             let dir = skills.join(name);
             ensure!(
                 !description.trim().is_empty()
                     && !description.contains(['\n', '\r'])
                     && !body.trim().is_empty(),
-                "Invalid skill / 请填写单行描述和指令"
+                pt(PMsg::WebInvalidSkill)
             );
-            ensure!(
-                !skills.is_symlink(),
-                "Linked skills directory / 技能目录为符号链接"
-            );
+            ensure!(!skills.is_symlink(), pt(PMsg::WebLinkedSkillsDirectory));
             fs::create_dir_all(&skills)?;
             fs::create_dir(&dir)?;
             let text = format!(
@@ -300,7 +293,7 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
                 .user_invocable()
                 .into_iter()
                 .find(|s| s.name == name && owned_skill(user, &s.source_path))
-                .ok_or_else(|| anyhow::anyhow!("Not a user skill / 不是用户技能"))?;
+                .ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebUserSkill)))?;
             let dir = skill.source_path.parent().unwrap();
             let backup = tempfile::Builder::new()
                 .prefix("removed-skill-")
@@ -312,17 +305,14 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
         _ => {}
     }
     let path = user.join("mcp.json");
-    ensure!(
-        !path.is_symlink(),
-        "Linked MCP configuration / 配置为符号链接"
-    );
+    ensure!(!path.is_symlink(), pt(PMsg::WebLinkedMcpConfiguration));
     let before = match fs::read_to_string(&path) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
     let configs = mcp::load_mcp_config_including_disabled(cwd, user)
-        .map_err(|_| anyhow::anyhow!("Invalid MCP configuration / 请检查 MCP 配置"))?;
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::WebInvalidMcpConfiguration)))?;
     let existing = configs.iter().find(|c| c.name == name);
     let next = if let Change::ImportMcp { config } = &op {
         rewrite(before.as_deref(), config, None, &configs)?
@@ -331,14 +321,14 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
     } else if let Change::ToggleMcp { disabled, .. } = &op {
         ensure!(
             existing.is_some_and(|c| c.source == McpConfigSource::User),
-            "Not a user server / 不是用户服务"
+            pt(PMsg::WebUserServer)
         );
         mcp::set_mcp_server_disabled_in_text(before.as_deref().unwrap_or(""), name, *disabled)
-            .map_err(|_| anyhow::anyhow!("Could not update MCP / 无法修改配置，请检查文件及注释"))?
+            .map_err(|_| anyhow::anyhow!(pt(PMsg::WebNotUpdateMcp)))?
     } else if matches!(op, Change::RemoveMcp { .. }) {
         ensure!(
             existing.is_some_and(|c| matches!(c.source, McpConfigSource::User)),
-            "Not a user server / 不是用户服务"
+            pt(PMsg::WebUserServer)
         );
         let mut root: Value = serde_json::from_str(before.as_deref().unwrap_or(""))?;
         let mut removed = false;
@@ -347,14 +337,11 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
                 removed |= map.remove(name).is_some();
             }
         }
-        ensure!(removed, "Server missing / 服务不存在");
+        ensure!(removed, pt(PMsg::WebServerMissing));
         format!("{}\n", serde_json::to_string_pretty(&root)?)
     } else {
-        ensure!(
-            valid(name),
-            "Invalid name / 名称仅支持英文、数字、点、下划线和短横线"
-        );
-        ensure!(existing.is_none(), "Server already exists / 服务已存在");
+        ensure!(valid(name), pt(PMsg::WebInvalidName));
+        ensure!(existing.is_none(), pt(PMsg::WebServerAlreadyExists));
         match &op {
             Change::AddHttp { url, .. } => {
                 mcp::merge_http_mcp_server_into_text(before.as_deref(), name, url, &[])
@@ -364,7 +351,7 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
             }
             _ => unreachable!(),
         }
-        .map_err(|_| anyhow::anyhow!("Invalid MCP entry / 请检查命令或 HTTP 地址"))?
+        .map_err(|_| anyhow::anyhow!(pt(PMsg::WebInvalidMcpEntry)))?
     };
     mcp::parse_mcp_servers(&next, McpConfigSource::User)
         .map_err(|_| anyhow::anyhow!("Invalid MCP configuration / MCP 配置无效"))?;
@@ -373,7 +360,7 @@ fn change(dirs: &ProductDirs, cwd: &Path, op: Change) -> Result<()> {
             Some(s) => fs::read_to_string(&path)? == s,
             None => !path.try_exists()?,
         },
-        "Configuration changed / 配置已变化，请刷新"
+        pt(PMsg::WebConfigurationChanged)
     );
     atomcode_capabilities::fs::atomic_write(&path, next.as_bytes(), 0o600)?;
     Ok(())
@@ -388,7 +375,7 @@ pub(crate) async fn apply(
     if !state.enforce_token {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"Authenticated daemon required / 请使用启用令牌认证的 daemon"})),
+            Json(json!({"error":pt(PMsg::WebAuthenticatedDaemonRequired)})),
         ));
     }
     let _guard = LOCK.lock().await;
@@ -444,15 +431,15 @@ pub(crate) async fn apply(
 
 /// Why a live action was not done, for the page to show. The runtime's own words
 /// stay out of it: they can quote a command, a header or an address.
-fn refusal(error: &crate::live_hub::HubError) -> &'static str {
+fn refusal(error: &crate::live_hub::HubError) -> std::borrow::Cow<'static, str> {
     use crate::live_hub::HubError;
     match error {
-        HubError::ActiveTurn => "A task is running. Try again when it has finished. / 任务正在进行，请等任务结束后再试。",
-        HubError::McpPaused => "MCP is paused in this session. Resume it first. / 本会话已暂停 MCP，请先恢复。",
+        HubError::ActiveTurn => pt(PMsg::WebTaskRunningTryAgainWhenFinished),
+        HubError::McpPaused => pt(PMsg::WebMcpPausedSessionResumeFirst),
         HubError::Unbound | HubError::StaleBinding | HubError::RuntimeGenerationChanged { .. } => {
-            "The session has changed. Refresh and check the active session. / 会话已变化，请刷新并检查当前会话。"
+            pt(PMsg::WebSessionChangedRefreshCheckActiveSession)
         }
-        _ => "The server did not start or could not be changed. Its status in the list says why. / 服务没有启动或修改成功，原因见列表中该服务的状态。",
+        _ => pt(PMsg::WebServerStartChangedStatusListSays),
     }
 }
 

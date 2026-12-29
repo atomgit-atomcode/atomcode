@@ -1,6 +1,7 @@
 //! Temporary owner for slash commands opened on an idle, independent WebUI session.
 use super::{ActiveChatRegistry, AppState, ChatOwner};
 use atomcode_coding::{CodingRuntimeEvent, CodingRuntimeHandle, RuntimeGeneration};
+use atomcode_config::i18n::{t, Msg};
 use axum::{
     extract::State,
     response::{IntoResponse, Response},
@@ -229,7 +230,7 @@ async fn open_menu(state: AppState, req: OpenMenu) -> anyhow::Result<serde_json:
     let resolved = super::resolve_chat_session(&dir, Some(&session))?;
     anyhow::ensure!(
         resolved.session_id == session,
-        "expected a canonical session id"
+        t(Msg::WebExpectedCanonicalSessionId)
     );
     let config = atomcode_config::ConfigStore::default_store().read()?.config;
     let (provider, _) = super::resolve_chat_provider(&config, None)?;
@@ -244,7 +245,7 @@ async fn open_menu(state: AppState, req: OpenMenu) -> anyhow::Result<serde_json:
     let admission = registry
         .reserve(Some(&session), None, ChatOwner::Menu)
         .await
-        .map_err(|_| anyhow::anyhow!("session busy"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::WebSessionBusy)))?;
     let id = admission.operation_id;
     let cancel = admission.cancellation;
     let abandoned = cancel.clone().drop_guard();

@@ -43,6 +43,7 @@
 //! group alike. A session that is not a uuid, or no screen at all, keeps the
 //! old behaviour rather than losing the row.
 
+use atomcode_config::i18n::{t, Msg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -188,7 +189,7 @@ pub(crate) fn use_command(name: &str, found: bool) -> atomcode_telemetry::Event 
                 serde_json::json!({
                     "command": name,
                     "duration_ms": 0,
-                    "message": format!("Unknown command: {name}"),
+                    "message": t(Msg::CliUnknownCommand { name: &name.to_string() }).into_owned(),
                 })
                 .to_string(),
             ),
@@ -312,7 +313,7 @@ mod tests {
             serde_json::from_str(&error_data.expect("a miss says what was typed")).unwrap();
         assert_eq!(detail["command"], "nope");
         assert_eq!(detail["duration_ms"], 0);
-        assert_eq!(detail["message"], "Unknown command: nope");
+        assert_eq!(detail["message"], "不认识的命令：nope");
     }
 
     /// A command is counted against the conversation it was run in.

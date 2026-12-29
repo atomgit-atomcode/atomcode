@@ -11,6 +11,7 @@ mod clipboard_mac;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -1113,9 +1114,7 @@ fn require_console_io(supported: bool) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "Windows interactive mode requires console input and output; this terminal provides pipes. \
-             In MobaXterm, launch with `winpty atomcode.exe` (for a local build: \
-             `winpty ./target/release/atomcode.exe`), or use Windows Terminal.",
+            pt(PMsg::TuiWindowsInteractiveModeRequiresConsoleInput),
         ))
     }
 }
@@ -1125,11 +1124,13 @@ fn require_utf8_code_pages(input: u32, output: u32) -> std::io::Result<()> {
     if input == 65001 && output == 65001 {
         return Ok(());
     }
-    Err(std::io::Error::other(format!(
-        "Could not set Windows console UTF-8 code pages (input {input}, output {output}). \
-         Legacy console paths may alter pasted Unicode characters, including emoji. \
-         Launch with cmd.exe /c \"chcp 65001 >nul & atomcode\" or use Windows Terminal."
-    )))
+    Err(std::io::Error::other(
+        pt(PMsg::TuiSetWindowsConsoleUtfCodePages {
+            input: &input.to_string(),
+            output: &output.to_string(),
+        })
+        .into_owned(),
+    ))
 }
 
 /// Check the input/output transport before launching either Windows screen.
@@ -1405,9 +1406,9 @@ impl Terminal {
         // Before a single byte is written: a console that will not execute
         // the sequences gets none of them, rather than a screenful of text.
         if !console_speaks_ansi() {
-            return Err(std::io::Error::other(
-                "this console cannot draw escape sequences; use an ANSI-capable terminal (such as Windows Terminal) or run `atomcode webui`",
-            ));
+            return Err(std::io::Error::other(pt(
+                PMsg::TuiConsoleDrawEscapeSequencesUseAnsi,
+            )));
         }
         crate::terminal_modes::take_input()?;
         let mut setup = TerminalSetup {
@@ -1946,8 +1947,11 @@ fn give_back_stderr(held: &StderrHeld) {
             let mut err = std::io::stderr();
             let _ = writeln!(
                 err,
-                "{n} bytes went to stderr; kept at {}",
-                held.path.display()
+                "{}",
+                pt(PMsg::TuiBytesWentStderrKept {
+                    n: &n.to_string(),
+                    path: &held.path.display().to_string()
+                })
             );
         }
     }
@@ -3760,8 +3764,8 @@ mod tests {
             let error = require_utf8_code_pages(input, output)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("pasted Unicode") && error.contains("emoji"));
-            assert!(error.contains(&format!("input {input}, output {output}")));
+            assert!(error.contains("粘贴的 Unicode") && error.contains("表情符号"));
+            assert!(error.contains(&format!("输入 {input}，输出 {output}")));
         }
     }
 

@@ -5,6 +5,7 @@
 //! authority to ([`super::authority`]). Otherwise the block stays as it is written: the
 //! model reads it, and running it is then an ordinary, approvable tool call.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -512,7 +513,7 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
         value
             .strip_prefix('[')
             .and_then(|v| v.strip_suffix(']'))
-            .ok_or("unclosed allowed-tools list")?
+            .ok_or_else(|| pt(PMsg::CapUnclosedAllowedToolsList))?
     } else {
         value
     };
@@ -540,7 +541,7 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
             ')' => {
                 depth = depth
                     .checked_sub(1)
-                    .ok_or("unbalanced allowed-tools pattern")?;
+                    .ok_or_else(|| pt(PMsg::CapUnbalancedAllowedToolsPattern))?;
                 token.push(ch);
             }
             ch if depth == 0 && (ch == ',' || (!inline_list && ch.is_whitespace())) => {
@@ -548,14 +549,14 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
                     out.push(fm_value(&token));
                     token.clear();
                 } else if inline_list {
-                    return Err("empty allowed-tools list entry".into());
+                    return Err(pt(PMsg::CapEmptyAllowedToolsListEntry).into());
                 }
             }
             _ => token.push(ch),
         }
     }
     if quote.is_some() || depth != 0 {
-        return Err("unclosed allowed-tools pattern or quote".into());
+        return Err(pt(PMsg::CapUnclosedAllowedToolsPatternQuote).into());
     }
     if !token.trim().is_empty() {
         out.push(fm_value(&token));
@@ -575,10 +576,10 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
                 .chars()
                 .any(|ch| ch.is_whitespace() || matches!(ch, '[' | ']' | '\'' | '"'))
         {
-            return Err("allowed-tools list entries must each name one tool or pattern".into());
+            return Err(pt(PMsg::CapAllowedToolsListEntriesEachName).into());
         }
         if entry.contains('(') && !entry.ends_with(')') {
-            return Err("invalid allowed-tools pattern".into());
+            return Err(pt(PMsg::CapInvalidAllowedToolsPattern).into());
         }
     }
     Ok(out)
@@ -625,7 +626,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
             }
             if let Some(value) = entry.strip_prefix("- ") {
                 if value.starts_with('[') {
-                    fm.tools_error = Some("nested allowed-tools lists are not tool names".into());
+                    fm.tools_error = Some(pt(PMsg::CapSkillToolsNested).into_owned());
                     fm.tools_error_line = Some(line_no);
                     continue;
                 }
@@ -635,14 +636,12 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                             .extend(tools.into_iter().map(|tool| (tool, line_no)));
                     }
                     _ => {
-                        fm.tools_error = Some(
-                            "allowed-tools list entries must each name one tool or pattern".into(),
-                        );
+                        fm.tools_error = Some(pt(PMsg::CapSkillToolsEntryOne).into_owned());
                         fm.tools_error_line = Some(line_no);
                     }
                 }
             } else {
-                fm.tools_error = Some("invalid allowed-tools list entry".into());
+                fm.tools_error = Some(pt(PMsg::CapSkillToolsEntryInvalid).into_owned());
                 fm.tools_error_line = Some(line_no);
             }
             continue;
@@ -667,9 +666,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
             // Both spellings describe one grant. Do not silently choose or merge
             // declarations when a skill supplies the field more than once.
             if tools_seen {
-                fm.tools_error = Some(
-                    "duplicate allowed-tools declaration (including allowed_tools alias)".into(),
-                );
+                fm.tools_error = Some(pt(PMsg::CapSkillToolsDuplicate).into_owned());
                 fm.tools_error_line = Some(line_no);
                 continue;
             }
@@ -687,8 +684,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
         } else if let Some(v) = line.strip_prefix("auto-load:") {
             if fm.auto_load != AutoLoad::Unspecified {
                 fm.auto_load = AutoLoad::Never;
-                fm.auto_load_error =
-                    Some("duplicate auto-load declaration; automatic loading disabled".into());
+                fm.auto_load_error = Some(pt(PMsg::CapSkillAutoLoadDuplicate).into_owned());
                 fm.auto_load_error_line = Some(line_no);
             } else {
                 fm.auto_load = match fm_value(without_yaml_comment(v))
@@ -700,7 +696,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                     "implementation" => AutoLoad::Implementation,
                     "off" | "never" | "false" => AutoLoad::Never,
                     _ => {
-                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use, implementation or off); automatic loading disabled".into());
+                        fm.auto_load_error = Some(pt(PMsg::CapSkillAutoLoadInvalid).into_owned());
                         fm.auto_load_error_line = Some(line_no);
                         AutoLoad::Never
                     }
@@ -724,9 +720,12 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                 "none" => fm.args_requirement = ArgsRequirement::None,
                 "" => {}
                 _ => {
-                    fm.args_error = Some(format!(
-                        "invalid args value `{value}` (expected `required`, `optional`, or `none`)"
-                    ));
+                    fm.args_error = Some(
+                        pt(PMsg::CapInvalidArgsValueExpectedRequiredOptional {
+                            value: &value.to_string(),
+                        })
+                        .into_owned(),
+                    );
                     fm.args_error_line = Some(line_no);
                 }
             }
@@ -806,20 +805,20 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
     // Count Unicode scalar values, not UTF-8 bytes: Chinese names have the
     // same 64-character budget as ASCII names. Keep separators unchanged.
     if name.is_empty() || name.chars().count() > 64 {
-        return Err("skill name must be 1-64 characters".into());
+        return Err(pt(PMsg::CapSkillNameCharacters).into());
     }
     if !name
         .chars()
         .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '/')
     {
-        return Err("skill name has invalid characters".into());
+        return Err(pt(PMsg::CapSkillNameInvalidCharacters).into());
     }
     if name.starts_with(['/', '-'])
         || name.ends_with(['/', '-'])
         || name.contains("//")
         || name.contains("--")
     {
-        return Err("skill name has a bad slash/hyphen position".into());
+        return Err(pt(PMsg::CapSkillNameBadSlashHyphenPosition).into());
     }
     Ok(())
 }
@@ -836,9 +835,7 @@ fn make_name(base: &str, namespace: Option<&str>) -> String {
 /// in front, which would hide the frontmatter's opening `---`.
 pub(super) fn read_skill_text(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let text = String::from_utf8(bytes).map_err(|_| {
-        "the file is not saved as UTF-8 (it may be GBK or UTF-16); re-save it as UTF-8".to_string()
-    })?;
+    let text = String::from_utf8(bytes).map_err(|_| pt(PMsg::CapSkillNotUtf8).into_owned())?;
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_string(),
         None => text,
@@ -851,7 +848,7 @@ pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<P
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| ParseError::new("invalid file name"))?;
+        .ok_or_else(|| ParseError::new(pt(PMsg::CapSkillFileNameInvalid)))?;
     build_skill(
         &content,
         stem,
@@ -891,7 +888,7 @@ pub(crate) fn parse_skill_dir(
     let dir_name = skill_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| ParseError::new("invalid directory name"))?;
+        .ok_or_else(|| ParseError::new(pt(PMsg::CapSkillDirNameInvalid)))?;
     build_skill(
         &content,
         unversioned_install_name(dir_name),
@@ -1024,7 +1021,7 @@ fn build_skill(
         {
             warnings.push(ParsedWarning::at(
                 fm.display_name_line,
-                "invalid display-name: expected at most 128 visible characters; using skill name",
+                pt(PMsg::CapSkillDisplayNameInvalid),
             ));
             None
         } else {

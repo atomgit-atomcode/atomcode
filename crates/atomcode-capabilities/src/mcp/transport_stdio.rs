@@ -2,6 +2,7 @@
 //!
 //! Communicates with MCP servers via subprocess stdin/stdout using JSON-RPC.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -274,9 +275,12 @@ impl StdioClient {
 
         crate::mcp::util::suppress_console_window(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn MCP server: {}", self.command))?;
+        let mut child = cmd.spawn().with_context(|| {
+            t(Msg::CapFailedSpawnMcpServer {
+                command: &self.command.to_string(),
+            })
+            .into_owned()
+        })?;
 
         let stdin = child.stdin.take().context("Failed to get stdin")?;
         let stdout = child.stdout.take().context("Failed to get stdout")?;
@@ -523,7 +527,10 @@ impl StdioClient {
             output = stderr.tail(&self.env);
         }
         let summary = match exit {
-            Some(status) => format!("MCP server exited while starting ({status})"),
+            Some(status) => t(Msg::CapMcpServerExitedWhileStarting {
+                status: &status.to_string(),
+            })
+            .into_owned(),
             None => format!("{error:#}"),
         };
         match (exit, output) {

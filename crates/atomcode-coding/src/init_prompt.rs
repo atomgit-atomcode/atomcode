@@ -1,6 +1,7 @@
 //! Prompt submitted by `/init`: the driver selects the current UI language and
 //! may append user-owned requirements from a configured UTF-8 file.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::{fs::File, io::Read};
 
@@ -82,18 +83,20 @@ pub fn build_init_prompt(
     };
     let path = resolve_custom_prompt_path(custom_file, config_dir);
     let file = File::open(&path).map_err(|error| {
-        format!(
-            "failed to read custom /init prompt {}: {error}",
-            path.display()
-        )
+        t(Msg::RunFailedReadCustomInitPrompt {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
     })?;
     let size = file
         .metadata()
         .map_err(|error| {
-            format!(
-                "failed to inspect custom /init prompt {}: {error}",
-                path.display()
-            )
+            t(Msg::RunFailedInspectCustomInitPrompt {
+                path: &path.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
         })?
         .len();
     if size > MAX_CUSTOM_INIT_PROMPT_BYTES {
@@ -105,23 +108,28 @@ pub fn build_init_prompt(
     file.take(MAX_CUSTOM_INIT_PROMPT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| {
-            format!(
-                "failed to read custom /init prompt {}: {error}",
-                path.display()
-            )
+            t(Msg::RunFailedReadCustomInitPrompt {
+                path: &path.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
         })?;
     if bytes.len() as u64 > MAX_CUSTOM_INIT_PROMPT_BYTES {
         return Err(custom_prompt_too_large(&path, bytes.len() as u64));
     }
     let custom = String::from_utf8(bytes).map_err(|error| {
-        format!(
-            "custom /init prompt must be UTF-8 ({}): {error}",
-            path.display()
-        )
+        t(Msg::RunCustomInitPromptUtf {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
     })?;
     let custom = custom.trim();
     if custom.is_empty() {
-        return Err(format!("custom /init prompt is empty: {}", path.display()));
+        return Err(t(Msg::RunCustomInitPromptEmpty {
+            path: &path.display().to_string(),
+        })
+        .into_owned());
     }
     Ok(format!(
         "{builtin}\n\n=== CUSTOM /init REQUIREMENTS ===\n{custom}"
@@ -129,10 +137,12 @@ pub fn build_init_prompt(
 }
 
 fn custom_prompt_too_large(path: &Path, actual: u64) -> String {
-    format!(
-        "custom /init prompt is too large: {} is {actual} bytes; maximum is {MAX_CUSTOM_INIT_PROMPT_BYTES} bytes",
-        path.display()
-    )
+    t(Msg::RunCustomInitPromptTooLargeBytes {
+        path: &path.display().to_string(),
+        actual: &actual.to_string(),
+        max_custom_init_prompt_bytes: &MAX_CUSTOM_INIT_PROMPT_BYTES.to_string(),
+    })
+    .into_owned()
 }
 
 fn resolve_custom_prompt_path(path: &Path, config_dir: &Path) -> PathBuf {

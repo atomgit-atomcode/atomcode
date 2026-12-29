@@ -6,6 +6,7 @@ use atomcode_capabilities::{
     plugin::{self, installer, marketplace, InstallScope},
     ProductDirs,
 };
+use atomcode_config::i18n::{t, Msg};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ fn source() -> Result<&'static str> {
         .iter()
         .find(|url| url.ends_with("/atomcode-plugins-official.git"))
         .map(String::as_str)
-        .context("SkillHub disabled / 当前发行版未配置官方市场")
+        .context(t(Msg::WebSkillhubDisabled))
 }
 
 fn registered(dirs: &ProductDirs) -> Result<Option<marketplace::MarketplaceInfo>> {
@@ -27,10 +28,7 @@ fn registered(dirs: &ProductDirs) -> Result<Option<marketplace::MarketplaceInfo>
         .into_iter()
         .find(|m| m.name == MARKET);
     if let Some(m) = &found {
-        ensure!(
-            m.source == source()?,
-            "Marketplace source mismatch / 同名市场来源与官方配置不符"
-        );
+        ensure!(m.source == source()?, t(Msg::WebMarketplaceSourceMismatch));
     }
     Ok(found)
 }
@@ -48,15 +46,15 @@ fn catalog(dirs: &ProductDirs, writable: bool) -> Result<Value> {
     let raw = include_str!("../../../site/skillhub/skills-data.js");
     let text = raw
         .split_once("window.SKILLS_DATA=")
-        .context("Missing SkillHub data")?
+        .context(t(Msg::WebMissingSkillhubData))?
         .1;
     let data: Value = serde_json::from_str(text.trim().trim_end_matches(';'))?;
     let mut entries = BTreeMap::new();
     for item in data["skills"]
         .as_array()
-        .context("Invalid SkillHub catalog")?
+        .context(t(Msg::WebInvalidSkillhubCatalog))?
     {
-        let name = marketplace::sanitize_name(item["n"].as_str().context("Invalid name")?);
+        let name = marketplace::sanitize_name(item["n"].as_str().context(t(Msg::WebInvalidName))?);
         entries.insert(
             name,
             json!({
@@ -68,7 +66,7 @@ fn catalog(dirs: &ProductDirs, writable: bool) -> Result<Value> {
     let registered = registered(dirs)?;
     if let Some(m) = &registered {
         let root = plugin::marketplaces_root(dirs.user())
-            .context("No plugin home")?
+            .context(t(Msg::WebPluginHome))?
             .join(MARKET);
         if root.exists() {
             if let Some(manifest) = plugin::load_marketplace_manifest(&root)? {
@@ -104,8 +102,11 @@ fn catalog(dirs: &ProductDirs, writable: bool) -> Result<Value> {
     Ok(json!({"items":rows,"categories":data["cats"],"writable":writable && source().is_ok()}))
 }
 
-fn failure(message: &str) -> (StatusCode, Json<Value>) {
-    (StatusCode::CONFLICT, Json(json!({"error":message})))
+fn failure(message: impl AsRef<str>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error":message.as_ref()})),
+    )
 }
 
 pub(crate) async fn list(State(state): State<AppState>) -> Reply {
@@ -113,11 +114,9 @@ pub(crate) async fn list(State(state): State<AppState>) -> Reply {
     let writable = state.enforce_token;
     tokio::task::spawn_blocking(move || catalog(&dirs, writable))
         .await
-        .map_err(|_| failure("SkillHub unavailable / 技能市场不可用"))?
+        .map_err(|_| failure(t(Msg::WebSkillhubUnavailable)))?
         .map(Json)
-        .map_err(|_| {
-            failure("Check official marketplace registration / 请检查官方市场来源和目录文件")
-        })
+        .map_err(|_| failure(t(Msg::WebCheckOfficialMarketplaceRegistration)))
 }
 
 #[derive(Deserialize)]
@@ -145,16 +144,16 @@ fn run(dirs: &ProductDirs, action: Action) -> Result<()> {
     };
     ensure!(
         !name.is_empty() && marketplace::sanitize_name(name) == *name,
-        "Invalid plugin name"
+        t(Msg::WebInvalidPluginName)
     );
     let present = installed(dirs)?.contains(name);
     if matches!(action, Action::Uninstall { .. }) {
-        ensure!(present, "Not installed");
+        ensure!(present, t(Msg::WebInstalled));
         return installer::uninstall(dirs, name, MARKET, InstallScope::User);
     }
     ensure!(
         present == matches!(action, Action::Update { .. }),
-        "Installation changed"
+        t(Msg::WebInstallationChanged)
     );
     let market = match current {
         Some(m) => m,
@@ -162,7 +161,7 @@ fn run(dirs: &ProductDirs, action: Action) -> Result<()> {
     };
     ensure!(
         market.name == MARKET && market.source == url && market.plugins.contains(name),
-        "Plugin unavailable"
+        t(Msg::WebPluginUnavailable)
     );
     if present {
         installer::refresh_user_plugin(dirs, name, MARKET)?;
@@ -176,16 +175,17 @@ pub(crate) async fn apply(State(state): State<AppState>, Json(action): Json<Acti
     if !state.enforce_token {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"Authentication required / 需要令牌认证"})),
+            Json(json!({"error":t(Msg::WebAuthenticationRequired)})),
         ));
     }
     let dirs = atomcode_coding::config::product_dirs_from_env();
     let message = match action {
-        Action::Update { .. } => "Update failed. Check the catalog and network connection. / 更新失败，请检查目录和网络连接。",
-        Action::Sync => "Could not sync SkillHub. Check Git and network access. / 同步失败，请检查 Git 和网络连接。",
-        Action::Uninstall { .. } => "Uninstall failed. Refresh the list. / 卸载失败，请刷新列表。",
-        Action::Install { .. } => "Install failed. Sync the catalog and check Git access. / 安装失败，请同步目录并检查 Git 访问权限。",
+        Action::Update { .. } => t(Msg::WebUpdateFailedCheckCatalogNetworkConnection),
+        Action::Sync => t(Msg::WebSyncSkillhubCheckGitNetworkAccess),
+        Action::Uninstall { .. } => t(Msg::WebUninstallFailedRefreshList),
+        Action::Install { .. } => t(Msg::WebInstallFailedSyncCatalogCheckGit),
     };
+    let said = message.clone();
     // Keep the write serialized even if the browser disconnects during Git.
     tokio::spawn(async move {
         // Its own lock: Git may take minutes, and an MCP or skill change writes none
@@ -197,13 +197,13 @@ pub(crate) async fn apply(State(state): State<AppState>, Json(action): Json<Acti
             Ok(Ok(())) => Ok(super::mcp_reload().await),
             Ok(Err(error)) => {
                 tracing::warn!("SkillHub change failed: {error:#}");
-                Err(failure(message))
+                Err(failure(&said))
             }
-            Err(_) => Err(failure(message)),
+            Err(_) => Err(failure(&said)),
         }
     })
     .await
-    .map_err(|_| failure(message))?
+    .map_err(|_| failure(&message))?
 }
 
 #[cfg(test)]

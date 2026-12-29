@@ -18,6 +18,7 @@
 //! 是记下这件活,等它落地之后把它卸掉——否则磁盘上会留下一个人已经放弃、却装好了
 //! 的插件。老前端在模态里做的也是这件事（`cancelled_installs`）。
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -522,7 +523,7 @@ impl Plugins for DiskPlugins {
             // The panel lists a digest for every package it offers to trust;
             // without one there is nothing the person saw to approve.
             let expected = digest
-                .ok_or_else(|| "Missing installed package digest".to_owned())?
+                .ok_or_else(|| pt(PMsg::CliMissingInstalledPackageDigest).into_owned())?
                 .to_owned();
             spawn(move || dsh_trust::trust_for_digest(&dirs, &package, &expected))
                 .await?

@@ -31,6 +31,7 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{Client, ConnectionTo};
 use atomcode_capabilities::tools::todo::{TodoItem, TodoStatus};
 use atomcode_coding::RuntimeMode;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_host_api::{HostCommand, HostReply};
 use atomcode_kernel::event::AgentCommand;
 
@@ -40,10 +41,10 @@ use crate::acp::options::{
 use crate::acp::sessions::Sessions;
 
 /// One command this channel advertises and runs itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct AcpCommand {
     pub name: &'static str,
-    pub desc: &'static str,
+    pub desc: Msg<'static>,
 }
 
 /// What the ACP channel offers. Identical to the set that used to come from
@@ -52,63 +53,63 @@ pub struct AcpCommand {
 const ACP_COMMANDS: &[AcpCommand] = &[
     AcpCommand {
         name: "model",
-        desc: "Switch provider / model",
+        desc: Msg::AcpAboutModel,
     },
     AcpCommand {
         name: "status",
-        desc: "Show session status",
+        desc: Msg::AcpAboutStatus,
     },
     AcpCommand {
         name: "config",
-        desc: "Show config path",
+        desc: Msg::AcpAboutConfig,
     },
     AcpCommand {
         name: "diff",
-        desc: "Show git diff",
+        desc: Msg::AcpAboutDiff,
     },
     AcpCommand {
         name: "usage",
-        desc: "Show CodingPlan usage (tabs: current / overview / models)",
+        desc: Msg::AcpAboutUsage,
     },
     AcpCommand {
         name: "cost",
-        desc: "Show this session's token usage (any model)",
+        desc: Msg::AcpAboutCost,
     },
     AcpCommand {
         name: "context",
-        desc: "Show context budget breakdown",
+        desc: Msg::AcpAboutContext,
     },
     AcpCommand {
         name: "compact",
-        desc: "Compact conversation history",
+        desc: Msg::AcpAboutCompact,
     },
     AcpCommand {
         name: "undo",
-        desc: "Undo a turn (memory rollback): /undo or /undo N",
+        desc: Msg::AcpAboutUndo,
     },
     AcpCommand {
         name: "plan",
-        desc: "Switch to Plan mode (read-only exploration)",
+        desc: Msg::AcpAboutPlan,
     },
     AcpCommand {
         name: "build",
-        desc: "Switch to Build mode (full execution)",
+        desc: Msg::AcpAboutBuild,
     },
     AcpCommand {
         name: "auto",
-        desc: "Switch to Auto mode (auto-approve all tools)",
+        desc: Msg::AcpAboutAuto,
     },
     AcpCommand {
         name: "effort",
-        desc: "Model reasoning effort control (off / low / medium / high / xhigh / max)",
+        desc: Msg::AcpAboutEffort,
     },
     AcpCommand {
         name: "help",
-        desc: "Show this help",
+        desc: Msg::AcpAboutHelp,
     },
     AcpCommand {
         name: "todo",
-        desc: "Show the todo list; /todo add <task> appends one, /todo clear wipes it",
+        desc: Msg::AcpAboutTodo,
     },
 ];
 
@@ -122,11 +123,14 @@ struct Advert {
     hint: Option<String>,
 }
 
-const LOCAL_HINTS: &[(&str, &str)] = &[
-    ("undo", "N (optional; default 1)"),
-    ("effort", "high | max | off"),
-    ("model", "<model id>"),
-];
+fn local_hint(name: &str) -> Option<String> {
+    Some(match name {
+        "undo" => t(Msg::AcpHintUndo).into_owned(),
+        "effort" => "high | max | off".to_string(),
+        "model" => t(Msg::AcpHintModel).into_owned(),
+        _ => return None,
+    })
+}
 
 /// Everything this session offers: the commands this channel runs itself, and
 /// the ones the agent registered.
@@ -143,11 +147,8 @@ fn adverts(catalog: &[atomcode_kernel::agent::CommandDescription]) -> Vec<Advert
         .iter()
         .map(|c| Advert {
             name: c.name.to_string(),
-            about: c.desc.to_string(),
-            hint: LOCAL_HINTS
-                .iter()
-                .find(|(name, _)| *name == c.name)
-                .map(|(_, hint)| (*hint).to_string()),
+            about: t(c.desc).into_owned(),
+            hint: local_hint(c.name),
         })
         .collect();
     for command in catalog {
@@ -323,7 +324,7 @@ pub async fn execute_slash_command(
         "config" => Some(config_text()),
         _ => return None,
     };
-    let text = out.unwrap_or_else(|| "acp: session is no longer available".to_string());
+    let text = out.unwrap_or_else(|| t(Msg::AcpSessionGone).into_owned());
     Some(SlashReply { text, plan })
 }
 
@@ -368,10 +369,15 @@ async fn context_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
     else {
         return None;
     };
-    Some(format!(
-        "context: {used}/{window} tokens ({:.1}%)\nmodel: {model}",
-        percent(used, window),
-    ))
+    Some(
+        t(Msg::AcpContext {
+            used: &used.to_string(),
+            window: &window.to_string(),
+            percent: &format!("{:.1}", percent(used, window)),
+            model: &model,
+        })
+        .into_owned(),
+    )
 }
 
 /// How full a window is, without dividing by a window nobody knows.
@@ -391,9 +397,9 @@ async fn status_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
             state.cwd.display().to_string(),
             state.current_mode.label().to_string(),
             select_current(&state.config_options, REASONING_EFFORT_CONFIG_ID)
-                .unwrap_or_else(|| "off (API default)".to_string()),
+                .unwrap_or_else(|| t(Msg::AcpOffDefault).into_owned()),
             select_current(&state.config_options, MODEL_CONFIG_ID)
-                .unwrap_or_else(|| "(default)".to_string()),
+                .unwrap_or_else(|| t(Msg::AcpDefault).into_owned()),
             state.usage,
             state.control.clone(),
             state.native_id.clone(),
@@ -406,16 +412,26 @@ async fn status_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
         })
         .await
     {
-        Ok(HostReply::Context { window, used, .. }) => format!(
-            "\ncontext: {used}/{window} tokens ({:.1}%)",
-            percent(used, window)
-        ),
+        Ok(HostReply::Context { window, used, .. }) => t(Msg::AcpContextNote {
+            used: &used.to_string(),
+            window: &window.to_string(),
+            percent: &format!("{:.1}", percent(used, window)),
+        })
+        .into_owned(),
         _ => String::new(),
     };
-    Some(format!(
-        "mode: {mode}\nmodel: {model}\ncwd: {cwd}\nreasoning effort: {effort}\nusage: {} prompt + {} completion tokens{ctx_note}",
-        usage.0, usage.1,
-    ))
+    Some(
+        t(Msg::AcpStatus {
+            mode: &mode,
+            model: &model,
+            cwd: &cwd,
+            effort: &effort,
+            prompt: &usage.0.to_string(),
+            completion: &usage.1.to_string(),
+            context: &ctx_note,
+        })
+        .into_owned(),
+    )
 }
 
 async fn usage_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
@@ -423,12 +439,14 @@ async fn usage_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
         let map = sessions.lock().await;
         map.get(sid.0.as_ref())?.usage
     };
-    Some(format!(
-        "prompt tokens: {}\ncompletion tokens: {}\ntotal: {}\n(cost requires a pricing table; see /usage)",
-        usage.0,
-        usage.1,
-        usage.0 + usage.1,
-    ))
+    Some(
+        t(Msg::AcpUsage {
+            prompt: &usage.0.to_string(),
+            completion: &usage.1.to_string(),
+            total: &(usage.0 + usage.1).to_string(),
+        })
+        .into_owned(),
+    )
 }
 
 /// The `todowrite` call the session writes for `/todo <args>`, for keeping this
@@ -455,7 +473,7 @@ async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
         state.todos.clone()
     };
     if todos.is_empty() {
-        Some("no plan yet — ask the agent to outline steps with the todo tool.".to_string())
+        Some(t(Msg::AcpNoPlan).into_owned())
     } else {
         Some(render_todos_text(&todos, false))
     }
@@ -504,7 +522,7 @@ async fn undo_from(
         None
     } else {
         let Some(nth) = arg.parse::<usize>().ok().filter(|nth| *nth > 0) else {
-            return Err("undo: N must be a number, 1 or more".to_string());
+            return Err(t(Msg::AcpUndoNumber).into_owned());
         };
         let points = match control
             .call(HostCommand::RewindPoints {
@@ -521,7 +539,12 @@ async fn undo_from(
         };
         match points.get(nth - 1) {
             Some(point) => Some(point.turn),
-            None => return Err(format!("undo: only {} turn(s) to go back to", points.len())),
+            None => {
+                return Err(t(Msg::AcpUndoOnly {
+                    turns: &points.len().to_string(),
+                })
+                .into_owned())
+            }
         }
     };
     match control
@@ -533,8 +556,11 @@ async fn undo_from(
         .await
     {
         Ok(HostReply::Undone { prompt, .. }) => Ok(match prompt {
-            Some(text) => format!("undo: back to before `{}`", first_line_capped(&text, 60)),
-            None => "undo: back one turn".to_string(),
+            Some(text) => t(Msg::AcpUndoBefore {
+                prompt: &first_line_capped(&text, 60),
+            })
+            .into_owned(),
+            None => t(Msg::AcpUndoOne).into_owned(),
         }),
         other => Err(undo_failed(other)),
     }
@@ -546,10 +572,10 @@ fn undo_failed(answer: Result<HostReply, atomcode_host_api::HostError>) -> Strin
         Err(error) => crate::tui_rewind::said(error),
         Ok(reply) => {
             tracing::warn!(?reply, "acp: the host answered an undo with something else");
-            "the host gave an answer this version does not know".to_string()
+            t(Msg::AcpUndoUnknownAnswer).into_owned()
         }
     };
-    format!("undo failed: {why}")
+    t(Msg::AcpUndoFailed { why: &why }).into_owned()
 }
 
 /// A prompt's first line, short enough for one line of output.
@@ -570,11 +596,18 @@ async fn compact_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
     // The kernel compacts the session snapshot; focus is provider-specific and
     // rarely used — default to the whole conversation.
     match commands.send(AgentCommand::Compact { focus: None }) {
-        Ok(()) => Some(format!(
-            "compact requested for {}; the next request continues on the compacted context",
-            cwd.display()
-        )),
-        Err(e) => Some(format!("compact failed: {e}")),
+        Ok(()) => Some(
+            t(Msg::AcpCompactRequested {
+                cwd: &cwd.display().to_string(),
+            })
+            .into_owned(),
+        ),
+        Err(e) => Some(
+            t(Msg::AcpCompactFailed {
+                error: &e.to_string(),
+            })
+            .into_owned(),
+        ),
     }
 }
 
@@ -595,7 +628,7 @@ async fn diff_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<St
         .unwrap_or_default();
     let trimmed: String = raw.chars().take(2000).collect();
     if trimmed.trim().is_empty() {
-        Some("git diff: no changes".to_string())
+        Some(t(Msg::AcpNoChanges).into_owned())
     } else {
         Some(trimmed)
     }
@@ -624,7 +657,13 @@ async fn set_config_text(
         SessionConfigOptionValue::value_id(value.to_string()),
     );
     match handle_set_session_config_option(sessions, cx, &req).await {
-        Ok(_) => Some(format!("/{cmd}: {value} applied")),
+        Ok(_) => Some(
+            t(Msg::AcpApplied {
+                command: cmd,
+                value,
+            })
+            .into_owned(),
+        ),
         Err(e) => Some(format!("/{cmd}: {e}")),
     }
 }
@@ -681,9 +720,9 @@ pub fn plan_update_from_todos_v2(
 
 /// `/help` output — the ACP-usable subset of the single command table.
 fn help_text() -> String {
-    let mut out = String::from("available commands:\n");
+    let mut out = t(Msg::AcpAvailableCommands).into_owned();
     for c in ACP_COMMANDS {
-        out.push_str(&format!("  /{} - {}\n", c.name, c.desc));
+        out.push_str(&format!("  /{} - {}\n", c.name, t(c.desc)));
     }
     out
 }
@@ -694,16 +733,31 @@ fn config_text() -> String {
     let path = atomcode_coding::config::product_dirs_from_env()
         .user()
         .join("config.toml");
-    format!(
-        "config path: {} (set {} to override)",
-        path.display(),
-        atomcode_config::distribution::HOME_ENV
-    )
+    t(Msg::AcpConfigPath {
+        path: &path.display().to_string(),
+        variable: atomcode_config::distribution::HOME_ENV,
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What this channel says to a person follows the interface language, the
+    /// command descriptions an editor lists included.
+    #[test]
+    fn an_editor_is_answered_in_the_interface_language() {
+        let chinese = |text: &str| text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        for command in ACP_COMMANDS {
+            assert!(chinese(&t(command.desc)), "{}", command.name);
+        }
+        for advert in available_acp_commands(&[]) {
+            assert!(chinese(&advert.description), "{}", advert.name);
+        }
+        assert!(help_text().starts_with("可用命令"), "{}", help_text());
+        assert!(config_text().starts_with("配置文件"), "{}", config_text());
+    }
 
     #[test]
     fn acp_catalog_is_sorted_and_filtered() {
@@ -916,7 +970,7 @@ mod tests {
         sessions.lock().await.get_mut("acp-n1").unwrap().control = host.clone();
         assert_eq!(
             undo_text(&sessions, &SessionId::new("acp-n1"), "").await,
-            Some(Ok("undo: back to before `question`".to_string()))
+            Some(Ok("撤销：已退回到「question」之前".to_string()))
         );
         assert!(matches!(
             host.asked.lock().unwrap().as_slice(),
@@ -935,7 +989,7 @@ mod tests {
         for arg in ["abc", "0", "-1", "1 2"] {
             assert_eq!(
                 undo_from(&host, "n1".into(), 1, arg).await,
-                Err("undo: N must be a number, 1 or more".to_string()),
+                Err("撤销：N 必须是大于等于 1 的数字".to_string()),
                 "{arg}"
             );
         }
@@ -1002,7 +1056,7 @@ mod tests {
                 .iter()
                 .find(|c| c.name == "status")
                 .map(|c| c.description.clone()),
-            Some("Show session status".into()),
+            Some("查看会话状态".into()),
             "the local sentence stays for the local command"
         );
         assert_eq!(

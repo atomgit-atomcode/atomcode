@@ -260,8 +260,9 @@ export function retainContinuedUserInput<T extends { goal_question_pending?: boo
 /**
  * Whether a runtime failure is a session another atomcode holds (a terminal
  * window, VS Code). The session store's own wording is all the wire carries,
- * so this is where it is read — one place, not a `.includes` per caller.
+ * so this is where it is read — one place, not a `.includes` per caller. The
+ * daemon words it in its own language, which need not be this page's.
  */
 export function sessionHeldElsewhere(message: string | undefined): boolean {
-  return !!message && message.includes('already in use');
+  return !!message && (message.includes('already in use') || message.includes('已被另一个运行环境使用'));
 }

@@ -24,7 +24,7 @@ pub mod usage;
 // `atomcode_auth::gateway_crypto` now — this crate is the CodingPlan REST/usage/setup business
 // layer only. Consumers that need signing import from `atomcode_auth::gateway_crypto` directly.
 
-pub use client::{api_base_url, is_auth_expired, AuthExpired, Client};
+pub use client::{api_base_url, is_auth_expired, AuthExpired, Client, NotLoggedIn};
 pub use setup::{
     catalog_change, merge_successful_config, refresh_models, run, CatalogChange,
     DefaultModelPolicy, RefreshOutcome, RefreshSkip, SetupReport, StepResult,

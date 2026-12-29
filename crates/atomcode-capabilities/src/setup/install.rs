@@ -5,6 +5,7 @@
 use crate::setup::error::{SetupError, SetupResult};
 use crate::setup::fs_atomic::atomic_write;
 use crate::setup::types::*;
+use atomcode_i18n::product::{t, Msg};
 use std::path::PathBuf;
 
 /// The block appended to `.gitignore`: the project dir's machine-local subdir.
@@ -118,10 +119,10 @@ impl InstalledTxn {
         if failed.is_empty() {
             RollbackOutcome::Clean
         } else {
-            let hint = format!(
-                "Some files were not restored. Backup remains at {} — restore manually with `cp -r`",
-                self.backup_dir.display()
-            );
+            let hint = t(Msg::CapSomeFilesRestoredBackupRemainsRestore {
+                backup_dir: &self.backup_dir.display().to_string(),
+            })
+            .into_owned();
             RollbackOutcome::Partial {
                 restored,
                 failed,

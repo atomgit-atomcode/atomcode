@@ -1,5 +1,6 @@
 //! Tool presentation shared by live updates, replay, and permission requests.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -39,35 +40,37 @@ impl ToolDisplay {
                 .filter(|s| !s.trim().is_empty())
         };
         let (kind, action, detail) = match name {
-            "read_file" => (Kind::Read, "Read", text("file_path")),
-            "open_file" => (Kind::Read, "Open", text("file_path")),
-            "list_directory" => (Kind::Read, "List", text("path")),
-            "import_patch" => (Kind::Read, "Import patch", text("file_path")),
-            "fetch_output" | "read_artifact" | "git_status" => (Kind::Read, name, None),
-            "edit_file" => (Kind::Edit, "Edit", text("file_path")),
-            "write_file" => (Kind::Edit, "Write", text("file_path")),
-            "search_replace" => (Kind::Edit, "Replace", text("search")),
-            "apply_patch" => (Kind::Edit, "Apply patch", None),
-            "parallel_edit" => (Kind::Edit, "Edit files in parallel", None),
-            "delete_file" => (Kind::Delete, "Delete", text("file_path")),
-            "move_file" | "rename_file" => (Kind::Move, "Move", text("file_path")),
-            "grep" | "glob" | "ast_grep" => (Kind::Search, "Search for", text("pattern")),
-            "web_search" => (Kind::Search, "Search the web for", text("query")),
-            "web_fetch" => (Kind::Fetch, "Fetch", text("url")),
+            "read_file" => (Kind::Read, t(Msg::AcpToolRead), text("file_path")),
+            "open_file" => (Kind::Read, t(Msg::AcpToolOpen), text("file_path")),
+            "list_directory" => (Kind::Read, t(Msg::AcpToolList), text("path")),
+            "import_patch" => (Kind::Read, t(Msg::AcpToolImportPatch), text("file_path")),
+            "fetch_output" | "read_artifact" | "git_status" => (Kind::Read, name.into(), None),
+            "edit_file" => (Kind::Edit, t(Msg::AcpToolEdit), text("file_path")),
+            "write_file" => (Kind::Edit, t(Msg::AcpToolWrite), text("file_path")),
+            "search_replace" => (Kind::Edit, t(Msg::AcpToolReplace), text("search")),
+            "apply_patch" => (Kind::Edit, t(Msg::AcpToolApplyPatch), None),
+            "parallel_edit" => (Kind::Edit, t(Msg::AcpToolEditFilesInParallel), None),
+            "delete_file" => (Kind::Delete, t(Msg::AcpToolDelete), text("file_path")),
+            "move_file" | "rename_file" => (Kind::Move, t(Msg::AcpToolMove), text("file_path")),
+            "grep" | "glob" | "ast_grep" => {
+                (Kind::Search, t(Msg::AcpToolSearchFor), text("pattern"))
+            }
+            "web_search" => (Kind::Search, t(Msg::AcpToolSearchTheWebFor), text("query")),
+            "web_fetch" => (Kind::Fetch, t(Msg::AcpToolFetch), text("url")),
             "bash" | "bash_start" | "powershell" | "pwsh" => (
                 Kind::Execute,
-                "Run",
+                t(Msg::AcpToolRun),
                 text("command").or_else(|| text("cmd")),
             ),
-            "bash_poll" => (Kind::Read, "Check command", text("job_id")),
-            "bash_stop" => (Kind::Execute, "Stop command", text("job_id")),
-            "todowrite" | "todo" => (Kind::Think, "Update plan", None),
-            "report_finding" => (Kind::Other, "Report", text("title")),
-            _ => (Kind::Other, name, None),
+            "bash_poll" => (Kind::Read, t(Msg::AcpToolCheckCommand), text("job_id")),
+            "bash_stop" => (Kind::Execute, t(Msg::AcpToolStopCommand), text("job_id")),
+            "todowrite" | "todo" => (Kind::Think, t(Msg::AcpToolUpdatePlan), None),
+            "report_finding" => (Kind::Other, t(Msg::AcpToolReport), text("title")),
+            _ => (Kind::Other, name.into(), None),
         };
         let title = match detail.and_then(display_detail) {
             Some(detail) => format!("{action} {detail}"),
-            None => action.to_owned(),
+            None => action.into_owned(),
         };
         let locations = match name {
             "read_file" => {
@@ -127,20 +130,26 @@ pub(super) fn proposed_edit(name: &str, args: Option<&Value>) -> Option<String> 
             .map(preview_fragment)
     };
     match name {
-        "edit_file" => Some(format!(
-            "Proposed replacement fragment\n\nBefore:\n{}\n\nAfter:\n{}",
-            text("old_string")?,
-            text("new_string")?,
-        )),
-        "write_file" => Some(format!(
-            "Proposed full file contents\n\n{}",
-            text("content")?
-        )),
-        "search_replace" => Some(format!(
-            "Proposed search and replacement\n\nSearch:\n{}\n\nReplacement:\n{}",
-            text("search")?,
-            text("replace")?,
-        )),
+        "edit_file" => Some(
+            t(Msg::AcpProposedReplacement {
+                before: &text("old_string")?,
+                after: &text("new_string")?,
+            })
+            .into_owned(),
+        ),
+        "write_file" => Some(
+            t(Msg::AcpProposedFile {
+                content: &text("content")?,
+            })
+            .into_owned(),
+        ),
+        "search_replace" => Some(
+            t(Msg::AcpProposedSearch {
+                search: &text("search")?,
+                replacement: &text("replace")?,
+            })
+            .into_owned(),
+        ),
         _ => None,
     }
 }
@@ -150,10 +159,10 @@ fn preview_fragment(text: &str) -> String {
     if text.len() <= MAX_BYTES {
         return text.to_owned();
     }
-    format!(
-        "{}\n[Preview truncated]",
-        &text[..text.floor_char_boundary(MAX_BYTES)]
-    )
+    t(Msg::AcpPreviewCut {
+        text: &text[..text.floor_char_boundary(MAX_BYTES)],
+    })
+    .into_owned()
 }
 
 fn location(path: Option<&str>, line: Option<u32>, cwd: Option<&Path>) -> Option<Location> {
@@ -206,7 +215,7 @@ mod tests {
             serde_json::to_value(second).unwrap(),
         ] {
             assert_eq!(update["kind"], "read");
-            assert_eq!(update["title"], "Read src/main.rs");
+            assert_eq!(update["title"], "读取 src/main.rs");
             assert_eq!(
                 Path::new(update["locations"][0]["path"].as_str().unwrap()),
                 cwd.join("src/main.rs")

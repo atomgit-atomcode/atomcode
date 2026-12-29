@@ -22,6 +22,8 @@ use agent_client_protocol::schema::v2::{
     SessionId as V2SessionId, ToolCallPermissionSubject,
 };
 use agent_client_protocol::{Client, ConnectionTo};
+use atomcode_config::i18n::{t, Msg};
+use atomcode_i18n::screen;
 use atomcode_kernel::event::AgentCommand;
 use tokio::sync::mpsc;
 
@@ -58,15 +60,19 @@ fn approval_preview(
 /// on the next turn.
 pub fn permission_options(once: bool) -> Vec<PermissionOption> {
     let mut options = vec![
-        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
+        PermissionOption::new(
+            "allow_once",
+            t(Msg::AcpAllowOnce),
+            PermissionOptionKind::AllowOnce,
+        ),
         PermissionOption::new(
             "allow_always",
-            "Always allow",
+            screen::t(screen::Msg::AskAlwaysAllow),
             PermissionOptionKind::AllowAlways,
         ),
         PermissionOption::new(
             "reject_once",
-            "Reject once",
+            t(Msg::AcpRejectOnce),
             PermissionOptionKind::RejectOnce,
         ),
     ];
@@ -85,17 +91,17 @@ pub fn v2_permission_options(once: bool) -> Vec<V2PermissionOption> {
     let mut options = vec![
         V2PermissionOption::new(
             "allow_once",
-            "Allow once",
+            t(Msg::AcpAllowOnce),
             V2PermissionOptionKind::AllowOnce,
         ),
         V2PermissionOption::new(
             "allow_always",
-            "Always allow",
+            screen::t(screen::Msg::AskAlwaysAllow),
             V2PermissionOptionKind::AllowAlways,
         ),
         V2PermissionOption::new(
             "reject_once",
-            "Reject once",
+            t(Msg::AcpRejectOnce),
             V2PermissionOptionKind::RejectOnce,
         ),
     ];

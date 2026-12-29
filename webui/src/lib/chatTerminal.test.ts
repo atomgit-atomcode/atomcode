@@ -231,6 +231,7 @@ test('a session another atomcode holds is told apart from other failures', () =>
     sessionHeldElsewhere('session "3f5a" is already in use by another runtime'),
     true,
   );
+  assert.equal(sessionHeldElsewhere('会话 3f5a 已被另一个运行环境使用'), true);
   assert.equal(sessionHeldElsewhere('HTTP 500'), false);
   assert.equal(sessionHeldElsewhere(undefined), false);
 });

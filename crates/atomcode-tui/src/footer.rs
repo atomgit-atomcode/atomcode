@@ -8,6 +8,7 @@
 
 use crate::frame::Color;
 use crate::theme::Role;
+use atomcode_i18n::product::{t, Msg};
 
 /// One field the status row can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,15 +143,30 @@ impl Footer {
             {
                 match Field::from_id(id) {
                     Some(field) if !fields.contains(&field) => fields.push(field),
-                    Some(_) => problems.push(format!("status field `{id}` is listed twice")),
-                    None => problems.push(format!("unknown status field `{id}`")),
+                    Some(_) => problems.push(
+                        t(Msg::ConfigStatusFieldListedTwice {
+                            id: &id.to_string(),
+                        })
+                        .into_owned(),
+                    ),
+                    None => problems.push(
+                        t(Msg::TuiUnknownStatusField {
+                            id: &id.to_string(),
+                        })
+                        .into_owned(),
+                    ),
                 }
             }
             footer.fields = fields;
         }
         for pair in colors.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let Some((id, value)) = pair.split_once('=') else {
-                problems.push(format!("expected field=colour, got `{pair}`"));
+                problems.push(
+                    t(Msg::ConfigExpectedFieldColourGot {
+                        pair: &pair.to_string(),
+                    })
+                    .into_owned(),
+                );
                 continue;
             };
             let color = match parse_color(value) {
@@ -167,7 +183,12 @@ impl Footer {
                 footer.colors.retain(|(seen, _)| *seen != field);
                 footer.colors.push((field, color));
             } else {
-                problems.push(format!("unknown status field `{}`", id.trim()));
+                problems.push(
+                    t(Msg::TuiUnknownStatusField {
+                        id: &id.trim().to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         (footer, problems)
@@ -214,7 +235,10 @@ pub(crate) fn parse_color(value: &str) -> Result<Option<Color>, String> {
             return Ok(Some(Color::chosen(byte(0), byte(2), byte(4))));
         }
     }
-    Err(format!("unknown colour `{value}`"))
+    Err(t(Msg::TuiUnknownColour {
+        value: &value.to_string(),
+    })
+    .into_owned())
 }
 
 #[cfg(test)]

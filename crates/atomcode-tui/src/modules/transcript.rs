@@ -7,6 +7,7 @@
 //! row per call instead of two.
 
 use crate::i18n::{t, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -312,9 +313,12 @@ fn origin_label(origin: &InjectionOrigin) -> String {
         InjectionOrigin::Skill { name } => format!("skill:{name}"),
         InjectionOrigin::Continuation => "continuation".into(),
         InjectionOrigin::InternalNudge => "nudge".into(),
-        InjectionOrigin::CompactionSummary => "compaction summary".into(),
+        InjectionOrigin::CompactionSummary => pt(PMsg::TuiCompactionSummary).into(),
         InjectionOrigin::PersonToMember { member } => format!("you → {member}"),
-        InjectionOrigin::TeamNote { member } => format!("about {member}"),
+        InjectionOrigin::TeamNote { member } => pt(PMsg::TuiAbout {
+            member: &member.to_string(),
+        })
+        .into_owned(),
     }
 }
 

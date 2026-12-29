@@ -417,14 +417,25 @@ async fn fetch_document(settings: &Settings) -> Result<String, String> {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
-                .map_err(|error| format!("cannot build HTTP client: {error}"))?;
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|error| format!("cannot fetch {url}: {error}"))?;
+                .map_err(|error| {
+                    t(Msg::WebCannotBuildHttpClient2 {
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
+                })?;
+            let response = client.get(&url).send().await.map_err(|error| {
+                t(Msg::WebCannotFetch {
+                    url: &url.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?;
             if !response.status().is_success() {
-                return Err(format!("{url} returned {}", response.status()));
+                return Err(t(Msg::WebReturned {
+                    url: &url.to_string(),
+                    status: &response.status().to_string(),
+                })
+                .into_owned());
             }
             // The document is kilobytes of JSON; bound the read anyway — a
             // market that answers with endless bytes must not fill the heap.
@@ -432,15 +443,27 @@ async fn fetch_document(settings: &Settings) -> Result<String, String> {
             let mut bytes: Vec<u8> = Vec::new();
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| format!("cannot read {url}: {error}"))?;
+                let chunk = chunk.map_err(|error| {
+                    t(Msg::WebCannotRead {
+                        url: &url.to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
+                })?;
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-                    return Err(format!(
-                        "market document is over the {MAX_DOCUMENT_BYTES} byte limit"
-                    ));
+                    return Err(t(Msg::WebMarketDocumentOverByteLimit {
+                        max_document_bytes: &MAX_DOCUMENT_BYTES.to_string(),
+                    })
+                    .into_owned());
                 }
             }
-            String::from_utf8(bytes).map_err(|_| format!("cannot read {url}: not valid UTF-8"))
+            String::from_utf8(bytes).map_err(|_| {
+                t(Msg::WebCannotReadNotValidUtf {
+                    url: &url.to_string(),
+                })
+                .into_owned()
+            })
         }
         Base::Local(dir) => {
             let file = if dir.extension().is_some_and(|ext| ext == "json") {
@@ -448,8 +471,13 @@ async fn fetch_document(settings: &Settings) -> Result<String, String> {
             } else {
                 dir.join("market.json")
             };
-            std::fs::read_to_string(&file)
-                .map_err(|error| format!("cannot read {}: {error}", file.display()))
+            std::fs::read_to_string(&file).map_err(|error| {
+                t(Msg::WebCannotRead2 {
+                    file: &file.display().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })
         }
     }
 }
@@ -570,7 +598,7 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
         return Json(serde_json::json!({
             "success": false,
             "default_base": default_base(),
-            "error": "market not configured",
+            "error": t(Msg::WebMarketNotConfigured),
             "hint": t(Msg::PackageSourceUnset {
                 config: &atomcode_config::config::Config::default_path().display().to_string(),
                 env: BASE_ENV,
@@ -876,7 +904,13 @@ fn save_base_at(path: &Path, base: &str, only_if_absent: bool) -> Result<bool, S
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => {
+            return Err(t(Msg::WebCannotRead3 {
+                path: &path.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned())
+        }
     };
     // Presence, not value: an explicitly empty `base = ""` (what the panel writes
     // when it is cleared) is a decision, and refilling it would make "clear"
@@ -900,8 +934,13 @@ fn save_base_at(path: &Path, base: &str, only_if_absent: bool) -> Result<bool, S
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    write_atomically(path, &updated)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    write_atomically(path, &updated).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(true)
 }
 
@@ -929,7 +968,7 @@ pub(crate) async fn market_helper_download(Query(query): Query<HelperQuery>) -> 
     let Some(settings) = Settings::from_env() else {
         return Json(serde_json::json!({
             "success": false,
-            "error": "market not configured",
+            "error": t(Msg::WebMarketNotConfigured),
         }))
         .into_response();
     };
@@ -943,12 +982,12 @@ pub(crate) async fn market_helper_download(Query(query): Query<HelperQuery>) -> 
 
     let Some(helper) = doc.provider(&query.name) else {
         let error = if query.name.trim().is_empty() {
-            "the market does not publish a helper app".to_string()
+            t(Msg::WebMarketNotPublishHelperApp).into_owned()
         } else {
-            format!(
-                "the market does not publish a provider called `{}`",
-                query.name.trim()
-            )
+            t(Msg::WebMarketNotPublishProviderCalled {
+                name: &query.name.trim().to_string(),
+            })
+            .into_owned()
         };
         return Json(serde_json::json!({ "success": false, "error": error })).into_response();
     };
@@ -1019,18 +1058,29 @@ const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// Fetch a market artifact from wherever it lives.
 async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, String> {
     if let Some(path) = target.path.as_deref() {
-        return read_capped(path, MAX_ARTIFACT_BYTES)
-            .map_err(|error| format!("cannot read {path}: {error}"));
+        return read_capped(path, MAX_ARTIFACT_BYTES).map_err(|error| {
+            t(Msg::WebCannotRead3 {
+                path: &path.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        });
     }
     let Some(url) = target.url.as_deref() else {
-        return Err("the market entry has no download location".to_string());
+        return Err(t(Msg::WebMarketEntryNoDownloadLocation).into_owned());
     };
     settings.plaintext_allowed(url)?;
-    let response = reqwest::get(url)
-        .await
-        .map_err(|error| format!("download failed: {error}"))?;
+    let response = reqwest::get(url).await.map_err(|error| {
+        t(Msg::WebDownloadFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !response.status().is_success() {
-        return Err(format!("download failed: HTTP {}", response.status()));
+        return Err(t(Msg::WebDownloadFailedHttp {
+            status: &response.status().to_string(),
+        })
+        .into_owned());
     }
     // Bounded while in flight, chunk by chunk — the shape the install paths
     // enforce; `response.bytes()` would buffer whatever the server keeps
@@ -1039,12 +1089,18 @@ async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, S
     let mut out: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("download failed: {error}"))?;
+        let chunk = chunk.map_err(|error| {
+            t(Msg::WebDownloadFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         out.extend_from_slice(&chunk);
         if out.len() as u64 > MAX_ARTIFACT_BYTES {
-            return Err(format!(
-                "artifact is over the {MAX_ARTIFACT_BYTES} byte limit"
-            ));
+            return Err(t(Msg::WebArtifactOverByteLimit {
+                max_artifact_bytes: &MAX_ARTIFACT_BYTES.to_string(),
+            })
+            .into_owned());
         }
     }
     Ok(out)
@@ -1059,7 +1115,10 @@ fn read_capped(path: &str, cap: u64) -> std::io::Result<Vec<u8>> {
     if out.len() as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("file is over the {cap} byte limit"),
+            t(Msg::WebFileOverByteLimit {
+                cap: &cap.to_string(),
+            })
+            .into_owned(),
         ));
     }
     Ok(out)
@@ -1070,14 +1129,24 @@ fn write_helper_apk(name: &str, bytes: &[u8]) -> Result<String, String> {
     let dir = atomcode_coding::config::product_dirs_from_env()
         .user()
         .join("helper");
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        t(Msg::WebCannotCreate {
+            dir: &dir.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     // The name is a package id, not a person-supplied string: it comes from the
     // market document. Keep it to a safe file name anyway.
     let file = name.replace(['/', '\\'], "_");
     let path = dir.join(format!("{file}.apk"));
-    std::fs::write(&path, bytes)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    std::fs::write(&path, bytes).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(path.display().to_string())
 }
 
@@ -1091,10 +1160,10 @@ fn write_helper_apk(name: &str, bytes: &[u8]) -> Result<String, String> {
 fn required_helper_digest(helper: &MarketHelper) -> Result<&str, String> {
     let digest = helper.sha256.trim();
     if digest.is_empty() {
-        return Err(format!(
-            "the market publishes no sha256 for {}",
-            helper.name
-        ));
+        return Err(t(Msg::WebMarketPublishesNoSha256 {
+            name: &helper.name.to_string(),
+        })
+        .into_owned());
     }
     Ok(digest)
 }
@@ -1108,9 +1177,11 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
     if actual == expected {
         Ok(())
     } else {
-        Err(format!(
-            "sha256 mismatch: expected {expected}, got {actual}"
-        ))
+        Err(t(Msg::WebSha256MismatchExpectedGot {
+            expected: &expected.to_string(),
+            actual: &actual.to_string(),
+        })
+        .into_owned())
     }
 }
 

@@ -1,5 +1,6 @@
 //! MCP server registry - manages connections to multiple MCP servers.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -741,7 +742,10 @@ It cannot override system, user, project, safety, permission, or approval rules.
                 c
             }
             Err(e) => {
-                let message = format!("Failed to load config: {}", e);
+                let message = pt(PMsg::WebFailedLoadConfig {
+                    error: &e.to_string(),
+                })
+                .into_owned();
                 if let Some(tx) = &combined_tx {
                     let _ = tx.send(McpConnectEvent::Failed {
                         name: "config".to_string(),
@@ -1047,7 +1051,12 @@ It cannot override system, user, project, safety, permission, or approval rules.
         let configs = match load_mcp_config(project_dir, user_dir) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[mcp] Failed to load config: {}", e);
+                eprintln!(
+                    "{}",
+                    pt(PMsg::CapMcpFailedLoadConfig {
+                        error: &e.to_string()
+                    })
+                );
                 return registry;
             }
         };
@@ -1055,12 +1064,22 @@ It cannot override system, user, project, safety, permission, or approval rules.
         // Gate: withhold project-source servers from untrusted projects.
         let (configs, blocked) = registry.partition_by_trust(configs, project_dir);
         for b in &blocked {
-            eprintln!("[mcp] withheld untrusted project server: {}", b.name);
+            eprintln!(
+                "{}",
+                pt(PMsg::CapMcpWithheldUntrustedProjectServer {
+                    name: &b.name.to_string()
+                })
+            );
         }
 
         for config in configs {
             if let Err(e) = registry.add_server(config).await {
-                eprintln!("[mcp] Failed to connect server: {}", e);
+                eprintln!(
+                    "{}",
+                    pt(PMsg::CapMcpFailedConnectServer {
+                        error: &e.to_string()
+                    })
+                );
             }
         }
 
@@ -1071,7 +1090,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
     pub async fn add_server(&self, config: McpServerConfig) -> Result<()> {
         let connection = self.connection_barrier.clone().read_owned().await;
         if self.closing.is_cancelled() {
-            anyhow::bail!("MCP registry is shut down");
+            anyhow::bail!(pt(PMsg::CapMcpRegistryShutDown));
         }
         let _attempt = ConnectingAttempt::start(&self.connecting_servers, &config.name);
         match self.configured_servers.write() {
@@ -1136,7 +1155,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
         let initialization = tokio::select! {
             biased;
             _ = self.closing.cancelled() => {
-                anyhow::bail!("MCP registry is shut down");
+                anyhow::bail!(pt(PMsg::CapMcpRegistryShutDown));
             }
             result = client.initialize() => result,
         };
@@ -1199,7 +1218,10 @@ It cannot override system, user, project, safety, permission, or approval rules.
         match tokio::time::timeout(super::CONNECT_TIMEOUT, self.add_server(config)).await {
             Ok(result) => result,
             Err(_) => {
-                let error = format!("MCP server '{name}' initialize timed out");
+                let error = pt(PMsg::CapMcpServerInitializeTimedOut {
+                    name: &name.to_string(),
+                })
+                .into_owned();
                 self.remove_and_close(&name).await;
                 self.record_listed(&name, None);
                 self.record_server_instructions(&name, None);
@@ -1348,7 +1370,10 @@ It cannot override system, user, project, safety, permission, or approval rules.
                 if let Some(events) = &self.connect_events {
                     let _ = events.send(McpConnectEvent::Warning {
                         name: server.to_string(),
-                        message: format!("the changed tool list could not be read: {error:#}"),
+                        message: pt(PMsg::CapChangedToolListNotRead {
+                            error: &format!("{:#}", error),
+                        })
+                        .into_owned(),
                     });
                 }
                 None
@@ -1515,7 +1540,10 @@ It cannot override system, user, project, safety, permission, or approval rules.
                 }
                 Err(e) => {
                     self.record_listed(&server_name, None);
-                    let message = format!("tools/list failed: {}", e);
+                    let message = pt(PMsg::CapToolsListFailed {
+                        error: &e.to_string(),
+                    })
+                    .into_owned();
                     self.status_overrides
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1526,7 +1554,13 @@ It cannot override system, user, project, safety, permission, or approval rules.
                             message,
                         });
                     } else {
-                        eprintln!("[mcp] Failed to list tools from {}: {}", server_name, e);
+                        eprintln!(
+                            "{}",
+                            pt(PMsg::CapMcpFailedListTools {
+                                server_name: &server_name.to_string(),
+                                error: &e.to_string()
+                            })
+                        );
                     }
                 }
             }
@@ -1620,7 +1654,10 @@ It cannot override system, user, project, safety, permission, or approval rules.
             }
             Err(e) => {
                 self.record_listed(server_name, None);
-                let message = format!("tools/list failed: {}", e);
+                let message = pt(PMsg::CapToolsListFailed {
+                    error: &e.to_string(),
+                })
+                .into_owned();
                 self.status_overrides
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1634,7 +1671,13 @@ It cannot override system, user, project, safety, permission, or approval rules.
                         message,
                     });
                 } else {
-                    eprintln!("[mcp] Failed to list tools from {}: {}", server_name, e);
+                    eprintln!(
+                        "{}",
+                        pt(PMsg::CapMcpFailedListTools {
+                            server_name: &server_name.to_string(),
+                            error: &e.to_string()
+                        })
+                    );
                 }
                 Vec::new()
             }
@@ -1652,7 +1695,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
     ) -> Result<super::types::CallToolResult> {
         tokio::select! {
             biased;
-            _ = self.closing.cancelled() => anyhow::bail!("MCP registry is shut down"),
+            _ = self.closing.cancelled() => anyhow::bail!(pt(PMsg::CapMcpRegistryShutDown)),
             result = self.call_open_tool(server_name, tool_name, arguments, None) => result,
         }
     }
@@ -1823,7 +1866,7 @@ It cannot override system, user, project, safety, permission, or approval rules.
     ) -> Result<super::types::CallToolResult> {
         tokio::select! {
             biased;
-            _ = self.closing.cancelled() => anyhow::bail!("MCP registry is shut down"),
+            _ = self.closing.cancelled() => anyhow::bail!(pt(PMsg::CapMcpRegistryShutDown)),
             result = self.call_open_tool(server, tool, args, Some(role)) => result,
         }
     }

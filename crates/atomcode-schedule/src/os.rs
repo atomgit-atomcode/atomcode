@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_config::schedule::{Schedule, ScheduleTask};
 #[cfg(any(test, not(target_os = "windows")))]
 use std::path::PathBuf;
@@ -13,10 +14,7 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
     // `schedule run …` as its own (ignored) arguments — a job that looks started
     // and never does anything.
     if cfg!(target_os = "android") {
-        anyhow::bail!(
-            "a scheduled task runs the `atomcode` CLI as a separate process, and Android forbids \
-             starting one from an app (the agent runs inside the app process instead)"
-        );
+        anyhow::bail!(pt(PMsg::ScheduleScheduledTaskRunsAtomcodeCliSeparate));
     }
     let current = atomcode_config::util::installed_exe()?;
     if current.file_stem().and_then(|s| s.to_str()) == Some("atomcode-daemon") {
@@ -26,7 +24,7 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
             "atomcode"
         });
         if !cli.is_file() {
-            anyhow::bail!("AtomCode CLI executable is required beside the daemon");
+            anyhow::bail!(pt(PMsg::ScheduleAtomcodeCliExecutableRequiredBesideDaemon));
         }
         return Ok(cli);
     }
@@ -130,7 +128,10 @@ impl RealCommandRunner {
                 let _ = child.wait_with_output();
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("{program} scheduler command timed out"),
+                    pt(PMsg::ScheduleSchedulerCommandTimedOut {
+                        program: &program.to_string(),
+                    })
+                    .into_owned(),
                 ))
             }
             Err(error) => {
@@ -174,7 +175,10 @@ pub(crate) fn run_checked(
     let out = runner.run(prog, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("{prog} failed: {stderr}");
+        anyhow::bail!(pt(PMsg::ScheduleFailed {
+            prog: &prog.to_string(),
+            stderr: &stderr.to_string()
+        }));
     }
     Ok(())
 }
@@ -535,7 +539,7 @@ pub(crate) fn get_uid() -> u32 {
 #[cfg(target_os = "macos")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join("Library/LaunchAgents");
     Ok(Box::new(Launchd {
         root,
@@ -546,7 +550,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 #[cfg(target_os = "linux")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
         root,
@@ -570,11 +574,9 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 /// in the app process, and Android forbids starting a separate `atomcode`.
 #[cfg(target_os = "android")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
-    Ok(Box::new(Unsupported::new(
-        "Android has no system scheduler this app can register with, so there is no \
-         registration to install. Tasks are run by the app itself while it is open: a \
-         task stops when the app is killed, and there is no wakeup that starts it.",
-    )))
+    Ok(Box::new(Unsupported::new(pt(
+        PMsg::ScheduleAndroidSystemSchedulerAppRegisterThere,
+    ))))
 }
 
 #[cfg(not(any(
@@ -587,7 +589,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     // Other platforms keep the best-effort systemd backend: it is the closest
     // thing to a portable scheduler, and the failure is reported, not hidden.
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
         root,
@@ -620,11 +622,7 @@ impl OsScheduler for Unsupported {
         // answer. Saying "the app runs tasks itself" for a cron task would be a
         // lie: it never fires one, and the definition just sits there.
         if matches!(task.schedule, Schedule::Cron { .. }) {
-            anyhow::bail!(
-                "cron tasks are not run by the in-process scheduler yet (only interval, daily, \
-                 weekly and hourly); the definition is saved, but nothing will fire it on this \
-                 platform"
-            );
+            anyhow::bail!(pt(PMsg::ScheduleCronTasksRunProcessSchedulerYet));
         }
         anyhow::bail!("{}", self.reason)
     }
@@ -666,7 +664,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
 fn hhmm(s: &str) -> anyhow::Result<(u8, u8)> {
     let (h, m) = s
         .split_once(':')
-        .ok_or_else(|| anyhow::anyhow!("bad time {s}"))?;
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleBadTime { s: &s.to_string() })))?;
     Ok((h.parse()?, m.parse()?))
 }
 
@@ -692,11 +690,9 @@ pub fn systemd_calendar(s: &Schedule) -> anyhow::Result<OnCalendar> {
         }
         Schedule::Hourly => OnCalendar::Calendar("hourly".into()),
         Schedule::Interval { every_minutes } => OnCalendar::Interval(format!("{every_minutes}min")),
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on systemd timers; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedSystemdTimersUse))
         }
     })
 }
@@ -704,7 +700,9 @@ pub fn systemd_calendar(s: &Schedule) -> anyhow::Result<OnCalendar> {
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 fn dow_abbr(wd: u8) -> anyhow::Result<&'static str> {
     if wd == 0 || wd > 7 {
-        anyhow::bail!("bad weekday {wd}");
+        anyhow::bail!(pt(PMsg::ScheduleBadWeekday {
+            wd: &wd.to_string()
+        }));
     }
     Ok(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(wd - 1) as usize])
 }
@@ -735,7 +733,9 @@ pub fn launchd_calendar(s: &Schedule) -> anyhow::Result<LaunchdTrigger> {
         }
         Schedule::Weekly { weekday, time } => {
             if *weekday == 0 || *weekday > 7 {
-                anyhow::bail!("bad weekday {weekday}");
+                anyhow::bail!(pt(PMsg::ScheduleBadWeekday2 {
+                    weekday: &weekday.to_string()
+                }));
             }
             let (h, m) = hhmm(time)?;
             LaunchdTrigger::Calendar {
@@ -752,11 +752,9 @@ pub fn launchd_calendar(s: &Schedule) -> anyhow::Result<LaunchdTrigger> {
         Schedule::Interval { every_minutes } => {
             LaunchdTrigger::Interval(*every_minutes as u64 * 60)
         }
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on macOS launchd; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedMacosLaunchdUse))
         }
     })
 }
@@ -791,11 +789,9 @@ pub fn schtasks_args(s: &Schedule) -> anyhow::Result<Vec<String>> {
             .into_iter()
             .chain([every_minutes.to_string()])
             .collect(),
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on Windows Task Scheduler; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedWindowsTaskScheduler))
         }
     })
 }
@@ -803,7 +799,9 @@ pub fn schtasks_args(s: &Schedule) -> anyhow::Result<Vec<String>> {
 #[cfg(any(test, target_os = "windows"))]
 fn schtasks_dow(wd: u8) -> anyhow::Result<&'static str> {
     if wd == 0 || wd > 7 {
-        anyhow::bail!("bad weekday {wd}");
+        anyhow::bail!(pt(PMsg::ScheduleBadWeekday {
+            wd: &wd.to_string()
+        }));
     }
     Ok(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"][(wd - 1) as usize])
 }
@@ -1591,7 +1589,7 @@ impl Launchd {
             // parameters are read only there. Silencing them here keeps one
             // function rather than two near-identical ones.
             let _ = (task, task_root);
-            anyhow::bail!("launchd is only available on macOS/Unix");
+            anyhow::bail!(pt(PMsg::ScheduleLaunchdAvailableMacosUnix));
         }
         #[cfg(unix)]
         {
@@ -1617,10 +1615,7 @@ impl Launchd {
                 }) {
                     return Ok(());
                 }
-                anyhow::bail!(
-                    "the task is running, and registering its new rule would end the run; \
-                     repair the registration when it has finished"
-                );
+                anyhow::bail!(pt(PMsg::ScheduleTaskRunningRegisteringNewRuleEnd));
             }
             std::fs::write(&path, plist_content)?;
             let uid = get_uid();

@@ -42,6 +42,7 @@
 
 use crate::caps::{Caps, Colors};
 use crate::frame::{Color, Style};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 
 /// A colour as the terminal renders it.
 pub type Rgb = (u8, u8, u8);
@@ -393,7 +394,10 @@ fn named_theme(named: Option<&str>) -> Result<Option<Theme>, String> {
         None | Some("auto") => Ok(None),
         Some("dark") => Ok(Some(Theme::Dark)),
         Some("light") => Ok(Some(Theme::Light)),
-        Some(other) => Err(format!("theme `{other}` is not auto, dark or light")),
+        Some(other) => Err(pt(PMsg::TuiThemeNotAutoDarkLight {
+            value: &other.to_string(),
+        })
+        .into_owned()),
     }
 }
 

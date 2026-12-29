@@ -5,6 +5,7 @@
 use super::authority::SkillTrust;
 use super::skill::{parse_skill_dir, parse_skill_file, ParseError, Parsed, Skill};
 use crate::ProductDirs;
+use atomcode_i18n::product::{t, Msg};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -82,9 +83,9 @@ fn entry_failure(path: &Path) -> Option<LoadFailure> {
 /// treated this entry as a skill at all.
 fn failure_reason(failure: LoadFailure) -> String {
     match failure {
-        LoadFailure::Rejected => "the loader refused it".into(),
-        LoadFailure::BrokenLink => "its symlink target is gone".into(),
-        LoadFailure::NotARegularFile => "it is not a regular file".into(),
+        LoadFailure::Rejected => t(Msg::CapSkillLoaderRefused).into_owned(),
+        LoadFailure::BrokenLink => t(Msg::CapSkillLinkBroken).into_owned(),
+        LoadFailure::NotARegularFile => t(Msg::CapSkillNotRegularFile).into_owned(),
     }
 }
 
@@ -394,11 +395,7 @@ impl SkillRegistry {
         reg.write().directories = dirs.to_vec();
         for dir in dirs {
             if explicit.contains(dir) && matches!(dir.try_exists(), Ok(false)) {
-                reg.diagnose(
-                    dir,
-                    "configured skill directory does not exist".into(),
-                    true,
-                );
+                reg.diagnose(dir, t(Msg::CapSkillDirMissing).into_owned(), true);
             } else {
                 reg.load_standard_dir(dir, None);
             }
@@ -594,7 +591,10 @@ impl SkillRegistry {
                     // reported. The same path re-loaded is not an override
                     // either.
                     if previous.source_path != source && !same_definition {
-                        let reason = format!("overridden by {}", source.display());
+                        let reason = t(Msg::CapOverridden {
+                            source: &source.display().to_string(),
+                        })
+                        .into_owned();
                         let line = displaced
                             .filter(|slot| {
                                 index.discovered[slot.index].path == previous.source_path
@@ -715,7 +715,7 @@ impl SkillRegistry {
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "expected a skill file or directory",
+                t(Msg::CapSkillExpectedFileOrDir),
             ));
         }
         Ok(())
@@ -751,7 +751,10 @@ impl SkillRegistry {
         if depth > MAX_DEPTH {
             self.diagnose(
                 dir,
-                format!("skill scan depth limit exceeded (maximum grouping depth: {MAX_DEPTH})"),
+                t(Msg::CapSkillScanDepthLimitExceededMaximum {
+                    max_depth: &MAX_DEPTH.to_string(),
+                })
+                .into_owned(),
                 true,
             );
             return;
@@ -760,7 +763,14 @@ impl SkillRegistry {
             Ok(rd) => rd,
             Err(error) => {
                 if depth > 0 || error.kind() != std::io::ErrorKind::NotFound {
-                    self.diagnose(dir, format!("cannot read skill directory: {error}"), true);
+                    self.diagnose(
+                        dir,
+                        t(Msg::CapCannotReadSkillDirectory {
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                        true,
+                    );
                 }
                 return;
             }
@@ -770,23 +780,31 @@ impl SkillRegistry {
             Err(error) => {
                 self.diagnose(
                     dir,
-                    format!("cannot resolve skill directory: {error}"),
+                    t(Msg::CapCannotResolveSkillDirectory {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
                     true,
                 );
                 return;
             }
         };
         if !ancestors.insert(identity.clone()) {
-            self.diagnose(dir, "skill directory symlink cycle detected".into(), true);
+            self.diagnose(dir, t(Msg::CapSkillSymlinkCycle).into_owned(), true);
             return;
         }
         let mut entries = Vec::new();
         for entry in rd {
             match entry {
                 Ok(entry) => entries.push(entry.path()),
-                Err(error) => {
-                    self.diagnose(dir, format!("cannot read directory entry: {error}"), true)
-                }
+                Err(error) => self.diagnose(
+                    dir,
+                    t(Msg::CapCannotReadDirectoryEntry {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                    true,
+                ),
             }
         }
         entries.sort();

@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::time::{Duration, Instant};
 
 use atomcode_auth::{AuthInfo, UserInfo};
@@ -111,7 +112,7 @@ impl<S> LoginRecord<S> {
                     self.fail(
                         now,
                         "login_session_corrupt",
-                        "Login session state is incomplete",
+                        &t(Msg::WebLoginSessionStateIncomplete),
                     );
                     return BeginPoll::Current(self.snapshot());
                 };
@@ -127,7 +128,7 @@ impl<S> LoginRecord<S> {
                     self.fail(
                         now,
                         "login_session_corrupt",
-                        "Login credential persistence state is incomplete",
+                        &t(Msg::WebLoginCredentialPersistenceStateIncomplete),
                     );
                     return BeginPoll::Current(self.snapshot());
                 };

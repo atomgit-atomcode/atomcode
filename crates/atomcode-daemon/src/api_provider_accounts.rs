@@ -12,6 +12,7 @@
 //!
 //! The older `/providers` endpoints stay for the IDE extensions that call them.
 
+use atomcode_config::i18n::{t, Msg};
 use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
 use serde::Deserialize;
 
@@ -130,17 +131,17 @@ fn refused(error: BookError) -> axum::response::Response {
         BookError::NameRules => (
             StatusCode::BAD_REQUEST,
             "name_rules",
-            "The account id needs at least one letter or digit".to_string(),
+            t(Msg::WebAccountIdNeedsLeastOneLetter).into_owned(),
         ),
         BookError::ProtocolNeedsEndpoint => (
             StatusCode::BAD_REQUEST,
             "needs_endpoint",
-            "This protocol has no default endpoint; a base URL is required".to_string(),
+            t(Msg::WebProtocolDefaultEndpointBaseUrlRequired).into_owned(),
         ),
         BookError::ModelNameEmpty => (
             StatusCode::BAD_REQUEST,
             "model_empty",
-            "At least one model with a name is required".to_string(),
+            t(Msg::WebLeastOneModelNameRequired).into_owned(),
         ),
         BookError::ManagedAccountEdit(id)
         | BookError::ManagedAccountDelete(id)
@@ -149,27 +150,42 @@ fn refused(error: BookError) -> axum::response::Response {
         | BookError::ManagedModelDelete(id) => (
             StatusCode::FORBIDDEN,
             "managed",
-            format!("'{id}' is managed by /login and cannot be changed here"),
+            t(Msg::WebManagedLoginCannotChangedHere {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::NotFound(id) => (
             StatusCode::NOT_FOUND,
             "not_found",
-            format!("'{id}' is not in the configuration"),
+            t(Msg::WebNotConfiguration {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::IdTaken(id) => (
             StatusCode::CONFLICT,
             "id_taken",
-            format!("'{id}' is already in the configuration"),
+            t(Msg::WebAlreadyConfiguration {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::ModelExists(model) => (
             StatusCode::CONFLICT,
             "model_exists",
-            format!("'{model}' is already under this account"),
+            t(Msg::WebAlreadyUnderAccount {
+                model: &model.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::LegacyNoDisplayName(id) => (
             StatusCode::BAD_REQUEST,
             "legacy_display_name",
-            format!("'{id}' is a legacy entry and has no display name; add a model to upgrade it"),
+            t(Msg::WebLegacyEntryDisplayNameAddModel {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::Write(why) => (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", why),
     };
@@ -193,7 +209,10 @@ pub(crate) fn normalized_effort(
                     .iter()
                     .any(|k| k.eq_ignore_ascii_case(level.trim()));
                 if !known {
-                    return Err(format!("Unknown reasoning level '{}'", level.trim()));
+                    return Err(t(Msg::WebUnknownReasoningLevel {
+                        level: &level.trim().to_string(),
+                    })
+                    .into_owned());
                 }
             }
             let ordered: Vec<String> = REASONING_EFFORT_LEVELS
@@ -211,10 +230,11 @@ pub(crate) fn normalized_effort(
         Some(e) => {
             let allowed = atomcode_config::config::allowed_effort_levels(levels.as_deref());
             let Some(level) = allowed.iter().find(|k| k.eq_ignore_ascii_case(e)) else {
-                return Err(format!(
-                    "Reasoning level '{e}' is not one this model offers ({})",
-                    allowed.join(", ")
-                ));
+                return Err(t(Msg::WebReasoningLevelNotOneModelOffers {
+                    error: &e.to_string(),
+                    allowed: &allowed.join(", ").to_string(),
+                })
+                .into_owned());
             };
             Some(level.to_string())
         }
@@ -233,10 +253,7 @@ fn has_control(text: &str) -> bool {
 /// chosen selection id, and no model twice in one batch.
 fn validate_new_models(models: &[NewModelRequest]) -> Result<(), axum::response::Response> {
     if models.is_empty() || models.len() > 100 {
-        return Err(bad_request(
-            "model_count",
-            "Select between 1 and 100 models",
-        ));
+        return Err(bad_request("model_count", t(Msg::WebSelectBetweenModels2)));
     }
     let mut seen = std::collections::HashSet::new();
     for m in models {
@@ -247,20 +264,20 @@ fn validate_new_models(models: &[NewModelRequest]) -> Result<(), axum::response:
         if has_control(name) {
             return Err(bad_request(
                 "invalid_model",
-                "A model name may not contain control characters or a backslash",
+                t(Msg::WebModelNameContainControlCharactersBackslash),
             ));
         }
         if m.context_window == Some(0) || m.max_tokens == Some(0) {
             return Err(bad_request(
                 "invalid_capacity",
-                "context_window and max_tokens must be greater than zero",
+                t(Msg::WebContextWindowMaxTokensGreaterZero),
             ));
         }
         if let Some(id) = m.selection_id.as_deref() {
             if id.trim().is_empty() || has_control(id) {
                 return Err(bad_request(
                     "invalid_selection_id",
-                    "A selection id is empty or contains an invalid character",
+                    t(Msg::WebSelectionIdEmptyContainsInvalidCharacter),
                 ));
             }
         }
@@ -394,7 +411,13 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
     }
     let provider = req.provider.trim();
     let Some(preset) = provider_preset::preset(provider) else {
-        return bad_request("unknown_provider", format!("Unknown provider '{provider}'"));
+        return bad_request(
+            "unknown_provider",
+            t(Msg::WebUnknownProvider {
+                provider: &provider.to_string(),
+            })
+            .into_owned(),
+        );
     };
     let connection = if let Some(wire) = req.protocol.as_deref() {
         let choice = provider_preset::connections(provider)
@@ -403,7 +426,7 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
         if choice.is_none() && wire != preset.provider_type.wire() {
             return bad_request(
                 "unsupported_protocol",
-                "This provider does not offer the selected protocol",
+                t(Msg::WebProviderNotOfferSelectedProtocol),
             );
         }
         choice
@@ -438,15 +461,12 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
     let (name, exact_id) = match typed_id {
         Some(id) => {
             if !valid_account_id(id) {
-                return bad_request(
-                    "invalid_id",
-                    "Account id may only use letters, digits, '-', '_' and '.'",
-                );
+                return bad_request("invalid_id", t(Msg::WebAccountIdUseLettersDigits));
             }
             (id, true)
         }
         None if is_custom_protocol(preset.id) && preset.default_base_url.is_none() => {
-            return bad_request("id_required", "A custom account needs an id")
+            return bad_request("id_required", t(Msg::WebCustomAccountNeedsId))
         }
         None => (preset.id, false),
     };
@@ -500,7 +520,13 @@ pub(crate) async fn edit_account(
         .map(str::trim)
         .filter(|p| !p.is_empty());
     if let Some(protocol) = protocol.filter(|p| provider_preset::preset(p).is_none()) {
-        return bad_request("unknown_provider", format!("Unknown provider '{protocol}'"));
+        return bad_request(
+            "unknown_provider",
+            t(Msg::WebUnknownProvider2 {
+                protocol: &protocol.to_string(),
+            })
+            .into_owned(),
+        );
     }
     let display_name = match req.display_name.as_deref().map(str::trim) {
         None => Edit::Keep,
@@ -540,7 +566,7 @@ pub(crate) async fn edit_account(
                 return coded_json_error(
                     StatusCode::CONFLICT,
                     "connection_changed",
-                    "The saved provider connection has changed. Reload it before editing.",
+                    t(Msg::WebSavedProviderConnectionChangedReloadBefore),
                     false,
                 )
                 .into_response();
@@ -612,13 +638,13 @@ pub(crate) async fn edit_model(
     if req.context_window == Some(0) || req.max_tokens == Some(0) {
         return bad_request(
             "invalid_capacity",
-            "context_window and max_tokens must be greater than zero",
+            t(Msg::WebContextWindowMaxTokensGreaterZero),
         );
     }
     if req.model.as_deref().is_some_and(has_control) {
         return bad_request(
             "invalid_model",
-            "A model name may not contain control characters or a backslash",
+            t(Msg::WebModelNameContainControlCharactersBackslash),
         );
     }
     let reasoning_history = match (
@@ -632,7 +658,10 @@ pub(crate) async fn edit_model(
         (false, Some(value)) => {
             return bad_request(
                 "invalid_reasoning_history",
-                format!("reasoning_history '{value}' is not preserve, exclude or include"),
+                t(Msg::WebReasoningHistoryNotPreserveExcludeInclude {
+                    value: &value.to_string(),
+                })
+                .into_owned(),
             )
         }
         (false, None) => Edit::Keep,

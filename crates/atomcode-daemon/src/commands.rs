@@ -1,4 +1,5 @@
 //! `POST /command`: 无状态斜杠命令执行器（对已持久化会话/记忆施加一次性变更）。
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use axum::{extract::State, response::IntoResponse, Json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -145,7 +146,7 @@ fn command_project_bucket(
         )
     });
     if bucket.len() != 16 || !bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("invalid project session bucket")
+        anyhow::bail!(pt(PMsg::WebInvalidProjectSessionBucket))
     }
     Ok(bucket)
 }
@@ -221,7 +222,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             if log.snapshot != expected_snapshot {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
-                    message: "session snapshot changed while preparing undo".into(),
+                    message: pt(PMsg::WebSessionSnapshotChangedWhilePreparingUndo).into(),
                 });
             }
             let plan = log.plan_conversation_change(
@@ -276,7 +277,7 @@ fn commit_native_compaction(
             if log.events.last().map(|logged| logged.seq) != last {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
-                    message: "session log changed while preparing compaction".into(),
+                    message: pt(PMsg::WebSessionLogChangedWhilePreparingCompaction).into(),
                 });
             }
             let plan = log.plan_facts(
@@ -325,7 +326,9 @@ async fn exec_native_compact(
     // `providers.get(...).ok_or("Provider not found")`); without this a missing
     // key surfaces as a murkier build/network failure deeper in.
     if !config.selection_exists(&resolved) {
-        anyhow::bail!("Provider '{resolved}' not found");
+        anyhow::bail!(pt(PMsg::WebProviderNotFound4 {
+            resolved: &resolved.to_string()
+        }));
     }
 
     // Build the summarizing provider via the SAME native chain `/chat` uses
@@ -348,8 +351,16 @@ async fn exec_native_compact(
     let factory = crate::runtime_host::coding_provider_factory();
     let provider = tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None))
         .await
-        .map_err(|e| anyhow::anyhow!("provider build task panicked: {e}"))?
-        .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(pt(PMsg::WebProviderBuildTaskPanicked {
+                error: &e.to_string()
+            }))
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!(pt(PMsg::WebProviderConstructionFailed {
+                error: &e.to_string()
+            }))
+        })?;
     let provider = Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
         provider, usage,
     ));
@@ -510,9 +521,12 @@ fn exec_undo(
     arg: &str,
     project_hash: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for undo"))?;
-    let native = load_native_command_session(working_dir, project_hash, sid)?
-        .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredUndo)))?;
+    let native = load_native_command_session(working_dir, project_hash, sid)?.ok_or_else(|| {
+        anyhow::anyhow!(pt(PMsg::WebSessionNotFound {
+            sid: &format!("{:?}", sid)
+        }))
+    })?;
     exec_native_undo(native, arg)
 }
 
@@ -538,7 +552,7 @@ async fn exec_context(
     session_id: Option<&str>,
     provider: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for context"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredContext)))?;
     let session = load_command_session_view(working_dir, project_hash, sid)?;
     // Report the SAME context the live (native) turn tracks: the prompt tokens the
     // provider reported on the last assistant turn, projected onto the CURRENT
@@ -549,7 +563,11 @@ async fn exec_context(
     let resolved = crate::live_api::resolve_provider_name(&config, provider);
     let provider_config = config
         .provider_config_for_selection(&resolved)
-        .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", resolved))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::WebProviderNotFound4 {
+                resolved: &resolved.to_string()
+            }))
+        })?;
     let ctx_window = provider_config.context_window as u32;
     let used_tokens = snapshot_used_tokens(&session.snapshot.messages);
     let utilization = if ctx_window > 0 {
@@ -636,11 +654,11 @@ fn exec_forget(
     ] {
         match store.remove_matching(keyword) {
             Ok(entries) => removed.extend(entries),
-            Err(error) => anyhow::bail!(
-                "memory: deletion failed after {} entries were removed: {}: {error}",
-                removed.len(),
-                store.path().display()
-            ),
+            Err(error) => anyhow::bail!(pt(PMsg::WebMemoryDeletionFailedAfterEntriesRemoved {
+                removed: &removed.len().to_string(),
+                path: &store.path().display().to_string(),
+                error: &error.to_string()
+            })),
         }
     }
     Ok(CommandResult::Forget { removed })
@@ -655,9 +673,12 @@ async fn exec_compact(
     telemetry: Arc<atomcode_telemetry::Telemetry>,
     compactions: &RunningCompactions,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for compact"))?;
-    let native = load_native_command_session(working_dir, project_hash, sid)?
-        .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredCompact)))?;
+    let native = load_native_command_session(working_dir, project_hash, sid)?.ok_or_else(|| {
+        anyhow::anyhow!(pt(PMsg::WebSessionNotFound {
+            sid: &format!("{:?}", sid)
+        }))
+    })?;
     // Registered once the session's lease is held, so there is one per session.
     let running = compactions.start(sid);
     // The commit runs after the last await, in one piece: a stop comes before it
@@ -985,7 +1006,12 @@ fn exec_status(
         .map(|c| c.network.model_proxy.mode())
         .filter(|mode| *mode != atomcode_config::proxy::ModelProxyMode::Inherit)
     {
-        proxy_line.push_str(&format!("  Model proxy:  {}\n", mode.as_str()));
+        proxy_line.push_str(
+            &pt(PMsg::WebModelProxy {
+                mode: &mode.as_str().to_string(),
+            })
+            .into_owned(),
+        );
     }
 
     let text = assemble_status(
@@ -1012,7 +1038,7 @@ fn exec_cost(
     project_hash: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for cost"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredCost)))?;
     let session = load_command_session_view(working_dir, project_hash, sid)?;
     let report = atomcode_capabilities::session::aggregate_session_cost(&session.meta);
     Ok(CommandResult::Cost {
@@ -1038,7 +1064,7 @@ fn exec_todo(
     project_hash: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for todo"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredTodo)))?;
     let session = load_command_session_view(working_dir, project_hash, sid)?;
 
     Ok(CommandResult::Todo {
@@ -1074,7 +1100,7 @@ pub(crate) async fn run_command(
         Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
         _ => {
             return Json(CommandResult::Error {
-                message: "working_dir required".into(),
+                message: pt(PMsg::WebWorkingDirRequired).into(),
             })
         }
     };
@@ -1093,9 +1119,11 @@ pub(crate) async fn run_command(
                 .await
                 .map(|text| CommandResult::Quality { text })
                 .map_err(|error| {
-                    anyhow::anyhow!("Quality command requires the current live session: {error:?}")
+                    anyhow::anyhow!(pt(PMsg::WebQualityCommandRequiresCurrentLiveSession {
+                        error: &format!("{:?}", error)
+                    }))
                 }),
-            None => Err(anyhow::anyhow!("session_id required for quality")),
+            None => Err(anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredQuality))),
         },
         "undo" => exec_undo(
             &working_dir,
@@ -1147,7 +1175,9 @@ pub(crate) async fn run_command(
             req.project_hash.as_deref(),
             req.session_id.as_deref(),
         ),
-        other => Err(anyhow::anyhow!("unknown command: {other}")),
+        other => Err(anyhow::anyhow!(pt(PMsg::WebUnknownCommand {
+            value: &other.to_string()
+        }))),
     };
     match result {
         Ok(r) => Json(r),

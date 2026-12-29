@@ -139,11 +139,17 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    Err(std::io::Error::other(format!("could not kill pid {pid}")))
+    Err(std::io::Error::other(
+        t(Msg::CliNotKillPid {
+            pid: &pid.to_string(),
+        })
+        .into_owned(),
+    ))
 }
 
 // ── Filesystem mutators ──────────────────────────────────────────────────────
 
+use atomcode_config::i18n::{t, Msg};
 use std::io;
 use std::path::Path;
 
@@ -177,7 +183,7 @@ pub fn sudo_rm(paths: &[&Path]) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "sudo rm failed",
+            t(Msg::CliSudoRmFailed),
         ))
     }
 }
@@ -186,7 +192,7 @@ pub fn sudo_rm(paths: &[&Path]) -> io::Result<()> {
 pub fn sudo_rm(_paths: &[&Path]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Other,
-        "sudo not supported on this platform",
+        t(Msg::CliSudoNotSupportedPlatform),
     ))
 }
 
@@ -251,7 +257,14 @@ fn strip_registry_path(key: &str, literal: &str, expanded: &str) -> io::Result<b
 
     let env = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(key, KEY_READ | KEY_WRITE)
-        .map_err(|e| io::Error::other(format!("open Environment key: {e}")))?;
+        .map_err(|e| {
+            io::Error::other(
+                t(Msg::CliOpenEnvironmentKey {
+                    error: &e.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
     let Ok(mut stored) = env.get_raw_value("Path") else {
         return Ok(false);
     };
@@ -264,8 +277,14 @@ fn strip_registry_path(key: &str, literal: &str, expanded: &str) -> io::Result<b
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    env.set_raw_value("Path", &stored)
-        .map_err(|e| io::Error::other(format!("write Path: {e}")))?;
+    env.set_raw_value("Path", &stored).map_err(|e| {
+        io::Error::other(
+            t(Msg::CliWritePath {
+                error: &e.to_string(),
+            })
+            .into_owned(),
+        )
+    })?;
     Ok(true)
 }
 
@@ -346,7 +365,7 @@ fn delete_after_exit(program: &Path) -> io::Result<()> {
 
     let folder = program
         .parent()
-        .ok_or_else(|| io::Error::other("no parent dir"))?;
+        .ok_or_else(|| io::Error::other(t(Msg::CliNoParentDir)))?;
     // `ping` is the wait: `timeout` refuses to run without a console to read from. No
     // window flashes up for either (issue #352); CREATE_NO_WINDOW sees to that, which
     // DETACHED_PROCESS does not on Windows 10.

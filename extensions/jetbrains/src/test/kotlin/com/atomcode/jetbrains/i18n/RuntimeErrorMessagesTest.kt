@@ -33,6 +33,13 @@ class RuntimeErrorMessagesTest {
     }
 
     @Test
+    fun `a daemon that runs in Chinese is understood too`() {
+        val message = RuntimeErrorMessages.friendly("准备运行环境失败：会话 s1 已被另一个运行环境使用", Locale.ENGLISH)
+
+        assertTrue(message.contains("another client"), message)
+    }
+
+    @Test
     fun `the unquoted store wording is recognised as well`() {
         val message = RuntimeErrorMessages.friendly(
             "session s1 is already in use by another runtime",

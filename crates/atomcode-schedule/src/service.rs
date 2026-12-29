@@ -1,9 +1,10 @@
 //! One management surface for CLI, TUI, daemon and injected model tools.
 use crate::{
     os::{InstallState, OsScheduler},
-    timing, Definition, RunEvent, Store,
+    timing, Conflict, Definition, RunEvent, Store,
 };
 use anyhow::Result;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::ScheduleTask;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -100,7 +101,7 @@ impl Service {
     /// Read durable launch admission without starting or retrying a worker.
     pub fn launch_receipt(&self, request_id: &str) -> Result<Option<LaunchReceipt>> {
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid run request id");
+            anyhow::bail!(t(Msg::ScheduleInvalidRunRequestId));
         }
         match std::fs::read(
             self.store
@@ -166,7 +167,9 @@ impl Service {
         let previous = expected.map(|_| self.store.get(&task.id)).transpose()?;
         if let (Some(previous), Some(expected)) = (&previous, expected) {
             if previous.revision != expected {
-                anyhow::bail!("task changed; reload before editing");
+                anyhow::bail!(Conflict::new(t(
+                    Msg::ScheduleTaskChangedReloadBeforeEditing
+                )));
             }
         }
         let mut normalized = task.clone();
@@ -208,7 +211,7 @@ impl Service {
             }
             .err()
             .map(|e| format!("{e:#}")),
-            None => Some("OS scheduler unavailable".into()),
+            None => Some(t(Msg::ScheduleOsSchedulerUnavailable).into()),
         };
         self.store.record_registration(&task.id, &error)?;
         self.entry(definition, error)
@@ -225,7 +228,12 @@ impl Service {
             .os
             .as_ref()
             .and_then(|os| os.uninstall(id).err())
-            .map(|e| format!("Task definition deleted; OS registration cleanup failed: {e:#}")))
+            .map(|e| {
+                t(Msg::ScheduleTaskDefinitionDeletedOsRegistrationCleanup {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned()
+            }))
     }
     pub fn reconcile(&self, id: &str) -> Result<Entry> {
         let _operation = self.store.operation_lock()?;
@@ -239,7 +247,7 @@ impl Service {
             }
             .err()
             .map(|e| format!("{e:#}")),
-            None => Some("OS scheduler unavailable".into()),
+            None => Some(t(Msg::ScheduleOsSchedulerUnavailable).into()),
         };
         self.store.record_registration(id, &error)?;
         self.entry(definition, error)
@@ -474,11 +482,11 @@ impl Service {
     ) -> Result<MutationResult> {
         use std::io::Write;
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid operation id");
+            anyhow::bail!(t(Msg::ScheduleInvalidOperationId));
         }
         let _operation = self.store.operation_lock()?;
         if cancelled() {
-            anyhow::bail!("cancelled before automation mutation");
+            anyhow::bail!(t(Msg::ScheduleCancelledBeforeAutomationMutation));
         }
         let dir = self.store.root.join("receipts");
         std::fs::create_dir_all(&dir)?;
@@ -488,7 +496,9 @@ impl Service {
             Ok(bytes) => {
                 let receipt: Receipt = serde_json::from_slice(&bytes)?;
                 if receipt.fingerprint != fingerprint {
-                    anyhow::bail!("operation id was already used for a different request");
+                    anyhow::bail!(Conflict::new(t(
+                        Msg::ScheduleOperationIdAlreadyUsedDifferentRequest
+                    )));
                 }
                 return Ok(receipt.result);
             }
@@ -577,7 +587,7 @@ impl Service {
         use std::io::Write;
         use std::process::{Command, Stdio};
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid run request id");
+            anyhow::bail!(t(Msg::ScheduleInvalidRunRequestId));
         }
         let _operation = self.store.operation_lock()?;
         let dir = self.store.root.join("launches");
@@ -587,7 +597,9 @@ impl Service {
             Ok(bytes) => {
                 let receipt: LaunchReceipt = serde_json::from_slice(&bytes)?;
                 if receipt.task_id != id || receipt.revision != expected {
-                    anyhow::bail!("run request id already belongs to another task");
+                    anyhow::bail!(Conflict::new(t(
+                        Msg::ScheduleRunRequestIdAlreadyBelongsAnother
+                    )));
                 }
                 return Ok(receipt);
             }
@@ -596,14 +608,16 @@ impl Service {
         }
         let definition = self.store.get(id)?;
         if definition.revision != expected {
-            anyhow::bail!("task changed; reload before running");
+            anyhow::bail!(Conflict::new(t(
+                Msg::ScheduleTaskChangedReloadBeforeRunning
+            )));
         }
         let task = definition.task;
         if !task.enabled {
-            anyhow::bail!("task is disabled");
+            anyhow::bail!(t(Msg::ScheduleTaskDisabled));
         }
         if self.store.running(id)? {
-            anyhow::bail!("task is already running");
+            anyhow::bail!(Conflict::new(t(Msg::ScheduleTaskAlreadyRunning)));
         }
         let binary = crate::os::execution_binary()?;
         let mut receipt = LaunchReceipt {
@@ -611,9 +625,7 @@ impl Service {
             task_id: id.into(),
             revision: expected.into(),
             state: "uncertain".into(),
-            error: Some(
-                "launch was admitted; inspect task history before requesting another run".into(),
-            ),
+            error: Some(t(Msg::ScheduleLaunchAdmittedInspectTaskHistoryBefore).into()),
         };
         let save = |receipt: &LaunchReceipt| -> Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -645,7 +657,7 @@ impl Service {
                 self.store
                     .root
                     .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("schedule path must be valid Unicode"))?,
+                    .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleSchedulePathValidUnicode)))?,
                 "--request-id",
                 request_id,
                 "--expected-revision",
@@ -669,7 +681,10 @@ impl Service {
                         let _ = store.record_rejected(
                             &task_id,
                             &request_id,
-                            format!("worker exited before run initialization: {result:?}"),
+                            t(Msg::ScheduleWorkerExitedBeforeRunInitialization {
+                                result: &format!("{:?}", result),
+                            })
+                            .into_owned(),
                         );
                     }
                 });

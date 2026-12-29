@@ -9,6 +9,7 @@
 //! Per-turn wall-clock `duration_ms` (and the `errored` flag) live HERE in L1 — the
 //! kernel is clock-free — feeding the `turn_stats` a resume uses to re-render dividers.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -195,11 +196,14 @@ impl std::fmt::Display for CodeRewindUnavailable {
     /// checkpoint error, a log line. A front end matches on the kind instead.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotEnabled => f.write_str(
-                "Code Rewind (workspace file restore) is turned off by ATOMCODE_CODE_REWIND; \
-                 unset it to turn it back on. Conversation Rewind remains available.",
+            Self::NotEnabled => f.write_str(&pt(PMsg::CapCodeRewindWorkspaceFileRestoreTurned)),
+            Self::SetupFailed(why) => write!(
+                f,
+                "{}",
+                pt(PMsg::CapCodeRewindUnavailableSetupFailed {
+                    error: &why.to_string()
+                })
             ),
-            Self::SetupFailed(why) => write!(f, "Code Rewind unavailable (setup failed): {why}"),
         }
     }
 }
@@ -505,10 +509,10 @@ impl SnapshotHook {
             .find(|point| point.before_tree.is_some())
         {
             if state.missing_workspaces.contains_key(&first.turn_id) {
-                return Err(format!(
-                    "workspace baseline for turn {} is missing",
-                    first.turn_id
-                ));
+                return Err(pt(PMsg::CapWorkspaceBaselineTurnMissing {
+                    turn_id: &first.turn_id.to_string(),
+                })
+                .into_owned());
             }
         }
         let first = state
@@ -550,10 +554,12 @@ impl SnapshotHook {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if rewind.missing_workspaces.contains_key(&point.turn_id) {
-            return Err(WorkspaceCheckpointError::Unsupported(format!(
-                "code rewind for turn {} is unavailable: workspace snapshot objects are missing",
-                point.turn_id
-            )));
+            return Err(WorkspaceCheckpointError::Unsupported(
+                pt(PMsg::CapCodeRewindTurnUnavailableWorkspaceSnapshot {
+                    turn_id: &point.turn_id.to_string(),
+                })
+                .into_owned(),
+            ));
         }
         let checkpoint = rewind.checkpoint.as_ref().ok_or_else(|| {
             WorkspaceCheckpointError::Unsupported(
@@ -561,14 +567,14 @@ impl SnapshotHook {
                     .unavailable
                     .as_ref()
                     .map(CodeRewindUnavailable::to_string)
-                    .unwrap_or_else(|| "code rewind is unavailable".into()),
+                    .unwrap_or_else(|| pt(PMsg::CapCodeRewindUnavailable).into()),
             )
         })?;
         let before_tree = point.before_tree.as_deref().ok_or_else(|| {
-            WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+            WorkspaceCheckpointError::Unsupported(pt(PMsg::CapRewindPointNoCodeSnapshot).into())
         })?;
         let expected_current = latest_tree(&rewind.points).ok_or_else(|| {
-            WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+            WorkspaceCheckpointError::Unsupported(pt(PMsg::CapRewindPointNoCodeSnapshot).into())
         })?;
         checkpoint.restore(before_tree, expected_current)
     }
@@ -582,7 +588,7 @@ impl SnapshotHook {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let checkpoint = rewind.checkpoint.as_ref().ok_or_else(|| {
-            WorkspaceCheckpointError::Unsupported("code rewind is unavailable".into())
+            WorkspaceCheckpointError::Unsupported(pt(PMsg::CapCodeRewindUnavailable).into())
         })?;
         checkpoint.compensate(&receipt.recovery_tree, &receipt.restored_files)
     }
@@ -617,16 +623,21 @@ impl SnapshotHook {
             .iter()
             .any(|candidate| candidate == point || rewind.project_point(candidate) == *point)
         {
-            return Err(WorkspaceCheckpointError::Persistence(format!(
-                "rewind point {} is no longer available",
-                point.turn_id
-            )));
+            return Err(WorkspaceCheckpointError::Persistence(
+                pt(PMsg::CapRewindPointNoLongerAvailable {
+                    turn_id: &point.turn_id.to_string(),
+                })
+                .into_owned(),
+            ));
         }
         let workspace_plan = if restore_code {
             if rewind.missing_workspaces.contains_key(&point.turn_id) {
-                return Err(WorkspaceCheckpointError::Unsupported(format!(
-                "code rewind for turn {} is unavailable: workspace snapshot objects are missing", point.turn_id
-            )));
+                return Err(WorkspaceCheckpointError::Unsupported(
+                    pt(PMsg::CapCodeRewindTurnUnavailableWorkspaceSnapshot {
+                        turn_id: &point.turn_id.to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
 
             let checkpoint = rewind.checkpoint.as_ref().ok_or_else(|| {
@@ -635,14 +646,14 @@ impl SnapshotHook {
                         .unavailable
                         .as_ref()
                         .map(CodeRewindUnavailable::to_string)
-                        .unwrap_or_else(|| "code rewind is unavailable".into()),
+                        .unwrap_or_else(|| pt(PMsg::CapCodeRewindUnavailable).into()),
                 )
             })?;
             let before_tree = point.before_tree.as_deref().ok_or_else(|| {
-                WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+                WorkspaceCheckpointError::Unsupported(pt(PMsg::CapRewindPointNoCodeSnapshot).into())
             })?;
             let expected_current = latest_tree(&previous).ok_or_else(|| {
-                WorkspaceCheckpointError::Unsupported("rewind point has no code snapshot".into())
+                WorkspaceCheckpointError::Unsupported(pt(PMsg::CapRewindPointNoCodeSnapshot).into())
             })?;
             let plan = checkpoint.prepare_restore(before_tree, expected_current)?;
             // As projected: a turn whose snapshots are gone cannot be compared.
@@ -712,7 +723,10 @@ impl SnapshotHook {
                 if let Err(clear) = self.clear_rewind_transaction() {
                     return Err(WorkspaceCheckpointError::Compensation {
                         operation: error.to_string(),
-                        compensation: format!("could not clear recovery journal: {clear}"),
+                        compensation: pt(PMsg::CapNotClearRecoveryJournal {
+                            clear: &clear.to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
                 // prepare_restore pinned refs/atomcode/recovery/current; unpin it
@@ -732,7 +746,7 @@ impl SnapshotHook {
                         .as_ref()
                         .ok_or_else(|| {
                             WorkspaceCheckpointError::Unsupported(
-                                "code rewind compensation lost its checkpoint".into(),
+                                pt(PMsg::CapCodeRewindCompensationLostCheckpoint).into(),
                             )
                         })?
                         .compensate(&receipt.recovery_tree, &receipt.restored_files)
@@ -755,7 +769,10 @@ impl SnapshotHook {
                 }
                 return Err(WorkspaceCheckpointError::Compensation {
                     operation: error.to_string(),
-                    compensation: format!("could not clear recovery journal: {clear}"),
+                    compensation: pt(PMsg::CapNotClearRecoveryJournal {
+                        clear: &clear.to_string(),
+                    })
+                    .into_owned(),
                 });
             }
             // Unpin best-effort: transaction is being unwound cleanly.
@@ -823,7 +840,7 @@ impl SnapshotHook {
         if let Some(workspace) = receipt.workspace.as_ref() {
             let checkpoint = rewind.checkpoint.as_ref().ok_or_else(|| {
                 WorkspaceCheckpointError::Unsupported(
-                    "rewind compensation lost its workspace checkpoint".into(),
+                    pt(PMsg::CapRewindCompensationLostWorkspaceCheckpoint).into(),
                 )
             })?;
             checkpoint.compensate(&workspace.recovery_tree, &workspace.restored_files)?;
@@ -861,10 +878,13 @@ impl SnapshotHook {
         if receipt.session_id == self.session_id {
             Ok(())
         } else {
-            Err(WorkspaceCheckpointError::Persistence(format!(
-                "rewind receipt belongs to session {}, not {}",
-                receipt.session_id, self.session_id
-            )))
+            Err(WorkspaceCheckpointError::Persistence(
+                pt(PMsg::CapRewindReceiptBelongsSessionNot {
+                    session_id: &receipt.session_id.to_string(),
+                    session_id2: &self.session_id.to_string(),
+                })
+                .into_owned(),
+            ))
         }
     }
 
@@ -967,7 +987,7 @@ impl SnapshotHook {
         };
         let checkpoint = rewind.checkpoint.as_ref().ok_or_else(|| {
             WorkspaceCheckpointError::Unsupported(
-                "code rewind lost its workspace checkpoint".into(),
+                pt(PMsg::CapCodeRewindLostWorkspaceCheckpoint).into(),
             )
         })?;
         checkpoint.apply_prepared_restore(plan).map(Some)
@@ -1003,9 +1023,12 @@ impl SnapshotHook {
             Ok(Some(journal)) => journal,
             Ok(None) => return,
             Err(error) => {
-                self.mark_rewind_unavailable(format!(
-                    "pending rewind transaction is unreadable: {error}"
-                ));
+                self.mark_rewind_unavailable(
+                    pt(PMsg::CapPendingRewindTransactionUnreadable {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
                 return;
             }
         };
@@ -1050,7 +1073,12 @@ impl SnapshotHook {
             self.clear_rewind_transaction()
         })();
         if let Err(error) = result {
-            self.mark_rewind_unavailable(format!("pending rewind recovery failed: {error}"));
+            self.mark_rewind_unavailable(
+                pt(PMsg::CapPendingRewindRecoveryFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
     }
 
@@ -1075,9 +1103,12 @@ impl SnapshotHook {
     /// restart/resume. The wording stays cause-agnostic: `{error}` already
     /// carries the specifics (e.g. "磁盘空间不足"/no space, permission denied).
     fn warn_turn_not_persisted(&self, error: &SessionStoreError) {
-        self.persistence_status.report_auxiliary_warning(format!(
-            "this turn could not be saved ({error}); the last saved state is intact — resolve the error and retry"
-        ));
+        self.persistence_status.report_auxiliary_warning(
+            pt(PMsg::CapTurnSavedLastSavedStateIntact {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        );
     }
 
     fn compaction_error(&self, error: SessionStoreError) -> CompactionCheckpointError {
@@ -1209,10 +1240,12 @@ impl SnapshotHook {
         if let Err(error) = self.save_compaction(snapshot) {
             self.record_persistence_error(&error);
             if !error.is_uncertain_commit() {
-                self.persistence_status.report_auxiliary_warning(format!(
-                    "the compaction could not be saved ({error}); \
-                     the last saved state is intact — resolve the error and compact again"
-                ));
+                self.persistence_status.report_auxiliary_warning(
+                    pt(PMsg::CapCompactionSavedLastSavedStateIntact {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
     }
@@ -1378,10 +1411,12 @@ impl LifecycleHooks for SnapshotHook {
             // What a crash would have recovered is not kept this turn; said to
             // the person at the turn's end (the driver renders it), not on a
             // stderr a full-screen front end is holding.
-            self.persistence_status.report_auxiliary_warning(format!(
-                "this turn's prompt could not be checkpointed ({error}); \
-                 a crash now would lose it"
-            ));
+            self.persistence_status.report_auxiliary_warning(
+                pt(PMsg::CapTurnSPromptCheckpointedCrashNow {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
     }
 
@@ -1418,10 +1453,12 @@ impl LifecycleHooks for SnapshotHook {
         }
         drop(a);
         if let Err(error) = self.mgr.mark_inflight_not_replayable(&self.session_id) {
-            self.persistence_status.report_auxiliary_warning(format!(
-                "this turn's checkpoint could not be updated ({error}); \
-                 a resume after a crash may offer its prompt again"
-            ));
+            self.persistence_status.report_auxiliary_warning(
+                pt(PMsg::CapTurnSCheckpointUpdatedResumeAfter {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
     }
 
@@ -1695,10 +1732,12 @@ impl LifecycleHooks for SnapshotHook {
                 }
                 rewind.points = previous_points;
                 // A degraded old point must not mask a failed new-ledger write.
-                self.persistence_status.report_auxiliary_warning(format!(
-                    "this turn's rewind point could not be saved ({error}); \
-                     `/rewind` will not offer it"
-                ));
+                self.persistence_status.report_auxiliary_warning(
+                    pt(PMsg::CapTurnSRewindPointSavedRewind {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             } else if has_workspace && roots_retained {
                 self.collect_rewind_references(&mut rewind);
             }

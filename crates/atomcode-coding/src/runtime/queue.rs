@@ -35,6 +35,7 @@
 //!   the list.
 
 use super::*;
+use atomcode_config::i18n::{t, Msg};
 
 /// One queued message, as front ends draw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +157,7 @@ impl InputQueue {
                 .iter()
                 .any(|i| i.receipt.is_empty() || !seen.insert(&i.receipt))
         {
-            return Err("invalid queue checkpoint".into());
+            return Err(t(Msg::RunInvalidQueueCheckpoint).into());
         }
         // Driver counters restart at zero. A fresh action id also prevents
         // clicks from an old tab acting on a different runtime's queue.
@@ -203,7 +204,7 @@ impl InputQueue {
             || self.items.iter().any(|i| i.receipt == receipt)
             || self.forwarded.contains(receipt)
         {
-            return Err("invalid or duplicate queue receipt".into());
+            return Err(t(Msg::RunInvalidDuplicateQueueReceipt).into());
         }
         Ok(())
     }

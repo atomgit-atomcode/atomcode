@@ -1,5 +1,6 @@
 //! User-scoped plugin management, shared with the CLI and TUI.
 use atomcode_capabilities::plugin::dsh_trust;
+use atomcode_config::i18n::{t, Msg};
 use axum::{http::StatusCode, response::IntoResponse, Json};
 use serde::Deserialize;
 
@@ -71,7 +72,7 @@ pub(crate) async fn change(Json(change): Json<Change>) -> impl IntoResponse {
                 change
                     .digest
                     .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("Missing trusted package digest"))?,
+                    .ok_or_else(|| anyhow::anyhow!(t(Msg::WebMissingTrustedPackageDigest)))?,
             ),
             Operation::DenyModel => dsh_trust::set_model_access(&dirs, name, false),
             Operation::Uninstall => dsh_trust::manage(&dirs, "uninstall", name).map(drop),
@@ -102,7 +103,7 @@ pub(crate) async fn index(Json(request): Json<IndexRequest>) -> impl IntoRespons
     if !request.url.starts_with("https://") {
         return crate::json_error(
             StatusCode::BAD_REQUEST,
-            "Expected an HTTPS DSH index".to_owned(),
+            t(Msg::WebExpectedHttpsDshIndex).into_owned(),
         )
         .into_response();
     }

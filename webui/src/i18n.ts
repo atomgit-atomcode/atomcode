@@ -400,7 +400,7 @@ const zh = {
   'cap.addMcp': '添加服务',
   'cap.reloadFailed': '已保存，但当前会话未能重载。请在任务结束后重新打开会话。',
   'cap.removeSkill': '移除用户技能「{name}」？整个技能目录将移至用户配置目录下的 removed-skill-* 备份。',
-  'cap.removeMcp': '从用户配置中删除 MCP 服务「{name}」？所有项目都会受影响。',
+  'cap.removeMcp': '从用户配置中删除 MCP 服务器「{name}」？所有项目都会受影响。',
   'cap.skillHint': '保存为用户技能，所有项目均可使用。只添加可信的指令。',
   'cap.mcpHint': '保存到用户配置，适用于所有项目。连接时会运行本地命令或访问指定地址，请确认来源可信。',
   'cap.name': '名称',

@@ -1,6 +1,7 @@
 //! Windows credentials must be private when the file is created. Changing
 //! permissions on an existing file cannot revoke handles already opened to it.
 
+use crate::i18n::{t, Msg};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
@@ -97,7 +98,7 @@ fn create_file(path: &Path, descriptor: &LocalAllocation) -> io::Result<File> {
     if path[..path.len() - 1].contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid Windows file path",
+            t(Msg::ConfigInvalidWindowsFilePath),
         ));
     }
     let security = SECURITY_ATTRIBUTES {
@@ -199,7 +200,7 @@ fn require_private_acl(file: &File, expected: &LocalAllocation) -> io::Result<()
     if !private {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Windows did not apply the owner-only credential ACL",
+            t(Msg::ConfigWindowsNotApplyOwnerCredentialAcl),
         ));
     }
     Ok(())

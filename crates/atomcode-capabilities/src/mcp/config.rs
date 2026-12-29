@@ -11,6 +11,7 @@
 //! together: the files, or the host's documents for the user-level config and the
 //! OAuth tokens. See `docs/mcp.md` §3.1.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -378,10 +379,12 @@ impl McpStorage {
         let Some(store) = &self.user_config else {
             return load_mcp_config_including_disabled(&self.project_dir, &self.user_dir);
         };
-        let user_config = match store
-            .read()
-            .with_context(|| format!("Failed to read {HOSTED_USER_CONFIG}"))?
-        {
+        let user_config = match store.read().with_context(|| {
+            t(Msg::CapFailedRead {
+                hosted_user_config: &HOSTED_USER_CONFIG.to_string(),
+            })
+            .into_owned()
+        })? {
             Some(text) => servers_in(&text, McpConfigSource::User, &HOSTED_USER_CONFIG)?,
             None => Vec::new(),
         };
@@ -412,13 +415,14 @@ impl McpStorage {
         match (source, &self.user_config) {
             (McpConfigSource::User, Some(store)) => {
                 if server_key.is_empty() {
-                    bail!("MCP server name must not be empty");
+                    bail!(t(Msg::CapMcpServerNameNotEmpty));
                 }
                 store.update(&mut |text| {
                     let text = text.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "MCP server '{server_key}' is not defined in {HOSTED_USER_CONFIG}"
-                        )
+                        anyhow::anyhow!(t(Msg::CapMcpServerNotDefined {
+                            server_key: &server_key.to_string(),
+                            hosted_user_config: &HOSTED_USER_CONFIG.to_string()
+                        }))
                     })?;
                     with_server_disabled(text, server_key, disabled, &HOSTED_USER_CONFIG).map(Some)
                 })
@@ -495,9 +499,8 @@ impl McpStorage {
     }
 
     fn file_for(&self, source: McpConfigSource) -> Result<PathBuf> {
-        config_path_for_source(&self.project_dir, &self.user_dir, source).ok_or_else(|| {
-            anyhow::anyhow!("a driver-supplied MCP server has no config file to edit")
-        })
+        config_path_for_source(&self.project_dir, &self.user_dir, source)
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::CapDriverSuppliedMcpServerConfigFile)))
     }
 }
 
@@ -585,12 +588,16 @@ pub fn set_mcp_server_disabled_in_json_file(
     disabled: bool,
 ) -> Result<()> {
     if server_key.is_empty() {
-        bail!("MCP server name must not be empty");
+        bail!(t(Msg::CapMcpServerNameNotEmpty));
     }
     let text = read_config_text(path)?;
     let out = with_server_disabled(&text, server_key, disabled, &path.display())?;
-    write_mcp_config(path, out)
-        .with_context(|| format!("Failed to write MCP config to {}", path.display()))?;
+    write_mcp_config(path, out).with_context(|| {
+        t(Msg::CapFailedWriteMcpConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
 
     Ok(())
 }
@@ -612,24 +619,29 @@ fn with_server_disabled(
     origin: &dyn std::fmt::Display,
 ) -> Result<String> {
     if server_key.is_empty() {
-        bail!("MCP server name must not be empty");
+        bail!(t(Msg::CapMcpServerNameNotEmpty));
     }
 
     let mut root: Value = json_for_rewrite(text, origin)?;
 
     let root_obj = root
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapMcpConfigRootJsonObject)))?;
 
     // Merge the legacy `servers` key into `mcpServers` first, so the edit lands on the entry
     // a reader would resolve — and is written back in one place.
     let mut servers = collect_merged_mcp_server_maps(root_obj);
-    let entry = servers
-        .get_mut(server_key)
-        .ok_or_else(|| anyhow::anyhow!("MCP server '{server_key}' is not defined in {origin}"))?;
-    let entry_obj = entry
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP server '{server_key}' entry is not an object"))?;
+    let entry = servers.get_mut(server_key).ok_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapMcpServerNotDefined2 {
+            server_key: &server_key.to_string(),
+            origin: &origin.to_string()
+        }))
+    })?;
+    let entry_obj = entry.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapMcpServerEntryNotObject {
+            server_key: &server_key.to_string()
+        }))
+    })?;
 
     if disabled {
         entry_obj.insert("disabled".to_string(), Value::Bool(true));
@@ -640,7 +652,7 @@ fn with_server_disabled(
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
     root_obj.remove("servers");
 
-    let text = serde_json::to_string_pretty(&root).context("Failed to serialize MCP config")?;
+    let text = serde_json::to_string_pretty(&root).context(t(Msg::CapFailedSerializeMcpConfig))?;
     Ok(format!("{text}\n"))
 }
 
@@ -649,8 +661,12 @@ fn with_server_disabled(
 const GIVEN_TEXT: &str = "the given text";
 
 fn read_config_text(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read MCP config from {}", path.display()))
+    std::fs::read_to_string(path).with_context(|| {
+        t(Msg::CapFailedReadMcpConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// True when `text` carries JSONC comments, i.e. rewriting it as plain JSON would
@@ -667,13 +683,16 @@ fn has_json_comments(text: &str) -> bool {
 /// telling them is worse than making them edit by hand.
 fn json_for_rewrite(text: &str, origin: &dyn std::fmt::Display) -> Result<Value> {
     if has_json_comments(text) {
-        bail!(
-            "{origin} contains comments, and rewriting it would delete them. \
-             Edit the file by hand, or remove the comments and retry."
-        );
+        bail!(t(Msg::CapContainsCommentsRewritingDeleteThemEdit {
+            origin: &origin.to_string()
+        }));
     }
-    serde_json::from_str(text)
-        .with_context(|| format!("Failed to parse MCP config JSON from {origin}"))
+    serde_json::from_str(text).with_context(|| {
+        t(Msg::CapFailedParseMcpConfigJson {
+            origin: &origin.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 fn load_config_file(path: &Path, source: McpConfigSource) -> Result<Vec<McpServerConfig>> {
@@ -701,7 +720,12 @@ fn servers_in(
     origin: &dyn std::fmt::Display,
 ) -> Result<Vec<McpServerConfig>> {
     let raw: McpConfigFile = serde_json::from_str(&crate::jsonc::strip_comments(content))
-        .with_context(|| format!("Failed to parse MCP config from {origin}"))?;
+        .with_context(|| {
+            t(Msg::CapFailedParseMcpConfig {
+                origin: &origin.to_string(),
+            })
+            .into_owned()
+        })?;
 
     let mut configs = Vec::new();
 
@@ -758,10 +782,9 @@ fn server_entry_to_config(name: &str, entry: McpServerEntry) -> Result<McpServer
             timeout_ms: entry.timeout_ms,
         }
     } else {
-        bail!(
-            "MCP server '{}' must have either 'command' (stdio) or 'url' (http)",
-            name
-        );
+        bail!(t(Msg::CapMcpServerEitherCommandStdioUrl {
+            name: &name.to_string()
+        }));
     };
 
     Ok(McpServerConfig {
@@ -806,11 +829,10 @@ fn parse_http_auth(name: &str, auth: Option<McpAuthEntry>) -> Result<ParsedHttpA
             }));
             Ok(parsed)
         }
-        Some(other) => bail!(
-            "MCP server '{}' has unsupported auth.type '{}'",
-            name,
-            other
-        ),
+        Some(other) => bail!(t(Msg::CapMcpServerUnsupportedAuthType {
+            name: &name.to_string(),
+            value: &other.to_string()
+        })),
         None => Ok(parsed),
     }
 }
@@ -838,7 +860,7 @@ pub fn add_disabled_http_server_into_text(
     url: &str,
 ) -> Result<String> {
     if name.is_empty() || url::Url::parse(url)?.scheme() != "https" {
-        bail!("a server name and an HTTPS URL are required");
+        bail!(t(Msg::CapServerNameHttpsUrlRequired));
     }
     let mut root = match existing {
         Some(text) => json_for_rewrite(text, &GIVEN_TEXT)?,
@@ -846,15 +868,19 @@ pub fn add_disabled_http_server_into_text(
     };
     let obj = root
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapMcpConfigRootJsonObject)))?;
     for key in ["servers", "mcpServers"] {
         if obj.get(key).is_some_and(|v| !v.is_object()) {
-            bail!("{key} must be a JSON object");
+            bail!(t(Msg::CapJsonObject {
+                key: &key.to_string()
+            }));
         }
     }
     let mut servers = collect_merged_mcp_server_maps(obj);
     if servers.contains_key(name) {
-        bail!("MCP server '{name}' already exists; its configuration was preserved");
+        bail!(t(Msg::CapMcpServerAlreadyExistsConfigurationPreserved {
+            name: &name.to_string()
+        }));
     }
     servers.insert(name.to_string(), json!({"url":url,"disabled":true}));
     obj.insert("mcpServers".into(), Value::Object(servers));
@@ -890,8 +916,12 @@ pub fn merge_stdio_mcp_server_into_json_file(
         &path.display(),
     )?;
     create_parent(path)?;
-    write_mcp_config(path, out)
-        .with_context(|| format!("Failed to write MCP config to {}", path.display()))?;
+    write_mcp_config(path, out).with_context(|| {
+        t(Msg::CapFailedWriteMcpConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
 
     Ok(())
 }
@@ -909,10 +939,10 @@ pub fn merge_stdio_mcp_server_into_text(
 
 fn check_stdio_entry(server_key: &str, program: &str) -> Result<()> {
     if server_key.is_empty() {
-        bail!("MCP server name must not be empty");
+        bail!(t(Msg::CapMcpServerNameNotEmpty));
     }
     if program.is_empty() {
-        bail!("command must not be empty");
+        bail!(t(Msg::CapCommandNotEmpty));
     }
     Ok(())
 }
@@ -944,13 +974,13 @@ pub fn merge_http_mcp_server_into_text(
 ) -> Result<String> {
     use reqwest::header::{HeaderName, HeaderValue};
     if server_key.trim().is_empty() {
-        bail!("MCP server name must not be empty");
+        bail!(t(Msg::CapMcpServerNameNotEmpty));
     }
     // URL parsers normalize e.g. https:///api/mcp to host "api". Require an
     // explicit authority before attaching credentials to the endpoint.
     let (scheme, rest) = url
         .split_once("://")
-        .context("Expected an HTTP(S) MCP URL")?;
+        .context(t(Msg::CapExpectedHttpSMcpUrl))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let parsed = url::Url::parse(url).context("Invalid MCP URL")?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -961,7 +991,7 @@ pub fn merge_http_mcp_server_into_text(
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
         || !scheme.eq_ignore_ascii_case(parsed.scheme())
     {
-        bail!("Expected an HTTP(S) MCP URL without embedded credentials");
+        bail!(t(Msg::CapExpectedHttpSMcpUrlWithout));
     }
     let mut entry = json!({"url": url});
     let mut fields = BTreeMap::<String, String>::new();
@@ -974,10 +1004,10 @@ pub fn merge_http_mcp_server_into_text(
             || value.is_empty()
             || HeaderValue::from_str(value).is_err()
         {
-            bail!("Invalid HTTP header, expected 'Name: Value'");
+            bail!(t(Msg::CapInvalidHttpHeaderExpectedNameValue));
         }
         if fields.keys().any(|key| key.eq_ignore_ascii_case(name)) {
-            bail!("Duplicate HTTP header name");
+            bail!(t(Msg::ConfigDuplicateHttpHeaderName));
         }
         fields.insert(name.to_owned(), value.to_owned());
     }
@@ -995,7 +1025,7 @@ pub fn merge_http_mcp_server_into_json_file(
     headers: &[String],
 ) -> Result<()> {
     if path.is_symlink() {
-        bail!("Refusing to replace a symlinked MCP config");
+        bail!(t(Msg::CapRefusingReplaceSymlinkedMcpConfig));
     }
     let existing = if path.try_exists()? {
         Some(read_config_text(path)?)
@@ -1003,7 +1033,12 @@ pub fn merge_http_mcp_server_into_json_file(
         None
     };
     let out = merge_http_mcp_server_into_text(existing.as_deref(), server_key, url, headers)
-        .with_context(|| format!("Failed to configure HTTP MCP server in {}", path.display()))?;
+        .with_context(|| {
+            t(Msg::CapFailedConfigureHttpMcpServer {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
     crate::fs::atomic_write(path, out.as_bytes(), 0o600)
 }
 
@@ -1019,10 +1054,12 @@ fn with_server(
     };
     let root_obj = root
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapMcpConfigRootJsonObject)))?;
     for key in ["servers", "mcpServers"] {
         if root_obj.get(key).is_some_and(|v| !v.is_object()) {
-            bail!("{key} must be a JSON object");
+            bail!(t(Msg::CapJsonObject {
+                key: &key.to_string()
+            }));
         }
     }
     let mut servers = collect_merged_mcp_server_maps(root_obj);
@@ -1030,7 +1067,7 @@ fn with_server(
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
     root_obj.remove("servers");
 
-    let text = serde_json::to_string_pretty(&root).context("Failed to serialize MCP config")?;
+    let text = serde_json::to_string_pretty(&root).context(t(Msg::CapFailedSerializeMcpConfig))?;
     Ok(format!("{text}\n"))
 }
 
@@ -1038,7 +1075,10 @@ fn create_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory for {}", path.display())
+                t(Msg::AuthFailedCreateParentDirectory {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
             })?;
         }
     }
@@ -1066,8 +1106,12 @@ pub fn merge_http_oauth_mcp_server_into_json_file(
         &path.display(),
     )?;
     create_parent(path)?;
-    write_mcp_config(path, out)
-        .with_context(|| format!("Failed to write MCP config to {}", path.display()))?;
+    write_mcp_config(path, out).with_context(|| {
+        t(Msg::CapFailedWriteMcpConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(())
 }
 
@@ -1084,13 +1128,13 @@ pub fn merge_http_oauth_mcp_server_into_text(
 
 fn check_http_oauth_entry(server_key: &str, url: &str, provider: &str) -> Result<()> {
     if server_key.is_empty() {
-        bail!("MCP server name must not be empty");
+        bail!(t(Msg::CapMcpServerNameNotEmpty));
     }
     if url.is_empty() {
-        bail!("url must not be empty");
+        bail!(t(Msg::CapUrlNotEmpty));
     }
     if provider.is_empty() {
-        bail!("provider must not be empty");
+        bail!(t(Msg::CapProviderNotEmpty));
     }
     Ok(())
 }
@@ -1111,7 +1155,7 @@ fn with_http_oauth_server(
 
     let root_obj = root
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapMcpConfigRootJsonObject)))?;
 
     let mut servers = collect_merged_mcp_server_maps(root_obj);
     let entry = json!({
@@ -1125,7 +1169,8 @@ fn with_http_oauth_server(
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
     root_obj.remove("servers");
 
-    let pretty = serde_json::to_string_pretty(&root).context("Failed to serialize MCP config")?;
+    let pretty =
+        serde_json::to_string_pretty(&root).context(t(Msg::CapFailedSerializeMcpConfig))?;
     Ok(format!("{}\n", pretty))
 }
 
@@ -1269,22 +1314,29 @@ fn with_auto_approved_tool(
     if !root.get(key).map(|v| v.is_object()).unwrap_or(false) {
         root[key] = serde_json::json!({});
     }
-    let servers = root[key]
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("{key} is not an object"))?;
+    let servers = root[key].as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapNotObject {
+            key: &key.to_string()
+        }))
+    })?;
 
-    let entry = servers
-        .get_mut(server)
-        .ok_or_else(|| anyhow::anyhow!("MCP server '{server}' is not defined in {origin}"))?;
-    let entry_obj = entry
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("server '{server}' entry is not an object"))?;
+    let entry = servers.get_mut(server).ok_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapMcpServerNotDefined3 {
+            server: &server.to_string(),
+            origin: &origin.to_string()
+        }))
+    })?;
+    let entry_obj = entry.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapServerEntryNotObject {
+            server: &server.to_string()
+        }))
+    })?;
     let list = entry_obj
         .entry("autoApprove".to_string())
         .or_insert_with(|| serde_json::json!([]));
     let arr = list
         .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("autoApprove is not an array"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapAutoapproveNotArray)))?;
     if !arr.iter().any(|v| v.as_str() == Some(tool)) {
         arr.push(Value::String(tool.to_string()));
     }

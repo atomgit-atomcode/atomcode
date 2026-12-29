@@ -25,10 +25,6 @@ use serde::Deserialize;
 /// How long to wait for the disk queue to drain when flushing on exit.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
-const NOTICE: &str = "atomcodex is sending anonymous usage telemetry (token counts, \
-    tool/latency stats — no source code or prompt text). Opt out with DO_NOT_TRACK=1, \
-    ATOMCODE_TELEMETRY=0, --no-telemetry, or `[telemetry] enabled = false` in config.toml.";
-
 /// `~/.atomcode` (honors `$ATOMCODE_HOME`, else `$HOME` / `%USERPROFILE%`). This is the
 /// telemetry queue root — the SAME dir the main app uses, so clix events land in the shared
 /// on-disk queue and ride its uploader. Falls back to `./.atomcode` when no home is known.
@@ -138,11 +134,14 @@ pub fn build_review_provider(
         .map_err(|e| e.message)
 }
 
-/// One-time consent notice: the FIRST time telemetry is active, print [`NOTICE`] to stderr
+/// One-time consent notice: the FIRST time telemetry is active, say so on stderr
 /// and drop a marker dotfile in the queue dir so later runs stay quiet. No-op when disabled.
 pub fn maybe_show_notice(enabled: bool) {
     if enabled && notice_once(&atomcode_dir()) {
-        eprintln!("{NOTICE}");
+        eprintln!(
+            "{}",
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ReviewTelemetryNotice)
+        );
     }
 }
 

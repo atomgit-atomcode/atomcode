@@ -179,10 +179,12 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
             })
         );
     }
-    let repo = args
-        .repo
-        .canonicalize()
-        .with_context(|| format!("repo not found: {}", args.repo.display()))?;
+    let repo = args.repo.canonicalize().with_context(|| {
+        t(Msg::CliRepoNotFound {
+            repo: &args.repo.display().to_string(),
+        })
+        .into_owned()
+    })?;
 
     // Two modes: a CUSTOM task (chat/explain/summary — no diff) or the built-in diff review.
     let custom_task = resolve_task(args.task.clone(), args.task_file.clone())?;
@@ -195,9 +197,12 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     // hunks for files the first pass left unreviewed and re-review just those.
     let mut annotated_diff = String::new();
     let (task, trace_label) = match custom_task {
-        Some(t) => {
-            let label = format!("custom task ({} chars)", t.len());
-            (t, label)
+        Some(task) => {
+            let label = t(Msg::CliCustomTaskChars {
+                text: &task.len().to_string(),
+            })
+            .into_owned();
+            (task, label)
         }
         None => {
             let diff = obtain_diff(&repo, &args)?;
@@ -212,7 +217,10 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                 }
                 return Ok(());
             }
-            let label = format!("{} changed line(s)", diff.lines().count());
+            let label = t(Msg::CliChangedLineS {
+                lines: &diff.lines().count().to_string(),
+            })
+            .into_owned();
             // Changed-file set (from the `+++` lines) — drives rule matching AND the
             // out-of-diff finding filter below.
             changed_files = atomcode_review::changed_files_from_diff(&diff);
@@ -226,13 +234,15 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                     // Observability: confirm on stderr that rules actually got injected
                     // (the composed system prompt is not otherwise visible to callers).
                     eprintln!(
-                        "[rules] injected for {} changed file(s) ({} chars)",
-                        changed_files.len(),
-                        section.len()
+                        "{}",
+                        t(Msg::CliRulesInjectedChangedFileSChars {
+                            changed_files: &changed_files.len().to_string(),
+                            section: &section.len().to_string()
+                        })
                     );
                     rules_section = Some(section);
                 } else {
-                    eprintln!("[rules] no language rules matched the changed files");
+                    eprintln!("{}", t(Msg::CliRulesLanguageRulesMatchedChangedFiles));
                 }
             }
             // Explicit changed-file checklist: the agent decides what to read, and on
@@ -280,28 +290,24 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     let base_url = first_nonempty([
         args.base_url,
         env("ATOMCODE_BASE_URL"),
-        entry.and_then(|e| e.base_url.clone()).map(|v| expand_env(&v)),
+        entry
+            .and_then(|e| e.base_url.clone())
+            .map(|v| expand_env(&v)),
     ])
-    .context("missing base URL: pass --base-url, set $ATOMCODE_BASE_URL, or add base_url to the config provider")?;
+    .context(t(Msg::CliMissingBaseUrlPassBaseUrl))?;
     let model = first_nonempty([
         args.model,
         env("ATOMCODE_MODEL"),
         entry.and_then(|e| e.model.clone()).map(|v| expand_env(&v)),
     ])
-    .context(
-        "missing model: pass --model, set $ATOMCODE_MODEL, or add model to the config provider",
-    )?;
+    .context(t(Msg::CliMissingModelPassModelSetAtomcode))?;
     // The AtomGit/gitcode gateways require AtomCode's proprietary request signing (a
     // closed-source overlay in the official binary). atomcodex uses the neutral provider
     // and cannot sign — fail fast with an actionable message instead of a confusing 401.
     if is_signing_gateway(&base_url) {
-        bail!(
-            "provider base_url '{base_url}' is an AtomGit/gitcode signing-enforced gateway, \
-             which atomcodex cannot authenticate against (it needs AtomCode's proprietary \
-             request signing). Use a standard provider with an explicit api_key — e.g. \
-             `--provider openrouter`, or set ATOMCODE_API_KEY/ATOMCODE_BASE_URL/ATOMCODE_MODEL \
-             to a plain OpenAI-compatible endpoint."
-        );
+        bail!(t(Msg::CliProviderBaseUrlAtomgitGitcodeSigning {
+            base_url: &base_url.to_string()
+        }));
     }
     // api_key is OPTIONAL — some gateways need none. Config values may be `$ENV` refs.
     let api_key = first_nonempty([
@@ -343,8 +349,12 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
         .skill_dirs
         .iter()
         .map(|d| {
-            d.canonicalize()
-                .with_context(|| format!("--skill-dir not found: {}", d.display()))
+            d.canonicalize().with_context(|| {
+                t(Msg::CliSkillDirNotFound {
+                    d: &d.display().to_string(),
+                })
+                .into_owned()
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Full system-prompt override (flag text > file/stdin). None ⇒ built-in reviewer persona.
@@ -431,8 +441,11 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     let dropped = drop_out_of_scope(&mut findings, &changed_files, &repo);
     if dropped > 0 {
         eprintln!(
-            "[scope] dropped {dropped} finding(s) anchored outside the {} changed file(s)",
-            changed_files.len()
+            "{}",
+            t(Msg::CliScopeDroppedFindingSAnchoredOutside {
+                dropped: &dropped.to_string(),
+                changed_files: &changed_files.len().to_string()
+            })
         );
     }
 
@@ -448,15 +461,17 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     //   the shared --max-duration budget (observed: both Cancelled on 5min recipe runs)
     // - after priority / scaffold filter, nothing high-signal left
     if args.no_coverage {
-        eprintln!("[coverage] skipped — --no-coverage");
+        eprintln!("{}", t(Msg::CliCoverageSkipped));
     } else if !annotated_diff.is_empty() && incomplete_reasons.is_empty() {
         let uncovered = uncovered_files(&changed_files, &findings);
         let sub = sub_diff_for_files(&annotated_diff, &uncovered);
         if !sub.trim().is_empty() {
             eprintln!(
-                "[coverage] {} changed file(s) had no findings; re-reviewing: {}",
-                uncovered.len(),
-                uncovered.join(", ")
+                "{}",
+                t(Msg::CliCoverageChangedFileSFindingsRe {
+                    uncovered: &uncovered.len().to_string(),
+                    uncovered2: &uncovered.join(", ").to_string()
+                })
             );
             let scoped_task = format!(
                 "A prior review pass did NOT report on the changed file(s) below. Review EACH \
@@ -487,18 +502,26 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
             let mut extra = report2.findings();
             drop_out_of_scope(&mut extra, &changed_files, &repo);
             let added = merge_findings(&mut findings, extra);
-            eprintln!("[coverage] recovered {added} finding(s) from the re-review");
+            eprintln!(
+                "{}",
+                t(Msg::CliCoverageRecoveredFindingSReReview {
+                    added: &added.to_string()
+                })
+            );
         } else if !changed_files.is_empty() {
             eprintln!(
-                "[coverage] skipped — no high-signal uncovered files after filter \
-                 (first_pass_findings={})",
-                findings.len()
+                "{}",
+                t(Msg::CliCoverageSkippedHighSignalUncoveredFiles {
+                    findings: &findings.len().to_string()
+                })
             );
         }
     } else if !annotated_diff.is_empty() && !incomplete_reasons.is_empty() {
         eprintln!(
-            "[coverage] skipped — initial pass incomplete ({})",
-            incomplete_reasons.join("; ")
+            "{}",
+            t(Msg::CliCoverageSkippedInitialPassIncomplete {
+                incomplete_reasons: &incomplete_reasons.join("; ").to_string()
+            })
         );
     }
 
@@ -646,7 +669,13 @@ impl ReviewRun {
                 backoff_secs,
                 reason,
             } => eprintln!(
-                "    [retry] API error {reason}; retrying in {backoff_secs}s ({attempt}/{max_attempts})"
+                "{}",
+                t(Msg::CliRetryApiErrorRetryingS {
+                    reason: &reason.to_string(),
+                    backoff_secs: &backoff_secs.to_string(),
+                    attempt: &attempt.to_string(),
+                    max_attempts: &max_attempts.to_string()
+                })
             ),
             AgentEvent::StreamRecovery {
                 attempt,
@@ -654,10 +683,14 @@ impl ReviewRun {
                 recovered,
             } => {
                 if recovered {
-                    eprintln!("    [ok] recovered from the interrupted stream");
+                    eprintln!("{}", t(Msg::CliOkRecoveredInterruptedStream));
                 } else {
                     eprintln!(
-                        "    [retry] safely continuing from saved progress ({attempt}/{max_attempts})"
+                        "{}",
+                        t(Msg::CliRetrySafelyContinuingSavedProgress {
+                            attempt: &attempt.to_string(),
+                            max_attempts: &max_attempts.to_string()
+                        })
                     );
                 }
             }
@@ -797,7 +830,7 @@ pub(crate) struct ConfigSelection {
 
 /// Parse a config.toml string into the subset we need (ignoring unrelated keys).
 fn parse_file_config(toml_str: &str) -> Result<FileConfig> {
-    toml::from_str(toml_str).context("failed to parse config.toml")
+    toml::from_str(toml_str).context(t(Msg::CliFailedParseConfigToml))
 }
 
 /// Pick the provider entry: `override_name` ⊳ the config's `default_provider`.
@@ -851,13 +884,21 @@ pub(crate) fn load_config_selection(
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if explicit => {
-            return Err(anyhow::Error::new(e))
-                .with_context(|| format!("cannot read config file: {}", path.display()))
+            return Err(anyhow::Error::new(e)).with_context(|| {
+                t(Msg::CliCannotReadConfigFile {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })
         }
         Err(_) => return Ok(ConfigSelection::default()), // default path simply absent — fine
     };
-    let fc = parse_file_config(&text)
-        .with_context(|| format!("malformed config file: {}", path.display()))?;
+    let fc = parse_file_config(&text).with_context(|| {
+        t(Msg::CliMalformedConfigFile {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(select_config(&fc, provider))
 }
 
@@ -892,13 +933,14 @@ fn resolve_task(text: Option<String>, file: Option<String>) -> Result<Option<Str
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
-                .context("failed to read task from stdin")?;
+                .context(t(Msg::CliFailedReadTaskStdin))?;
             buf
         } else {
-            std::fs::read_to_string(&f).with_context(|| format!("failed to read task file: {f}"))?
+            std::fs::read_to_string(&f)
+                .with_context(|| t(Msg::CliFailedReadTaskFile { f: &f.to_string() }).into_owned())?
         };
         if content.trim().is_empty() {
-            bail!("task file is empty: {f}");
+            bail!(t(Msg::CliTaskFileEmpty { f: &f.to_string() }));
         }
         return Ok(Some(content));
     }
@@ -917,11 +959,12 @@ fn resolve_system_prompt(text: Option<String>, file: Option<String>) -> Result<O
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
-                .context("failed to read system prompt from stdin")?;
+                .context(t(Msg::CliFailedReadSystemPromptStdin))?;
             buf
         } else {
-            std::fs::read_to_string(&f)
-                .with_context(|| format!("failed to read system prompt file: {f}"))?
+            std::fs::read_to_string(&f).with_context(|| {
+                t(Msg::CliFailedReadSystemPromptFile { f: &f.to_string() }).into_owned()
+            })?
         };
         return Ok(Some(content));
     }
@@ -935,10 +978,15 @@ fn read_diff_file(path: &str) -> Result<String> {
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
-            .context("failed to read diff from stdin")?;
+            .context(t(Msg::CliFailedReadDiffStdin))?;
         Ok(buf)
     } else {
-        std::fs::read_to_string(path).with_context(|| format!("failed to read diff file: {path}"))
+        std::fs::read_to_string(path).with_context(|| {
+            t(Msg::CliFailedReadDiffFile {
+                path: &path.to_string(),
+            })
+            .into_owned()
+        })
     }
 }
 
@@ -951,10 +999,13 @@ fn gh_pr_diff(repo: &Path, pr: u64) -> Result<String> {
         .current_dir(repo)
         .args(["pr", "diff", &pr.to_string()])
         .output()
-        .context("failed to run `gh` — install the GitHub CLI, or pipe the diff via `--diff-file -` (e.g. for gitcode/GitLab)")?;
+        .context(t(Msg::CliFailedRunGhInstallGithubCli))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("`gh pr diff {pr}` failed: {}", stderr.trim());
+        bail!(t(Msg::CliGhPrDiffFailed {
+            pr: &pr.to_string(),
+            stderr: &stderr.trim().to_string()
+        }));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -993,7 +1044,7 @@ fn priority_ord(p: &str) -> u8 {
 /// Human-readable report: a count header, then one block per finding.
 fn render_findings(findings: &[Finding]) -> String {
     if findings.is_empty() {
-        return "No findings — the diff looks clean.\n".to_string();
+        return t(Msg::ReviewNoFindingsDiffClean).into_owned();
     }
     let mut counts = [0usize; 4];
     for f in findings {
@@ -1002,14 +1053,14 @@ fn render_findings(findings: &[Finding]) -> String {
             counts[o as usize] += 1;
         }
     }
-    let mut out = format!(
-        "{} finding(s): {} P0, {} P1, {} P2, {} P3\n\n",
-        findings.len(),
-        counts[0],
-        counts[1],
-        counts[2],
-        counts[3]
-    );
+    let mut out = t(Msg::CliFindingCounts {
+        findings: &findings.len().to_string(),
+        p0: &counts[0].to_string(),
+        p1: &counts[1].to_string(),
+        p2: &counts[2].to_string(),
+        p3: &counts[3].to_string(),
+    })
+    .into_owned();
     for f in findings {
         let loc = if f.line_start == f.line_end {
             format!("{}:{}", f.file_path, f.line_start)
@@ -1180,7 +1231,11 @@ fn uncovered_files(changed_files: &[String], findings: &[Finding]) -> Vec<String
     let dropped = files.len() - MAX_COVERAGE_REREVIEW_FILES;
     files.truncate(MAX_COVERAGE_REREVIEW_FILES);
     eprintln!(
-        "[coverage] capped re-review to {MAX_COVERAGE_REREVIEW_FILES} highest-priority file(s); dropped {dropped} lower-priority uncovered file(s)"
+        "{}",
+        t(Msg::CliCoverageCappedReReviewHighestPriority {
+            max_coverage_rereview_files: &MAX_COVERAGE_REREVIEW_FILES.to_string(),
+            dropped: &dropped.to_string()
+        })
     );
     files
 }
@@ -1623,7 +1678,7 @@ diff --git a/pkg/b.go b/pkg/b.go\n\
 
     #[test]
     fn render_empty_is_clean() {
-        assert!(render_findings(&[]).contains("looks clean"));
+        assert!(render_findings(&[]).contains("没有发现"));
     }
 
     #[test]
@@ -1632,7 +1687,7 @@ diff --git a/pkg/b.go b/pkg/b.go\n\
         sort_findings(&mut fs);
         let out = render_findings(&fs);
         assert!(
-            out.contains("2 finding(s): 1 P0, 0 P1, 1 P2, 0 P3"),
+            out.contains("2 个问题：P0 1 个，P1 0 个，P2 1 个，P3 0 个"),
             "{out}"
         );
         assert!(out.contains("[P0 0.95] src/a.rs:1  fix: x"), "{out}");

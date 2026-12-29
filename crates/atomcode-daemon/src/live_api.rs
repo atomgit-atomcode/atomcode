@@ -122,7 +122,7 @@ fn default_mode_value(mode: ApprovalMode) -> &'static str {
 /// landed, so a write failure is reported as a warning rather than refusing it.
 fn persist_default_mode(mode: ApprovalMode) -> Result<(), String> {
     if !mode_can_persist(mode) {
-        return Err("auto mode is not saved as the startup default".to_string());
+        return Err(t(Msg::WebAutoModeNotSavedStartupDefault).into_owned());
     }
     persist_default_mode_at(&Config::default_path(), mode)
 }
@@ -131,7 +131,7 @@ fn persist_default_mode_at(path: &Path, mode: ApprovalMode) -> Result<(), String
     let spec = atomcode_config::settings::SETTINGS
         .iter()
         .find(|spec| spec.id == "permissions.default_mode")
-        .ok_or_else(|| "permissions.default_mode is not a known setting".to_string())?;
+        .ok_or_else(|| t(Msg::WebPermissionsDefaultModeNotKnownSetting).into_owned())?;
     atomcode_config::ConfigStore::new(path)
         .update_document(|document| spec.patch(document, default_mode_value(mode)))
         .map(|_| ())
@@ -149,9 +149,12 @@ fn persist_default_model(provider: &str) -> Result<(), String> {
 }
 
 fn provider_saved_warning(provider: &str) -> Option<String> {
-    persist_default_model(provider)
-        .err()
-        .map(|error| format!("model switched, but saving it as default failed: {error}"))
+    persist_default_model(provider).err().map(|error| {
+        t(Msg::WebModelSwitchedSavingDefaultFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 fn provider_ok_response(provider: &str, persist: bool) -> serde_json::Value {
@@ -392,7 +395,7 @@ fn install_authoritative_terminal_snapshot(
 }
 fn committed_compaction_snapshot(
     event: &CodingRuntimeEvent,
-) -> Result<Option<SessionSnapshot>, &'static str> {
+) -> Result<Option<SessionSnapshot>, std::borrow::Cow<'static, str>> {
     let CodingRuntimeEvent::CompactionFinished {
         completion: CompactionCompletion::Completed(outcome),
     } = event
@@ -405,7 +408,7 @@ fn committed_compaction_snapshot(
     let snapshot = outcome
         .committed_snapshot
         .as_deref()
-        .ok_or("compact completed without a resumable session snapshot")?;
+        .ok_or_else(|| t(Msg::WebCompactCompletedWithoutResumableSessionSnapshot))?;
     Ok(Some(snapshot.clone()))
 }
 
@@ -893,7 +896,7 @@ pub(crate) async fn run_chat_turn_v2(
         let Some(ev) = ev else {
             send_chat_runtime_error(
                 &runtime_event_tx,
-                "coding runtime event stream closed before turn terminal",
+                t(Msg::WebCodingRuntimeEventStreamClosedBefore),
             );
             break None;
         };
@@ -1065,15 +1068,13 @@ pub(crate) async fn run_chat_turn_v2(
                     &naming_session_id,
                     &name,
                 ) {
-                    emit(CodingRuntimeEvent::ControllerWarning(format!(
-                        "session naming failed: {error}"
-                    )));
+                    emit(CodingRuntimeEvent::ControllerWarning(t(Msg::WebSessionNamingFailed { error: &error.to_string() }).into_owned()));
                 }
             }
             CodingRuntimeEvent::RuntimeStopped(_) => {
                 send_chat_runtime_error(
                     &runtime_event_tx,
-                    "coding runtime stopped before turn terminal",
+                    t(Msg::WebCodingRuntimeStoppedBeforeTurnTerminal),
                 );
                 break None;
             }
@@ -1652,11 +1653,13 @@ impl NativeLiveWireProjector {
                     recovered,
                 } => LiveWireEvent::Warning {
                     message: if recovered {
-                        "recovered from the interrupted stream".to_string()
+                        t(Msg::WebRecoveredInterruptedStream).into_owned()
                     } else {
-                        format!(
-                            "stream interrupted; safely continuing from saved progress ({attempt}/{max_attempts})"
-                        )
+                        t(Msg::WebStreamInterruptedSafelyContinuingSavedProgress {
+                            attempt: &attempt.to_string(),
+                            max_attempts: &max_attempts.to_string(),
+                        })
+                        .into_owned()
                     },
                 },
                 Kernel::OutputTruncationRecovery {
@@ -1665,9 +1668,11 @@ impl NativeLiveWireProjector {
                     reason,
                 } => LiveWireEvent::Warning {
                     message: reason.unwrap_or_else(|| {
-                        format!(
-                        "output limit reached; automatically continuing ({attempt}/{max_attempts})"
-                    )
+                        t(Msg::WebOutputLimitReachedAutomaticallyContinuing {
+                            attempt: &attempt.to_string(),
+                            max_attempts: &max_attempts.to_string(),
+                        })
+                        .into_owned()
                     }),
                 },
                 Kernel::RateLimited {
@@ -1722,7 +1727,7 @@ impl NativeLiveWireProjector {
                         tool_name: approval.tool,
                         reason: approval
                             .reason
-                            .unwrap_or_else(|| "Requires approval".into()),
+                            .unwrap_or_else(|| t(Msg::WebRequiresApproval).into()),
                         call_id: approval.call_id,
                         arguments: approval.args,
                         allow_all_bash: approval.allow_all_bash,
@@ -1885,18 +1890,23 @@ impl NativeLiveWireProjector {
                 LiveWireEvent::State {
                     running: false,
                     stop_reason: Some("runtime_stopped".into()),
-                    message: Some(format!(
-                        "coding runtime stopped: {:?}{}",
-                        exit.reason,
-                        if exit.forced { " (forced)" } else { "" }
-                    )),
+                    message: Some(
+                        t(Msg::WebCodingRuntimeStopped {
+                            reason: &format!("{:?}", exit.reason),
+                            which: &(if exit.forced { " (forced)" } else { "" }).to_string(),
+                        })
+                        .into_owned(),
+                    ),
                     stats: None,
                 }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
                 completion: CompactionCompletion::Failed { error, .. },
             }) => LiveWireEvent::Error {
-                message: format!("compact failed: {error}"),
+                message: t(Msg::WebCompactFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::ProviderUnavailable {
                 reason,
@@ -1907,22 +1917,34 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::Runtime(Runtime::ProviderReloadFinished(Err(
                 error,
             ))) => LiveWireEvent::Error {
-                message: format!("provider reload failed: {error}"),
+                message: t(Msg::WebProviderReloadFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::ProviderDeactivationFinished(
                 Err(error),
             )) => LiveWireEvent::Error {
-                message: format!("provider deactivation failed: {error}"),
+                message: t(Msg::WebProviderDeactivationFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::SnapshotRestoreFinished {
                 result: Err(error),
                 ..
             }) => LiveWireEvent::Error {
-                message: format!("snapshot restore failed: {error}"),
+                message: t(Msg::WebSnapshotRestoreFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::UndoFinished(Err(error))) => {
                 LiveWireEvent::Error {
-                    message: format!("undo failed: {error}"),
+                    message: t(Msg::WebUndoFailed {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
                 }
             }
             crate::live_hub::LiveViewEvent::Runtime(_) => return None,
@@ -1994,9 +2016,10 @@ pub(crate) struct LiveProviderSync {
 
 fn configured_live_fingerprint(config: &Config, provider: &str) -> Result<String, String> {
     if !config.selection_exists(provider) {
-        return Err(format!(
-            "Provider {provider:?} is no longer configured. Select an available model in chat before continuing."
-        ));
+        return Err(t(Msg::WebProviderLongerConfiguredSelectAvailableModel {
+            provider: &format!("{:?}", provider),
+        })
+        .into_owned());
     }
     crate::native_live::provider_fingerprint(config, provider)
 }
@@ -2030,9 +2053,12 @@ pub(crate) async fn sync_live_provider_config(
             return LiveProviderSync {
                 status: "failed",
                 provider: None,
-                message: Some(format!(
-                    "Config saved, but live provider synchronization failed: {error:?}"
-                )),
+                message: Some(
+                    t(Msg::WebConfigSavedLiveProviderSynchronizationFailed {
+                        error: &format!("{:?}", error),
+                    })
+                    .into_owned(),
+                ),
             }
         }
     };
@@ -2058,13 +2084,16 @@ pub(crate) async fn sync_live_provider_config(
                 Ok(_) => result.status = "reloaded",
                 Err(crate::live_hub::HubError::ActiveTurn) => {
                     result.status = "pending";
-                    result.message = Some("Config saved. The active turn keeps its current provider; the updated configuration will be checked on the next message or explicit model switch.".into());
+                    result.message = Some(t(Msg::WebConfigSavedActiveTurnKeepsCurrent).into());
                 }
                 Err(error) => {
                     result.status = "failed";
-                    result.message = Some(format!(
-                        "Config saved, but live provider reload failed: {error:?}"
-                    ));
+                    result.message = Some(
+                        t(Msg::WebConfigSavedLiveProviderReloadFailed {
+                            error: &format!("{:?}", error),
+                        })
+                        .into_owned(),
+                    );
                 }
             }
         }
@@ -2098,7 +2127,7 @@ fn serialize_scoped_live_event(session_id: String, event: &LiveWireEvent) -> Str
             return serde_json::json!({
                 "type": "error",
                 "session_id": session_id,
-                "message": format!("live event serialization failed: {error}"),
+                "message": t(Msg::WebLiveEventSerializationFailed { error: &error.to_string() }).into_owned(),
             })
             .to_string();
         }
@@ -2109,7 +2138,7 @@ fn serialize_scoped_live_event(session_id: String, event: &LiveWireEvent) -> Str
             crate::ctrace!("LIVE", "live event JSON serialization failed: {error}");
             serde_json::json!({
                 "type": "error",
-                "message": format!("live event serialization failed: {error}"),
+                "message": t(Msg::WebLiveEventSerializationFailed { error: &error.to_string() }).into_owned(),
             })
             .to_string()
         });
@@ -2410,7 +2439,10 @@ pub(crate) async fn live_stream(
                     let _ = tx.send((
                         projector.session_id.clone(),
                         LiveWireEvent::Error {
-                            message: format!("live stream lagged by {skipped} events; reconnect"),
+                            message: t(Msg::WebLiveStreamLaggedEventsReconnect {
+                                skipped: &skipped.to_string(),
+                            })
+                            .into_owned(),
                         },
                     ));
                     break;
@@ -2481,7 +2513,7 @@ pub(crate) async fn live_queue_action(
         other => {
             return Json(serde_json::json!({
                 "applied": false,
-                "error": format!("unknown queue action: {other}"),
+                "error": t(Msg::WebUnknownQueueAction { value: &other.to_string() }).into_owned(),
             }))
         }
     };
@@ -2541,7 +2573,10 @@ pub(crate) async fn preprocess_image_input(
     // core `maybe_preprocess`): fold the failure marker so the caller strips the
     // images — otherwise raw image bytes reach a text-only model (HTTP 400).
     let Some(vl_pc) = config.provider_config_for_selection(&vl_name) else {
-        let reason = format!("VL provider '{vl_name}' not found in config");
+        let reason = t(Msg::WebVlProviderNotFoundConfig {
+            vl_name: &vl_name.to_string(),
+        })
+        .into_owned();
         return (
             atomcode_coding::UserInput {
                 text: fold_vl_failure(message),
@@ -2572,10 +2607,12 @@ pub(crate) async fn preprocess_image_input(
                 use atomcode_coding::ProviderBuildError;
                 let detail = match failure {
                     Ok(Err(ProviderBuildError::SourceBuildGatewayUnsupported { .. })) => {
-                        "this build cannot authenticate with the gateway"
+                        t(Msg::WebBuildCannotAuthenticateGateway)
                     }
-                    Ok(Err(ProviderBuildError::Authentication(_))) => "authentication failed",
-                    _ => "provider setup failed",
+                    Ok(Err(ProviderBuildError::Authentication(_))) => {
+                        t(Msg::WebAuthenticationFailed)
+                    }
+                    _ => t(Msg::WebProviderSetupFailed),
                 };
                 let reason = format!("VL '{vl_model}': {detail}");
                 return (
@@ -2649,13 +2686,19 @@ pub(crate) async fn preprocess_image_caption(
     match vision_preprocessor_status(config) {
         VisionPreprocessorStatus::Resolved => {}
         VisionPreprocessorStatus::Unconfigured => {
-            anyhow::bail!("{IMAGE_REJECTED}no vision model configured")
+            anyhow::bail!(t(Msg::WebNoVisionModelConfigured {
+                image_rejected: &IMAGE_REJECTED.to_string()
+            }))
         }
         VisionPreprocessorStatus::Unresolvable => {
-            anyhow::bail!("{IMAGE_REJECTED}vision model not found")
+            anyhow::bail!(t(Msg::WebVisionModelNotFound {
+                image_rejected: &IMAGE_REJECTED.to_string()
+            }))
         }
         VisionPreprocessorStatus::Unsupported => {
-            anyhow::bail!("{IMAGE_REJECTED}selected vision model does not accept images")
+            anyhow::bail!(t(Msg::WebSelectedVisionModelNotAcceptImages {
+                image_rejected: &IMAGE_REJECTED.to_string()
+            }))
         }
     }
     let (input, notice) = preprocess_image_input(
@@ -2750,14 +2793,18 @@ async fn preprocess_live_caption(
     }
     let config = match Config::load(&Config::default_path()) {
         Ok(c) => c,
-        Err(_) => anyhow::bail!("{IMAGE_REJECTED}cannot read configuration"),
+        Err(_) => anyhow::bail!(t(Msg::WebCannotReadConfiguration {
+            image_rejected: &IMAGE_REJECTED.to_string()
+        })),
     };
     // The resolved model capability decides whether preprocessing is needed; the
     // one-off VL request rides `session_id` onto the same upstream account.
     let name = resolve_provider_name(&config, provider_name);
     let supports_vision = match config.provider_config_for_selection(&name) {
         Some(pc) => pc.accepts_images(),
-        None => anyhow::bail!("{IMAGE_REJECTED}model not found"),
+        None => anyhow::bail!(t(Msg::WebModelNotFound {
+            image_rejected: &IMAGE_REJECTED.to_string()
+        })),
     };
     preprocess_image_caption(
         &config,
@@ -2808,7 +2855,7 @@ pub(crate) async fn live_message(
             Err(error) => {
                 return Json(serde_json::json!({
                     "accepted": false,
-                    "error": format!("load provider config failed: {error}"),
+                    "error": t(Msg::WebLoadProviderConfigFailed { error: &error.to_string() }).into_owned(),
                 }));
             }
         };
@@ -2862,7 +2909,7 @@ pub(crate) async fn live_message(
                     return Json(serde_json::json!({
                         "accepted": false,
                         "active_turn": false,
-                        "error": format!("provider reload rejected: {error:?}"),
+                        "error": t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
                     }));
                 }
             }
@@ -2892,7 +2939,7 @@ pub(crate) async fn live_message(
             Ok(current) => current,
             Err(error) => {
                 return Json(
-                    serde_json::json!({"accepted":false,"error":format!("Cannot determine the image input model: {error:?}")}),
+                    serde_json::json!({"accepted":false,"error":t(Msg::WebDetermineImageInputModel { error: &format!("{:?}", error) }).into_owned()}),
                 )
             }
         }
@@ -3004,7 +3051,7 @@ pub(crate) async fn live_message(
         }
         Err(error) => Json(serde_json::json!({
             "accepted": false,
-            "error": format!("live submit rejected: {error:?}"),
+            "error": t(Msg::WebLiveSubmitRejected { error: &format!("{:?}", error) }).into_owned(),
         })),
     }
 }
@@ -3078,8 +3125,12 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
     if body.is_empty() {
         return Ok(None);
     }
-    let text = std::str::from_utf8(body)
-        .map_err(|error| format!("the request body could not be read: {error}"))?;
+    let text = std::str::from_utf8(body).map_err(|error| {
+        t(Msg::WebRequestBodyNotRead {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -3095,7 +3146,10 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
             if !trimmed.starts_with('{') {
                 return Ok(None);
             }
-            return Err(format!("the request body could not be read: {error}"));
+            return Err(t(Msg::WebRequestBodyNotRead {
+                error: &error.to_string(),
+            })
+            .into_owned());
         }
     };
     // A body that is not an **object** cannot name a session — and an older
@@ -3115,23 +3169,27 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
     if named.is_null() {
         return Ok(None);
     }
-    let session = named
-        .as_str()
-        .ok_or_else(|| format!("`{field}` must be a session id, not {}", kind_of(named)))?;
+    let session = named.as_str().ok_or_else(|| {
+        t(Msg::WebSessionIdNot {
+            field: &field.to_string(),
+            named: &kind_of(named).to_string(),
+        })
+        .into_owned()
+    })?;
     // An empty or blank id names no session — that is what a client that names
     // nothing sends.
     Ok(parse_session_id(Some(session.to_string())))
 }
 
 /// What a JSON value is, for a message that says what was wrong with it.
-fn kind_of(value: &serde_json::Value) -> &'static str {
+fn kind_of(value: &serde_json::Value) -> std::borrow::Cow<'static, str> {
     match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "a boolean",
-        serde_json::Value::Number(_) => "a number",
-        serde_json::Value::String(_) => "a string",
-        serde_json::Value::Array(_) => "an array",
-        serde_json::Value::Object(_) => "an object",
+        serde_json::Value::Null => "null".into(),
+        serde_json::Value::Bool(_) => t(Msg::WebKindBoolean),
+        serde_json::Value::Number(_) => t(Msg::WebKindNumber),
+        serde_json::Value::String(_) => t(Msg::WebKindString),
+        serde_json::Value::Array(_) => t(Msg::WebArray),
+        serde_json::Value::Object(_) => t(Msg::WebObject),
     }
 }
 
@@ -3165,11 +3223,11 @@ pub(crate) async fn live_stoppable_turn(
             HubError::StaleBinding | HubError::Unbound | HubError::RuntimeGenerationChanged { .. },
         ) => (
             StatusCode::CONFLICT,
-            serde_json::json!({"error":"live session binding changed"}),
+            serde_json::json!({"error":t(Msg::WebLiveSessionBindingChanged)}),
         ),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({"error":"live runtime unavailable"}),
+            serde_json::json!({"error":t(Msg::WebLiveRuntimeUnavailable2)}),
         ),
     };
     (
@@ -3288,7 +3346,7 @@ pub(crate) async fn live_switch_session_endpoint(
             Err(error) => serde_json::json!({
                 "ok": false,
                 "active_turn": false,
-                "error": format!("session switch rejected: {error}"),
+                "error": t(Msg::WebSessionSwitchRejected { error: &error.to_string() }).into_owned(),
             }),
         });
     }
@@ -3318,7 +3376,7 @@ pub(crate) async fn live_switch_session_endpoint(
             Json(serde_json::json!({
                 "ok": false,
                 "active_turn": active_turn,
-                "error": format!("session switch rejected: {error:?}"),
+                "error": t(Msg::WebSessionSwitchRejected { error: &format!("{:?}", error) }).into_owned(),
             }))
         }
     }
@@ -3352,14 +3410,14 @@ pub(crate) async fn live_provider(
         Err(error) => {
             return Json(serde_json::json!({
                 "ok": false,
-                "error": format!("load provider config failed: {error}"),
+                "error": t(Msg::WebLoadProviderConfigFailed { error: &error.to_string() }).into_owned(),
             }));
         }
     };
     if !config.selection_exists(&req.provider) {
         return Json(serde_json::json!({
             "ok": false,
-            "error": format!("provider {:?} not found", req.provider),
+            "error": t(Msg::WebProviderNotFound5 { provider: &format!("{:?}", req.provider) }).into_owned(),
         }));
     }
     let requested_session_id = parse_session_id(req.session_id);
@@ -3387,7 +3445,7 @@ pub(crate) async fn live_provider(
         Err(error) => {
             return Json(serde_json::json!({
                 "ok": false,
-                "error": format!("provider session rejected: {error:?}"),
+                "error": t(Msg::WebProviderSessionRejected { error: &format!("{:?}", error) }).into_owned(),
             }));
         }
     };
@@ -3424,11 +3482,11 @@ pub(crate) async fn live_provider(
         Err(crate::live_hub::HubError::ActiveTurn) => Json(serde_json::json!({
             "ok": false,
             "active_turn": true,
-            "error": "a turn is running; stop it before switching the model",
+            "error": t(Msg::WebTurnRunningStopBeforeSwitchingModel),
         })),
         Err(error) => Json(serde_json::json!({
             "ok": false,
-            "error": format!("provider reload rejected: {error:?}"),
+            "error": t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
         })),
     }
 }
@@ -3662,7 +3720,7 @@ fn independent_model_selection(
     )
     .map_err(|error| error.to_string())?;
     if selection.is_some() && req.running {
-        return Err("Stop the current task before changing a mode-bound model".into());
+        return Err(t(Msg::WebStopCurrentTaskBeforeChangingMode).into());
     }
     Ok(selection)
 }
@@ -3690,10 +3748,8 @@ async fn apply_independent_mode(state: &AppState, req: &LiveModeReq) -> Approval
             _ => false,
         };
         if !changed {
-            let mut rejected = ApprovalModeResp::rejected(
-                previous,
-                "The running chat could not be switched".into(),
-            );
+            let mut rejected =
+                ApprovalModeResp::rejected(previous, t(Msg::WebRunningChatNotSwitched).into());
             rejected.running_unchanged = req.running_sessions.clone();
             if let Some(session) = session {
                 rejected.running_unchanged.push(session);
@@ -3781,7 +3837,12 @@ fn parse_live_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, Stri
         .iter()
         .find(|level| level.eq_ignore_ascii_case(value))
         .map(|level| Some((*level).to_string()))
-        .ok_or_else(|| format!("invalid reasoning_effort: {value}"))
+        .ok_or_else(|| {
+            t(Msg::WebInvalidReasoningEffort {
+                value: &value.to_string(),
+            })
+            .into_owned()
+        })
 }
 
 #[derive(serde::Serialize)]
@@ -3840,7 +3901,10 @@ pub(crate) async fn live_reasoning_effort(
                 .is_none()
             {
                 level_disallowed = true;
-                anyhow::bail!("reasoning_effort {level:?} not supported by {target:?}");
+                anyhow::bail!(t(Msg::WebReasoningEffortNotSupported {
+                    level: &format!("{:?}", level),
+                    target: &format!("{:?}", target)
+                }));
             }
         }
         // Schema-aware write: new-schema models live in `[models.*]`, legacy in
@@ -3854,7 +3918,9 @@ pub(crate) async fn live_reasoning_effort(
         });
         if !found {
             provider_missing = true;
-            anyhow::bail!("provider {target:?} not found");
+            anyhow::bail!(t(Msg::WebProviderNotFound6 {
+                target: &format!("{:?}", target)
+            }));
         }
         Ok(())
     }) {
@@ -3864,7 +3930,7 @@ pub(crate) async fn live_reasoning_effort(
                 axum::http::StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("provider {target:?} not found"),
+                    "error": t(Msg::WebProviderNotFound6 { target: &format!("{:?}", target) }).into_owned(),
                 })),
             )
                 .into_response();
@@ -3874,7 +3940,7 @@ pub(crate) async fn live_reasoning_effort(
                 axum::http::StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("reasoning_effort not supported by {target:?}"),
+                    "error": t(Msg::WebReasoningEffortNotSupported2 { target: &format!("{:?}", target) }).into_owned(),
                 })),
             )
                 .into_response();
@@ -3884,7 +3950,7 @@ pub(crate) async fn live_reasoning_effort(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("save provider config failed: {error}"),
+                    "error": t(Msg::WebSaveProviderConfigFailed { error: &error.to_string() }).into_owned(),
                 })),
             )
                 .into_response();
@@ -3931,10 +3997,8 @@ pub(crate) async fn live_reasoning_effort(
                 "ok": false,
                 "active_turn": active_turn,
                 "error": match rollback_error {
-                    Some(rollback) => format!(
-                        "provider reload rejected: {error:?}; config rollback failed: {rollback}"
-                    ),
-                    None => format!("provider reload rejected: {error:?}"),
+                    Some(rollback) => t(Msg::WebProviderReloadRejectedConfigRollbackFailed { error: &format!("{:?}", error), rollback: &rollback.to_string() }).into_owned(),
+                    None => t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
                 },
             }))
             .into_response();
@@ -4141,7 +4205,7 @@ pub(crate) async fn live_user_input(
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
-            "error": format!("user input request was not accepted: {error:?}"),
+            "error": t(Msg::WebUserInputRequestNotAccepted { error: &format!("{:?}", error) }).into_owned(),
         })),
     }
 }
@@ -4178,7 +4242,7 @@ pub(crate) async fn live_policy_intervention_resolution(
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
-            "error": format!("policy intervention resolution was not accepted: {error:?}"),
+            "error": t(Msg::WebPolicyInterventionResolutionNotAccepted { error: &format!("{:?}", error) }).into_owned(),
         })),
     }
 }
@@ -4224,7 +4288,9 @@ pub(crate) async fn live_goal_start(
 ) -> impl IntoResponse {
     let condition = req.condition.unwrap_or_default().trim().to_string();
     if condition.is_empty() {
-        return Json(serde_json::json!({"accepted": false, "error": "goal condition is empty"}));
+        return Json(
+            serde_json::json!({"accepted": false, "error": t(Msg::WebGoalConditionEmpty)}),
+        );
     }
     let sid = parse_session_id(req.session_id);
     let binding = match crate::native_live::embedded_binding() {
@@ -4261,7 +4327,7 @@ pub(crate) async fn live_goal_start(
     };
     if sid.as_ref().is_some_and(|id| id != &binding.session_id) {
         return Json(
-            serde_json::json!({"accepted": false, "error": "The live session has changed"}),
+            serde_json::json!({"accepted": false, "error": t(Msg::WebLiveSessionChanged)}),
         );
     }
     match crate::native_live::start_goal(&binding, condition).await {
@@ -4270,7 +4336,7 @@ pub(crate) async fn live_goal_start(
             Json(serde_json::json!({"accepted": false, "error": message}))
         }
         Err(_) => {
-            Json(serde_json::json!({"accepted": false, "error": "The live session has changed"}))
+            Json(serde_json::json!({"accepted": false, "error": t(Msg::WebLiveSessionChanged)}))
         }
     }
 }
@@ -4296,16 +4362,16 @@ pub(crate) struct LiveGoalActionReq {
 pub(crate) async fn live_goal_action(Json(req): Json<LiveGoalActionReq>) -> impl IntoResponse {
     use crate::live_hub::HubError;
     let Ok(control_id) = uuid::Uuid::parse_str(&req.control_id) else {
-        return Json(serde_json::json!({ "accepted": false, "error": "Invalid goal ID" }));
+        return Json(serde_json::json!({ "accepted": false, "error": t(Msg::WebInvalidGoalId) }));
     };
     let error =
         match crate::native_live::control_goal(&req.session_id, control_id, req.action).await {
             Ok(()) => return Json(serde_json::json!({ "accepted": true })),
             Err(HubError::RuntimeRejected(message)) => message,
             Err(HubError::StaleBinding | HubError::RuntimeGenerationChanged { .. }) => {
-                "The live session has changed".into()
+                t(Msg::WebLiveSessionChanged).into()
             }
-            Err(_) => "The live runtime is unavailable".into(),
+            Err(_) => t(Msg::WebLiveRuntimeUnavailable).into(),
         };
     Json(serde_json::json!({ "accepted": false, "error": error }))
 }
@@ -4394,7 +4460,7 @@ pub(crate) async fn live_mcp_trust(
             return crate::coded_json_error(
                 axum::http::StatusCode::BAD_REQUEST,
                 "mcp_project_required",
-                "Refresh MCP status and send its project before trusting it.",
+                t(Msg::WebRefreshMcpStatusSendProjectBefore),
                 false,
             )
             .into_response();
@@ -4406,7 +4472,7 @@ pub(crate) async fn live_mcp_trust(
             axum::http::StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "ok": false, "code": "mcp_project_changed",
-                "error": "Refresh MCP status and confirm the project before trusting it.",
+                "error": t(Msg::WebRefreshMcpStatusConfirmProjectBefore),
             })),
         )
             .into_response();
@@ -5852,7 +5918,7 @@ pub(crate) async fn live_import_patch(
     let Some(session) = query.get("session_id").filter(|s| !s.is_empty()) else {
         return (
             axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"error":"session_id required"})),
+            axum::Json(serde_json::json!({"error":t(Msg::WebSessionIdRequired)})),
         )
             .into_response();
     };

@@ -15,6 +15,7 @@
 //! elicitation wire format is currently identical to v1 (pinned by
 //! `v1_elicitation_wire_deserializes_into_v2_shape`).
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::event::AgentCommand;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -784,7 +785,7 @@ impl TurnWire for V2Wire {
 
     fn kernel_dead(&mut self, msg_id: &str) -> Result<(), agent_client_protocol::Error> {
         let _ = self.notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new("acp: kernel agent is no longer running")),
+            ContentBlock::Text(TextContent::new(t(Msg::AcpAgentStopped))),
             MessageId::new(msg_id.to_string()),
         )));
         self.notify(SessionUpdate::StateUpdate(StateUpdate::Idle(
@@ -843,7 +844,13 @@ impl V2Wire {
                 self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
                     v1_to_v2_config_options(&catalog),
                 )))?;
-                Ok(Some(format!("/{cmd}: {value} applied")))
+                Ok(Some(
+                    t(Msg::AcpApplied {
+                        command: cmd,
+                        value,
+                    })
+                    .into_owned(),
+                ))
             }
             Err(error) => Ok(Some(format!("/{cmd}: {error}"))),
         }
@@ -899,7 +906,7 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     if advertises_auth {
                         response = response.auth_methods(vec![AuthMethod::Agent(
                             AuthMethodAgent::new(authentication::METHOD, authentication::NAME)
-                                .description(authentication::DESCRIPTION),
+                                .description(authentication::description()),
                         )]);
                     }
                     responder.respond(response)
@@ -1915,7 +1922,7 @@ mod tests {
         let first = serde_json::to_value(&updates[3]).unwrap();
         assert_eq!(first["sessionUpdate"], "tool_call_update");
         assert_eq!(first["toolCallId"], "call-1");
-        assert_eq!(first["title"], "Run ls");
+        assert_eq!(first["title"], "运行 ls");
         assert_eq!(first["status"], "in_progress");
         assert_eq!(first["rawInput"]["cmd"], "ls");
         let second = serde_json::to_value(&updates[4]).unwrap();

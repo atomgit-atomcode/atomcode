@@ -145,6 +145,72 @@ count=$(printf '%s\n' "$report" | head -1)
 where=$(printf '%s\n' "$report" | tail -n +2)
 ratchet hardcoded_cjk_engine "$count" "引擎侧写死的中文；给人看的请走 atomcode-i18n 词表" || fail=1
 
+# 反过来的一半：写死的英文。中文界面里最常见的漏网之鱼是错误和命令行输出——
+# `bail!("no session …")`、`println!("Saved …")`——它们不含中文，上面两条看不见。
+#
+# 数的是「直接写在这些宏和方法里、读起来像一句话的英文」：bail! / anyhow! / ensure! /
+# print(ln)! / eprint(ln)! / .context(…)。存量里有给模型看的工具错误、内部协议错误，
+# 不是欠账；新增一句会判红，给人看的走词表，给模型看的在行上写 `// i18n-exempt: <理由>`。
+echo "→ 直接写在报错和输出里的英文句子只许减少"
+report=$(python3 - "$SRC $ENGINE" "$EXEMPT_FILES" <<'PY'
+import re, sys, pathlib
+roots = sys.argv[1].split()
+exempt = re.compile(sys.argv[2])
+CALL = re.compile(
+    r'(?:\b(?:bail|anyhow|ensure|print|println|eprint|eprintln)!\s*\(|\.(?:with_)?context\(\s*(?:\|\|\s*)?(?:format!\()?)'
+    r'(?:[^"\n;]{0,80}?,)?\s*"((?:[^"\\]|\\.)*)"')
+SENTENCE = re.compile(r'[A-Za-z]{2,} [a-z]{2,}')
+TEST_ITEM = re.compile(r'^[ \t]*#\[(?:cfg\((?:all\()?test\b|test\b|tokio::test)', re.M)
+
+def production(text):
+    """`text` with test-only items blanked, line numbers kept."""
+    out, at = [], 0
+    for m in TEST_ITEM.finditer(text):
+        if m.start() < at:
+            continue
+        brace, semi = text.find('{', m.end()), text.find(';', m.end())
+        end = len(text)
+        if semi != -1 and (brace == -1 or semi < brace):
+            end = semi + 1
+        elif brace != -1:
+            # rustfmt closes an item at the indentation it opened with.
+            indent = re.match(r'[ \t]*', text[m.start():]).group(0)
+            close = text.find('\n' + indent + '}', brace)
+            line_end = text.find('\n', brace)
+            if text[brace:line_end].count('{') == text[brace:line_end].count('}'):
+                end = line_end
+            elif close != -1:
+                end = close + len(indent) + 2
+        out.append(text[at:m.start()])
+        out.append('\n' * text.count('\n', m.start(), end))
+        at = end
+    out.append(text[at:])
+    return ''.join(out)
+
+hits = []
+for root in roots:
+    for p in sorted(pathlib.Path(root).rglob('*.rs')):
+        if exempt.search(p.name) or p.name == 'tests.rs' or p.name.endswith('_tests.rs'):
+            continue
+        text = production(p.read_text())
+        lines = text.split('\n')
+        for m in CALL.finditer(text):
+            n = text.count('\n', 0, m.start())
+            if lines[n].lstrip().startswith('//') or not SENTENCE.search(re.sub(r'\{[^}]*\}', '', m.group(1))):
+                continue
+            last = text.count('\n', 0, m.end())
+            if any('i18n-exempt:' in l for l in lines[max(0, n - 1):last + 2]):
+                continue
+            hits.append(f"{p}:{n + 1}: {m.group(1)[:90]}")
+print(len(hits))
+for h in hits[-40:]:
+    print("    " + h)
+PY
+)
+count=$(printf '%s\n' "$report" | head -1)
+where=$(printf '%s\n' "$report" | tail -n +2)
+ratchet hardcoded_english "$count" "报错或输出里写死的英文；给人看的请走 atomcode-i18n 词表" || fail=1
+
 # 第二条：同一句话不许写两遍。
 #
 # 起因：两个前端是一个产品的两种渲染。屏幕有了自己的词表之后，最容易发生的事是把

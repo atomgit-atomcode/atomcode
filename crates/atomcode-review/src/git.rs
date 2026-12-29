@@ -4,6 +4,7 @@
 //! the code reading it knows `a/` and `b/`, and with `diff.external` set there would be no
 //! diff to read at all.
 
+use atomcode_i18n::product::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -135,14 +136,21 @@ fn git(dir: &Path) -> Command {
 }
 
 fn run(mut cmd: Command, what: &str) -> Result<Vec<u8>, String> {
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        t(Msg::ReviewRunGitFailed {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!("{what} failed: {}", stderr.trim()))
+        Err(t(Msg::ReviewGitStepFailed {
+            step: what,
+            error: stderr.trim(),
+        })
+        .into_owned())
     }
 }
 
@@ -179,11 +187,7 @@ fn fork_point(dir: &Path, base: &str, head: &str) -> Result<(String, &'static st
     let mut cmd = git(dir);
     cmd.args(["rev-parse", "--is-shallow-repository"]);
     if line(cmd, "git rev-parse")? == "true" {
-        return Err(
-            "this clone is shallow and does not reach back to where the two histories meet; \
-             run `git fetch --unshallow` first"
-                .into(),
-        );
+        return Err(t(Msg::ReviewShallowHistoriesDoNotMeet).into_owned());
     }
     Ok((base.to_string(), " (no common history, compared directly)"))
 }
@@ -202,10 +206,7 @@ fn parent_of(dir: &Path, rev: &str, oid: &str) -> Result<String, String> {
         .split(|byte| *byte == b'\n')
         .take_while(|line| !line.is_empty());
     if headers.any(|line| line.starts_with(b"parent ")) {
-        return Err(format!(
-            "the parent of commit {rev} is not in this clone, which is shallow; \
-             run `git fetch --unshallow` first"
-        ));
+        return Err(t(Msg::ReviewShallowParentMissing { rev }).into_owned());
     }
     empty_tree(dir)
 }
@@ -213,7 +214,7 @@ fn parent_of(dir: &Path, rev: &str, oid: &str) -> Result<String, String> {
 fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
     let rev = rev.trim();
     if rev.is_empty() {
-        return Err("git ref cannot be empty".into());
+        return Err(t(Msg::ReviewGitRefEmpty).into_owned());
     }
     let mut cmd = git(dir);
     cmd.args([
@@ -222,7 +223,8 @@ fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
         "--end-of-options",
         &format!("{rev}^{{commit}}"),
     ]);
-    line(cmd, "git rev-parse").map_err(|e| format!("invalid git ref `{rev}`: {e}"))
+    line(cmd, "git rev-parse")
+        .map_err(|e| t(Msg::ReviewGitRefInvalid { rev, error: &e }).into_owned())
 }
 
 fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
@@ -230,7 +232,12 @@ fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
     cmd.args(["rev-list", "--count", &format!("{base}..{head}")]);
     line(cmd, "git rev-list")?
         .parse()
-        .map_err(|e| format!("invalid git rev-list count: {e}"))
+        .map_err(|e: std::num::ParseIntError| {
+            t(Msg::ReviewRevListCountInvalid {
+                error: &e.to_string(),
+            })
+            .into_owned()
+        })
 }
 
 /// Append the files git does not know yet, each as the diff that would add it. `git diff`

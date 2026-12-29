@@ -9,6 +9,7 @@ use super::{
     bypass_for, follow_system_routes, refreshed_follow_system_config, ProxyConfig,
     ProxyEnvSnapshot, ProxyMode,
 };
+use crate::i18n::{t, Msg};
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 
@@ -65,13 +66,9 @@ pub enum ModelProxyError {
 
 impl std::fmt::Display for ModelProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::MissingAddress => {
-                "the model proxy has no address; set network.model_proxy.all (/config)"
-            }
-            Self::InvalidAddress => {
-                "a proxy address must look like http://host:port or https://host:port"
-            }
+        f.write_str(&match self {
+            Self::MissingAddress => t(Msg::ConfigModelProxyAddressSetNetworkModel),
+            Self::InvalidAddress => t(Msg::ConfigProxyAddressLookLikeHttpHost),
         })
     }
 }

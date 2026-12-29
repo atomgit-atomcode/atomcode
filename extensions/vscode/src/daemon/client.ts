@@ -85,7 +85,9 @@ export function formatDaemonHttpError(statusCode: number | undefined, raw: strin
  * from here at the same time. Returns null for every other message.
  */
 export function sessionInUseId(message: string): string | null {
-  const match = /session\s+"?([0-9A-Za-z_-]+)"?\s+is already in use by another runtime/.exec(message);
+  // The daemon words this in its own language.
+  const match = /session\s+"?([0-9A-Za-z_-]+)"?\s+is already in use by another runtime/.exec(message)
+    ?? /会话\s+"?([0-9A-Za-z_-]+)"?\s+已被另一个运行环境使用/.exec(message);
   return match ? match[1] : null;
 }
 

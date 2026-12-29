@@ -1,4 +1,5 @@
 //! Project capability inspection and confirmed local setup. No agent or connection owner.
+use atomcode_config::i18n::{t, Msg};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,7 +53,7 @@ fn read_notices(project_dir: &Path) -> Result<Notices> {
         Ok(bytes) => {
             let state: Notices = serde_json::from_slice(&bytes)?;
             if state.version != NOTICE_VERSION {
-                bail!("unsupported capability notice version");
+                bail!(t(Msg::CliUnsupportedCapabilityNoticeVersion));
             }
             Ok(state)
         }
@@ -135,7 +136,7 @@ impl ProjectSetup {
         let (catalog, lsp, mcp) = tokio::task::spawn_blocking(move || -> Result<_> {
             let config = if this.config_path.exists() {
                 atomcode_config::config::Config::load_strict(&this.config_path)
-                    .context("Cannot read settings for capability inspection")?
+                    .context(t(Msg::CliReadSettingsCapabilityInspection))?
             } else {
                 atomcode_config::config::Config::default()
             };
@@ -242,13 +243,15 @@ impl ProjectSetup {
 
     async fn prepare(&self, id: &str) -> Result<(CapabilityPlan, PreparedAction)> {
         if !self.catalog().iter().any(|r| r.id == id) {
-            bail!("Unknown project capability: {id}");
+            bail!(t(Msg::CliUnknownProjectCapability {
+                id: &id.to_string()
+            }));
         }
         let action;
         let detail = match id {
             "ast-grep" => {
                 if ast_grep_binary(&self.root).await?.is_some() {
-                    bail!("ast-grep is already available");
+                    bail!(t(Msg::CliAstGrepAlreadyAvailable));
                 }
                 let (program, args) = install_command()?;
                 action = PreparedAction::InstallAstGrep {
@@ -261,7 +264,7 @@ impl ProjectSetup {
                 action = PreparedAction::ConfigureContext7(self.context7_edit()?);
                 format!("{}\n{}\n{}", self.root.join(".mcp.json").display(), CONTEXT7_URL, words("Add Context7 as disabled, without credentials or auto-approval. Existing entries are preserved. Use /mcp to reload and explicitly enable it; project trust is still required. No network connection is made now.", "添加默认禁用、不带凭据和自动审批权限的 Context7，保留现有条目。随后在 /mcp 重载并显式启用，仍须满足项目信任要求；现在不会建立网络连接。"))
             }
-            _ => bail!("This capability requires manual configuration"),
+            _ => bail!(t(Msg::CliCapabilityRequiresManualConfiguration)),
         };
         // Include the command, location and exact project config being confirmed.
         let mut hash = Sha256::new();
@@ -288,7 +291,7 @@ impl ProjectSetup {
             .iter()
             .any(|s| s.name == "context7" || is_context7(&s.config))
         {
-            bail!("Context7 is already configured or its name is in use; inspect /mcp");
+            bail!(t(Msg::CliContext7AlreadyConfiguredNameUseInspect));
         }
         let text = match std::fs::read_to_string(self.root.join(".mcp.json")) {
             Ok(text) => Some(text),
@@ -306,7 +309,7 @@ impl ProjectSetup {
         let _lock = lock::acquire_project_change(&self.dirs.project(&self.root), false)?;
         let (plan, action) = self.prepare(id).await?;
         if plan.token != token {
-            bail!("Setup plan changed. Review the new plan before confirming.");
+            bail!(t(Msg::CliSetupPlanChangedReviewNewPlan));
         }
         match action {
             PreparedAction::ConfigureContext7(content) => {
@@ -318,7 +321,7 @@ impl ProjectSetup {
                 let staging = tempfile::tempdir()?;
                 run_installer(&program, &args, staging.path(), Duration::from_secs(600)).await?;
                 if ast_grep_binary(&self.root).await?.is_none() {
-                    bail!("Installer exited successfully but ast-grep is not available on this process PATH; check the installation and restart if PATH changed");
+                    bail!(t(Msg::CliInstallerExitedSuccessfullyAstGrepAvailable));
                 }
                 Ok(words("ast-grep installed and verified. The built-in ast_grep tool is ready; no MCP configuration is needed.", "ast-grep 已安装并通过校验，内置 ast_grep 工具可直接使用，无需 MCP 配置。").into())
             }
@@ -404,8 +407,7 @@ async fn run_installer(
     if matches!(waited, Ok(Ok(_))) {
         tree.disarm();
     }
-    let status =
-        waited.context("Installation timed out; inspect the package manager before retrying")??;
+    let status = waited.context(t(Msg::CliInstallationTimedOutInspectPackageManager))??;
     if !status.success() {
         let length = errors.metadata()?.len();
         errors.seek(SeekFrom::Start(length.saturating_sub(8192)))?;
@@ -420,7 +422,10 @@ async fn run_installer(
             .chars()
             .rev()
             .collect();
-        bail!("ast-grep installation failed ({status}): {tail}");
+        bail!(t(Msg::CliAstGrepInstallationFailed {
+            status: &status.to_string(),
+            tail: &tail.to_string()
+        }));
     }
     Ok(())
 }
@@ -470,9 +475,7 @@ async fn ast_grep_binary(root: &Path) -> Result<Option<PathBuf>> {
         // The runtime also prefers ast-grep when present. Never claim its sg
         // fallback is usable while a broken canonical binary shadows it.
         if name == "ast-grep" {
-            bail!(
-                "The ast-grep executable failed its identity/version check; repair it before setup"
-            );
+            bail!(t(Msg::CliAstGrepExecutableFailedIdentityVersion));
         }
     }
     Ok(None)
@@ -487,7 +490,7 @@ fn install_command() -> Result<(PathBuf, Vec<&'static str>)> {
     if let Ok(program) = which::which("cargo") {
         return Ok((program, vec!["install", "ast-grep", "--locked"]));
     }
-    bail!("No supported installer found (Homebrew on macOS, or Cargo). Install manually: https://ast-grep.github.io/guide/quick-start")
+    bail!(t(Msg::CliSupportedInstallerFoundHomebrewMacosCargo))
 }
 
 fn is_context7(config: &McpTransportConfig) -> bool {
@@ -586,7 +589,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
+        assert!(error.to_string().contains("超时"));
     }
 
     #[test]

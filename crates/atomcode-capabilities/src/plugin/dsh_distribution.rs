@@ -1,5 +1,6 @@
 //! First-use installation of the product-pinned DSH runtime.
 use anyhow::{ensure, Context, Result};
+use atomcode_i18n::product::{t, Msg};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, process::Command};
 
@@ -18,15 +19,18 @@ pub(super) fn ensure_installed(dirs: &ProductDirs) -> Result<PathBuf> {
         return Ok(manager);
     }
     let lease = profile_lock_file(dirs, "runtime-install.lock")?;
-    fs2::FileExt::lock_exclusive(&lease).context("lock DSH runtime installation")?;
+    fs2::FileExt::lock_exclusive(&lease).context(t(Msg::CapLockDshRuntimeInstallation))?;
     if manager.is_file() {
         return Ok(manager);
     }
-    let target = lib.parent().context("missing DSH runtime directory")?;
+    let target = lib
+        .parent()
+        .context(t(Msg::CapMissingDshRuntimeDirectory))?;
     ensure!(
         !target.exists(),
-        "Incomplete DSH runtime at {}",
-        target.display()
+        t(Msg::CapIncompleteDshRuntime2 {
+            target: &target.display().to_string()
+        })
     );
     let url = runtime_url(atomcode_config::endpoints::dsh_runtime_download_base());
     let response = Command::new("node")
@@ -35,20 +39,24 @@ pub(super) fn ensure_installed(dirs: &ProductDirs) -> Result<PathBuf> {
         .context("fetch the pinned DSH runtime with Node 24.9 or newer")?;
     ensure!(
         response.status.success(),
-        "DSH runtime installation failed: {} ({url})",
-        String::from_utf8_lossy(&response.stderr).trim()
+        t(Msg::CapDshRuntimeInstallationFailed {
+            stderr: &String::from_utf8_lossy(&response.stderr).trim().to_string(),
+            url: &url.to_string()
+        })
     );
     ensure!(
         format!("{:x}", Sha256::digest(&response.stdout)) == PIN.trim(),
-        "DSH runtime failed its pinned SHA-256 check"
+        t(Msg::CapDshRuntimeFailedPinnedShaCheck)
     );
-    let parent = target.parent().context("missing DSH installation root")?;
+    let parent = target
+        .parent()
+        .context(t(Msg::CapMissingDshInstallationRoot))?;
     fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(parent)?;
     tar::Archive::new(response.stdout.as_slice()).unpack(staging.path())?;
-    fs::rename(staging.path(), target).context("publish verified DSH runtime")?;
+    fs::rename(staging.path(), target).context(t(Msg::CapPublishVerifiedDshRuntime))?;
     Ok(manager)
 }
 

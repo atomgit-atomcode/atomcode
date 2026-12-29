@@ -7,6 +7,7 @@
 //! is why adding a capability adds its command without touching this file.
 
 use crate::i18n::{t, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::borrow::Cow;
 
 use atomcode_kernel::agent::ArgsRequirement;
@@ -453,12 +454,12 @@ impl Commands {
             }
             for existing in sets.iter() {
                 if existing.commands().iter().any(|e| e.name == c.name) {
-                    return Err(format!(
-                        "`{}` and `{}` both define /{}; disable one",
-                        existing.id(),
-                        set.id(),
-                        c.name
-                    ));
+                    return Err(pt(PMsg::TuiBothDefineDisableOne {
+                        id: &existing.id().to_string(),
+                        other: &set.id().to_string(),
+                        name: &c.name.to_string(),
+                    })
+                    .into_owned());
                 }
             }
         }
