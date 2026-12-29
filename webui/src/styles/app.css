@@ -545,6 +545,18 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.queued-card-draft {
+  flex: 1;
+  min-width: 0;
+  max-height: 6em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.queued-card-steer:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
 .queued-card-images {
   color: var(--app-tertiary-foreground);
 }

@@ -32,6 +32,7 @@ use futures::stream::{BoxStream, StreamExt as _};
 /// Answers every request with `answer N` and keeps what each request showed.
 #[derive(Default)]
 struct Recorder {
+    release_queue_turn: tokio::sync::Notify,
     requests: Mutex<Vec<Vec<Message>>>,
     tools: Mutex<Vec<Vec<String>>>,
     defs: Mutex<Vec<Vec<ToolDef>>>,
@@ -563,6 +564,9 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
+        if messages.last().is_some_and(|m| m.text == "hold queue turn") {
+            self.recorder.release_queue_turn.notified().await;
+        }
         let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -14195,3 +14199,6 @@ export function apply(ctx) {
     assert!(log.iter().any(|entry| entry.seq == seq && matches!(&entry.event, SessionEvent::ToolResultLogged {call_id,content,is_error:false,..} if origin["callId"] == *call_id && content == "short result")));
     assert!(log.iter().any(|entry| matches!(&entry.event, SessionEvent::ToolResultLogged {content,is_error:false,..} if content.contains("long result") && content.contains("truncated") && content.len() < 220000)));
 }
+
+#[path = "support/queue_recovery.rs"]
+mod queue_recovery;

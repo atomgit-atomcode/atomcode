@@ -1369,6 +1369,7 @@ pub(crate) enum LiveWireEvent {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct LiveQueuedItem {
+    pub recovered: bool,
     pub client_input_id: String,
     pub text: String,
     pub images: usize,
@@ -1513,6 +1514,7 @@ impl NativeLiveWireProjector {
                     items: items
                         .into_iter()
                         .map(|item| LiveQueuedItem {
+                            recovered: item.recovered,
                             client_input_id: item.receipt,
                             text: item.text,
                             images: item.images,
@@ -4520,6 +4522,7 @@ mod tests {
             crate::live_hub::LiveViewEvent::Runtime(
                 atomcode_coding::CodingRuntimeEvent::QueueChanged {
                     items: vec![atomcode_coding::QueuedPreview {
+                        recovered: true,
                         receipt: "web-2".into(),
                         text: "then this".into(),
                         images: 1,
@@ -4531,6 +4534,7 @@ mod tests {
         assert_eq!(json["type"], "queue_changed");
         assert_eq!(json["items"][0]["client_input_id"], "web-2");
         assert_eq!(json["items"][0]["images"], 1);
+        assert_eq!(json["items"][0]["recovered"], true);
         assert_eq!(json["removed"], serde_json::json!(["web-1"]));
 
         let json = wire(

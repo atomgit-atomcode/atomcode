@@ -5593,10 +5593,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, historyFailed, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || (sync && liveQueue.length > 0) || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
-          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
+          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images, recovered: item.recovered }))}
+          draftBusy={busy || compacting || !!livePending || !!userInputReq}
           onSteer={(id) => void actOnLiveQueued(id, 'steer')}
           onRemove={(id) => void actOnLiveQueued(id, 'remove')}
         />
@@ -6107,7 +6108,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const executing = busy || hasBlockingInteraction || compacting;
   useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
-    || (sync ? liveQueue : queued).length > 0;
+    || (sync ? liveQueue.some((item) => !item.recovered) : queued.length > 0);
   // With a terminal embedded the turn keeps its runtime when this page moves on.
   // So does a question the runtime asked: it is shown again on coming back.
   // A goal, a loop, a compression and the queue are the runtime's and go on too.

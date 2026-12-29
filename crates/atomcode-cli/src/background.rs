@@ -1522,10 +1522,15 @@ impl Background {
     }
 
     fn announce(&self, event: HostEvent) {
-        self.watchers
-            .lock()
-            .expect("watchers poisoned")
-            .retain(|watcher| watcher.send(event.clone()).is_ok());
+        // A background slot may already have published its queue before the
+        // screen switched to it. Send the current list after the screen reset.
+        let front =
+            matches!(&event, HostEvent::SessionChanged { .. }).then(|| self.front_control());
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        watchers.retain(|watcher| watcher.send(event.clone()).is_ok());
+        if let Some(queue) = front.and_then(|control| control.queue_snapshot()) {
+            watchers.retain(|watcher| watcher.send(queue.clone()).is_ok());
+        }
     }
 
     fn list(&self) -> Vec<BackgroundSession> {
@@ -2715,7 +2720,12 @@ impl HostControl for Background {
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.watchers.lock().expect("watchers poisoned").push(tx);
+        let front = self.front_control();
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        if let Some(queue) = front.queue_snapshot() {
+            let _ = tx.send(queue);
+        }
+        watchers.push(tx);
         rx
     }
 }

@@ -548,18 +548,7 @@ fn attach_inner(
                 }
                 CodingRuntimeEvent::QueueChanged { items, removed } => {
                     let session = watched.session.lock().expect("session poisoned").clone();
-                    watched.announce(HostEvent::QueueChanged {
-                        session,
-                        removed,
-                        items: items
-                            .into_iter()
-                            .map(|item| atomcode_host_api::QueuedMessage {
-                                receipt: item.receipt,
-                                text: item.text,
-                                images: item.images,
-                            })
-                            .collect(),
-                    });
+                    watched.announce(queue_event(session, items, removed));
                 }
                 other => {
                     // 在等人拿主意。这是另一种“活停在这儿了”,而人很可能已经去
@@ -1629,6 +1618,26 @@ fn command_error(error: RuntimeError) -> CommandError {
     }
 }
 
+fn queue_event(
+    session: String,
+    items: Vec<atomcode_coding::QueuedPreview>,
+    removed: Vec<String>,
+) -> HostEvent {
+    HostEvent::QueueChanged {
+        session,
+        removed,
+        items: items
+            .into_iter()
+            .map(|item| atomcode_host_api::QueuedMessage {
+                receipt: item.receipt,
+                text: item.text,
+                images: item.images,
+                recovered: item.recovered,
+            })
+            .collect(),
+    }
+}
+
 /// Host control over a runtime.
 pub struct RuntimeControl {
     handle: CodingRuntimeHandle,
@@ -1719,6 +1728,17 @@ impl RuntimeControl {
     /// (`crate::background`), which cancels and stops them itself.
     pub fn runtime(&self) -> &CodingRuntimeHandle {
         &self.handle
+    }
+
+    /// Replay the latest queue to a screen that joined late or returned from
+    /// another foreground slot. Do not replay a previous deletion.
+    pub fn queue_snapshot(&self) -> Option<HostEvent> {
+        let view = self.handle.live_view().ok()?;
+        let items = view.events.into_iter().rev().find_map(|e| match e.event {
+            CodingRuntimeEvent::QueueChanged { items, .. } => Some(items),
+            _ => None,
+        })?;
+        (!items.is_empty()).then(|| queue_event(view.session_id, items, Vec::new()))
     }
 
     /// The live session, as the runtime last said.
@@ -3429,6 +3449,27 @@ impl HostControl for RuntimeControl {
                 .map_err(|message| HostError::Failed { message })?;
                 Ok(HostReply::Hooks { value })
             }
+            HostCommand::QueueDraft {
+                session,
+                receipt,
+                discard,
+            } => {
+                self.addressed(&session)?;
+                let action = if discard {
+                    atomcode_coding::QueuedAction::Remove
+                } else {
+                    atomcode_coding::QueuedAction::Steer
+                };
+                if !self
+                    .handle
+                    .queued_action(receipt, action)
+                    .await
+                    .map_err(refused)?
+                {
+                    return Err(HostError::Cancelled);
+                }
+                Ok(HostReply::Done)
+            }
             HostCommand::Queue {
                 session,
                 receipt,
@@ -3660,7 +3701,13 @@ impl HostControl for RuntimeControl {
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.watchers.lock().expect("watchers poisoned").push(tx);
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        // Opening the session can publish the recovered list before the
+        // screen subscribes. Subscribe under the same lock as announcements.
+        if let Some(event) = self.queue_snapshot() {
+            let _ = tx.send(event);
+        }
+        watchers.push(tx);
         rx
     }
 }

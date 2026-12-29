@@ -5487,7 +5487,7 @@ impl Tui {
             waiting,
             working: busy || goal_on,
             between_turns: on_lead && !m.turn_open && !goal_on,
-            queued: !m.runtime_queue.is_empty(),
+            queued: m.runtime_queue.iter().any(|item| !item.recovered),
             goal_paused,
             on_record: on_lead && (m.turn_started.is_some() || m.last_turn_stop.is_some()),
         };
@@ -7070,6 +7070,47 @@ impl Tui {
             self.say(&t(Msg::NoHost));
             return;
         };
+        let mut args = text.split_whitespace();
+        if let Some(option @ ("--send" | "--discard")) = args.next() {
+            let receipt = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .filter(|_| args.next().is_none())
+                .and_then(|index| {
+                    self.host
+                        .moment
+                        .read()
+                        .expect("moment poisoned")
+                        .runtime_queue
+                        .iter()
+                        .filter(|item| item.recovered)
+                        .nth(index)
+                        .map(|item| item.receipt.clone())
+                });
+            let Some(receipt) = receipt else {
+                self.say(&t(Msg::QueueDraftUsage));
+                return;
+            };
+            let command = atomcode_host_api::HostCommand::QueueDraft {
+                session: self.client.root(),
+                receipt,
+                discard: option == "--discard",
+            };
+            let host = self.host.clone();
+            tokio::spawn(async move {
+                if let Err(error) = control.call(command).await {
+                    host.say(
+                        t(Msg::QueueRefused {
+                            reason: &format!("{error:?}"),
+                        })
+                        .into_owned(),
+                        true,
+                    );
+                }
+            });
+            return;
+        }
         let images = self.images_in(&text);
         let receipt = self.client.receipt();
         self.host.add_queued_after_turn(&receipt, &text);

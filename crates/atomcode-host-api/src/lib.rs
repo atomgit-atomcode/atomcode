@@ -68,6 +68,12 @@ pub enum HostCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<atomcode_kernel::message::ImageContent>,
     },
+    /// Act on a recovered draft by its runtime-issued receipt.
+    QueueDraft {
+        session: String,
+        receipt: String,
+        discard: bool,
+    },
     /// Explicit user operations over original task specifications.
     TaskSpecs { session: String, args: String },
     /// Import explicit user file bytes without model or argv transport.
@@ -451,6 +457,7 @@ impl HostCommand {
             | Self::TaskSpecs { session, .. }
             | Self::FollowUp { session, .. }
             | Self::Queue { session, .. }
+            | Self::QueueDraft { session, .. }
             | Self::Hooks { session, .. }
             | Self::ImportPatch { session, .. }
             | Self::SetReasoningEffort { session, .. }
@@ -1630,6 +1637,8 @@ pub struct QueuedMessage {
     /// How many pictures ride with it.
     #[serde(default)]
     pub images: usize,
+    #[serde(default)]
+    pub recovered: bool,
 }
 
 /// A session kept running out of view.
@@ -2173,6 +2182,11 @@ mod tests {
             HostCommand::DropBackgroundJob {
                 job_id: "bg-7".into(),
             },
+            HostCommand::QueueDraft {
+                session: "a".into(),
+                receipt: "draft-1".into(),
+                discard: true,
+            },
             // Issue #1909: a message to run after the turn, not into it.
             HostCommand::Queue {
                 session: "a".into(),
@@ -2184,6 +2198,7 @@ mod tests {
         for c in &all {
             match c {
                 HostCommand::Queue { .. }
+                | HostCommand::QueueDraft { .. }
                 | HostCommand::Browser { .. }
                 | HostCommand::DisplayHistory { .. }
                 | HostCommand::ListTaskSessions { .. }
@@ -2776,6 +2791,7 @@ mod tests {
             HostEvent::QueueChanged {
                 session: "b".into(),
                 items: vec![QueuedMessage {
+                    recovered: false,
                     receipt: "tui-3".into(),
                     text: "顺便更新 README".into(),
                     images: 0,

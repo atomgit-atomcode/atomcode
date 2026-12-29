@@ -249,11 +249,17 @@ struct HubState {
     /// What each queued message (issue #1909) says, by receipt, until a turn
     /// takes it or it is handed back. Echoed as the person's message when it is
     /// taken, because a queued message reaches the runtime without this hub.
-    /// `true` when a browser queued it here (its receipt is its client id).
-    queued_echo: HashMap<String, (UserInput, bool)>,
+    queued_echo: HashMap<String, (UserInput, QueueOrigin)>,
     /// Browsers' messages the runtime handed back, for the page that queued one
     /// and was elsewhere when it happened. It takes back only its own, once.
     withdrawn: VecDeque<(String, UserInput)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueOrigin {
+    Browser,
+    Other,
+    Draft,
 }
 
 /// How many handed-back messages are kept for a page that is away.
@@ -910,7 +916,10 @@ impl LiveViewHub {
             state.loop_progress.is_some()
                 || state.goal_progress.as_ref().is_some_and(|goal| goal.active)
                 || state.compacting()
-                || !state.queued_echo.is_empty()
+                || state
+                    .queued_echo
+                    .values()
+                    .any(|(_, origin)| *origin != QueueOrigin::Draft)
         };
         between_turns || self.turn_in_progress()
     }
@@ -1208,7 +1217,10 @@ impl LiveViewHub {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .queued_echo
-            .insert(client_input_id.clone(), (echo_input.clone(), true));
+            .insert(
+                client_input_id.clone(),
+                (echo_input.clone(), QueueOrigin::Browser),
+            );
         // Pinned to the generation the binding was checked at, as an ordinary
         // submit is: a session that replaced it meanwhile refuses the message
         // rather than queueing it as its own.
@@ -2289,7 +2301,13 @@ impl LiveViewHub {
                         .or_insert_with(|| {
                             (
                                 UserInput::from(item.text.clone()),
-                                queued_by_browser(&item.receipt),
+                                if item.recovered {
+                                    QueueOrigin::Draft
+                                } else if queued_by_browser(&item.receipt) {
+                                    QueueOrigin::Browser
+                                } else {
+                                    QueueOrigin::Other
+                                },
                             )
                         });
                 }
@@ -2299,7 +2317,7 @@ impl LiveViewHub {
                 turn,
                 steered,
             }) => {
-                if let Some((input, from_web)) = state.queued_echo.remove(command) {
+                if let Some((input, origin)) = state.queued_echo.remove(command) {
                     // A turn this message opens starts here for the views, as
                     // an ordinary submit's does at its answer: this is the
                     // first the hub hears of it, ahead of anything the turn
@@ -2310,14 +2328,14 @@ impl LiveViewHub {
                     state.turn_active = true;
                     queue_views.push(LiveViewEvent::InputAccepted {
                         input,
-                        client_input_id: from_web.then(|| command.clone()),
+                        client_input_id: (origin == QueueOrigin::Browser).then(|| command.clone()),
                         turn_id: if *steered { None } else { *turn },
                     });
                 }
             }
             CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) => {
-                if let Some((input, from_web)) = state.queued_echo.remove(command) {
-                    if from_web {
+                if let Some((input, origin)) = state.queued_echo.remove(command) {
+                    if origin == QueueOrigin::Browser {
                         if state.withdrawn.len() == WITHDRAWN_KEPT {
                             state.withdrawn.pop_front();
                         }
@@ -3008,8 +3026,39 @@ mod tests {
     use super::{
         correlate_web_steers_locked, map_session_transition_error, redact_correlated_steer_images,
         session_change_is_noop, HubError, HubState, LiveBinding, LiveRuntimeControl, LiveViewEvent,
-        LiveViewHub, PendingRequest, PendingWebSteer,
+        LiveViewHub, PendingRequest, PendingWebSteer, QueueOrigin,
     };
+
+    #[test]
+    fn recovered_drafts_are_replayed_on_each_join_without_holding_the_session_busy() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let draft = atomcode_coding::QueuedPreview {
+            recovered: true,
+            receipt: "draft-one".into(),
+            text: "unsent".into(),
+            images: 1,
+        };
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: binding.generation,
+                sequence: 1,
+                event: CodingRuntimeEvent::QueueChanged {
+                    items: vec![draft.clone()],
+                    removed: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let join = hub.join().unwrap();
+            assert!(join.replay.iter().any(|o| matches!(&o.event,
+                LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. }) if items == std::slice::from_ref(&draft))));
+            assert!(!hub.work_in_progress());
+        }
+    }
 
     /// A browser's queued message that went out at once, when the runtime's
     /// `Accepted` reaches the hub before the enqueue call returns: the turn
@@ -3021,11 +3070,10 @@ mod tests {
         let (runtime, _) = control();
         let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
         let mut peer = hub.join().unwrap().receiver;
-        hub.state
-            .lock()
-            .unwrap()
-            .queued_echo
-            .insert("web-1".into(), (UserInput::from("go"), true));
+        hub.state.lock().unwrap().queued_echo.insert(
+            "web-1".into(),
+            (UserInput::from("go"), QueueOrigin::Browser),
+        );
         hub.publish(
             &binding,
             SequencedRuntimeEvent {
@@ -3092,11 +3140,10 @@ mod tests {
         let (runtime, _) = control();
         let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
         let mut peer = hub.join().unwrap().receiver;
-        hub.state
-            .lock()
-            .unwrap()
-            .queued_echo
-            .insert("web-1".into(), (UserInput::from("also this"), true));
+        hub.state.lock().unwrap().queued_echo.insert(
+            "web-1".into(),
+            (UserInput::from("also this"), QueueOrigin::Browser),
+        );
         {
             let mut state = hub.state.lock().unwrap();
             hub.settle_enqueued_locked(
@@ -3150,8 +3197,9 @@ mod tests {
             .lock()
             .unwrap()
             .queued_echo
-            .insert("web-a".into(), (UserInput::from("a"), true));
+            .insert("web-a".into(), (UserInput::from("a"), QueueOrigin::Browser));
         let item = |receipt: &str| atomcode_coding::QueuedPreview {
+            recovered: false,
             receipt: receipt.into(),
             text: receipt.into(),
             images: 0,
@@ -3209,11 +3257,10 @@ mod tests {
         let mut peer = hub.join().unwrap().receiver;
         // A browser's own queued message (what `enqueue_confirmed_with_echo_for`
         // records before the runtime can answer under it).
-        hub.state
-            .lock()
-            .unwrap()
-            .queued_echo
-            .insert("web-1".into(), (UserInput::from("from the browser"), true));
+        hub.state.lock().unwrap().queued_echo.insert(
+            "web-1".into(),
+            (UserInput::from("from the browser"), QueueOrigin::Browser),
+        );
         let mut sequence = 0;
         let mut send = |event: CodingRuntimeEvent| {
             sequence += 1;
@@ -3230,11 +3277,13 @@ mod tests {
         send(CodingRuntimeEvent::QueueChanged {
             items: vec![
                 atomcode_coding::QueuedPreview {
+                    recovered: false,
                     receipt: "web-1".into(),
                     text: "from the browser".into(),
                     images: 0,
                 },
                 atomcode_coding::QueuedPreview {
+                    recovered: false,
                     receipt: "tui-7".into(),
                     text: "from the terminal".into(),
                     images: 0,
@@ -3285,11 +3334,10 @@ mod tests {
         assert!(hub.state.lock().unwrap().queued_echo.is_empty());
 
         // A deletion is never answered: the list's `removed` lets go of it.
-        hub.state
-            .lock()
-            .unwrap()
-            .queued_echo
-            .insert("web-2".into(), (UserInput::from("never mind"), true));
+        hub.state.lock().unwrap().queued_echo.insert(
+            "web-2".into(),
+            (UserInput::from("never mind"), QueueOrigin::Browser),
+        );
         send(CodingRuntimeEvent::QueueChanged {
             items: Vec::new(),
             removed: vec!["web-2".into()],
