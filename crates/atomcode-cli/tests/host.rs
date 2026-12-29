@@ -3680,6 +3680,19 @@ fn provider_readiness_explains_recovery_without_automatically_signing_in() {
 #[tokio::test]
 async fn a_listed_turn_says_which_files_it_changed() {
     let env = env_with_code_rewind();
+    // Until a person trusts the project, the terminal asks about every write,
+    // whatever the mode.
+    let project = env.project.path().canonicalize().unwrap();
+    atomcode_capabilities::project_trust::directory::set(
+        &atomcode_capabilities::ProductDirs::new(
+            atomcode_config::config::Config::config_dir(),
+            atomcode_config::distribution::PROJECT_DIR_NAME,
+        ),
+        &project,
+        &project,
+        atomcode_capabilities::project_trust::directory::Decision::Trusted,
+    )
+    .unwrap();
     let mut connection = connected(&env).await;
     let session = connection.session.clone();
     connection.commands.send(subscribe(&session)).unwrap();

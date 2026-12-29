@@ -4091,10 +4091,12 @@ mod tests {
         write_skill("dynamic", "", "Output: !`echo actual`");
         let mut parts = prepare_skills().await.unwrap();
         let warnings = parts.take_startup_warnings().join("\n");
-        assert!(
-            warnings.contains("shell snippets of 1 project skill"),
-            "{warnings}"
-        );
+        let expected = atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProjectCodeWarning {
+            hooks: 0,
+            skills: 1,
+            rules: 0,
+        });
+        assert!(warnings.contains(&*expected), "{warnings}");
     }
 
     /// A canned provider that reports usage then ends — enough for a telemetry
