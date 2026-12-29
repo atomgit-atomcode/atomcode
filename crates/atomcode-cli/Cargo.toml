@@ -146,4 +146,5 @@ predicates = "3"
 serial_test = "3"
 
 [build-dependencies]
+sha2 = "0.10"
 winresource = "0.1"

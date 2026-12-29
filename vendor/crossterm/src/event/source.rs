@@ -11,6 +11,11 @@ pub(crate) mod windows;
 
 /// An interface for trying to read an `InternalEvent` within an optional `Duration`.
 pub(crate) trait EventSource: Sync + Send {
+    #[cfg(unix)]
+    fn parser(&mut self) -> Option<&mut unix::Parser> {
+        None
+    }
+
     /// Tries to read an `InternalEvent` within the given duration.
     ///
     /// # Arguments

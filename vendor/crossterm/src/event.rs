@@ -173,10 +173,31 @@ pub fn query_terminal_capabilities(
     timeout: Duration,
     probe_kitty: bool,
 ) -> std::io::Result<(Vec<(u8, Option<u8>, (u8, u8, u8))>, bool)> {
+    query_terminal_capabilities_with_idle_timeout(timeout, timeout, probe_kitty)
+        .map(|(colors, kitty, _)| (colors, kitty))
+}
+
+#[cfg(unix)]
+pub use read::PendingCapabilities;
+
+/// Like [`query_terminal_capabilities`], but release the caller after an
+/// initial silence. A started reply keeps the original total deadline.
+/// During normal event reading the returned handle collects late replies
+/// up to that deadline. Dropping it stops collection.
+#[cfg(unix)]
+pub fn query_terminal_capabilities_with_idle_timeout(
+    timeout: Duration,
+    initial: Duration,
+    probe_kitty: bool,
+) -> std::io::Result<(
+    Vec<(u8, Option<u8>, (u8, u8, u8))>,
+    bool,
+    Option<PendingCapabilities>,
+)> {
     use std::io::Write;
     let mut reader = lock_internal_event_reader();
     let mut out = std::io::stdout();
-    reader.query_colors(timeout, probe_kitty, || {
+    reader.query_colors(timeout, initial, probe_kitty, || {
         if probe_kitty {
             out.write_all(b"\x1b_Gi=53101,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\\")?;
         }
