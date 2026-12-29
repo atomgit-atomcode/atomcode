@@ -238,10 +238,12 @@ async fn an_orderly_end_keeps_the_queue_and_a_stop_hands_it_back() {
             .await
             .unwrap();
         for (receipt, text) in [("tui-1", "first"), ("web-2", "second")] {
-            rt.handle
+            let ack = rt
+                .handle
                 .enqueue(receipt.into(), UserInput::from(text))
                 .await
                 .unwrap();
+            assert!(matches!(ack, SubmitReceipt::Queued { .. }), "{end:?}");
         }
         if end == End::Leave {
             rt.handle.keep_queue().await.unwrap();
@@ -260,15 +262,18 @@ async fn an_orderly_end_keeps_the_queue_and_a_stop_hands_it_back() {
         // Only a stop answers them, after the turn it ended.
         let mut handed_back = Vec::new();
         if end == End::StopFirst {
-            while handed_back.len() < 2 {
-                if let CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Rejected {
-                    command,
-                    ..
-                }) = rt.events.recv().await.unwrap().event
-                {
-                    handed_back.push(command);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while handed_back.len() < 2 {
+                    if let CodingRuntimeEvent::Agent(
+                        atomcode_kernel::event::AgentEvent::Rejected { command, .. },
+                    ) = rt.events.recv().await.unwrap().event
+                    {
+                        handed_back.push(command);
+                    }
                 }
-            }
+            })
+            .await
+            .expect("a stop hands the queue back");
         }
         rt.handle.shutdown().await.unwrap();
         while let Some(envelope) = rt.events.recv().await {

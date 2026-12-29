@@ -564,7 +564,8 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
-        if messages.last().is_some_and(|m| m.text == "hold queue turn") {
+        // Not `messages.last()`: a request tail would let the turn go.
+        if last.is_some_and(|m| m.text == "hold queue turn") {
             self.recorder.release_queue_turn.notified().await;
         }
         let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
