@@ -862,6 +862,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'copyCode':
           vscode.env.clipboard.writeText(msg.code);
           break;
+        case 'readClipboardText': {
+          const text = await vscode.env.clipboard.readText();
+          if (text) this._postMessage({ type: 'insertText', text }, webview);
+          break;
+        }
         case 'quickAction': {
           const targetSessionId = mode === 'tab'
             ? (this._sessionIdForWebview(webview) ?? await this._ensureSessionForWebview(webview))
