@@ -293,6 +293,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelFiles { files } => format!("{files} 个文件").into(),
         Msg::RewindPanelTurnNoCheckpoint => "本轮未保留代码回退点。".into(),
         Msg::RewindPanelOtherEdits => "这些文件里可能有你手动改的内容，回退会一起撤掉：".into(),
+        Msg::RewindAskedAgain => "会话或文件有变化，请重新核对。".into(),
         Msg::RewindPanelKeepOtherEdits => "先不回退".into(),
         Msg::RewindPanelTakeOtherEdits => "照样回退，这些改动一起撤掉".into(),
         Msg::RewindPanelEnlarge => "请放大窗口再确认 · Esc 返回".into(),
@@ -767,6 +768,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindScopeUnknown { what } => format!("`{what}` 不是范围;可选:对话、代码、全部").into(),
         Msg::RewindOtherEditsTyped { files, again } => format!("这些文件里可能有你手动改的内容，回退会一起撤掉：\n{files}\n还没有动任何文件。确定要回退就输入：{again}").into(),
         Msg::RewindTypedConfirm { typed } => format!("/rewind {typed} 确认").into(),
+        Msg::RewindNothingToConfirm { typed } => format!("没有可确认的清单，未做任何改动。请先输入不带“确认”的 /rewind {typed}：会撤掉手动改动时先列出来，没有就直接回退").into(),
         Msg::RewindTypedAstray { what } => format!("看不懂 `{what}`，没有回退。写法：/rewind 编号 对话|代码|全部，确认时把“确认”写在最后").into(),
         Msg::RewindRestored { files } => format!("已还原 {files} 个文件").into(),
 

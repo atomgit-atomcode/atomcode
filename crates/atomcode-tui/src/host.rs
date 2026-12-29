@@ -7080,7 +7080,9 @@ impl Host {
     /// `(B + T_rest) - (H - T_held)` is the same `(B + T) - H` — so nothing that
     /// bounds the scroll has to know.
     ///
-    /// Browsers and the background input keep their rows on short terminals.
+    /// Browsers, the background input and the rewind panel keep their rows on short
+    /// terminals: a rewind asks before it touches files, and rolled away it could only
+    /// say that the window is too small, with the room for its answers right there.
     /// Other held panels can roll away when fewer than [`HOLD_LEAVES`]
     /// transcript rows are available.
     fn pane_geometry(pane: Rect, scroll: usize, heights: &[(String, u16)]) -> Pane {
@@ -7093,10 +7095,9 @@ impl Host {
         };
         let (rolling, held) = capped.split_at(held_from);
         let held_h: u16 = held.iter().map(|(_, h)| *h).sum();
-        // Browse panels and the background input stay accessible even when
-        // the transcript only has a few rows left.
+        // These stay accessible even when the transcript only has a few rows left.
         let first = capped[held_from].0.as_str();
-        if first != crate::modules::bg::ID
+        if ![crate::modules::bg::ID, crate::modules::rewind::ID].contains(&first)
             && !BROWSE_PANELS.contains(&first)
             && pane.h.saturating_sub(held_h) < HOLD_LEAVES
         {
@@ -15098,11 +15099,13 @@ mod tests {
     }
 
     #[test]
-    fn a_short_background_panel_keeps_its_place_when_the_conversation_is_scrolled() {
-        let heights = [(crate::modules::bg::ID.into(), 24)];
-        let p = Host::pane_geometry(Rect::sized(80, 6), 50, &heights);
-        assert_eq!(p.tail[0].1, Rect::new(0, 1, 80, 5));
-        assert_eq!(p.block_rect.h, 1);
+    fn a_short_panel_keeps_its_place_when_the_conversation_is_scrolled() {
+        for id in [crate::modules::bg::ID, crate::modules::rewind::ID] {
+            let heights = [(id.into(), 24)];
+            let p = Host::pane_geometry(Rect::sized(80, 6), 50, &heights);
+            assert_eq!(p.tail[0].1, Rect::new(0, 1, 80, 5), "{id}");
+            assert_eq!(p.block_rect.h, 1, "{id}");
+        }
     }
 
     #[test]

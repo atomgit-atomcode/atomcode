@@ -2404,11 +2404,15 @@ impl CommandSet for SessionCommands {
                     // A typed confirmation without its matching preview must never
                     // turn into an ordinary, potentially immediate, rewind.
                     let listed = client.take_rewind_confirmation(&root, turn, scope);
+                    let typed = format!("{turn} {}", scope_word.unwrap_or_default());
+                    let typed = typed.trim();
+                    // Names the line without the confirmation: typing the same one again
+                    // would only be refused again.
+                    let nothing_listed =
+                        || Outcome::Refused(t(Msg::RewindNothingToConfirm { typed }).into_owned());
                     let agreed = if confirming {
                         let Some(seen) = listed else {
-                            return Outcome::Refused(
-                                t(Msg::RewindConfirmationExpired).into_owned(),
-                            );
+                            return nothing_listed();
                         };
                         Some(seen)
                     } else {
@@ -2423,6 +2427,9 @@ impl CommandSet for SessionCommands {
                             agreed,
                         })
                         .await;
+                    if let Err(HostError::RewindConfirmationExpired) = reply {
+                        return nothing_listed();
+                    }
                     if let Err(HostError::RewindTakesOtherEdits { files, seen }) = reply {
                         client.listed_rewind(crate::plugin::ListedRewind {
                             session: root,
@@ -2430,12 +2437,10 @@ impl CommandSet for SessionCommands {
                             scope,
                             seen,
                         });
-                        let typed = format!("{turn} {}", scope_word.unwrap_or_default());
                         return Outcome::Refused(crate::rewind::other_edits_said(
                             &files,
-                            &t(Msg::RewindTypedConfirm {
-                                typed: typed.trim(),
-                            }),
+                            &t(Msg::RewindTypedConfirm { typed }),
+                            confirming,
                         ));
                     }
                     reply
@@ -5775,14 +5780,25 @@ mod tests {
                 seen: seen.into(),
             })
         };
-        host.replies
-            .lock()
-            .unwrap()
-            .extend([listed("notes.txt", "first"), listed("later.txt", "second")]);
+        host.replies.lock().unwrap().extend([
+            listed("notes.txt", "first"),
+            listed("later.txt", "second"),
+            listed("later.txt", "third"),
+            Err(HostError::RewindConfirmationExpired),
+        ]);
         let (app, _client, all) = following(&host);
         let confirm = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
-        let expired = Outcome::Refused(t(Msg::RewindConfirmationExpired).into_owned());
-        assert_eq!(all.dispatch(&confirm, &app.context()).await, expired);
+        // Each names the line to type instead, not the one just refused.
+        let nothing = |typed| {
+            let said = t(Msg::RewindNothingToConfirm { typed }).into_owned();
+            assert!(said.contains(&format!("/rewind {typed}")), "{said}");
+            Outcome::Refused(said)
+        };
+        assert_eq!(
+            all.dispatch(&confirm, &app.context()).await,
+            nothing("2 code")
+        );
+        let why = t(Msg::RewindAskedAgain).trim_end().to_string();
         for (line, file) in [
             ("/rewind 2 code", "notes.txt"),
             (confirm.as_str(), "later.txt"),
@@ -5791,10 +5807,11 @@ mod tests {
                 panic!("{file} was not agreed to");
             };
             assert!(said.contains(file) && said.ends_with(&confirm), "{said}");
+            assert_eq!(said.starts_with(&why), line == confirm, "{said}");
         }
         for other in ["2 both", "3 code", "2 code"] {
             let line = t(Msg::RewindTypedConfirm { typed: other }).into_owned();
-            assert_eq!(all.dispatch(&line, &app.context()).await, expired);
+            assert_eq!(all.dispatch(&line, &app.context()).await, nothing(other));
         }
         let asked = host.asked.lock().unwrap();
         assert_eq!(
@@ -5808,6 +5825,13 @@ mod tests {
         ));
         assert!(
             matches!(&asked[1], HostCommand::Rewind { agreed: Some(seen), .. } if seen == "first")
+        );
+        drop(asked);
+        // The files listed went back to what they were before the answer arrived.
+        let _ = all.dispatch("/rewind 2 code", &app.context()).await;
+        assert_eq!(
+            all.dispatch(&confirm, &app.context()).await,
+            nothing("2 code")
         );
     }
 

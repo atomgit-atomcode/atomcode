@@ -440,6 +440,8 @@ pub enum Msg<'a> {
     /// The second step's question: this turn goes back — carrying what?
     RewindPanelScopeAsk,
     RewindPanelOtherEdits,
+    /// Goes before that question when it follows a confirmation: why it is asked again.
+    RewindAskedAgain,
     RewindPanelKeepOtherEdits,
     RewindPanelTakeOtherEdits,
     RewindPanelEnlarge,
@@ -1134,6 +1136,11 @@ pub enum Msg<'a> {
         again: &'a str,
     },
     RewindTypedConfirm {
+        typed: &'a str,
+    },
+    /// The confirmation typed with no list of this very rewind waiting for it. `typed` is
+    /// the turn and scope, for the line to type first.
+    RewindNothingToConfirm {
         typed: &'a str,
     },
     /// A word after the scope that is not the confirmation, or one after that.

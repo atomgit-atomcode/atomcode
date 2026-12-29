@@ -231,6 +231,8 @@ pub struct Panel {
     pub files_from: usize,
     pub file_rows: usize,
     pub page: usize,
+    /// 上一次派出去的那一下带着人的确认。宿主还是又问回来,就要说一句为什么。
+    pub confirmed: bool,
     /// 第三步的光标停在「照样回退」上。开出来是停在「先不回退」上的。
     pub take: bool,
     /// 上一次按键之后要说的一句话,比如「这一回合没改过文件」。
@@ -356,6 +358,7 @@ fn go(view: &RewindView, panel: &mut Panel, agreed: Option<String>) -> Step {
     let turn = point.turn;
     // 没回成的话人回到第二步,那儿画得出原因,也能再试一次。
     panel.stage = Stage::Scope;
+    panel.confirmed = agreed.is_some();
     panel.busy = Some(Busy {
         what: t(Msg::RewindPanelGoing { turn }).into_owned(),
     });
@@ -461,22 +464,51 @@ pub enum Undelivered {
 }
 
 /// `/rewind N 范围` 打字走的那条路,没有面板可问:说清楚会撤掉什么,以及怎么照样回。
-pub(crate) fn other_edits_said(files: &[String], again: &str) -> String {
+/// `confirmed`:人刚确认过上一份清单,所以先说为什么又问一次。
+pub(crate) fn other_edits_said(files: &[String], again: &str, confirmed: bool) -> String {
     let list = files
         .iter()
         .map(|file| format!("  {}", safe(file)))
         .collect::<Vec<_>>();
-    t_verbatim(Msg::RewindOtherEditsTyped {
+    let asked = t_verbatim(Msg::RewindOtherEditsTyped {
         files: &list.join("\n"),
         again,
-    })
-    .into_owned()
+    });
+    if confirmed {
+        format!("{}\n{asked}", t(Msg::RewindAskedAgain).trim_end())
+    } else {
+        asked.into_owned()
+    }
 }
 
-/// Quote the actual name, including leading, repeated and trailing spaces. Rust's
-/// string escaping distinguishes a control character from a literal backslash.
+/// The name as its owner reads it, quoted so that spaces at either end show. What would
+/// break the row, hide in it or turn it around is spelled out, and a literal backslash is
+/// doubled so that the two cannot be confused. Not `{:?}`: that spells out vowel signs,
+/// decomposed accents, emoji and wide spaces as well.
 fn safe(file: &str) -> String {
-    format!("{file:?}")
+    let mut out = String::with_capacity(file.len() + 2);
+    out.push('"');
+    let mut before = ' ';
+    for c in file.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            // Joins the letters of some scripts and the parts of an emoji; next to plain
+            // ASCII it only hides.
+            '\u{200c}' | '\u{200d}' if !before.is_ascii() => out.push(c),
+            c if c.is_control() => out.extend(c.escape_debug()),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+        before = c;
+    }
+    out.push('"');
+    out
 }
 
 /// 回合从哪儿来,回退往哪儿去。
@@ -514,7 +546,7 @@ mod tests {
         .map(str::to_owned);
         let mut panel = Panel::default();
         panel.ask_about(files.to_vec(), "preview".into());
-        let said = other_edits_said(&files, "again");
+        let said = other_edits_said(&files, "again", false);
         assert_ne!(panel.other_edits[0], panel.other_edits[1]);
         assert_ne!(panel.other_edits[3], panel.other_edits[4]);
         for path in panel.other_edits.iter() {
@@ -522,6 +554,37 @@ mod tests {
             assert!(!path.chars().any(char::is_control));
         }
         assert!(panel.other_edits[2].contains(" notes.txt "));
+    }
+
+    /// Names in any script read as they do in a file manager; only what cannot be seen, or
+    /// would turn the row around, is spelled out.
+    #[test]
+    fn names_in_other_scripts_are_not_spelled_out() {
+        for name in [
+            "说明 二.md",
+            "说明\u{3000}二.md",
+            "it's.txt",
+            "cafe\u{301}.txt",
+            "か\u{3099}.txt",
+            "ไฟล์.txt",
+            "हिन्दी.md",
+            "❤\u{fe0f}.md",
+            "👩\u{200d}💻.md",
+            "at 3.00\u{202f}PM.png",
+        ] {
+            assert_eq!(safe(name), format!("\"{name}\""));
+        }
+        for (name, shown) in [
+            ("a\u{202e}txt.exe", r#""a\u{202e}txt.exe""#),
+            ("a\u{200b}b", r#""a\u{200b}b""#),
+            ("a\u{200d}b", r#""a\u{200d}b""#),
+            ("a\u{2028}b", r#""a\u{2028}b""#),
+            ("a\tb", r#""a\tb""#),
+            (r"a\u{202e}b", r#""a\\u{202e}b""#),
+            ("a\"b", r#""a\"b""#),
+        ] {
+            assert_eq!(safe(name), shown);
+        }
     }
 
     fn press(key: Key) -> KeyPress {

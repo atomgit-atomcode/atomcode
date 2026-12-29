@@ -144,7 +144,7 @@ fn layout(view: &RewindView, panel: &Panel, h: usize, width: usize) -> Vec<Row> 
     }
     if panel.stage == Stage::OtherEdits {
         let lines = path_rows(panel, width);
-        let room = files_room(lines.len(), h, width);
+        let room = files_room(panel, lines.len(), h, width);
         if room.files == 0 {
             return if h == 0 {
                 Vec::new()
@@ -156,7 +156,7 @@ fn layout(view: &RewindView, panel: &Panel, h: usize, width: usize) -> Vec<Row> 
             rows.clear();
         }
         let blank = room.airy.then_some(Row::Blank);
-        rows.extend((0..other_edits_lines(width).len()).map(Row::OtherAsk));
+        rows.extend((0..other_edits_lines(panel, width).len()).map(Row::OtherAsk));
         rows.extend(blank.clone());
         let hidden = lines.len() - room.files;
         let from = panel.files_from.min(hidden);
@@ -292,7 +292,7 @@ struct FilesRoom {
 
 /// 保留问题、两个完整选项、按键说明、至少一行路径，以及需要时的翻页提示。
 /// 先让出空行和表头，仍放不下时只允许取消。
-fn files_room(len: usize, h: usize, width: usize) -> FilesRoom {
+fn files_room(panel: &Panel, len: usize, h: usize, width: usize) -> FilesRoom {
     let choice_width = [
         Msg::RewindPanelKeepOtherEdits,
         Msg::RewindPanelTakeOtherEdits,
@@ -304,7 +304,7 @@ fn files_room(len: usize, h: usize, width: usize) -> FilesRoom {
     if len == 0 || width < choice_width {
         return FilesRoom::default();
     }
-    let available = h.saturating_sub(3 + other_edits_lines(width).len());
+    let available = h.saturating_sub(3 + other_edits_lines(panel, width).len());
     let minimum = 1 + usize::from(len > 1);
     if available < minimum {
         return FilesRoom::default();
@@ -326,7 +326,7 @@ pub(crate) fn set_file_page(panel: &mut Panel, rect: crate::frame::Rect) {
     if panel.stage == Stage::OtherEdits {
         let width = usize::from(rect.w);
         panel.file_rows = path_rows(panel, width).len();
-        panel.page = files_room(panel.file_rows, usize::from(rect.h), width).files;
+        panel.page = files_room(panel, panel.file_rows, usize::from(rect.h), width).files;
         if panel.page == 0 {
             panel.take = false;
         }
@@ -345,9 +345,15 @@ fn why_lines(view: &RewindView, w: usize) -> Vec<String> {
     width::wrap(&why.say(), w.saturating_sub(2).max(1))
 }
 
-/// 「回退会一起撤掉这些改动」那句话,折行不截断,理由同 [`why_lines`]。
-fn other_edits_lines(w: usize) -> Vec<String> {
-    width::wrap(&t(Msg::RewindPanelOtherEdits), w.saturating_sub(2).max(1))
+/// 「回退会一起撤掉这些改动」那句话,折行不截断,理由同 [`why_lines`]。人确认过又被
+/// 问回来的,前面多说一句为什么:不然画面和刚才一模一样,像是那一下没按着。
+fn other_edits_lines(panel: &Panel, w: usize) -> Vec<String> {
+    let ask = t(Msg::RewindPanelOtherEdits);
+    let ask = match panel.confirmed {
+        true => format!("{}{ask}", t(Msg::RewindAskedAgain)),
+        false => ask.into_owned(),
+    };
+    width::wrap(&ask, w.saturating_sub(2).max(1))
 }
 
 /// `len` 条里让 `cursor` 留在视野里的那一段。夹住而不是居中,同另外四块。
@@ -388,7 +394,10 @@ fn draw(view: &RewindView, panel: &Panel, row: Row, w: usize, caps: crate::caps:
             width::take_width(
                 &format!(
                     "  {}",
-                    other_edits_lines(w).get(at).cloned().unwrap_or_default()
+                    other_edits_lines(panel, w)
+                        .get(at)
+                        .cloned()
+                        .unwrap_or_default()
                 ),
                 w,
             ),
@@ -948,6 +957,37 @@ mod tests {
         panel.stage = Stage::Scope;
         assert_eq!(layout(&view, &panel, 5, 80), [Row::Enlarge]);
         assert_eq!(layout(&view, &panel, 20, 10), [Row::Enlarge]);
+    }
+
+    /// 确认过又被问回来的,说一句为什么,而且最矮的窗口照样放得下;重新来过的不说。
+    #[test]
+    fn a_question_that_comes_back_says_why() {
+        let view = view();
+        let mut panel = open(&view);
+        panel.cursor = 0;
+        panel.ask_about(vec!["notes.md".into()], "one".into());
+        let why = t(Msg::RewindAskedAgain).trim_end().to_string();
+        let said = |panel: &Panel| other_edits_lines(panel, 77).concat();
+        assert!(!said(&panel).contains(&why));
+        panel.page = 1;
+        for confirm in [true, false] {
+            if confirm {
+                panel.take = true;
+            } else {
+                panel.stage = Stage::Scope;
+                panel.scope = 0;
+            }
+            let enter = crate::surface::KeyPress::plain(crate::surface::Key::Enter);
+            let step = crate::rewind::key(&view, &mut panel, enter);
+            assert!(matches!(step, crate::rewind::Step::Go { .. }), "{step:?}");
+            panel.ask_about(vec!["notes.md".into()], "two".into());
+            assert_eq!(said(&panel).contains(&why), confirm);
+            set_file_page(&mut panel, crate::frame::Rect::sized(77, 6));
+            assert_eq!(
+                panel.page, 1,
+                "still fits the smallest window that could ask"
+            );
+        }
     }
 
     /// 地方不够的时候一页一页翻得到每一个文件,一个都不跳过,翻到头就停。

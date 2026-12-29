@@ -10403,6 +10403,61 @@ async fn a_short_window_still_shows_what_a_rewind_asks() {
     let _ = task.await;
 }
 
+/// Reading back through the conversation does not take the panel with it, however short the
+/// window: rolled away, it could only say that the window is too small.
+#[tokio::test]
+async fn a_rewind_stays_put_in_a_short_window_that_is_scrolled_back() {
+    use atomcode_tui::surface::Click;
+    let dir = scratch("rewind-scrolled");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: vec!["notes.md".into(), "todo.md".into()],
+    });
+    let long: String = (0..40).map(|n| format!("行{n}\\n\\n")).collect();
+    let reply = replay(&format!(r#"{{ text = "{long}" }}"#));
+    let s = start_with_rewind(tree(&dir, &reply, &[]), port.clone()).await;
+    s.term.resize(80, 14);
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    s.quiet().await;
+    s.term.type_line("你好");
+    until(&s, "行39").await;
+    s.quiet().await;
+    for _ in 0..4 {
+        s.term.pointer(Click::WheelUp, 10, 1);
+        s.quiet().await;
+    }
+    assert!(!s.screen().contains("行39"), "{}", s.screen());
+    s.term.press(KeyPress::plain(Key::Esc));
+    s.quiet().await;
+    s.term.press(KeyPress::plain(Key::Esc));
+    until(&s, "（当前）").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+        s.quiet().await;
+    }
+    assert!(s.screen().contains("把什么一起带回去"), "{}", s.screen());
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes.md").await;
+    s.term.pointer(Click::WheelUp, 10, 0);
+    s.quiet().await;
+    let screen = s.screen();
+    for must in ["先不回退", "照样回退", "回上一步", "notes.md"] {
+        assert!(screen.contains(must), "少了 {must}:\n{screen}");
+    }
+    s.term.press(KeyPress::plain(Key::Down));
+    s.quiet().await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    // What it says about that is at the foot of the conversation, out of view here.
+    s.quiet().await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
+}
+
 /// **Esc twice pulls the rewind panel up.** The gesture a person reaches for
 /// when the last turn went the wrong way: stop, then take it back.
 #[tokio::test]

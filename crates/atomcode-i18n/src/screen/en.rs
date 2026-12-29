@@ -316,6 +316,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),
         Msg::RewindPanelOtherEdits => "These files may hold changes you made by hand, and going back undoes those too:".into(),
+        Msg::RewindAskedAgain => "The conversation or the files changed; look again. ".into(),
         Msg::RewindPanelKeepOtherEdits => "don't go back".into(),
         Msg::RewindPanelTakeOtherEdits => "go back all the same, and undo those changes".into(),
         Msg::RewindPanelEnlarge => "Enlarge the window to confirm · Esc to go back".into(),
@@ -812,6 +813,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindScopeUnknown { what } => format!("`{what}` is not a scope; it takes conversation, code or both").into(),
         Msg::RewindOtherEditsTyped { files, again } => format!("these files may hold changes you made by hand, and going back undoes those too:\n{files}\nNothing was touched yet. To go back all the same, type: {again}").into(),
         Msg::RewindTypedConfirm { typed } => format!("/rewind {typed} confirm").into(),
+        Msg::RewindNothingToConfirm { typed } => format!("there is no list to confirm, and nothing changed. Type /rewind {typed} without `confirm` first: it lists the changes made by hand that would go too, or goes back at once if there are none").into(),
         Msg::RewindTypedAstray { what } => format!("`{what}` means nothing here, and nothing went back. Type: /rewind <turn> conversation|code|both, with `confirm` as the last word to confirm").into(),
         Msg::RewindRestored { files } => format!("{files} files restored").into(),
 
