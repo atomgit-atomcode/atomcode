@@ -26,6 +26,7 @@
 use crate::parts::McpAction;
 use crate::runtime::RuntimeMode;
 use crate::CodingAgentConfig;
+use atomcode_config::i18n::{t, Msg};
 
 fn reminder(body: &str) -> String {
     format!("<system-reminder>{body}</system-reminder>")
@@ -141,12 +142,12 @@ pub(crate) fn context_window_warning(
     // Use the same rounding as the status line. The old model's input count
     // is only an estimate in the new model's tokenizer.
     let percent = (used as f64 / window as f64 * 100.0).round() as u64;
-    let reason = if used >= window {
-        format!("上下文约占新模型窗口的 {percent}%")
+    let warning = if used >= window {
+        Msg::ModelWindowExceeded { percent }
     } else {
-        format!("已达到压缩阈值（约占新模型窗口的 {percent}%）")
+        Msg::ModelWindowPastThreshold { percent }
     };
-    Some(format!("{reason}，下次请求前会尝试自动压缩。"))
+    Some(t(warning).into_owned())
 }
 
 fn mode_name(mode: RuntimeMode) -> &'static str {
@@ -597,14 +598,17 @@ mod tests {
         let warning = context_window_warning(&old, &new, Some(92_000))
             .expect("usage exceeds the configured compaction trigger");
         assert!(warning.contains("72%"), "{warning}");
-        assert!(warning.contains("下次请求前会尝试自动压缩"), "{warning}");
+        assert!(
+            warning.contains("tried before the next request"),
+            "{warning}"
+        );
 
         old.context_window = 1_000_000;
         new.context_window = 512_000;
         let warning = context_window_warning(&old, &new, Some(634_853)).unwrap();
         assert_eq!(
             warning,
-            "上下文约占新模型窗口的 124%，下次请求前会尝试自动压缩。"
+            "The context takes about 124% of the new model's window; automatic compaction will be tried before the next request."
         );
     }
 
@@ -678,8 +682,8 @@ mod tests {
         let warning = context_window_warning(&old, &new, Some(25_000))
             .expect("usage exceeds the configured token cap");
         assert!(warning.contains("20%"), "{warning}");
-        assert!(warning.contains("压缩阈值"), "{warning}");
-        assert!(!warning.contains("已接近新模型"), "{warning}");
+        assert!(warning.contains("compaction threshold"), "{warning}");
+        assert!(!warning.contains("nearly full"), "{warning}");
     }
 
     #[test]

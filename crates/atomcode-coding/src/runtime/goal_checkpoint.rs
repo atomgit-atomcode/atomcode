@@ -1,5 +1,6 @@
 //! Controller metadata only. No conversation, grants, pending calls or provider state.
 use super::*;
+use atomcode_config::i18n::t;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -108,9 +109,9 @@ impl GoalCheckpoints {
             return self.flush(emitter);
         }
         if let Err(error) = self.flush(emitter) {
-            let _ = emitter.send(CodingRuntimeEvent::ControllerWarning(format!(
-                "离开会话时目标检查点未保存：{error}"
-            )));
+            let _ = emitter.send(CodingRuntimeEvent::ControllerWarning(
+                t(Msg::GoalCheckpointNotSavedOnLeave { error: &error }).into_owned(),
+            ));
         }
         self.saved = None;
         self.blocked = None;
@@ -140,7 +141,7 @@ impl GoalCheckpoints {
                     || value.working_dir != bound.working_dir
                     || value.progress.condition.len() > 32_768
                 {
-                    return Err("目标检查点版本或会话标识不匹配；未恢复，也不会覆盖它。".into());
+                    return Err(t(Msg::GoalCheckpointMismatch).into_owned());
                 }
             }
             Ok(value)
@@ -195,11 +196,25 @@ impl GoalCheckpoints {
 
 pub(super) fn report(progress: &GoalProgress) -> String {
     let r = &progress.report;
-    format!("目标：{}\n状态：{:?}{}\n回合：{}{} · 累计经过 {} 秒\n工具调用：{} · tokens：{}\n主任务恢复：{} 次 · 评估：{} 次 · 已观测等待：{} 秒\n原因：{}\n{}",
-        progress.condition, progress.phase, if progress.active { "（运行中）" } else { "" }, progress.round,
-        progress.max_rounds.map(|n| format!("/{n}")).unwrap_or_default(), progress.elapsed_secs,
-        r.tool_calls, r.tokens, r.provider_recoveries, r.evaluator_attempts, r.waiting_secs,
-        progress.last_reason.as_deref().unwrap_or("无"), if progress.evaluation_ready { "可用 /goal recheck 仅重新评估，不执行主任务。统计来自已保存检查点，中断前未保存的统计可能未计入。" } else { "续接前请核对未确认完成的操作。统计来自已保存检查点，中断前未保存的统计可能未计入。" })
+    let max = progress.max_rounds.map(|n| format!("/{n}"));
+    t(Msg::GoalReport {
+        condition: &progress.condition,
+        phase: &format!("{:?}", progress.phase),
+        running: progress.active,
+        rounds: &format!("{}{}", progress.round, max.unwrap_or_default()),
+        elapsed_secs: progress.elapsed_secs,
+        tool_calls: r.tool_calls,
+        tokens: r.tokens,
+        recoveries: r.provider_recoveries,
+        evaluations: r.evaluator_attempts,
+        waiting_secs: r.waiting_secs,
+        reason: progress
+            .last_reason
+            .as_deref()
+            .unwrap_or(&t(Msg::GoalReportNoReason)),
+        recheck: progress.evaluation_ready,
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -382,8 +397,8 @@ mod tests {
         runtime.handle.recheck_goal().await.unwrap();
         finished(&mut runtime).await;
         let report = runtime.handle.goal_report().await.unwrap();
-        assert!(report.contains("尚未达成"), "{report}");
-        assert!(report.contains("tokens：21"), "{report}");
+        assert!(report.contains("not met yet"), "{report}");
+        assert!(report.contains("tokens: 21"), "{report}");
         assert_eq!(
             counts.main.load(Ordering::SeqCst),
             main_before,
@@ -438,7 +453,7 @@ mod tests {
         finished(&mut runtime).await;
         let report = runtime.handle.goal_report().await.unwrap();
         assert!(report.contains("Satisfied"), "{report}");
-        assert!(report.contains("tokens：28"), "{report}");
+        assert!(report.contains("tokens: 28"), "{report}");
         assert_eq!(counts.main.load(Ordering::SeqCst), 1);
         assert_eq!(counts.evaluations.load(Ordering::SeqCst), 1);
         runtime.handle.shutdown().await.unwrap();
@@ -601,7 +616,7 @@ mod tests {
         runtime.handle.pause_goal().await.unwrap();
         finished(&mut runtime).await;
         let report = runtime.handle.goal_report().await.unwrap();
-        assert!(report.contains("工具调用：1 · tokens：14"), "{report}");
+        assert!(report.contains("Tool calls: 1 · tokens: 14"), "{report}");
         runtime.handle.shutdown().await.unwrap();
         runtime.task.await.unwrap();
         let before = provider.0.load(Ordering::SeqCst);
@@ -610,7 +625,7 @@ mod tests {
         let runtime = CodingRuntime::start(resumed).await.unwrap();
         let report = runtime.handle.goal_report().await.unwrap();
         assert!(report.contains("Paused"), "{report}");
-        assert!(report.contains("工具调用：1 · tokens：14"), "{report}");
+        assert!(report.contains("Tool calls: 1 · tokens: 14"), "{report}");
         assert_eq!(
             provider.0.load(Ordering::SeqCst),
             before,

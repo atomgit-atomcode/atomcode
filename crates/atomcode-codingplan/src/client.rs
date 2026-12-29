@@ -289,7 +289,7 @@ fn truncate_for_error(s: &str, max_chars: usize) -> String {
 ///   1. Product payload `{"message": "..."}` (non-empty) — shown verbatim
 ///      (e.g. `全平台日限额已满` from a 429).
 ///   2. Spring default error body `{"timestamp":..,"status":..,"error":..,
-///      "path":".."}` — rendered as `HTTP <code> — 接口暂不可用 (<path>)`
+///      "path":".."}` — rendered with `CodingPlanEndpointDown`
 ///      so the user sees which endpoint 404'd without staring at raw JSON.
 ///   3. Raw text fallback — `CodingPlan <descriptor> returned <status> — <body>`
 ///      with a 200-char body cap.
@@ -310,7 +310,13 @@ fn format_api_error(descriptor: &str, status: reqwest::StatusCode, body: &str) -
             }
             // Shape 2: Spring error body with `path` (and no usable message).
             if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
-                return format!("HTTP {} — 接口暂不可用 ({})", status.as_u16(), path);
+                return atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::CodingPlanEndpointDown {
+                        status: status.as_u16(),
+                        path,
+                    },
+                )
+                .into_owned();
             }
         }
     }
@@ -544,14 +550,20 @@ mod tests {
     fn format_api_error_uses_path_from_spring_error_body() {
         let body = r#"{"timestamp":"2026-04-23T06:44:11.638+00:00","status":404,"error":"Not Found","path":"/api/v5/coding-plan/claim"}"#;
         let msg = format_api_error("claim", reqwest::StatusCode::NOT_FOUND, body);
-        assert_eq!(msg, "HTTP 404 — 接口暂不可用 (/api/v5/coding-plan/claim)");
+        assert_eq!(
+            msg,
+            "HTTP 404: this endpoint is not available now (/api/v5/coding-plan/claim)"
+        );
     }
 
     #[test]
     fn format_api_error_path_takes_precedence_when_message_empty() {
         let body = r#"{"message":"","path":"/api/v5/coding-plan/models"}"#;
         let msg = format_api_error("models", reqwest::StatusCode::NOT_FOUND, body);
-        assert_eq!(msg, "HTTP 404 — 接口暂不可用 (/api/v5/coding-plan/models)");
+        assert_eq!(
+            msg,
+            "HTTP 404: this endpoint is not available now (/api/v5/coding-plan/models)"
+        );
     }
 
     #[test]

@@ -276,16 +276,6 @@ pub enum Msg<'a> {
         version: &'a str,
     },
     StatusModelNotConfigured,
-    /// macOS / Linux variant: "Image in clipboard · ctrl+v to paste".
-    /// Ctrl+V is intercepted by Windows Terminal / conhost before
-    /// reaching atomcode, so Windows builds emit
-    /// `StatusClipboardImageHintSlash` instead.
-    StatusClipboardImageHint,
-    /// Windows variant: "Image in clipboard · ctrl+alt+v or /paste".
-    /// Windows Terminal keeps `ctrl+v` for its own text paste, but lets
-    /// `ctrl+alt+v` through; `/paste` works in every terminal regardless of
-    /// host keybinds.
-    StatusClipboardImageHintSlash,
     /// Lowest-priority status-row fallback: nudge the user toward the
     /// `/webui` command (browser UI) when no higher-priority hint
     /// (warnings / usage / upgrade) is competing for the slot.
@@ -3061,4 +3051,639 @@ pub enum Msg<'a> {
     },
     ForkUnavailable,
     ForkSessionNotFound,
+
+    // ── commands a person types: skills, /todo, /toolbox ──
+    CmdSkillEmpty {
+        name: &'a str,
+    },
+    CmdSkillStarted {
+        names: &'a str,
+    },
+    CmdSkillNameMissing,
+    CmdSkillNotFound {
+        name: &'a str,
+    },
+    /// Between the names in a list.
+    ListSeparator,
+    CmdCatalogTodo,
+    CmdCatalogTodoUsage,
+    TodoUnknownWord {
+        word: &'a str,
+    },
+    TodoTurnRunning,
+    TodoSavePending,
+    TodoAdded {
+        task: &'a str,
+    },
+    TodoCleared,
+
+    // ── task specifications (`/spec`) ──
+    CmdCatalogSpec,
+    SpecUsage,
+    SpecSelectFirst,
+    /// A pinned message that is no longer in the conversation.
+    SpecSourceMissing,
+    SpecMessageMissing,
+    SpecMessageTooLong,
+    SpecBudgetExceeded {
+        used: usize,
+        budget: usize,
+    },
+    SpecTurnRunning,
+    SpecSavePending,
+
+    // ── reconnecting one MCP server ──
+    McpToolsWithdrawn,
+    McpReconnectFailed {
+        server: &'a str,
+        error: &'a str,
+    },
+    McpToolsListTimedOut {
+        server: &'a str,
+    },
+
+    // ── team members ──
+    CmdCatalogStopMember,
+    TeamNotAMember {
+        session: &'a str,
+    },
+    TeamLeadGone {
+        name: &'a str,
+    },
+    TeamMemberStillStopping {
+        name: &'a str,
+    },
+    TeamMemberStopped {
+        name: &'a str,
+    },
+    TeamBranchKept {
+        branch: &'a str,
+    },
+    TeamWorktreeNotRemoved {
+        error: &'a str,
+    },
+    TeamWorktreeLeft,
+    TeamMemberNotRestored {
+        name: &'a str,
+        error: &'a str,
+    },
+
+    /// The conversation has no plan, for the command and the panel alike.
+    TodoNoPlan,
+    TodoSourceNone,
+    TodoSourceBatch {
+        batch: u64,
+        seqs: &'a str,
+    },
+    TodoSourceUsage,
+    TodoSourceNotLinked,
+    TodoSourcePage {
+        seq: u64,
+        text: &'a str,
+    },
+    TodoSourceNext {
+        seq: u64,
+        next: usize,
+    },
+    CmdCatalogToolbox,
+    CmdCatalogToolboxUsage,
+    ToolboxNeedsName {
+        verb: &'a str,
+    },
+    ToolboxNoneYet {
+        pattern: &'a str,
+    },
+    ToolboxTurnedOff {
+        names: &'a str,
+    },
+    ToolboxExcluded {
+        pattern: &'a str,
+    },
+    ToolboxNotOff {
+        pattern: &'a str,
+    },
+    ToolboxTurnedOn {
+        names: &'a str,
+    },
+    ToolboxUnknownWord {
+        word: &'a str,
+    },
+    ToolboxAvailable {
+        count: usize,
+        names: &'a str,
+    },
+    ToolboxHeldBack {
+        count: usize,
+        names: &'a str,
+    },
+    ToolboxTurnedAway {
+        count: usize,
+        names: &'a str,
+    },
+
+    // ── a reply that was cut off, or went in circles ──
+    /// Saved in sessions. Keep the Chinese as it is: older sessions hold it, and
+    /// the screen recognizes them by this entry.
+    ReasoningLoopRetry,
+    ReasoningLoopStopped,
+    ReasoningLoopBudgetSpent,
+    ReplyLoopStopped,
+    OutputLeftCutOff,
+    OutputOnlyReasoning,
+    OutputReasoningHitLimit,
+    OutputHitLimitEmpty,
+    OutputBudgetRefused {
+        budget: u32,
+    },
+    OutputResuming {
+        what: &'a str,
+        attempt: u32,
+        limit: u32,
+    },
+    OutputResumeRaised {
+        budget: u32,
+    },
+    OutputResumeAnswerless,
+    OutputResumeReasoningLimit,
+    OutputResumeEmptyLimit,
+    OutputResumeCutOff,
+
+    // ── /goal, /loop, /queue, /policy ──
+    GoalNeedsCondition,
+    GoalCommandHelp,
+    GoalStatusHint,
+    GoalStopped,
+    GoalRechecking,
+    GoalNoQuestions,
+    GoalQuestionUnreadable,
+    GoalQuestion {
+        id: u64,
+        body: &'a str,
+    },
+    GoalAnswerUsage,
+    GoalQuestionIdInvalid,
+    GoalAnswerEmpty,
+    GoalAnswerSent,
+    GoalQuestionNotHere,
+    GoalSetAside,
+    GoalRecheckOnly,
+    GoalRestoredPaused,
+    GoalRestoredTimeSpent,
+    GoalRestoredRoundsSpent,
+    GoalRoundsSpentOf {
+        max: u32,
+    },
+    GoalRoundsSpent,
+    GoalTimeSpent,
+    GoalStoppedFor {
+        why: &'a str,
+    },
+    GoalRecheckNotMet {
+        verdict: &'a str,
+    },
+    GoalNoReport,
+    GoalNothingToRecheck,
+    GoalAwaitingAnswers,
+    GoalQuestionsFull,
+    GoalQuestionKept {
+        id: u64,
+    },
+    GoalKeptOnExit,
+    GoalCheckpointUnavailable {
+        error: &'a str,
+    },
+    GoalRestoreUnavailable {
+        error: &'a str,
+    },
+    GoalCheckpointNotSaved {
+        error: &'a str,
+    },
+    GoalCheckpointNotSavedOnLeave {
+        error: &'a str,
+    },
+    GoalCheckpointMismatch,
+    GoalReport {
+        condition: &'a str,
+        phase: &'a str,
+        running: bool,
+        rounds: &'a str,
+        elapsed_secs: u64,
+        tool_calls: u64,
+        tokens: u64,
+        recoveries: u32,
+        evaluations: u32,
+        waiting_secs: u64,
+        reason: &'a str,
+        recheck: bool,
+    },
+    GoalReportNoReason,
+    LoopNeedsPrompt,
+    LoopCommandHelp,
+    LoopStatusHint,
+    LoopEndedByPerson,
+    LoopIntervalOnly {
+        word: &'a str,
+    },
+    LoopNotItself,
+    LoopStartedEach {
+        prompt: &'a str,
+    },
+    LoopStartedEvery {
+        every: &'a str,
+        prompt: &'a str,
+    },
+    SpanHours {
+        n: u32,
+    },
+    SpanMinutes {
+        n: u32,
+    },
+    SpanSeconds {
+        n: u32,
+    },
+    QueueNeedsText,
+    QueueAdded,
+    PolicyNothingPending,
+    PolicyGoingOn {
+        word: &'a str,
+    },
+    PolicyChoices {
+        choices: &'a str,
+    },
+    PolicyNotAChoice {
+        word: &'a str,
+        choices: &'a str,
+    },
+
+    // ── /worktree ──
+    WorktreeNeedsName {
+        command: &'a str,
+    },
+    WorktreeEntered {
+        name: &'a str,
+        path: &'a str,
+    },
+    WorktreeNone,
+    WorktreeHere,
+    WorktreeUnknown {
+        name: &'a str,
+    },
+    WorktreeRemoved {
+        name: &'a str,
+    },
+    WorktreeRemovedBackIn {
+        name: &'a str,
+        path: &'a str,
+    },
+    WorktreeNotRemoved {
+        name: &'a str,
+        error: &'a str,
+    },
+    WorktreeNoMainCheckout,
+    WorktreeBadName {
+        name: &'a str,
+    },
+    WorktreeOtherBranch {
+        path: &'a str,
+        branch: &'a str,
+        name: &'a str,
+    },
+    WorktreeDetached {
+        path: &'a str,
+    },
+    WorktreeLeftoverStuck {
+        path: &'a str,
+        error: &'a str,
+    },
+    WorktreeGitRefused {
+        error: &'a str,
+    },
+    WorktreeNotListed {
+        name: &'a str,
+        path: &'a str,
+    },
+    WorktreeGitFailed {
+        error: &'a str,
+    },
+
+    // ── follow-ups, recovery and model switches ──
+    FollowUpTitle,
+    FollowUpLaunched {
+        id: &'a str,
+        state: &'a str,
+    },
+    FollowUpCleared,
+    FollowUpSkipped,
+    FollowUpUnconfirmed {
+        id: &'a str,
+        error: &'a str,
+    },
+    RecoveryTasksUnavailable,
+    RecoveryTasks {
+        completed: usize,
+        active: usize,
+        pending: usize,
+    },
+    RecoveryTaskActive {
+        task: &'a str,
+    },
+    RecoveryTaskPending {
+        task: &'a str,
+    },
+    RecoveryTasksMore {
+        n: usize,
+    },
+    ModelWindowExceeded {
+        percent: u64,
+    },
+    ModelWindowPastThreshold {
+        percent: u64,
+    },
+    SessionKeepsNoSnapshots,
+
+    // ── what the model provider answered, or did not ──
+    ProviderApiKeyRejected,
+    ProviderBalanceEmpty,
+    ProviderCodingPlanMissing,
+    ProviderHttpHeadline {
+        headline: &'a str,
+        code: u16,
+        detail: &'a str,
+    },
+    ProviderHeadersLate {
+        waited: &'a str,
+    },
+    ProviderHeadersBudgetSpent {
+        waited: &'a str,
+    },
+    ProviderToolArgsTooLarge,
+    ProviderToolDeltasTooMany,
+    ProviderOutputFiltered,
+    ProviderFinishUnknown,
+    ProviderStreamEndedEarly {
+        missing: &'a str,
+    },
+    ProviderNeedsResponses {
+        model: &'a str,
+    },
+    ProviderEffortUnsupported,
+    ProviderBodyTooLarge {
+        actual: usize,
+        limit: usize,
+    },
+    ProviderConnectionDropped,
+    ProviderConnectionDroppedAfter {
+        attempts: u32,
+    },
+    ProviderReplyInterrupted,
+    ProviderTlsNotClosed,
+    ProviderConnectionReset,
+    ProviderErrorDetail {
+        detail: &'a str,
+    },
+    ProviderProxyAt {
+        address: &'a str,
+    },
+    ProviderProxyConfigured,
+    ProviderProxyUnreachable {
+        proxy: &'a str,
+    },
+    ProviderModelProxyUnreachable {
+        address: &'a str,
+    },
+
+    // ── workspace, plugins and sessions ──
+    BashOutsideWorkspace,
+    BashSensitivePath,
+    BashTargetUnknown,
+    ParallelEditStarted {
+        count: usize,
+    },
+    PluginCloneFailed {
+        reason: &'a str,
+        detail: &'a str,
+    },
+    PluginUpdateFailed {
+        reason: &'a str,
+        detail: &'a str,
+    },
+    PluginRepoNeedsAuth,
+    PluginRepoLoginExpired,
+    PluginRepoNeedsLogin,
+    PluginRepoNoAccess,
+    PluginGitSaidNothing,
+    SessionRecovered {
+        replies: usize,
+        results: usize,
+        unknown: usize,
+    },
+    SessionRecoveredLastTool {
+        name: &'a str,
+    },
+    SessionRecoveredUnknown {
+        names: &'a str,
+        more: bool,
+    },
+    SnapshotUnavailableNow,
+    SnapshotNone,
+    SnapshotUntouched,
+
+    // ── /git-auth ──
+    GitAuthPathInvalid,
+    GitAuthPathMissing,
+    GitAuthNoHome,
+    GitAuthNoKeys,
+    GitAuthMenuTitle,
+    GitAuthMenuNote,
+    GitAuthMenuBusyNote,
+    GitAuthRowKeys,
+    GitAuthRowKeysAbout,
+    GitAuthRowUnlock,
+    GitAuthRowUnlockAbout,
+    GitAuthRowStatus,
+    GitAuthRowStatusAbout,
+    GitAuthRowCancel,
+    GitAuthKeyLoadsFor {
+        minutes: u32,
+    },
+    GitAuthKeyLoads,
+    GitAuthKeyOff,
+    CmdCatalogGitAuth,
+    CmdCatalogGitAuthUsage,
+    GitAuthCancelAsked,
+    GitAuthNothingRunning,
+    GitAuthRegistryUnreadable {
+        error: &'a str,
+    },
+    GitAuthPickKeyTitle,
+    GitAuthPickKeyNote,
+    GitAuthUsePanel,
+    GitAuthLifetimeTitle,
+    GitAuthLifetimeAgent,
+    GitAuthLifetimeNote,
+    GitAuthKeyTitle,
+    GitAuthKeyForget,
+    GitAuthForgetTitle,
+    GitAuthForgetYes,
+    GitAuthBack,
+    GitAuthForgetNote,
+    GitAuthNoScreen,
+    GitAuthNoHiddenInput,
+    GitAuthBusy,
+    GitAuthAskPassphrase {
+        key: &'a str,
+    },
+    GitAuthNotEntered,
+    GitAuthCancelled,
+    GitAuthTaskLost,
+    GitAuthFailed {
+        error: &'a str,
+    },
+
+    // ── /grape and `atomcode grape` ──
+    CmdCatalogGrape,
+    GrapeUsage,
+    GrapeHelp {
+        app: &'a str,
+    },
+    GrapeCancelAsked,
+    GrapeNothingRunning,
+    GrapeBusy,
+    GrapeFailed {
+        error: &'a str,
+    },
+    GrapeStatusConnected {
+        account: &'a str,
+        server: &'a str,
+    },
+    GrapeStatusNotConnected {
+        app: &'a str,
+    },
+    GrapeAuthorize {
+        code: &'a str,
+        url: &'a str,
+    },
+    GrapeOpenByHand,
+    GrapeNewKeyLeft,
+    GrapeOldKeyLeft,
+    GrapeConnected {
+        account: &'a str,
+        server: &'a str,
+    },
+    GrapeOffline,
+    GrapeOtherService,
+    GrapeCancelledUnchanged,
+    GrapeCancelledKeyLeft,
+    GrapeExpired,
+
+    // ── the web page server ──
+    DaemonRemoteNoAuthRefused {
+        bound: &'a str,
+        env: &'a str,
+    },
+    DaemonPortTaken {
+        addr: &'a str,
+        port: u16,
+        marker: &'a str,
+        error: &'a str,
+    },
+    DaemonBindFailed {
+        addr: &'a str,
+        error: &'a str,
+    },
+    WebuiPortHintWindows,
+    WebuiPortHint,
+    WebuiAlreadyAt {
+        running: &'a str,
+        wanted: &'a str,
+    },
+    WebuiBindFailed {
+        addr: &'a str,
+        error: &'a str,
+    },
+    WebuiStartedNoBrowser {
+        url: &'a str,
+    },
+    WebuiOpenedInBrowser {
+        url: &'a str,
+    },
+    WebuiOpenByHand {
+        url: &'a str,
+    },
+    WebuiBoundElsewhere {
+        bound: &'a str,
+        wanted: &'a str,
+    },
+    WebuiLocalFallback {
+        url: &'a str,
+    },
+    WebuiLanWarning,
+    WebuiExposedWarning,
+    WebuiStopped,
+    WebuiNotRunning,
+    WebuiRelayNotHere,
+    ChatModeSwitchFailed {
+        error: &'a str,
+    },
+    ChatSubmitFailed {
+        error: &'a str,
+    },
+    PackageSourceInvalid,
+    PackageSourceIsGit,
+    PackageSourceNotHttps {
+        location: &'a str,
+    },
+    PackageIndexUnreadable {
+        error: &'a str,
+    },
+    PackageSourceUnset {
+        config: &'a str,
+        env: &'a str,
+    },
+    PackageSourceNotSaved,
+
+    // ── texts that branched on the language where they were used ──
+    RuntimeJobsInTheWay {
+        jobs: &'a str,
+    },
+    RuntimeNothingToStop {
+        controller: &'a str,
+    },
+    GoalPausedByReload,
+    ModelTemporaryUntilModeChange,
+    LoopRoundRetry {
+        secs: u32,
+        failed: u32,
+        limit: u32,
+    },
+    LoopStoppedByProvider,
+    InitReading,
+    WorklogUsage,
+    WorklogAsked,
+
+    // ── reviews, sign-in pages and account errors ──
+    ReviewTitle {
+        scope: &'a str,
+        depth: &'a str,
+    },
+    ReviewDepthDefault,
+    ReviewScopeStaged,
+    ReviewScopeRange,
+    ReviewScopeWorktree,
+    OpenRouterSignedIn,
+    OpenRouterWaiting,
+    OpenRouterHttpFailed {
+        endpoint: &'a str,
+        status: u16,
+    },
+    CodingPlanEndpointDown {
+        status: u16,
+        path: &'a str,
+    },
+    CodingPlanWindowUsed {
+        percent: i64,
+    },
+    ConfigNoLegacyProvider {
+        id: &'a str,
+    },
 }

@@ -5827,8 +5827,8 @@ async fn recovers_abandoned_progress(how: ColdResume) {
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("结果未知 1 项")
-                && warning.contains("已完成 1，进行中 1，待办 1")
+            .any(|warning| warning.contains("1 with an unknown result")
+                && warning.contains("1 completed, 1 in progress, 1 pending")
                 && warning.contains("finish fix")),
         "{warnings:?}"
     );
@@ -7182,7 +7182,7 @@ fn warned_of_cut_off(seen: &[CodingRuntimeEvent]) -> bool {
         matches!(
             event,
             CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Warning(text))
-                if text.contains("长度上限")
+                if text.contains("length limit")
         )
     })
 }

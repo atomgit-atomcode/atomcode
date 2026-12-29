@@ -15,10 +15,11 @@ pub(super) fn serialize(url: &str, body: &Value) -> Result<Vec<u8>, ProviderErro
         .is_some_and(|url| url.host_str() == Some("llm-api.atomgit.com"));
     if gateway && bytes.len() > ATOMGIT_MAX_BYTES {
         return Err(ProviderError {
-            message: format!(
-                "请求体超过网关 20MB 限制：实际 {} 字节，上限 {} 字节，已在发送前拦截。请用 /compact 压缩历史、减少附件，或让工具分段读取输出；原样重试不会解决此问题。",
-                bytes.len(), ATOMGIT_MAX_BYTES
-            ),
+            message: atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderBodyTooLarge {
+                actual: bytes.len(),
+                limit: ATOMGIT_MAX_BYTES,
+            })
+            .into_owned(),
             code: Some("request_body_too_large".into()),
             // Preserve the existing image-budget recovery seam, without ordinary retries.
             http_status: Some(413),

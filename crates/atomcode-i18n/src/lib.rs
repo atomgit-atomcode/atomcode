@@ -27,6 +27,9 @@ pub mod product;
 /// What the full-screen terminal UI says.
 pub mod screen;
 
+/// `--help` in Chinese.
+pub mod cli_help;
+
 /// The locale and the distribution's names — shared by both tables.
 pub mod runtime;
 

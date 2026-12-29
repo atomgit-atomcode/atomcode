@@ -264,7 +264,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── 待办折叠块 ──
         Msg::TodoListed => "计划清单:".into(),
-        Msg::TodoNoPlan => "这段对话里还没有计划清单".into(),
         Msg::TodoUsage { other } =>
             format!("`/todo {other}`?它只认:不带参数(列出清单)、`add <任务>`、`clear`、`show`、`hide`、`toggle`").into(),
         Msg::TodoCounts {
@@ -1827,6 +1826,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MigrationSummaryLine { source, count } => {
             format!("{source}：{count} 项资产").into()
         }
+
+        // ── reasoning thrown away ──
+        Msg::ReasoningDiscarded => "[推理复读，此次推理已丢弃]".into(),
 }
 }
 

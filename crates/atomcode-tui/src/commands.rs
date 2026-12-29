@@ -8531,7 +8531,11 @@ mod tests {
 
         match all.dispatch("/todo", &ctx).await {
             Outcome::Said(said) => {
-                assert_eq!(said, t(Msg::TodoNoPlan).into_owned(), "no plan yet")
+                assert_eq!(
+                    said,
+                    crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan).into_owned(),
+                    "no plan yet"
+                )
             }
             other => panic!("{other:?}"),
         }

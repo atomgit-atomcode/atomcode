@@ -422,7 +422,7 @@ impl SetupReport {
                         // All visible windows are short rolling (≤5h) —
                         // standard usage line.
                         out.push_str(&t(Msg::CpUsageLine {
-                            usage: &w.usage_status_desc,
+                            usage: &w.display_desc(),
                             reset_at: &w.reset_at_display,
                             duration: &format_duration_secs(w.seconds_until_reset),
                         }));
@@ -4684,7 +4684,7 @@ mod tests {
         };
         let out = status_only_report(s).render();
         assert!(
-            out.contains("当前时间窗口用量约 2%"),
+            out.contains("About 2% of the current window used"),
             "usage_status_desc missing: {}",
             out
         );
@@ -4712,7 +4712,7 @@ mod tests {
         };
         let out = status_only_report(s).render();
         assert!(
-            out.contains("当前时间窗口用量约 5%"),
+            out.contains("About 5% of the current window used"),
             "fallback usage missing: {}",
             out
         );

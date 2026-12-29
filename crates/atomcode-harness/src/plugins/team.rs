@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use atomcode_plexus::{Context, Plugin};
@@ -758,7 +759,7 @@ impl crate::commands::CatalogCommand for StopMember {
         atomcode_kernel::agent::CommandDescription {
             name: "stop".into(),
             usage: None,
-            summary: "Stop this team member. Its log is kept, and says it was stopped.".into(),
+            summary: t(Msg::CmdCatalogStopMember).into_owned(),
             target: atomcode_kernel::agent::CommandTarget::Agent,
             ..Default::default()
         }
@@ -782,13 +783,18 @@ impl crate::commands::CatalogCommand for StopMember {
             .expect("leads poisoned")
             .get(agent.session_id())
             .cloned()
-            .ok_or_else(|| format!("{} is not on a team any more", agent.session_id()))?;
+            .ok_or_else(|| {
+                t(Msg::TeamNotAMember {
+                    session: agent.session_id(),
+                })
+                .into_owned()
+            })?;
         let lead = self
             .team
             .ctx
             .service::<AgentsSvc>()
             .and_then(|agents| agents.by_session(&lead_session))
-            .ok_or_else(|| format!("`{name}`'s lead is gone"))?;
+            .ok_or_else(|| t(Msg::TeamLeadGone { name: &name }).into_owned())?;
         // Whether it has the lead's work in hand and has not reported on it: a
         // lead waiting on that result must hear, or it waits for good
         // (`docs/adr/0023` §8).
@@ -803,7 +809,13 @@ impl crate::commands::CatalogCommand for StopMember {
         let said = working_for_lead
             .then(|| session.latest_assistant_text(turn))
             .flatten();
-        let stopped = self.team.stop(&lead, Some(&name)).await?;
+        let stopped = match self.team.stop_members(&lead, Some(&name)).await {
+            Ok(stopped) => stopped,
+            Err(_) if agent.status() != crate::agent::AgentStatus::Idle => {
+                return Err(t(Msg::TeamMemberStillStopping { name: &name }).into_owned());
+            }
+            Err(error) => return Err(error),
+        };
         if owes {
             lead.send_from(
                 format!(
@@ -820,11 +832,38 @@ impl crate::commands::CatalogCommand for StopMember {
         } else {
             lead.note(
                 format!("[the person stopped {name}]"),
-                crate::session::InjectionOrigin::TeamNote { member: name },
+                crate::session::InjectionOrigin::TeamNote {
+                    member: name.clone(),
+                },
             );
         }
-        Ok(stopped)
+        let mut said = t(Msg::TeamMemberStopped { name: &name }).into_owned();
+        for member in &stopped {
+            let left = match &member.left {
+                Left::Nothing => continue,
+                Left::Branch(branch) => t(Msg::TeamBranchKept { branch }),
+                Left::Worktree(Some(error)) => t(Msg::TeamWorktreeNotRemoved { error }),
+                Left::Worktree(None) => t(Msg::TeamWorktreeLeft),
+            };
+            said.push('\n');
+            said.push_str(&left);
+        }
+        Ok(said)
     }
+}
+
+/// A member that was stopped, and what of its own checkout is still there.
+struct StoppedMember {
+    name: String,
+    left: Left,
+}
+
+enum Left {
+    Nothing,
+    /// The checkout is gone, its branch is kept.
+    Branch(String),
+    /// The checkout is still there: removing it failed, or there was no shell.
+    Worktree(Option<String>),
 }
 
 /// Whether `event` is the lead's message to a member, in `turn`.
@@ -1509,7 +1548,11 @@ impl TeamTool {
                     SessionEvent::Notice {
                         turn: log.current_turn(),
                         notice: crate::session::NoticeKind::MemberNotRestored,
-                        detail: format!("team member `{name}` was not brought back: {e}"),
+                        detail: t(Msg::TeamMemberNotRestored {
+                            name: &name,
+                            error: &e,
+                        })
+                        .into_owned(),
                         retry: None,
                     },
                 );
@@ -2070,14 +2113,36 @@ impl TeamTool {
             .join("\n")
     }
 
+    /// `stop`, as the model reads it.
     async fn stop(&self, lead: &Arc<Agent>, name: Option<&str>) -> Result<String, String> {
+        let stopped = self.stop_members(lead, name).await?;
+        if stopped.is_empty() {
+            return Ok("no members".into());
+        }
+        let stopped: Vec<String> = stopped
+            .into_iter()
+            .map(|StoppedMember { name, left }| match left {
+                Left::Nothing => name,
+                Left::Branch(branch) => format!("{name} (branch `{branch}` kept)"),
+                Left::Worktree(Some(e)) => format!("{name} (worktree not removed: {e})"),
+                Left::Worktree(None) => format!("{name} (worktree left in place: no shell)"),
+            })
+            .collect();
+        Ok(format!("stopped: {}", stopped.join(", ")))
+    }
+
+    async fn stop_members(
+        &self,
+        lead: &Arc<Agent>,
+        name: Option<&str>,
+    ) -> Result<Vec<StoppedMember>, String> {
         let agents = self.ctx.require::<AgentsSvc>().map_err(|e| e.to_string())?;
         let lifecycle = self.members.lifecycle(lead.session_id());
         let _transition = lifecycle.lock().await;
         let taken: Vec<(String, Arc<Agent>)> = {
             let all = self.members.by_lead.lock().expect("members poisoned");
             let Some(mine) = all.get(lead.session_id()) else {
-                return Ok("no members".into());
+                return Ok(Vec::new());
             };
             let names: Vec<String> = match name {
                 Some(n) => vec![n.to_string()],
@@ -2148,7 +2213,7 @@ impl TeamTool {
                 .get_mut(lead.session_id())
                 .and_then(|mine| mine.remove(&n))
                 .ok_or_else(|| format!("member `{n}` disappeared while stopping"))?;
-            let mut note = n.clone();
+            let mut left = Left::Nothing;
             if let Some((dir, branch)) = &member.worktree {
                 // The checkout goes; the branch stays for the lead.
                 let repo = lead
@@ -2157,24 +2222,23 @@ impl TeamTool {
                     .or_else(|| lead.ctx().service::<FsSvc>().map(|f| f.root()));
                 match (lead.ctx().service::<ShellSvc>(), repo) {
                     (Some(shell), Some(repo)) => {
-                        if let Err(e) = git(
+                        left = match git(
                             &shell,
                             &repo,
                             &format!("git worktree remove --force '{}'", dir.display()),
                         )
                         .await
                         {
-                            note.push_str(&format!(" (worktree not removed: {e})"));
-                        } else {
-                            note.push_str(&format!(" (branch `{branch}` kept)"));
-                        }
+                            Err(e) => Left::Worktree(Some(e.to_string())),
+                            Ok(_) => Left::Branch(branch.clone()),
+                        };
                     }
-                    _ => note.push_str(" (worktree left in place: no shell)"),
+                    _ => left = Left::Worktree(None),
                 }
             }
-            stopped.push(note);
+            stopped.push(StoppedMember { name: n, left });
         }
-        Ok(format!("stopped: {}", stopped.join(", ")))
+        Ok(stopped)
     }
 
     async fn wait_for_member(

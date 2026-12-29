@@ -1096,7 +1096,10 @@ impl BashWorkspaceGate {
             call,
             tool,
             rt,
-            Some("此命令会读写工作区外 — 需要单独确认。".into()),
+            Some(
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::BashOutsideWorkspace)
+                    .into_owned(),
+            ),
         )
         .await
     }
@@ -1130,7 +1133,9 @@ impl BashWorkspaceGate {
         tool: &Arc<dyn Tool>,
         rt: &RequestCtx,
     ) -> BeforeOutcome {
-        let reason = Some("此命令触及敏感路径 — 每次都需确认(不会记住)。".into());
+        let reason = Some(
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::BashSensitivePath).into_owned(),
+        );
         match self.prompt_with_reason(call, tool, rt, reason).await {
             PermissionDecision::AllowOnce
             | PermissionDecision::AllowAlways
@@ -1186,7 +1191,9 @@ impl BashWorkspaceGate {
                 reason: Some("destructive bash previously approved for this session".into()),
             };
         }
-        let reason = Some("此命令目标无法确定是否在工作区内 — 仍需单独确认。".into());
+        let reason = Some(
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::BashTargetUnknown).into_owned(),
+        );
         match self.prompt_with_reason(call, tool, rt, reason).await {
             PermissionDecision::AllowOnce => BeforeOutcome::Allow {
                 reason: Some("destructive bash approved (this call)".into()),

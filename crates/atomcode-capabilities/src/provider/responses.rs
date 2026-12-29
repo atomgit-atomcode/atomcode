@@ -29,7 +29,7 @@
 use super::openai_compat::{open_stream, OpenAiCompatConfig, OpenBody};
 use super::reasoning::REASONING_PLACEHOLDER;
 use super::retry;
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -542,7 +542,7 @@ impl ResponsesSseDecoder {
         );
         out.push(StreamEvent::Error(ProviderError {
             retryable: false,
-            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            message: tool_args_too_large_message(),
             http_status: None,
             code: Some("tool_call_arguments_too_large".into()),
             retry_after_secs: None,
@@ -2155,7 +2155,7 @@ mod tests {
             let mut message = String::new();
             open.handle_bad_request(Some(&json!({"error":error})), &mut message);
             assert_eq!(flag.load(std::sync::atomic::Ordering::Relaxed), expected);
-            assert_eq!(message.contains("已自动禁用"), expected);
+            assert_eq!(message.contains("now off for this session"), expected);
         }
     }
 

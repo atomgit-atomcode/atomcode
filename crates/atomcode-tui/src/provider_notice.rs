@@ -80,9 +80,28 @@ fn model_proxy_failed(error: &str) -> bool {
         .trim()
         .trim_start_matches("provider error: ")
         .trim_start_matches("open failed: ");
+    use atomcode_i18n::product::Msg;
     detail.starts_with("model proxy misconfigured: ")
-        // i18n-exempt: protocol marker, classified not shown
-        || detail.starts_with("无法通过模型代理 ")
+        || says(detail, |mark| Msg::ProviderModelProxyUnreachable {
+            address: mark,
+        })
+}
+
+/// Whether `error` holds what the product's table says for `msg`, in whichever
+/// language it was written: the part before its filled-in value, which `msg` is
+/// given a stand-in for.
+fn says(error: &str, msg: impl for<'a> Fn(&'a str) -> atomcode_i18n::product::Msg<'a>) -> bool {
+    use atomcode_i18n::product::{t_with, Locale};
+    const MARK: &str = "\u{1}";
+    [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
+        let said = t_with(locale, msg(MARK));
+        said.split(MARK)
+            .next()
+            // An entry may end in a space for the details that follow, and `error`
+            // may have come without any.
+            .map(str::trim_end)
+            .is_some_and(|lead| !lead.is_empty() && error.contains(lead))
+    })
 }
 
 /// The overflow ladder gave up. Its own words, kept as the diagnostic, say so;
@@ -105,20 +124,23 @@ pub(crate) fn advises_context_full(text: &str) -> bool {
 /// was written.
 pub(crate) fn continues_by_itself(detail: &str) -> bool {
     use atomcode_i18n::product::{t_with, Locale, Msg};
-    detail == atomcode_kernel::reasoning_loop::RETRY_NOTICE
-        || [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
-            let said = t_with(
-                locale,
-                Msg::StreamRecoveryRetry {
-                    attempt: 1,
-                    max_recoveries: 1,
-                    delay_secs: 1,
-                },
-            );
-            said.split('1')
-                .next()
-                .is_some_and(|lead| detail.starts_with(lead))
-        })
+    // Sessions saved before the notice was translated hold the Chinese one.
+    [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
+        if detail == t_with(locale, Msg::ReasoningLoopRetry) {
+            return true;
+        }
+        let said = t_with(
+            locale,
+            Msg::StreamRecoveryRetry {
+                attempt: 1,
+                max_recoveries: 1,
+                delay_secs: 1,
+            },
+        );
+        said.split('1')
+            .next()
+            .is_some_and(|lead| detail.starts_with(lead))
+    })
 }
 
 /// The wait the service asked for and automatic retries would not sit out, as
@@ -157,8 +179,7 @@ pub(crate) fn reason(error: &str) -> String {
         None if system_proxy_refresh_failed(error) => Msg::ProviderSystemProxyReadFailed,
         None if model_proxy_failed(error) => Msg::ProviderModelProxyFailed,
         None if lower.contains("without sending tls close_notify") => Msg::ProviderTlsInterrupted,
-        // i18n-exempt: protocol marker, classified not shown
-        None if error.contains("等待模型服务响应头") || lower.contains("stream idle timeout") => {
+        None if headers_late(error) || lower.contains("stream idle timeout") => {
             Msg::ProviderResponseTimeout
         }
         // i18n-exempt: protocol marker, classified not shown
@@ -191,13 +212,23 @@ pub(crate) fn reason(error: &str) -> String {
     }
 }
 
+/// Whether the service was reached and sent no response headers in time.
+fn headers_late(error: &str) -> bool {
+    use atomcode_i18n::product::Msg;
+    says(error, |mark| Msg::ProviderHeadersLate { waited: mark })
+        || says(error, |mark| Msg::ProviderHeadersBudgetSpent {
+            waited: mark,
+        })
+}
+
 fn partial_reply_preserved(error: &str) -> bool {
     let error = error
         .trim()
         .strip_prefix("provider error: ")
         .unwrap_or(error.trim());
-    // i18n-exempt: protocol marker, classified not shown
-    error.starts_with("响应中断:为避免重复输出或工具执行,未自动重放;已保留可安全保存的部分回复。")
+    says(error, |_| atomcode_i18n::product::Msg::ProviderReplyInterrupted)
+        // i18n-exempt: what older sessions hold, classified not shown
+        || error.starts_with("响应中断:为避免重复输出或工具执行,未自动重放;已保留可安全保存的部分回复。")
 }
 
 pub(crate) fn advice(error: &str) -> String {
@@ -310,6 +341,40 @@ impl Content for DiagnosticBlock {
 mod tests {
     use super::*;
     use crate::host::{Presentation, Showing};
+
+    /// A session keeps what it was told in the language of that day; reading it
+    /// later in the other language must not change what it means.
+    #[test]
+    fn a_saved_notice_is_understood_in_either_language() {
+        use atomcode_i18n::{
+            product::{t_with, Msg as Said},
+            Locale,
+        };
+        for locale in [Locale::En, Locale::ZhCn] {
+            let late = t_with(locale, Said::ProviderHeadersLate { waited: "300s" });
+            let error = format!("open failed: {late}");
+            assert_eq!(reason(&error), t(Msg::ProviderResponseTimeout), "{error}");
+            let cut = t_with(locale, Said::ProviderReplyInterrupted);
+            assert_eq!(reason(&cut), t(Msg::ProviderPartialReply), "{cut}");
+            for retry in [
+                t_with(locale, Said::ReasoningLoopRetry),
+                t_with(
+                    locale,
+                    Said::StreamRecoveryRetry {
+                        attempt: 2,
+                        max_recoveries: 3,
+                        delay_secs: 4,
+                    },
+                ),
+            ] {
+                assert!(continues_by_itself(&retry), "{retry}");
+            }
+        }
+        // The words of sessions older than the translation.
+        assert!(continues_by_itself(
+            "检测到推理复读，正在重新生成（1/1）..."
+        ));
+    }
 
     fn plain(lines: Vec<Line>) -> String {
         lines.iter().map(Line::plain).collect::<Vec<_>>().join("\n")

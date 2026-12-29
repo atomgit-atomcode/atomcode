@@ -3331,6 +3331,25 @@ pub struct InjectedBlock {
     pub result: bool,
 }
 
+/// Whether `line` is the title a delegated review opens with, in whichever
+/// language it was started.
+fn is_review_title(line: &str) -> bool {
+    use atomcode_i18n::product::{t_with, Locale, Msg};
+    [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
+        let title = t_with(
+            locale,
+            Msg::ReviewTitle {
+                scope: "\u{1}",
+                depth: "",
+            },
+        );
+        title
+            .split('\u{1}')
+            .next()
+            .is_some_and(|lead| line.starts_with(lead))
+    })
+}
+
 /// Recognize the host's review assignment envelope, including stored reviews.
 /// The model still receives the original text from the session log.
 pub fn review_assignment_title(text: &str) -> Option<&str> {
@@ -3342,7 +3361,7 @@ pub fn review_assignment_title(text: &str) -> Option<&str> {
         text.strip_prefix(marker)?
     };
     let (title, rest) = assignment.split_once('\n')?;
-    if !title.starts_with("代码审查 · ")
+    if !is_review_title(title)
         || !rest.starts_with("Review the requested changes: call the `code_review` tool with ")
         || !rest.ends_with(
             "The originating conversation owns all follow-up work, including work requested above.",

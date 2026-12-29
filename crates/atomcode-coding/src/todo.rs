@@ -18,6 +18,7 @@ use atomcode_kernel::message::{Conversation, Message, Role, SessionSnapshot};
 use atomcode_kernel::provider::{ChatOptions, ToolChoice};
 
 use atomcode_config::config::TodoEagerness;
+use atomcode_config::i18n::{t, Msg};
 
 /// Injected when the model tries to STOP while the task list still has open items — the
 /// residual weak-model gap after incremental `todo` updates land: it does the last item's work
@@ -1056,7 +1057,7 @@ pub(crate) fn recovery_task_summary(
         }
     });
     if unavailable {
-        return Some("任务清单暂不可用，请在继续前核对。".into());
+        return Some(t(Msg::RecoveryTasksUnavailable).into_owned());
     }
     let current = current?;
     let count = |status| {
@@ -1069,8 +1070,12 @@ pub(crate) fn recovery_task_summary(
     let completed = count(TodoStatus::Completed);
     let active = count(TodoStatus::InProgress);
     let pending = count(TodoStatus::Pending);
-    let mut summary =
-        format!("任务清单（上次记录）：已完成 {completed}，进行中 {active}，待办 {pending}。");
+    let mut summary = t(Msg::RecoveryTasks {
+        completed,
+        active,
+        pending,
+    })
+    .into_owned();
     let open = current
         .items
         .iter()
@@ -1088,18 +1093,18 @@ pub(crate) fn recovery_task_summary(
             .filter(|ch| !ch.is_control())
             .take(80)
             .collect();
-        let status = if item.status == TodoStatus::InProgress {
-            "进行中"
+        summary.push('\n');
+        summary.push_str(&t(if item.status == TodoStatus::InProgress {
+            Msg::RecoveryTaskActive { task: &label }
         } else {
-            "待办"
-        };
-        summary.push_str(&format!("\n- {status}：{label}"));
+            Msg::RecoveryTaskPending { task: &label }
+        }));
     }
     if active + pending > 4 {
-        summary.push_str(&format!(
-            "\n另有 {} 项未完成任务未展开。",
-            active + pending - 4
-        ));
+        summary.push('\n');
+        summary.push_str(&t(Msg::RecoveryTasksMore {
+            n: active + pending - 4,
+        }));
     }
     Some(summary)
 }
@@ -1267,8 +1272,13 @@ mod tests {
             r#"{"todos":[{"content":"read source","status":"completed"},{"content":"apply fix","status":"in_progress"},{"content":"run tests","status":"pending"}]}"#,
         )];
         let summary = recovery_task_summary(&messages, &manager, "recovery").unwrap();
-        assert!(summary.contains("已完成 1，进行中 1，待办 1"), "{summary}");
-        assert!(summary.contains("进行中：apply fix") && summary.contains("待办：run tests"));
+        assert!(
+            summary.contains("1 completed, 1 in progress, 1 pending"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("in progress: apply fix") && summary.contains("pending: run tests")
+        );
         assert!(
             !summary.contains("read source"),
             "completed task bodies are not repeated"
@@ -1289,7 +1299,10 @@ mod tests {
             .write_todo_sidecar("recovery", &items, 0, None)
             .unwrap();
         let summary = recovery_task_summary(&[], &manager, "recovery").unwrap();
-        assert!(summary.contains("已完成 0，进行中 1，待办 6"), "{summary}");
+        assert!(
+            summary.contains("0 completed, 1 in progress, 6 pending"),
+            "{summary}"
+        );
         assert_eq!(
             summary
                 .lines()
@@ -1297,14 +1310,18 @@ mod tests {
                 .count(),
             4
         );
-        assert!(summary.lines().nth(1).unwrap().starts_with("- 进行中：6"));
-        assert!(summary.contains("另有 3 项"));
+        assert!(summary
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("- in progress: 6"));
+        assert!(summary.contains("3 more unfinished"));
         assert!(!summary.contains('\x1b'));
-        assert!(summary.chars().count() < 450);
+        assert!(summary.chars().count() < 500, "{summary}");
         std::fs::write(manager.todo_sidecar_path("recovery").unwrap(), "broken").unwrap();
         assert!(recovery_task_summary(&[], &manager, "recovery")
             .unwrap()
-            .contains("暂不可用"));
+            .contains("unavailable"));
     }
 
     // ---- the status line: stated, never a demand to check -------------------------------

@@ -557,7 +557,7 @@ impl Producer for Transcript {
                 if let Some(Streaming { id, .. }) = open.thought.take() {
                     out.amend(
                         id,
-                        Arc::new(ModelThought("[推理复读，此次推理已丢弃]".into())),
+                        Arc::new(ModelThought(t(Msg::ReasoningDiscarded).into_owned())),
                     );
                     out.settle(id);
                 }

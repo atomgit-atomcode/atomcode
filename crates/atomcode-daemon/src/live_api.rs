@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use atomcode_capabilities::tools::PermissionDecision;
 use atomcode_coding::runtime::{CodingRuntimeEvent, CompactionCompletion};
 use atomcode_config::config::Config;
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_kernel::message::{ImageContent, Message as KernelMessage, SessionSnapshot};
 use atomcode_telemetry::Telemetry;
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -824,7 +825,13 @@ pub(crate) async fn run_chat_turn_v2(
     // Runtime preprocessing keeps these originals in its display-only sidecar
     // while retaining the existing text-only input for a non-vision model.
     if let Err(error) = handle.set_mode(native_runtime_mode(approval_mode)).await {
-        send_chat_runtime_error(&runtime_event_tx, format!("切换模式失败：{error}"));
+        send_chat_runtime_error(
+            &runtime_event_tx,
+            t(Msg::ChatModeSwitchFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        );
         return;
     }
     // A headless surface waits for MCP before its first submit (`docs/adr/0002`),
@@ -848,7 +855,13 @@ pub(crate) async fn run_chat_turn_v2(
     let mut applied_mode = approval_mode;
     adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
     if let Err(error) = handle.submit(input).await {
-        send_chat_runtime_error(&runtime_event_tx, format!("发送用户消息失败：{error}"));
+        send_chat_runtime_error(
+            &runtime_event_tx,
+            t(Msg::ChatSubmitFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        );
         return;
     }
 
@@ -1625,9 +1638,13 @@ impl NativeLiveWireProjector {
                     backoff_secs,
                     reason,
                 } => LiveWireEvent::ProviderRetry {
-                    message: format!(
-                        "API error {reason}，{backoff_secs} 秒后重试({attempt}/{max_attempts})..."
-                    ),
+                    message: t(Msg::ApiErrorRetrying {
+                        reason: &reason,
+                        seconds: backoff_secs,
+                        attempt,
+                        max: max_attempts,
+                    })
+                    .into_owned(),
                 },
                 Kernel::StreamRecovery {
                     attempt,
@@ -2580,10 +2597,14 @@ pub(crate) async fn preprocess_image_input(
         ),
         PreprocessOutcome::Replaced { text, vl_model } => {
             let char_count = text.chars().count();
+            let caption = t_verbatim(Msg::VisionRecognised {
+                model: &vl_model,
+                text: &text,
+            });
             let merged = if message.trim().is_empty() {
-                format!("[图片内容（由 {vl_model} 识别）]\n{text}")
+                caption.into_owned()
             } else {
-                format!("{message}\n\n[图片内容（由 {vl_model} 识别）]\n{text}")
+                format!("{message}\n\n{caption}")
             };
             (
                 atomcode_coding::UserInput {
@@ -2653,14 +2674,15 @@ pub(crate) async fn preprocess_image_caption(
     Ok(input.text)
 }
 
-/// Fold the `[图片识别失败]` marker into a caption (VL build/stream failure). The
-/// marker string is byte-identical to the CLI `apply_outcome` failure path so
-/// `text_carries_vl_caption` + tuix `split_live_inputs` pair images correctly.
+/// Fold the marker for a picture nobody could read into a caption (VL build or stream
+/// failure). It is the table's, as in the CLI `apply_outcome` failure path, so
+/// `text_carries_vl_caption` recognises both.
 fn fold_vl_failure(message: &str) -> String {
+    let failed = t(Msg::VisionFailed);
     if message.trim().is_empty() {
-        "[图片识别失败]".to_string()
+        failed.into_owned()
     } else {
-        format!("{message}\n\n[图片识别失败]")
+        format!("{message}\n\n{failed}")
     }
 }
 
@@ -2670,7 +2692,7 @@ fn fold_vl_failure(message: &str) -> String {
 /// reach a text-only model. Centralized so the runtime-strip and the webui-echo split
 /// agree on one definition instead of open-coding the marker strings at each site.
 fn text_carries_vl_caption(text: &str) -> bool {
-    text.contains("[图片内容（由") || text.contains("[图片识别失败]")
+    crate::vision_marker_at(text).is_some()
 }
 
 /// Stash a VL-preprocessed submission's ORIGINAL images into the session's display-only

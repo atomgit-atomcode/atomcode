@@ -23,7 +23,7 @@ use super::reasoning::{
 };
 use super::retry::{self, RetryPolicy};
 use super::sign::{RequestSigner, RequestSigningError};
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -835,7 +835,7 @@ impl SwappableClient {
                     && cfg.http.is_none()
                     && cfg.https.is_none()
             }) {
-                tracing::info!("代理路由已更新，正在直连（本地代理恢复后会自动重新使用）");
+                tracing::info!("proxy route changed: connecting directly (the local proxy is used again once it is back)");
             } else {
                 tracing::info!("network proxy route refreshed; connection pool rebuilt");
             }
@@ -1399,7 +1399,12 @@ impl OpenBody<'_> {
                     && (message.to_ascii_lowercase().contains("tool")
                         || message.contains("reasoning_effort"))
                 {
-                    message.push_str("\nGPT-6.3 Astra 调用工具需要 OpenAI Responses，请将连接协议改为 openai-responses。");
+                    message.push('\n');
+                    message.push_str(&atomcode_config::i18n::t(
+                        atomcode_config::i18n::Msg::ProviderNeedsResponses {
+                            model: "GPT-6.3 Astra",
+                        },
+                    ));
                     return;
                 }
                 if *prefer_no_thinking || json.get("reasoning_effort").is_none() {
@@ -1419,11 +1424,10 @@ impl OpenBody<'_> {
                 .unwrap_or(data);
             if rejects_parameter(error, fields) {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                message.push_str(
-                    "\n当前模型不支持推理强度参数，本会话已自动禁用，请重新发送。\
-                     \nThis model does not take a reasoning effort; it is now off for this \
-                     session, please send again.",
-                );
+                message.push('\n');
+                message.push_str(&atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::ProviderEffortUnsupported,
+                ));
             }
         }
     }
@@ -1657,10 +1661,7 @@ async fn open_stream_attempts(
                 }
                 return Err(ProviderError {
                     retryable: true,
-                    message: format!(
-                        "open failed: 等待模型服务响应头超过 {}",
-                        retry::format_wait(open_timeout)
-                    ),
+                    message: retry::headers_late_message(open_timeout),
                     code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
                     ..Default::default()
                 });
@@ -2861,7 +2862,7 @@ impl SseDecoder {
             out.push(StreamEvent::Usage(usage));
         }
         out.push(StreamEvent::Error(retry::ended_unfinished(
-            "finish_reason 或 [DONE]",
+            "finish_reason / [DONE]",
         )));
         out
     }
@@ -3092,15 +3093,15 @@ impl SseDecoder {
                 "stop" | "tool_calls" | "function_call" | "length" => None,
                 "content_filter" => Some((
                     "content_filter",
-                    "模型输出被内容过滤中断，未将不完整响应标记为完成。",
+                    atomcode_config::i18n::Msg::ProviderOutputFiltered,
                 )),
                 _ => Some((
                     "unsupported_finish_reason",
-                    "模型返回了无法确认成功的结束原因，未将不完整响应标记为完成。",
+                    atomcode_config::i18n::Msg::ProviderFinishUnknown,
                 )),
             };
             if let Some((code, message)) = failure {
-                out.extend(self.fail_incomplete(code, message));
+                out.extend(self.fail_incomplete(code, &atomcode_config::i18n::t(message)));
                 return;
             }
         }
@@ -3147,7 +3148,9 @@ impl SseDecoder {
                 if self.tool_call_delta_count >= MAX_TOOL_CALL_DELTAS {
                     out.extend(self.fail_incomplete(
                         "tool_call_delta_limit",
-                        "工具调用片段超过保护上限，已中止响应，未执行不完整的工具调用。",
+                        &atomcode_config::i18n::t(
+                            atomcode_config::i18n::Msg::ProviderToolDeltasTooMany,
+                        ),
                     ));
                     return;
                 }
@@ -3211,7 +3214,7 @@ impl SseDecoder {
                     if total > self.max_tool_arg_bytes {
                         out.extend(self.fail_incomplete(
                             "tool_call_arguments_too_large",
-                            TOOL_ARGS_TOO_LARGE_MESSAGE,
+                            &tool_args_too_large_message(),
                         ));
                         return;
                     }
@@ -7354,7 +7357,7 @@ mod tests {
         // dropped (redundant, and this short form folds into the summary line).
         assert_eq!(
             friendly_http_error(402, "Insufficient Balance"),
-            "账户余额不足（HTTP 402）"
+            "The account balance is not sufficient (HTTP 402)"
         );
         // 403 is NOT necessarily auth: AtomGit also uses it for session-concurrency
         // conflicts. Preserve the structured reason instead of inventing an API-key error.
@@ -7367,11 +7370,11 @@ mod tests {
         );
         assert_eq!(
             friendly_http_error(403, "user has no codingplan"),
-            "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
+            "No CodingPlan is active on this account (HTTP 403). Run /login to sign in again and claim one."
         );
         assert_eq!(
             friendly_http_error(403, "USER HAS NO CODINGPLAN"),
-            "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
+            "No CodingPlan is active on this account (HTTP 403). Run /login to sign in again and claim one."
         );
         // 401 KEEPS its detail (unlike 402): `invalid_api_key` and
         // `invalid_client_signature` both arrive as 401 and need opposite fixes,
@@ -7381,23 +7384,23 @@ mod tests {
                 401,
                 "[invalid_request_error/invalid_api_key] Incorrect API key provided."
             ),
-            "API key 未授权或已失效（HTTP 401）：[invalid_request_error/invalid_api_key] Incorrect API key provided."
+            "The API key is not authorised or no longer valid (HTTP 401): [invalid_request_error/invalid_api_key] Incorrect API key provided."
         );
         assert_eq!(
             friendly_http_error(
                 401,
                 "[authentication_error/invalid_client_signature] bad signature"
             ),
-            "API key 未授权或已失效（HTTP 401）：[authentication_error/invalid_client_signature] bad signature"
+            "The API key is not authorised or no longer valid (HTTP 401): [authentication_error/invalid_client_signature] bad signature"
         );
         // Empty / whitespace-only body: bare headline, no dangling separator.
         assert_eq!(
             friendly_http_error(401, ""),
-            "API key 未授权或已失效（HTTP 401）"
+            "The API key is not authorised or no longer valid (HTTP 401)"
         );
         assert_eq!(
             friendly_http_error(401, "   "),
-            "API key 未授权或已失效（HTTP 401）"
+            "The API key is not authorised or no longer valid (HTTP 401)"
         );
         // 429 is NOT wrapped (kernel rate-limit path owns it — must keep the
         // literal `HTTP 429: ` prefix so `rate_limit_server_message` can strip it).
@@ -8603,7 +8606,11 @@ mod tests {
             .await
             .err()
             .expect("first open should fail on the effort 400");
-        assert!(err.message.contains("已自动禁用"), "{}", err.message);
+        assert!(
+            err.message.contains("now off for this session"),
+            "{}",
+            err.message
+        );
         assert!(err.message.contains("reasoning_effort not supported"));
         assert_eq!(err.code.as_deref(), Some("unsupported_parameter"));
 

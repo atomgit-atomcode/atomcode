@@ -755,6 +755,7 @@ version = "5.3.1"
 dependencies = [
  "async-trait",
  "atomcode-capabilities",
+ "atomcode-i18n",
  "atomcode-kernel",
  "futures",
  "serde",

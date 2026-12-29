@@ -191,6 +191,7 @@ use atomcode_capabilities::session::{
 };
 use atomcode_coding::CodingRuntimeEvent;
 use atomcode_config::config::Config;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_telemetry::detect_repo_origin;
 use atomcode_telemetry::{
     config::{resolve, ProcessEnv},
@@ -1290,8 +1291,11 @@ impl ImageData {
     }
 }
 
-fn strip_vision_marker(raw: &str) -> (String, bool) {
-    let cut = [
+/// Where a picture's caption, or the note that it could not be read, starts in `raw`:
+/// a session keeps the language that wrote it, so both are looked for.
+pub(crate) fn vision_marker_at(raw: &str) -> Option<usize> {
+    [
+        // i18n-exempt: markers kept in sessions, looked for and not shown
         "[图片内容（由",
         "[图片识别失败]",
         "[what is in the picture, read by ",
@@ -1299,8 +1303,11 @@ fn strip_vision_marker(raw: &str) -> (String, bool) {
     ]
     .iter()
     .filter_map(|marker| raw.find(marker))
-    .min();
-    match cut {
+    .min()
+}
+
+fn strip_vision_marker(raw: &str) -> (String, bool) {
+    match vision_marker_at(raw) {
         Some(i) => (raw[..i].trim_end().to_string(), true),
         None => (raw.to_string(), false),
     }
@@ -2080,13 +2087,11 @@ fn effective_bind_host(host: &str, prebound: Option<&tokio::net::TcpListener>) -
 /// Refuse-to-start message for the unauthenticated-remote guard. `bound` is the
 /// address that triggered it (see [`effective_bind_host`]).
 fn remote_no_auth_refuse_message(bound: &str) -> String {
-    format!(
-        "拒绝启动:--no-auth(未鉴权)+ 绑定到非本机地址({bound})会把完整的 agent 控制 / \
-         文件系统 / 配置(含 API key)接口暴露给任何能访问该端口的人(如共享集群里的其他 Pod),\
-         属跨租户 RCE 风险。请任选其一:① 去掉 --no-auth 改用 token 鉴权(推荐);\
-         ② 绑定回 127.0.0.1;③ 若确有网络隔离(K8s NetworkPolicy/私网),\
-         设 {ALLOW_REMOTE_NO_AUTH_ENV}=1 显式放行。"
-    )
+    t(Msg::DaemonRemoteNoAuthRefused {
+        bound,
+        env: ALLOW_REMOTE_NO_AUTH_ENV,
+    })
+    .into_owned()
 }
 
 /// Loud runtime warning when the operator opted in to unauthenticated-remote.
@@ -6658,9 +6663,13 @@ impl ChatRuntimeProjector {
                 backoff_secs,
                 reason,
             } => vec![ChatEvent::ProviderRetry {
-                message: format!(
-                    "API error {reason}，{backoff_secs} 秒后重试({attempt}/{max_attempts})..."
-                ),
+                message: t(Msg::ApiErrorRetrying {
+                    reason: &reason,
+                    seconds: backoff_secs,
+                    attempt,
+                    max: max_attempts,
+                })
+                .into_owned(),
             }],
             Agent::OutputTruncationRecovery {
                 attempt,
@@ -8273,21 +8282,19 @@ fn port_unavailable(error: &std::io::Error, windows: bool) -> bool {
         || (windows && matches!(error.raw_os_error(), Some(10013 | 10048)))
 }
 
-fn bind_failure_hint(error: &anyhow::Error, windows: bool) -> &'static str {
+fn bind_failure_hint(error: &anyhow::Error, windows: bool) -> String {
     if !error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|error| port_unavailable(error, windows))
     {
-        return "";
+        return String::new();
     }
-    if windows {
-        "\n端口可能已被占用或由 Windows 保留（例如 Docker、Hyper-V、WSL2）。\
-         可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，\
-         也可指定 `--port 0` 让系统分配。"
+    let hint = t(if windows {
+        Msg::WebuiPortHintWindows
     } else {
-        "\n可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，\
-         也可指定 `--port 0` 让系统分配。"
-    }
+        Msg::WebuiPortHint
+    });
+    format!("\n{hint}")
 }
 
 /// 从 `start_port` 起尝试绑定 `host`，遇端口不可用则递增，直到成功或试满
@@ -8591,7 +8598,11 @@ pub async fn launch_webui_page(
         if matches!(requested_port, WebuiPort::Fixed(port) if port != 0 && (port != p || host != h))
         {
             return WebuiLaunch {
-                message: format!("WebUI 已在 {h}:{p} 运行。请先执行 `/webui stop`，再启动以使用配置地址 {host}:{port}。"),
+                message: t(Msg::WebuiAlreadyAt {
+                    running: &format!("{h}:{p}"),
+                    wanted: &format!("{host}:{port}"),
+                })
+                .into_owned(),
                 qr_url: None,
                 relay_target: None,
             };
@@ -8617,7 +8628,11 @@ pub async fn launch_webui_page(
                 tracing::error!(target: "atomcode::webui", %host, port, error = %format!("{e:#}"), "webui failed to bind");
                 return WebuiLaunch {
                     message: format!(
-                        "webui 启动失败：{host}:{port} 起的端口绑定失败（{e:#}）{}",
+                        "{}{}",
+                        t(Msg::WebuiBindFailed {
+                            addr: &format!("{host}:{port}"),
+                            error: &format!("{e:#}"),
+                        }),
                         bind_failure_hint(&e, cfg!(windows))
                     ),
                     qr_url: None,
@@ -8711,36 +8726,38 @@ pub async fn launch_webui_page(
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
     let local_url = format!("{endpoint}/?token={token}{page_suffix}");
     let browser_opened = open_browser && open_webui_browser(&local_url).await;
-    let mut msg = if !open_browser {
-        format!("webui 已启动（未自动打开浏览器）：{local_url}")
+    let mut msg = t(if !open_browser {
+        Msg::WebuiStartedNoBrowser { url: &local_url }
     } else if browser_opened {
-        format!("已在浏览器打开 webui：{local_url}")
+        Msg::WebuiOpenedInBrowser { url: &local_url }
     } else {
-        format!("请手动在浏览器打开：{local_url}")
+        Msg::WebuiOpenByHand { url: &local_url }
+    })
+    .into_owned();
+    let mut note = |note: Msg<'_>| {
+        msg.push('\n');
+        msg.push_str(&t(note));
     };
 
     // 复用了一个绑定地址不同的运行实例：提示如何换绑。
     if bound_host.as_str() != host {
-        msg.push_str(&format!(
-            "\n（webui 已在运行，绑定 {bound_host}；如需改绑 {host}，请先 /webui stop 再重试）"
-        ));
+        note(Msg::WebuiBoundElsewhere {
+            bound: &bound_host,
+            wanted: host,
+        });
     }
 
     // 绑定了非回环地址：给出访问 URL + 安全/作用域提示。
     if !is_loopback_authority(&bound_host) {
         if is_wildcard {
             // The LAN address is primary; retain loopback as a local fallback.
-            msg.push_str(&format!(
-                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"
-            ));
-            msg.push_str(
-                "\n⚠️ 主地址为局域网 IP，仅同一网络内的设备可访问；公网访问请用隧道（如 cloudflared / Tailscale）。无 TLS，凡能访问者凭 token 即可进入。",
-            );
+            note(Msg::WebuiLocalFallback {
+                url: &format!("http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"),
+            });
+            note(Msg::WebuiLanWarning);
         } else {
             // 显式指定了具体地址：local_url 已是该地址，这里仅补安全提示。
-            msg.push_str(
-                "\n⚠️ 已绑定非回环地址：凡能访问该地址者凭此 token 即可进入，请仅在可信网络使用（无 TLS）。",
-            );
+            note(Msg::WebuiExposedWarning);
         }
     }
 
@@ -8902,9 +8919,9 @@ pub fn stop_server() -> String {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = guard.take() {
         handle.shutdown.send_replace(true);
-        "已停止 webui server".to_string()
+        t(Msg::WebuiStopped).into_owned()
     } else {
-        "webui server 未在运行".to_string()
+        t(Msg::WebuiNotRunning).into_owned()
     }
 }
 
@@ -8955,9 +8972,13 @@ pub async fn ensure_app_server(
         return Ok((h, p));
     }
 
-    let (listener, actual_port) = bind_scanning(host, port, 100)
-        .await
-        .map_err(|e| format!("绑定 {host}:{port} 失败（{e:#}）"))?;
+    let (listener, actual_port) = bind_scanning(host, port, 100).await.map_err(|e| {
+        t(Msg::DaemonBindFailed {
+            addr: &format!("{host}:{port}"),
+            error: &format!("{e:#}"),
+        })
+        .into_owned()
+    })?;
     let (shutdown, _) = watch::channel(false);
     let opts = ServerOpts {
         host: host.to_string(),
@@ -9218,7 +9239,7 @@ async fn start_webui_relay(
     let starter = starter.ok_or_else(|| {
         error(
             StatusCode::NOT_IMPLEMENTED,
-            "当前宿主不支持从网页开启中继".into(),
+            t(Msg::WebuiRelayNotHere).into_owned(),
         )
     })?;
     let url = starter()
@@ -9970,16 +9991,13 @@ pub struct ServerOpts {
 fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::AddrInUse {
         let marker = crate::daemon_token_file::token_file_path(port);
-        let marker = marker.display();
-        format!(
-            "Fatal: 端口 {addr} 已被占用,daemon 未能启动。\n\
-             很可能是 JetBrains/VSCode 插件的 daemon 已占用该端口(常驻 13456)。\n\
-             处理:改用其它端口 `--port <PORT>`(并让客户端 / 飞书 daemonBaseUrl 指向同一端口),\n\
-             或退出占用 {port} 的程序后重试。\n\
-             提示:若用 `&` 后台启动,这行报错会被吞掉——请确认 `{marker}` \
-             是否真的生成,以判断 daemon 是否启动成功。\n\
-             (底层错误:{err})"
-        )
+        t(Msg::DaemonPortTaken {
+            addr,
+            port,
+            marker: &marker.display().to_string(),
+            error: &err.to_string(),
+        })
+        .into_owned()
     } else {
         format!("Fatal: failed to bind to {addr}: {err}")
     }
@@ -15765,17 +15783,28 @@ done
     fn message_info_user_text_with_vl_marker_renders_missing_image_placeholder() {
         use atomcode_kernel::message::Message;
 
-        let msg = Message::user(
-            "识别图片内容\n\n[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]\n这是一张图片",
-        );
+        use atomcode_i18n::product::{t_with, Locale};
 
-        let info = MessageInfo::from_kernel(&msg);
-
-        assert_eq!(info.content, "识别图片内容");
-        assert!(matches!(
-            info.images.as_deref(),
-            Some([ImageData { missing: true, .. }])
-        ));
+        for locale in [Locale::En, Locale::ZhCn] {
+            for marker in [
+                t_with(
+                    locale,
+                    Msg::VisionRecognised {
+                        model: "Qwen3-VL",
+                        text: "a cat",
+                    },
+                ),
+                t_with(locale, Msg::VisionFailed),
+            ] {
+                let msg = Message::user(format!("识别图片内容\n\n{marker}"));
+                let info = MessageInfo::from_kernel(&msg);
+                assert_eq!(info.content, "识别图片内容", "{marker}");
+                assert!(matches!(
+                    info.images.as_deref(),
+                    Some([ImageData { missing: true, .. }])
+                ));
+            }
+        }
     }
 
     #[test]
@@ -16489,7 +16518,10 @@ done
         // the fix (`--port`), and how to tell whether the daemon actually started.
         let busy = std::io::Error::new(std::io::ErrorKind::AddrInUse, "address already in use");
         let m = daemon_bind_failure_message("127.0.0.1:13456", 13456, &busy);
-        assert!(m.contains("被占用"), "must say the port is occupied: {m}");
+        assert!(
+            m.contains("already in use, so"),
+            "must say the port is occupied: {m}"
+        );
         assert!(m.contains("--port"), "must suggest --port: {m}");
         assert!(m.contains("13456"), "must name the conflicting port: {m}");
         assert!(
@@ -16555,7 +16587,7 @@ done
             .await
             .unwrap_err();
             assert_eq!(attempts, expected);
-            assert!(bind_failure_hint(&error, true).contains("Windows 保留"));
+            assert!(bind_failure_hint(&error, true).contains("reserved by Windows"));
             assert!(format!("{error:#}").contains("10013"));
         }
     }
@@ -16643,7 +16675,7 @@ done
         for code in [10013, 10048] {
             let error = anyhow::Error::from(std::io::Error::from_raw_os_error(code));
             let hint = bind_failure_hint(&error, true);
-            assert!(hint.contains("Windows 保留"));
+            assert!(hint.contains("reserved by Windows"));
             assert!(hint.contains("`/webui --port 20000`"));
             assert!(hint.contains("`atomcode webui --port 20000`"));
         }

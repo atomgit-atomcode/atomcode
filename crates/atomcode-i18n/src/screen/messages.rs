@@ -401,8 +401,6 @@ pub enum Msg<'a> {
     /// `/todo`: the plan, printed — finished items too, since that is when the
     /// panel has left and the list can be seen no other way.
     TodoListed,
-    /// `/todo` with no plan in this conversation (or one that was cancelled).
-    TodoNoPlan,
     /// `/todo` with a word it does not know.
     TodoUsage {
         other: &'a str,
@@ -2911,4 +2909,7 @@ pub enum Msg<'a> {
         source: &'a str,
         count: usize,
     },
+
+    // ── reasoning thrown away ──
+    ReasoningDiscarded,
 }

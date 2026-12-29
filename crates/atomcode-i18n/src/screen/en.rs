@@ -294,7 +294,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the todo fold ──
         Msg::TodoListed => "the plan:".into(),
-        Msg::TodoNoPlan => "no plan in this conversation yet".into(),
         Msg::TodoUsage { other } =>
             format!("`/todo {other}`? it takes nothing (print the plan), `add <task>`, `clear`, `show`, `hide`, or `toggle`").into(),
         Msg::TodoCounts {
@@ -1968,6 +1967,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MigrationSummaryLine { source, count } => {
             format!("{source}: {count} assets").into()
         }
+
+        // ── reasoning thrown away ──
+        Msg::ReasoningDiscarded => "[the reasoning was repeating itself and was discarded]".into(),
 }
 }
 

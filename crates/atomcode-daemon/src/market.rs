@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use atomcode_i18n::product::{t, Msg};
 use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -48,16 +49,16 @@ impl Base {
         }
     }
 
-    fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), Msg<'static>> {
         if let Self::Http(base) = self {
-            let url = reqwest::Url::parse(base).map_err(|_| "市场源地址无效")?;
+            let url = reqwest::Url::parse(base).map_err(|_| Msg::PackageSourceInvalid)?;
             if url
                 .path()
                 .trim_end_matches('/')
                 .to_ascii_lowercase()
                 .ends_with(".git")
             {
-                return Err("这是 Git 克隆地址。请填写能直接读取 market.json 的目录地址。");
+                return Err(Msg::PackageSourceIsGit);
             }
         }
         Ok(())
@@ -113,10 +114,7 @@ impl Settings {
         if !location.starts_with("http://") || self.allow_http {
             return Ok(());
         }
-        Err(format!(
-            "市场源必须是 https：{location}（摘要与包体同路传输；自建源要明文，\
-             在 config.toml 的 [market] 里写 allow_http = true）"
-        ))
+        Err(t(Msg::PackageSourceNotHttps { location }).into_owned())
     }
 }
 
@@ -519,7 +517,10 @@ async fn load_document(
     settings: &Settings,
     refresh: bool,
 ) -> Result<(MarketDoc, String, bool), String> {
-    settings.base.validate()?;
+    settings
+        .base
+        .validate()
+        .map_err(|why| t(why).into_owned())?;
     let base_repr = settings.base.describe();
     let mut slot = cache_slot().lock().await;
 
@@ -534,8 +535,12 @@ async fn load_document(
         Some(found) => Ok(found),
         None => match fetch_document(settings).await {
             Ok(raw) => {
-                let doc: MarketDoc = serde_json::from_str(&raw)
-                    .map_err(|error| format!("market.json 解析失败：{error}"))?;
+                let doc: MarketDoc = serde_json::from_str(&raw).map_err(|error| {
+                    t(Msg::PackageIndexUnreadable {
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
+                })?;
                 write_cache(&base_repr, &raw);
                 *slot = Some(Cached {
                     raw: raw.clone(),
@@ -566,11 +571,10 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
             "success": false,
             "default_base": default_base(),
             "error": "market not configured",
-            "hint": format!(
-                "在 {} 的 [market] base 里填插件仓库地址，或设置环境变量 {}",
-                atomcode_config::config::Config::default_path().display(),
-                BASE_ENV
-            ),
+            "hint": t(Msg::PackageSourceUnset {
+                config: &atomcode_config::config::Config::default_path().display().to_string(),
+                env: BASE_ENV,
+            }),
         }))
         .into_response();
     };
@@ -866,7 +870,9 @@ fn seed_base_at(path: &std::path::Path, base: &str) -> Option<String> {
 }
 
 fn save_base_at(path: &Path, base: &str, only_if_absent: bool) -> Result<bool, String> {
-    Base::parse(base).validate()?;
+    Base::parse(base)
+        .validate()
+        .map_err(|why| t(why).into_owned())?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -889,7 +895,7 @@ fn save_base_at(path: &Path, base: &str, only_if_absent: bool) -> Result<bool, S
         .and_then(|value| value.as_str())
         != Some(base)
     {
-        return Err("无法安全更新 config.toml 中的 [market] base，请检查配置文件。".into());
+        return Err(t(Msg::PackageSourceNotSaved).into_owned());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;

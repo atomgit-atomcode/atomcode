@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::discipline::background_exit_code as goal_background_exit_code;
 
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ToolChoice};
 use atomcode_kernel::stream::{StreamEvent, TokenUsage};
@@ -260,7 +261,7 @@ impl GoalState {
         self.set_active(true);
         self.phase = GoalPhase::Pursuing;
         self.terminal = None;
-        self.last_reason = Some("仅重新评估已完成的工作".into());
+        self.last_reason = Some(t(Msg::GoalRecheckOnly).into_owned());
     }
 
     pub fn restore_paused(id: u64, progress: &GoalProgress) -> Self {
@@ -282,11 +283,11 @@ impl GoalState {
         state.tokens_used = progress.report.tokens;
         state.round = progress.round;
         state.evaluation_ready = progress.evaluation_ready;
-        state.pause("目标已恢复并暂停；先核对工作进度，再发送消息继续；已完成主工作可用 /goal recheck 仅重评估。");
+        state.pause(t(Msg::GoalRestoredPaused));
         if progress.report.time_limit_secs > 0 && remaining == 0 {
-            state.pause_at_cap("恢复的目标已达到原时间上限；明确续接后才会获得新预算。");
+            state.pause_at_cap(t(Msg::GoalRestoredTimeSpent));
         } else if state.max_rounds.is_some_and(|max| state.round >= max) {
-            state.pause_at_cap("恢复的目标已达到原轮数上限；明确续接后才会获得新预算。");
+            state.pause_at_cap(t(Msg::GoalRestoredRoundsSpent));
         }
         state
     }
@@ -636,32 +637,27 @@ impl GoalState {
 pub fn goal_cap_stop_note(why: &str, max_rounds: Option<u32>) -> String {
     // No leading subject word: this composes under a "Goal stopped: " progress
     // prefix and also reads standalone when the call site adds its own "goal ".
-    match why {
-        "round limit" => match max_rounds {
-            Some(max) => format!("已达轮数预算（{max} 轮）· 继续对话即推进"),
-            None => "已达轮数预算 · 继续对话即推进".to_string(),
-        },
-        "time limit" => "已达时间上限 · 继续对话即推进".to_string(),
-        other => format!("已停止（{other}）· 继续对话即推进"),
-    }
+    t(match (why, max_rounds) {
+        ("round limit", Some(max)) => Msg::GoalRoundsSpentOf { max },
+        ("round limit", None) => Msg::GoalRoundsSpent,
+        ("time limit", _) => Msg::GoalTimeSpent,
+        (why, _) => Msg::GoalStoppedFor { why },
+    })
+    .into_owned()
 }
 
 /// What a loop says about a round the provider failed: when it tries again (seconds,
 /// failures in a row, how many it takes), or that it has stopped.
 fn loop_failure_note(again: Option<(u32, u32, u32)>) -> String {
-    let zh = atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn;
-    match (again, zh) {
-        (Some((secs, failed, limit)), true) => {
-            format!("这一轮因模型服务出错没有跑完，{secs} 秒后再试（{failed}/{limit}）")
-        }
-        (Some((secs, failed, limit)), false) => {
-            format!("the model service failed this round; trying again in {secs}s ({failed}/{limit})")
-        }
-        (None, true) => "循环已停止：模型服务出错，这一轮没有跑完。处理后用 /loop 重新开始。".into(),
-        (None, false) => {
-            "The loop stopped: the model service failed this round. Start it again with /loop once that is put right.".into()
-        }
-    }
+    t(match again {
+        Some((secs, failed, limit)) => Msg::LoopRoundRetry {
+            secs,
+            failed,
+            limit,
+        },
+        None => Msg::LoopStoppedByProvider,
+    })
+    .into_owned()
 }
 
 #[derive(Debug)]
@@ -2068,11 +2064,11 @@ mod tests {
         assert!(note.contains("300"), "should name the round budget: {note}");
         assert!(!note.contains("not met"), "must not claim failure: {note}");
         assert!(
-            !note.to_lowercase().contains("未达"),
+            !note.to_lowercase().contains("unfinished"),
             "must not claim failure: {note}"
         );
         assert!(
-            note.contains("继续对话"),
+            note.contains("send a message to go on"),
             "should tell the user how to continue: {note}"
         );
     }
@@ -2081,9 +2077,9 @@ mod tests {
     fn cap_stop_note_handles_time_cap_and_unbounded_rounds() {
         // The optional time cap (env-enabled) and a round cap with no configured
         // max still produce a continue-able, non-failure note.
-        assert!(goal_cap_stop_note("time limit", None).contains("继续对话"));
+        assert!(goal_cap_stop_note("time limit", None).contains("go on"));
         assert!(!goal_cap_stop_note("time limit", None).contains("not met"));
-        assert!(goal_cap_stop_note("round limit", None).contains("继续对话"));
+        assert!(goal_cap_stop_note("round limit", None).contains("go on"));
     }
 
     #[test]

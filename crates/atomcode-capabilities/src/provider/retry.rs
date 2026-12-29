@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::provider::RateLimitRetryOwner;
 use atomcode_kernel::stream::StreamEvent;
 
@@ -174,7 +175,7 @@ pub(crate) fn ended_unfinished(missing: &str) -> atomcode_kernel::stream::Provid
         "provider stream diagnostic"
     );
     atomcode_kernel::stream::ProviderError {
-        message: format!("模型响应流在完成前结束（缺少 {missing}），已保留收到的内容。"),
+        message: t(Msg::ProviderStreamEndedEarly { missing }).into_owned(),
         code: Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE.into()),
         retryable: false,
         ..Default::default()
@@ -383,31 +384,24 @@ pub(crate) fn stream_read_error_message(
     if chain_has_transient_io(err) || chain_has_incomplete_message(err) {
         // Each recovery mode owns its full lead sentence — the PartialResponse
         // case is NOT a bare connection drop (we kept output), so it must not be
-        // wrapped in the "网络连接中断" framing that fits RetryExhausted.
-        let lead = match recovery {
+        // wrapped in the "Connection lost" framing that fits RetryExhausted.
+        let lead = t(match recovery {
             // The caller owns the retries and has made none yet.
-            StreamReadRecovery::RetryExhausted { attempts: 0 } => {
-                "网络连接中断:远端关闭或重置了连接。".to_string()
-            }
+            StreamReadRecovery::RetryExhausted { attempts: 0 } => Msg::ProviderConnectionDropped,
             StreamReadRecovery::RetryExhausted { attempts } => {
-                format!("网络连接中断:远端关闭或重置了连接,自动重连 {attempts} 次后仍失败,可重试。")
+                Msg::ProviderConnectionDroppedAfter { attempts }
             }
-            StreamReadRecovery::PartialResponse => {
-                "响应中断:为避免重复输出或工具执行,未自动重放;已保留可安全保存的部分回复。无需重开会话——直接回复(例如「继续」)即可,模型会带着已保留的部分接着往下。"
-                    .to_string()
-            }
-        };
+            StreamReadRecovery::PartialResponse => Msg::ProviderReplyInterrupted,
+        });
         let detail = err_chain(err);
-        format!(
-            "{lead}{}{}详情: {}",
-            if detail.contains("without sending TLS close_notify") {
-                "TLS 连接未正常关闭;请检查网络、代理或服务端连接。"
-            } else {
-                ""
-            },
-            connection_reset_hint(err),
-            detail
-        )
+        let tls = if detail.contains("without sending TLS close_notify") {
+            t(Msg::ProviderTlsNotClosed)
+        } else {
+            "".into()
+        };
+        let reset = connection_reset_hint(err);
+        let detail = t(Msg::ProviderErrorDetail { detail: &detail });
+        format!("{lead}{tls}{reset}{detail}")
     } else {
         format!("stream read error: {}", err_chain(err))
     }
@@ -418,15 +412,17 @@ pub(crate) fn stream_read_error_message(
 /// server fault, so point the user at the actionable cause. Empty for other
 /// transport drops (macOS `os error 54` / Linux `104`), where a proxy hint would
 /// misdirect. Matches on the numeric code so it is locale-independent.
-fn connection_reset_hint(err: &(dyn std::error::Error + 'static)) -> &'static str {
+fn connection_reset_hint(
+    err: &(dyn std::error::Error + 'static),
+) -> std::borrow::Cow<'static, str> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if e.to_string().contains("os error 10054") {
-            return "此错误常见于公司网络或代理环境,请检查代理/VPN/防火墙设置后重试。";
+            return t(Msg::ProviderConnectionReset);
         }
         cur = e.source();
     }
-    ""
+    "".into()
 }
 
 /// Strip any `user:pass@` userinfo from a proxy URL so credentials never land
@@ -493,12 +489,10 @@ pub(crate) fn proxy_unreachable_hint(chain: &str, proxy: Option<&str>) -> String
     // shared tail names the exact `/proxy` menu option (`no_proxy`) to pick —
     // the bare term "直连" is jargon users won't map to an action.
     let who = match proxy {
-        Some(p) if !p.is_empty() => format!("代理 {p}"),
-        _ => "配置的代理".to_string(),
+        Some(address) if !address.is_empty() => t(Msg::ProviderProxyAt { address }),
+        _ => t(Msg::ProviderProxyConfigured),
     };
-    format!(
-        "无法连接到{who}(代理可能未运行或地址不可达)。若你不需要代理,请运行 /proxy 并选择 no_proxy(不使用代理)后重试。"
-    )
+    t(Msg::ProviderProxyUnreachable { proxy: &who }).into_owned()
 }
 
 /// Names the model proxy when a request that went through it could not connect.
@@ -524,8 +518,16 @@ fn model_proxy_hint(
         Some(atomcode_config::proxy::masked_address(&address))
     });
     Some(shown.map_or_else(String::new, |address| {
-        format!("无法通过模型代理 {address} 连接模型服务。请在 /config 中检查「模型代理地址」。")
+        t(Msg::ProviderModelProxyUnreachable { address: &address }).into_owned()
     }))
+}
+
+/// The message for a request whose response headers did not come in time.
+pub(crate) fn headers_late_message(waited: Duration) -> String {
+    let late = t(Msg::ProviderHeadersLate {
+        waited: &format_wait(waited),
+    });
+    format!("open failed: {late}")
 }
 
 /// The user-facing `open failed: …` message for a connection-open failure,
@@ -541,7 +543,10 @@ pub(crate) fn open_failed_message(e: &reqwest::Error) -> String {
     if hint.is_empty() {
         format!("open failed: {chain}")
     } else {
-        format!("open failed: {hint}详情: {chain}")
+        format!(
+            "open failed: {hint}{}",
+            t(Msg::ProviderErrorDetail { detail: &chain })
+        )
     }
 }
 
@@ -941,18 +946,18 @@ mod tests {
         assert!(!chain_has_tls_corruption(&error));
         assert!(stream_read_error_code(&error).is_some());
         let partial = stream_read_error_message(&error, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("TLS 连接未正常关闭"));
-        assert!(partial.contains("未自动重放"));
-        assert!(partial.contains("继续"));
+        assert!(partial.contains("TLS connection was not closed properly"));
+        assert!(partial.contains("it was not replayed"));
+        assert!(partial.contains("continue"));
         let exhausted =
             stream_read_error_message(&error, StreamReadRecovery::RetryExhausted { attempts: 2 });
-        assert!(exhausted.contains("自动重连 2 次后仍失败"));
-        assert!(exhausted.contains("TLS 连接未正常关闭"));
+        assert!(exhausted.contains("2 automatic reconnects failed"));
+        assert!(exhausted.contains("TLS connection was not closed properly"));
         // A generic timeout must not be diagnosed as a TLS shutdown error.
         let timeout = Wrap(std::io::Error::from(std::io::ErrorKind::TimedOut));
         assert!(
             !stream_read_error_message(&timeout, StreamReadRecovery::PartialResponse)
-                .contains("TLS 连接未正常关闭")
+                .contains("TLS connection was not closed properly")
         );
     }
 
@@ -973,7 +978,7 @@ mod tests {
         );
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("网络连接中断"),
+            msg.contains("Connection lost"),
             "leads with a plain-language notice: {msg}"
         );
         assert!(
@@ -1116,35 +1121,35 @@ mod tests {
         ));
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("网络连接中断"),
+            msg.contains("Connection lost"),
             "leads with a plain-language notice: {msg}"
         );
         assert!(
             msg.contains("os error 10054"),
             "still appends the raw cause for diagnosis: {msg}"
         );
-        assert!(msg.contains("自动重连 2 次后仍失败"));
+        assert!(msg.contains("2 automatic reconnects failed"));
         // os error 10054 (Windows WSAECONNRESET) appends the corporate-network hint.
         assert!(
-            msg.contains("公司网络或代理环境"),
+            msg.contains("company networks and behind proxies"),
             "10054 leads the user to the proxy/VPN cause: {msg}"
         );
 
         let partial = stream_read_error_message(&e, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("为避免重复输出或工具执行"));
-        assert!(partial.contains("已保留可安全保存的部分回复"));
+        assert!(partial.contains("no output or tool call happens twice"));
+        assert!(partial.contains("kept safely was kept"));
         // Recovery is now ACTIONABLE (the report's gap: "可继续" told users nothing,
         // so they reopened the session). It must point at replying to continue, and
         // that no session reopen is needed.
         assert!(
-            partial.contains("直接回复") && partial.contains("无需重开会话"),
+            partial.contains("reply") && partial.contains("No new session is needed"),
             "PartialResponse must give an actionable recovery entry: {partial}"
         );
-        assert!(!partial.contains("自动重连仍失败"));
-        // The PartialResponse lead is self-contained — no "网络连接中断" double-中断.
-        assert!(!partial.contains("网络连接中断"));
+        assert!(!partial.contains("automatic reconnects failed"));
+        // The PartialResponse lead is self-contained — no second "Connection lost".
+        assert!(!partial.contains("Connection lost"));
         // The 10054 hint is cause-scoped, so it rides both recovery modes.
-        assert!(partial.contains("公司网络或代理环境"));
+        assert!(partial.contains("company networks and behind proxies"));
     }
 
     #[test]
@@ -1158,11 +1163,11 @@ mod tests {
         ));
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 1 });
         assert!(
-            msg.contains("网络连接中断"),
+            msg.contains("Connection lost"),
             "still a plain-language notice: {msg}"
         );
         assert!(
-            !msg.contains("公司网络或代理环境"),
+            !msg.contains("company networks and behind proxies"),
             "generic reset must not claim a proxy cause: {msg}"
         );
     }
@@ -1180,7 +1185,7 @@ mod tests {
             "verbatim form for logical errors: {msg}"
         );
         assert!(
-            !msg.contains("网络连接中断"),
+            !msg.contains("Connection lost"),
             "must not mislabel a logical error: {msg}"
         );
     }
@@ -1408,7 +1413,7 @@ mod tests {
         let msg = open_failed_message(&e);
         assert!(msg.starts_with("open failed: "), "{msg}");
         assert!(
-            !msg.contains("无法连接到"),
+            !msg.contains("Could not connect to"),
             "no proxy hint on a direct failure: {msg}"
         );
     }
@@ -1466,10 +1471,10 @@ pub(crate) async fn bounded_open<T>(
             );
             Err(atomcode_kernel::stream::ProviderError {
                 retryable: false,
-                message: format!(
-                    "等待模型服务响应头超时：连接与重试累计等待已达到 {}，请稍后重试",
-                    format_wait(budget)
-                ),
+                message: t(Msg::ProviderHeadersBudgetSpent {
+                    waited: &format_wait(budget),
+                })
+                .into_owned(),
                 code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.into()),
                 ..Default::default()
             })

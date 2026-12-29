@@ -385,10 +385,7 @@ async fn open_stream(
         let Ok(sent) = tokio::time::timeout(first_token, req.send()).await else {
             return Err(ProviderError {
                 retryable: true,
-                message: format!(
-                    "open failed: 等待模型服务响应头超过 {}",
-                    retry::format_wait(first_token)
-                ),
+                message: retry::headers_late_message(first_token),
                 code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
                 ..Default::default()
             });

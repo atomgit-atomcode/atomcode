@@ -12,57 +12,63 @@ fn src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
-/// `(variant, rendered literal)` for every arm of one language file.
-fn arms(path: &Path) -> Vec<(String, String)> {
+/// `(variant, source of the arm)` for every arm of one language file, however
+/// many lines rustfmt gave it.
+fn arm_sources(path: &Path) -> Vec<(String, String)> {
     let text = std::fs::read_to_string(path).expect("the table is there");
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text
+        .lines()
+        .take_while(|line| !line.starts_with("#[cfg(test)]"))
+    {
         let line = line.trim();
-        let Some(rest) = line.strip_prefix("Msg::") else {
+        if let Some(rest) = line.strip_prefix("Msg::") {
+            let name = rest.split(|c: char| !c.is_alphanumeric()).next();
+            out.push((name.unwrap_or_default().to_string(), String::new()));
+        }
+        // A comment may name the other language's words.
+        if line.starts_with("//") {
             continue;
-        };
-        let variant = rest
-            .split("=>")
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('{')
-            .trim()
-            .to_string();
-        // The first literal on the arm is the sentence; a `format!` puts it first.
-        if let Some(said) = first_literal(line) {
-            out.push((variant, said));
+        }
+        if let Some((_, source)) = out.last_mut() {
+            source.push_str(line);
+            source.push('\n');
         }
     }
     assert!(
-        out.len() > 100,
+        out.len() > 1000,
         "{path:?} looks unparsed: only {} arms",
         out.len()
     );
     out
 }
 
-fn first_literal(line: &str) -> Option<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '"' {
-            let mut out = String::new();
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                if i < chars.len() {
-                    out.push(chars[i]);
-                }
-                i += 1;
-            }
-            return Some(out);
+/// `(variant, sentence)`: an arm's first literal; a `format!` puts it first.
+fn arms(path: &Path) -> Vec<(String, String)> {
+    arm_sources(path)
+        .into_iter()
+        .filter_map(|(variant, source)| Some((variant, literals(&source).into_iter().next()?)))
+        .collect()
+}
+
+fn literals(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
         }
-        i += 1;
+        let mut said = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => said.extend(chars.next()),
+                c => said.push(c),
+            }
+        }
+        out.push(said);
     }
-    None
+    out
 }
 
 fn has_cjk(s: &str) -> bool {
@@ -82,10 +88,13 @@ fn no_english_arm_is_left_in_chinese() {
         // The other front end's language picker, which spells each option in
         // its own language and glosses it: `简体中文 (Simplified Chinese)`.
         "OnboardingLanguageOptionZhCn",
+        // Asked before a language is chosen, so it is written in both.
+        "OnboardingLanguageTitleBilingual",
     ];
     let mut left = Vec::new();
     for table in ["product", "screen"] {
-        for (variant, said) in arms(&src().join(table).join("en.rs")) {
+        for (variant, source) in arm_sources(&src().join(table).join("en.rs")) {
+            let said = literals(&source).join(" ");
             if has_cjk(&said) && !NAMED_IN_THEIR_OWN_LANGUAGE.contains(&variant.as_str()) {
                 left.push(format!("{table}/en.rs  Msg::{variant} => {said:?}"));
             }

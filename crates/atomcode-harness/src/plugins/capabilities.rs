@@ -771,7 +771,7 @@ impl crate::commands::CatalogCommand for RunSkill {
         super::skill_permissions::rules(&self.skill)?;
         let text = self.skill.expand(args.trim(), agent.session_id());
         if text.trim().is_empty() {
-            return Err(format!("`{}` 展开之后是空的", self.name));
+            return Err(t(Msg::CmdSkillEmpty { name: &self.name }).into_owned());
         }
         let name = self.name.clone();
         Ok(Some(crate::commands::PreparedCommandInput {
@@ -786,14 +786,20 @@ impl crate::commands::CatalogCommand for RunSkill {
                     },
                 },
             ),
-            output: if self.command {
-                format!("按 `{name}` 开始")
-            } else {
-                with_skill_notice(
-                    format!("按 `{name}` 开始"),
-                    &agent.session().events(),
-                    std::slice::from_ref(&self.skill.name),
-                )
+            output: {
+                let started = t(Msg::CmdSkillStarted {
+                    names: &format!("`{name}`"),
+                })
+                .into_owned();
+                if self.command {
+                    started
+                } else {
+                    with_skill_notice(
+                        started,
+                        &agent.session().events(),
+                        std::slice::from_ref(&self.skill.name),
+                    )
+                }
             },
         }))
     }
@@ -1106,10 +1112,12 @@ impl ListSkills {
         })
         .map_err(&append_suggestion)?;
         let Some(first) = args.split_whitespace().next() else {
-            return Err("没说要用哪个 skill".into());
+            return Err(t(Msg::CmdSkillNameMissing).into_owned());
         };
         if names.is_empty() {
-            return Err(append_suggestion(format!("没有叫 `{first}` 的 skill")));
+            return Err(append_suggestion(
+                t(Msg::CmdSkillNotFound { name: first }).into_owned(),
+            ));
         }
         // Each gets the same task: they are several ways of looking at one
         // thing, not a pipeline.
@@ -1127,7 +1135,10 @@ impl ListSkills {
             .filter(|(_, text)| !text.trim().is_empty())
             .collect();
         if blocks.is_empty() {
-            return Err("展开之后是空的".into());
+            return Err(t(Msg::CmdSkillEmpty {
+                name: &names.join(" "),
+            })
+            .into_owned());
         }
         let spelling_notice = boundary.as_ref().and_then(|boundary| {
             let suggested = atomcode_capabilities::skills::spelling::task_candidates(
@@ -1166,14 +1177,14 @@ impl ListSkills {
             ),
             output: {
                 let output = with_skill_notice(
-                    format!(
-                        "按 {} 开始",
-                        names
+                    t(Msg::CmdSkillStarted {
+                        names: &names
                             .iter()
                             .map(|name| bare_name(name))
                             .collect::<Vec<_>>()
-                            .join(" · ")
-                    ),
+                            .join(" · "),
+                    })
+                    .into_owned(),
                     &agent.session().events(),
                     &names,
                 );

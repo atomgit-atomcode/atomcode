@@ -246,7 +246,9 @@ pub fn patch_legacy_provider(
     api_key: KeyWrite<'_>,
 ) -> Result<()> {
     let Some(table) = existing_sub_table(document, "providers", id) else {
-        anyhow::bail!("配置里没有 [providers.{id}]");
+        anyhow::bail!(crate::i18n::t(crate::i18n::Msg::ConfigNoLegacyProvider {
+            id
+        }));
     };
     if let Some(wire) = provider_type {
         set_key(table, "type", value(wire));
@@ -275,7 +277,9 @@ pub fn patch_legacy_model(
     patch: &ModelPatch<'_>,
 ) -> Result<()> {
     let Some(table) = existing_sub_table(document, "providers", id) else {
-        anyhow::bail!("配置里没有 [providers.{id}]");
+        anyhow::bail!(crate::i18n::t(crate::i18n::Msg::ConfigNoLegacyProvider {
+            id
+        }));
     };
     set_key(table, "model", value(patch.model));
     // A flat entry has no display name of its own: its key is its name.

@@ -14,6 +14,10 @@ cd "$(dirname "$0")/.."
 
 # 可被阴性对照重定向到密封 fixture——一条只能对真实仓库跑的闸门，无法被证明它会判红。
 SRC=${TUI_I18N_SRC:-"crates/atomcode-tui/src crates/atomcode-cli/src"}
+# 屏幕上的话不只来自屏幕：引擎侧的通知、错误与命令回执原样显示给人。这些 crate 里另有
+# 不该翻译的中文（给模型的提示词、关键词表、`English / 中文` 双语句子），所以单独计数，
+# 只用棘轮挡新增。
+ENGINE=${TUI_I18N_ENGINE_SRC:-"crates/atomcode-harness/src crates/atomcode-coding/src crates/atomcode-capabilities/src crates/atomcode-config/src crates/atomcode-daemon/src crates/atomcode-runtime-host/src crates/atomcode-auth/src crates/atomcode-codingplan/src crates/atomcode-review/src crates/atomcode-schedule/src crates/atomcode-updater/src"}
 BASE=${TUI_I18N_BASELINE:-gates/tui-i18n.baseline}
 fail=0
 
@@ -29,7 +33,8 @@ fail=0
 # 用来分类的协议文本。展示文案不在此列——它在词表里，这一条就是为什么。
 EXEMPT_FILES='conformance\.rs|launch\.rs'
 
-report=$(python3 - "$SRC" "$EXEMPT_FILES" <<'PY'
+scan() {                         # scan <源码目录…> → 首行计数，其后是位置
+python3 - "$1" "$EXEMPT_FILES" <<'PY'
 import re, sys, pathlib
 
 roots = sys.argv[1].split()
@@ -97,7 +102,8 @@ print(len(hits))
 for h in hits[:40]:
     print("    " + h)
 PY
-)
+}
+report=$(scan "$SRC")
 count=$(printf '%s\n' "$report" | head -1)
 where=$(printf '%s\n' "$report" | tail -n +2)
 
@@ -132,6 +138,12 @@ ratchet() {                      # ratchet <name> <count> <what>
 
 echo "→ 屏幕与它的启动器不得写死中文字面量（应走 i18n::t(Msg::…)）"
 ratchet hardcoded_cjk "$count" "写死的中文,/language 改不动它" || fail=1
+
+echo "→ 引擎侧的写死中文只许减少（给人看的走词表，给模型的才写死）"
+report=$(scan "$ENGINE")
+count=$(printf '%s\n' "$report" | head -1)
+where=$(printf '%s\n' "$report" | tail -n +2)
+ratchet hardcoded_cjk_engine "$count" "引擎侧写死的中文；给人看的请走 atomcode-i18n 词表" || fail=1
 
 # 第二条：同一句话不许写两遍。
 #

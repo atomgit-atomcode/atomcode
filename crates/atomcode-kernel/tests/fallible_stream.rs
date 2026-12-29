@@ -298,7 +298,7 @@ async fn repeated_truncation_is_bounded() {
     assert!(
         warning
             .as_deref()
-            .is_some_and(|w| w.contains("上限") && w.contains("继续")),
+            .is_some_and(|w| w.contains("output limit") && w.contains("continue")),
         "an exhausted, turn-ending truncation must surface the warning; got {warning:?}"
     );
 }
@@ -650,7 +650,7 @@ async fn non_retryable_open_failure_fails_fast() {
     }
 
     assert!(
-        !warnings.iter().any(|w| w.contains("秒后重试")),
+        !warnings.iter().any(|w| w.contains("retrying in")),
         "a non-retryable error must emit NO retry notice; got {warnings:?}"
     );
     assert_eq!(
@@ -722,7 +722,7 @@ async fn empty_response_is_retried_then_succeeds() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("空响应") && w.contains("重试")),
+            .any(|w| w.contains("empty response") && w.contains("retrying in")),
         "an empty response must emit a VISIBLE retry notice; got {warnings:?}"
     );
     assert!(
@@ -759,7 +759,7 @@ async fn empty_response_exhaustion_fails_visibly() {
     let mut stop: Option<String> = None;
     while let Some(ev) = events.recv().await {
         match ev {
-            AgentEvent::Warning(w) if w.contains("空响应") => retry_notices += 1,
+            AgentEvent::Warning(w) if w.contains("empty response") => retry_notices += 1,
             AgentEvent::Error { message, .. } => error_msg = Some(message),
             AgentEvent::TurnComplete { reason, .. } => {
                 stop = Some(format!("{reason:?}"));
@@ -779,7 +779,9 @@ async fn empty_response_exhaustion_fails_visibly() {
         "1 initial empty open + 5 retries = 6 chat_stream calls; got {calls}"
     );
     assert!(
-        error_msg.as_deref().is_some_and(|m| m.contains("空响应")),
+        error_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("empty response")),
         "exhaustion must surface a clear empty-response Error; got {error_msg:?}"
     );
     assert_eq!(
@@ -793,7 +795,7 @@ async fn empty_response_exhaustion_fails_visibly() {
 //
 // When the adapter dropped an unparseable chunk (StreamEvent::Malformed) and the
 // round carries no content, the kernel still retries (same as an empty 200) but the
-// notice says the response was MALFORMED ("响应格式异常") rather than empty — the two
+// notice says the response was MALFORMED ("malformed") rather than empty — the two
 // are different upstream faults and the wording should not conflate them.
 #[tokio::test(start_paused = true)]
 async fn malformed_response_retried_with_distinct_notice() {
@@ -841,12 +843,12 @@ async fn malformed_response_retried_with_distinct_notice() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("格式异常") && w.contains("重试")),
-        "a malformed response must emit a格式异常 retry notice; got {warnings:?}"
+            .any(|w| w.contains("malformed") && w.contains("retrying in")),
+        "a malformed response must emit a malformed-response retry notice; got {warnings:?}"
     );
     assert!(
-        !warnings.iter().any(|w| w.contains("空响应")),
-        "a malformed response must NOT use the empty-response (空响应) wording; got {warnings:?}"
+        !warnings.iter().any(|w| w.contains("empty response")),
+        "a malformed response must NOT use the empty-response wording; got {warnings:?}"
     );
     assert_eq!(
         stop.as_deref(),

@@ -8,6 +8,7 @@ use super::paths;
 use super::state::{load_marketplaces_file, save_marketplaces_file, MarketplaceEntry};
 use super::url::{infer_marketplace_name_from_url, validate_git_url};
 use crate::ProductDirs;
+use atomcode_config::i18n::{t, Msg};
 
 /// Locate the `git` executable on the system.
 ///
@@ -386,25 +387,33 @@ pub(super) fn auth_retry_args(url: &str, user_dir: &Path) -> Option<[String; 2]>
 /// - trusted host + a stored login present (token expired AND refresh failed) →
 ///   re-login;
 /// - trusted host + not logged in → /login (auto-creds) or SSH.
-/// `verb` is 克隆 / 更新. Shared by clone + pull so the wording can't drift.
-fn auth_required_message(verb: &str, url: &str, stderr: &str, user_dir: &Path) -> String {
-    let stderr = summarize_git_stderr(stderr);
-    if !super::url::host_is_trusted(url) {
-        return format!(
-            "{verb}失败：该仓库需要认证（私有仓库）。请改用 SSH 地址（git@…）\
-             或先用 git 配置好凭证后重试。\n原始错误：{stderr}"
-        );
-    }
-    if atomcode_auth::get_stored_auth(user_dir).is_some() {
-        format!(
-            "{verb}失败：登录已过期或凭证无效，请运行 /login 重新登录后重试。\n原始错误：{stderr}"
-        )
+/// Shared by clone + pull so the wording can't drift.
+fn auth_required_message(step: GitStep, url: &str, stderr: &str, user_dir: &Path) -> String {
+    let reason = if !super::url::host_is_trusted(url) {
+        Msg::PluginRepoNeedsAuth
+    } else if atomcode_auth::get_stored_auth(user_dir).is_some() {
+        Msg::PluginRepoLoginExpired
     } else {
-        format!(
-            "{verb}失败：该私有仓库需要认证。请先 /login 登录\
-             （gitcode.com / atomgit.com 登录后可自动使用凭证），或改用 SSH 地址（git@…）。\
-             \n原始错误：{stderr}"
-        )
+        Msg::PluginRepoNeedsLogin
+    };
+    step.failed(reason, stderr)
+}
+
+/// What git was asked to do with a marketplace's repository.
+#[derive(Clone, Copy)]
+enum GitStep {
+    Clone,
+    Update,
+}
+
+impl GitStep {
+    fn failed(self, reason: Msg<'_>, stderr: &str) -> String {
+        let (reason, detail) = (&*t(reason), &*summarize_git_stderr(stderr));
+        t(match self {
+            Self::Clone => Msg::PluginCloneFailed { reason, detail },
+            Self::Update => Msg::PluginUpdateFailed { reason, detail },
+        })
+        .into_owned()
     }
 }
 
@@ -440,13 +449,17 @@ pub(super) fn clone_with_optional_auth(
             if out2.status.success() {
                 return Ok(());
             }
-            bail!(
-                "克隆失败：使用已登录凭证仍无法访问该私有仓库（可能无权限或登录已过期，\
-                 可 /login 重新登录后重试）。\n原始错误：{}",
-                summarize_git_stderr(&String::from_utf8_lossy(&out2.stderr))
-            );
+            bail!(GitStep::Clone.failed(
+                Msg::PluginRepoNoAccess,
+                &String::from_utf8_lossy(&out2.stderr)
+            ));
         }
-        bail!("{}", auth_required_message("克隆", url, &stderr, user_dir));
+        bail!(auth_required_message(
+            GitStep::Clone,
+            url,
+            &stderr,
+            user_dir
+        ));
     }
     bail!("git clone failed: {}", summarize_git_stderr(&stderr));
 }
@@ -476,16 +489,17 @@ pub(super) fn git_pull_ff(repo: &Path, source_url: &str, user_dir: &Path) -> Res
             if out2.status.success() {
                 return Ok(());
             }
-            bail!(
-                "更新失败：使用已登录凭证仍无法访问（无权限或登录已过期，可 /login 重新登录）。\
-                 \n原始错误：{}",
-                summarize_git_stderr(&String::from_utf8_lossy(&out2.stderr))
-            );
+            bail!(GitStep::Update.failed(
+                Msg::PluginRepoNoAccess,
+                &String::from_utf8_lossy(&out2.stderr)
+            ));
         }
-        bail!(
-            "{}",
-            auth_required_message("更新", source_url, &stderr, user_dir)
-        );
+        bail!(auth_required_message(
+            GitStep::Update,
+            source_url,
+            &stderr,
+            user_dir
+        ));
     }
     bail!("git pull failed: {}", summarize_git_stderr(&stderr));
 }
@@ -523,7 +537,7 @@ fn summarize_git_stderr(stderr: &str) -> String {
         .collect();
 
     if meaningful.is_empty() {
-        return "git 未返回错误详情".to_string();
+        return t(Msg::PluginGitSaidNothing).into_owned();
     }
 
     // The `fatal:` line is git's actual root cause and is usually printed LAST, after
@@ -1072,7 +1086,7 @@ fatal: unable to access 'https://atomgit.com/x/y.git/': Failed to connect to ato
         for (needle, stderr) in cases {
             let s = summarize_git_stderr(stderr);
             if needle.is_empty() {
-                assert_eq!(s, "git 未返回错误详情", "empty stderr case");
+                assert_eq!(s, "git gave no details", "empty stderr case");
             } else {
                 assert!(
                     s.contains(needle),
@@ -1153,12 +1167,12 @@ fatal: fetch-pack: invalid index-pack output\n";
 
     #[test]
     fn summarize_git_stderr_empty_stderr_returns_placeholder() {
-        assert_eq!(summarize_git_stderr(""), "git 未返回错误详情");
+        assert_eq!(summarize_git_stderr(""), "git gave no details");
         // Whitespace-only and progress-only stderr also fall back.
-        assert_eq!(summarize_git_stderr("  \n\t\n"), "git 未返回错误详情");
+        assert_eq!(summarize_git_stderr("  \n\t\n"), "git gave no details");
         assert_eq!(
             summarize_git_stderr("remote: Enumerating objects: 3, done.\n"),
-            "git 未返回错误详情"
+            "git gave no details"
         );
     }
 
@@ -1208,7 +1222,7 @@ fatal: fetch-pack: invalid index-pack output\n";
         // Platform token is never sent to non-allowlisted hosts, so /login
         // wouldn't help — guide to SSH/creds instead.
         let m = auth_required_message(
-            "克隆",
+            GitStep::Clone,
             "https://github.com/o/r",
             "fatal: auth",
             Path::new("/nonexistent/tree"),
@@ -1229,7 +1243,7 @@ fatal: fetch-pack: invalid index-pack output\n";
             return; // no trusted domain configured — this branch is unreachable
         };
         let url = format!("https://{domain}/o/r");
-        let m = auth_required_message("克隆", &url, "fatal: auth", _home.path());
+        let m = auth_required_message(GitStep::Clone, &url, "fatal: auth", _home.path());
         assert!(
             m.contains("/login"),
             "trusted host + not logged in should guide to /login: {m}"
@@ -1254,9 +1268,9 @@ fatal: fetch-pack: invalid index-pack output\n";
             return; // no trusted domain configured — this branch is unreachable
         };
         let url = format!("https://{domain}/o/r");
-        let m = auth_required_message("更新", &url, "fatal: auth", _home.path());
+        let m = auth_required_message(GitStep::Update, &url, "fatal: auth", _home.path());
         assert!(
-            m.contains("登录已过期") || m.contains("重新登录"),
+            m.contains("sign-in has expired"),
             "logged-in-but-dead-token should indicate re-login: {m}"
         );
     }

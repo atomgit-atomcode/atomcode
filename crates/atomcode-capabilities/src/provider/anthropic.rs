@@ -24,7 +24,7 @@
 //!     `(system, messages, tools)` always serialize identically.
 
 use super::retry::{self, RetryPolicy};
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -601,10 +601,7 @@ async fn open_stream_attempts(
                 }
                 return Err(ProviderError {
                     retryable: true,
-                    message: format!(
-                        "open failed: 等待模型服务响应头超过 {}",
-                        retry::format_wait(open_timeout)
-                    ),
+                    message: retry::headers_late_message(open_timeout),
                     code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
                     ..Default::default()
                 });
@@ -1552,7 +1549,7 @@ impl AnthropicSseDecoder {
         }
         out.push(StreamEvent::Error(ProviderError {
             retryable: false,
-            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            message: tool_args_too_large_message(),
             http_status: None,
             code: Some("tool_call_arguments_too_large".into()),
             retry_after_secs: None,

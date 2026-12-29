@@ -1131,7 +1131,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     let running = tokio::spawn(async move { ui.run(&ctx, None).await });
     term.type_line("/todo add 补上回归测试");
     until_text(&term, "the task is added", |text| {
-        text.contains("Added task: 补上回归测试")
+        text.contains("已添加任务：补上回归测试")
     })
     .await;
     term.type_line("/todo add 跑一遍全量");
@@ -1177,7 +1177,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
 
     term.type_line("/todo clear");
     until_text(&term, "the list is cleared", |text| {
-        text.contains("(no tasks)")
+        text.contains("计划清单已清空")
     })
     .await;
     // The first enter takes the menu's lit row onto the line (`/todo `), so

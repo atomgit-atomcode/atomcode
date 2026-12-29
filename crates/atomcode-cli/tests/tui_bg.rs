@@ -1669,7 +1669,7 @@ async fn goal_can_start_after_a_history_session_is_resumed() {
 async fn the_other_runtime_commands_work_after_a_history_session_is_resumed() {
     let (rig, history) = a_restored_history().await;
     rig.term.type_line("/policy how");
-    rig.until_screen("现在没有卡住的策略边界要你决定").await;
+    rig.until_screen("现在没有等你决定的策略边界").await;
     rig.term.type_line("/worktree list");
     rig.until_screen("← 当前").await;
     let project =
@@ -1699,7 +1699,7 @@ async fn the_other_runtime_commands_work_after_a_history_session_is_resumed() {
         Ok(HostReply::Autonomy { running: Some(running) }) if running.kind == "loop")
     );
     rig.term.type_line("/loop stop");
-    rig.until_screen("循环停了").await;
+    rig.until_screen("循环已停止").await;
     rig.until("stopping the loop cancelled its turn", |rig| {
         rig.client.root_settled()
     })

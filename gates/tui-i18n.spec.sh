@@ -9,7 +9,7 @@ GATE="$PWD/gates/tui-i18n.sh"
 fail=0
 
 run() {                                   # run <dir> → 退出码
-  TUI_I18N_SRC="$1/src" TUI_I18N_BASELINE="$1/baseline" \
+  TUI_I18N_SRC="$1/src" TUI_I18N_ENGINE_SRC="$1/engine" TUI_I18N_BASELINE="$1/baseline" \
     TUI_I18N_TABLES="$1/tables" bash "$GATE" >/dev/null 2>&1
 }
 
@@ -53,6 +53,10 @@ echo "=== 阴性对照：每种违规都必须判红 ==="
 d=$(fixture); run "$d" >/dev/null
 printf 'fn oops() -> &%sstatic str { "已中断" }\n' "'" >> "$d/src/panel.rs"
 check "生产代码里写死一句中文" fail "$d"
+
+d=$(fixture); mkdir -p "$d/engine"; run "$d" >/dev/null
+printf 'fn oops() -> &%sstatic str { "已停止" }\n' "'" > "$d/engine/notice.rs"
+check "引擎侧写死一句中文" fail "$d"
 
 d=$(fixture); run "$d" >/dev/null
 printf 'fn oops() -> String { format!("第 {} 轮", 3) }\n' >> "$d/src/panel.rs"

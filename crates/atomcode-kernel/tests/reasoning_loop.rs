@@ -95,7 +95,7 @@ async fn reasoning_loop_retries_once_and_drops_failed_content() {
     );
     assert!(events
         .iter()
-        .any(|e| matches!(e,AgentEvent::Warning(s) if s.contains("推理复读"))));
+        .any(|e| matches!(e,AgentEvent::Warning(s) if s.contains("repeat"))));
     assert!(events
         .iter()
         .any(|e| matches!(e,AgentEvent::TextDelta(s) if s=="recovered")));
@@ -201,7 +201,7 @@ async fn cancelling_the_retry_produces_one_terminal_without_another_request() {
         })
         .unwrap();
     while let Some(event) = h.events.recv().await {
-        if matches!(event,AgentEvent::Warning(ref text) if text.contains("推理复读")) {
+        if matches!(event,AgentEvent::Warning(ref text) if text.contains("repeat")) {
             break;
         }
     }

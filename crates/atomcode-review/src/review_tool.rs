@@ -22,6 +22,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_kernel::agent::{AutoRespond, ToolLoopPolicy};
 use atomcode_kernel::event::StopReason;
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
@@ -1363,18 +1364,26 @@ fn delegated_task(args: &str, instructions: Option<&str>) -> String {
         args => args,
     };
     let options = serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
-    let depth = options["depth"].as_str().unwrap_or("默认");
+    let fallback_depth = t(Msg::ReviewDepthDefault);
+    let depth = options["depth"].as_str().unwrap_or(&fallback_depth);
     let kind = options["scope"]["kind"]
         .as_str()
         .or_else(|| options["scope"].as_str());
     let scope = match kind {
-        Some("staged") => "暂存区",
-        Some("range") => options["scope"]["base"].as_str().unwrap_or("提交范围"),
-        _ => "工作区改动",
+        Some("staged") => t(Msg::ReviewScopeStaged),
+        Some("range") => match options["scope"]["base"].as_str() {
+            Some(base) => base.to_owned().into(),
+            None => t(Msg::ReviewScopeRange),
+        },
+        _ => t(Msg::ReviewScopeWorktree),
     };
+    let title = t(Msg::ReviewTitle {
+        scope: &scope,
+        depth,
+    });
     let instructions = review_instructions(instructions);
     format!(
-        "代码审查 · {scope} · {depth}\nReview the requested changes: call the `code_review` tool with {args}, then give me a \
+        "{title}\nReview the requested changes: call the `code_review` tool with {args}, then give me a \
          concise summary of its findings. Preserve the user's instructions in the tool call and \
          in your summary. Call code_review exactly once for this delegated task. If it fails, \
          times out, or reports partial coverage, return that outcome and any collected findings \
@@ -1788,7 +1797,12 @@ mod tests {
         assert!(serde_json::from_str::<Args>(r#"{"scope":"range"}"#).is_err());
         assert!(serde_json::from_str::<Args>(r#"{"scope":"everything"}"#).is_err());
         // The background task's title names the same scope.
-        assert!(delegated_task(r#"{"scope":"staged"}"#, None).starts_with("代码审查 · 暂存区"));
+        assert!(
+            delegated_task(r#"{"scope":"staged"}"#, None).starts_with(&*t(Msg::ReviewTitle {
+                scope: &t(Msg::ReviewScopeStaged),
+                depth: &t(Msg::ReviewDepthDefault),
+            }))
+        );
     }
 
     #[test]

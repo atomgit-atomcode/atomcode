@@ -221,7 +221,7 @@ fn refold(state: &mut State) {
 pub(crate) fn plan_text(events: &[atomcode_kernel::session::LoggedEvent]) -> String {
     let items = plan_items(events);
     if items.is_empty() {
-        return t(Msg::TodoNoPlan).into_owned();
+        return crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan).into_owned();
     }
     let mut out = t(Msg::TodoListed).into_owned();
     for item in &items {
@@ -880,7 +880,10 @@ mod tests {
             },
         ];
         assert_eq!(plan_text(&logged(&cancelled)), text);
-        assert_eq!(plan_text(&[]), t(Msg::TodoNoPlan));
+        assert_eq!(
+            plan_text(&[]),
+            crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan)
+        );
     }
 
     #[test]

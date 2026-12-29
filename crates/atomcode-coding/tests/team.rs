@@ -1527,7 +1527,7 @@ async fn a_person_stops_a_member_from_the_catalog() {
     assert!(
         seen.iter().any(|e| matches!(
             e,
-            AgentEvent::Invoked { id, output, .. } if id == "on-scout" && output == "stopped: scout"
+            AgentEvent::Invoked { id, output, .. } if id == "on-scout" && output == "Stopped `scout`"
         )),
         "{seen:#?}"
     );
@@ -1888,7 +1888,14 @@ async fn a_person_stopping_a_member_wakes_the_lead_only_when_it_was_owed_a_repor
             images: Vec::new(),
         })
         .unwrap();
-    events_until(&mut handle, |e| matches!(e, AgentEvent::Invoked { .. })).await;
+    let answered = events_until(&mut handle, |e| matches!(e, AgentEvent::Invoked { .. })).await;
+    assert!(
+        answered.iter().any(|e| matches!(
+            e,
+            AgentEvent::Invoked { output, failed: Some(false), .. } if output == "Stopped `scout`"
+        )),
+        "the person is told in their own words: {answered:#?}"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(turns_ended(&lead), 1, "not woken");
     assert!(

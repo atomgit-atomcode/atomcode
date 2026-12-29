@@ -909,7 +909,7 @@ fn render_codingplan_status_for_status_cmd() -> String {
                 .filter(|w| w.show_enable == 1)
             {
                 out.push_str(&t(Msg::StatusCpUsage {
-                    usage: &w.usage_status_desc,
+                    usage: &w.display_desc(),
                     reset_at: &w.reset_at_display,
                     duration: &format_duration_secs(w.seconds_until_reset),
                 }));

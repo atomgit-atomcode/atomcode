@@ -821,7 +821,10 @@ mod pause_tests {
             match output.recv().await {
                 Some(CodingRuntimeEvent::GoalChanged(p)) if !p.active => {
                     paused = true;
-                    assert!(p.last_reason.unwrap_or_default().contains("待答问题"));
+                    assert!(p
+                        .last_reason
+                        .unwrap_or_default()
+                        .contains("/goal questions"));
                 }
                 Some(CodingRuntimeEvent::TurnFinished(_)) => break,
                 Some(_) => {}

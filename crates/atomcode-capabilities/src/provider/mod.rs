@@ -68,8 +68,9 @@ pub(crate) const DEFAULT_USER_AGENT: &str = "atomcode";
 pub(crate) const MAX_RESPONSE_TOOL_ARG_BYTES: usize = 16 * 1024 * 1024;
 
 /// What the user sees when a response exceeds [`MAX_RESPONSE_TOOL_ARG_BYTES`].
-pub(crate) const TOOL_ARGS_TOO_LARGE_MESSAGE: &str =
-    "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。";
+pub(crate) fn tool_args_too_large_message() -> String {
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderToolArgsTooLarge).into_owned()
+}
 
 mod wire_dump;
 
@@ -143,21 +144,22 @@ pub(crate) fn friendly_http_error(code: u16, detail: &str) -> String {
             .to_ascii_lowercase()
             .contains("user has no codingplan")
     {
-        return "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
-            .to_string();
+        return atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderCodingPlanMissing)
+            .into_owned();
     }
     let headline = match code {
-        401 => "API key 未授权或已失效",
-        402 => "账户余额不足",
+        401 => atomcode_config::i18n::Msg::ProviderApiKeyRejected,
+        402 => atomcode_config::i18n::Msg::ProviderBalanceEmpty,
         _ => return format!("HTTP {code}: {detail}"),
     };
     // An empty body is exactly the case this headline was invented for, so append
     // nothing rather than leave a dangling separator.
-    let detail = detail.trim();
-    if code == 401 && !detail.is_empty() {
-        return format!("{headline}（HTTP {code}）：{detail}");
-    }
-    format!("{headline}（HTTP {code}）")
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderHttpHeadline {
+        headline: &atomcode_config::i18n::t(headline),
+        code,
+        detail: if code == 401 { detail.trim() } else { "" },
+    })
+    .into_owned()
 }
 
 /// The provider's content moderation refused this, said in words a person can

@@ -433,7 +433,10 @@ impl SnapshotHook {
         let now = pin
             .capture_with_budget(Some(&budget))
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "工作区快照现在取不到".to_string())?;
+            .ok_or_else(|| {
+                atomcode_config::i18n::t(atomcode_config::i18n::Msg::SnapshotUnavailableNow)
+                    .into_owned()
+            })?;
         Ok((pin, now))
     }
 
@@ -490,10 +493,9 @@ impl SnapshotHook {
         if let Some(reason) = &state.unavailable {
             return Err(reason.to_string());
         }
-        let checkpoint = state
-            .checkpoint
-            .clone()
-            .ok_or_else(|| "这个会话没有工作区快照".to_string())?;
+        let checkpoint = state.checkpoint.clone().ok_or_else(|| {
+            atomcode_config::i18n::t(atomcode_config::i18n::Msg::SnapshotNone).into_owned()
+        })?;
         // The oldest point that has one: the earliest state this session ever
         // saw. A point with no tree is a conversation-only one and says nothing
         // about files.
@@ -514,7 +516,9 @@ impl SnapshotHook {
             .iter()
             .find_map(|point| point.before_tree.clone())
             .or_else(|| state.pending.as_ref().and_then(|p| p.before_tree.clone()))
-            .ok_or_else(|| "这个会话还没有动过工作区".to_string())?;
+            .ok_or_else(|| {
+                atomcode_config::i18n::t(atomcode_config::i18n::Msg::SnapshotUntouched).into_owned()
+            })?;
         Ok((checkpoint, first))
     }
 

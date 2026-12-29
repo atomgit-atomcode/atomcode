@@ -485,7 +485,7 @@ async fn a_person_works_the_switch_through_the_command() {
     assert!(!names(&app).contains(&"write_file".to_string()));
     let listed = run("").await.expect("listing");
     assert!(
-        listed.contains("本次会话关掉的"),
+        listed.contains("Off for this session"),
         "the listing separates what the person turned off: {listed}"
     );
 

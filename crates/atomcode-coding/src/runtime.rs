@@ -34,6 +34,7 @@ use atomcode_capabilities::tools::request_user_input::{
     UserInputResponse, REQUEST_USER_INPUT_KIND,
 };
 use atomcode_capabilities::tools::{ApprovalResponse, APPROVAL_KIND};
+use atomcode_config::i18n::Msg;
 use atomcode_kernel::agent::AgentHandle;
 use atomcode_kernel::checkpoint::CompactionCheckpointError;
 use atomcode_kernel::event::{
@@ -1285,12 +1286,12 @@ impl fmt::Display for RuntimeError {
     }
 }
 
+fn i18n_text(msg: Msg<'_>) -> String {
+    atomcode_config::i18n::t(msg).into_owned()
+}
+
 fn jobs_in_the_way(jobs: &str) -> String {
-    if atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn {
-        format!("后台命令还没结束：{jobs}。等它结束，或让 AtomCode 停掉它，然后再试。")
-    } else {
-        format!("A background command has not finished: {jobs}. Wait for it to end, or have AtomCode stop it, then try again.")
-    }
+    i18n_text(Msg::RuntimeJobsInTheWay { jobs })
 }
 
 impl Error for RuntimeError {}
@@ -5046,11 +5047,7 @@ impl SubmitGeneration {
 
 /// `/goal stop` or `/loop stop` with none there: said, and nothing else touched.
 fn nothing_to_stop(controller: &str) -> String {
-    if atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn {
-        format!("没有正在进行的 /{controller}，没有停止任何任务。要停止当前任务请按 Esc。")
-    } else {
-        format!("There is no /{controller} to stop, so nothing was stopped. Press Esc to stop the current task.")
-    }
+    i18n_text(Msg::RuntimeNothingToStop { controller })
 }
 
 /// The registry of agents, while any member of the team is working.
@@ -5106,12 +5103,8 @@ fn first_round_receipt(
 
 /// Why a goal kept by [`ControllersEnd::Rebuild`] is not running, and what goes on
 /// with it.
-fn paused_by_rebuild() -> &'static str {
-    if atomcode_config::i18n::current_locale() == atomcode_config::locale::Locale::ZhCn {
-        "会话已重新加载，目标已暂停；发送消息即可继续。"
-    } else {
-        "The session was reloaded, so the goal is paused. Send a message to go on."
-    }
+fn paused_by_rebuild() -> String {
+    i18n_text(Msg::GoalPausedByReload)
 }
 
 /// What ends the goal and the loop.
@@ -6171,7 +6164,7 @@ fn spawn_runtime_owner_with_optional_agent(
                 if let Some(mut state) = goal.take() {
                     state.finish(
                         GoalTerminal::Failed,
-                        format!("目标检查点不可用，自动续接已停止：{error}"),
+                        i18n_text(Msg::GoalCheckpointUnavailable { error: &error }),
                     );
                     let _ =
                         runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
@@ -6202,8 +6195,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         Ordering::Release,
                     );
                 }
-                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!(
-                    "目标恢复状态不可用：{error}"
+                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(
+                    Msg::GoalRestoreUnavailable { error: &error },
                 )));
             }
             // No agent, no inbox: whatever was still waiting in the one that
@@ -6313,7 +6306,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                             pending_requests.remove(&id);
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved {id, kind:REQUEST_USER_INPUT_KIND.into()});
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning("待答问题已达上限；本次问询未保留，未替用户选择答案。请处理 /goal questions 中的待答问题。".into()));
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(Msg::GoalQuestionsFull)));
                             continue;
                         } else if send_agent_command(&agent, AgentCommand::Respond { id, value }) {
                             goal_questions.continued.insert(late_id, (question.clone(), false));
@@ -6331,9 +6324,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         pending_requests.remove(&id);
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved { id, kind: REQUEST_USER_INPUT_KIND.into() });
-                        let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!(
-                            "问询等待已结束，尚未收到回答；目标可继续独立工作。用 /goal questions 查看待答问题，/goal answer {late_id} <回答> 回复；未回答不代表同意。"
-                        )));
+                        let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(Msg::GoalQuestionKept { id: late_id })));
                     }
                     if agent_available && pending_requests.keys().all(|id| goal_questions.continued.contains_key(id)) {
                         controls.state.store(runtime_phase_state(generation, RuntimePhase::InTurn), Ordering::Release);
@@ -6650,7 +6641,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             CompactionInterruption::RuntimeShutdown,
                         );
                         let _ = done.send(());
-                        if let Err(error) = goal_checkpoints.flush(&runtime_event_tx) { let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!("目标检查点保存失败：{error}"))); }
+                        if let Err(error) = goal_checkpoints.flush(&runtime_event_tx) { let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(Msg::GoalCheckpointNotSaved { error: &error }))); }
                         shutdown_was_handled = true;
                         exit_reason = RuntimeExitReason::ShutdownRequested;
                         break;
@@ -6720,7 +6711,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         GoalResult::NotMet(verdict) if goal.as_ref().is_some_and(|s| s.evaluation_only) => {
                             if let Some(state) = goal.as_mut() {
-                                state.pause_for_recovery(format!("仅重评估：目标尚未达成。{verdict}。核对后发送消息继续主任务。"));
+                                state.pause_for_recovery(i18n_text(Msg::GoalRecheckNotMet { verdict: verdict.trim_end_matches(['.', '。']) }));
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             finish_reason = Some(StopReason::Stopped);
@@ -7577,7 +7568,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             if follow_up.as_ref().is_some_and(|pending| pending.turn.is_some()) {
                                 follow_up = None;
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                    "Follow-up cleared / 已撤销后续任务：new user input takes priority.".into()));
+                                    i18n_text(Msg::FollowUpCleared)));
                             }
                             if let Some(runtime) = resources.as_ref() {
                                 if !execution_intent.trim().is_empty() {
@@ -8435,7 +8426,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let Some(hook) = runtime.parts.snapshot_hook() else {
                             let _ = done.send(Ok(WorkspaceChanges {
-                                unavailable: Some("这个会话不做工作区快照".into()),
+                                unavailable: Some(i18n_text(Msg::SessionKeepsNoSnapshots)),
                                 ..Default::default()
                             }));
                             continue;
@@ -9827,10 +9818,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::ProviderSelectionPending { current: Some(current) });
                                 }
                                 if resources.as_ref().and_then(|runtime| runtime.config.subagent_config.as_ref()).is_some_and(|config| !config.modes.is_empty()) {
-                                    let text=if atomcode_config::i18n::current_locale()==atomcode_config::locale::Locale::ZhCn {
-                                        "临时使用所选模型/强度；切换到已配置的模式时重新应用绑定。"
-                                    } else { "Temporary model/effort selection; entering a configured mode reapplies its binding." };
-                                    let _=runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(text.into()));
+                                    let _=runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(Msg::ModelTemporaryUntilModeChange)));
                                 }
                                 let _ = runtime_event_tx.send(
                                     CodingRuntimeEvent::ProviderChanged {
@@ -11552,7 +11540,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::GoalReport { done }) => {
                         let result = goal_checkpoints.available().and_then(|_| {
                             let progress = goal.as_ref().map(GoalState::progress).or_else(|| runtime_event_tx.latest_goal.lock().expect("goal projection poisoned").clone());
-                            progress.as_ref().map(goal_checkpoint::report).ok_or_else(|| RuntimeError::GoalUnavailable("当前会话没有目标运行报告。".into()))
+                            progress.as_ref().map(goal_checkpoint::report).ok_or_else(|| RuntimeError::GoalUnavailable(i18n_text(Msg::GoalNoReport)))
                         });
                         let _ = done.send(result);
                     }
@@ -11563,7 +11551,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Err(error) = goal_checkpoints.available() { let _ = done.send(Err(error)); continue; }
                         let prior = goal.as_ref().map(GoalState::progress).or_else(|| runtime_event_tx.latest_goal.lock().expect("goal projection poisoned").clone());
                         let Some(prior) = prior.filter(|p| p.evaluation_ready && p.terminal != Some(GoalTerminal::Cancelled)) else {
-                            let _ = done.send(Err(RuntimeError::GoalUnavailable("没有可重新评估的已完成工作；请先核对并继续主任务。".into()))); continue;
+                            let _ = done.send(Err(RuntimeError::GoalUnavailable(i18n_text(Msg::GoalNothingToRecheck)))); continue;
                         };
                         if loop_state.as_ref().is_some_and(|l| l.active) { let _ = done.send(Err(RuntimeError::Busy)); continue; }
                         if goal.is_none() { next_controller_id = next_controller_id.wrapping_add(1); goal = Some(GoalState::restore_paused(next_controller_id, &prior)); }
@@ -11651,7 +11639,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(next.progress()));
                             if let Err(error) = goal_checkpoints.flush(&runtime_event_tx) {
-                                next.finish(GoalTerminal::Failed, format!("目标检查点写入失败：{error}"));
+                                next.finish(GoalTerminal::Failed, i18n_text(Msg::GoalCheckpointNotSaved { error: &error }));
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(next.progress()));
                                 goal = None;
                                 let _ = done.send(Err(RuntimeError::GoalUnavailable(error)));
@@ -12447,7 +12435,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         let recoverable = passing_failure(reason, main_failure_retryable, main_quota_reset_secs.is_some());
                                         let mut keep_goal_registered = false;
                                         if goal_questions.continued.values().any(|(_, queued)| !queued) && !goal_questions::GoalQuestions::has_independent_work(&snapshot.messages) && evaluate {
-                                            state.pause_for_recovery("等待用户回答待答问题；本轮没有独立工具工作，自动续跑已暂停。用 /goal questions 查看并回复。");
+                                            state.pause_for_recovery(i18n_text(Msg::GoalAwaitingAnswers));
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else if let Some(why) = stop_reason {
@@ -12641,7 +12629,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                                     let session = pending.session.as_deref().ok_or_else(|| "follow-up requires a persistent source session".to_string())?;
                                                     options.launch(&runtime.config, session, turn_id, &controls.stop_now())
                                                 });
-                                                let message = result.unwrap_or_else(|error| format!("Follow-up launch not confirmed; inspect history / 后续任务启动未确认，请查看 history {}: {error}", options.id));
+                                                let message = result.unwrap_or_else(|error| i18n_text(Msg::FollowUpUnconfirmed { id: &options.id, error: &error }));
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(message));
                                             } else {
                                             let text = format!("[Automatic follow-up / 自动后续任务 — user preset]\n{}", pending.prompt);
@@ -12665,7 +12653,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             }
                                         } else {
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                                "Follow-up skipped / 后续任务未执行：task did not finish normally, or still has pending work.".into()));
+                                                i18n_text(Msg::FollowUpSkipped)));
                                         }
                                     }
                                     active_turn = None;
@@ -13115,12 +13103,12 @@ fn spawn_runtime_owner_with_optional_agent(
             );
         }
         if let Some(state) = goal.as_mut().filter(|s| s.active) {
-            state.pause("运行时已退出，目标已保留；恢复会话后核对进度再续接。");
+            state.pause(i18n_text(Msg::GoalKeptOnExit));
             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
         }
         if let Err(error) = goal_checkpoints.flush(&runtime_event_tx) {
-            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(format!(
-                "目标检查点保存失败：{error}"
+            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(
+                Msg::GoalCheckpointNotSaved { error: &error },
             )));
         }
         drop(goal);
@@ -15338,7 +15326,7 @@ impl RuntimeCommands for CodingRuntimeHandle {
             .iter()
             .any(|question| question.id == id)
         {
-            return Err("这不是当前会话的待答问题。".into());
+            return Err(i18n_text(Msg::GoalQuestionNotHere));
         }
         let (done, result) = oneshot::channel();
         self.tx

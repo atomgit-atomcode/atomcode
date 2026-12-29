@@ -102,7 +102,7 @@ async fn model_requests_take_their_own_route_and_nothing_else_does() {
     set_model_proxy(&at(&format!("http://me:secret@127.0.0.1:{port}")));
     let error = ask(&provider).await.unwrap_err().message;
     assert!(
-        error.contains(&format!("模型代理 http://***@127.0.0.1:{port}")),
+        error.contains(&format!("model proxy http://***@127.0.0.1:{port}")),
         "{error}"
     );
     assert!(!error.contains("secret"), "{error}");

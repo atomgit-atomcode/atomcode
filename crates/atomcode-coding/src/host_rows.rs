@@ -2018,7 +2018,7 @@ pub(crate) async fn reconnect_mcp_server(
     {
         let _guard = shared.publish_lock.lock().await;
         if !shared.publication_enabled.load(Ordering::Acquire) {
-            return Err("MCP tools have been withdrawn; reload capabilities first".into());
+            return Err(t(Msg::McpToolsWithdrawn).into_owned());
         }
         let aliases = registry.tool_aliases_for_server(&server);
         let mut names = shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
@@ -2036,15 +2036,18 @@ pub(crate) async fn reconnect_mcp_server(
     }
     // Initial publication is already complete and runtime admission is idle;
     // there is no active caller or startup publisher to race this replacement.
-    registry
-        .reconnect_server(config)
-        .await
-        .map_err(|e| format!("MCP server '{server}' reconnect failed: {e:#}"))?;
+    registry.reconnect_server(config).await.map_err(|e| {
+        t(Msg::McpReconnectFailed {
+            server: &server,
+            error: &format!("{e:#}"),
+        })
+        .into_owned()
+    })?;
     let budget = registry.list_tools_timeout(&server).await;
     let tools = match tokio::time::timeout(budget, registry.list_tools_for_server(&server)).await {
         Ok(tools) => tools,
         Err(_) => {
-            let error = format!("MCP server '{server}' tools/list timed out");
+            let error = t(Msg::McpToolsListTimedOut { server: &server }).into_owned();
             registry.fail_tools_listing(&server, error.clone());
             return Err(error);
         }
@@ -2055,7 +2058,11 @@ pub(crate) async fn reconnect_mcp_server(
         .into_iter()
         .find(|(name, _)| name == &server)
     {
-        return Err(format!("MCP server '{server}' reconnect failed: {error}"));
+        return Err(t(Msg::McpReconnectFailed {
+            server: &server,
+            error: &error,
+        })
+        .into_owned());
     }
     publish_mcp(&toolbox, &registry, tools, &shared, Publish::Add).await;
     Ok(())
@@ -3154,7 +3161,7 @@ async fn run_worktree(
         Some("cleanup") => {
             let name = parts
                 .get(1)
-                .ok_or_else(|| "要一个名字:`/worktree cleanup 试一下`".to_string())?;
+                .ok_or_else(|| t(Msg::WorktreeNeedsName { command: "cleanup" }).into_owned())?;
             let force = parts
                 .get(2)
                 .is_some_and(|flag| matches!(*flag, "--force" | "-f"));
@@ -3165,11 +3172,15 @@ async fn run_worktree(
         // 基准、再后面的静默丢掉 —— 一条看起来成功了的命令。
         Some(_) => {
             let Some((name, base)) = worktree_target(&parts) else {
-                return Err("要一个名字:`/worktree create 试一下`".into());
+                return Err(t(Msg::WorktreeNeedsName { command: "create" }).into_owned());
             };
             let at = worktree(root, name, base)?;
             runtime.change_directory(at.clone()).await?;
-            Ok(format!("在 worktree `{name}` 里干活:{}", at.display()))
+            Ok(t(Msg::WorktreeEntered {
+                name,
+                path: &at.display().to_string(),
+            })
+            .into_owned())
         }
     }
 }
@@ -3204,11 +3215,15 @@ fn list_worktrees(root: &std::path::Path) -> Result<String, String> {
             if same { "●" } else { "○" },
             checkout.branch.as_deref().unwrap_or("(detached)"),
             checkout.path.display(),
-            if same { " ← 当前" } else { "" },
+            if same {
+                t(Msg::WorktreeHere)
+            } else {
+                "".into()
+            },
         ));
     }
     if text.is_empty() {
-        return Ok("这个仓库没有 worktree".into());
+        return Ok(t(Msg::WorktreeNone).into_owned());
     }
     Ok(format!("worktree:\n{text}"))
 }
@@ -3228,7 +3243,7 @@ async fn cleanup(
     runtime: &Arc<dyn crate::runtime::RuntimeCommands>,
 ) -> Result<String, String> {
     let checkout = git_worktree_path(root, name)?
-        .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
+        .ok_or_else(|| t(Msg::WorktreeUnknown { name }).into_owned())?;
     let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let removing_this_one = std::fs::canonicalize(&checkout)
         .map(|at| here.starts_with(at))
@@ -3253,9 +3268,13 @@ async fn cleanup(
         return Err(refused);
     }
     Ok(match moved {
-        Some(main) => format!("清掉 worktree `{name}`,回到 {} 干活", main.display()),
-        None => format!("清掉 worktree `{name}`"),
-    })
+        Some(main) => t(Msg::WorktreeRemovedBackIn {
+            name,
+            path: &main.display().to_string(),
+        }),
+        None => t(Msg::WorktreeRemoved { name }),
+    }
+    .into_owned())
 }
 
 /// Take the checkout `name` away, or say why not.
@@ -3265,7 +3284,7 @@ async fn cleanup(
 /// the way and how to say otherwise, instead of losing work to a tidy-up.
 fn remove_worktree(root: &std::path::Path, name: &str, force: bool) -> Result<(), String> {
     let checkout = git_worktree_path(root, name)?
-        .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
+        .ok_or_else(|| t(Msg::WorktreeUnknown { name }).into_owned())?;
     // To git a worktree inside this one is ignored content (`.worktrees/` is in the
     // local exclude): it would go along, whatever is in it, even without `--force`.
     let canonical =
@@ -3303,7 +3322,11 @@ fn remove_worktree(root: &std::path::Path, name: &str, force: bool) -> Result<()
         return Err(if dirty {
             t(Msg::WorktreeDirty { name }).into_owned()
         } else {
-            format!("清不掉 `{name}`:{error}")
+            t(Msg::WorktreeNotRemoved {
+                name,
+                error: &error,
+            })
+            .into_owned()
         });
     }
     Ok(())
@@ -3356,7 +3379,7 @@ fn main_checkout(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
         .into_iter()
         .next()
         .map(|checkout| checkout.path)
-        .ok_or_else(|| "git 没说主检出在哪".to_string())
+        .ok_or_else(|| t(Msg::WorktreeNoMainCheckout).into_owned())
 }
 
 /// Make (or find) the worktree `name` under `root`, and say where it is.
@@ -3396,9 +3419,7 @@ fn worktree(
         || name.starts_with('-')
         || name.starts_with('.')
     {
-        return Err(format!(
-            "`{name}` 不能当 worktree 的名字:要一个不带路径分隔符的名字"
-        ));
+        return Err(t(Msg::WorktreeBadName { name }).into_owned());
     }
     // The conversation's working directory can be a subdirectory: `git -C`
     // finds the repository from it, but
@@ -3434,25 +3455,29 @@ fn worktree(
             std::fs::canonicalize(&checkout.path).unwrap_or_else(|_| checkout.path.clone()) == here
         }) {
             return Err(match checkout.branch {
-                Some(branch) => format!(
-                    "{} 里现在检出的是分支 `{branch}`,不是 `{name}`。用 `/worktree {branch}` 进去,\
-                     或者换个名字新建",
-                    at.display()
-                ),
-                None => format!(
-                    "{} 正处在没有分支的状态(可能在 rebase 或 bisect 途中)。\
-                     先在那里处理完,或者换个名字新建",
-                    at.display()
-                ),
-            });
+                Some(branch) => t(Msg::WorktreeOtherBranch {
+                    path: &at.display().to_string(),
+                    branch: &branch,
+                    name,
+                }),
+                None => t(Msg::WorktreeDetached {
+                    path: &at.display().to_string(),
+                }),
+            }
+            .into_owned());
         }
         if std::fs::remove_dir(&at).is_err() {
             let aside = (1..)
                 .map(|n| at.with_file_name(format!("{name}.old-{n}")))
                 .find(|path| std::fs::symlink_metadata(path).is_err())
                 .expect("some number is free");
-            std::fs::rename(&at, &aside)
-                .map_err(|e| format!("{} 是上次剩下的目录,但挪不开:{e}", at.display()))?;
+            std::fs::rename(&at, &aside).map_err(|e| {
+                t(Msg::WorktreeLeftoverStuck {
+                    path: &at.display().to_string(),
+                    error: &e.to_string(),
+                })
+                .into_owned()
+            })?;
         }
     }
 
@@ -3485,7 +3510,8 @@ fn worktree(
             args.push(base);
         }
     }
-    git_out(&root, &args).map_err(|e| format!("git 拒绝了:{e}"))?;
+    git_out(&root, &args)
+        .map_err(|error| t(Msg::WorktreeGitRefused { error: &error }).into_owned())?;
 
     // `.worktrees` inside the repository is what shows up in the person's own
     // `git status` as `?? .worktrees/` the moment this command does its job.
@@ -3500,10 +3526,11 @@ fn worktree(
         // say so rather than hand back a path on the strength of an exit
         // status. Nothing here is allowed to answer with a directory it has
         // not confirmed.
-        None => Err(format!(
-            "git 说建好了,但 `git worktree list` 里没有 `{name}`:{}",
-            at.display()
-        )),
+        None => Err(t(Msg::WorktreeNotListed {
+            name,
+            path: &at.display().to_string(),
+        })
+        .into_owned()),
     }
 }
 
@@ -3579,7 +3606,7 @@ fn exclude_worktrees_dir(root: &std::path::Path) -> Result<(), String> {
     let mut existing = match std::fs::read_to_string(&exclude) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("读不了 {}:{error}", exclude.display())),
+        Err(error) => return Err(format!("cannot read {}: {error}", exclude.display())),
     };
     if existing
         .lines()
@@ -3591,7 +3618,8 @@ fn exclude_worktrees_dir(root: &std::path::Path) -> Result<(), String> {
         existing.push('\n');
     }
     existing.push_str(".worktrees/\n");
-    std::fs::write(&exclude, existing).map_err(|e| format!("写不了 {}:{e}", exclude.display()))
+    std::fs::write(&exclude, existing)
+        .map_err(|e| format!("cannot write {}: {e}", exclude.display()))
 }
 
 /// Run one git command in `root` and hand back its stdout, or git's own words
@@ -3604,7 +3632,12 @@ fn git_out(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
         .args(args)
         .stdin(std::process::Stdio::null());
     atomcode_capabilities::process_utils::suppress_console_window_sync(&mut git);
-    let out = git.output().map_err(|e| format!("起不了 git:{e}"))?;
+    let out = git.output().map_err(|e| {
+        t(Msg::WorktreeGitFailed {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -3716,20 +3749,12 @@ impl atomcode_harness::commands::CatalogCommand for InitCommand {
         _args: &str,
     ) -> Result<String, String> {
         let prompt = init_prompt_from(self.language, self.config_file.as_deref())?;
-        let english = matches!(
-            self.language,
-            Some(atomcode_config::locale::Locale::En) | None
-        );
         // Keep the implementation prompt in the authoritative log without
         // presenting it as words the person typed. The compact invocation is
         // the user turn; the prompt is runtime context, like other reminders.
         agent.inject(prompt, atomcode_harness::session::InjectionOrigin::Reminder);
         agent.send("/init");
-        Ok(if english {
-            "Reading the repository to write its instruction file.".to_string()
-        } else {
-            "正在读这个仓库,准备写它的说明文件。".to_string()
-        })
+        Ok(t(Msg::InitReading).into_owned())
     }
 }
 
@@ -3796,11 +3821,7 @@ fn worklog_prompt_at(
     product: &str,
 ) -> WorklogPrompt {
     let Some(date) = atomcode_capabilities::session::resolve_worklog_date(arg, today) else {
-        return WorklogPrompt::Unusable(if english {
-            "Usage: /worklog [date]  (today / yesterday / 8/27 / 2026-08-27)".to_string()
-        } else {
-            "用法:/worklog [日期](默认今天;支持 today / yesterday / 8/27 / 2026-08-27)".to_string()
-        });
+        return WorklogPrompt::Unusable(t(Msg::WorklogUsage).into_owned());
     };
     let (after_ms, before_ms) = atomcode_capabilities::session::local_day_window_ms(date);
     let turns =
@@ -3853,11 +3874,7 @@ impl atomcode_harness::commands::CatalogCommand for WorklogCommand {
                 } else {
                     format!("/worklog {args}")
                 });
-                Ok(if english {
-                    "Put the recap of that day in the conversation.".to_string()
-                } else {
-                    "把那天的工作复盘放进对话了。".to_string()
-                })
+                Ok(t(Msg::WorklogAsked).into_owned())
             }
         }
     }
@@ -3932,50 +3949,55 @@ async fn run_goal(
 ) -> Result<String, String> {
     {
         match args.trim() {
-            "" => Err("要一个条件:达成什么才算完。".into()),
+            "" => Err(t(Msg::GoalNeedsCondition).into_owned()),
             // 问「怎么用」的绝不能把东西跑起来,见 `means_help`。
-            word if means_help(word) => Ok("/goal <要达成的条件> —— 自己干到它成立为止。\n\
-                 /goal stop(或 off/clear/cancel/reset/none)—— 收工。\n\
-                 /goal pause —— 先搁着,接着说话就继续。\n/goal recheck —— 只重新评估已完成的工作。\n/goal report —— 查看运行报告。\n/goal questions —— 查看待答问题。\n/goal answer <ID> <回答> —— 回复待答问题。\n\
-                 干到哪一轮了,状态行一直在说。"
-                .into()),
+            word if means_help(word) => Ok(t(Msg::GoalCommandHelp).into_owned()),
             // 收工的几种说法都认。一个人想停下自主循环的时候,不该还要先想起
             // 这里用的是哪个词 —— 而这几个词没有一个可能是真条件:谁也不会把
             // 「达成 cancel」当成目标。
-            word if means_status(word) => {
-                Ok("干到哪一轮了,状态行一直在说。要收工就 `/goal stop`。".into())
-            }
+            word if means_status(word) => Ok(t(Msg::GoalStatusHint).into_owned()),
             word if means_stop(word) => {
                 runtime.stop_goal().await?;
-                Ok("目标停了。".into())
+                Ok(t(Msg::GoalStopped).into_owned())
             }
-            "recheck" => { runtime.recheck_goal().await?; Ok("正在仅重新评估，不会重跑主任务。".into()) }
+            "recheck" => {
+                runtime.recheck_goal().await?;
+                Ok(t(Msg::GoalRechecking).into_owned())
+            }
             "report" => runtime.goal_report().await,
             "questions" => {
                 let questions = runtime.goal_questions().await?;
-                if questions.is_empty() { return Ok("没有待答问题。".into()); }
-                Ok(questions.iter().map(|q| {
-                    let body = atomcode_capabilities::tools::request_user_input::parse_batch(&q.payload.to_string())
-                        .map(|(questions, _)| questions.into_iter().map(|question| {
-                            let choices=question.options.iter().map(|option| option.label.as_str()).collect::<Vec<_>>().join(" / ");
-                            if choices.is_empty() { question.question } else { format!("{}\n  {}", question.question, choices) }
-                        }).collect::<Vec<_>>().join("\n"))
-                        .unwrap_or_else(|_| "问题内容不可用，请查看会话记录。".into());
-                    format!("{}: {}\n/goal answer {} <回答>", q.id, body, q.id)
-                }).collect::<Vec<_>>().join("\n\n"))
+                if questions.is_empty() {
+                    return Ok(t(Msg::GoalNoQuestions).into_owned());
+                }
+                Ok(questions
+                    .iter()
+                    .map(|question| {
+                        t(Msg::GoalQuestion {
+                            id: question.id,
+                            body: &question_text(&question.payload),
+                        })
+                        .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"))
             }
             answer if answer.split_whitespace().next() == Some("answer") => {
                 let Some((id, text)) = answer[6..].trim().split_once(char::is_whitespace) else {
-                    return Err("用法：/goal answer <问题 ID> <回答>".into());
+                    return Err(t(Msg::GoalAnswerUsage).into_owned());
                 };
-                let id = id.parse().map_err(|_| "问题 ID 无效")?;
-                if text.trim().is_empty() { return Err("回答不能为空".into()); }
+                let id = id
+                    .parse()
+                    .map_err(|_| t(Msg::GoalQuestionIdInvalid).into_owned())?;
+                if text.trim().is_empty() {
+                    return Err(t(Msg::GoalAnswerEmpty).into_owned());
+                }
                 runtime.answer_goal_question(id, text.trim().into()).await?;
-                Ok("回答已交给原会话继续处理。".into())
+                Ok(t(Msg::GoalAnswerSent).into_owned())
             }
             "pause" => {
                 runtime.pause_goal().await?;
-                Ok("目标先搁着,还可以接着干。".into())
+                Ok(t(Msg::GoalSetAside).into_owned())
             }
             condition => {
                 runtime.start_goal(condition.to_string()).await?;
@@ -3983,6 +4005,32 @@ async fn run_goal(
             }
         }
     }
+}
+
+/// A waiting question as a person reads it: each one, with its choices under it.
+fn question_text(payload: &Value) -> String {
+    let Ok((questions, _)) =
+        atomcode_capabilities::tools::request_user_input::parse_batch(&payload.to_string())
+    else {
+        return t(Msg::GoalQuestionUnreadable).into_owned();
+    };
+    questions
+        .into_iter()
+        .map(|question| {
+            let choices = question
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if choices.is_empty() {
+                question.question
+            } else {
+                format!("{}\n  {choices}", question.question)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct LoopCommand(Arc<dyn crate::runtime::RuntimeCommands>);
@@ -4047,21 +4095,14 @@ async fn run_loop(
 ) -> Result<String, String> {
     {
         match args.trim() {
-            "" => Err("要一句话:每轮做什么。".into()),
+            "" => Err(t(Msg::LoopNeedsPrompt).into_owned()),
             // 同 `/goal`:问「怎么用」的绝不能把东西跑起来。
-            word if means_help(word) => Ok("/loop <每轮要做的事> —— 一遍遍地做,直到收工;\n\
-                 \u{20}   下一轮什么时候开始,由模型自己安排(schedule_wakeup)。\n\
-                 /loop 5m <每轮要做的事> —— 改成固定间隔(30s / 5m / 1h,10 秒到一天)。\n\
-                 /loop stop(或 off/clear/cancel/reset/none)—— 收工。\n\
-                 跑到第几轮了,状态行一直在说。重启不恢复。"
-                .into()),
-            word if means_status(word) => {
-                Ok("跑到第几轮了,状态行一直在说。要收工就 `/loop stop`。".into())
-            }
+            word if means_help(word) => Ok(t(Msg::LoopCommandHelp).into_owned()),
+            word if means_status(word) => Ok(t(Msg::LoopStatusHint).into_owned()),
             // 同 `/goal`:收工的几种说法都认,理由也一样。
             word if means_stop(word) => {
                 runtime.stop_loop().await?;
-                Ok("循环停了。".into())
+                Ok(t(Msg::LoopEndedByPerson).into_owned())
             }
             rest => {
                 let (first, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -4070,18 +4111,22 @@ async fn run_loop(
                     None => (rest, None),
                 };
                 if prompt.is_empty() {
-                    return Err(format!("`{first}` 是多久,可是每轮做什么?"));
+                    return Err(t(Msg::LoopIntervalOnly { word: first }).into_owned());
                 }
                 // 循环一条 `/loop` 就是循环这个循环。它不会是谁想要的,
                 // 而它的代价是每一轮都再开一个。
                 if prompt.split_whitespace().next() == Some("/loop") {
-                    return Err("`/loop` 不能循环它自己。".into());
+                    return Err(t(Msg::LoopNotItself).into_owned());
                 }
                 runtime.start_loop(prompt.to_string(), every).await?;
                 Ok(match every {
-                    None => format!("每轮都做:{prompt}"),
-                    Some(secs) => format!("每 {} 做一次:{prompt}", spoken_every(secs)),
-                })
+                    None => t(Msg::LoopStartedEach { prompt }),
+                    Some(secs) => t(Msg::LoopStartedEvery {
+                        every: &spoken_every(secs),
+                        prompt,
+                    }),
+                }
+                .into_owned())
             }
         }
     }
@@ -4089,11 +4134,12 @@ async fn run_loop(
 
 /// 一个间隔,按人写它的方式说回去。
 fn spoken_every(secs: u32) -> String {
-    match secs {
-        s if s % 3600 == 0 => format!("{} 小时", s / 3600),
-        s if s % 60 == 0 => format!("{} 分钟", s / 60),
-        s => format!("{s} 秒"),
-    }
+    t(match secs {
+        s if s % 3600 == 0 => Msg::SpanHours { n: s / 3600 },
+        s if s % 60 == 0 => Msg::SpanMinutes { n: s / 60 },
+        n => Msg::SpanSeconds { n },
+    })
+    .into_owned()
 }
 
 struct QueueCommand(Arc<dyn crate::runtime::RuntimeCommands>);
@@ -4117,10 +4163,10 @@ impl atomcode_harness::commands::CatalogCommand for QueueCommand {
     ) -> Result<String, String> {
         let text = args.trim();
         if text.is_empty() {
-            return Err("要有话可排。".into());
+            return Err(t(Msg::QueueNeedsText).into_owned());
         }
         self.0.queue_local_context(text.to_string()).await?;
-        Ok("排好了,下一轮先说这个。".into())
+        Ok(t(Msg::QueueAdded).into_owned())
     }
 }
 
@@ -4159,13 +4205,13 @@ impl PolicyCommand {
             .0
             .pending_policy()
             .await
-            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
+            .ok_or_else(|| t(Msg::PolicyNothingPending).into_owned())?;
         match policy_step(&pending, word)? {
             PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
             PolicyStep::Choices(text) => Ok(text),
             PolicyStep::Resolve(action) => {
                 self.0.resolve_policy(pending.id, action).await?;
-                Ok(format!("按 `{word}` 往下走。"))
+                Ok(t(Msg::PolicyGoingOn { word }).into_owned())
             }
         }
     }
@@ -4193,11 +4239,19 @@ fn policy_step(
         .collect::<Vec<_>>()
         .join(" | ");
     if word.is_empty() {
-        return Ok(PolicyStep::Choices(format!("可以怎么走:{choices}")));
+        return Ok(PolicyStep::Choices(
+            t(Msg::PolicyChoices { choices: &choices }).into_owned(),
+        ));
     }
     let action = PolicyCommand::action(word)
         .filter(|action| pending.actions.contains(action))
-        .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
+        .ok_or_else(|| {
+            t(Msg::PolicyNotAChoice {
+                word,
+                choices: &choices,
+            })
+            .into_owned()
+        })?;
     if action == atomcode_kernel::event::PolicyRecoveryAction::ViewSafeInstructions {
         Ok(PolicyStep::Instructions)
     } else {
@@ -4973,14 +5027,14 @@ mod tests {
 
         let from_root = super::list_worktrees(&root).expect("the list");
         assert!(
-            from_root.contains("over-here") && from_root.contains("← 当前"),
+            from_root.contains("over-here") && from_root.contains("← current"),
             "the main checkout is marked: {from_root}"
         );
 
         let from_inside = super::list_worktrees(&at).expect("the list");
         let current = from_inside
             .lines()
-            .find(|line| line.contains("← 当前"))
+            .find(|line| line.contains("← current"))
             .unwrap_or_else(|| panic!("a current one: {from_inside}"));
         assert!(
             current.contains("over-here") && current.contains(&at.display().to_string()),
@@ -5721,18 +5775,12 @@ mod tests {
                 "`{unparseable}` is refused rather than recapped"
             );
         }
-        // And the words are the person's language, like the template is.
-        let WorklogPrompt::Unusable(zh) =
-            worklog_prompt_at("nope", day, root.path(), false, "AtomCode")
-        else {
-            panic!("usage");
-        };
-        let WorklogPrompt::Unusable(en) =
+        let WorklogPrompt::Unusable(said) =
             worklog_prompt_at("nope", day, root.path(), true, "AtomCode")
         else {
             panic!("usage");
         };
-        assert!(zh.contains("用法") && en.contains("Usage"), "{zh} / {en}");
+        assert!(said.contains("Usage"), "{said}");
     }
 }
 

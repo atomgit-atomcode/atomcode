@@ -412,7 +412,8 @@ async fn stream_once(
     first_content: Option<std::time::Duration>,
     loop_retried: &std::sync::atomic::AtomicBool,
 ) -> Result<ModelResponse, RequestError> {
-    use atomcode_kernel::reasoning_loop::{REASONING_LOOP_CODE, RETRY_NOTICE, STOP_NOTICE};
+    use atomcode_config::i18n::{t, Msg};
+    use atomcode_kernel::reasoning_loop::REASONING_LOOP_CODE;
     loop {
         let started = tokio::time::Instant::now();
         let result = stream_attempt(
@@ -464,25 +465,29 @@ async fn stream_once(
         }) {
             return Err(RequestError {
                 code: Some(atomcode_kernel::provider::REQUEST_RECOVERY_EXHAUSTED_CODE.into()),
-                ..RequestError::message("检测到推理复读，已停止：自动恢复预算已用尽。")
+                ..RequestError::message(t(Msg::ReasoningLoopBudgetSpent))
             });
         }
         let retry = !loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let detail = if retry { RETRY_NOTICE } else { STOP_NOTICE };
+        let detail = t(if retry {
+            Msg::ReasoningLoopRetry
+        } else {
+            Msg::ReasoningLoopStopped
+        });
         crate::session::commit(
             ctx,
             session,
             SessionEvent::Notice {
                 turn,
                 notice: crate::session::NoticeKind::ProviderRetry,
-                detail: detail.into(),
+                detail: detail.to_string(),
                 retry: None,
             },
         );
         if !retry {
             return Err(RequestError {
                 code: Some(REASONING_LOOP_CODE.into()),
-                ..RequestError::message(STOP_NOTICE)
+                ..RequestError::message(detail)
             });
         }
         // The caller races this entire operation with cancellation. Each actual
@@ -494,11 +499,6 @@ async fn stream_once(
 /// How long one request may go without any content, over all its attempts: two
 /// default first-content deadlines, or two of the configured one when longer.
 const SILENT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
-
-/// Said when a reply is stopped for repeating itself. The turn ends there: a
-/// background job's completion still starts the next one.
-const REPLY_LOOP_NOTICE: &str =
-    "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送“继续”或换用其他模型。";
 
 enum StreamAttemptError {
     Request(RequestError),
@@ -666,7 +666,12 @@ async fn stream_attempt(
                         SessionEvent::Notice {
                             turn,
                             notice: crate::session::NoticeKind::OutputLeftCutOff,
-                            detail: REPLY_LOOP_NOTICE.into(),
+                            detail: atomcode_config::i18n::t(
+                                // The turn ends there: a background job's completion
+                                // still starts the next one.
+                                atomcode_config::i18n::Msg::ReplyLoopStopped,
+                            )
+                            .into_owned(),
                             retry: None,
                         },
                     );
@@ -1730,7 +1735,7 @@ mod content_deadline_tests {
             "stopped before the output limit, so nothing asks to continue it"
         );
         assert!(log.events().iter().any(|event| matches!(&event.event,
-            SessionEvent::Notice { detail, .. } if detail.contains("重复"))));
+            SessionEvent::Notice { detail, .. } if detail.contains("repeating itself"))));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

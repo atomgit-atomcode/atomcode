@@ -243,10 +243,10 @@ fn escalated_summary_tokens(window: u32, first: u32) -> Option<u32> {
 /// Summary calls use the provider's configured first-content and idle watchdogs.
 /// Active reasoning or text can continue indefinitely; there is no total deadline.
 const SUMMARY_TIMEOUT_NOTE: &str =
-    "[系统] 本次 AI 摘要等待首响应或后续内容超时，已保留对话，仅精简较大的工具输出。可稍后重试 /compact。";
+    "[system] The AI summary timed out waiting for a first or further response. The conversation was kept; only large tool outputs were shortened. /compact can be tried again later.";
 
 const SUMMARY_FAILURE_NOTE: &str =
-    "[系统] 本次 AI 摘要失败或未返回有效内容，已保留对话，仅精简较大的工具输出。可稍后重试 /compact 或检查模型访问权限。";
+    "[system] The AI summary failed or returned nothing usable. The conversation was kept; only large tool outputs were shortened. Try /compact again later, or check access to the model.";
 
 /// System prompt for the anchored compaction summary LLM call.
 const SUMMARY_SYSTEM_PROMPT: &str =
@@ -4020,7 +4020,7 @@ mod tests {
             .resume_note
             .expect("timeout must surface a user-facing notice");
         assert!(
-            note.contains("超时"),
+            note.contains("timed out"),
             "notice should explain the timeout: {note:?}"
         );
     }

@@ -2,8 +2,9 @@
 use serde::{Deserialize, Serialize};
 
 pub const REASONING_LOOP_CODE: &str = "reasoning_loop_detected";
-pub const RETRY_NOTICE: &str = "检测到推理复读，正在重新生成（1/1）...";
-pub const STOP_NOTICE: &str = "再次检测到推理复读，已停止生成。请调整提示或模型后重试。";
+pub const RETRY_NOTICE: &str =
+    "The model was repeating its reasoning; generating the reply again (1/1)...";
+pub const STOP_NOTICE: &str = "The model repeated its reasoning again, so the reply was stopped. Change the prompt or the model, then try again.";
 const MIN_TAIL_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

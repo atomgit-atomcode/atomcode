@@ -508,7 +508,45 @@ fn build_i18n_command() -> clap::Command {
         .mut_subcommand("setup", |s| s.about(t(Msg::CliAboutSetup).into_owned()))
         .mut_subcommand("hooks", |s| s.about(t(Msg::CliAboutHooks).into_owned()));
 
-    cmd
+    match atomcode_config::i18n::current_locale() {
+        atomcode_config::locale::Locale::ZhCn => with_chinese_help(cmd, ""),
+        atomcode_config::locale::Locale::En => cmd,
+    }
+}
+
+/// The rest of the help in Chinese, for every command and flag below `path`.
+/// The English is the doc comment on the clap definition itself.
+fn with_chinese_help(mut cmd: clap::Command, path: &str) -> clap::Command {
+    use clap::builder::{Resettable, StyledStr};
+    // A summary for lists and `-h`, the whole text for `--help`.
+    fn said(path: &str) -> Option<(StyledStr, Resettable<StyledStr>)> {
+        let text = atomcode_i18n::cli_help::zh(path)?
+            .replace("{dir}", atomcode_config::distribution::HOME_DIR_NAME);
+        Some(match text.split_once("\n\n") {
+            Some((summary, _)) => (summary.to_owned().into(), Some(text.into()).into()),
+            None => (text.into(), None.into()),
+        })
+    }
+    if let Some((summary, whole)) = said(path) {
+        cmd = cmd.about(summary).long_about(whole);
+    }
+    cmd = cmd.mut_args(|arg| match said(&help_path(path, &arg)) {
+        Some((summary, whole)) => arg.help(summary).long_help(whole),
+        None => arg,
+    });
+    cmd.mut_subcommands(|sub| {
+        let path = format!("{path} {}", sub.get_name());
+        with_chinese_help(sub, path.trim_start())
+    })
+}
+
+/// What `atomcode_i18n::cli_help` calls `arg` of the command at `path`.
+fn help_path(path: &str, arg: &clap::Arg) -> String {
+    let name = match arg.get_long() {
+        Some(long) => format!("--{long}"),
+        None => format!("<{}>", arg.get_id()),
+    };
+    format!("{path} {name}").trim_start().to_owned()
 }
 
 /// Body of the detached upgrade-prep worker. One call to
@@ -923,30 +961,32 @@ enum Commands {
         #[arg(long)]
         no_auth: bool,
     },
-    /// 启动本地浏览器 webui（进程内起 server，无需额外二进制）
+    /// Start the web UI in a local browser (the server runs in this process)
     Webui {
-        /// 端口（默认 13457，刻意错开 VSCode 守护进程的 13456，避免抢端口导致扩展 401/无响应）
+        /// Port (default 13457, apart from the 13456 the VS Code extension uses)
         #[arg(long)]
         port: Option<u16>,
-        /// 绑定地址（默认 127.0.0.1；用 0.0.0.0 暴露到局域网/外网，注意仅 token 保护、无 TLS）
+        /// Address to bind (default 127.0.0.1; 0.0.0.0 opens it to the network, protected
+        /// by a token only, without TLS)
         #[arg(long)]
         host: Option<String>,
-        /// 不自动打开浏览器（脚本/桌面客户端集成场景）；访问 URL 仍会打印
+        /// Do not open a browser (for scripts and desktop clients); the URL is still printed
         #[arg(long)]
         no_open: bool,
-        /// 仅本机访问，不连接中继服务
+        /// Reachable from this machine only; do not connect to the relay
         #[arg(long)]
         local: bool,
-        /// 设为常驻服务：登录后自动运行，关掉终端也不停（仅本机 127.0.0.1）
+        /// Install as a resident service: starts at sign-in and outlives the terminal
+        /// (127.0.0.1 only)
         #[arg(long, conflicts_with_all = ["uninstall_service", "service_status"])]
         install_service: bool,
-        /// 卸载常驻服务
+        /// Remove the resident service
         #[arg(long, conflicts_with_all = ["service_status"])]
         uninstall_service: bool,
-        /// 查看常驻服务状态
+        /// Show the state of the resident service
         #[arg(long)]
         service_status: bool,
-        /// Windows 登录项内部使用：无窗口启动常驻服务后退出
+        /// Internal, for the Windows sign-in entry: start the service without a window and exit
         #[arg(long, hide = true)]
         resident_launch: bool,
     },
@@ -6050,6 +6090,47 @@ fn install_panic_hook(telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>) 
 
 #[cfg(test)]
 mod tests {
+    /// Every command and flag that has help has it in the language in use. The
+    /// doc comments are the English, so one written in Chinese is caught too.
+    #[test]
+    fn help_is_in_the_language_in_use() {
+        use clap::CommandFactory;
+        type Said<'a> = [Option<&'a clap::builder::StyledStr>; 2];
+        fn walk(cmd: &clap::Command, path: &str, found: &mut Vec<(String, String)>) {
+            fn add(path: &str, said: Said, found: &mut Vec<(String, String)>) {
+                let said = said.into_iter().flatten();
+                found.extend(said.map(|said| (path.to_owned(), said.to_string())));
+            }
+            for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                let said = [arg.get_help(), arg.get_long_help()];
+                add(&super::help_path(path, arg), said, found);
+            }
+            for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+                let path = format!("{path} {}", sub.get_name());
+                let path = path.trim_start();
+                add(path, [sub.get_about(), sub.get_long_about()], found);
+                walk(sub, path, found);
+            }
+        }
+        let chinese = |text: &str| text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        // These test binaries run in Chinese; the English is the definitions.
+        let _guard = atomcode_i18n::test_lock();
+        for (command, zh) in [
+            (super::build_i18n_command(), true),
+            (super::Cli::command(), false),
+        ] {
+            let mut found = Vec::new();
+            walk(&command, "", &mut found);
+            assert!(found.len() > 200, "only {} texts", found.len());
+            assert!(
+                !found.iter().any(|(_, text)| text.contains("{dir}")),
+                "the directory's name is filled in"
+            );
+            found.retain(|(_, text)| chinese(text) != zh);
+            assert!(found.is_empty(), "Chinese expected: {zh}: {found:#?}");
+        }
+    }
+
     /// The option table in `worker_threads` is in step with the real parser.
     ///
     /// An option added to the parser and forgotten in the table would let its

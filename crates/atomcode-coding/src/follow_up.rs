@@ -1,6 +1,7 @@
 //! Explicit user-authored follow-ups. Execution is delegated to the existing
 //! automation worker; the foreground runtime keeps its session binding.
 use crate::config::CodingAgentConfig;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::{FollowUpTask, Schedule, ScheduleTask};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -65,7 +66,7 @@ impl NewSession {
     fn task(&self, source_session: &str, source_turn: u64) -> ScheduleTask {
         ScheduleTask {
             id: self.id.clone(),
-            title: "One-shot follow-up / 一次性后续任务".into(),
+            title: t(Msg::FollowUpTitle).into_owned(),
             prompt: format!(
                 "[Automatic follow-up / 自动后续任务 — user preset]\n{}",
                 self.prompt
@@ -114,17 +115,16 @@ impl NewSession {
             &config.working_dir,
             cancel,
         )?;
-        Ok(format!(
-            "Follow-up / 后续任务 {}: {}{}",
-            self.id,
-            receipt["state"]
+        let launched = t(Msg::FollowUpLaunched {
+            id: &self.id,
+            state: receipt["state"]
                 .as_str()
                 .ok_or("invalid follow-up admission response")?,
-            receipt["error"]
-                .as_str()
-                .map(|error| format!(" — {error}"))
-                .unwrap_or_default()
-        ))
+        });
+        Ok(match receipt["error"].as_str() {
+            Some(error) => format!("{launched} — {error}"),
+            None => launched.into_owned(),
+        })
     }
 }
 pub(crate) fn history(config: &CodingAgentConfig, id: Option<&str>) -> Result<String, String> {
