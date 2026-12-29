@@ -225,6 +225,14 @@ async fn git_raw(
     if args.first() != Some(&"commit") {
         command.env("GIT_LITERAL_PATHSPECS", "1");
     }
+    // Cargo turns hooks off for the programs it starts (`.cargo/config.toml`), and
+    // that wins over the hooks a test puts in its repository. A test's Git reads
+    // the repository's own settings: neither that one nor the developer's.
+    #[cfg(test)]
+    command
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
     atomcode_capabilities::process_utils::suppress_console_window(&mut command);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().ok_or("Git stdout unavailable")?;
