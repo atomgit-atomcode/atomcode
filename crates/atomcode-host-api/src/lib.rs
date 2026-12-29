@@ -129,10 +129,11 @@ pub enum HostCommand {
         turn: u64,
         scope: atomcode_kernel::session::RewindScope,
         based_on: SeqNo,
-        /// The person was shown the files of [`HostError::RewindTakesOtherEdits`] and
-        /// goes back all the same.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        take_other_edits: bool,
+        /// The `seen` of the [`HostError::RewindTakesOtherEdits`] the person was shown and
+        /// goes back all the same. It answers for that list only: if something else would
+        /// be lost by now, the same error comes back with the new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agreed: Option<String>,
     },
     /// The model `session`'s requests go to from now on, by the id a person
     /// picks it by.
@@ -1811,11 +1812,12 @@ pub enum HostError {
     CodeRewindUnavailable {
         message: String,
     },
-    /// Going back would also undo changes made to these files between turns: by hand, or
-    /// by something still running then. Nothing was touched; ask the person, and send the
-    /// rewind again with `take_other_edits` if they agree.
+    /// Going back would also undo changes to these files that no turn is known to have
+    /// made: by hand, or by something still running between two turns. Nothing was touched;
+    /// ask the person, and send the rewind again with `seen` as its `agreed` if they agree.
     RewindTakesOtherEdits {
         files: Vec<String>,
+        seen: String,
     },
     /// The conversation moved on since the fact the command was based on.
     Stale {
@@ -2002,7 +2004,7 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Both,
                 based_on: 40,
-                take_other_edits: true,
+                agreed: Some("4f2a".into()),
             },
             HostCommand::SwitchModel {
                 session: "a".into(),
@@ -2863,6 +2865,7 @@ mod tests {
             },
             HostError::RewindTakesOtherEdits {
                 files: vec!["src/parser.rs".into()],
+                seen: "4f2a".into(),
             },
             HostError::Stale { current: 42 },
             HostError::NotFound,

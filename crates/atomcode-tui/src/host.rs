@@ -5005,14 +5005,14 @@ impl Host {
         true
     }
 
-    /// The host did nothing yet: these files were also changed between turns, and the
-    /// person has to say whether that goes too. False when the panel is no longer up.
-    pub fn rewind_other_edits(&self, files: Vec<String>) -> bool {
+    /// The host did nothing yet: these files may hold the person's own changes, and they
+    /// have to say whether those go too. False when the panel is no longer up.
+    pub fn rewind_other_edits(&self, files: Vec<String>, seen: String) -> bool {
         let mut m = self.moment.write().expect("moment poisoned");
         let Some(panel) = m.rewind_panel.as_mut() else {
             return false;
         };
-        panel.ask_about(files);
+        panel.ask_about(files, seen);
         true
     }
 
@@ -5022,11 +5022,13 @@ impl Host {
         &self,
         press: crate::surface::KeyPress,
     ) -> (bool, Option<crate::rewind::Step>) {
+        let drawn = self.hits.lock().expect("hits poisoned").rewind;
         let mut m = self.moment.write().expect("moment poisoned");
         let view = m.rewind.clone();
         let Some(panel) = m.rewind_panel.as_mut() else {
             return (false, None);
         };
+        panel.page = drawn.map_or(0, |rect| crate::modules::rewind::files_in(panel, rect));
         let before = panel.clone();
         let step = crate::rewind::key(&view, panel, press);
         let changed = *panel != before;
@@ -5042,15 +5044,10 @@ impl Host {
 
     /// The wheel over the rewind panel walks its list.
     pub fn rewind_wheel(&self, x: u16, y: u16, by: i32) -> bool {
-        let over = self
-            .hits
-            .lock()
-            .expect("hits poisoned")
-            .rewind
-            .is_some_and(|rect| rect.contains(x, y));
-        if !over {
+        let drawn = self.hits.lock().expect("hits poisoned").rewind;
+        let Some(rect) = drawn.filter(|rect| rect.contains(x, y)) else {
             return false;
-        }
+        };
         let mut m = self.moment.write().expect("moment poisoned");
         let rows = match m.rewind_panel.as_ref() {
             // A rewind in flight has no list to walk, and the wheel is still the
@@ -5062,6 +5059,11 @@ impl Host {
         let Some(panel) = m.rewind_panel.as_mut() else {
             return false;
         };
+        if panel.stage == crate::rewind::Stage::OtherEdits {
+            panel.page = crate::modules::rewind::files_in(panel, rect);
+            panel.scroll_files(by);
+            return true;
+        }
         let want = match by < 0 {
             true => panel.cursor.saturating_sub(by.unsigned_abs() as usize),
             false => panel.cursor.saturating_add(by as usize),

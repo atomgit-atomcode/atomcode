@@ -338,9 +338,13 @@ pub enum WorkspaceCheckpointError {
     },
     InvalidPath(String),
     Conflicts(Vec<String>),
-    /// Files a rewind would take back that were also changed between two turns: by hand,
-    /// or by something still running then. Nothing was touched yet; the person decides.
-    OtherEdits(Vec<String>),
+    /// Files a rewind would take back that may hold changes no turn it passes is known to
+    /// have made: by hand, or by something still running between two turns. Nothing was
+    /// touched yet; the person decides, and `seen` stands for exactly this list.
+    OtherEdits {
+        files: Vec<String>,
+        seen: String,
+    },
     Persistence(String),
     Compensation {
         operation: String,
@@ -370,10 +374,10 @@ impl fmt::Display for WorkspaceCheckpointError {
                     paths.join(", ")
                 )
             }
-            Self::OtherEdits(paths) => write!(
+            Self::OtherEdits { files, .. } => write!(
                 f,
-                "these files were also changed between turns, and going back undoes that too: {}",
-                paths.join(", ")
+                "these files may hold changes not made in a turn, and going back undoes those too: {}",
+                files.join(", ")
             ),
         }
     }
@@ -1900,26 +1904,32 @@ impl WorkspaceCheckpoint {
         Ok(changed)
     }
 
-    /// Which of `files` were changed between the turns `points` record, and so by none of
-    /// them: what one turn left is not what the next one found. A turn without snapshots
-    /// counts as between, for nobody can say what it did.
-    pub(super) fn changed_between_turns(
+    /// Which of `files` changed on the way from `target` to `current` other than in one of
+    /// `turns`. Whatever lies between the snapshots of two turns is such a change, and so is
+    /// all a turn without snapshots did: nobody can tell it from the person's.
+    pub(super) fn changed_outside_turns(
         &self,
-        points: &[RewindPoint],
+        target: &str,
+        current: &str,
+        turns: &[RewindPoint],
         files: &[String],
     ) -> Result<Vec<String>, WorkspaceCheckpointError> {
-        let trees: Vec<(&str, &str)> = points
+        let known = turns
             .iter()
-            .filter_map(|point| Some((point.before_tree.as_deref()?, point.after_tree.as_deref()?)))
-            .collect();
+            .filter_map(|turn| Some((turn.before_tree.as_deref()?, turn.after_tree.as_deref()?)));
         let _guard = self.guard();
         self.with_process_lock(|| {
             let mut found = BTreeSet::new();
-            for turns in trees.windows(2) {
-                let (left, next_found) = (turns[0].1, turns[1].0);
-                if left != next_found {
-                    found.extend(self.conflicts_locked(left, next_found, files)?);
+            let mut at = target;
+            for (before, after) in known.chain([(current, current)]) {
+                if at != before {
+                    match self.conflicts_locked(at, before, files) {
+                        Ok(changed) => found.extend(changed),
+                        // A snapshot that cannot be read says nothing about any of them.
+                        Err(_) => return Ok(files.to_vec()),
+                    }
                 }
+                at = after;
             }
             Ok(found.into_iter().collect())
         })

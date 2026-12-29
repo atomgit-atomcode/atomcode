@@ -2718,7 +2718,7 @@ impl HostControl for RuntimeControl {
                 turn,
                 scope,
                 based_on,
-                take_other_edits,
+                agreed,
             } => {
                 self.addressed(&session)?;
                 self.fresh(&session, based_on)?;
@@ -2735,7 +2735,7 @@ impl HostControl for RuntimeControl {
                 };
                 let rewound = self
                     .handle
-                    .rewind(turn, scope, take_other_edits)
+                    .rewind(turn, scope, agreed)
                     .await
                     .map_err(refused)?;
                 Ok(HostReply::Undone {
@@ -3865,8 +3865,8 @@ pub fn refused(error: RuntimeError) -> HostError {
             RuntimeError::CodeRewindUnavailable(message) => {
                 HostError::CodeRewindUnavailable { message }
             }
-            RuntimeError::RewindTakesOtherEdits { files } => {
-                HostError::RewindTakesOtherEdits { files }
+            RuntimeError::RewindTakesOtherEdits { files, seen } => {
+                HostError::RewindTakesOtherEdits { files, seen }
             }
             // Not the host's: a stale question is the handle protocol's, and a
             // policy intervention belongs to the row that raises it.

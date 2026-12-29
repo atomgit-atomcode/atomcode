@@ -10195,12 +10195,14 @@ impl atomcode_tui::rewind::Rewind for FakeRewind {
         &self,
         turn: u64,
         scope: atomcode_tui::rewind::Scope,
-        take_other_edits: bool,
+        agreed: Option<String>,
     ) -> Result<atomcode_tui::rewind::Done, atomcode_tui::rewind::Undelivered> {
-        if !take_other_edits && !self.other_edits.is_empty() {
-            return Err(atomcode_tui::rewind::Undelivered::OtherEdits(
-                self.other_edits.clone(),
-            ));
+        let seen = self.other_edits.join(" ");
+        if !self.other_edits.is_empty() && agreed.as_ref() != Some(&seen) {
+            return Err(atomcode_tui::rewind::Undelivered::OtherEdits {
+                files: self.other_edits.clone(),
+                seen,
+            });
         }
         self.did
             .lock()
@@ -10310,6 +10312,49 @@ async fn rewind_names_edits_made_between_turns_and_waits() {
     s.term.press(KeyPress::plain(Key::Enter));
     until(&s, "已还原 3 个文件").await;
     assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
+}
+
+/// In a short window the list of files gives way, not the choice: both answers and the
+/// keys stay on screen, and the rest of the files can be paged to.
+#[tokio::test]
+async fn a_short_window_still_shows_what_a_rewind_asks() {
+    let dir = scratch("rewind-short");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: (10..21).map(|n| format!("notes-{n}.md")).collect(),
+    });
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    s.term.resize(80, 16);
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    s.quiet().await;
+    s.term.type_line("/rewind");
+    until(&s, "（当前）").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+    }
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes-10.md").await;
+    let mut listed = String::new();
+    for _ in 0..11 {
+        let screen = s.screen();
+        for must in ["先不回退", "照样回退", "回上一步", "PgUp/PgDn"] {
+            assert!(screen.contains(must), "少了 {must}:\n{screen}");
+        }
+        listed.push_str(&screen);
+        s.term.press(KeyPress::plain(Key::PageDown));
+        s.quiet().await;
+    }
+    for n in 10..21 {
+        assert!(listed.contains(&format!("notes-{n}.md")), "翻不到 {n}");
+    }
+    assert!(port.did.lock().unwrap().is_empty(), "翻页不等于答应");
     task.abort();
     let _ = task.await;
 }

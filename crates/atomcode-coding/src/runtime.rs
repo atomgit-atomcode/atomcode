@@ -1223,10 +1223,12 @@ pub enum RuntimeError {
         turn_id: u64,
     },
     CodeRewindUnavailable(String),
-    /// Going back would also undo changes made to these files between turns, and the
-    /// person has not agreed to that. Nothing was touched.
+    /// Going back would also undo changes to these files that no turn is known to have
+    /// made, and the person has not agreed to that. Nothing was touched. `seen` stands for
+    /// this list when they do.
     RewindTakesOtherEdits {
         files: Vec<String>,
+        seen: String,
     },
 }
 
@@ -1272,9 +1274,9 @@ impl fmt::Display for RuntimeError {
             Self::CodeRewindUnavailable(reason) => {
                 write!(f, "code rewind is unavailable: {reason}")
             }
-            Self::RewindTakesOtherEdits { files } => write!(
+            Self::RewindTakesOtherEdits { files, .. } => write!(
                 f,
-                "these files were also changed between turns, and going back undoes that too: {}",
+                "these files may hold changes not made in a turn, and going back undoes those too: {}",
                 files.join(", ")
             ),
         }
@@ -2576,7 +2578,7 @@ impl CodingRuntimeHandle {
             DriverCommand::Rewind { turn_id, scope } => {
                 let handle = self.clone();
                 tokio::spawn(async move {
-                    let _ = handle.rewind(turn_id, scope, false).await;
+                    let _ = handle.rewind(turn_id, scope, None).await;
                 });
                 return Ok(());
             }
@@ -4046,16 +4048,17 @@ impl CodingRuntimeHandle {
         result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
-    /// `take_other_edits`: the person was told which files were also changed between
-    /// turns ([`RuntimeError::RewindTakesOtherEdits`]) and goes back all the same.
+    /// `agreed`: the `seen` of the files the person was shown
+    /// ([`RuntimeError::RewindTakesOtherEdits`]) and goes back all the same. If that is no
+    /// longer what would be lost, they are asked again.
     pub async fn rewind(
         &self,
         turn_id: u64,
         scope: RewindScope,
-        take_other_edits: bool,
+        agreed: Option<String>,
     ) -> Result<RewindResult, RuntimeError> {
         let catalog = self.rewind_points().await?;
-        self.rewind_from_catalog(catalog, turn_id, scope, take_other_edits)
+        self.rewind_from_catalog(catalog, turn_id, scope, agreed)
             .await
     }
 
@@ -4069,7 +4072,7 @@ impl CodingRuntimeHandle {
         catalog: RewindCatalog,
         turn_id: u64,
         scope: RewindScope,
-        take_other_edits: bool,
+        agreed: Option<String>,
     ) -> Result<RewindResult, RuntimeError> {
         let point = catalog
             .points
@@ -4108,7 +4111,7 @@ impl CodingRuntimeHandle {
                 expected_revision: catalog.revision,
                 point: point.clone(),
                 restore_code: scope.restores_code(),
-                take_other_edits,
+                agreed,
                 target_snapshot: undo.as_ref().map(|undo| undo.snapshot.clone()),
                 recovery_tx: self.tx.clone(),
                 done: begin_done,
@@ -5338,7 +5341,7 @@ pub enum CodingRuntimeControl {
         expected_revision: u64,
         point: RewindPoint,
         restore_code: bool,
-        take_other_edits: bool,
+        agreed: Option<String>,
         target_snapshot: Option<SessionSnapshot>,
         recovery_tx: mpsc::UnboundedSender<CodingRuntimeControl>,
         done: oneshot::Sender<Result<RewindTransactionGuard, RuntimeError>>,
@@ -8299,7 +8302,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         expected_revision,
                         point,
                         restore_code,
-                        take_other_edits,
+                        agreed,
                         target_snapshot,
                         recovery_tx,
                         done,
@@ -8343,7 +8346,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let hook = Arc::clone(&hook);
                         let point = point.clone();
                         let receipt = match tokio::task::spawn_blocking(move || {
-                            hook.begin_rewind(&point, restore_code, take_other_edits, target_snapshot)
+                            hook.begin_rewind(&point, restore_code, agreed.as_deref(), target_snapshot)
                         })
                         .await
                         {
@@ -8368,8 +8371,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                 }
                                 let error = match error {
-                                    atomcode_capabilities::session::WorkspaceCheckpointError::OtherEdits(files) => {
-                                        RuntimeError::RewindTakesOtherEdits { files }
+                                    atomcode_capabilities::session::WorkspaceCheckpointError::OtherEdits { files, seen } => {
+                                        RuntimeError::RewindTakesOtherEdits { files, seen }
                                     }
                                     error if restore_code => {
                                         RuntimeError::CodeRewindUnavailable(error.to_string())
@@ -26594,7 +26597,7 @@ type = "openai"
 
         let code_error = runtime
             .handle
-            .rewind(catalog.points[0].turn_id, RewindScope::Code, false)
+            .rewind(catalog.points[0].turn_id, RewindScope::Code, None)
             .await
             .unwrap_err();
         assert!(matches!(code_error, RuntimeError::CodeRewindUnavailable(_)));
@@ -26602,7 +26605,7 @@ type = "openai"
 
         let result = runtime
             .handle
-            .rewind(catalog.points[0].turn_id, RewindScope::Conversation, false)
+            .rewind(catalog.points[0].turn_id, RewindScope::Conversation, None)
             .await
             .unwrap();
         assert_eq!(result.scope, RewindScope::Conversation);
@@ -26684,7 +26687,7 @@ type = "openai"
 
         let result = runtime
             .handle
-            .rewind(point.turn_id, RewindScope::Code, false)
+            .rewind(point.turn_id, RewindScope::Code, None)
             .await
             .unwrap();
 
@@ -26715,7 +26718,7 @@ type = "openai"
 
         let result = runtime
             .handle
-            .rewind(point.turn_id, RewindScope::ConversationAndCode, false)
+            .rewind(point.turn_id, RewindScope::ConversationAndCode, None)
             .await
             .unwrap();
 
@@ -26750,7 +26753,7 @@ type = "openai"
 
         let error = runtime
             .handle
-            .rewind(point.turn_id, RewindScope::Code, false)
+            .rewind(point.turn_id, RewindScope::Code, None)
             .await
             .unwrap_err();
 
@@ -26771,7 +26774,7 @@ type = "openai"
 
         let error = runtime
             .handle
-            .rewind(point.turn_id, RewindScope::ConversationAndCode, false)
+            .rewind(point.turn_id, RewindScope::ConversationAndCode, None)
             .await
             .unwrap_err();
 
@@ -26808,7 +26811,7 @@ type = "openai"
                 expected_revision: catalog.revision,
                 point: point.clone(),
                 restore_code: true,
-                take_other_edits: false,
+                agreed: None,
                 target_snapshot: None,
                 recovery_tx: runtime.handle.tx.clone(),
                 done,
@@ -26855,7 +26858,7 @@ type = "openai"
                 expected_revision: catalog.revision,
                 point: point.clone(),
                 restore_code: true,
-                take_other_edits: false,
+                agreed: None,
                 target_snapshot: None,
                 recovery_tx: runtime.handle.tx.clone(),
                 done,
@@ -26901,7 +26904,7 @@ type = "openai"
                 expected_revision: catalog.revision,
                 point,
                 restore_code: true,
-                take_other_edits: false,
+                agreed: None,
                 target_snapshot: Some(target_snapshot.clone()),
                 recovery_tx: runtime.handle.tx.clone(),
                 done,
@@ -26946,7 +26949,7 @@ type = "openai"
 
         let error = runtime
             .handle
-            .rewind_from_catalog(stale, point.turn_id, RewindScope::Conversation, false)
+            .rewind_from_catalog(stale, point.turn_id, RewindScope::Conversation, None)
             .await
             .unwrap_err();
 

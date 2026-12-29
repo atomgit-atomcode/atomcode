@@ -1681,9 +1681,11 @@ fn runtime_errors_are_host_errors_by_the_table() {
         (
             RuntimeError::RewindTakesOtherEdits {
                 files: vec!["a.rs".into()],
+                seen: "4f2a".into(),
             },
             HostError::RewindTakesOtherEdits {
                 files: vec!["a.rs".into()],
+                seen: "4f2a".into(),
             },
         ),
     ];
@@ -2206,7 +2208,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
                 turn: 999,
                 scope: atomcode_kernel::session::RewindScope::Conversation,
                 based_on,
-                take_other_edits: false,
+                agreed: None,
             })
             .await,
         Err(HostError::RewindPointNotFound { turn: 999 })
@@ -2218,7 +2220,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
             turn: two,
             scope: atomcode_kernel::session::RewindScope::Conversation,
             based_on,
-            take_other_edits: false,
+            agreed: None,
         })
         .await;
     assert!(
@@ -2269,21 +2271,31 @@ async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
         }
     }
     let based_on = last_seen(&seen, &session);
-    let rewind = |take_other_edits| HostCommand::Rewind {
+    let rewind = |agreed: Option<String>| HostCommand::Rewind {
         session: session.clone(),
         turn: 1,
         scope: RewindScope::Both,
         based_on,
-        take_other_edits,
+        agreed,
     };
+    let refused = connection.control.call(rewind(None)).await;
+    let Err(HostError::RewindTakesOtherEdits { files, seen }) = refused else {
+        panic!("the edit between the turns is asked about: {refused:?}");
+    };
+    assert_eq!(files, ["notes.txt"]);
     assert_eq!(
-        connection.control.call(rewind(false)).await,
+        connection
+            .control
+            .call(rewind(Some("another list".into())))
+            .await,
         Err(HostError::RewindTakesOtherEdits {
-            files: vec!["notes.txt".into()],
-        })
+            files,
+            seen: seen.clone(),
+        }),
+        "agreeing to something else is not agreeing to this"
     );
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine\n");
-    let rewound = connection.control.call(rewind(true)).await;
+    let rewound = connection.control.call(rewind(Some(seen))).await;
     assert!(
         matches!(&rewound, Ok(HostReply::Undone { prompt: Some(p), restored_files }) if p == "one" && restored_files == &["notes.txt"]),
         "{rewound:?}"
@@ -2349,7 +2361,7 @@ async fn a_turn_logs_the_checkpoint_it_started_from_and_so_does_a_workspace_rewi
             turn: one,
             scope: RewindScope::Both,
             based_on,
-            take_other_edits: false,
+            agreed: None,
         })
         .await;
     assert!(

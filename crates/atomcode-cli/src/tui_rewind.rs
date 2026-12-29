@@ -110,7 +110,7 @@ impl Rewind for RewindPort {
         &self,
         turn: u64,
         scope: Scope,
-        take_other_edits: bool,
+        agreed: Option<String>,
     ) -> Result<Done, Undelivered> {
         let (control, session, based_on) = self.link().map_err(Undelivered::Failed)?;
         let scope = match scope {
@@ -125,7 +125,7 @@ impl Rewind for RewindPort {
                 turn,
                 scope,
                 based_on,
-                take_other_edits,
+                agreed,
             })
             .await
         {
@@ -142,8 +142,8 @@ impl Rewind for RewindPort {
                 })
                 .into_owned(),
             )),
-            Err(atomcode_host_api::HostError::RewindTakesOtherEdits { files }) => {
-                Err(Undelivered::OtherEdits(files))
+            Err(atomcode_host_api::HostError::RewindTakesOtherEdits { files, seen }) => {
+                Err(Undelivered::OtherEdits { files, seen })
             }
             Err(error) => Err(Undelivered::Failed(said(error))),
         }

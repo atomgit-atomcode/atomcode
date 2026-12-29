@@ -445,6 +445,11 @@ pub enum Msg<'a> {
     RewindOtherEditsMore {
         files: usize,
     },
+    /// Files of that list out of view, above and below, and the keys that show them.
+    RewindOtherEditsHidden {
+        above: usize,
+        below: usize,
+    },
     /// The workspace half is off in this build, and how to turn it on.
     RewindCodeNotEnabled,
     /// This session is not written down, so there is nothing to put back.
@@ -1122,6 +1127,10 @@ pub enum Msg<'a> {
     },
     RewindTypedConfirm {
         typed: &'a str,
+    },
+    /// A word after the scope that is not the confirmation, or one after that.
+    RewindTypedAstray {
+        what: &'a str,
     },
     RewindRestored {
         files: usize,

@@ -218,6 +218,17 @@ pub struct AgentClient {
     /// panel, and a later explicit switch has to be able to take it back.
     auto_use: Mutex<AutoUse>,
     auto_use_requests: AtomicU64,
+    listed_rewind: Mutex<Option<ListedRewind>>,
+}
+
+/// The files a typed `/rewind` was last refused over, as the person saw them listed. What
+/// they type to go on anyway answers for this list, and for this rewind only.
+pub(crate) struct ListedRewind {
+    pub session: String,
+    pub turn: u64,
+    pub scope: atomcode_kernel::session::RewindScope,
+    /// The host's `seen` for the list.
+    pub seen: String,
 }
 
 /// Where the one add-and-use stands ([`AgentClient::claim_auto_use`]).
@@ -348,6 +359,26 @@ impl AgentClient {
     /// The session this screen follows — the lead, when there is a team.
     pub fn root(&self) -> String {
         self.view.lock().expect("client poisoned").root.clone()
+    }
+
+    pub(crate) fn listed_rewind(&self, listed: ListedRewind) {
+        *self.listed_rewind.lock().expect("client poisoned") = Some(listed);
+    }
+
+    /// What a typed confirmation of this rewind answers for: nothing, unless its files are
+    /// the ones listed last.
+    pub(crate) fn agreed_rewind(
+        &self,
+        session: &str,
+        turn: u64,
+        scope: atomcode_kernel::session::RewindScope,
+    ) -> Option<String> {
+        self.listed_rewind
+            .lock()
+            .expect("client poisoned")
+            .as_ref()
+            .filter(|it| it.session == session && it.turn == turn && it.scope == scope)
+            .map(|it| it.seen.clone())
     }
 
     /// The last fact of the session this screen follows — what a host command
@@ -7406,7 +7437,7 @@ impl Tui {
         let Step::Go {
             turn,
             scope,
-            take_other_edits,
+            agreed,
         } = step
         else {
             return;
@@ -7425,7 +7456,7 @@ impl Tui {
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
-            let done = port.rewind(turn, scope, take_other_edits).await;
+            let done = port.rewind(turn, scope, agreed).await;
             // The panel first: whatever happened, that trip is over.
             host.rewind_busy(None);
             match done {
@@ -7446,8 +7477,8 @@ impl Tui {
                         }
                     }
                 }
-                Err(crate::rewind::Undelivered::OtherEdits(files)) => {
-                    host.rewind_other_edits(files);
+                Err(crate::rewind::Undelivered::OtherEdits { files, seen }) => {
+                    host.rewind_other_edits(files, seen);
                 }
                 Err(crate::rewind::Undelivered::Failed(why)) => {
                     host.rewind_note(Some(crate::rewind::failure(&why)));

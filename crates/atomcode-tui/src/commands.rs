@@ -2343,7 +2343,8 @@ impl CommandSet for SessionCommands {
                     let Some(turn) = turn else {
                         return Outcome::Do(Action::ToggleRewind);
                     };
-                    let scope = match words.next() {
+                    let scope_word = words.next();
+                    let scope = match scope_word {
                         // Both spellings of each scope are taken, in either
                         // language: what a person typed last month must keep
                         // parsing after `/language`. The panel never dispatches
@@ -2367,25 +2368,46 @@ impl CommandSet for SessionCommands {
                             )
                         }
                     };
-                    let take_other_edits = match words.next() {
-                        None => false,
-                        // i18n-exempt: user-typed alias, not shown
-                        Some("确认" | "confirm") => true,
-                        Some(other) => {
-                            return Outcome::Refused(
-                                t(Msg::RewindScopeUnknown { what: other }).into_owned(),
-                            )
-                        }
+                    let astray = |what: &str| {
+                        Outcome::Refused(
+                            crate::i18n::t_verbatim(Msg::RewindTypedAstray { what }).into_owned(),
+                        )
                     };
-                    control
+                    let agreed = match words.next() {
+                        None => None,
+                        // i18n-exempt: user-typed alias, not shown
+                        Some("确认" | "confirm") => match words.next() {
+                            None => client.agreed_rewind(&root, turn, scope),
+                            // Whatever it is, it may be the person thinking better of it.
+                            Some(more) => return astray(more),
+                        },
+                        Some(other) => return astray(other),
+                    };
+                    let reply = control
                         .call(HostCommand::Rewind {
-                            session: root,
+                            session: root.clone(),
                             turn,
                             scope,
                             based_on,
-                            take_other_edits,
+                            agreed,
                         })
-                        .await
+                        .await;
+                    if let Err(HostError::RewindTakesOtherEdits { files, seen }) = reply {
+                        client.listed_rewind(crate::plugin::ListedRewind {
+                            session: root,
+                            turn,
+                            scope,
+                            seen,
+                        });
+                        let typed = format!("{turn} {}", scope_word.unwrap_or_default());
+                        return Outcome::Refused(crate::rewind::other_edits_said(
+                            &files,
+                            &t(Msg::RewindTypedConfirm {
+                                typed: typed.trim(),
+                            }),
+                        ));
+                    }
+                    reply
                 };
                 match reply {
                     Ok(HostReply::Undone {
@@ -2403,12 +2425,6 @@ impl CommandSet for SessionCommands {
                     ))),
                     Err(HostError::Failed { message }) => {
                         Outcome::Refused(crate::rewind::failure(&message))
-                    }
-                    Err(HostError::RewindTakesOtherEdits { files }) => {
-                        Outcome::Refused(crate::rewind::other_edits_said(
-                            &files,
-                            &t(Msg::RewindTypedConfirm { typed: args.trim() }),
-                        ))
                     }
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
@@ -5651,7 +5667,7 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Code,
                 based_on: 7,
-                take_other_edits: false,
+                agreed: None,
             })
         );
     }
@@ -5665,6 +5681,7 @@ mod tests {
         host.replies.lock().unwrap().extend([
             Err(HostError::RewindTakesOtherEdits {
                 files: (0..10).map(|n| format!("src/{n}.rs")).collect(),
+                seen: "one list".into(),
             }),
             Ok(HostReply::Undone {
                 prompt: None,
@@ -5689,11 +5706,79 @@ mod tests {
         );
         assert!(matches!(
             host.asked.lock().unwrap().last(),
-            Some(HostCommand::Rewind {
-                take_other_edits: true,
-                ..
-            })
+            Some(HostCommand::Rewind { agreed: Some(seen), .. }) if seen == "one list"
         ));
+    }
+
+    /// Typing the confirmation answers for the list last shown, for that turn and scope.
+    /// With nothing listed it answers for nothing, and a list that changed is shown again.
+    #[tokio::test]
+    async fn a_typed_confirmation_answers_only_for_the_list_it_followed() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        let listed = |file: &str, seen: &str| {
+            Err(HostError::RewindTakesOtherEdits {
+                files: vec![file.into()],
+                seen: seen.into(),
+            })
+        };
+        host.replies
+            .lock()
+            .unwrap()
+            .extend([listed("notes.txt", "first"), listed("later.txt", "second")]);
+        let (app, _client, all) = following(&host);
+        let confirm = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
+        for file in ["notes.txt", "later.txt"] {
+            let Outcome::Refused(said) = all.dispatch(&confirm, &app.context()).await else {
+                panic!("{file} was not agreed to");
+            };
+            assert!(said.contains(file) && said.ends_with(&confirm), "{said}");
+        }
+        for other in ["2 both", "3 code", "2 code"] {
+            let line = t(Msg::RewindTypedConfirm { typed: other }).into_owned();
+            let _ = all.dispatch(&line, &app.context()).await;
+        }
+        let agreed: Vec<Option<String>> = host
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|asked| match asked {
+                HostCommand::Rewind { agreed, .. } => agreed.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            agreed,
+            [
+                None,
+                Some("first".into()),
+                None,
+                None,
+                Some("second".into())
+            ]
+        );
+    }
+
+    /// The confirmation is the last word or it is none: what follows it may be the person
+    /// taking it back.
+    #[tokio::test]
+    async fn rewind_refuses_words_it_does_not_know() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        let (app, _client, all) = following(&host);
+        for (line, stray) in [
+            ("/rewind 1 代码 确认 取消", "取消"),
+            ("/rewind 1 code confirm confirm", "confirm"),
+            ("/rewind 1 code not confirm", "not"),
+        ] {
+            assert_eq!(
+                all.dispatch(line, &app.context()).await,
+                Outcome::Refused(t(Msg::RewindTypedAstray { what: stray }).into_owned()),
+                "{line}"
+            );
+        }
+        assert!(host.asked.lock().unwrap().is_empty(), "nothing went back");
     }
 
     #[tokio::test]
