@@ -130,6 +130,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MentionSessionsWorkspace => "会话 · 本工作区".into(),
         Msg::MentionSelected => "已选中".into(),
         Msg::MentionFilter => "切换类别 · Enter / Tab".into(),
+        Msg::MentionSessionTurns { count } => format!("{count} 轮").into(),
         Msg::MenuFolder => "目录".into(),
 
         // ── 模型提供方面板 ──

@@ -12433,11 +12433,29 @@ impl Tui {
                 };
                 rows.push(
                     crate::menu::Item::new(reference.spelling(label), label)
+                        // Order matters under the row's right-edge truncation: the
+                        // turn count is short and fixed, the directory is the long
+                        // variable part. Count before directory so a narrow terminal
+                        // cuts the directory, not the column this adds.
                         .about(format!(
-                            "{} · {}",
+                            "{}{} · {}",
                             chrono::DateTime::from_timestamp_millis(e.updated_at_ms)
                                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_default(),
+                            // The index counts no turn for a session whose first turn
+                            // was cut off before it committed (#1851): showing "0 轮"
+                            // there would misread an unknown as a short conversation.
+                            // Only append the count when the index actually has one.
+                            if e.turn_count > 0 && !e.unindexed_conversation {
+                                format!(
+                                    " · {}",
+                                    crate::i18n::t(crate::i18n::Msg::MentionSessionTurns {
+                                        count: e.turn_count
+                                    })
+                                )
+                            } else {
+                                String::new()
+                            },
                             e.working_dir.display()
                         ))
                         .sigil("@"),
@@ -22268,6 +22286,119 @@ mod session_mention_tests {
         );
         *tui.mention_kind.lock().unwrap() = 3;
         assert_eq!(tui.mention_rows("/local", "same-id"), vec![rows[0].clone()]);
+    }
+
+    /// The `@`-session row's gloss carries the turn count beside the time and
+    /// directory, so a person can tell a long conversation from a short one
+    /// without opening either. Asserted against a hand-built entry whose count
+    /// is known, so the check does not depend on whatever a scan happens to
+    /// fold from the log.
+    #[test]
+    fn the_session_row_gloss_carries_the_turn_count() {
+        use atomcode_capabilities::session::CatalogEntry;
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        let entry = CatalogEntry {
+            id: "counted".into(),
+            name: "Counted session".into(),
+            fork_root_id: None,
+            project_bucket: bucket.into(),
+            working_dir: PathBuf::from("/local"),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            message_count: 2,
+            turn_count: 5,
+            presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            origin: Default::default(),
+            unindexed_conversation: false,
+        };
+
+        let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        {
+            let mut cache = tui.session_references.lock().unwrap();
+            cache.entries = vec![super::SessionSuggestion {
+                entry,
+                preview: Some("Counted session".into()),
+            }];
+            cache.checked = Some(std::time::Instant::now());
+        }
+        *tui.mention_kind.lock().unwrap() = 2;
+        let rows = tui.mention_rows("/local", "counted");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the hand-built session must be offered: {:?}",
+            rows
+        );
+        assert!(
+            rows[0].about.contains("5 轮"),
+            "the gloss must carry the turn count: {:?}",
+            rows[0].about
+        );
+    }
+
+    /// The suppression branch the previous review asked for: a session whose
+    /// index counted no turns (#1851 — first turn cut off before it committed,
+    /// or the log holds a conversation the index never counted) must NOT show
+    /// "0 轮" — an unknown read as a short conversation is the opposite of what
+    /// the column is for.
+    #[test]
+    fn an_uncounted_session_row_gloss_carries_no_turn_count() {
+        use atomcode_capabilities::session::CatalogEntry;
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        // Two shapes of "the index has no trustworthy count": a plain zero, and
+        // the #1851 flag with a count the log would contradict.
+        for (id, turn_count, unindexed) in [
+            ("zero-count", 0usize, false),
+            ("unindexed", 3, true),
+        ] {
+            let entry = CatalogEntry {
+                id: id.into(),
+                name: "Uncounted session".into(),
+                fork_root_id: None,
+                project_bucket: bucket.into(),
+                working_dir: PathBuf::from("/local"),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                message_count: 2,
+                turn_count,
+                presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+                needs_newer_version: false,
+                origin: Default::default(),
+                unindexed_conversation: unindexed,
+            };
+
+            let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+            {
+                let mut cache = tui.session_references.lock().unwrap();
+                cache.entries = vec![super::SessionSuggestion {
+                    entry,
+                    preview: Some("Uncounted session".into()),
+                }];
+                cache.checked = Some(std::time::Instant::now());
+            }
+            *tui.mention_kind.lock().unwrap() = 2;
+            let rows = tui.mention_rows("/local", id);
+            assert_eq!(
+                rows.len(),
+                1,
+                "the hand-built session must be offered: {:?}",
+                rows
+            );
+            assert!(
+                !rows[0].about.contains("轮") && !rows[0].about.contains("turns"),
+                "an uncounted session must not show a turn count: {:?}",
+                rows[0].about
+            );
+        }
     }
 
     /// A session nothing was ever said in is not an `@` suggestion: with no

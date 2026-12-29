@@ -159,6 +159,10 @@ pub enum Msg<'a> {
     MentionSessionsWorkspace,
     MentionSelected,
     MentionFilter,
+    /// Turn count appended to an `@`-session row's gloss ("时间 · 目录 · N 轮").
+    MentionSessionTurns {
+        count: usize,
+    },
 
     // ── the providers panel (`providers.rs`) ──
 
