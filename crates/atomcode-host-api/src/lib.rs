@@ -130,8 +130,8 @@ pub enum HostCommand {
         scope: atomcode_kernel::session::RewindScope,
         based_on: SeqNo,
         /// The `seen` of the [`HostError::RewindTakesOtherEdits`] the person was shown and
-        /// goes back all the same. It answers for that list only: if something else would
-        /// be lost by now, the same error comes back with the new one.
+        /// goes back all the same. It is bound to that session, revision, turn, scope and
+        /// list. A changed list is shown again; a vanished question expires.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agreed: Option<String>,
     },
@@ -1812,6 +1812,8 @@ pub enum HostError {
     CodeRewindUnavailable {
         message: String,
     },
+    /// The original question no longer applies. Start a fresh rewind without `agreed`.
+    RewindConfirmationExpired,
     /// Going back would also undo changes to these files that no turn is known to have
     /// made: by hand, or by something still running between two turns. Nothing was touched;
     /// ask the person, and send the rewind again with `seen` as its `agreed` if they agree.
@@ -2863,6 +2865,7 @@ mod tests {
             HostError::CodeRewindUnavailable {
                 message: "not a repository".into(),
             },
+            HostError::RewindConfirmationExpired,
             HostError::RewindTakesOtherEdits {
                 files: vec!["src/parser.rs".into()],
                 seen: "4f2a".into(),
@@ -2885,6 +2888,7 @@ mod tests {
                 | HostError::UndoOutOfRange { .. }
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
+                | HostError::RewindConfirmationExpired
                 | HostError::RewindTakesOtherEdits { .. }
                 | HostError::Stale { .. }
                 | HostError::NotFound

@@ -338,6 +338,8 @@ pub enum WorkspaceCheckpointError {
     },
     InvalidPath(String),
     Conflicts(Vec<String>),
+    /// An earlier confirmation no longer has a matching question.
+    RewindConfirmationExpired,
     /// Files a rewind would take back that may hold changes no turn it passes is known to
     /// have made: by hand, or by something still running between two turns. Nothing was
     /// touched yet; the person decides, and `seen` stands for exactly this list.
@@ -374,6 +376,7 @@ impl fmt::Display for WorkspaceCheckpointError {
                     paths.join(", ")
                 )
             }
+            Self::RewindConfirmationExpired => f.write_str("rewind confirmation expired; request a new preview"),
             Self::OtherEdits { files, .. } => write!(
                 f,
                 "these files may hold changes not made in a turn, and going back undoes those too: {}",
@@ -1085,6 +1088,9 @@ impl WorkspaceCheckpoint {
             self.validate_tree_closure_locked(before)?;
             self.validate_tree_closure_locked(after)?;
             let recovery_tree = self.capture_locked()?;
+            // Reject conflicts before publishing a recovery ref. The process lock
+            // still excludes GC until both the plan and its pin are ready.
+            let files = self.files_to_restore_locked(before, after, &recovery_tree)?;
             // Pin the loose recovery tree with a ref so that any gc that runs between
             // now and the transaction's commit/compensate cannot prune the object.
             // retain_points excludes refs/atomcode/recovery/* from its deletion sweep.
@@ -1092,7 +1098,6 @@ impl WorkspaceCheckpoint {
                 ["update-ref", "--stdin"],
                 format!("update refs/atomcode/recovery/current {recovery_tree}\n").as_bytes(),
             )?;
-            let files = self.files_to_restore_locked(before, after, &recovery_tree)?;
             Ok(WorkspaceRestorePlan {
                 target_tree: before.to_string(),
                 recovery_tree,
@@ -3301,6 +3306,17 @@ mod tests {
         let after = checkpoint.capture().unwrap().unwrap();
         fs::write(worktree.path().join("tracked.txt"), "user\n").unwrap();
 
+        assert!(matches!(
+            checkpoint.prepare_restore(&before, &after),
+            Err(WorkspaceCheckpointError::Conflicts(_))
+        ));
+        let refs = checkpoint
+            .run(["for-each-ref", "refs/atomcode/recovery/"])
+            .unwrap();
+        assert!(
+            refs.stdout.is_empty(),
+            "a refused plan must not pin a recovery tree"
+        );
         let error = checkpoint.restore(&before, &after).unwrap_err();
         assert!(matches!(
             error,

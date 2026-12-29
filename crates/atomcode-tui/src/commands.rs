@@ -1411,6 +1411,7 @@ pub(crate) fn refusal(error: HostError) -> String {
         .into_owned(),
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
+        HostError::RewindConfirmationExpired => t(Msg::RewindConfirmationExpired).into_owned(),
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
             reason: &format!("{reason:?}"),
         })
@@ -2373,15 +2374,28 @@ impl CommandSet for SessionCommands {
                             crate::i18n::t_verbatim(Msg::RewindTypedAstray { what }).into_owned(),
                         )
                     };
-                    let agreed = match words.next() {
-                        None => None,
+                    let confirming = match words.next() {
+                        None => false,
                         // i18n-exempt: user-typed alias, not shown
                         Some("确认" | "confirm") => match words.next() {
-                            None => client.agreed_rewind(&root, turn, scope),
+                            None => true,
                             // Whatever it is, it may be the person thinking better of it.
                             Some(more) => return astray(more),
                         },
                         Some(other) => return astray(other),
+                    };
+                    // A typed confirmation without its matching preview must never
+                    // turn into an ordinary, potentially immediate, rewind.
+                    let listed = client.take_rewind_confirmation(&root, turn, scope);
+                    let agreed = if confirming {
+                        let Some(seen) = listed else {
+                            return Outcome::Refused(
+                                t(Msg::RewindConfirmationExpired).into_owned(),
+                            );
+                        };
+                        Some(seen)
+                    } else {
+                        None
                     };
                     let reply = control
                         .call(HostCommand::Rewind {
@@ -5692,11 +5706,12 @@ mod tests {
         let Outcome::Refused(said) = all.dispatch("/rewind 2 code", &app.context()).await else {
             panic!("nothing was confirmed yet");
         };
-        assert!(
-            said.contains("src/0.rs") && said.contains("src/7.rs"),
-            "{said}"
-        );
-        assert!(!said.contains("src/8.rs"), "a long list is cut: {said}");
+        for n in 0..10 {
+            assert!(
+                said.contains(&format!("src/{n}.rs")),
+                "every path must be visible: {said}"
+            );
+        }
         let again = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
         assert!(said.contains(&again), "{said}");
         assert_eq!(
@@ -5711,7 +5726,7 @@ mod tests {
     }
 
     /// Typing the confirmation answers for the list last shown, for that turn and scope.
-    /// With nothing listed it answers for nothing, and a list that changed is shown again.
+    /// With nothing listed it cannot execute, and a list that changed is shown again.
     #[tokio::test]
     async fn a_typed_confirmation_answers_only_for_the_list_it_followed() {
         let _locale = crate::i18n::test_lock();
@@ -5728,35 +5743,33 @@ mod tests {
             .extend([listed("notes.txt", "first"), listed("later.txt", "second")]);
         let (app, _client, all) = following(&host);
         let confirm = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
-        for file in ["notes.txt", "later.txt"] {
-            let Outcome::Refused(said) = all.dispatch(&confirm, &app.context()).await else {
+        let expired = Outcome::Refused(t(Msg::RewindConfirmationExpired).into_owned());
+        assert_eq!(all.dispatch(&confirm, &app.context()).await, expired);
+        for (line, file) in [
+            ("/rewind 2 code", "notes.txt"),
+            (confirm.as_str(), "later.txt"),
+        ] {
+            let Outcome::Refused(said) = all.dispatch(line, &app.context()).await else {
                 panic!("{file} was not agreed to");
             };
             assert!(said.contains(file) && said.ends_with(&confirm), "{said}");
         }
         for other in ["2 both", "3 code", "2 code"] {
             let line = t(Msg::RewindTypedConfirm { typed: other }).into_owned();
-            let _ = all.dispatch(&line, &app.context()).await;
+            assert_eq!(all.dispatch(&line, &app.context()).await, expired);
         }
-        let agreed: Vec<Option<String>> = host
-            .asked
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|asked| match asked {
-                HostCommand::Rewind { agreed, .. } => agreed.clone(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
+        let asked = host.asked.lock().unwrap();
         assert_eq!(
-            agreed,
-            [
-                None,
-                Some("first".into()),
-                None,
-                None,
-                Some("second".into())
-            ]
+            asked.len(),
+            2,
+            "unmatched confirmations never reach the host"
+        );
+        assert!(matches!(
+            &asked[0],
+            HostCommand::Rewind { agreed: None, .. }
+        ));
+        assert!(
+            matches!(&asked[1], HostCommand::Rewind { agreed: Some(seen), .. } if seen == "first")
         );
     }
 

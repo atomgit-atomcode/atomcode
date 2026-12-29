@@ -1223,6 +1223,7 @@ pub enum RuntimeError {
         turn_id: u64,
     },
     CodeRewindUnavailable(String),
+    RewindConfirmationExpired,
     /// Going back would also undo changes to these files that no turn is known to have
     /// made, and the person has not agreed to that. Nothing was touched. `seen` stands for
     /// this list when they do.
@@ -1274,6 +1275,7 @@ impl fmt::Display for RuntimeError {
             Self::CodeRewindUnavailable(reason) => {
                 write!(f, "code rewind is unavailable: {reason}")
             }
+            Self::RewindConfirmationExpired => f.write_str("rewind confirmation expired; request a new preview"),
             Self::RewindTakesOtherEdits { files, .. } => write!(
                 f,
                 "these files may hold changes not made in a turn, and going back undoes those too: {}",
@@ -8346,7 +8348,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let hook = Arc::clone(&hook);
                         let point = point.clone();
                         let receipt = match tokio::task::spawn_blocking(move || {
-                            hook.begin_rewind(&point, restore_code, agreed.as_deref(), target_snapshot)
+                            hook.begin_rewind(&point, expected_revision, restore_code, agreed.as_deref(), target_snapshot)
                         })
                         .await
                         {
@@ -8371,6 +8373,9 @@ fn spawn_runtime_owner_with_optional_agent(
                                     );
                                 }
                                 let error = match error {
+                                    atomcode_capabilities::session::WorkspaceCheckpointError::RewindConfirmationExpired => {
+                                        RuntimeError::RewindConfirmationExpired
+                                    }
                                     atomcode_capabilities::session::WorkspaceCheckpointError::OtherEdits { files, seen } => {
                                         RuntimeError::RewindTakesOtherEdits { files, seen }
                                     }

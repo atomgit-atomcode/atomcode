@@ -5013,7 +5013,19 @@ impl Host {
             return false;
         };
         panel.ask_about(files, seen);
+        // The busy frame is not evidence that this new question is visible.
+        self.hits.lock().expect("hits poisoned").rewind = None;
         true
+    }
+
+    pub(crate) fn rewind_resized(&self) {
+        self.hits.lock().expect("hits poisoned").rewind = None;
+        let mut m = self.moment.write().expect("moment poisoned");
+        if let Some(panel) = m.rewind_panel.as_mut() {
+            panel.take = false;
+            panel.page = 0;
+            panel.files_from = 0;
+        }
     }
 
     /// Run one key against the rewind panel: the panel it writes back, and the
@@ -5028,8 +5040,16 @@ impl Host {
         let Some(panel) = m.rewind_panel.as_mut() else {
             return (false, None);
         };
-        panel.page = drawn.map_or(0, |rect| crate::modules::rewind::files_in(panel, rect));
+        let rect = drawn.unwrap_or_default();
+        // With no manual edits the scope key itself can immediately restore files.
+        if panel.stage == crate::rewind::Stage::Scope
+            && press.key == crate::surface::Key::Enter
+            && !crate::modules::rewind::scope_fits(rect.h.into(), rect.w.into())
+        {
+            return (false, None);
+        }
         let before = panel.clone();
+        crate::modules::rewind::set_file_page(panel, rect);
         let step = crate::rewind::key(&view, panel, press);
         let changed = *panel != before;
         match step {
@@ -5060,7 +5080,7 @@ impl Host {
             return false;
         };
         if panel.stage == crate::rewind::Stage::OtherEdits {
-            panel.page = crate::modules::rewind::files_in(panel, rect);
+            crate::modules::rewind::set_file_page(panel, rect);
             panel.scroll_files(by);
             return true;
         }
@@ -7777,6 +7797,7 @@ impl Host {
             let mut hits = self.hits.lock().expect("hits poisoned");
             hits.scrollbar = None;
             hits.turn_rail = None;
+            hits.rewind = None;
             hits.prompt_header = None;
             hits.jump = None;
         }
@@ -8231,6 +8252,7 @@ impl Host {
     /// Keep the first visible block in view when wrapping or pane height changes.
     /// A zero offset follows incoming output and must stay at the bottom.
     pub(crate) fn reanchor_after_resize(&self, old: (u16, u16), new: (u16, u16)) {
+        self.rewind_resized();
         self.reanchor(old, new, |_| {});
     }
 

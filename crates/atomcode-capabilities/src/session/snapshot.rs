@@ -589,9 +589,11 @@ impl SnapshotHook {
     /// Restoring code also takes back what was changed by hand between the turns. Those
     /// files are the answer, and nothing changes, unless `agreed` is the `seen` of the very
     /// list that would be the answer now ([`WorkspaceCheckpointError::OtherEdits`]).
+    /// `revision` is the conversation revision validated by the owner of this transaction.
     pub fn begin_rewind(
         &self,
         point: &RewindPoint,
+        revision: u64,
         restore_code: bool,
         agreed: Option<&str>,
         target_snapshot: Option<SessionSnapshot>,
@@ -602,6 +604,9 @@ impl SnapshotHook {
             .unwrap_or_else(|error| error.into_inner());
         if let Some(reason) = rewind.transaction_unavailable.as_ref() {
             return Err(WorkspaceCheckpointError::Persistence(reason.clone()));
+        }
+        if !restore_code && agreed.is_some() {
+            return Err(WorkspaceCheckpointError::RewindConfirmationExpired);
         }
         let previous = rewind.points.clone();
         if !previous
@@ -645,8 +650,26 @@ impl SnapshotHook {
             let allowed = checkpoint
                 .changed_outside_turns(before_tree, expected_current, &turns, &plan.files)
                 .and_then(|files| {
-                    let seen = stands_for(point.turn_id, before_tree, expected_current, &files);
-                    if files.is_empty() || agreed == Some(seen.as_str()) {
+                    // Only an initial request can proceed without a question. A reply
+                    // to a question that has disappeared must not start a new operation.
+                    if files.is_empty() {
+                        return if agreed.is_none() {
+                            Ok(())
+                        } else {
+                            Err(WorkspaceCheckpointError::RewindConfirmationExpired)
+                        };
+                    }
+                    let seen = RewindPreview {
+                        session: &self.session_id,
+                        revision,
+                        turn: point.turn_id,
+                        latest_turn: previous.last().expect("validated rewind point").turn_id,
+                        conversation: target_snapshot.is_some(),
+                        target: before_tree,
+                        current: expected_current,
+                    }
+                    .identifier(&files);
+                    if agreed == Some(seen.as_str()) {
                         return Ok(());
                     }
                     Err(WorkspaceCheckpointError::OtherEdits { files, seen })
@@ -1059,20 +1082,35 @@ impl SnapshotHook {
     }
 }
 
-/// Stands for one list of files a person was shown before a rewind, and for the state it
-/// was made from: with another turn since, or a file more, it is not what they agreed to.
-fn stands_for(turn: u64, target: &str, current: &str, files: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(turn.to_le_bytes());
-    for part in [target, current]
-        .into_iter()
-        .chain(files.iter().map(String::as_str))
-    {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
+/// The intended operation as well as the workspace state. A chat-only turn can
+/// advance the conversation without changing either Git tree.
+struct RewindPreview<'a> {
+    session: &'a str,
+    revision: u64,
+    turn: u64,
+    latest_turn: u64,
+    conversation: bool,
+    target: &'a str,
+    current: &'a str,
+}
+
+impl RewindPreview<'_> {
+    fn identifier(&self, files: &[String]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.revision.to_le_bytes());
+        hash.update(self.turn.to_le_bytes());
+        hash.update(self.latest_turn.to_le_bytes());
+        hash.update([u8::from(self.conversation)]);
+        for part in [self.session, self.target, self.current]
+            .into_iter()
+            .chain(files.iter().map(String::as_str))
+        {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        format!("{:x}", hash.finalize())
     }
-    format!("{:x}", hash.finalize())
 }
 
 /// The newest state of the files on record. A turn that was stopped, or whose capture was
@@ -1945,7 +1983,7 @@ mod tests {
             .to_string()
             .contains("missing"));
         assert!(hook
-            .begin_rewind(&old, true, None, None)
+            .begin_rewind(&old, 0, true, None, None)
             .unwrap_err()
             .to_string()
             .contains("missing"));
@@ -1982,7 +2020,7 @@ mod tests {
         // The UI's conversation-only projection remains a valid transaction target.
         let projected = reopened.rewind_points()[0].clone();
         let receipt = reopened
-            .begin_rewind(&projected, false, None, None)
+            .begin_rewind(&projected, 0, false, None, None)
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
@@ -2031,7 +2069,7 @@ mod tests {
         assert!(!manager.has_inflight_snapshot(id));
         assert!(hook.persistence_status.take_auxiliary_warning().is_none());
         assert!(hook
-            .begin_rewind(&points[1], true, None, None)
+            .begin_rewind(&points[1], 0, true, None, None)
             .unwrap_err()
             .to_string()
             .contains("no code snapshot"));
@@ -2039,7 +2077,7 @@ mod tests {
         std::fs::remove_file(blocked_ref).unwrap();
         finish_workspace_turn(&hook, &worktree, 3).await;
         assert!(hook.rewind_points()[2].before_tree.is_some());
-        let receipt = hook.begin_rewind(&points[1], false, None, None).unwrap();
+        let receipt = hook.begin_rewind(&points[1], 0, false, None, None).unwrap();
         hook.commit_rewind(receipt).unwrap();
         assert_eq!(
             std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
@@ -2069,18 +2107,21 @@ mod tests {
         let points = hook.rewind_points();
         let read = |name: &str| std::fs::read_to_string(worktree.join(name)).unwrap_or_default();
 
-        let (files, seen) = question(hook.begin_rewind(&points[0], true, None, None).unwrap_err());
+        let (files, seen) = question(
+            hook.begin_rewind(&points[0], 0, true, None, None)
+                .unwrap_err(),
+        );
         assert_eq!(files, ["notes.txt"]);
         assert_eq!(read("tracked.txt"), "after 2\n");
         assert_eq!(read("notes.txt"), "mine\n");
         assert_eq!(hook.rewind_points(), points, "every turn is still there");
 
-        let receipt = hook.begin_rewind(&points[1], true, None, None).unwrap();
+        let receipt = hook.begin_rewind(&points[1], 0, true, None, None).unwrap();
         hook.compensate_rewind(receipt).unwrap();
         assert_eq!(read("notes.txt"), "mine\n");
 
         let receipt = hook
-            .begin_rewind(&points[0], true, Some(&seen), None)
+            .begin_rewind(&points[0], 0, true, Some(&seen), None)
             .unwrap();
         hook.commit_rewind(receipt).unwrap();
         assert!(
@@ -2111,7 +2152,7 @@ mod tests {
         std::fs::write(worktree.join("notes.txt"), "mine\n").unwrap();
         finish_workspace_turn(&hook, &worktree, 2).await;
         let first = hook.rewind_points().remove(0);
-        let begin = |agreed: Option<&str>| hook.begin_rewind(&first, true, agreed, None);
+        let begin = |agreed: Option<&str>| hook.begin_rewind(&first, 0, true, agreed, None);
         let (_, seen) = question(begin(None).unwrap_err());
 
         std::fs::write(worktree.join("later.txt"), "mine too\n").unwrap();
@@ -2128,6 +2169,44 @@ mod tests {
 
         hook.commit_rewind(begin(Some(&newest)).unwrap()).unwrap();
         assert!(!worktree.join("later.txt").exists() && !worktree.join("notes.txt").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn an_old_confirmation_cannot_become_a_fresh_rewind_when_the_list_empties() {
+        let id = "expired-agreement";
+        let (hook, manager, _root, work, _dirs) = workspace_hook(id);
+        finish_workspace_turn(&hook, &work, 1).await;
+        std::fs::write(work.join("notes.txt"), "mine").unwrap();
+        finish_workspace_turn(&hook, &work, 2).await;
+        let first = hook.rewind_points().remove(0);
+        let (_, seen) = question(hook.begin_rewind(&first, 2, true, None, None).unwrap_err());
+        let (_, renewed) = question(
+            hook.begin_rewind(&first, 3, true, Some(&seen), None)
+                .unwrap_err(),
+        );
+        assert_ne!(seen, renewed, "even identical trees belong to a revision");
+
+        std::fs::remove_file(work.join("notes.txt")).unwrap();
+        finish_workspace_turn(&hook, &work, 3).await;
+        let hook = hook.with_lease(manager.acquire_lease(id).unwrap());
+        let points = hook.rewind_points();
+        assert!(matches!(
+            hook.begin_rewind(&first, 3, true, Some(&renewed), None),
+            Err(WorkspaceCheckpointError::RewindConfirmationExpired)
+        ));
+        assert_eq!(hook.rewind_points(), points);
+        assert_eq!(
+            std::fs::read_to_string(work.join("tracked.txt")).unwrap(),
+            "after 3\n"
+        );
+        assert!(manager.load_rewind_transaction(id).unwrap().is_none());
+        let receipt = hook.begin_rewind(&first, 3, true, None, None).unwrap();
+        hook.commit_rewind(receipt).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join("tracked.txt")).unwrap(),
+            "first baseline\n"
+        );
     }
 
     /// A turn on the way whose snapshot is gone, the last one or one in between: what it did
@@ -2156,7 +2235,7 @@ mod tests {
             // Lost while the session is open.
             let hook = hook.with_lease(manager.acquire_lease(id).unwrap());
             let first = hook.rewind_points().remove(0);
-            let (files, _) = question(hook.begin_rewind(&first, true, None, None).unwrap_err());
+            let (files, _) = question(hook.begin_rewind(&first, 0, true, None, None).unwrap_err());
             assert_eq!(files, ["notes.txt", "tracked.txt"], "{in_between}");
             drop(hook);
 
@@ -2165,13 +2244,15 @@ mod tests {
                 .with_lease(manager.acquire_lease(id).unwrap());
             let points = hook.rewind_points();
             assert!(points[1].before_tree.is_none(), "the loss was noticed");
-            let (files, seen) =
-                question(hook.begin_rewind(&points[0], true, None, None).unwrap_err());
+            let (files, seen) = question(
+                hook.begin_rewind(&points[0], 0, true, None, None)
+                    .unwrap_err(),
+            );
             assert_eq!(files, ["notes.txt", "tracked.txt"], "{in_between}");
             assert!(worktree.join("notes.txt").exists());
 
             let receipt = hook
-                .begin_rewind(&points[0], true, Some(&seen), None)
+                .begin_rewind(&points[0], 0, true, Some(&seen), None)
                 .unwrap();
             hook.commit_rewind(receipt).unwrap();
             assert!(!worktree.join("notes.txt").exists());
@@ -2188,7 +2269,9 @@ mod tests {
         let hook = hook.with_lease(manager.acquire_lease(id).unwrap());
         let original = hook.rewind_points();
         let checkpoint = hook.rewind.lock().unwrap().checkpoint.clone().unwrap();
-        let receipt = hook.begin_rewind(&original[0], true, None, None).unwrap();
+        let receipt = hook
+            .begin_rewind(&original[0], 0, true, None, None)
+            .unwrap();
         git(checkpoint.git_dir_path(), &["gc", "--prune=now", "--quiet"]);
         checkpoint
             .diff(
@@ -2283,7 +2366,7 @@ mod tests {
         let hook = SnapshotHook::new(manager.clone(), id, worktree.to_str().unwrap(), &dirs)
             .with_lease(manager.acquire_lease(id).unwrap());
         assert_eq!(hook.rewind_points(), points);
-        let receipt = hook.begin_rewind(&points[0], true, None, None).unwrap();
+        let receipt = hook.begin_rewind(&points[0], 0, true, None, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
             "first baseline\n"
@@ -2559,7 +2642,7 @@ mod tests {
             .with_lease(lease);
         let target = SessionSnapshot::from_conversation(&convo_with(0));
         let _receipt = hook
-            .begin_rewind(&points[0], false, None, Some(target))
+            .begin_rewind(&points[0], 0, false, None, Some(target))
             .unwrap();
         assert!(hook.rewind_points().is_empty());
         drop(hook); // Simulate process death before conversation persistence.
@@ -2595,7 +2678,7 @@ mod tests {
             .with_lease(lease);
         let target = SessionSnapshot::from_conversation(&convo_with(0));
         let _receipt = hook
-            .begin_rewind(&points[0], false, None, Some(target.clone()))
+            .begin_rewind(&points[0], 0, false, None, Some(target.clone()))
             .unwrap();
         manager.save_snapshot(id, &target).unwrap();
         drop(hook); // Simulate death after conversation commit, before finalization.
@@ -2672,7 +2755,7 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner())
             .checkpoint = Some(checkpoint);
         let hook = hook.with_lease(lease);
-        let _receipt = hook.begin_rewind(&point, true, None, None).unwrap();
+        let _receipt = hook.begin_rewind(&point, 0, true, None, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(worktree.path().join("tracked.txt")).unwrap(),
             "before\n"
@@ -2793,7 +2876,7 @@ mod tests {
         let store = tempfile::tempdir().unwrap();
         let manager = Arc::new(SessionManager::with_root(store.path()));
         let hook = hook_with_points("stopped", &manager, worktree.path(), cp.clone(), &points);
-        let receipt = hook.begin_rewind(&points[0], true, None, None).unwrap();
+        let receipt = hook.begin_rewind(&points[0], 0, true, None, None).unwrap();
         hook.commit_rewind(receipt).unwrap();
         let text = std::fs::read_to_string(worktree.path().join("f.txt")).unwrap();
         assert_eq!(text, "before\n");
@@ -2856,7 +2939,7 @@ mod tests {
                 &[point.clone()],
             );
 
-            let receipt = hook.begin_rewind(&point, true, None, None).unwrap();
+            let receipt = hook.begin_rewind(&point, 0, true, None, None).unwrap();
             // After begin_rewind the ref must be pinned.
             assert!(
                 ref_exists(&git_dir, "refs/atomcode/recovery/current"),
@@ -2899,7 +2982,7 @@ mod tests {
                 &[point.clone()],
             );
 
-            let receipt = hook.begin_rewind(&point, true, None, None).unwrap();
+            let receipt = hook.begin_rewind(&point, 0, true, None, None).unwrap();
             assert!(
                 ref_exists(&git_dir, "refs/atomcode/recovery/current"),
                 "recovery ref must be present after prepare_restore"

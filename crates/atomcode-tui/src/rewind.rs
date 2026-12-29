@@ -224,12 +224,12 @@ pub struct Panel {
     pub scope: usize,
     pub stage: Stage,
     /// 第三步要给人看的那些文件:说不准是哪一轮改的、会被这次回退一起撤掉的。
-    pub other_edits: Vec<String>,
+    pub other_edits: std::sync::Arc<[String]>,
     /// 宿主给这份清单的凭据。人答应的是这一份,原样带回去,对不上宿主会重新问。
     pub seen: String,
-    /// 清单从第几个文件画起。
+    /// 路径折行后的首行、总行数和可见行数。零行表示当前不能确认。
     pub files_from: usize,
-    /// 按键那一刻屏上露着几个文件,一页就翻这么多。由画面板的那一侧填。
+    pub file_rows: usize,
     pub page: usize,
     /// 第三步的光标停在「照样回退」上。开出来是停在「先不回退」上的。
     pub take: bool,
@@ -258,16 +258,21 @@ impl Panel {
     /// 键再来一下不该撤掉他自己改的东西。
     pub fn ask_about(&mut self, files: Vec<String>, seen: String) {
         self.busy = None;
-        self.other_edits = files;
+        self.other_edits = files.iter().map(|file| safe(file)).collect();
+        self.page = 0;
+        self.file_rows = 0;
         self.seen = seen;
         self.files_from = 0;
         self.take = false;
         self.stage = Stage::OtherEdits;
     }
 
-    /// 清单往下(负数往上)走几个文件,走到头就停。
+    /// 清单往下(负数往上)走几行,走到头就停。
     pub fn scroll_files(&mut self, by: i32) {
-        let last = self.other_edits.len().saturating_sub(self.page.max(1));
+        if self.page == 0 {
+            return;
+        }
+        let last = self.file_rows.saturating_sub(self.page);
         let step = by.unsigned_abs() as usize;
         self.files_from = match by < 0 {
             true => self.files_from.min(last).saturating_sub(step),
@@ -325,9 +330,10 @@ pub fn key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
 
 /// 第三步:照样回还是算了。只有宿主说有文件会一起撤掉才走得到。
 fn other_edits_key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
-    let page = panel.page.max(1) as i32;
+    let page = panel.page as i32;
     match (press.key, press.mods) {
         (Key::Esc, _) | (Key::Char('c'), Mods::CTRL) => panel.stage = Stage::Scope,
+        _ if page == 0 => panel.take = false,
         (Key::Up, _) | (Key::Char('p'), Mods::CTRL) => panel.take = false,
         (Key::Down, _) | (Key::Char('n'), Mods::CTRL) => panel.take = true,
         (Key::PageUp, _) => panel.scroll_files(-page),
@@ -448,23 +454,18 @@ pub enum Undelivered {
     /// 这些文件里可能有人手动改过的内容,回退会一起撤掉。什么都还没动,先问人;`seen`
     /// 是这份清单的凭据,人答应了就带着它再来。
     OtherEdits { files: Vec<String>, seen: String },
+    /// 原清单已经失效，须重新发起回退。
+    Expired,
     /// 没回成,带着宿主的原话。
     Failed(String),
 }
 
 /// `/rewind N 范围` 打字走的那条路,没有面板可问:说清楚会撤掉什么,以及怎么照样回。
 pub(crate) fn other_edits_said(files: &[String], again: &str) -> String {
-    let (shown, more) = shown(files);
-    let mut list: Vec<String> = shown
+    let list = files
         .iter()
         .map(|file| format!("  {}", safe(file)))
-        .collect();
-    if more > 0 {
-        list.push(format!(
-            "  {}",
-            t(Msg::RewindOtherEditsMore { files: more })
-        ));
-    }
+        .collect::<Vec<_>>();
     t_verbatim(Msg::RewindOtherEditsTyped {
         files: &list.join("\n"),
         again,
@@ -472,16 +473,10 @@ pub(crate) fn other_edits_said(files: &[String], again: &str) -> String {
     .into_owned()
 }
 
-/// 一句话里列得下的那几个文件,和没列出来的还有几个。
-fn shown(files: &[String]) -> (&[String], usize) {
-    const MOST: usize = 8;
-    let shown = files.len().min(MOST);
-    (&files[..shown], files.len() - shown)
-}
-
-/// 文件名是外来的字:换行和控制字符不许在屏幕上另起一行。
-pub(crate) fn safe(file: &str) -> String {
-    crate::text::one_line(&crate::text::for_buffer(file)).to_string()
+/// Quote the actual name, including leading, repeated and trailing spaces. Rust's
+/// string escaping distinguishes a control character from a literal backslash.
+fn safe(file: &str) -> String {
+    format!("{file:?}")
 }
 
 /// 回合从哪儿来,回退往哪儿去。
@@ -505,6 +500,29 @@ pub trait Rewind: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_in_a_preview_keep_whitespace_and_escape_controls() {
+        let files = [
+            "my notes.txt",
+            "my  notes.txt",
+            " notes.txt ",
+            "one\ntwo",
+            r"one\ntwo",
+            "a\x1bb",
+        ]
+        .map(str::to_owned);
+        let mut panel = Panel::default();
+        panel.ask_about(files.to_vec(), "preview".into());
+        let said = other_edits_said(&files, "again");
+        assert_ne!(panel.other_edits[0], panel.other_edits[1]);
+        assert_ne!(panel.other_edits[3], panel.other_edits[4]);
+        for path in panel.other_edits.iter() {
+            assert!(said.contains(path), "{said}");
+            assert!(!path.chars().any(char::is_control));
+        }
+        assert!(panel.other_edits[2].contains(" notes.txt "));
+    }
 
     fn press(key: Key) -> KeyPress {
         KeyPress::plain(key)
@@ -660,10 +678,16 @@ mod tests {
         }
         panel.ask_about(vec!["notes.md".into()], "清单一".into());
         assert!(panel.busy.is_none(), "那一趟已经回来了");
+        panel.page = 1;
         assert_eq!(key(&view, &mut panel, press(Key::Enter)), Step::Stay);
         assert_eq!(panel.stage, Stage::Scope, "没动手,退回上一步");
 
         panel.ask_about(vec!["notes.md".into()], "清单一".into());
+        key(&view, &mut panel, press(Key::Down));
+        assert_eq!(key(&view, &mut panel, press(Key::Enter)), Step::Stay);
+        assert!(!panel.take);
+        assert_eq!(panel.stage, Stage::OtherEdits);
+        panel.page = 1;
         key(&view, &mut panel, press(Key::Down));
         assert_eq!(
             key(&view, &mut panel, press(Key::Enter)),
