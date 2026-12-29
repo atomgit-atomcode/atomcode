@@ -23140,10 +23140,7 @@ mod session_mention_tests {
         let bucket = "0123456789abcdef";
         // Two shapes of "the index has no trustworthy count": a plain zero, and
         // the #1851 flag with a count the log would contradict.
-        for (id, turn_count, unindexed) in [
-            ("zero-count", 0usize, false),
-            ("unindexed", 3, true),
-        ] {
+        for (id, turn_count, unindexed) in [("zero-count", 0usize, false), ("unindexed", 3, true)] {
             let entry = CatalogEntry {
                 id: id.into(),
                 name: "Uncounted session".into(),

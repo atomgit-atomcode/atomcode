@@ -4289,10 +4289,7 @@ mod store_tests {
         // First poll consumes the only output and ends running.
         tx.send(Chunk::Stdout(b"building\n".to_vec())).unwrap();
         let first = BashPollTool
-            .execute(
-                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
-                &ctx(),
-            )
+            .execute(&json!({"job_id": id, "wait_ms": 1000}).to_string(), &ctx())
             .await;
         assert!(!first.is_error, "{}", first.content);
         assert!(
@@ -4303,10 +4300,7 @@ mod store_tests {
 
         // Second poll: still running, no new output, EXPLICIT short wait => nudge.
         let second = BashPollTool
-            .execute(
-                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
-                &ctx(),
-            )
+            .execute(&json!({"job_id": id, "wait_ms": 1000}).to_string(), &ctx())
             .await;
         assert!(!second.is_error, "{}", second.content);
         assert!(
@@ -4324,10 +4318,7 @@ mod store_tests {
 
         // An instant check (wait_ms=0) is a deliberate progress read, not a spin.
         let instant = BashPollTool
-            .execute(
-                &json!({"job_id": id, "wait_ms": 0}).to_string(),
-                &ctx(),
-            )
+            .execute(&json!({"job_id": id, "wait_ms": 0}).to_string(), &ctx())
             .await;
         assert!(
             !instant.content.contains("no new output"),
