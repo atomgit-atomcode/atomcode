@@ -863,7 +863,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           vscode.env.clipboard.writeText(msg.code);
           break;
         case 'readClipboardText': {
-          const text = await vscode.env.clipboard.readText();
+          let text: string;
+          try {
+            text = await vscode.env.clipboard.readText();
+          } catch (e) {
+            vscode.window.showErrorMessage(
+              vscode.l10n.t('Unable to read the clipboard: {message}', { message: this._messageFromError(e) }),
+            );
+            break;
+          }
           if (text) this._postMessage({ type: 'insertText', text }, webview);
           break;
         }

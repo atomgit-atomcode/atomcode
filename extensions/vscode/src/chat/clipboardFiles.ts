@@ -38,6 +38,12 @@ export function fileUriLinesToPaths(uriList: string): string[] {
   return paths;
 }
 
+/** The file name of `candidate`, read by the path's own form and not the machine's. */
+function fileNameOf(candidate: string): string {
+  const windowsPath = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(candidate);
+  return (windowsPath ? path.win32 : path).basename(candidate);
+}
+
 /**
  * Match pasted file names to absolute paths from the OS clipboard file list.
  * Consumes each path once and compares names case-insensitively on Windows.
@@ -53,7 +59,7 @@ export function matchClipboardPaths(
   for (const name of fileNames) {
     const target = caseInsensitive ? name.toLowerCase() : name;
     const index = remaining.findIndex((candidate) => {
-      const base = path.basename(candidate);
+      const base = fileNameOf(candidate);
       return (caseInsensitive ? base.toLowerCase() : base) === target;
     });
     if (index < 0) {

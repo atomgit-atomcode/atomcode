@@ -1958,6 +1958,36 @@ async function testClosedWebviewCannotCompleteFirstSessionBinding() {
   assert.equal(await binding, undefined);
 }
 
+async function testPasteTextOnlyAnswersWithTextOrSaysWhyNot() {
+  let receive!: (message: any) => Promise<void>;
+  const posted: unknown[] = [];
+  const webview = {
+    onDidReceiveMessage: (listener: typeof receive) => { receive = listener; },
+    postMessage: (message: unknown) => { posted.push(message); return Promise.resolve(true); },
+  };
+  const provider = new ChatViewProvider({ fsPath: '/extension' } as never, {} as never);
+  (provider as unknown as { _setupWebviewMessageHandler: (webview: unknown, mode: string) => void })
+    ._setupWebviewMessageHandler(webview, 'sidebar');
+  const env = vscodeMock.env as { clipboard?: { readText: () => Promise<string> } };
+  const window = vscodeMock.window as { showErrorMessage?: (message: string) => void };
+  const shown: string[] = [];
+  window.showErrorMessage = (message) => { shown.push(message); };
+  try {
+    env.clipboard = { readText: async () => 'copied' };
+    await receive({ type: 'readClipboardText' });
+    assert.deepEqual(posted, [{ type: 'insertText', text: 'copied' }]);
+    assert.deepEqual(shown, []);
+
+    env.clipboard = { readText: async () => { throw new Error('no clipboard here'); } };
+    await receive({ type: 'readClipboardText' });
+    assert.equal(posted.length, 1);
+    assert.equal(shown.length, 1);
+  } finally {
+    delete env.clipboard;
+    delete window.showErrorMessage;
+  }
+}
+
 async function testClosedTabCannotFallbackOrStartAfterAdmissionWait() {
   let receive!: (message: any) => Promise<void>;
   const webview = {
@@ -3012,6 +3042,7 @@ Promise.resolve()
   .then(testLateTerminalFromCancelledGenerationCannotStopReplacementTurn)
   .then(testLateEventsFromCompletedGenerationAreIgnored)
   .then(testClosedWebviewCannotCompleteFirstSessionBinding)
+  .then(testPasteTextOnlyAnswersWithTextOrSaysWhyNot)
   .then(testClosedTabCannotFallbackOrStartAfterAdmissionWait)
   .then(testCancelledPreparationCannotStartAfterAReplacementTurn)
   .then(testConcurrentPreparationQueuesTheSecondPromptInsteadOfStartingTwoStreams)

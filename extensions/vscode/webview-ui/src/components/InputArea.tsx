@@ -6,6 +6,7 @@ import { SlashPicker } from './SlashPicker';
 import { ModelSelector } from './ModelSelector';
 import { ModeSelector } from './ModeSelector';
 import { mountChatInputFocus, restoreChatInput } from '../utils/chatInputFocus';
+import { pasteTextOnlyKeys, runEditCommand } from '../utils/composerClipboard';
 import { postMessage } from '../vscode';
 import {
   fileObjectPath,
@@ -658,8 +659,10 @@ export function InputArea() {
   }, [applyClipboardPaste]);
 
   const pasteFromMenu = useCallback(async () => {
-    restoreContextSelection();
+    const selection = contextSelectionRef.current;
+    contextSelectionRef.current = null;
     setContextMenu(null);
+    if (runEditCommand(document, textareaRef.current, selection, 'paste')) return;
     try {
       const items = await navigator.clipboard.read();
       const files: File[] = [];
@@ -678,45 +681,24 @@ export function InputArea() {
           }
         }
       }
-      if (!applyClipboardPaste({ files, uriList, plainText }) && plainText) {
+      if (applyClipboardPaste({ files, uriList, plainText })) return;
+      if (plainText) {
         insertAtCursor(plainText);
+        return;
       }
-      return;
     } catch {
       // Fall back to the extension host, which reads plain text reliably.
     }
     postMessage({ type: 'readClipboardText' });
-  }, [applyClipboardPaste, insertAtCursor, restoreContextSelection]);
+  }, [applyClipboardPaste, insertAtCursor]);
 
-  const copySelection = useCallback(() => {
-    const el = textareaRef.current;
-    const selection = contextSelectionRef.current ?? (el ? { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 } : null);
+  const editSelection = useCallback((command: 'cut' | 'copy') => {
+    const selection = contextSelectionRef.current;
+    contextSelectionRef.current = null;
     setContextMenu(null);
     if (!selection || selection.start === selection.end) return;
-    const selected = textRef.current.slice(selection.start, selection.end);
-    contextSelectionRef.current = null;
-    void navigator.clipboard.writeText(selected);
+    runEditCommand(document, textareaRef.current, selection, command);
   }, []);
-
-  const cutSelection = useCallback(() => {
-    const el = textareaRef.current;
-    const selection = contextSelectionRef.current ?? (el ? { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 } : null);
-    setContextMenu(null);
-    if (!el || !selection || selection.start === selection.end) return;
-    const current = textRef.current;
-    const selected = current.slice(selection.start, selection.end);
-    contextSelectionRef.current = null;
-    void navigator.clipboard.writeText(selected);
-    const next = current.slice(0, selection.start) + current.slice(selection.end);
-    updateText(next);
-    historyIndexRef.current = -1;
-    requestAnimationFrame(() => {
-      const currentEl = textareaRef.current;
-      if (!currentEl) return;
-      currentEl.focus();
-      currentEl.setSelectionRange(selection.start, selection.start);
-    });
-  }, [updateText]);
 
   const selectAllText = useCallback(() => {
     setContextMenu(null);
@@ -890,10 +872,10 @@ export function InputArea() {
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
           >
-            <button type="button" className="input-context-item" onClick={cutSelection}>
+            <button type="button" className="input-context-item" onClick={() => editSelection('cut')}>
               {t('input.cut')}
             </button>
-            <button type="button" className="input-context-item" onClick={copySelection}>
+            <button type="button" className="input-context-item" onClick={() => editSelection('copy')}>
               {t('input.copy')}
             </button>
             <button type="button" className="input-context-item" onClick={() => void pasteFromMenu()}>
@@ -901,7 +883,7 @@ export function InputArea() {
             </button>
             <button type="button" className="input-context-item" onClick={pasteTextOnlyFromMenu}>
               <span>{t('input.pasteTextOnly')}</span>
-              <span className="input-context-shortcut">Ctrl+Shift+V</span>
+              <span className="input-context-shortcut">{pasteTextOnlyKeys(navigator.userAgent)}</span>
             </button>
             <button type="button" className="input-context-item" onClick={selectAllText}>
               {t('input.selectAll')}

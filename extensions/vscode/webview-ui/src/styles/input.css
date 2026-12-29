@@ -354,6 +354,10 @@
   font-size: 11px;
 }
 
+.input-context-item:hover .input-context-shortcut {
+  color: inherit;
+}
+
 .attach-menu-item {
   display: flex;
   align-items: center;

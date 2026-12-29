@@ -41,6 +41,7 @@ async function main() {
     'cue-context.test.ts',
     'cue-transport.test.ts',
     'clipboard-files.test.ts',
+    'composer-clipboard.test.ts',
   ];
 
   // Keep going after the first failure: stopping there hides the real state of every file
