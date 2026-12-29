@@ -5372,6 +5372,10 @@ pub enum ChatEvent {
         /// for this call. Omitted (false) for everything but a non-sensitive bash.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_all_bash: bool,
+        /// This call needs an answer of its own: an "always allow" would not hold,
+        /// so the client must not offer one. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
     },
@@ -5714,6 +5718,7 @@ mod chat_event_type_tests {
         assert_eq!(projected["call_id"], "call-42");
         assert_eq!(projected["reason"], "the exact backend reason");
         assert_eq!(projected["project_rule"]["rule"], "Bash(git status)");
+        assert!(projected.get("once").is_none());
 
         assert!(matches!(
             events.as_slice(),
@@ -5735,6 +5740,35 @@ mod chat_event_type_tests {
             serde_json::to_value(&resolved[0]).unwrap(),
             serde_json::json!({"type":"permission_resolved","call_id":"call-42","approval_id":approval_id})
         );
+    }
+
+    /// An "always allow" on such a call is spent on that call alone, so the card
+    /// has to know not to offer one.
+    #[test]
+    fn a_call_that_needs_its_own_answer_says_so_to_the_client() {
+        let routes = crate::permission_bridge::PermissionResponders::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        routes.register("session-1".into(), tx);
+        routes.pending_call("session-1", Some("call-1"));
+        let mut projector = ChatRuntimeProjector {
+            permission_routes: Some(routes),
+            ..Default::default()
+        };
+        let request = atomcode_coding::RuntimeRequest {
+            id: 1,
+            kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+            payload: serde_json::json!({
+                "call_id": "call-1",
+                "tool": "bash",
+                "args": "{}",
+                "requires_explicit_approval": true,
+            }),
+        };
+        let events = projector.project_runtime(
+            atomcode_coding::CodingRuntimeEvent::Request(request),
+            "session-1",
+        );
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["once"], true);
     }
 
     #[test]
@@ -6374,6 +6408,7 @@ impl ChatRuntimeProjector {
                     .get("project_rule")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok());
+                let once = request.payload["requires_explicit_approval"] == true;
                 let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload)
                 else {
                     return Vec::new();
@@ -6395,6 +6430,7 @@ impl ChatRuntimeProjector {
                     call_id: approval.call_id,
                     arguments: approval.args,
                     allow_all_bash: approval.allow_all_bash,
+                    once,
                     project_rule,
                 }]
             }

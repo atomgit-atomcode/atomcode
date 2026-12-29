@@ -687,6 +687,7 @@ export class DaemonClient {
           callId: event.call_id,
           ...(event.approval_id ? { approvalId: event.approval_id } : {}),
           args: event.arguments,
+          ...(event.once ? { once: true } : {}),
         });
         break;
       case 'user_input_request': {

@@ -1438,9 +1438,10 @@ class AtomCodeChatPanel(
                 if (event.reason.isNotBlank()) appendLine("Reason: ${event.reason}")
                 if (args.isNotBlank()) { appendLine(); appendLine(args) }
             }
+            val choices = if (event.once) arrayOf("Allow Once", "Deny")
+                else arrayOf("Allow Once", "Deny", "Always Allow")
             val choice = Messages.showDialog(
-                this, message, "AtomCode Tool Permission",
-                arrayOf("Allow Once", "Deny", "Always Allow"), 0, Messages.getWarningIcon()
+                this, message, "AtomCode Tool Permission", choices, 0, Messages.getWarningIcon()
             )
             val decision = when (choice) {
                 0 -> "allow"

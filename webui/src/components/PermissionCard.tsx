@@ -19,6 +19,8 @@ interface PermissionRequest {
    *  "allow all Bash (incl. destructive)" button may be offered. A sensitive
    *  target leaves it false, so the floor is drawn server-side, not here. */
   allow_all_bash?: boolean;
+  /** This call needs an answer of its own, so nothing that promises more is offered. */
+  once?: boolean;
   project_rule?: { rule: string; file: string };
 }
 
@@ -101,7 +103,7 @@ export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: Permi
             {t('perm.approve')}
           </button>
           {onCancelCommand && <button class="btn" onClick={onCancelCommand}>{t('common.cancel')}</button>}
-          {!onCancelCommand && <button class="btn" disabled={loading} onClick={() => decide('always_allow')}>
+          {!onCancelCommand && !req.once && <button class="btn" disabled={loading} onClick={() => decide('always_allow')}>
             {t('perm.alwaysAllow')}
           </button>}
           {req.project_rule && <button class="btn" disabled={loading} onClick={() => decide('allow_project')}>{t('perm.saveProject')}</button>}
@@ -110,7 +112,7 @@ export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: Permi
               {t('perm.allowAllBash')}
             </button>
           )}
-          {!onCancelCommand && req.tool_name.startsWith('mcp__') && (
+          {!onCancelCommand && !req.once && req.tool_name.startsWith('mcp__') && (
             <button class="btn" disabled={loading} onClick={() => decide('allow_persist')}>
               {t('perm.allowPersist')}
             </button>

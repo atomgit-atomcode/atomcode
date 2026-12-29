@@ -120,6 +120,8 @@ export interface PermissionRequestData {
   reason: string;
   args: string;
   isDestructive: boolean;
+  /** This call needs an answer of its own: "always allow" would not hold. */
+  once?: boolean;
   /** 'resolved': the daemon says it is settled, so there is nothing left to show. */
   status: 'pending' | 'submitting' | 'expired' | 'allowed' | 'denied' | 'resolved';
   decision?: PermissionDecision;
@@ -311,7 +313,7 @@ export type ChatAction =
   | { type: 'CLOSE_IMAGE_PREVIEW' }
   | { type: 'IMAGE_PREVIEW_NEXT' }
   | { type: 'IMAGE_PREVIEW_PREV' }
-  | { type: 'PERMISSION_REQUEST'; id: string; approvalId?: string; sessionId: string; toolName: string; reason: string; args: string; isDestructive: boolean }
+  | { type: 'PERMISSION_REQUEST'; id: string; approvalId?: string; sessionId: string; toolName: string; reason: string; args: string; isDestructive: boolean; once?: boolean }
   | { type: 'PERMISSION_RESPOND'; id: string; approvalId?: string; decision: PermissionDecision }
   | { type: 'PERMISSION_RESOLVED'; id: string; approvalId: string }
   | { type: 'PERMISSION_RESPONSE_RESULT'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
@@ -375,7 +377,7 @@ export type ExtensionMessage =
   | { type: 'context'; filePath: string; fileName: string; selection?: string; language?: string; startLine?: number; endLine?: number }
   | { type: 'insertText'; text: string }
   | { type: 'skills'; skills: SkillInfo[] }
-  | { type: 'permissionRequest'; sessionId: string; id: string; approvalId?: string; toolName: string; reason: string; args: string; isDestructive: boolean }
+  | { type: 'permissionRequest'; sessionId: string; id: string; approvalId?: string; toolName: string; reason: string; args: string; isDestructive: boolean; once?: boolean }
   | { type: 'permissionResolved'; id: string; approvalId: string }
   | { type: 'permissionResponseResult'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
   | { type: 'userInputRequest'; sessionId: string; requestId: number; payload: { header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[]; questions?: Array<{ header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[] }>; custom?: boolean } }

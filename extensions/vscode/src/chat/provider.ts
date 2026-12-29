@@ -1595,6 +1595,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           reason: request.reason,
           args: request.args,
           isDestructive: isDestructivePermissionTool(request.toolName),
+          ...(request.once ? { once: true } : {}),
         };
         record(srt, { type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });

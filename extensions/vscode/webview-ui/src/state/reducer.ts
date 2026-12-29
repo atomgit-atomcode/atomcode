@@ -1379,6 +1379,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           reason: action.reason,
           args: action.args,
           isDestructive: action.isDestructive,
+          once: action.once,
           status: 'pending',
         };
         let nextMessage = upsertPermissionBlock({

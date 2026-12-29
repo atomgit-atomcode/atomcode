@@ -254,7 +254,8 @@ sealed interface ChatEvent {
         val callId: String,
         val arguments: String,
         val approvalId: String = "",
-
+        /** This call needs an answer of its own: "always allow" would not hold. */
+        val once: Boolean = false,
     ) : ChatEvent
     data class Tokens(val prompt: Int, val completion: Int, val total: Int) : ChatEvent
     data class Warning(val message: String) : ChatEvent

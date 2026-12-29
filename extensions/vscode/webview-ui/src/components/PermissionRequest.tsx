@@ -29,7 +29,7 @@ export function PermissionRequest({ request }: PermissionRequestProps) {
 
   const secondary = formatToolArgs(request.toolName, request.args);
   const isBash = request.toolName.toLowerCase().includes('bash');
-  const canPersist = request.toolName.startsWith('mcp__');
+  const canPersist = !request.once && request.toolName.startsWith('mcp__');
   const submitting = request.status === 'submitting';
   const decisionLabel = (decision: PermissionDecision, label: string, submittingLabel: string) =>
     submitting && request.decision === decision ? submittingLabel : label;
@@ -100,7 +100,7 @@ export function PermissionRequest({ request }: PermissionRequestProps) {
           >
             {decisionLabel('allow', t('permission.allow'), t('permission.allowing'))}
           </button>
-          <button
+          {!request.once && <button
             onClick={() => handleRespond('always_allow')}
             disabled={submitting}
             style={{
@@ -112,7 +112,7 @@ export function PermissionRequest({ request }: PermissionRequestProps) {
             }}
           >
             {decisionLabel('always_allow', t('permission.alwaysAllow'), t('permission.alwaysAllowing'))}
-          </button>
+          </button>}
           {canPersist && (
             <button
               onClick={() => handleRespond('allow_persist')}

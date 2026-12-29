@@ -55,7 +55,7 @@ export type ChatEvent =
   | { type: 'artifact_start'; id: string; artifact_type: string; language?: string; title?: string }
   | { type: 'artifact_content'; id: string; content: string }
   | { type: 'artifact_end'; id: string }
-  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string }
+  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string; once?: boolean }
   | ({ type: 'user_input_request'; session_id: string; request_id: number } & UserInputPayload)
   | { type: 'permission_resolved'; call_id: string; approval_id: string }
   | { type: 'user_input_resolved'; request_id: number }
@@ -369,7 +369,7 @@ export interface ChatStreamCallbacks {
   onToolStart: (id: string | undefined, name: string, args: string) => void;
   onToolProgress: (id: string, progress: string) => void;
   onToolResult: (id: string | undefined, name: string, output: string, success: boolean, durationMs: number) => void;
-  onPermissionRequest: (request: { sessionId: string; toolName: string; reason: string; callId: string; approvalId?: string; args: string }) => void;
+  onPermissionRequest: (request: { sessionId: string; toolName: string; reason: string; callId: string; approvalId?: string; args: string; once?: boolean }) => void;
   onTokens: (prompt: number, completion: number, total: number) => void;
   onArtifactStart: (id: string, type: string, language?: string, title?: string) => void;
   onArtifactContent: (id: string, content: string) => void;

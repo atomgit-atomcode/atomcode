@@ -1262,6 +1262,10 @@ pub(crate) enum LiveWireEvent {
         /// for this call. Omitted (false) for everything but a non-sensitive bash.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_all_bash: bool,
+        /// This call needs an answer of its own: an "always allow" would not hold,
+        /// so the client must not offer one. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
     },
@@ -1689,6 +1693,7 @@ impl NativeLiveWireProjector {
                         &request.kind,
                         &request.payload,
                     );
+                    let once = request.payload["requires_explicit_approval"] == true;
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
                     LiveWireEvent::PermissionRequest {
                         request_id: request.id,
@@ -1701,6 +1706,7 @@ impl NativeLiveWireProjector {
                         call_id: approval.call_id,
                         arguments: approval.args,
                         allow_all_bash: approval.allow_all_bash,
+                        once,
                         project_rule,
                     }
                 } else if request.kind == REQUEST_USER_INPUT_KIND {

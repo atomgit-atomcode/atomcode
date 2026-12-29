@@ -79,6 +79,7 @@ function testPermissionRequestSseIsForwardedToCallback() {
       call_id: 'call-1',
       approval_id: 'approval-1',
       arguments: '{"path":"README.md"}',
+      once: true,
     }), callbacks);
 
   assert.deepEqual(received, {
@@ -88,6 +89,7 @@ function testPermissionRequestSseIsForwardedToCallback() {
     callId: 'call-1',
     approvalId: 'approval-1',
     args: '{"path":"README.md"}',
+    once: true,
   });
 }
 

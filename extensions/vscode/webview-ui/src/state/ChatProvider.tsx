@@ -327,6 +327,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             reason: msg.reason,
             args: msg.args,
             isDestructive: msg.isDestructive,
+            once: msg.once,
           });
           break;
         case 'permissionResolved':
