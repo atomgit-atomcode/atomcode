@@ -451,15 +451,29 @@ async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
 /// have to do anyway, done where the "Nth" lives. `/undo` with nothing after it
 /// is the newest, which the contract expresses as no turn at all.
 ///
-/// `based_on` is `0`: this channel keeps no log of its own, so it has no
-/// position to claim. A host whose front end never kept one has nothing for the
-/// caller to be stale against and says so (`RuntimeControl::fresh`).
+/// Observe the native session once, before asking for rewind points. A new
+/// turn during that lookup must still make the host reject the undo as stale.
 async fn undo_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<String> {
-    let (control, session) = {
+    let (control, session, based_on) = {
         let map = sessions.lock().await;
         let state = map.get(sid.0.as_ref())?;
-        (state.control.clone(), state.native_id.clone())
+        let app = state._front_end.app()?;
+        let agent = atomcode_harness::feed::Feed::find(&app, &state.native_id)?;
+        (
+            state.control.clone(),
+            state.native_id.clone(),
+            agent.session().last_seq(),
+        )
     };
+    undo_from(control.as_ref(), session, based_on, arg).await
+}
+
+async fn undo_from(
+    control: &dyn atomcode_host_api::HostControl,
+    session: String,
+    based_on: atomcode_kernel::session::SeqNo,
+    arg: &str,
+) -> Option<String> {
     let turn = if arg.is_empty() {
         None
     } else {
@@ -489,7 +503,7 @@ async fn undo_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<St
         .call(HostCommand::Undo {
             session,
             turn,
-            based_on: 0,
+            based_on,
         })
         .await
     {
@@ -769,8 +783,8 @@ mod tests {
     /// still looking like it worked.
     #[tokio::test]
     async fn undo_counts_backwards_and_the_contract_names_the_turn() {
-        use crate::acp::sessions::{RecordingHost, SessionState};
-        let host = std::sync::Arc::new(RecordingHost::default());
+        use crate::acp::sessions::RecordingHost;
+        let host = RecordingHost::default();
         let point = |turn: u64, prompt: &str| atomcode_host_api::RewindPoint {
             turn,
             prompt: prompt.to_string(),
@@ -795,34 +809,12 @@ mod tests {
                 restored_files: Vec::new(),
             },
         ]);
-        let (commands, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_ev_tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let state = SessionState {
-            commands,
-            control: host.clone(),
-            events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            turns: None,
-            native_id: "n1".into(),
-            cwd: std::path::PathBuf::from("/work"),
-            current_mode: RuntimeMode::Build,
-            config_options: Vec::new(),
-            usage: (0, 0),
-            todos: Vec::new(),
-            title: None,
-            additional_directories: Vec::new(),
-            catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        };
-        let sessions: crate::acp::sessions::Sessions =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::from([
-                ("acp-n1".to_string(), state),
-            ])));
 
         // `1` on purpose: with an odd list, "the 2nd from the front" and "the
         // 2nd from the back" are the same entry, so a criterion written that way
         // passes whichever way the list is read. The first entry is the one
         // that tells them apart — newest is 9, oldest is 5.
-        let said = undo_text(&sessions, &SessionId::new("acp-n1"), "1")
+        let said = undo_from(&host, "n1".into(), 42, "1")
             .await
             .expect("a live session answers");
         assert!(said.contains("第三句"), "{said}");
@@ -837,7 +829,7 @@ mod tests {
                 session: "n1".into(),
                 // The NEWEST. Read the list the other way and this is 5.
                 turn: Some(9),
-                based_on: 0,
+                based_on: 42,
             })
         );
     }
@@ -846,8 +838,8 @@ mod tests {
     /// says by naming no turn at all — so it does not ask for the list.
     #[tokio::test]
     async fn undo_with_no_argument_names_no_turn() {
-        use crate::acp::sessions::{RecordingHost, SessionState};
-        let host = std::sync::Arc::new(RecordingHost::default());
+        use crate::acp::sessions::RecordingHost;
+        let host = RecordingHost::default();
         host.replies
             .lock()
             .unwrap()
@@ -855,30 +847,7 @@ mod tests {
                 prompt: None,
                 restored_files: Vec::new(),
             });
-        let (commands, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_ev_tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let state = SessionState {
-            commands,
-            control: host.clone(),
-            events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            turns: None,
-            native_id: "n1".into(),
-            cwd: std::path::PathBuf::from("/work"),
-            current_mode: RuntimeMode::Build,
-            config_options: Vec::new(),
-            usage: (0, 0),
-            todos: Vec::new(),
-            title: None,
-            additional_directories: Vec::new(),
-            catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        };
-        let sessions: crate::acp::sessions::Sessions =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::from([
-                ("acp-n1".to_string(), state),
-            ])));
-
-        undo_text(&sessions, &SessionId::new("acp-n1"), "")
+        undo_from(&host, "n1".into(), 23, "")
             .await
             .expect("a live session answers");
         assert_eq!(
@@ -886,10 +855,25 @@ mod tests {
             vec![atomcode_host_api::HostCommand::Undo {
                 session: "n1".into(),
                 turn: None,
-                based_on: 0,
+                based_on: 23,
             }],
             "no list is asked for when no Nth is named"
         );
+    }
+
+    #[tokio::test]
+    async fn undo_without_a_live_session_log_never_calls_the_host() {
+        use crate::acp::sessions::{test_support::sessions_with, RecordingHost};
+        let sessions = sessions_with(vec![("acp-n1", "/work")]);
+        let host = std::sync::Arc::new(RecordingHost::default());
+        sessions.lock().await.get_mut("acp-n1").unwrap().control = host.clone();
+        for arg in ["", "1"] {
+            assert_eq!(
+                undo_text(&sessions, &SessionId::new("acp-n1"), arg).await,
+                None
+            );
+        }
+        assert!(host.asked.lock().unwrap().is_empty());
     }
 
     /// What this channel advertises is what it can actually run.

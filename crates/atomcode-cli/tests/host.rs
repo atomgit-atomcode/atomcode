@@ -1753,6 +1753,17 @@ async fn an_undo_through_host_control_hands_the_prompt_back_and_the_model_no_lon
     ]
     .concat();
     let before_second = last_seen(&seen, &session);
+    // A numbered undo may already have picked a point when new input arrives.
+    let Ok(HostReply::RewindPoints { points, .. }) = connection
+        .control
+        .call(HostCommand::RewindPoints {
+            session: session.clone(),
+        })
+        .await
+    else {
+        panic!("no rewind points");
+    };
+    let selected = points[0].turn;
     connection.commands.send(message("second thing")).unwrap();
     let seen = [
         through_turn(&mut connection).await,
@@ -1761,17 +1772,19 @@ async fn an_undo_through_host_control_hands_the_prompt_back_and_the_model_no_lon
     .concat();
     let latest = last_seen(&seen, &session);
 
-    assert!(matches!(
-        connection
-            .control
-            .call(HostCommand::Undo {
-                session: session.clone(),
-                turn: None,
-                based_on: before_second,
-            })
-            .await,
-        Err(HostError::Stale { .. })
-    ));
+    for turn in [None, Some(selected)] {
+        assert!(matches!(
+            connection
+                .control
+                .call(HostCommand::Undo {
+                    session: session.clone(),
+                    turn,
+                    based_on: before_second,
+                })
+                .await,
+            Err(HostError::Stale { .. })
+        ));
+    }
     assert_eq!(
         connection
             .control
@@ -3746,25 +3759,29 @@ fn provider_readiness_explains_recovery_without_automatically_signing_in() {
 /// thrown away with a `.len()` on this side.
 #[tokio::test]
 async fn a_listed_turn_says_which_files_it_changed() {
+    use atomcode_capabilities::project_trust::directory::Decision;
+    check_listed_write(Decision::Trusted).await;
+    check_listed_write(Decision::Restricted).await;
+}
+
+async fn check_listed_write(trust: atomcode_capabilities::project_trust::directory::Decision) {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
     let env = env_with_code_rewind();
-    // Until a person trusts the project, the terminal asks about every write,
-    // whatever the mode.
     let project = env.project.path().canonicalize().unwrap();
-    atomcode_capabilities::project_trust::directory::set(
+    directory::set(
         &atomcode_capabilities::ProductDirs::new(
             atomcode_config::config::Config::config_dir(),
             atomcode_config::distribution::PROJECT_DIR_NAME,
         ),
         &project,
         &project,
-        atomcode_capabilities::project_trust::directory::Decision::Trusted,
+        trust,
     )
     .unwrap();
     let mut connection = connected(&env).await;
     let session = connection.session.clone();
     connection.commands.send(subscribe(&session)).unwrap();
-    // Writes go through without a question, so the turn this judges is about
-    // the listing rather than about approval.
+    // Auto writes directly in a trusted project and asks once in a restricted one.
     assert_eq!(
         connection
             .control
@@ -3780,11 +3797,54 @@ async fn a_listed_turn_says_which_files_it_changed() {
         .commands
         .send(message(&format!("write {}", written.display())))
         .unwrap();
-    through_turn(&mut connection).await;
+    let request_or_end = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::Request { .. } | AgentEvent::TurnComplete { .. }
+        )
+    };
+    if trust == Decision::Restricted {
+        let Some(AgentEvent::Request { id, kind, payload }) =
+            until(&mut connection, request_or_end).await.pop()
+        else {
+            panic!("the write finished without asking for approval");
+        };
+        let args = payload["args"]
+            .as_str()
+            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok());
+        let expected_write = kind == "approval"
+            && payload["requires_explicit_approval"] == true
+            && payload["tool"] == "write_file"
+            && args == Some(serde_json::json!({"file_path": written, "content": "written\n"}));
+        assert!(
+            !written.try_exists().unwrap(),
+            "file written before approval"
+        );
+        let decision = if expected_write { "allow" } else { "deny" };
+        connection
+            .commands
+            .send(AgentCommand::Respond {
+                id,
+                value: serde_json::json!({"decision": decision}),
+            })
+            .unwrap();
+        assert!(expected_write, "unexpected request: {kind} {payload}");
+    }
+    let Some(AgentEvent::TurnComplete {
+        turn: Some(write_turn),
+        ..
+    }) = until(&mut connection, request_or_end).await.pop()
+    else {
+        panic!("unexpected approval request or missing write turn");
+    };
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written\n");
     // A second turn, so the first one's checkpoint has a later tree to be
     // compared against.
     connection.commands.send(message("two")).unwrap();
-    through_turn(&mut connection).await;
+    assert!(matches!(
+        until(&mut connection, request_or_end).await.last(),
+        Some(AgentEvent::TurnComplete { .. })
+    ));
     quiet(&mut connection).await;
 
     let Ok(HostReply::RewindPoints { points, .. }) = connection
@@ -3796,14 +3856,10 @@ async fn a_listed_turn_says_which_files_it_changed() {
     else {
         panic!("rewind points");
     };
-    let changed: Vec<&str> = points
-        .iter()
-        .flat_map(|point| point.changes.iter())
-        .map(|file| file.path.as_str())
-        .collect();
     assert!(
-        changed.iter().any(|path| path.ends_with("a.txt")),
-        "the turn that wrote a file says which one: {points:#?}"
+        points.iter().any(|point| point.turn == write_turn
+            && point.changes.iter().any(|file| file.path == "a.txt")),
+        "a.txt must be listed on the write turn: {points:#?}"
     );
 }
 

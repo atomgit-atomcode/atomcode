@@ -744,6 +744,150 @@ async fn resume_reconnects_to_persisted_session() {
     agent_task.abort();
 }
 
+/// Both wires use the live host, including a rebuilt runtime on resume.
+/// Check what actually reaches the next request as well as the local replies.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
+async fn undo_after_resume_and_consecutive_undo_keep_only_the_earlier_exchange() {
+    use atomcode_kernel::session::SessionEvent;
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+
+    for version in [1, 2] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let script = ["answer-A", "answer-B", "answer-C", "answer-D"].map(|answer| {
+            vec![
+                StreamEvent::TextDelta(answer.into()),
+                StreamEvent::Done { truncated: false },
+            ]
+        });
+        let stub = RecordingProvider::new(script.into()).with_ctx_window(200_000);
+        let calls = stub.calls();
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, mut output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(stub)))),
+                ..Default::default()
+            },
+            transport,
+        ));
+        let mut id = 0;
+        let mut request = async |method: &str, params: Value| {
+            id += 1;
+            input
+                .unbounded_send(
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+                )
+                .unwrap();
+            let mut text = String::new();
+            let mut result = None;
+            // v2 acknowledges immediately and ends the turn with a separate update.
+            let mut waiting_for_idle = version == 2 && method == "session/prompt";
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(15), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                assert!(msg.get("error").is_none(), "{msg}");
+                let update = &msg["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    text.push_str(update["content"]["text"].as_str().unwrap());
+                }
+                if waiting_for_idle && update["state"] == "idle" {
+                    assert_eq!(update["stopReason"], "end_turn");
+                    waiting_for_idle = false;
+                }
+                if msg["id"] == id && msg.get("method").is_none() {
+                    if version == 1 && method == "session/prompt" {
+                        assert_eq!(msg["result"]["stopReason"], "end_turn");
+                    }
+                    result = Some(msg["result"].clone());
+                }
+                if !waiting_for_idle {
+                    if let Some(result) = result.take() {
+                        break (result, text);
+                    }
+                }
+            }
+        };
+        let init = if version == 1 {
+            json!({"protocolVersion":1,"clientCapabilities":{}})
+        } else {
+            json!({"protocolVersion":2,"info":{"name":"undo-test","version":"1"},"capabilities":{}})
+        };
+        assert_eq!(
+            request("initialize", init).await.0["protocolVersion"],
+            version
+        );
+        let new = request("session/new", json!({"cwd":cwd.path(),"mcpServers":[]}))
+            .await
+            .0;
+        let sid = new["sessionId"].as_str().unwrap();
+        let prompt = |text: &str| json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]});
+        for letter in ["A", "B", "C"] {
+            let (_, reply) = request("session/prompt", prompt(&format!("question-{letter}"))).await;
+            assert_eq!(reply, format!("answer-{letter}"));
+        }
+        request("session/close", json!({"sessionId":sid})).await;
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            cwd.path(),
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let native = sid.strip_prefix("acp-").unwrap();
+        let original = manager.load_events(native).unwrap();
+        request(
+            "session/resume",
+            json!({"sessionId":sid,"cwd":cwd.path(),"mcpServers":[]}),
+        )
+        .await;
+        for (command, expected) in [
+            ("/undo", "undo: back to before `question-C`"),
+            ("/undo 1", "undo: back to before `question-B`"),
+            ("/undo 2", "undo: only 1 turn(s) to go back to"),
+            ("question-D", "answer-D"),
+        ] {
+            let (_, reply) = request("session/prompt", prompt(command)).await;
+            assert_eq!(reply, expected, "v{version} {command}");
+        }
+        drop(input);
+        task.await.unwrap().unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "local commands must not call the model");
+        let messages = &calls[3].0;
+        for kept in ["question-A", "answer-A", "question-D"] {
+            assert!(messages.iter().any(|m| m.text == kept), "missing {kept}");
+        }
+        for removed in ["question-B", "answer-B", "question-C", "answer-C"] {
+            assert!(
+                !messages.iter().any(|m| m.text.contains(removed)),
+                "leaked {removed}"
+            );
+        }
+        let events = manager.load_events(native).unwrap();
+        assert!(
+            events.starts_with(&original),
+            "undo must preserve the original log"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, SessionEvent::Rewound { .. }))
+                .count(),
+            2
+        );
+    }
+}
+
 /// Regression for FIX #1: the kernel emits a trailing `TurnComplete` AFTER an
 /// `Error` event. The turn loop must DRAIN that `TurnComplete` (not return on the
 /// `Error`), otherwise it stays buffered in the session's events channel and
