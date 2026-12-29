@@ -439,6 +439,12 @@ pub enum Msg<'a> {
     },
     /// The second step's question: this turn goes back — carrying what?
     RewindPanelScopeAsk,
+    RewindPanelOtherEdits,
+    RewindPanelKeepOtherEdits,
+    RewindPanelTakeOtherEdits,
+    RewindOtherEditsMore {
+        files: usize,
+    },
     /// The workspace half is off in this build, and how to turn it on.
     RewindCodeNotEnabled,
     /// This session is not written down, so there is nothing to put back.
@@ -1108,6 +1114,14 @@ pub enum Msg<'a> {
     },
     RewindScopeUnknown {
         what: &'a str,
+    },
+    /// `/rewind N scope` typed: what else goes back, and the line that goes on anyway.
+    RewindOtherEditsTyped {
+        files: &'a str,
+        again: &'a str,
+    },
+    RewindTypedConfirm {
+        typed: &'a str,
     },
     RewindRestored {
         files: usize,

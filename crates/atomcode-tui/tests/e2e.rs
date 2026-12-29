@@ -10170,6 +10170,8 @@ struct FakeRewind {
     did: std::sync::Mutex<Vec<String>>,
     /// What the host hands back, as the words of the turn that was taken back.
     restored: Option<String>,
+    /// Files changed between turns, refused until the person agrees to lose that.
+    other_edits: Vec<String>,
 }
 
 impl FakeRewind {
@@ -10178,6 +10180,7 @@ impl FakeRewind {
             view,
             did: std::sync::Mutex::new(Vec::new()),
             restored: restored.map(str::to_string),
+            other_edits: Vec::new(),
         })
     }
 }
@@ -10192,7 +10195,13 @@ impl atomcode_tui::rewind::Rewind for FakeRewind {
         &self,
         turn: u64,
         scope: atomcode_tui::rewind::Scope,
-    ) -> Result<atomcode_tui::rewind::Done, String> {
+        take_other_edits: bool,
+    ) -> Result<atomcode_tui::rewind::Done, atomcode_tui::rewind::Undelivered> {
+        if !take_other_edits && !self.other_edits.is_empty() {
+            return Err(atomcode_tui::rewind::Undelivered::OtherEdits(
+                self.other_edits.clone(),
+            ));
+        }
         self.did
             .lock()
             .expect("recording poisoned")
@@ -10258,6 +10267,46 @@ async fn rewind_offers_both_scopes_when_only_file_totals_fit() {
     s.term.press(KeyPress::plain(Key::Up));
     s.term.press(KeyPress::plain(Key::Enter));
     until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "已还原 3 个文件").await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
+}
+
+/// Files the person changed between turns are named before they go back too, and one more
+/// ⏎ on the way in does not take them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn rewind_names_edits_made_between_turns_and_waits() {
+    let dir = scratch("rewind-between");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: vec!["notes.md".into()],
+    });
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.type_line("/rewind");
+    until(&s, "写个解析器").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+    }
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes.md").await;
+    assert!(s.screen().contains("先不回退"), "{}", s.screen());
+
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty(), "nothing went back");
+
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "照样回退").await;
+    s.term.press(KeyPress::plain(Key::Down));
     s.term.press(KeyPress::plain(Key::Enter));
     until(&s, "已还原 3 个文件").await;
     assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);

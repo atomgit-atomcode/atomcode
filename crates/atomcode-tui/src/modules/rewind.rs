@@ -112,6 +112,14 @@ enum Row {
     ScopeAsk,
     /// 第二步的一行:第几档范围。
     Choice(usize),
+    /// 第三步:会一起撤掉两轮之间的改动——那句话折过行的第几段。
+    OtherAsk(usize),
+    /// 第三步列出来的第几个文件。
+    OtherFile(usize),
+    /// 还有几个文件没列出来。
+    OtherMore(usize),
+    /// 第三步的一行:照样回退,还是先不回。
+    Take(bool),
     Note,
     Busy,
     Legend,
@@ -125,6 +133,23 @@ fn layout(view: &RewindView, panel: &Panel, h: usize, width: usize) -> Vec<Row> 
         rows.push(Row::Busy);
         rows.push(Row::Blank);
         rows.push(Row::Legend);
+        return rows;
+    }
+    if panel.stage == Stage::OtherEdits {
+        rows.extend((0..other_edits_lines(width).len()).map(Row::OtherAsk));
+        rows.push(Row::Blank);
+        let (shown, more) = crate::rewind::shown(&panel.other_edits);
+        rows.extend((0..shown.len()).map(Row::OtherFile));
+        if more > 0 {
+            rows.push(Row::OtherMore(more));
+        }
+        rows.extend([
+            Row::Blank,
+            Row::Take(false),
+            Row::Take(true),
+            Row::Blank,
+            Row::Legend,
+        ]);
         return rows;
     }
     if panel.stage == Stage::Scope {
@@ -207,6 +232,11 @@ fn why_lines(view: &RewindView, w: usize) -> Vec<String> {
     width::wrap(&why.say(), w.saturating_sub(2).max(1))
 }
 
+/// 「回退会一起撤掉这些改动」那句话,折行不截断,理由同 [`why_lines`]。
+fn other_edits_lines(w: usize) -> Vec<String> {
+    width::wrap(&t(Msg::RewindPanelOtherEdits), w.saturating_sub(2).max(1))
+}
+
 /// `len` 条里让 `cursor` 留在视野里的那一段。夹住而不是居中,同另外四块。
 fn window(len: usize, cursor: usize, room: usize) -> (usize, usize) {
     if len <= room {
@@ -241,6 +271,45 @@ fn draw(view: &RewindView, panel: &Panel, row: Row, w: usize, caps: crate::caps:
             width::take_width(&t(Msg::RewindPanelScopeAsk), w),
             theme::fg(Role::Muted),
         ),
+        Row::OtherAsk(at) => Line::styled(
+            width::take_width(
+                &format!(
+                    "  {}",
+                    other_edits_lines(w).get(at).cloned().unwrap_or_default()
+                ),
+                w,
+            ),
+            theme::fg(Role::Warning),
+        ),
+        Row::OtherFile(at) => Line::raw(width::take_width(
+            &format!(
+                "    {}",
+                panel
+                    .other_edits
+                    .get(at)
+                    .map(|file| crate::rewind::safe(file))
+                    .unwrap_or_default()
+            ),
+            w,
+        )),
+        Row::OtherMore(files) => Line::styled(
+            width::take_width(
+                &format!("    {}", t(Msg::RewindOtherEditsMore { files })),
+                w,
+            ),
+            theme::fg(Role::Muted),
+        ),
+        Row::Take(take) => {
+            let here = panel.take == take;
+            let base = row_style(here);
+            let what = if take {
+                t(Msg::RewindPanelTakeOtherEdits)
+            } else {
+                t(Msg::RewindPanelKeepOtherEdits)
+            };
+            let head = format!("{}{what}", pointer(here, caps));
+            pad_to(Line::styled(width::take_width(&head, w), base), w, base)
+        }
         Row::Blank => Line::empty(),
         Row::Nothing => Line::styled(
             width::take_width(&t(Msg::RewindPanelNoPoints), w),
@@ -420,6 +489,11 @@ fn legend(panel: &Panel) -> Vec<(String, String)> {
             ("↑↓".to_string(), t(Msg::RewindLegendChoose).into_owned()),
             ("⏎".to_string(), t(Msg::RewindLegendContinue).into_owned()),
             ("esc".to_string(), t(Msg::RewindLegendClose).into_owned()),
+        ],
+        Stage::OtherEdits => vec![
+            ("↑↓".to_string(), t(Msg::RewindLegendChoose).into_owned()),
+            ("⏎".to_string(), t(Msg::RewindLegendContinue).into_owned()),
+            ("esc".to_string(), t(Msg::RewindLegendBack).into_owned()),
         ],
         Stage::Scope => vec![
             ("↑↓".to_string(), t(Msg::RewindLegendChoose).into_owned()),

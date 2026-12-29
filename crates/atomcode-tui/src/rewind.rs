@@ -18,7 +18,7 @@
 //! 一件要紧的事:**代码回不去的时候不给「连代码一起回」这个选项**。按下去什么都不
 //! 会发生的开关,比不给还糟——所以那一档画暗、选不中,并且说出为什么。
 
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use crate::surface::{Key, KeyPress, Mods};
 
 /// 工作区为什么回不去。
@@ -130,6 +130,8 @@ pub enum Stage {
     Points,
     /// 那一下把什么带回去。
     Scope,
+    /// 宿主说有些文件在两轮之间还被改过,回退会一起撤掉:照样回,还是算了。
+    OtherEdits,
 }
 
 /// 这次会话此刻能回到哪儿。面板开的时候问一次,回退落地之后再问一次——不按帧问,
@@ -221,6 +223,10 @@ pub struct Panel {
     /// 第二步的光标:[`Scope::ALL`] 的第几档。
     pub scope: usize,
     pub stage: Stage,
+    /// 第三步要给人看的那些文件:两轮之间还被改过、会被这次回退一起撤掉的。
+    pub other_edits: Vec<String>,
+    /// 第三步的光标停在「照样回退」上。开出来是停在「先不回退」上的。
+    pub take: bool,
     /// 上一次按键之后要说的一句话,比如「这一回合没改过文件」。
     pub note: Option<String>,
     pub busy: Option<Busy>,
@@ -242,6 +248,15 @@ impl Panel {
         self.cursor = rows.saturating_sub(1);
     }
 
+    /// 宿主没动手,先要人看过这些文件。光标停在「先不回退」上:人刚按过回车,同一个
+    /// 键再来一下不该撤掉他自己改的东西。
+    pub fn ask_about(&mut self, files: Vec<String>) {
+        self.busy = None;
+        self.other_edits = files;
+        self.take = false;
+        self.stage = Stage::OtherEdits;
+    }
+
     /// 指到第几行,夹在列出来的范围里。变了才返回 true。
     pub fn point_at(&mut self, row: usize, rows: usize) -> bool {
         let want = row.min(rows.saturating_sub(1));
@@ -261,8 +276,13 @@ pub enum Step {
     Stay,
     /// 收起来。
     Close,
-    /// 回到 `turn` 之前,把 `scope` 说的那些带回去。
-    Go { turn: u64, scope: Scope },
+    /// 回到 `turn` 之前,把 `scope` 说的那些带回去。`take_other_edits`:人看过了两轮
+    /// 之间改过的那些文件,照样回。
+    Go {
+        turn: u64,
+        scope: Scope,
+        take_other_edits: bool,
+    },
 }
 
 /// 一次按键。纯函数:面板改自己,要外面做的事从返回值出去。
@@ -281,6 +301,38 @@ pub fn key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
     match panel.stage {
         Stage::Points => points_key(view, panel, press),
         Stage::Scope => scope_key(view, panel, press),
+        Stage::OtherEdits => other_edits_key(view, panel, press),
+    }
+}
+
+/// 第三步:有些文件在两轮之间还被改过,照样回还是算了。只有宿主这么答过才走得到。
+fn other_edits_key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
+    match (press.key, press.mods) {
+        (Key::Esc, _) | (Key::Char('c'), Mods::CTRL) => panel.stage = Stage::Scope,
+        (Key::Up, _) | (Key::Char('p'), Mods::CTRL) => panel.take = false,
+        (Key::Down, _) | (Key::Char('n'), Mods::CTRL) => panel.take = true,
+        (Key::Enter, _) if panel.take => return go(view, panel, true),
+        (Key::Enter, _) => panel.stage = Stage::Scope,
+        _ => {}
+    }
+    Step::Stay
+}
+
+/// 把挑好的那一下派出去。
+fn go(view: &RewindView, panel: &mut Panel, take_other_edits: bool) -> Step {
+    let Some(point) = view.at(panel) else {
+        return Step::Close;
+    };
+    let turn = point.turn;
+    // 没回成的话人回到第二步,那儿画得出原因,也能再试一次。
+    panel.stage = Stage::Scope;
+    panel.busy = Some(Busy {
+        what: t(Msg::RewindPanelGoing { turn }).into_owned(),
+    });
+    Step::Go {
+        turn,
+        scope: Scope::ALL[panel.scope.min(Scope::ALL.len() - 1)],
+        take_other_edits,
     }
 }
 
@@ -343,9 +395,6 @@ fn scope_key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
         }
         (Key::Enter, _) => {
             panel.note = None;
-            let Some(point) = view.at(panel).cloned() else {
-                return Step::Close;
-            };
             let scope = Scope::ALL[panel.scope.min(Scope::ALL.len() - 1)];
             // 选不中的那一档按下去什么都不发生,说出为什么——而不是默默换一档回退,
             // 那是拿人没要求过的事当成他要求的。
@@ -353,13 +402,7 @@ fn scope_key(view: &RewindView, panel: &mut Panel, press: KeyPress) -> Step {
                 panel.note = Some(why);
                 return Step::Stay;
             }
-            panel.busy = Some(Busy {
-                what: t(Msg::RewindPanelGoing { turn: point.turn }).into_owned(),
-            });
-            Step::Go {
-                turn: point.turn,
-                scope,
-            }
+            go(view, panel, false)
         }
         _ => Step::Stay,
     }
@@ -375,6 +418,47 @@ pub struct Done {
     pub files: usize,
 }
 
+/// 一次回退为什么没落地。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Undelivered {
+    /// 这些文件在两轮之间还被改过,回退会一起撤掉。什么都还没动,先问人。
+    OtherEdits(Vec<String>),
+    /// 没回成,带着宿主的原话。
+    Failed(String),
+}
+
+/// `/rewind N 范围` 打字走的那条路,没有面板可问:说清楚会撤掉什么,以及怎么照样回。
+pub(crate) fn other_edits_said(files: &[String], again: &str) -> String {
+    let (shown, more) = shown(files);
+    let mut list: Vec<String> = shown
+        .iter()
+        .map(|file| format!("  {}", safe(file)))
+        .collect();
+    if more > 0 {
+        list.push(format!(
+            "  {}",
+            t(Msg::RewindOtherEditsMore { files: more })
+        ));
+    }
+    t_verbatim(Msg::RewindOtherEditsTyped {
+        files: &list.join("\n"),
+        again,
+    })
+    .into_owned()
+}
+
+/// 列得下的那几个文件,和没列出来的还有几个。
+pub(crate) fn shown(files: &[String]) -> (&[String], usize) {
+    const MOST: usize = 8;
+    let shown = files.len().min(MOST);
+    (&files[..shown], files.len() - shown)
+}
+
+/// 文件名是外来的字:换行和控制字符不许在屏幕上另起一行。
+pub(crate) fn safe(file: &str) -> String {
+    crate::text::one_line(&crate::text::for_buffer(file)).to_string()
+}
+
 /// 回合从哪儿来,回退往哪儿去。
 ///
 /// 实现住在装配它的那一侧(cli),因为「这次会话走过哪些回合」是运行中那棵树的事,而
@@ -385,7 +469,12 @@ pub trait Rewind: Send + Sync {
     async fn points(&self) -> Result<RewindView, String>;
 
     /// 回到 `turn` 之前。答的是**发生过的事**,不是自己以为发生了的事。
-    async fn rewind(&self, turn: u64, scope: Scope) -> Result<Done, String>;
+    async fn rewind(
+        &self,
+        turn: u64,
+        scope: Scope,
+        take_other_edits: bool,
+    ) -> Result<Done, Undelivered>;
 }
 
 #[cfg(test)]
@@ -503,7 +592,8 @@ mod tests {
             key(&view, &mut panel, press(Key::Enter)),
             Step::Go {
                 turn: 1,
-                scope: Scope::Both
+                scope: Scope::Both,
+                take_other_edits: false,
             }
         );
         assert!(panel.busy.is_some(), "活派出去了,屏上要有话说");
@@ -527,10 +617,39 @@ mod tests {
             key(&view, &mut panel, press(Key::Enter)),
             Step::Go {
                 turn: 1,
-                scope: Scope::Both
+                scope: Scope::Both,
+                take_other_edits: false,
             },
             "最后一档是「对话与工作区」"
         );
+    }
+
+    /// 宿主说有文件在两轮之间被改过:再按一下回车只是退回上一步,往下挑了「照样回退」
+    /// 才真的回——人刚按过回车,同一个键不该撤掉他自己改的东西。
+    #[test]
+    fn edits_made_between_turns_are_taken_back_only_when_chosen() {
+        let view = view();
+        let mut panel = open(&view);
+        for key_pressed in [Key::Up, Key::Up, Key::Enter, Key::Enter] {
+            key(&view, &mut panel, press(key_pressed));
+        }
+        panel.ask_about(vec!["notes.md".into()]);
+        assert!(panel.busy.is_none(), "那一趟已经回来了");
+        assert_eq!(key(&view, &mut panel, press(Key::Enter)), Step::Stay);
+        assert_eq!(panel.stage, Stage::Scope, "没动手,退回上一步");
+
+        panel.ask_about(vec!["notes.md".into()]);
+        key(&view, &mut panel, press(Key::Down));
+        assert_eq!(
+            key(&view, &mut panel, press(Key::Enter)),
+            Step::Go {
+                turn: 1,
+                scope: Scope::Both,
+                take_other_edits: true,
+            }
+        );
+        assert!(panel.busy.is_some());
+        assert_eq!(panel.stage, Stage::Scope, "没回成时,原因画在这一步");
     }
 
     /// 第二步按 Esc 回上一步,而不是把面板关掉:挑错了范围该退回列表。

@@ -4990,6 +4990,17 @@ impl Host {
         true
     }
 
+    /// The host did nothing yet: these files were also changed between turns, and the
+    /// person has to say whether that goes too. False when the panel is no longer up.
+    pub fn rewind_other_edits(&self, files: Vec<String>) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let Some(panel) = m.rewind_panel.as_mut() else {
+            return false;
+        };
+        panel.ask_about(files);
+        true
+    }
+
     /// Run one key against the rewind panel: the panel it writes back, and the
     /// work to send over the seam when the key asked for some.
     pub fn rewind_key(

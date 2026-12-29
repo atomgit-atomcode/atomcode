@@ -292,6 +292,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoCodeChanges => "没有代码改动".into(),
         Msg::RewindPanelFiles { files } => format!("{files} 个文件").into(),
         Msg::RewindPanelTurnNoCheckpoint => "本轮未保留代码回退点。".into(),
+        Msg::RewindPanelOtherEdits => "这些文件在两轮之间还被改过（比如你手动改的），回退会一起撤掉：".into(),
+        Msg::RewindPanelKeepOtherEdits => "先不回退".into(),
+        Msg::RewindPanelTakeOtherEdits => "照样回退，这些改动一起撤掉".into(),
+        Msg::RewindOtherEditsMore { files } => format!("还有 {files} 个文件").into(),
         Msg::RewindPanelScopeAsk => "  回到那儿，把什么一起带回去？".into(),
         Msg::RewindCodeNotEnabled => "工作区回退已被 ATOMCODE_CODE_REWIND 关闭，去掉这个环境变量即可开启".into(),
         Msg::RewindCodeNoSession => "这次会话不落盘，工作区回不去".into(),
@@ -751,6 +755,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::UndoLeadOnly => "撤销只对主会话:先切回「主」".into(),
         Msg::NotATurnNumber { what } => format!("`{what}` 不是回合号").into(),
         Msg::RewindScopeUnknown { what } => format!("`{what}` 不是范围;可选:对话、代码、全部").into(),
+        Msg::RewindOtherEditsTyped { files, again } => format!("这些文件在两轮之间还被改过（比如你手动改的），回退会一起撤掉：\n{files}\n还没有动任何文件。确定要回退就输入：{again}").into(),
+        Msg::RewindTypedConfirm { typed } => format!("/rewind {typed} 确认").into(),
         Msg::RewindRestored { files } => format!("已还原 {files} 个文件").into(),
 
         // ── model, mode and working directory (`commands.rs`) ──

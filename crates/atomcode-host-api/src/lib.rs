@@ -129,6 +129,10 @@ pub enum HostCommand {
         turn: u64,
         scope: atomcode_kernel::session::RewindScope,
         based_on: SeqNo,
+        /// The person was shown the files of [`HostError::RewindTakesOtherEdits`] and
+        /// goes back all the same.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take_other_edits: bool,
     },
     /// The model `session`'s requests go to from now on, by the id a person
     /// picks it by.
@@ -1807,6 +1811,12 @@ pub enum HostError {
     CodeRewindUnavailable {
         message: String,
     },
+    /// Going back would also undo changes made to these files between turns: by hand, or
+    /// by something still running then. Nothing was touched; ask the person, and send the
+    /// rewind again with `take_other_edits` if they agree.
+    RewindTakesOtherEdits {
+        files: Vec<String>,
+    },
     /// The conversation moved on since the fact the command was based on.
     Stale {
         current: SeqNo,
@@ -1992,6 +2002,7 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Both,
                 based_on: 40,
+                take_other_edits: true,
             },
             HostCommand::SwitchModel {
                 session: "a".into(),
@@ -2850,6 +2861,9 @@ mod tests {
             HostError::CodeRewindUnavailable {
                 message: "not a repository".into(),
             },
+            HostError::RewindTakesOtherEdits {
+                files: vec!["src/parser.rs".into()],
+            },
             HostError::Stale { current: 42 },
             HostError::NotFound,
             HostError::BackgroundJobKept {
@@ -2868,6 +2882,7 @@ mod tests {
                 | HostError::UndoOutOfRange { .. }
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
+                | HostError::RewindTakesOtherEdits { .. }
                 | HostError::Stale { .. }
                 | HostError::NotFound
                 | HostError::BackgroundJobKept { .. } => {}

@@ -2367,12 +2367,23 @@ impl CommandSet for SessionCommands {
                             )
                         }
                     };
+                    let take_other_edits = match words.next() {
+                        None => false,
+                        // i18n-exempt: user-typed alias, not shown
+                        Some("确认" | "confirm") => true,
+                        Some(other) => {
+                            return Outcome::Refused(
+                                t(Msg::RewindScopeUnknown { what: other }).into_owned(),
+                            )
+                        }
+                    };
                     control
                         .call(HostCommand::Rewind {
                             session: root,
                             turn,
                             scope,
                             based_on,
+                            take_other_edits,
                         })
                         .await
                 };
@@ -2392,6 +2403,12 @@ impl CommandSet for SessionCommands {
                     ))),
                     Err(HostError::Failed { message }) => {
                         Outcome::Refused(crate::rewind::failure(&message))
+                    }
+                    Err(HostError::RewindTakesOtherEdits { files }) => {
+                        Outcome::Refused(crate::rewind::other_edits_said(
+                            &files,
+                            &t(Msg::RewindTypedConfirm { typed: args.trim() }),
+                        ))
                     }
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
@@ -5567,8 +5584,49 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Code,
                 based_on: 7,
+                take_other_edits: false,
             })
         );
+    }
+
+    /// Edits made between turns go back only when the person says so, and the refusal
+    /// carries both what they are and the line that says it.
+    #[tokio::test]
+    async fn rewind_names_the_edits_it_would_take_and_how_to_go_on() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        host.replies.lock().unwrap().extend([
+            Err(HostError::RewindTakesOtherEdits {
+                files: (0..10).map(|n| format!("src/{n}.rs")).collect(),
+            }),
+            Ok(HostReply::Undone {
+                prompt: None,
+                restored_files: vec!["src/0.rs".into()],
+            }),
+        ]);
+        let (app, _client, all) = following(&host);
+        let Outcome::Refused(said) = all.dispatch("/rewind 2 code", &app.context()).await else {
+            panic!("nothing was confirmed yet");
+        };
+        assert!(
+            said.contains("src/0.rs") && said.contains("src/7.rs"),
+            "{said}"
+        );
+        assert!(!said.contains("src/8.rs"), "a long list is cut: {said}");
+        let again = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
+        assert!(said.contains(&again), "{said}");
+        assert_eq!(
+            all.dispatch(&again, &app.context()).await,
+            Outcome::Said(t(Msg::RewindRestored { files: 1 }).into_owned()),
+            "the line it names is one that works"
+        );
+        assert!(matches!(
+            host.asked.lock().unwrap().last(),
+            Some(HostCommand::Rewind {
+                take_other_edits: true,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

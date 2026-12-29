@@ -1514,7 +1514,7 @@ async fn a_rewound_conversation_is_gone_from_what_the_model_sees() {
     let second = catalog.points[1].turn_id;
     runtime
         .handle
-        .rewind(second, RewindScope::Conversation)
+        .rewind(second, RewindScope::Conversation, false)
         .await
         .unwrap();
     turn(&mut runtime, "third").await;
@@ -1563,7 +1563,7 @@ async fn a_rewind_point_before_a_compaction_is_still_reachable() {
         .expect("the pre-fold turn is still a rewind point");
     runtime
         .handle
-        .rewind(point.turn_id, RewindScope::Conversation)
+        .rewind(point.turn_id, RewindScope::Conversation, false)
         .await
         .expect("a point before the fold is reachable");
     turn(&mut runtime, "again").await;

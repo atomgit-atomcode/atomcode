@@ -315,6 +315,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoCodeChanges => "no code changes".into(),
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),
+        Msg::RewindPanelOtherEdits => "These files were also changed between turns (by hand, for one), and going back undoes that too:".into(),
+        Msg::RewindPanelKeepOtherEdits => "don't go back".into(),
+        Msg::RewindPanelTakeOtherEdits => "go back all the same, and undo those changes".into(),
+        Msg::RewindOtherEditsMore { files } => format!("and {files} more").into(),
         Msg::RewindPanelScopeAsk => "  going back there takes what with it?".into(),
         Msg::RewindCodeNotEnabled => "workspace rewind is turned off by ATOMCODE_CODE_REWIND; unset it to turn it back on".into(),
         Msg::RewindCodeNoSession => "this session is not written down, so the workspace cannot go back".into(),
@@ -796,6 +800,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::UndoLeadOnly => "undo is the lead's: switch back to the lead first".into(),
         Msg::NotATurnNumber { what } => format!("`{what}` is not a turn number").into(),
         Msg::RewindScopeUnknown { what } => format!("`{what}` is not a scope; it takes conversation, code or both").into(),
+        Msg::RewindOtherEditsTyped { files, again } => format!("these files were also changed between turns (by hand, for one), and going back undoes that too:\n{files}\nNothing was touched yet. To go back all the same, type: {again}").into(),
+        Msg::RewindTypedConfirm { typed } => format!("/rewind {typed} confirm").into(),
         Msg::RewindRestored { files } => format!("{files} files restored").into(),
 
         // ── model, mode and working directory (`commands.rs`) ──

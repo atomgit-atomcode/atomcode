@@ -17,7 +17,7 @@ use atomcode_host_api::{HostCommand, HostReply};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::module::{Modules, Mounted};
 use atomcode_tui::plugin::{AgentClientSvc, ModulesSvc, RewindSvc};
-use atomcode_tui::rewind::{Change, CodeOff, Done, Point, Rewind, RewindView, Scope};
+use atomcode_tui::rewind::{Change, CodeOff, Done, Point, Rewind, RewindView, Scope, Undelivered};
 use serde_json::Value;
 
 /// 行的名字,插件和点它的那一层共用一个串。
@@ -106,8 +106,13 @@ impl Rewind for RewindPort {
         }
     }
 
-    async fn rewind(&self, turn: u64, scope: Scope) -> Result<Done, String> {
-        let (control, session, based_on) = self.link()?;
+    async fn rewind(
+        &self,
+        turn: u64,
+        scope: Scope,
+        take_other_edits: bool,
+    ) -> Result<Done, Undelivered> {
+        let (control, session, based_on) = self.link().map_err(Undelivered::Failed)?;
         let scope = match scope {
             Scope::Conversation => atomcode_kernel::session::RewindScope::Conversation,
             // 契约里的第三档(只回工作区)面板不给,所以这里也没有它可映射——
@@ -120,6 +125,7 @@ impl Rewind for RewindPort {
                 turn,
                 scope,
                 based_on,
+                take_other_edits,
             })
             .await
         {
@@ -130,11 +136,16 @@ impl Rewind for RewindPort {
                 prompt,
                 files: restored_files.len(),
             }),
-            Ok(other) => Err(tr(SMsg::HostSaidSomethingElse {
-                reply: &format!("{other:?}"),
-            })
-            .into_owned()),
-            Err(error) => Err(said(error)),
+            Ok(other) => Err(Undelivered::Failed(
+                tr(SMsg::HostSaidSomethingElse {
+                    reply: &format!("{other:?}"),
+                })
+                .into_owned(),
+            )),
+            Err(atomcode_host_api::HostError::RewindTakesOtherEdits { files }) => {
+                Err(Undelivered::OtherEdits(files))
+            }
+            Err(error) => Err(Undelivered::Failed(said(error))),
         }
     }
 }

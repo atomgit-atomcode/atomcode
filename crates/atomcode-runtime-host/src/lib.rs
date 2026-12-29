@@ -2718,6 +2718,7 @@ impl HostControl for RuntimeControl {
                 turn,
                 scope,
                 based_on,
+                take_other_edits,
             } => {
                 self.addressed(&session)?;
                 self.fresh(&session, based_on)?;
@@ -2732,7 +2733,11 @@ impl HostControl for RuntimeControl {
                         atomcode_coding::runtime::RewindScope::ConversationAndCode
                     }
                 };
-                let rewound = self.handle.rewind(turn, scope).await.map_err(refused)?;
+                let rewound = self
+                    .handle
+                    .rewind(turn, scope, take_other_edits)
+                    .await
+                    .map_err(refused)?;
                 Ok(HostReply::Undone {
                     prompt: rewound.restored_prompt,
                     restored_files: rewound.restored_files,
@@ -3859,6 +3864,9 @@ pub fn refused(error: RuntimeError) -> HostError {
             | RuntimeError::SessionReferenceUnavailable(message) => HostError::Failed { message },
             RuntimeError::CodeRewindUnavailable(message) => {
                 HostError::CodeRewindUnavailable { message }
+            }
+            RuntimeError::RewindTakesOtherEdits { files } => {
+                HostError::RewindTakesOtherEdits { files }
             }
             // Not the host's: a stale question is the handle protocol's, and a
             // policy intervention belongs to the row that raises it.

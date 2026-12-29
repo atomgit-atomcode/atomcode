@@ -7388,7 +7388,12 @@ impl Tui {
     /// it, because the next thing to do is still in there.
     fn apply_rewind_step(&self, step: crate::rewind::Step) {
         use crate::rewind::Step;
-        let Step::Go { turn, scope } = step else {
+        let Step::Go {
+            turn,
+            scope,
+            take_other_edits,
+        } = step
+        else {
             return;
         };
         let Some(ctx) = self.ctx.lock().expect("ctx poisoned").clone() else {
@@ -7405,7 +7410,7 @@ impl Tui {
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
-            let done = port.rewind(turn, scope).await;
+            let done = port.rewind(turn, scope, take_other_edits).await;
             // The panel first: whatever happened, that trip is over.
             host.rewind_busy(None);
             match done {
@@ -7426,7 +7431,10 @@ impl Tui {
                         }
                     }
                 }
-                Err(why) => {
+                Err(crate::rewind::Undelivered::OtherEdits(files)) => {
+                    host.rewind_other_edits(files);
+                }
+                Err(crate::rewind::Undelivered::Failed(why)) => {
                     host.rewind_note(Some(crate::rewind::failure(&why)));
                 }
             }

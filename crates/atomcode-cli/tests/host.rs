@@ -1678,6 +1678,14 @@ fn runtime_errors_are_host_errors_by_the_table() {
                 message: "no git".into(),
             },
         ),
+        (
+            RuntimeError::RewindTakesOtherEdits {
+                files: vec!["a.rs".into()],
+            },
+            HostError::RewindTakesOtherEdits {
+                files: vec!["a.rs".into()],
+            },
+        ),
     ];
     for (runtime, host) in cases {
         assert_eq!(
@@ -2198,6 +2206,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
                 turn: 999,
                 scope: atomcode_kernel::session::RewindScope::Conversation,
                 based_on,
+                take_other_edits: false,
             })
             .await,
         Err(HostError::RewindPointNotFound { turn: 999 })
@@ -2209,6 +2218,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
             turn: two,
             scope: atomcode_kernel::session::RewindScope::Conversation,
             based_on,
+            take_other_edits: false,
         })
         .await;
     assert!(
@@ -2237,6 +2247,48 @@ fn env_with_code_rewind() -> Env {
         .unwrap();
     assert!(status.success(), "the project is a git repository");
     env
+}
+
+/// A file the person changed between two turns: the host names it instead of taking it
+/// back, and goes back once the same command says the person agreed.
+#[tokio::test]
+async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
+    use atomcode_kernel::session::RewindScope;
+    let env = env_with_code_rewind();
+    let notes = env.project.path().join("notes.txt");
+    let mut connection = connected(&env).await;
+    let session = connection.session.clone();
+    connection.commands.send(subscribe(&session)).unwrap();
+    let mut seen = Vec::new();
+    for text in ["one", "two"] {
+        connection.commands.send(message(text)).unwrap();
+        seen.extend(through_turn(&mut connection).await);
+        seen.extend(quiet(&mut connection).await);
+        if text == "one" {
+            std::fs::write(&notes, "mine\n").unwrap();
+        }
+    }
+    let based_on = last_seen(&seen, &session);
+    let rewind = |take_other_edits| HostCommand::Rewind {
+        session: session.clone(),
+        turn: 1,
+        scope: RewindScope::Both,
+        based_on,
+        take_other_edits,
+    };
+    assert_eq!(
+        connection.control.call(rewind(false)).await,
+        Err(HostError::RewindTakesOtherEdits {
+            files: vec!["notes.txt".into()],
+        })
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine\n");
+    let rewound = connection.control.call(rewind(true)).await;
+    assert!(
+        matches!(&rewound, Ok(HostReply::Undone { prompt: Some(p), restored_files }) if p == "one" && restored_files == &["notes.txt"]),
+        "{rewound:?}"
+    );
+    assert!(!notes.exists());
 }
 
 /// The workspace checkpoint a turn started from is a fact in the session's log,
@@ -2297,6 +2349,7 @@ async fn a_turn_logs_the_checkpoint_it_started_from_and_so_does_a_workspace_rewi
             turn: one,
             scope: RewindScope::Both,
             based_on,
+            take_other_edits: false,
         })
         .await;
     assert!(

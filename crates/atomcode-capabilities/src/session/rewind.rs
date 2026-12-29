@@ -338,6 +338,9 @@ pub enum WorkspaceCheckpointError {
     },
     InvalidPath(String),
     Conflicts(Vec<String>),
+    /// Files a rewind would take back that were also changed between two turns: by hand,
+    /// or by something still running then. Nothing was touched yet; the person decides.
+    OtherEdits(Vec<String>),
     Persistence(String),
     Compensation {
         operation: String,
@@ -367,6 +370,11 @@ impl fmt::Display for WorkspaceCheckpointError {
                     paths.join(", ")
                 )
             }
+            Self::OtherEdits(paths) => write!(
+                f,
+                "these files were also changed between turns, and going back undoes that too: {}",
+                paths.join(", ")
+            ),
         }
     }
 }
@@ -1890,6 +1898,31 @@ impl WorkspaceCheckpoint {
         let mut changed = self.changed_files_locked(expected_after, current)?;
         changed.retain(|path| files.contains(path));
         Ok(changed)
+    }
+
+    /// Which of `files` were changed between the turns `points` record, and so by none of
+    /// them: what one turn left is not what the next one found. A turn without snapshots
+    /// counts as between, for nobody can say what it did.
+    pub(super) fn changed_between_turns(
+        &self,
+        points: &[RewindPoint],
+        files: &[String],
+    ) -> Result<Vec<String>, WorkspaceCheckpointError> {
+        let trees: Vec<(&str, &str)> = points
+            .iter()
+            .filter_map(|point| Some((point.before_tree.as_deref()?, point.after_tree.as_deref()?)))
+            .collect();
+        let _guard = self.guard();
+        self.with_process_lock(|| {
+            let mut found = BTreeSet::new();
+            for turns in trees.windows(2) {
+                let (left, next_found) = (turns[0].1, turns[1].0);
+                if left != next_found {
+                    found.extend(self.conflicts_locked(left, next_found, files)?);
+                }
+            }
+            Ok(found.into_iter().collect())
+        })
     }
 
     /// The files that differ between the two trees, less those a turn only hid: a file
