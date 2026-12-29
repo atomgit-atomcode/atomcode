@@ -1452,6 +1452,14 @@ impl RuntimeEventEmitter {
         }
     }
 
+    /// The runtime is going: see `InputQueue::keep`.
+    fn keep_queue(&self) {
+        let kept = self.queue().keep();
+        if kept {
+            self.publish_queue();
+        }
+    }
+
     fn save_withdrawal(&self) {
         let result = self.queue().save();
         if let Err(error) = result {
@@ -2933,6 +2941,20 @@ impl CodingRuntimeHandle {
             })
             .map_err(|_| RuntimeError::Unavailable)?;
         result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// Say this runtime is about to be stopped for good, before stopping its
+    /// turn. A stop alone hands the queue back to the composer, which is right
+    /// while there is one; a driver on its way out has none left, and the words
+    /// went with it. Kept instead, they are the drafts the session's next
+    /// opening finds. [`Self::shutdown`] says it by itself: only a driver that
+    /// cancels the turn first has to.
+    pub async fn keep_queue(&self) -> Result<(), RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::KeepQueue { done })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)
     }
 
     async fn deliver(
@@ -5167,6 +5189,10 @@ pub enum CodingRuntimeControl {
         action: QueuedAction,
         done: oneshot::Sender<Result<bool, RuntimeError>>,
     },
+    /// The runtime is about to be stopped for good: keep the queue as drafts.
+    KeepQueue {
+        done: oneshot::Sender<()>,
+    },
     /// The submit the queue sent for `receipt` was refused. Self-sent, no waiter.
     QueuedDispatchFailed {
         receipt: atomcode_kernel::event::CommandId,
@@ -6547,6 +6573,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _ = done.send(());
                     }
                     Some(OwnerControl::Shutdown { done }) => {
+                        runtime_event_tx.keep_queue();
                         if let Some(pending) = pending_mcp_reconnect.take() { pending.cancel().await; }
                         if !compaction_suspended {
                             generation = generation.wrapping_add(1);
@@ -7164,7 +7191,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     }
                     Some(control) if pending_mcp_reconnect.is_some() && !matches!(&control,
                         CodingRuntimeControl::Cancel { .. } | CodingRuntimeControl::Shutdown { .. }
-                        | CodingRuntimeControl::Respond { .. }
+                        | CodingRuntimeControl::Respond { .. } | CodingRuntimeControl::KeepQueue { .. }
                         | CodingRuntimeControl::McpAct { action: crate::parts::McpAction::CancelReconnect, .. }
                         | CodingRuntimeControl::Mode { .. } | CodingRuntimeControl::McpStatus { .. }
                         | CodingRuntimeControl::McpRows { .. } | CodingRuntimeControl::McpDetail { .. }
@@ -7324,6 +7351,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let _ = done.send(Ok(true));
+                    }
+                    Some(CodingRuntimeControl::KeepQueue { done }) => {
+                        runtime_event_tx.keep_queue();
+                        let _ = done.send(());
                     }
                     Some(CodingRuntimeControl::QueuedDispatchFailed { receipt }) => {
                         runtime_event_tx.hand_back_queued(receipt);
@@ -11895,6 +11926,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _ = done.send(Ok(()));
                     }
                     Some(CodingRuntimeControl::Shutdown { generation: request_generation }) => {
+                        runtime_event_tx.keep_queue();
                         if request_generation == generation {
                             if let Some(pending) = pending_mcp_reconnect.take() { pending.cancel().await; }
                         }
@@ -13195,6 +13227,9 @@ fn reject_runtime_control_with_error(
         CodingRuntimeControl::QueuedAction { done, .. } => {
             let _ = done.send(Err(error));
         }
+        // Dropping the sender is the refusal: a queue whose checkpoint cannot
+        // be written is not one to promise anything about.
+        CodingRuntimeControl::KeepQueue { .. } => {}
         // Self-sent: the queue that sent it goes with the runtime.
         CodingRuntimeControl::QueuedDispatchFailed { .. }
         | CodingRuntimeControl::QueuedSubmitRefused { .. } => {}

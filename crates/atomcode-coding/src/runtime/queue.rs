@@ -27,6 +27,9 @@
 //!   withdrew. Front ends then hand the words back to the composer. A queued
 //!   message was written assuming the turn before it would finish, so it is
 //!   never run after a turn that did not;
+//! - kept, because the runtime itself is going (`InputQueue::keep`) → no
+//!   receipt answer. Whoever would take the words back is going too, so they
+//!   stay in the checkpoint as the drafts the next opening finds;
 //! - removed by the person → no receipt answer. It never reached an agent, and
 //!   a `Rejected` would tell front ends to hand the text back. It just leaves
 //!   the list.
@@ -310,6 +313,24 @@ impl InputQueue {
         Ok(false)
     }
 
+    /// The runtime is going, and with it whoever would take the words back:
+    /// what has not reached a turn becomes a draft where it stands, which
+    /// neither a stop nor a shutdown touches. A message already on its way out
+    /// is one too, until a turn takes it. Says whether anything changed.
+    ///
+    /// Without a checkpoint there is no next opening to find a draft, so the
+    /// queue is left to be handed back.
+    pub fn keep(&mut self) -> bool {
+        if self.store.is_none() || self.blocked.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.items {
+            changed |= !std::mem::replace(&mut item.recovered, true);
+        }
+        changed
+    }
+
     pub fn unmark_forwarded(&mut self, receipt: &str) {
         self.forwarded.remove(receipt);
     }
@@ -400,6 +421,44 @@ mod tests {
         drop(queue);
         a.manager.delete(&a.lease).unwrap();
         assert!(!root.path().join("a.queue").exists());
+    }
+
+    /// Leaving is not a stop: nothing is handed back, and nothing is lost,
+    /// whether it was still waiting or already on its way to a turn.
+    #[test]
+    fn a_kept_queue_outlives_the_stop_and_the_shutdown_that_follow() {
+        let root = tempfile::tempdir().unwrap();
+        let a = binding(root.path(), "a");
+        let mut queue = InputQueue::default();
+        queue.bind(Some(&a)).unwrap();
+        for (receipt, text) in [("q-0", "taken"), ("q-1", "in flight"), ("q-2", "waiting")] {
+            queue.push(receipt.into(), UserInput::from(text)).unwrap();
+        }
+        queue.forwarded("q-0".into());
+        queue.forwarded("q-1".into());
+
+        assert!(queue.keep());
+        assert!(!queue.keep(), "said once");
+        queue.turn_finished(StopReason::Cancelled);
+        assert_eq!(queue.next(), NextQueued::Nothing, "a stop takes no draft");
+        assert!(!queue.answered("q-0", false).unwrap(), "a turn took it");
+        assert!(queue.answered("q-1", true).unwrap(), "refused, so kept");
+        assert!(queue.take_all().is_empty());
+        queue.save().unwrap();
+        drop(queue);
+
+        let mut reopened = InputQueue::default();
+        reopened.bind(Some(&a)).unwrap();
+        let texts: Vec<_> = reopened.previews().into_iter().map(|p| p.text).collect();
+        assert_eq!(texts, ["in flight", "waiting"]);
+    }
+
+    #[test]
+    fn a_queue_with_nowhere_to_be_kept_is_still_handed_back() {
+        let mut queue = queue(&["a"]);
+        assert!(!queue.keep());
+        queue.turn_finished(StopReason::Cancelled);
+        assert!(matches!(queue.next(), NextQueued::Withdraw(items) if items.len() == 1));
     }
 
     #[test]

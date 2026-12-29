@@ -85,8 +85,14 @@ impl RuntimeLiveView {
                 for receipt in removed {
                     self.owed.remove(receipt);
                 }
-                for item in items.iter().filter(|item| !item.recovered) {
-                    self.owed.insert(item.receipt.clone(), item.text.clone());
+                for item in items {
+                    // A draft is owed no answer, also one that was queued a
+                    // moment ago (`InputQueue::keep`).
+                    if item.recovered {
+                        self.owed.remove(&item.receipt);
+                    } else {
+                        self.owed.insert(item.receipt.clone(), item.text.clone());
+                    }
                 }
                 self.queue = (!items.is_empty()).then(|| envelope.clone());
             }
@@ -467,6 +473,27 @@ mod tests {
         );
         view.observe(&event(5, description("old", "stale-model")), None);
         assert_eq!(view.model.as_deref(), Some("new-model"));
+    }
+
+    /// A queue kept as drafts (`InputQueue::keep`) is answered by nobody and
+    /// waits for the person, so it is no longer work under way.
+    #[test]
+    fn a_queue_kept_as_drafts_is_no_longer_work() {
+        let mut view = view();
+        let list = |recovered| CodingRuntimeEvent::QueueChanged {
+            items: vec![QueuedPreview {
+                recovered,
+                receipt: "a".into(),
+                text: "text a".into(),
+                images: 0,
+            }],
+            removed: vec![],
+        };
+        view.observe(&event(1, list(false)), None);
+        assert!(view.has_work_between_turns());
+        view.observe(&event(2, list(true)), None);
+        assert!(!view.has_work_between_turns());
+        assert!(view.withdrawn.is_empty(), "and nothing was handed back");
     }
 
     #[test]

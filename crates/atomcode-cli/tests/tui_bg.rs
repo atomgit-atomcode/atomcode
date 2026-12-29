@@ -4129,3 +4129,70 @@ async fn resubscribe_replays_a_request_before_the_phase_watch_catches_up() {
     background.shutdown_all().await;
     handle.shutdown().await.unwrap();
 }
+
+/// What the session kept of its queue, once whoever ran it has let go of it.
+async fn kept_queue(rig: &Rig, session: &str) -> Vec<String> {
+    let store = atomcode_capabilities::session::SessionManager::for_project(
+        rig.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    for _ in 0..400 {
+        if let Ok(lease) = store.acquire_lease(session) {
+            let kept: Option<serde_json::Value> = store.read_queued_inputs(&lease).unwrap();
+            return kept
+                .iter()
+                .flat_map(|kept| kept["items"].as_array().unwrap())
+                .map(|item| item["input"]["text"].as_str().unwrap().to_string())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the session was never let go of");
+}
+
+/// **Quitting keeps what was queued** (issue #1935). Leaving stops the turn
+/// first, and a stop hands `/queue` lines back to the composer — which is
+/// closing. They went with it, without a word.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn quitting_keeps_what_was_queued_for_the_next_time() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.term.type_line("slow task");
+    rig.until("the slow turn reached the model", |rig| {
+        rig.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.term.type_line("/queue and then this");
+    rig.until_screen("1. and then this").await;
+    rig.term.type_line("/quit");
+    rig.until("the screen quit", |rig| rig.running.is_finished())
+        .await;
+    assert_eq!(kept_queue(&rig, &session).await, ["and then this"]);
+}
+
+/// The same for a session out of view, which has no composer to begin with:
+/// stopping it keeps its queue.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn stopping_a_background_session_keeps_what_was_queued_in_it() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.term.type_line("slow task");
+    rig.until("the slow turn reached the model", |rig| {
+        rig.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.term.type_line("/queue and then this");
+    rig.until_screen("1. and then this").await;
+    rig.term.type_line("/bg");
+    rig.until_screen(&t(Msg::BgPanelMoved)).await;
+    rig.control()
+        .call(HostCommand::DropBackground {
+            target: session.clone(),
+        })
+        .await
+        .expect("dropped");
+    assert_eq!(kept_queue(&rig, &session).await, ["and then this"]);
+    rig.quit().await;
+}

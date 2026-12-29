@@ -324,9 +324,11 @@ mod tests {
             C::Compact { .. }
             | C::Submit { .. }
             // A queued message is the person's words too, logged as a fact when
-            // it runs; one removed from the queue never reaches the model.
+            // it runs; one removed from the queue, or kept as a
+            // draft, never reaches the model.
             | C::Enqueue { .. }
             | C::QueuedAction { .. }
+            | C::KeepQueue { .. }
             | C::Respond { .. }
             // "Always allow" one MCP tool: part of the answer to an approval, which
             // the `Respond` that follows carries; the model's tools do not change.

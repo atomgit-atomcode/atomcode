@@ -3479,6 +3479,11 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(HostReply::Done)
             }
+            HostCommand::KeepQueue { session } => {
+                self.addressed(&session)?;
+                self.handle.keep_queue().await.map_err(refused)?;
+                Ok(HostReply::Done)
+            }
             HostCommand::Queue {
                 session,
                 receipt,
