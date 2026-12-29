@@ -3740,6 +3740,153 @@ async fn a_role_that_gets_no_mcp_tools_is_told_why() {
     );
 }
 
+/// The other half missing: `mcp.json` grants tools, and no role's file takes
+/// them up. That too is said when delegating. A grant to a name that is no role
+/// here may be meant for another project, unless the name is a permission's.
+#[tokio::test]
+async fn a_grant_no_role_takes_up_is_told() {
+    use serde_json::json;
+    let dir = scratch("team-mcp-unselected");
+    let home = scratch("team-mcp-unselected-user");
+    let sessions = scratch("team-mcp-unselected-sessions");
+    let role = |id: &str, lists: &str| {
+        let text = format!("---\npermission: explore\ndifficulty: simple\n{lists}---\nLook.");
+        write_role(&dir, id, &text);
+    };
+    role("unselected", "");
+    role("off", "allowed_mcp_servers: []\n");
+    role("single", "tools: read_file, mcp__docs__search_docs\n");
+    role("plain", "");
+    role("typo", "allowed_mcp_servers: [docs]\n");
+    let tree = |grants: serde_json::Value, sessions: &Path| {
+        let mut docs = docs_mcp_entry();
+        docs["teamReadOnlyTools"] = grants;
+        let config = json!({"mcpServers":{"docs":docs}}).to_string();
+        std::fs::write(home.join("mcp.json"), config).unwrap();
+        mcp_team_tree(&dir, &home, sessions, r#"{ text = "done" }"#, false)
+    };
+    let grants = json!({
+        "unselected": ["search_docs"],
+        "off": ["search_docs"],
+        "single": ["search_docs", "look"],
+        "tpyo": ["search_docs"],
+        "elsewhere": ["search_docs"],
+    });
+    let app = start(tree(grants, &sessions)).await;
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "go").await.unwrap();
+    let delegate = |role: &str| {
+        let args = json!({"action":"delegate","name":role,"role":role,"task":"look"}).to_string();
+        let (app, lead) = (&app, &lead);
+        async move { as_lead(app, lead, &args).await }
+    };
+    for (role, reason) in [
+        ("unselected", "`allowed_mcp_servers: [docs]`"),
+        ("typo", "`tpyo`"),
+    ] {
+        let said = delegate(role).await;
+        assert!(!said.is_error, "{role}: {}", said.content);
+        assert!(said.content.contains(reason), "{role}: {}", said.content);
+    }
+    for quiet in ["off", "single", "plain"] {
+        let said = delegate(quiet).await;
+        assert!(!said.is_error, "{quiet}: {}", said.content);
+        assert!(
+            !said.content.contains("not available"),
+            "{quiet}: {}",
+            said.content
+        );
+    }
+    let unknown = delegate("elsewhere").await;
+    assert!(
+        unknown.is_error && unknown.content.contains("`agents/elsewhere.md`"),
+        "{}",
+        unknown.content
+    );
+    drop(app);
+
+    let sessions = scratch("team-mcp-permission-sessions");
+    let app = start(tree(json!({"worker": ["search_docs"]}), &sessions)).await;
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "go").await.unwrap();
+    let args = r#"{"action":"delegate","name":"plain","role":"plain","task":"look"}"#;
+    let said = as_lead(&app, &lead, args).await;
+    assert!(
+        !said.is_error && said.content.contains("a permission and not a role"),
+        "{}",
+        said.content
+    );
+}
+
+/// A server is configured under any name, and its tools are published under
+/// names a provider accepts. A role file may use the configured one: to list a
+/// tool, to deny one, and in what the lead is told about it (#1931).
+#[tokio::test]
+async fn a_role_file_names_a_tool_by_its_configured_server() {
+    use serde_json::json;
+    let server = "自助数据模板查询";
+    let published = |tool: &str| atomcode_capabilities::mcp::mcp_tool_full_name(server, tool);
+    let dir = scratch("team-mcp-named");
+    let home = scratch("team-mcp-named-user");
+    let sessions = scratch("team-mcp-named-sessions");
+    let mut docs = docs_mcp_entry();
+    docs["teamReadOnlyTools"] = json!({
+        "listed": ["search_docs", "look"],
+        "denied": ["search_docs", "look"],
+    });
+    let config = json!({"mcpServers":{server:docs}}).to_string();
+    std::fs::write(home.join("mcp.json"), config).unwrap();
+    for (role, lists) in [
+        (
+            "listed",
+            format!("tools: read_file, mcp__{server}__search_docs"),
+        ),
+        (
+            "denied",
+            format!("allowed_mcp_servers: [{server}]\ndenied_tools: [mcp__{server}__look]"),
+        ),
+        ("ungranted", format!("tools: mcp__{server}__search_docs")),
+    ] {
+        let text = format!("---\npermission: explore\ndifficulty: simple\n{lists}\n---\nLook.");
+        write_role(&dir, role, &text);
+    }
+    let member = format!(
+        r#"{{ text = "", calls = [{{name = "{}", args = {{query = "contract"}}}}]}}, {{ text = "seen" }}"#,
+        published("search_docs")
+    );
+    let app = start(mcp_team_tree(&dir, &home, &sessions, &member, false)).await;
+    let lead = create_agent(&app).await.unwrap();
+    run_turn(&app, "go").await.unwrap();
+    let agents = app.context().service::<AgentsSvc>().unwrap();
+    for role in ["listed", "denied"] {
+        let args = json!({"action":"delegate","name":role,"role":role,"task":"look"}).to_string();
+        let said = as_lead(&app, &lead, &args).await;
+        assert!(!said.is_error, "{role}: {}", said.content);
+        let member = agents.by_session(&format!("lead/{role}")).unwrap();
+        until_idle(&member).await;
+        let tools = member.ctx().service::<ToolsSvc>().unwrap();
+        assert!(tools.get(&published("search_docs")).is_some(), "{role}");
+        assert!(tools.get(&published("look")).is_none(), "{role}");
+    }
+    // The members share one script, so only the first of them makes the call.
+    let listed = agents.by_session("lead/listed").unwrap();
+    assert!(listed.session().events().iter().any(|e| matches!(
+        &e.event,
+        SessionEvent::ToolResultLogged { content, is_error: false, .. }
+            if content.contains("contract from docs")
+    )));
+    let args = r#"{"action":"delegate","name":"ungranted","role":"ungranted","task":"look"}"#;
+    let refused = as_lead(&app, &lead, args).await;
+    let written = format!("cannot use query `mcp__{server}__search_docs`");
+    assert!(
+        refused.is_error
+            && refused.content.contains(&written)
+            && refused.content.contains("teamReadOnlyTools"),
+        "{}",
+        refused.content
+    );
+}
+
 /// A read-only query may answer with a picture: the member sees it, and the
 /// lead's evidence names the picture without carrying its data (#1931).
 #[tokio::test]

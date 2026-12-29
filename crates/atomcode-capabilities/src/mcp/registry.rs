@@ -1712,6 +1712,25 @@ It cannot override system, user, project, safety, permission, or approval rules.
         }
     }
 
+    /// Every grant in force: a connected server and a role it grants tools to.
+    /// The project's own config grants nothing, so it is not in here.
+    pub fn team_grants(&self) -> Vec<(String, String)> {
+        use super::config::McpConfigSource;
+        let configs = self
+            .connected_configs
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut grants: Vec<_> = configs
+            .iter()
+            .filter(|(_, config)| config.source != McpConfigSource::Project)
+            .flat_map(|(server, config)| {
+                granted_roles(config).map(|role| (server.clone(), role.to_owned()))
+            })
+            .collect();
+        grants.sort();
+        grants
+    }
+
     /// The tools the user or driver granted `role` on `server`, or why there are none.
     fn team_grant(&self, server: &str, role: &str) -> Result<Vec<String>, String> {
         use super::config::McpConfigSource;
@@ -1734,8 +1753,15 @@ It cannot override system, user, project, safety, permission, or approval rules.
             .filter(|tools| !tools.is_empty())
             .cloned()
             .ok_or_else(|| {
+                // A misspelt role shows here, next to the one that was meant.
+                let others: Vec<_> = granted_roles(config).map(|r| format!("`{r}`")).collect();
+                let others = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (only {})", others.join(", "))
+                };
                 format!(
-                    "MCP server `{server}` grants role `{role}` no tools; name them in its \
+                    "MCP server `{server}` grants role `{role}` no tools{others}; name them in its \
                      user-level mcp.json entry, as \"teamReadOnlyTools\": {{\"{role}\": \
                      [\"tool_name\"]}}"
                 )
@@ -2094,6 +2120,15 @@ fn neutralize_prompt_boundaries(value: &str) -> String {
     }
     out.push_str(&value[cursor..]);
     out
+}
+
+/// The roles `config` grants at least one tool.
+fn granted_roles(config: &McpServerConfig) -> impl Iterator<Item = &str> {
+    config
+        .team_read_only_tools
+        .iter()
+        .filter(|(_, tools)| !tools.is_empty())
+        .map(|(role, _)| role.as_str())
 }
 
 fn sanitize_server_label(value: &str) -> String {

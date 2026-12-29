@@ -74,6 +74,10 @@ struct Role {
     tools: Option<Vec<String>>,
     denied_tools: Vec<String>,
     allowed_mcp_servers: Option<Vec<String>>,
+    /// MCP tools the file names by a server name no tool can be published
+    /// under, as (published, written). The lists above hold the published
+    /// names; whoever wrote the file is told of the one they wrote.
+    written_queries: Vec<(String, String)>,
     /// A selection id this role should run on, overriding `difficulty`.
     ///
     /// `difficulty` says "cheap or the conversation's", which is all a generic
@@ -99,6 +103,17 @@ struct Role {
     effort: Option<ReasoningEffort>,
 }
 
+impl Role {
+    /// `text` with MCP tools called what this role's file calls them.
+    fn as_written(&self, text: String) -> String {
+        self.written_queries
+            .iter()
+            .fold(text, |text, (published, written)| {
+                text.replace(published, written)
+            })
+    }
+}
+
 fn built_in(
     id: &str,
     permission: Permission,
@@ -116,6 +131,7 @@ fn built_in(
         tools: None,
         denied_tools: Vec::new(),
         allowed_mcp_servers: None,
+        written_queries: Vec::new(),
         // Built-in roles name no model: which models exist is a fact about the
         // deployment, and a shipped default naming one would be wrong everywhere
         // but where it was written.
@@ -327,7 +343,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     let mut difficulty_said = false;
     let mut when = String::new();
     let mut tools: Option<Vec<String>> = None;
-    let mut denied_tools = None;
+    let mut denied_tools: Option<Vec<String>> = None;
     let mut allowed_mcp_servers = None;
     let mut model = None;
     let mut body = String::new();
@@ -418,6 +434,20 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     if in_front {
         return Err(format!("{}: frontmatter never closed", path.display()));
     }
+    let mut written_queries = Vec::new();
+    for name in [&mut tools, &mut denied_tools]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        match query::published_name(name) {
+            Ok(Some(published)) => {
+                written_queries.push((published.clone(), std::mem::replace(name, published)));
+            }
+            Ok(None) => {}
+            Err(problem) => problems.push(problem),
+        }
+    }
     let persona = body.trim().to_string();
     if persona.is_empty() {
         problems.push("no persona after the frontmatter".to_string());
@@ -469,6 +499,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
         tools,
         denied_tools: denied_tools.unwrap_or_default(),
         allowed_mcp_servers,
+        written_queries,
         model,
         from_project: false,
         effort,
@@ -1064,8 +1095,21 @@ impl TeamTool {
                         "role `{role_id}` was skipped because its file is invalid: {why}"
                     );
                 }
+                // Someone who granted it tools meant it to exist.
+                let granted = lead
+                    .ctx()
+                    .service::<crate::seams::McpSvc>()
+                    .is_some_and(|mcp| mcp.team_grants().iter().any(|(_, to)| *to == role_id));
+                let missing_file = if granted {
+                    format!(
+                        " (mcp.json grants `{role_id}` tools in teamReadOnlyTools, but a role is \
+                         its file: there is no `agents/{role_id}.md`)"
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    "unknown role `{role_id}`; roles: {}",
+                    "unknown role `{role_id}`{missing_file}; roles: {}",
                     self.roles
                         .iter()
                         .map(|r| r.id.as_str())
@@ -1095,10 +1139,10 @@ impl TeamTool {
                     .then(|| "this session has no output storage".to_string())
             });
             if let Some(why) = refusal {
-                return Err(format!(
+                return Err(role.as_written(format!(
                     "Role `{}` cannot use query `{query}`: {why}.",
                     role.id
-                ));
+                )));
             }
         }
         let task = args
@@ -1285,18 +1329,18 @@ impl TeamTool {
         let withheld = match lead.ctx().service::<ToolsSvc>() {
             Some(catalog) => {
                 let registry = lead.ctx().service::<crate::seams::McpSvc>();
-                query::withheld(&role, registry.as_deref(), &catalog)
+                query::withheld(&role, &self.roles, registry.as_deref(), &catalog)
             }
             None => Vec::new(),
         };
         let withheld = if withheld.is_empty() {
             String::new()
         } else {
-            format!(
-                " Some MCP tools its role file asks for are not available to it: {}. Tell the \
-                 user if the task needs them.",
+            role.as_written(format!(
+                " Some MCP tools are not available to it: {}. Tell the user if the task needs \
+                 them.",
                 withheld.join("; ")
-            )
+            ))
         };
         // The member stopped to seat this one, said where the lead reads it.
         let made_room = made_room

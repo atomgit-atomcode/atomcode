@@ -2,32 +2,65 @@
 //! configuration authorizes it, including after a reconnect or session restore.
 use super::{fail, Agent, Arc, Role, Tool, ToolBox, ToolContext, ToolResult, Value};
 use async_trait::async_trait;
-use atomcode_capabilities::mcp::{McpRegistry, McpToolAdapter};
+use atomcode_capabilities::mcp::{
+    mcp_tool_full_name, McpRegistry, McpToolAdapter, MAX_MCP_TOOL_NAME_LEN,
+};
 use atomcode_capabilities::tools::ArtifactStore;
 use serde_json::json;
 
+/// Whether `name` is an MCP tool by the name members call it by.
 pub(super) fn is_query_name(name: &str) -> bool {
-    name.strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
-        && name.len() <= 64
+    written_query(name).is_some()
+        && name.len() <= MAX_MCP_TOOL_NAME_LEN
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// The MCP tools `role`'s file asks for that its member will not get, each with
-/// the reason. `allowed_mcp_servers` alone grants nothing — the user-level MCP
-/// config does — so without this a member simply had no tools and nobody was
-/// told why. An empty server list asks for none, and is not reported.
+/// The server and tool in `mcp__<server>__<tool>`, split at the first place
+/// that leaves neither empty.
+fn written_query(name: &str) -> Option<(&str, &str)> {
+    let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+}
+
+/// The name an MCP tool in a role file is called by. A person writes the
+/// server as `mcp.json` has it — in Chinese, with spaces, or long — while the
+/// tool is published under a name every provider accepts. `None` when `name`
+/// is no MCP tool, or is one already.
+///
+/// An error when the server cannot be told from the tool: a guess that is
+/// wrong would leave a denied tool callable.
+pub(super) fn published_name(name: &str) -> Result<Option<String>, String> {
+    let Some((server, tool)) = written_query(name).filter(|_| !is_query_name(name)) else {
+        return Ok(None);
+    };
+    let after = &name[name.len() - tool.len() - 1..];
+    if after.contains("__") {
+        return Err(format!(
+            "cannot tell the server from the tool in `{name}`; name the server in \
+             allowed_mcp_servers and its tools in teamReadOnlyTools instead"
+        ));
+    }
+    Ok(Some(mcp_tool_full_name(server, tool)))
+}
+
+/// The MCP tools a member with `role` was meant to have and will not get, each
+/// with the reason. It takes both the role's file and the user-level MCP config
+/// to give it one, so with either half missing a member simply had no tools and
+/// nobody was told why. An empty server list asks for none, and is not reported.
 pub(super) fn withheld(
     role: &Role,
+    roles: &[Role],
     registry: Option<&McpRegistry>,
     catalog: &ToolBox,
 ) -> Vec<String> {
-    let Some(servers) = role.allowed_mcp_servers.as_ref().filter(|s| !s.is_empty()) else {
-        return Vec::new();
+    let Some(servers) = &role.allowed_mcp_servers else {
+        return registry.map_or_else(Vec::new, |registry| unselected(role, roles, registry));
     };
+    if servers.is_empty() {
+        return Vec::new();
+    }
     let Some(registry) = registry else {
         return vec!["MCP is not available in this session".into()];
     };
@@ -73,6 +106,39 @@ pub(super) fn withheld(
             .filter_map(|name| off(name)),
     );
     reasons
+}
+
+/// Grants in the MCP config that a role selecting no server leaves unused.
+fn unselected(role: &Role, roles: &[Role], registry: &McpRegistry) -> Vec<String> {
+    // A role that lists single MCP tools has selected: those are all it asks for.
+    if role.tools.iter().flatten().any(|name| is_query_name(name)) {
+        return Vec::new();
+    }
+    let id = &role.id;
+    registry
+        .team_grants()
+        .into_iter()
+        .filter_map(|(server, granted)| {
+            if granted == *id {
+                return Some(format!(
+                    "MCP server `{server}` grants role `{id}` tools, but the role selects no \
+                     server; its file `agents/{id}.md` needs `allowed_mcp_servers: [{server}]`, \
+                     or `[]` to leave them out"
+                ));
+            }
+            // Any other name may be a role of another project: these grants are
+            // the person's and hold everywhere. A permission's name is a mix-up.
+            let mixed_up = matches!(granted.as_str(), "explore" | "worker")
+                && !roles.iter().any(|role| role.id == granted);
+            mixed_up.then(|| {
+                format!(
+                    "MCP server `{server}` grants tools to `{granted}`, which is a permission and \
+                     not a role; teamReadOnlyTools needs the role's name, which is its file's \
+                     name, and that file needs `allowed_mcp_servers: [{server}]`"
+                )
+            })
+        })
+        .collect()
 }
 
 /// A busy lead can resume before claiming a queued note. Its member still
@@ -237,5 +303,53 @@ impl Tool for MemberQuery {
             Err(e) => return fail(format!("Team evidence writer failed: {e}")),
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_written_query_becomes_the_published_one() {
+        for (server, tool) in [
+            ("自助数据模板查询", "template_info"),
+            ("my.docs server", "find"),
+            (
+                "a-server-with-quite-a-long-name-of-its-own",
+                "and_a_long_tool_name_too",
+            ),
+        ] {
+            let name = published_name(&format!("mcp__{server}__{tool}")).unwrap();
+            assert_eq!(name.as_deref(), Some(&*mcp_tool_full_name(server, tool)));
+            assert!(is_query_name(&name.unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_published_name_and_a_built_in_stay_as_they_are() {
+        let hashed = mcp_tool_full_name("自助数据模板查询", "template_info");
+        for name in [
+            "mcp__docs__find",
+            "mcp__docs__a__b",
+            &hashed,
+            "read_file",
+            "mcp__",
+            "mcp____x",
+        ] {
+            assert_eq!(published_name(name), Ok(None), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_told_from_the_tool_is_an_error() {
+        for name in [
+            "mcp__数据__中心__find",
+            "mcp__数据___find",
+            "mcp__数据__find__",
+        ] {
+            let problem = published_name(name).unwrap_err();
+            assert!(problem.contains("allowed_mcp_servers"), "{name}: {problem}");
+        }
     }
 }
