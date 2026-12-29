@@ -3865,6 +3865,7 @@ pub fn refused(error: RuntimeError) -> HostError {
             RuntimeError::CodeRewindUnavailable(message) => {
                 HostError::CodeRewindUnavailable { message }
             }
+            RuntimeError::RewindConfirmationExpired => HostError::RewindConfirmationExpired,
             RuntimeError::RewindTakesOtherEdits { files, seen } => {
                 HostError::RewindTakesOtherEdits { files, seen }
             }

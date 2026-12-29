@@ -10355,6 +10355,50 @@ async fn a_short_window_still_shows_what_a_rewind_asks() {
         assert!(listed.contains(&format!("notes-{n}.md")), "翻不到 {n}");
     }
     assert!(port.did.lock().unwrap().is_empty(), "翻页不等于答应");
+    // With only seven panel rows, drop the header and keep a real page.
+    s.term.resize(80, 12);
+    until(&s, "notes-10.md").await;
+    let mut listed = String::new();
+    for _ in 0..11 {
+        let screen = s.screen();
+        assert!(
+            screen.contains("先不回退") && screen.contains("照样回退"),
+            "{screen}"
+        );
+        listed.push_str(&screen);
+        s.term.press(KeyPress::plain(Key::PageDown));
+        s.quiet().await;
+    }
+    for n in 10..21 {
+        assert!(
+            listed.contains(&format!("notes-{n}.md")),
+            "{n} missing at 80×12"
+        );
+    }
+
+    // A selection from the old frame must not survive a shrink and grow.
+    s.term.press(KeyPress::plain(Key::Down));
+    s.quiet().await;
+    s.term.resize(80, 6);
+    until(&s, "请放大窗口").await;
+    for key in [Key::Down, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+        s.quiet().await;
+    }
+    assert!(s.screen().contains("请放大窗口"));
+    assert!(port.did.lock().unwrap().is_empty());
+    s.term.resize(80, 16);
+    until(&s, "先不回退").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty());
+    s.term.resize(80, 6);
+    until(&s, "请放大窗口").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    s.quiet().await;
+    s.term.resize(80, 16);
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty());
     task.abort();
     let _ = task.await;
 }

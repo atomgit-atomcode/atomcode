@@ -365,9 +365,8 @@ impl AgentClient {
         *self.listed_rewind.lock().expect("client poisoned") = Some(listed);
     }
 
-    /// What a typed confirmation of this rewind answers for: nothing, unless its files are
-    /// the ones listed last.
-    pub(crate) fn agreed_rewind(
+    /// Consume the previous typed preview. A different request invalidates it too.
+    pub(crate) fn take_rewind_confirmation(
         &self,
         session: &str,
         turn: u64,
@@ -376,9 +375,9 @@ impl AgentClient {
         self.listed_rewind
             .lock()
             .expect("client poisoned")
-            .as_ref()
+            .take()
             .filter(|it| it.session == session && it.turn == turn && it.scope == scope)
-            .map(|it| it.seen.clone())
+            .map(|it| it.seen)
     }
 
     /// The last fact of the session this screen follows — what a host command
@@ -3768,6 +3767,7 @@ impl UserInterface for Tui {
                     stale = true;
                 }
                 Wake::Input(Input::Resize(..)) => {
+                    self.host.rewind_resized();
                     // A resize is the terminal reflowing its own screen under
                     // us, and the repaint diff skips a row whose bytes did not
                     // change — so a screen the terminal rewrapped would stay
@@ -7479,6 +7479,9 @@ impl Tui {
                 }
                 Err(crate::rewind::Undelivered::OtherEdits { files, seen }) => {
                     host.rewind_other_edits(files, seen);
+                }
+                Err(crate::rewind::Undelivered::Expired) => {
+                    host.rewind_note(Some(t(Msg::RewindConfirmationExpired).into_owned()));
                 }
                 Err(crate::rewind::Undelivered::Failed(why)) => {
                     host.rewind_note(Some(crate::rewind::failure(&why)));

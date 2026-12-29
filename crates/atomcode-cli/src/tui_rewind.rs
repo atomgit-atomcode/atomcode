@@ -142,6 +142,9 @@ impl Rewind for RewindPort {
                 })
                 .into_owned(),
             )),
+            Err(atomcode_host_api::HostError::RewindConfirmationExpired) => {
+                Err(Undelivered::Expired)
+            }
             Err(atomcode_host_api::HostError::RewindTakesOtherEdits { files, seen }) => {
                 Err(Undelivered::OtherEdits { files, seen })
             }

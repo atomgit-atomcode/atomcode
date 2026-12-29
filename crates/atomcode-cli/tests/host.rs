@@ -1683,6 +1683,10 @@ fn runtime_errors_are_host_errors_by_the_table() {
             },
         ),
         (
+            RuntimeError::RewindConfirmationExpired,
+            HostError::RewindConfirmationExpired,
+        ),
+        (
             RuntimeError::RewindTakesOtherEdits {
                 files: vec!["a.rs".into()],
                 seen: "4f2a".into(),
@@ -2255,11 +2259,7 @@ fn env_with_code_rewind() -> Env {
     env
 }
 
-/// A file the person changed between two turns: the host names it instead of taking it
-/// back, and goes back once the same command says the person agreed.
-#[tokio::test]
-async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
-    use atomcode_kernel::session::RewindScope;
+async fn workspace_with_intervening_edit() -> (Env, HostConnection, u64) {
     let env = env_with_code_rewind();
     let notes = env.project.path().join("notes.txt");
     let mut connection = connected(&env).await;
@@ -2274,7 +2274,17 @@ async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
             std::fs::write(&notes, "mine\n").unwrap();
         }
     }
-    let based_on = last_seen(&seen, &session);
+    (env, connection, last_seen(&seen, &session))
+}
+
+/// A file the person changed between two turns: the host names it instead of taking it
+/// back, and goes back once the same command says the person agreed.
+#[tokio::test]
+async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
+    use atomcode_kernel::session::RewindScope;
+    let (env, connection, based_on) = workspace_with_intervening_edit().await;
+    let notes = env.project.path().join("notes.txt");
+    let session = connection.session.clone();
     let rewind = |agreed: Option<String>| HostCommand::Rewind {
         session: session.clone(),
         turn: 1,
@@ -2305,6 +2315,96 @@ async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
         "{rewound:?}"
     );
     assert!(!notes.exists());
+}
+
+/// The same trees and paths are not enough to identify the pending operation.
+/// These connections have distinct live sessions and separate project directories.
+#[tokio::test]
+async fn a_rewind_confirmation_belongs_to_one_session_scope_and_conversation_revision() {
+    use atomcode_kernel::session::RewindScope;
+    let (env, mut connection, based_on) = workspace_with_intervening_edit().await;
+    let session = connection.session.clone();
+    let request = |c: &HostConnection, based_on, scope, agreed| HostCommand::Rewind {
+        session: c.session.clone(),
+        turn: 1,
+        scope,
+        based_on,
+        agreed,
+    };
+    let asked = |reply| {
+        let Err(HostError::RewindTakesOtherEdits { files, seen }) = reply else {
+            panic!("expected a fresh question, got {reply:?}");
+        };
+        assert_eq!(files, ["notes.txt"]);
+        seen
+    };
+    let seen = asked(
+        connection
+            .control
+            .call(request(&connection, based_on, RewindScope::Code, None))
+            .await,
+    );
+    let both = asked(
+        connection
+            .control
+            .call(request(
+                &connection,
+                based_on,
+                RewindScope::Both,
+                Some(seen.clone()),
+            ))
+            .await,
+    );
+    assert_ne!(both, seen);
+    assert_eq!(
+        connection
+            .control
+            .call(request(
+                &connection,
+                based_on,
+                RewindScope::Conversation,
+                Some(seen.clone())
+            ))
+            .await,
+        Err(HostError::RewindConfirmationExpired)
+    );
+
+    // Only conversation facts changed. The caller has already refreshed based_on.
+    connection.commands.send(message("chat only")).unwrap();
+    let mut events = through_turn(&mut connection).await;
+    events.extend(quiet(&mut connection).await);
+    let now = last_seen(&events, &session);
+    assert!(now > based_on);
+    let again = asked(
+        connection
+            .control
+            .call(request(
+                &connection,
+                now,
+                RewindScope::Both,
+                Some(both.clone()),
+            ))
+            .await,
+    );
+    assert_ne!(both, again);
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+
+    let (other, second, seq) = workspace_with_intervening_edit().await;
+    assert_ne!(second.session, session);
+    let other_seen = asked(
+        second
+            .control
+            .call(request(&second, seq, RewindScope::Code, Some(seen.clone())))
+            .await,
+    );
+    assert_ne!(seen, other_seen);
+    assert_eq!(
+        std::fs::read_to_string(other.project.path().join("notes.txt")).unwrap(),
+        "mine\n"
+    );
 }
 
 /// The workspace checkpoint a turn started from is a fact in the session's log,

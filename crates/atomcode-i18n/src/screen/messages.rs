@@ -442,10 +442,9 @@ pub enum Msg<'a> {
     RewindPanelOtherEdits,
     RewindPanelKeepOtherEdits,
     RewindPanelTakeOtherEdits,
-    RewindOtherEditsMore {
-        files: usize,
-    },
-    /// Files of that list out of view, above and below, and the keys that show them.
+    RewindPanelEnlarge,
+    RewindConfirmationExpired,
+    /// Rows of the file list out of view, above and below, and the keys that show them.
     RewindOtherEditsHidden {
         above: usize,
         below: usize,
