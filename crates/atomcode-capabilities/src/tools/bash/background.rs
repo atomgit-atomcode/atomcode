@@ -197,6 +197,18 @@ fn tail_window_bytes(chars: usize) -> usize {
 #[derive(Clone)]
 struct OutputWindow {
     bytes: Vec<u8>,
+    /// Whether the job wrote something before them.
+    cut: bool,
+}
+
+/// Decode output of a job and take the terminal escapes out of it. `cut` as in
+/// [`OutputWindow::cut`].
+fn decode_kept(world: &dyn Shell, bytes: &[u8], cut: bool) -> String {
+    super::sanitize_terminal_output(&if cut {
+        world.decode_piece(&[], bytes)
+    } else {
+        world.decode(bytes)
+    })
 }
 
 /// Decode a window, without letting a cut leave its mark on the answer.
@@ -215,8 +227,8 @@ struct OutputWindow {
 /// They are the head, and only the head: what follows is the job's own
 /// output, and a replacement character the job really wrote stays where it
 /// was.
-fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
-    let text = super::sanitize_terminal_output(&world.decode(window));
+fn decode_window(world: &dyn Shell, window: &OutputWindow) -> String {
+    let text = decode_kept(world, &window.bytes, window.cut);
     text.trim_start_matches('\u{FFFD}').to_owned()
 }
 
@@ -233,7 +245,7 @@ fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
 fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
     let mut window = (*first).clone();
     loop {
-        let text = decode_window(world, &window.bytes);
+        let text = decode_window(world, &window);
         let tail = tail_of(&text, chars);
         if tail.chars().count() >= chars {
             return tail;
@@ -262,6 +274,7 @@ fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
     let start = raw.len().saturating_sub(keep);
     Some(OutputWindow {
         bytes: raw[start..].to_vec(),
+        cut: output.total > raw.len() - start,
     })
 }
 
@@ -320,6 +333,16 @@ impl Buf {
             (self.tail.clone(), true)
         };
         (bytes, self.total, truncated)
+    }
+
+    /// What is kept of the last bytes before `delivered`, enough to complete a
+    /// character that [`Self::since`] begins in.
+    fn before(&self, delivered: usize) -> Vec<u8> {
+        let retained_start = self.total - self.tail.len();
+        let end = delivered
+            .saturating_sub(retained_start)
+            .min(self.tail.len());
+        self.tail[end.saturating_sub(3)..end].to_vec()
     }
 }
 
@@ -506,13 +529,14 @@ impl BackgroundCompletion {
     /// [`Self::notification`] with at most `tail_chars` of output, for a notice
     /// that shares one wakeup with others.
     pub fn notification_within(&self, tail_chars: usize) -> Option<String> {
-        let (world, raw) = {
+        let (world, raw, cut) = {
             let guard = store().lock().unwrap();
             let job = guard.get(&self.job_id)?;
-            let raw = job.shared.output.lock().unwrap().tail.clone();
-            (Arc::clone(&job.world), raw)
+            let output = job.shared.output.lock().unwrap();
+            let cut = output.total > output.tail.len();
+            (Arc::clone(&job.world), output.tail.clone(), cut)
         };
-        let text = super::sanitize_terminal_output(&world.decode(&raw));
+        let text = decode_kept(world.as_ref(), &raw, cut);
         let tail: String = text
             .chars()
             .rev()
@@ -739,9 +763,10 @@ pub(super) fn adopt(
     tail_chars: usize,
 ) -> Result<(String, String), String> {
     check_capacity()?;
-    let text = super::sanitize_terminal_output(&world.decode(&early.output.tail));
-    let tail = tail_of(&text, tail_chars);
     let total = early.output.total;
+    let cut = total > early.output.tail.len();
+    let text = decode_kept(world.as_ref(), &early.output.tail, cut);
+    let tail = tail_of(&text, tail_chars);
     let whole = total == early.output.tail.len() && tail.len() == text.len();
     let id = register(
         Arc::clone(process),
@@ -907,6 +932,7 @@ fn snapshot_poll(
     let terminal = !matches!(status, Status::Running) && !left_running;
     let output = job.shared.output.lock().unwrap();
     let (raw, new_delivered, truncated) = output.since(job.delivered);
+    let before = output.before(job.delivered);
     let snapshot = if terminal || truncated {
         preview.and_then(|p| {
             output
@@ -933,7 +959,11 @@ fn snapshot_poll(
     drop(guard);
     // The world decodes (non-UTF8/GBK/UTF-16 is *its* code page); the ANSI/CSI strip is
     // ours, so a color- or cursor-emitting long-runner doesn't flood the model with escapes.
-    let mut text = super::sanitize_terminal_output(&world.decode(&raw));
+    let mut text = super::sanitize_terminal_output(&if range.start == 0 && !truncated {
+        world.decode(&raw)
+    } else {
+        world.decode_piece(&before, &raw)
+    });
     super::append_git_auth_hint(&mut text, diagnostic_code, auth_failure);
     Ok(PollResult {
         range,
@@ -1139,6 +1169,7 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
                     .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
                 OutputWindow {
                     bytes: raw[start..].to_vec(),
+                    cut: output.total > raw.len() - start,
                 }
             },
         );
@@ -1782,14 +1813,15 @@ async fn execute_poll(
         // Backoff guidance: a still-running job that produced NO new output since the
         // last poll, waited LESS than the cap, is the shape of a short-wait spin (the
         // model polling every minute for a multi-minute build). Point it at the full
-        // wait instead of repeating a wait that finds nothing. Only when the job is
-        // actually still running and the wait was below the cap — an already-exited
-        // job, a full-cap wait, or a poll that DID return new output needs no nudge.
-        if r.range.is_empty()
+        // wait instead of repeating a wait that finds nothing. Only when the caller
+        // EXPLICITLY asked for a sub-cap wait (`wait_ms` present and > 0): the default
+        // (omitted / null => 10s) and instant checks (wait_ms=0) stay silent, so a
+        // plain status poll of a quiet job is never prefixed. An exited job, a
+        // full-cap wait, or a poll that returned new output also stays silent.
+        if a.wait_ms.is_some_and(|w| w > 0 && w < MAX_POLL_WAIT_MS)
+            && r.range.is_empty()
             && matches!(r.status, Status::Running)
             && !r.left_running
-            && requested_wait < MAX_POLL_WAIT_MS
-            && requested_wait > 0
         {
             result.content.insert_str(
                 0,
@@ -4245,10 +4277,12 @@ mod store_tests {
         drop_job(&id).await.unwrap();
     }
 
-    /// A still-running job polled with a SHORT wait that finds NO new output is the
-    /// shape of a spin; the result must point the model at the full wait instead.
-    /// The mirror cases (a poll that returned output, and an instant check) must
-    /// stay silent — guidance only where a short wait actually wasted a round.
+    /// A still-running job polled with an EXPLICIT short `wait_ms` that finds NO new
+    /// output is the shape of a spin; the result must point the model at the full
+    /// wait. The mirror cases stay silent: a poll that returned output, an instant
+    /// `wait_ms=0` progress check, and — critically — the DEFAULT wait (omitted /
+    /// `null`), so a plain status poll of a quiet job is never prefixed (this is the
+    /// case the existing `poll_wait_is_bounded_and_does_not_stop_a_silent_job` pins).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_short_wait_with_no_new_output_points_at_the_full_wait() {
         let (id, _process, tx) = running_job("long-build").await;
@@ -4267,7 +4301,7 @@ mod store_tests {
             first.content
         );
 
-        // Second poll: still running, no new output, short wait => backoff note.
+        // Second poll: still running, no new output, EXPLICIT short wait => nudge.
         let second = BashPollTool
             .execute(
                 &json!({"job_id": id, "wait_ms": 1000}).to_string(),
@@ -4277,7 +4311,7 @@ mod store_tests {
         assert!(!second.is_error, "{}", second.content);
         assert!(
             second.content.contains("no new output"),
-            "a short wait finding nothing must surface the backoff note: {}",
+            "an explicit short wait finding nothing must surface the backoff note: {}",
             second.content
         );
         assert!(
@@ -4299,6 +4333,17 @@ mod store_tests {
             !instant.content.contains("no new output"),
             "a wait_ms=0 progress check gets no backoff note: {}",
             instant.content
+        );
+
+        // The DEFAULT wait (wait_ms omitted) on a quiet running job stays silent —
+        // this is the regression the tightened condition exists to protect.
+        let default_wait = BashPollTool
+            .execute(&json!({"job_id": id}).to_string(), &ctx())
+            .await;
+        assert!(
+            !default_wait.content.contains("no new output"),
+            "a default-wait status poll of a quiet job gets no backoff note: {}",
+            default_wait.content
         );
         drop_job(&id).await.unwrap();
     }
