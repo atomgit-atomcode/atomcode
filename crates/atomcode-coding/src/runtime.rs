@@ -842,7 +842,7 @@ pub struct RuntimeSnapshotError {
     pub message: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UserInput {
     pub text: String,
     pub images: Vec<ImageContent>,
@@ -1438,29 +1438,59 @@ impl RuntimeEventEmitter {
         let _ = self.send(CodingRuntimeEvent::QueueChanged { items, removed });
     }
 
-    fn enqueue(&self, receipt: atomcode_kernel::event::CommandId, input: UserInput) {
-        self.queue().push(receipt, input);
-        self.publish_queue();
+    fn bind_queue(&self, binding: Option<&crate::SessionBinding>) {
+        let result = self.queue().bind(binding);
+        if let Err(error) = result {
+            let _ = self.send(CodingRuntimeEvent::ControllerWarning(error));
+        }
+        let items = self.queue().previews();
+        if !items.is_empty() {
+            let _ = self.send(CodingRuntimeEvent::QueueChanged {
+                items,
+                removed: Vec::new(),
+            });
+        }
     }
 
-    /// Take one queued message out, to steer it or drop it.
-    fn take_queued(&self, receipt: &str, action: QueuedAction) -> Option<queue::QueuedInput> {
-        let taken = self.queue().take(receipt)?;
+    fn save_withdrawal(&self) {
+        let result = self.queue().save();
+        if let Err(error) = result {
+            let _ = self.send(CodingRuntimeEvent::ControllerWarning(error));
+        }
+    }
+
+    fn take_queued(
+        &self,
+        receipt: &str,
+        action: QueuedAction,
+        busy: bool,
+    ) -> Result<Option<queue::QueuedInput>, RuntimeError> {
+        let mut queue = self.queue();
+        let Some(item) = queue.find(receipt) else {
+            return Ok(None);
+        };
+        if item.recovered && action == QueuedAction::Steer && (busy || !queue.idle()) {
+            return Err(RuntimeError::Busy);
+        }
+        let taken = item.clone();
+        match action {
+            QueuedAction::Remove => queue
+                .remove(receipt)
+                .map_err(RuntimeError::CommandRefused)?,
+            QueuedAction::Steer => queue.forwarded(taken.receipt.clone()),
+        }
+        drop(queue);
         match action {
             QueuedAction::Remove => self.publish_queue_removing(vec![taken.receipt.clone()]),
             QueuedAction::Steer => self.publish_queue(),
         }
-        Some(taken)
+        Ok(Some(taken))
     }
 
     /// One queued message whose submit was refused on the way out: answered
     /// as a withdrawal, then the list, which closes every batch of them.
     fn hand_back_queued(&self, receipt: atomcode_kernel::event::CommandId) {
-        {
-            let mut queue = self.queue();
-            queue.dispatch_failed(&receipt);
-            queue.answered(&receipt, false);
-        }
+        self.queue().dispatch_failed(&receipt);
         let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
             command: receipt,
             error: atomcode_kernel::event::CommandError::NotRunning,
@@ -1475,6 +1505,7 @@ impl RuntimeEventEmitter {
         if items.is_empty() {
             return;
         }
+        self.save_withdrawal();
         for item in items {
             let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
                 command: item.receipt,
@@ -1538,6 +1569,9 @@ impl RuntimeEventEmitter {
         if items.is_empty() && !owed {
             return;
         }
+        if !items.is_empty() {
+            self.save_withdrawal();
+        }
         for item in items {
             let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
                 command: item.receipt,
@@ -1594,6 +1628,7 @@ impl RuntimeEventEmitter {
                 event: CodingRuntimeEvent::SessionChanged(session_changed(generation, runtime)),
             });
         }
+        self.bind_queue(runtime.parts.session.as_ref());
     }
 
     fn session_changed(&self, changed: SessionChanged, resources: Option<&RuntimeResources>) {
@@ -1621,9 +1656,11 @@ impl RuntimeEventEmitter {
                 view_seed: seed,
             });
         }
+        self.bind_queue(resources.and_then(|r| r.parts.session.as_ref()));
     }
 
     fn send(&self, event: CodingRuntimeEvent) -> Result<(), ()> {
+        let mut restore_draft = false;
         let turn_finished = matches!(event, CodingRuntimeEvent::TurnFinished(_));
         if let CodingRuntimeEvent::TurnFinished(completion) = &event {
             let (id, outcome) = match completion {
@@ -1663,13 +1700,19 @@ impl RuntimeEventEmitter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .retain(|owed| owed != command);
-            self.queue().answered(
+            let answered = self.queue().answered(
                 command,
                 matches!(
                     &event,
                     CodingRuntimeEvent::Agent(AgentEvent::Rejected { .. })
                 ),
             );
+            match answered {
+                Ok(restore) => restore_draft = restore,
+                Err(error) => {
+                    let _ = self.send(CodingRuntimeEvent::ControllerWarning(error));
+                }
+            }
         }
         let raw_sent = self.raw.send(event.clone()).is_ok();
         let tagged_sent = self
@@ -1690,7 +1733,7 @@ impl RuntimeEventEmitter {
         // out of the queue among them) before the turn's end: the list after
         // the end closes that batch, as it closes every other hand-back. Only
         // when one was: no list is owed after an ordinary turn.
-        if turn_finished && self.queue().take_owed_list() {
+        if restore_draft || (turn_finished && self.queue().take_owed_list()) {
             self.publish_queue();
         }
         if raw_sent || tagged_sent {
@@ -4511,7 +4554,7 @@ impl CodingRuntime {
         // Said once, first, before anything the runtime does: what the
         // configuration asked for that was left out (see
         // `CodingParts::startup_warnings`).
-        let startup_warnings = parts.take_startup_warnings();
+        let mut startup_warnings = parts.take_startup_warnings();
         let session_id = parts.session.as_ref().map(|binding| binding.id.as_str());
         let session = parts.session.as_ref().map(|binding| RuntimeSessionInfo {
             id: binding.id.clone(),
@@ -4623,8 +4666,38 @@ impl CodingRuntime {
 
         let (raw_event_tx, _raw_events) = mpsc::unbounded_channel();
         let (tagged_event_tx, mut tagged_events) = mpsc::unbounded_channel();
+        // Seed before returning the handle: a driver may attach immediately,
+        // before either event pump gets its first poll.
+        let mut queue = queue::InputQueue::default();
+        if let Err(error) = queue.bind(parts.session.as_ref()) {
+            startup_warnings.push(error);
+        }
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let mut sequence = 0u64;
+        let items = queue.previews();
+        if !items.is_empty() {
+            let envelope = SequencedRuntimeEvent {
+                generation: handle.status().generation,
+                sequence,
+                event: CodingRuntimeEvent::QueueChanged {
+                    items,
+                    removed: Vec::new(),
+                },
+            };
+            if let Some(view) = handle
+                .live_view
+                .lock()
+                .expect("live view poisoned")
+                .as_mut()
+            {
+                view.observe(&envelope, None);
+            }
+            let _ = event_tx.send(envelope);
+            sequence += 1;
+        }
         let adapter = spawn_runtime_owner_with_optional_agent(
             kernel_agent,
+            queue,
             controls,
             raw_event_tx,
             if unavailable_reason.is_some() {
@@ -4655,11 +4728,9 @@ impl CodingRuntime {
             owner_tx,
             owner_task,
         } = adapter;
-        let (event_tx, events) = mpsc::unbounded_channel();
         let task_handle = handle.clone();
         let task = tokio::spawn(async move {
             let _owner_lifetime = (kernel_commands, owner_tx);
-            let mut sequence = 0u64;
             let mut raw_open = true;
             let mut kernel_open = true;
             let mut receiver_dropped = false;
@@ -5813,6 +5884,7 @@ fn spawn_runtime_owner_with_protocol(
 ) -> KernelRuntimeAdapter {
     spawn_runtime_owner_with_optional_agent(
         Some(initial),
+        queue::InputQueue::default(),
         controls,
         runtime_event_tx,
         if initial_agent_available {
@@ -5830,6 +5902,7 @@ fn spawn_runtime_owner_with_protocol(
 
 fn spawn_runtime_owner_with_optional_agent(
     initial: Option<AgentHandle>,
+    initial_queue: queue::InputQueue,
     mut controls: CodingRuntimeControlReceiver,
     runtime_event_tx: mpsc::UnboundedSender<CodingRuntimeEvent>,
     initial_phase: RuntimePhase,
@@ -5869,6 +5942,7 @@ fn spawn_runtime_owner_with_optional_agent(
         tagged_event_tx,
         Arc::clone(&event_generation),
     );
+    *runtime_event_tx.queue() = initial_queue;
     controls.state.store(
         runtime_phase_state(generation, initial_phase),
         Ordering::Release,
@@ -6022,7 +6096,6 @@ fn spawn_runtime_owner_with_optional_agent(
                 && persistence_failure.is_none()
             {
                 if let Some(item) = runtime_event_tx.next_queued() {
-                    runtime_event_tx.queue().forwarded(item.receipt.clone());
                     if !forward_queued(&controls, generation, item.receipt.clone(), item.input) {
                         runtime_event_tx.hand_back_queued(item.receipt);
                     }
@@ -7150,6 +7223,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             };
                             {
                                 let mut queue = runtime_event_tx.queue();
+                                // An idle enqueue must not claim a recovered draft's receipt.
+                                if let Err(error) = queue.validate_receipt(&receipt) {
+                                    let _ = done.send(Err(RuntimeError::CommandRefused(error)));
+                                    continue;
+                                }
                                 queue.dispatching(receipt.clone());
                                 queue.forwarded(receipt.clone());
                             }
@@ -7172,7 +7250,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 {
                                     let mut queue = runtime_event_tx.queue();
                                     queue.dispatch_failed(&receipt);
-                                    queue.answered(&receipt, false);
+                                    queue.unmark_forwarded(&receipt);
                                 }
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
@@ -7206,7 +7284,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::CancellationPending));
                             continue;
                         }
-                        runtime_event_tx.enqueue(receipt, input);
+                        if let Err(error) = runtime_event_tx.queue().push(receipt, input) {
+                            let _ = done.send(Err(RuntimeError::CommandRefused(error)));
+                            continue;
+                        }
+                        runtime_event_tx.publish_queue();
                         let _ = done.send(Ok(SubmitReceipt::Queued {
                             generation,
                             turn_id: turn.unwrap_or(next_turn_id),
@@ -7217,9 +7299,12 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
-                        let Some(item) = runtime_event_tx.take_queued(&receipt, action) else {
-                            let _ = done.send(Ok(false));
-                            continue;
+                        let busy = active_turn.is_some() || held_turn.is_some() || cancel_pending
+                            || !agent_available || !pending_requests.is_empty() || persistence_failure.is_some();
+                        let item = match runtime_event_tx.take_queued(&receipt, action, busy) {
+                            Ok(Some(item)) => item,
+                            Ok(None) => { let _ = done.send(Ok(false)); continue; }
+                            Err(error) => { let _ = done.send(Err(error)); continue; }
                         };
                         if action == QueuedAction::Remove {
                             let _ = done.send(Ok(true));
@@ -7232,7 +7317,6 @@ fn spawn_runtime_owner_with_optional_agent(
                         if active_turn.is_none() && held_turn.is_none() {
                             runtime_event_tx.queue().dispatching(receipt.clone());
                         }
-                        runtime_event_tx.queue().forwarded(receipt.clone());
                         if !forward_queued(&controls, generation, receipt.clone(), item.input) {
                             // Already off the list: handed back, not lost.
                             runtime_event_tx.hand_back_queued(receipt);
@@ -7247,7 +7331,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::QueuedSubmitRefused { receipt }) => {
                         let mut queue = runtime_event_tx.queue();
                         queue.dispatch_failed(&receipt);
-                        queue.answered(&receipt, false);
+                        queue.unmark_forwarded(&receipt);
                     }
                     Some(CodingRuntimeControl::Submit {
                         invocation,
@@ -13024,6 +13108,8 @@ fn spawn_runtime_owner_with_optional_agent(
         }
         // Release the active-session lease before publishing the shutdown terminal,
         // so a caller may safely start a replacement immediately after `shutdown`.
+        // Drop the queue's lease before notifying waiters too.
+        runtime_event_tx.bind_queue(None);
         drop(resources);
         controls.terminal_tx.send_replace(Some(RuntimeExit {
             reason: exit_reason,

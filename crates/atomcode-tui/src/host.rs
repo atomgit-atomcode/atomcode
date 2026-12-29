@@ -2037,6 +2037,7 @@ impl Host {
         // A question belongs to a turn of the session that asked it.
         self.asks.refuse_all();
         let mut m = self.moment.write().expect("moment poisoned");
+        m.runtime_queue.clear();
         m.members.clear();
         m.member_cwd = None;
         m.team_return = None;
@@ -9987,6 +9988,7 @@ mod tests {
             "a queued line is not drawn with the steered ones"
         );
         let item = |receipt: &str, text: &str| atomcode_host_api::QueuedMessage {
+            recovered: false,
             receipt: receipt.into(),
             text: text.into(),
             images: 0,

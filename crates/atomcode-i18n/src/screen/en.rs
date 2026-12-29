@@ -1821,6 +1821,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "Steering — folded in after the next tool call (press Ctrl+X to interrupt and send now)"
                 .into()
         }
+        Msg::QueueDraftUsage => "Recovered drafts · /queue --send N or /queue --discard N".into(),
         Msg::QueueWaiting => "Queued — each runs as its own turn after this one ends".into(),
         Msg::CmdAboutQueue => {
             "Queue a message to run after the current turn, instead of steering it in".into()

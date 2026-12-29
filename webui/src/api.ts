@@ -1481,6 +1481,8 @@ export async function streamLive(
 
 /** One message waiting to run after the current live turn (issue #1909). */
 export interface LiveQueuedItem {
+  /** A recovered draft requires explicit confirmation. */
+  recovered?: boolean;
   client_input_id: string;
   text: string;
   /** How many pictures ride with it; the bytes stay on the server. */

@@ -2739,6 +2739,7 @@ pub enum Msg<'a> {
     /// Header above the messages queued with `/queue` (or a WebUI card) to run
     /// as turns of their own after the current one (issue #1909).
     QueueWaiting,
+    QueueDraftUsage,
     /// `/queue` in the command menu.
     CmdAboutQueue,
     /// `/queue` with nothing after it.

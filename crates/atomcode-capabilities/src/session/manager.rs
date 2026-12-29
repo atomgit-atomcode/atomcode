@@ -1601,6 +1601,33 @@ impl SessionManager {
     pub fn meta_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.format_path(id, "index", "meta")
     }
+    /// Unsent user input is private to the lease holder. Never replay it as
+    /// conversation history or copy it to a fork.
+    pub fn read_queued_inputs<T: serde::de::DeserializeOwned>(
+        &self,
+        lease: &SessionLease,
+    ) -> SessionResult<Option<T>> {
+        self.validate_active_lease(lease)?;
+        let path = self.path_for(lease.id(), "queue")?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&path, e)),
+            Ok(_) => {}
+        }
+        let bytes = read_regular_file_bounded(&path, "queued inputs", MAX_SNAPSHOT_BYTES)?;
+        deserialize(&bytes, "queued inputs").map(Some)
+    }
+
+    pub fn write_queued_inputs<T: Serialize>(
+        &self,
+        lease: &SessionLease,
+        value: &T,
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let bytes = serialize_bounded(value, "queued inputs", MAX_SNAPSHOT_BYTES)?;
+        atomic_write(&self.path_for(lease.id(), "queue")?, &bytes)
+    }
+
     /// Non-conversation controller data. Only the lease owner may write it;
     /// the event log remains the authority for conversation and tool results.
     pub fn write_controller_checkpoint<T: Serialize>(
@@ -4912,7 +4939,7 @@ impl SessionManager {
         Self::with_root(root).delete(lease).map(|()| true)
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 18]> {
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 19]> {
         Ok([
             // Include snapshot-era sidecars in both GC inspection and deletion.
             self.path_for(id, "images.json")?,
@@ -4935,6 +4962,7 @@ impl SessionManager {
             self.path_for(id, "todos")?,
             self.path_for(id, "replay")?,
             self.path_for(id, "controller")?,
+            self.path_for(id, "queue")?,
             self.path_for(id, "index")?,
         ])
     }
@@ -5677,6 +5705,7 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
             .or_else(|| name.strip_suffix(".rewind"))
             .or_else(|| name.strip_suffix(".ui"))
             .or_else(|| name.strip_suffix(".todos"))
+            .or_else(|| name.strip_suffix(".queue"))
             .or_else(|| name.strip_suffix(".replay"));
         if let Some(id) = direct_sidecar_id {
             match file_entry.file_type() {

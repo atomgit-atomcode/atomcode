@@ -331,7 +331,24 @@ async fn started_with_vision(
 ) -> (HostConnection, Arc<FrontEnd>) {
     // The configuration source goes to `connect`, not onto the front end: the
     // front end no longer carries it (2026-09-18, the adapter moved here).
-    let host_config = config;
+    let (start, front_end) = scripted_start(env, subagents, skill_dirs, mcp, image_preprocessor);
+    let agent = start.agent.clone();
+    let runtime = CodingRuntime::start(start)
+        .await
+        .expect("the runtime starts");
+    (
+        connect(runtime, front_end.clone(), agent, config).expect("connects once"),
+        front_end,
+    )
+}
+
+fn scripted_start(
+    env: &Env,
+    subagents: SubagentPolicy,
+    skill_dirs: Vec<std::path::PathBuf>,
+    mcp: bool,
+    image_preprocessor: Option<Arc<dyn atomcode_coding::runtime::ImagePreprocessor>>,
+) -> (CodingRuntimeStart, Arc<FrontEnd>) {
     let front_end = FrontEnd::new();
     let mut agent = CodingAgentConfig::new(
         "key",
@@ -342,7 +359,7 @@ async fn started_with_vision(
     );
     agent.interactive = true;
     let start = CodingRuntimeStart {
-        agent: agent.clone(),
+        agent,
         prepare: PrepareOptions {
             prompt_overrides: Default::default(),
             request_user_input: true,
@@ -373,13 +390,7 @@ async fn started_with_vision(
         plugin_hooks: Arc::new(StaticPluginHookSource::default()),
         image_preprocessor,
     };
-    let runtime = CodingRuntime::start(start)
-        .await
-        .expect("the runtime starts");
-    (
-        connect(runtime, front_end.clone(), agent, host_config).expect("connects once"),
-        front_end,
-    )
+    (start, front_end)
 }
 
 fn message(text: &str) -> AgentCommand {
@@ -928,6 +939,108 @@ async fn an_empty_project_listing_explains_other_history_and_local_scan_issues()
             local_issue.then(|| bad_index.display().to_string())
         );
     }
+}
+
+#[tokio::test]
+async fn terminal_and_web_can_claim_a_recovered_draft_only_once() {
+    use atomcode_coding::{CodingRuntimeEvent, QueuedAction};
+    use atomcode_daemon::live_hub::{LiveViewEvent, LiveViewHub};
+
+    let env = env();
+    let mut first = connected(&env).await;
+    let session = first.session.clone();
+    first.commands.send(message("first")).unwrap();
+    through_turn(&mut first).await;
+    first
+        .control
+        .call(HostCommand::NewSession {
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    // Simulate a checkpoint left by a previous process. The crash tests in
+    // runtime_criteria cover how it gets written.
+    let manager = atomcode_capabilities::session::SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    {
+        let lease = manager.acquire_lease(&session).unwrap();
+        manager
+            .write_queued_inputs(
+                &lease,
+                &serde_json::json!({
+                    "version": 1, "session_id": session,
+                    "items": [{"receipt": "web-1", "input": {"text": "send once", "images": []}}]
+                }),
+            )
+            .unwrap();
+    }
+    let (mut start, front) =
+        scripted_start(&env, SubagentPolicy::Disabled, Vec::new(), false, None);
+    start.prepare.session = SessionMode::Resume(session.clone());
+    let config = start.agent.clone();
+    let rt = CodingRuntime::start(start).await.unwrap();
+    let hub = LiveViewHub::new();
+    hub.bind_live_view(
+        rt.handle.live_view().unwrap(),
+        "mock".into(),
+        "mock".into(),
+        Arc::new(rt.handle.clone()),
+    )
+    .unwrap();
+    let (mut terminal, _) = atomcode::background::connect(
+        rt,
+        front,
+        config,
+        None,
+        Arc::new(|_| Box::pin(async { Err("unexpected spawn".into()) })),
+    )
+    .unwrap();
+    terminal.commands.send(subscribe(&session)).unwrap();
+    // A terminal can attach after the two event pumps have finished seeding.
+    let mut watching = terminal.control.subscribe();
+    let HostEvent::QueueChanged {
+        items, session: id, ..
+    } = watching
+        .try_recv()
+        .expect("an immediate seed for late subscribers")
+    else {
+        panic!("expected a queue snapshot");
+    };
+    assert_eq!(id, session);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].recovered);
+    let receipt = items[0].receipt.clone();
+    let browser = hub.join().unwrap();
+    assert!(browser.replay.iter().any(|o| matches!(&o.event,
+        LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. })
+            if items.len() == 1 && items[0].recovered && items[0].receipt == receipt
+    )));
+    let (tui, web) = tokio::join!(
+        terminal.control.call(HostCommand::QueueDraft {
+            session,
+            receipt: receipt.clone(),
+            discard: false
+        }),
+        hub.queued_action(receipt, QueuedAction::Steer)
+    );
+    match (tui, web.unwrap()) {
+        (Ok(HostReply::Done), false) | (Err(HostError::Cancelled), true) => {}
+        other => panic!("expected exactly one successful send: {other:?}"),
+    }
+    through_turn(&mut terminal).await;
+    let requests = env.script.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(
+                |(_, messages)| user_texts_in(messages).last().map(String::as_str)
+                    == Some("send once")
+            )
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

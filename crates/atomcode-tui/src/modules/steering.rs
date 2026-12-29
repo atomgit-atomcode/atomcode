@@ -129,10 +129,18 @@ fn bars(moment: &Moment, width: u16) -> Vec<Line> {
     let queued: Vec<&str> = moment
         .runtime_queue
         .iter()
+        .filter(|item| !item.recovered)
         .map(|item| item.text.as_str())
         .collect();
     let mut out = section(&steered, t(Msg::SteeringQueued).as_ref(), width);
     out.extend(section(&queued, t(Msg::QueueWaiting).as_ref(), width));
+    let drafts: Vec<_> = moment
+        .runtime_queue
+        .iter()
+        .filter(|i| i.recovered)
+        .map(|i| i.text.as_str())
+        .collect();
+    out.extend(section(&drafts, t(Msg::QueueDraftUsage).as_ref(), width));
     out
 }
 
@@ -203,6 +211,25 @@ mod tests {
     }
 
     #[test]
+    fn recovered_input_is_visible_while_idle_without_promising_to_run() {
+        let mut m = Moment::default();
+        m.runtime_queue.push(atomcode_host_api::QueuedMessage {
+            receipt: "draft-1".into(),
+            text: "unsent".into(),
+            images: 0,
+            recovered: true,
+        });
+        let text = draw(&m, 120, 6).join(" ");
+        assert!(
+            text.contains("/queue --send")
+                && text.contains("/queue --discard")
+                && text.contains("1. unsent"),
+            "{text}"
+        );
+        assert!(!text.contains(t(Msg::QueueWaiting).as_ref()));
+    }
+
+    #[test]
     fn nothing_waiting_is_not_a_panel() {
         // The row it fills is the composer's to keep empty between turns; a
         // panel that sat there saying "nothing queued" would be the chrome this
@@ -250,11 +277,13 @@ mod tests {
         });
         m.runtime_queue = vec![
             atomcode_host_api::QueuedMessage {
+                recovered: false,
                 receipt: "tui-2".into(),
                 text: "run this after".into(),
                 images: 0,
             },
             atomcode_host_api::QueuedMessage {
+                recovered: false,
                 receipt: "web-1".into(),
                 text: "from the browser".into(),
                 images: 0,

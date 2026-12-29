@@ -1721,6 +1721,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::ProxySaveFailed { error } => format!("代理设置没写进配置文件：{error}").into(),
         Msg::SteeringQueued => "将在下一次工具调用后提交的消息（按 Ctrl+X 中断并立即发送）".into(),
+        Msg::QueueDraftUsage => "已恢复草稿，待确认 · /queue --send 序号 发送，/queue --discard 序号 丢弃".into(),
         Msg::QueueWaiting => "排队中 · 当前回合结束后依次发送".into(),
         Msg::CmdAboutQueue => "排队：当前回合结束后再发这条消息（不插话）".into(),
         Msg::QueueWhat => "用法：/queue <消息>".into(),

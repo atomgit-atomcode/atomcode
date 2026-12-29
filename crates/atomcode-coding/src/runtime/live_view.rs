@@ -85,7 +85,7 @@ impl RuntimeLiveView {
                 for receipt in removed {
                     self.owed.remove(receipt);
                 }
-                for item in items {
+                for item in items.iter().filter(|item| !item.recovered) {
                     self.owed.insert(item.receipt.clone(), item.text.clone());
                 }
                 self.queue = (!items.is_empty()).then(|| envelope.clone());
@@ -476,6 +476,7 @@ mod tests {
             items: ids
                 .iter()
                 .map(|id| QueuedPreview {
+                    recovered: false,
                     receipt: (*id).into(),
                     text: format!("text {id}"),
                     images: 0,
