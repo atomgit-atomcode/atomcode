@@ -849,6 +849,20 @@ impl SessionManager {
                 .is_none_or(|through| !undone.contains(&through.turn))
         });
 
+        // The list before the reflected calls, unless it came from a plan that was
+        // taken back too: a turn writes the sidecar at each of its calls and again
+        // when it ends, so its own plan becomes the baseline of its last write.
+        // Without that plan in the log the baseline is the only copy, and stays.
+        let baseline = existing
+            .as_ref()
+            .and_then(|sidecar| sidecar.baseline.as_ref())
+            .filter(|baseline| {
+                !had_plan_in_log
+                    || baseline
+                        .through
+                        .is_none_or(|through| !undone.contains(&through.turn))
+            });
+
         let to_items = |items: &[super::manager::TodoSidecarItem]| -> Vec<TodoItem> {
             items
                 .iter()
@@ -890,10 +904,7 @@ impl SessionManager {
                     legacy_baseline = sidecar.through.is_none();
                     sources = sidecar.source_seqs.clone();
                 }
-            } else if let Some(recover) = existing
-                .as_ref()
-                .and_then(|sidecar| sidecar.baseline.as_ref())
-            {
+            } else if let Some(recover) = baseline {
                 // The plan is gone from the log, but the increment the undo
                 // took back is not the plan: start where the list stood before
                 // it and lay the standing calls over that.
@@ -7748,6 +7759,125 @@ mod tests {
             sidecar.baseline.is_some(),
             "the recoverable state stays reachable for a later undo"
         );
+    }
+
+    /// A turn writes the sidecar at its todo call and again when it ends, so the
+    /// second write keeps the first as its baseline: the plan being undone. It
+    /// used to come back from there, and the model was told it was current.
+    #[cfg(feature = "tools")]
+    #[test]
+    fn an_undone_plan_does_not_come_back_from_its_own_baseline() {
+        use crate::session::manager::{TodoCallPosition, TodoSidecarItem};
+        use atomcode_kernel::tool::ToolCall;
+
+        let todo = |content: &str| TodoSidecarItem {
+            content: content.into(),
+            status: "pending".into(),
+        };
+        let turn = |n: u64, arguments: &str| {
+            let first = (n - 1) * 5;
+            [
+                SessionEvent::TurnStart { turn: n },
+                SessionEvent::UserMessage {
+                    turn: n,
+                    text: format!("question {n}"),
+                    images: vec![],
+                },
+                SessionEvent::AssistantMessage {
+                    turn: n,
+                    round: 1,
+                    text: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: format!("c{n}"),
+                        name: "todowrite".into(),
+                        arguments: arguments.into(),
+                    }],
+                    reasoning_blocks: vec![],
+                    meta: None,
+                },
+                SessionEvent::ToolResultLogged {
+                    turn: n,
+                    round: 1,
+                    call_id: format!("c{n}"),
+                    content: "ok".into(),
+                    is_error: false,
+                    images: vec![],
+                },
+                SessionEvent::TurnEnd {
+                    turn: n,
+                    stop: StopReason::Stopped,
+                    error: None,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(at, event)| logged(first + at as u64 + 1, 10, event))
+            .collect::<Vec<_>>()
+        };
+        let back_to = |seq: u64, turn: u64, to: u64| {
+            logged(
+                seq,
+                20,
+                SessionEvent::Rewound {
+                    turn,
+                    to,
+                    scope: RewindScope::Conversation,
+                },
+            )
+        };
+
+        // Undone one turn at a time, and both at once.
+        for undos in [
+            vec![back_to(11, 2, 6), back_to(12, 1, 1)],
+            vec![back_to(11, 1, 1)],
+        ] {
+            let (_dir, manager) = store();
+            let id = "undone-plan";
+            let lease = created(&manager, id);
+            for (n, call, held) in [
+                (
+                    1,
+                    r#"{"todos":[{"content":"first","status":"pending"}]}"#,
+                    vec![todo("first")],
+                ),
+                (
+                    2,
+                    r#"{"action":"add","content":"second"}"#,
+                    vec![todo("first"), todo("second")],
+                ),
+            ] {
+                manager.append_events(&lease, &turn(n, call)).unwrap();
+                let through = Some(TodoCallPosition {
+                    turn: n,
+                    round: 1,
+                    index: 0,
+                });
+                for _ in ["at the call", "at the end of the turn"] {
+                    manager
+                        .write_todo_sidecar_with_sources(id, &held, 3, through, &[])
+                        .unwrap();
+                }
+            }
+
+            let last = undos.len() - 1;
+            for (at, undo) in undos.into_iter().enumerate() {
+                manager.append_events(&lease, &[undo]).unwrap();
+                let held: Vec<String> = manager
+                    .read_todo_sidecar(id)
+                    .unwrap()
+                    .unwrap()
+                    .todos
+                    .into_iter()
+                    .map(|item| item.content)
+                    .collect();
+                if at == last {
+                    assert!(held.is_empty(), "the undone plan came back: {held:?}");
+                } else {
+                    assert_eq!(held, ["first"], "the plan still stands");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "tools")]

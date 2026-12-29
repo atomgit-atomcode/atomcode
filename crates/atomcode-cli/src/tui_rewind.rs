@@ -200,14 +200,18 @@ fn why_not(why: atomcode_host_api::CodeUnavailable) -> CodeOff {
 }
 
 /// 宿主拒绝的话,说给人听。屏幕那边有一份同样的映射,这里不借它:那是 tui 的
-/// `pub(crate)`,而一个为了共用它而开放的函数,就是为一句话开一条公开面。
-fn said(error: atomcode_host_api::HostError) -> String {
+/// `pub(crate)`,而一个为了共用它而开放的函数,就是为一句话开一条公开面。ACP 的
+/// `/undo` 在同一个 crate 里,用的就是这一份。
+pub(crate) fn said(error: atomcode_host_api::HostError) -> String {
     use atomcode_host_api::HostError;
     match error {
         HostError::Busy { reason } => tr(SMsg::HostBusy { reason: &reason }).into_owned(),
         HostError::Unavailable => tr(SMsg::HostUnavailable).into_owned(),
         HostError::NotFound => tr(SMsg::HostNotFoundShort).into_owned(),
         HostError::Stale { .. } => tr(SMsg::HostStale).into_owned(),
+        HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
+            tr(SMsg::HostNoTurnToGoBackTo).into_owned()
+        }
         HostError::Failed { message } => message,
         other => format!("{other:?}"),
     }

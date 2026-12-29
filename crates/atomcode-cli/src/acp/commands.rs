@@ -297,7 +297,8 @@ pub async fn execute_slash_command(
     sessions: &Sessions,
     cx: &ConnectionTo<Client>,
     sid: &SessionId,
-) -> Option<String> {
+) -> Option<SlashReply> {
+    let mut plan = None;
     let out = match cmd {
         "status" => status_text(sessions, sid).await,
         "usage" | "cost" => usage_text(sessions, sid).await,
@@ -305,7 +306,14 @@ pub async fn execute_slash_command(
         // `add` and `clear` change the list, which is the session's own to do: they go
         // on to its command of the same name.
         "todo" if arg.trim().is_empty() => todo_text(sessions, sid).await,
-        "undo" => undo_text(sessions, sid, arg).await,
+        "undo" => match undo_text(sessions, sid, arg).await {
+            Some(Ok(said)) => {
+                plan = crate::acp::sessions::refresh_todos(sessions, sid).await;
+                Some(said)
+            }
+            Some(Err(why)) => Some(why),
+            None => None,
+        },
         "compact" => compact_text(sessions, sid).await,
         "diff" => diff_text(sessions, sid, arg).await,
         "model" | "effort" | "build" | "auto" | "plan" => {
@@ -315,7 +323,16 @@ pub async fn execute_slash_command(
         "config" => Some(config_text()),
         _ => return None,
     };
-    Some(out.unwrap_or_else(|| "acp: session is no longer available".to_string()))
+    let text = out.unwrap_or_else(|| "acp: session is no longer available".to_string());
+    Some(SlashReply { text, plan })
+}
+
+/// What a command run here answers with.
+pub struct SlashReply {
+    pub text: String,
+    /// The plan as it stands, after a command that changed it: the editor shows
+    /// the last one it was sent, so it has to be sent this one.
+    pub plan: Option<Vec<TodoItem>>,
 }
 
 /// The select's current value id from the session catalog, if present.
@@ -453,19 +470,27 @@ async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
 ///
 /// Observe the native session once, before asking for rewind points. A new
 /// turn during that lookup must still make the host reject the undo as stale.
-async fn undo_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<String> {
+/// With no agent mounted there is no log to have seen anything of, and whether
+/// the undo may go ahead is the host's to say (its `fresh`), not this channel's.
+///
+/// `None` when the session is gone, `Err` with the words for it when nothing was
+/// taken back.
+async fn undo_text(
+    sessions: &Sessions,
+    sid: &SessionId,
+    arg: &str,
+) -> Option<Result<String, String>> {
     let (control, session, based_on) = {
         let map = sessions.lock().await;
         let state = map.get(sid.0.as_ref())?;
-        let app = state._front_end.app()?;
-        let agent = atomcode_harness::feed::Feed::find(&app, &state.native_id)?;
-        (
-            state.control.clone(),
-            state.native_id.clone(),
-            agent.session().last_seq(),
-        )
+        let seen = state
+            .front_end
+            .app()
+            .and_then(|app| atomcode_harness::feed::Feed::find(&app, &state.native_id))
+            .map_or(0, |agent| agent.session().last_seq());
+        (state.control.clone(), state.native_id.clone(), seen)
     };
-    undo_from(control.as_ref(), session, based_on, arg).await
+    Some(undo_from(control.as_ref(), session, based_on, arg).await)
 }
 
 async fn undo_from(
@@ -473,14 +498,14 @@ async fn undo_from(
     session: String,
     based_on: atomcode_kernel::session::SeqNo,
     arg: &str,
-) -> Option<String> {
+) -> Result<String, String> {
+    let arg = arg.trim();
     let turn = if arg.is_empty() {
         None
     } else {
-        let nth = arg.trim().parse::<usize>().ok()?;
-        if nth == 0 {
-            return Some("undo: N must be 1 or more".to_string());
-        }
+        let Some(nth) = arg.parse::<usize>().ok().filter(|nth| *nth > 0) else {
+            return Err("undo: N must be a number, 1 or more".to_string());
+        };
         let points = match control
             .call(HostCommand::RewindPoints {
                 session: session.clone(),
@@ -492,11 +517,11 @@ async fn undo_from(
                 points.retain(|point| !point.undone);
                 points
             }
-            other => return Some(format!("undo failed: {other:?}")),
+            other => return Err(undo_failed(other)),
         };
         match points.get(nth - 1) {
             Some(point) => Some(point.turn),
-            None => return Some(format!("undo: only {} turn(s) to go back to", points.len())),
+            None => return Err(format!("undo: only {} turn(s) to go back to", points.len())),
         }
     };
     match control
@@ -507,12 +532,24 @@ async fn undo_from(
         })
         .await
     {
-        Ok(HostReply::Undone { prompt, .. }) => Some(match prompt {
+        Ok(HostReply::Undone { prompt, .. }) => Ok(match prompt {
             Some(text) => format!("undo: back to before `{}`", first_line_capped(&text, 60)),
             None => "undo: back one turn".to_string(),
         }),
-        other => Some(format!("undo failed: {other:?}")),
+        other => Err(undo_failed(other)),
     }
+}
+
+/// Why an undo did not happen, in words rather than the host's own type.
+fn undo_failed(answer: Result<HostReply, atomcode_host_api::HostError>) -> String {
+    let why = match answer {
+        Err(error) => crate::tui_rewind::said(error),
+        Ok(reply) => {
+            tracing::warn!(?reply, "acp: the host answered an undo with something else");
+            "the host gave an answer this version does not know".to_string()
+        }
+    };
+    format!("undo failed: {why}")
 }
 
 /// A prompt's first line, short enough for one line of output.
@@ -816,7 +853,7 @@ mod tests {
         // that tells them apart — newest is 9, oldest is 5.
         let said = undo_from(&host, "n1".into(), 42, "1")
             .await
-            .expect("a live session answers");
+            .expect("the host undid it");
         assert!(said.contains("第三句"), "{said}");
         let asked = host.asked.lock().unwrap();
         assert!(matches!(
@@ -849,7 +886,7 @@ mod tests {
             });
         undo_from(&host, "n1".into(), 23, "")
             .await
-            .expect("a live session answers");
+            .expect("the host undid it");
         assert_eq!(
             *host.asked.lock().unwrap(),
             vec![atomcode_host_api::HostCommand::Undo {
@@ -861,19 +898,62 @@ mod tests {
         );
     }
 
+    /// With no agent mounted there is nothing to have been seen, and whether an
+    /// undo may go ahead is the host's to say — not this channel's, which used to
+    /// answer that the session was gone.
     #[tokio::test]
-    async fn undo_without_a_live_session_log_never_calls_the_host() {
+    async fn undo_without_a_mounted_agent_leaves_the_answer_to_the_host() {
         use crate::acp::sessions::{test_support::sessions_with, RecordingHost};
         let sessions = sessions_with(vec![("acp-n1", "/work")]);
         let host = std::sync::Arc::new(RecordingHost::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(atomcode_host_api::HostReply::Undone {
+                prompt: Some("question".into()),
+                restored_files: Vec::new(),
+            });
         sessions.lock().await.get_mut("acp-n1").unwrap().control = host.clone();
-        for arg in ["", "1"] {
+        assert_eq!(
+            undo_text(&sessions, &SessionId::new("acp-n1"), "").await,
+            Some(Ok("undo: back to before `question`".to_string()))
+        );
+        assert!(matches!(
+            host.asked.lock().unwrap().as_slice(),
+            [atomcode_host_api::HostCommand::Undo { based_on: 0, .. }]
+        ));
+        assert_eq!(
+            undo_text(&sessions, &SessionId::new("acp-gone"), "").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undo_that_cannot_happen_says_why_in_words() {
+        use atomcode_host_api::HostError;
+        let host = crate::acp::sessions::RecordingHost::default();
+        for arg in ["abc", "0", "-1", "1 2"] {
             assert_eq!(
-                undo_text(&sessions, &SessionId::new("acp-n1"), arg).await,
-                None
+                undo_from(&host, "n1".into(), 1, arg).await,
+                Err("undo: N must be a number, 1 or more".to_string()),
+                "{arg}"
             );
         }
         assert!(host.asked.lock().unwrap().is_empty());
+        for error in [
+            HostError::Stale { current: 34 },
+            HostError::Unavailable,
+            HostError::UndoOutOfRange {
+                requested: 0,
+                available: 0,
+            },
+            HostError::RewindPointNotFound { turn: 3 },
+        ] {
+            let kind = format!("{error:?}");
+            let kind = kind.split([' ', '{']).next().unwrap().to_string();
+            let said = undo_failed(Err(error));
+            assert!(!said.contains(&kind) && !said.contains("Err("), "{said}");
+        }
     }
 
     /// What this channel advertises is what it can actually run.

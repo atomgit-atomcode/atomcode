@@ -39,9 +39,9 @@ pub struct SessionState {
     pub control: Arc<dyn HostControl>,
     /// The turn's facts, as the contract says them.
     pub events: Arc<Mutex<mpsc::UnboundedReceiver<AgentEvent>>>,
-    /// Kept alive because the connection borrows it: it holds the session log
-    /// the host reads to answer "is what you saw still current".
-    pub _front_end: Arc<FrontEnd>,
+    /// Holds the session log the host checks "is what you saw still current"
+    /// against, which is also where `/undo` reads how far it has seen.
+    pub front_end: Arc<FrontEnd>,
     pub(crate) turns: Option<Arc<super::turn::SessionTurns>>,
     /// Native session id (the single persistence owner's key). The ACP wire id
     /// is `acp-<native_id>`; resume/delete/list all round-trip through it.
@@ -416,7 +416,7 @@ pub async fn register_session(
             commands,
             control,
             events,
-            _front_end: front_end,
+            front_end,
             turns: Some(Arc::new(turns)),
             native_id,
             cwd,
@@ -439,6 +439,68 @@ struct RestoredView {
     usage: (u64, u64),
 }
 
+/// The session's own task list, as this channel keeps it.
+fn native_todos(
+    snapshot: &atomcode_kernel::message::SessionSnapshot,
+    manager: &SessionManager,
+    id: &str,
+) -> Vec<TodoItem> {
+    atomcode_coding::session_todo_state(snapshot, manager, id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let status = match item.status.as_str() {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                _ => return None,
+            };
+            Some(TodoItem {
+                content: item.content,
+                status,
+            })
+        })
+        .collect()
+}
+
+/// Read the plan again after the conversation was taken back: the calls this
+/// channel followed to build its copy may be among what was undone. Answers the
+/// list when it is not the one held before.
+pub(crate) async fn refresh_todos(sessions: &Sessions, sid: &SessionId) -> Option<Vec<TodoItem>> {
+    let (turns, cwd, id) = {
+        let map = sessions.lock().await;
+        let state = map.get(sid.0.as_ref())?;
+        (
+            state.turns.clone()?,
+            state.cwd.clone(),
+            state.native_id.clone(),
+        )
+    };
+    let snapshot = match turns.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%error, session = id, "acp: the plan could not follow an undo");
+            return None;
+        }
+    };
+    let manager =
+        SessionManager::for_project(&cwd, &atomcode_coding::config::product_dirs_from_env());
+    let todos = native_todos(&snapshot, &manager, &id);
+    let mut map = sessions.lock().await;
+    let state = map.get_mut(sid.0.as_ref())?;
+    let same = state.todos.len() == todos.len()
+        && state
+            .todos
+            .iter()
+            .zip(&todos)
+            .all(|(held, now)| held.content == now.content && held.status == now.status);
+    if same {
+        return None;
+    }
+    state.todos.clone_from(&todos);
+    Some(todos)
+}
+
 fn load_restored_view(config: &CodingAgentConfig, id: &str) -> Result<RestoredView, AcpError> {
     let manager = SessionManager::for_project(&config.working_dir, &config.dirs);
     let mut loaded = manager.load_native_session(id).map_err(|error| {
@@ -454,22 +516,7 @@ fn load_restored_view(config: &CodingAgentConfig, id: &str) -> Result<RestoredVi
             || loaded.meta.ai_named
             || !SessionMeta::name_needs_fallback(&loaded.meta.name, id)))
     .then_some(loaded.meta.name.clone());
-    let todos = atomcode_coding::session_todo_state(&loaded.snapshot, &manager, id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            let status = match item.status.as_str() {
-                "pending" => TodoStatus::Pending,
-                "in_progress" => TodoStatus::InProgress,
-                "completed" => TodoStatus::Completed,
-                _ => return None,
-            };
-            Some(TodoItem {
-                content: item.content,
-                status,
-            })
-        })
-        .collect();
+    let todos = native_todos(&loaded.snapshot, &manager, id);
     // Legacy totals without an input/output split cannot seed either counter.
     let usage = loaded
         .meta
@@ -711,7 +758,7 @@ pub(crate) mod test_support {
             commands,
             control: Arc::new(super::SilentHost),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: FrontEnd::new(),
+            front_end: FrontEnd::new(),
             turns: None,
             native_id: native_id.to_string(),
             cwd: std::path::PathBuf::from(cwd),
@@ -1064,7 +1111,7 @@ mod tests {
             commands,
             control: Arc::new(super::SilentHost),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: FrontEnd::new(),
+            front_end: FrontEnd::new(),
             turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),

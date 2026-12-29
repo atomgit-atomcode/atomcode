@@ -631,6 +631,10 @@ impl TurnWire for V1Wire {
             )
             .await
             {
+                let crate::acp::commands::SlashReply { text: reply, plan } = reply;
+                if let Some(plan) = plan {
+                    self.notify(crate::acp::commands::plan_update_from_todos(&plan))?;
+                }
                 self.cx.send_notification(SessionNotification::new(
                     self.sid.clone(),
                     SessionUpdate::AgentMessageChunk(

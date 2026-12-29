@@ -696,6 +696,8 @@ pub enum Msg<'a> {
     /// An undo or rewind based on less than the log now holds: a message or a
     /// turn arrived after what the screen had when it asked (`HostError::Stale`).
     HostStale,
+    /// An undo or rewind past the first turn, or to one that is not there.
+    HostNoTurnToGoBackTo,
     HostNoProvider {
         reason: &'a str,
     },

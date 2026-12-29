@@ -617,7 +617,11 @@ impl TurnWire for V2Wire {
                     &v1_sid,
                 )
                 .await;
-                Ok(reply)
+                if let Some(plan) = reply.as_ref().and_then(|reply| reply.plan.as_ref()) {
+                    let native = crate::acp::sessions::native_id_from_wire(&v1_sid);
+                    self.notify(self.plan_update(plan, native.unwrap_or_default()))?;
+                }
+                Ok(reply.map(|reply| reply.text))
             }
         };
         let Ok(Some(reply)) = reply else {

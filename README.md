@@ -808,7 +808,7 @@ cargo run -p atomcode-daemon
 
 ### Testing
 
-See the [product regression baseline](docs/product-metrics-baseline.md) for the 37 metrics, sample sizes, retest thresholds, and independent task acceptance criteria.
+See the [product regression baseline](docs/product-metrics-baseline.md) (in Chinese) for the 37 metrics, sample sizes, retest thresholds, and independent task acceptance criteria.
 
 ```bash
 # Test affected crates (requires cargo-nextest)

@@ -1412,6 +1412,9 @@ pub(crate) fn refusal(error: HostError) -> String {
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
         HostError::RewindConfirmationExpired => t(Msg::RewindConfirmationExpired).into_owned(),
+        HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
+            t(Msg::HostNoTurnToGoBackTo).into_owned()
+        }
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
             reason: &format!("{reason:?}"),
         })

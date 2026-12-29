@@ -770,6 +770,8 @@ cargo run -p atomcode-daemon
 
 ### 测试
 
+37 项产品指标的样本数、重测门槛和任务验收标准见[产品回归基线](docs/product-metrics-baseline.md)。
+
 ```bash
 # 按受影响 crate 运行测试（需安装 cargo-nextest）
 cargo nextest run -p atomcode-capabilities

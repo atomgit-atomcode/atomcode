@@ -888,6 +888,217 @@ async fn undo_after_resume_and_consecutive_undo_keep_only_the_earlier_exchange()
     }
 }
 
+/// One editor on the raw wire, either protocol: what it was told is what the
+/// server sent, not what a client library made of it.
+struct Editor {
+    version: u64,
+    input: futures::channel::mpsc::UnboundedSender<String>,
+    output: futures::channel::mpsc::UnboundedReceiver<String>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    id: u64,
+}
+
+impl Editor {
+    async fn open(version: u64, factory: Arc<dyn CodingProviderFactory>) -> Self {
+        use futures::{SinkExt, StreamExt};
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(factory),
+                ..Default::default()
+            },
+            transport,
+        ));
+        let mut editor = Self {
+            version,
+            input,
+            output,
+            task,
+            id: 0,
+        };
+        let init = if version == 1 {
+            serde_json::json!({"protocolVersion":1,"clientCapabilities":{}})
+        } else {
+            serde_json::json!({"protocolVersion":2,"info":{"name":"t","version":"1"},"capabilities":{}})
+        };
+        editor.request("initialize", init).await;
+        editor
+    }
+
+    /// The result, the text said, and the plans shown (as their entries' texts).
+    async fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> (serde_json::Value, String, Vec<Vec<String>>) {
+        use futures::StreamExt;
+        self.id += 1;
+        self.input
+            .unbounded_send(
+                serde_json::json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params})
+                    .to_string(),
+            )
+            .unwrap();
+        let (mut said, mut plans, mut result) = (String::new(), Vec::new(), None);
+        // v2 acknowledges at once and ends the turn with a separate update.
+        let mut running = self.version == 2 && method == "session/prompt";
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.output.next())
+                .await
+                .expect("the server answers")
+                .expect("the server is still there");
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(msg.get("error").is_none(), "{method}: {msg}");
+            let update = &msg["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    said.push_str(update["content"]["text"].as_str().unwrap())
+                }
+                Some("plan" | "plan_update") => {
+                    let entries = update
+                        .get("entries")
+                        .or_else(|| update["plan"].get("entries"))
+                        .and_then(|entries| entries.as_array())
+                        .unwrap_or_else(|| panic!("a plan has entries: {update}"));
+                    plans.push(
+                        entries
+                            .iter()
+                            .map(|entry| entry["content"].as_str().unwrap().to_string())
+                            .collect(),
+                    );
+                }
+                _ => {}
+            }
+            if running && update["state"] == "idle" {
+                running = false;
+            }
+            if msg["id"] == self.id && msg.get("method").is_none() {
+                result = Some(msg["result"].clone());
+            }
+            if !running {
+                if let Some(result) = result.take() {
+                    return (result, said, plans);
+                }
+            }
+        }
+    }
+
+    async fn prompt(&mut self, sid: &str, text: &str) -> (String, Vec<Vec<String>>) {
+        let (_, said, plans) = self
+            .request(
+                "session/prompt",
+                serde_json::json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        (said, plans)
+    }
+
+    async fn close(self) {
+        drop(self.input);
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// An undone plan is gone from everywhere it was: the editor's panel, `/todo`,
+/// and what the model is told is current.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
+async fn an_undone_plan_leaves_the_editor_and_the_model() {
+    let say = |text: &str| {
+        vec![
+            StreamEvent::TextDelta(text.into()),
+            StreamEvent::Done { truncated: false },
+        ]
+    };
+    let plan = |id: &str, arguments: &str| {
+        vec![
+            StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                id: id.into(),
+                name: "todowrite".into(),
+                arguments: arguments.into(),
+            }),
+            StreamEvent::Done { truncated: false },
+        ]
+    };
+    for version in [1, 2] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let stub = RecordingProvider::new(vec![
+            plan(
+                "a",
+                r#"{"todos":[{"content":"step-A","status":"completed"}]}"#,
+            ),
+            say("answer-A"),
+            plan(
+                "b",
+                r#"{"todos":[{"content":"step-A","status":"completed"},{"content":"step-B","status":"completed"}]}"#,
+            ),
+            say("answer-B"),
+            say("answer-C"),
+        ])
+        .with_ctx_window(200_000);
+        let calls = stub.calls();
+        let mut editor = Editor::open(version, Arc::new(StubProviderFactory(Arc::new(stub)))).await;
+        let new = editor
+            .request(
+                "session/new",
+                serde_json::json!({"cwd":cwd.path(),"mcpServers":[]}),
+            )
+            .await
+            .0;
+        let sid = new["sessionId"].as_str().unwrap();
+        for (text, said, plans) in [
+            ("question-A", "answer-A", vec![vec!["step-A"]]),
+            ("question-B", "answer-B", vec![vec!["step-A", "step-B"]]),
+            (
+                "/undo",
+                "undo: back to before `question-B`",
+                vec![vec!["step-A"]],
+            ),
+            ("/todo", "[x] step-A", vec![]),
+            ("/undo", "undo: back to before `question-A`", vec![vec![]]),
+            (
+                "/todo",
+                "no plan yet — ask the agent to outline steps with the todo tool.",
+                vec![],
+            ),
+            ("/undo 1", "undo: only 0 turn(s) to go back to", vec![]),
+            ("/undo abc", "undo: N must be a number, 1 or more", vec![]),
+            ("question-C", "answer-C", vec![]),
+        ] {
+            if text == "question-C" {
+                let (said, plans) = editor.prompt(sid, "/undo").await;
+                assert!(
+                    said.starts_with("undo failed: ") && !said.contains("UndoOutOfRange"),
+                    "v{version}: nothing left to undo, in words: {said}"
+                );
+                assert!(plans.is_empty());
+            }
+            let got = editor.prompt(sid, text).await;
+            assert_eq!(got.0, said, "v{version} {text}");
+            assert_eq!(got.1, plans, "v{version} {text}: the plan shown");
+        }
+        editor.close().await;
+
+        let calls = calls.lock().unwrap();
+        let last = &calls.last().unwrap().0;
+        assert!(last.iter().any(|message| message.text == "question-C"));
+        for undone in ["step-A", "step-B"] {
+            assert!(
+                !last.iter().any(|message| message.text.contains(undone)),
+                "v{version}: the model is still told of {undone}"
+            );
+        }
+    }
+}
+
 /// Regression for FIX #1: the kernel emits a trailing `TurnComplete` AFTER an
 /// `Error` event. The turn loop must DRAIN that `TurnComplete` (not return on the
 /// `Error`), otherwise it stays buffered in the session's events channel and

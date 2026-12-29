@@ -216,6 +216,12 @@ impl SessionTurns {
         })
     }
 
+    pub(super) async fn snapshot(
+        &self,
+    ) -> Result<Arc<atomcode_kernel::message::SessionSnapshot>, atomcode_coding::RuntimeError> {
+        self.runtime.snapshot().await
+    }
+
     pub(crate) async fn shutdown(&self) {
         let _ = self.runtime.shutdown().await;
         self.closed.send_replace(PumpState::Shutdown);

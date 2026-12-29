@@ -179,7 +179,7 @@ jobs:
         run: bash gates/cargo-lock.sh
 
   source-gates:
-    name: layering + product dir + TUI source gates
+    name: layering + product dir + TUI source gates + baseline archive
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -210,6 +210,15 @@ jobs:
         run: |
           bash gates/tui-i18n.spec.sh
           bash gates/tui-i18n.sh
+
+      # The recorded product baseline, scored again from its archive, and the
+      # negative controls that prove a doctored archive is refused. Offline and
+      # standard library only.
+      - name: Product baseline archive
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -IBS -m unittest discover -s evals/product-p0 -p 'test_*.py'
+          python3 -IBS evals/product-p0/review.py
 
   lint:
     name: fmt (blocking) + clippy (report only)
