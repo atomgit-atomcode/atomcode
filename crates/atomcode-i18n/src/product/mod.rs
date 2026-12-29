@@ -154,17 +154,7 @@ pub fn format_compaction_diagnostic(
     if code == "not_smaller" && !committed {
         return t(Msg::CompactNotSmallerRetained).into_owned();
     }
-    let reason = t(match code {
-        "summary_timed_out" => Msg::CompactSummaryTimedOut,
-        "summary_context_exceeded" => Msg::CompactSummaryContextExceeded,
-        "summary_incomplete" => Msg::CompactSummaryIncomplete,
-        "summary_request_failed" => Msg::CompactSummaryRequestFailed,
-        "summary_authentication_failed" => Msg::CompactSummaryAuthenticationFailed,
-        "summary_request_rejected" => Msg::CompactSummaryRequestRejected,
-        "summary_rate_limited" => Msg::CompactSummaryRateLimited,
-        "not_smaller" => Msg::CompactNotSmaller,
-        _ => Msg::CompactSummaryFailed,
-    });
+    let reason = compaction_failure(code);
     t(if committed {
         Msg::CompactDiagnosticReduced {
             reason: &reason,
@@ -179,6 +169,21 @@ pub fn format_compaction_diagnostic(
         }
     })
     .into_owned()
+}
+
+/// What went wrong, on its own: the clause the sentences above are built from.
+pub fn compaction_failure(code: &str) -> std::borrow::Cow<'static, str> {
+    t(match code {
+        "summary_timed_out" => Msg::CompactSummaryTimedOut,
+        "summary_context_exceeded" => Msg::CompactSummaryContextExceeded,
+        "summary_incomplete" => Msg::CompactSummaryIncomplete,
+        "summary_request_failed" => Msg::CompactSummaryRequestFailed,
+        "summary_authentication_failed" => Msg::CompactSummaryAuthenticationFailed,
+        "summary_request_rejected" => Msg::CompactSummaryRequestRejected,
+        "summary_rate_limited" => Msg::CompactSummaryRateLimited,
+        "not_smaller" => Msg::CompactNotSmaller,
+        _ => Msg::CompactSummaryFailed,
+    })
 }
 
 /// Format the localized acknowledgement for an accepted compaction that was

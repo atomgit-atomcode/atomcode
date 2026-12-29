@@ -373,7 +373,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
                 .into()
         }
         Msg::TranscriptShortened { count } => match count {
-            1 => format!("1 tool output was shortened for the model; what is shown here is still the original").into(),
+            1 => "1 tool output was shortened for the model; what is shown here is still the original".into(),
             n => format!("{n} tool outputs were shortened for the model; what is shown here is still the original").into(),
         },
         Msg::TranscriptWebSources => "Web sources".into(),

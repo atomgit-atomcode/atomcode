@@ -159,7 +159,8 @@ pub enum Msg<'a> {
     MentionSessionsWorkspace,
     MentionSelected,
     MentionFilter,
-    /// Turn count appended to an `@`-session row's gloss ("时间 · 目录 · N 轮").
+    /// Turn count in an `@`-session row's gloss ("时间 · N 轮 · 目录"): ahead of the
+    /// directory, which is what a narrow terminal cuts.
     MentionSessionTurns {
         count: usize,
     },

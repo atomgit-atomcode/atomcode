@@ -305,11 +305,10 @@ impl OverflowCompaction {
         self
     }
 
-    /// The provider tier 2 would write the drained summary with, `None` when it
-    /// would plain-drain. Read-only: which rung stands is a policy question the
-    /// rows answer, and a test that pins the answer needs to see it.
-    pub fn summary_provider(&self) -> Option<&Arc<dyn LlmProvider>> {
-        self.summary_provider.as_ref()
+    /// The same policy, with its summaries written by `provider`.
+    pub fn with_summary_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.summary_provider = Some(provider);
+        self
     }
 
     /// Optional earlier auto-summary budget, independent of the physical model window.

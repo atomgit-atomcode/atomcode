@@ -1432,6 +1432,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactNotSmaller => "压缩方案未能缩小上下文".into(),
         Msg::CompactNotSmallerRetained => "暂无可压缩的旧内容（摘要不会比它替换的历史更小），历史保持不变。".into(),
         Msg::CompactDiagnosticRetained { reason, before, after } => format!("{reason}；历史保持不变（文本 {before} → {after} bytes）。请按上述原因处理后重试 /compact；具体诊断可查日志。").into(),
+        Msg::CompactSummaryModelReplaced { model, reason } => format!("摘要模型 {model} 未能生成本次摘要，改由对话模型生成：{reason}").into(),
         Msg::CompactDiagnosticReduced { reason, before, after } => format!("{reason}；仅折叠工具输出（文本 {before} → {after} bytes），对话历史已保留。").into(),
         Msg::CompactNothingShort => "（无需压缩 — 当前对话较短）\n".into(),
         Msg::CompactStarting => "（正在使用 LLM 摘要进行压缩...）\n".into(),

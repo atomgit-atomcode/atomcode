@@ -14321,6 +14321,7 @@ async fn pump_terminal_input<S>(
         wake.clone(),
         handed_back,
         single_arrow_scroll_enabled(),
+        crate::surface::PASTES_MARKED,
         presented_approval,
     )
     .await;
@@ -14358,6 +14359,7 @@ async fn pump_input<S>(
     wake: mpsc::UnboundedSender<Wake>,
     handed_back: impl Fn() -> bool,
     single_arrow_scroll: bool,
+    pastes_marked: bool,
     presented_approval: impl Fn() -> Option<ApprovalInput>,
 ) where
     S: futures::Stream<Item = crossterm::event::Event> + Unpin,
@@ -14491,7 +14493,7 @@ async fn pump_input<S>(
         let chars: Vec<char> = held.iter().map(|(c, _, _)| *c).collect();
         let continued = paste_continuation;
         let capped = held.len() == crate::surface::BURST_CAP;
-        let sent = if continued || capped || crate::surface::is_paste_burst(&chars) {
+        let sent = if continued || capped || crate::surface::is_paste_burst(&chars, pastes_marked) {
             let text: String = chars.into_iter().collect();
             let input = if continued {
                 Input::PasteContinuation(text)
@@ -16869,6 +16871,16 @@ mod paste_burst_tests {
         handed_back: bool,
         alternate_scroll: bool,
     ) -> Vec<Input> {
+        pumped_on(script, handed_back, alternate_scroll, true).await
+    }
+
+    /// [`pumped`], on a terminal that marks its pastes or one that cannot.
+    async fn pumped_on(
+        script: Vec<(u64, Event)>,
+        handed_back: bool,
+        alternate_scroll: bool,
+        pastes_marked: bool,
+    ) -> Vec<Input> {
         let events = futures::stream::unfold(script.into_iter(), |mut rest| async move {
             let (gap_ms, event) = rest.next()?;
             tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
@@ -16877,7 +16889,15 @@ mod paste_burst_tests {
         .fuse();
         futures::pin_mut!(events);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        super::pump_input(events, tx, move || handed_back, alternate_scroll, || None).await;
+        super::pump_input(
+            events,
+            tx,
+            move || handed_back,
+            alternate_scroll,
+            pastes_marked,
+            || None,
+        )
+        .await;
         let mut seen = Vec::new();
         while let Ok(wake) = rx.try_recv() {
             match wake {
@@ -16886,6 +16906,30 @@ mod paste_burst_tests {
             }
         }
         seen
+    }
+
+    /// A line copied whole carries its newline. Where the terminal cannot mark a
+    /// paste it reads like fast typing, and it must not be sent for that.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pasted_line_is_not_sent_where_pastes_carry_no_mark() {
+        let line = || {
+            "git status"
+                .chars()
+                .map(|c| (0u64, press(c)))
+                .chain([(0, enter())])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pumped_on(line(), false, false, false).await,
+            vec![Input::Paste("git status\n".into())]
+        );
+        let typed = pumped_on(line(), false, false, true).await;
+        assert_eq!(typed.last(), Some(&Input::Key(KeyPress::plain(Key::Enter))));
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("git status\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!((m.input.as_str(), m.turn_open), ("git status", false));
     }
 
     #[tokio::test]
@@ -24951,6 +24995,7 @@ mod ask_route_tests {
             wake,
             || false,
             false,
+            true,
             || {
                 let frame = sampled.get();
                 sampled.set(frame + 1);

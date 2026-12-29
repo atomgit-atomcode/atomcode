@@ -311,3 +311,40 @@ async fn saying_continue_resumes_the_remaining_items_instead_of_stopping() {
     );
     fixture.runtime.handle.shutdown().await.unwrap();
 }
+
+/// The plan is written in one turn and only updated in the next: each item done
+/// there is progress, so stopping after every one of them still reaches the end.
+#[tokio::test]
+async fn a_resumed_plan_runs_to_the_end_when_the_model_stops_after_every_item() {
+    let todos: Vec<_> = (1..=6)
+        .map(|i| {
+            serde_json::json!({
+                "content": format!("item number {i}"),
+                "status": if i == 1 { "in_progress" } else { "pending" },
+            })
+        })
+        .collect();
+    let mut steps = vec![
+        call("todowrite", serde_json::json!({ "todos": todos })),
+        step("计划好了。是否开始？"),
+        step("好的，继续处理。"),
+    ];
+    for i in 1..=6 {
+        steps.push(work_on_item());
+        steps.push(call(
+            "todowrite",
+            serde_json::json!({ "action": "update", "id": i, "status": "completed" }),
+        ));
+        steps.push(step(&format!("第 {i} 项已完成。")));
+    }
+    let mut fixture = start(steps).await;
+    fixture.turn("实现六项任务").await;
+    fixture.turn("继续").await;
+    let todos = fixture.todos().await;
+    let done = todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    assert_eq!(done, 6, "the resumed plan stopped early: {todos:?}");
+    fixture.runtime.handle.shutdown().await.unwrap();
+}

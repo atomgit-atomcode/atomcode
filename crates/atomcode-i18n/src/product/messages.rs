@@ -1905,6 +1905,11 @@ pub enum Msg<'a> {
         before: usize,
         after: usize,
     },
+    /// `[compaction].summary_model` could not write this summary, and why.
+    CompactSummaryModelReplaced {
+        model: &'a str,
+        reason: &'a str,
+    },
     CompactDiagnosticReduced {
         reason: &'a str,
         before: usize,

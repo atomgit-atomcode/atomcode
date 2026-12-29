@@ -3481,6 +3481,11 @@ pub const BURST_ACTIVE: std::time::Duration = std::time::Duration::from_millis(4
 /// The most characters gathered into one synthesised paste.
 pub const BURST_CAP: usize = 8192;
 
+/// Whether the terminal's input can carry a paste as one (bracketed paste). On
+/// Windows it is read as console key records, which have no such event: every
+/// paste there arrives as keystrokes, whatever the terminal.
+pub const PASTES_MARKED: bool = !cfg!(windows);
+
 /// Maximum non-newline characters in a single-line run ending with one `\n`
 /// that is treated as fast typing followed by Enter rather than a pasted line
 /// whose next chunk was delayed past [`BURST_ACTIVE`].
@@ -3557,7 +3562,12 @@ pub fn burst_char(event: &crossterm::event::Event) -> Option<char> {
 /// JetBrains' terminal commits each candidate as a character followed by
 /// Enter, so three or more such pairs arrive as lines averaging a character
 /// each — that and nothing else; a real paste of three lines has words in them.
-pub fn is_paste_burst(chars: &[char]) -> bool {
+///
+/// `pastes_marked`: the terminal says itself what is pasted ([`PASTES_MARKED`]),
+/// so a short line and its Enter can only be typing. Where nothing says so, the
+/// two arrive alike, and a line copied whole must not be sent for being pasted:
+/// it lands in the composer, one more Enter from being sent.
+pub fn is_paste_burst(chars: &[char], pastes_marked: bool) -> bool {
     if chars.len() < 2 {
         return false;
     }
@@ -3586,7 +3596,8 @@ pub fn is_paste_burst(chars: &[char]) -> bool {
     // already a paste above; a trailing tab stays the composer's own key).
     // The width scan sits last,
     // behind the cheap guards: only a strip-exemption candidate pays for it.
-    if newlines == 1
+    if pastes_marked
+        && newlines == 1
         && chars.last() == Some(&'\n')
         && printed > 1
         && printed <= SINGLE_LINE_ENTER_MAX_CHARS
@@ -4367,7 +4378,7 @@ mod tests {
     /// trailing newline stays keystrokes so Enter submits.
     #[test]
     fn a_burst_is_a_paste_only_on_a_multi_line_break() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(run("one\ntwo"), "two lines is the case this exists for");
         assert!(run("fn main() {\n    todo!()\n}"), "pasted code");
         assert!(
@@ -4395,13 +4406,24 @@ mod tests {
         );
     }
 
+    /// Without a mark on pastes a copied line and its newline look like typing;
+    /// they land in the composer rather than being sent.
+    #[test]
+    fn a_single_line_is_a_paste_where_nothing_marks_pastes() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), false);
+        for line in ["git status\n", "/quit\n", "你好\n", "one\ntwo\n"] {
+            assert!(run(line), "{line:?} may be a paste");
+        }
+        assert!(!run("hello") && !run("\n\n") && !run("h"));
+    }
+
     /// A lone character plus one newline is JetBrains' IME committing a single
     /// candidate. Replaying its Enter would submit the candidate as a message;
     /// keeping it a paste lets `insert_paste` turn it into clean composer text,
     /// same as the multi-candidate runs the IME density rule below protects.
     #[test]
     fn a_lone_character_with_trailing_newline_is_an_ime_commit_not_a_submit() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(run("好\n"), "an IME single-candidate commit");
         assert!(run("a\n"), "the ASCII shape of the same commit");
         // More than one plain ASCII character before the newline is fast
@@ -4417,7 +4439,7 @@ mod tests {
     /// composer, as baseline had it.
     #[test]
     fn a_full_width_line_with_trailing_newline_is_an_ime_commit_not_a_submit() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(run("你好\n"), "an IME multi-character candidate");
         assert!(run("ありがとう\n"), "a longer one");
         assert!(
@@ -4437,7 +4459,7 @@ mod tests {
     /// swallow it into text.
     #[test]
     fn a_tab_inside_the_text_is_pasted_a_trailing_tab_stays_the_key() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(
             run("foo\tbar\n"),
             "pasted single line + Enter with a tab inside"
@@ -4456,7 +4478,7 @@ mod tests {
 
     #[test]
     fn a_single_line_with_trailing_newline_is_not_a_paste_burst() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         for single_line_enter in ["ab\n", "abc\n", "/quit\n", "hello world\n", "abc   \n"] {
             assert!(
                 !run(single_line_enter),
@@ -4487,7 +4509,7 @@ mod tests {
     /// averaging a character each is nobody's paste.
     #[test]
     fn an_ime_committing_one_character_per_line_is_not_a_paste() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(!run("好\n的\n吗\n"), "an IME's candidates");
         assert!(!run("a\nb\nc\n"));
         // And the thing it must not take with it: three real lines.

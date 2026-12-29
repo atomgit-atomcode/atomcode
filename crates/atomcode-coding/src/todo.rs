@@ -414,19 +414,37 @@ fn command_key(text: &str) -> String {
         .collect()
 }
 
-/// True iff the person's newest message is an explicit request to carry on, so
-/// the open plan an earlier turn managed is the task they just resumed.
-fn user_asked_to_continue(convo: &Conversation) -> bool {
-    let Some(newest) = convo
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User && !m.synthetic)
-    else {
-        return false;
-    };
-    let key = command_key(&newest.text);
-    CONTINUE_COMMANDS.contains(&key.as_str())
+/// True iff the person's newest message is an explicit request to carry on, and
+/// nothing says they had left the plan: a turn they opened with something else,
+/// which did work without touching the list. Talk about the plan, or an earlier
+/// "继续" that forgot the list, does not leave it.
+fn person_resumes_the_plan(convo: &Conversation) -> bool {
+    let mut later = convo.messages.len();
+    let mut asked = false;
+    for (index, message) in convo.messages.iter().enumerate().rev() {
+        if message.role != Role::User || message.synthetic {
+            continue;
+        }
+        let carries_on = CONTINUE_COMMANDS.contains(&command_key(&message.text).as_str());
+        if asked {
+            let calls = || {
+                convo.messages[index..later]
+                    .iter()
+                    .flat_map(|m| &m.tool_calls)
+            };
+            if calls().any(|call| is_todo_call(&call.name)) {
+                return true;
+            }
+            if !carries_on && calls().next().is_some() {
+                return false;
+            }
+        } else if !carries_on {
+            return false;
+        }
+        asked = true;
+        later = index;
+    }
+    asked
 }
 
 /// Completed items in the list folded from `messages`.
@@ -437,12 +455,14 @@ fn completed_items(messages: &[Message]) -> usize {
         .count()
 }
 
-/// Index of the last message after which the plan had more completed items than
-/// before it; `0` when no item has been completed yet.
-fn last_completion_progress(turn: &[Message]) -> usize {
-    let mut completed = 0usize;
+/// Index in the turn from `start` of the last message after which the plan had
+/// more completed items than before it; `0` when the turn completed none. Folded
+/// from the whole conversation: a resumed plan is written in an earlier turn, and
+/// this one only updates it.
+fn last_completion_progress(messages: &[Message], start: usize) -> usize {
+    let mut completed = completed_items(&messages[..start]);
     let mut at = 0usize;
-    for (index, message) in turn.iter().enumerate() {
+    for (index, message) in messages[start..].iter().enumerate() {
         if message.role != Role::Assistant
             || !message
                 .tool_calls
@@ -451,7 +471,7 @@ fn last_completion_progress(turn: &[Message]) -> usize {
         {
             continue;
         }
-        let now = completed_items(&turn[..=index]);
+        let now = completed_items(&messages[..=start + index]);
         if now > completed {
             completed = now;
             at = index;
@@ -473,7 +493,8 @@ fn last_completion_progress(turn: &[Message]) -> usize {
 /// the list still open (reported long-task runs stopping partway through a
 /// 5–10 item plan). Completing an item now restarts the allowance.
 fn completion_nudge_allowed(convo: &Conversation) -> bool {
-    let turn = &convo.messages[current_execution_start(convo)..];
+    let start = current_execution_start(convo);
+    let turn = &convo.messages[start..];
     let nudges: Vec<usize> = turn
         .iter()
         .enumerate()
@@ -490,7 +511,7 @@ fn completion_nudge_allowed(convo: &Conversation) -> bool {
     let did_work = turn[last + 1..].iter().any(|m| {
         m.role == Role::Assistant && m.tool_calls.iter().any(|call| !is_todo_call(&call.name))
     });
-    let progress_at = last_completion_progress(turn);
+    let progress_at = last_completion_progress(&convo.messages, start);
     if !did_work && progress_at < last {
         return false;
     }
@@ -741,7 +762,7 @@ impl LifecycleHooks for TodoHook {
         // open. Without this, the new execution has no todo call of its own, the
         // nudge never comes, and a weak model answers with one sentence and stops
         // again on every repeat.
-        let carries_task = managed_todos_this_turn(convo) || user_asked_to_continue(convo);
+        let carries_task = managed_todos_this_turn(convo) || person_resumes_the_plan(convo);
         if !has_open
             || !carries_task
             || stops_on_a_question(convo)
@@ -1983,6 +2004,52 @@ mod tests {
                     .await
                     .is_some(),
                 "saying `{command}` must resume the open plan instead of stopping on one sentence"
+            );
+        }
+    }
+
+    /// "继续" is about what the person was last doing. Work of another kind in
+    /// between means that is no longer the plan; talk, or a "继续" that forgot
+    /// the list, does not.
+    #[tokio::test]
+    async fn saying_continue_after_other_work_does_not_bring_the_old_plan_back() {
+        let worked = |turn: u64| {
+            let mut m = todo_call("read", turn, 1, "{}");
+            m.tool_calls[0].name = "read_file".into();
+            m
+        };
+        for (between, works, resumes) in [
+            ("先不管那个，改一下 README", true, false),
+            ("第二项是什么意思？", false, true),
+            ("继续", true, true),
+        ] {
+            let mut messages = vec![
+                Message::user("implement and verify"),
+                todo_call(
+                    "plan",
+                    7,
+                    1,
+                    r#"{"todos":[{"content":"first","status":"completed"},{"content":"second","status":"pending"}]}"#,
+                ),
+                reply_in_turn(7, "First is done. Shall I carry on?"),
+                Message::user(between),
+            ];
+            if works {
+                messages.push(worked(8));
+                messages.push(Message::tool_result("read", "text", false));
+            }
+            messages.extend([
+                reply_in_turn(8, "好的。"),
+                Message::user("继续"),
+                reply_in_turn(9, "好的，马上处理。"),
+            ]);
+            assert_eq!(
+                TodoHook::default()
+                    .offer_continuation(&convo_of(messages))
+                    .await
+                    .is_some(),
+                resumes,
+                "after `{between}`"
             );
         }
     }

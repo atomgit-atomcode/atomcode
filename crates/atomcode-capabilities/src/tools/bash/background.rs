@@ -1650,6 +1650,32 @@ impl BashPollTool {
         })
     }
 
+    /// Exact prefix for a short wait that ended with the job still running and
+    /// nothing new from it, trailing newline included: the shape of a model that
+    /// polls every minute for a build of many. Only for a wait that was asked for
+    /// and is no more than half of the longest; `None` for the default wait and
+    /// for `wait_ms` 0, which ask how the job is and wait for nothing.
+    ///
+    /// Whether to wait again is the reader's: the host may resume it instead.
+    pub fn short_wait_notice(requested_wait: Option<u64>) -> Option<String> {
+        let wait = requested_wait.filter(|wait| (1..=MAX_POLL_WAIT_MS / 2).contains(wait))?;
+        Some(format!(
+            "[note: the job is still running, with no new output in {wait}ms. If you wait for it \
+             again, wait once with {{\"wait_ms\":{MAX_POLL_WAIT_MS}}} (it returns early when the \
+             job ends), or with wait_until=\"output\" for its next output, instead of repeating \
+             a short wait. Do not restart the job.]\n"
+        ))
+    }
+
+    /// The prefix this tool puts on the result of a poll that asked for
+    /// `requested_wait` and found the job running and quiet. A front end that
+    /// groups quiet polls takes it off before asking whether there is output.
+    pub fn idle_notice(requested_wait: Option<u64>) -> Option<String> {
+        requested_wait
+            .and_then(Self::wait_clamp_notice)
+            .or_else(|| Self::short_wait_notice(requested_wait))
+    }
+
     pub fn with_output_preview(store: Arc<crate::tools::ArtifactStore>) -> impl Tool {
         Self::with_output_preview_provider(Arc::new(move || Some(store.clone())))
     }
@@ -1810,28 +1836,10 @@ async fn execute_poll(
         if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
             result.content.insert_str(0, &note);
         }
-        // Backoff guidance: a still-running job that produced NO new output since the
-        // last poll, waited LESS than the cap, is the shape of a short-wait spin (the
-        // model polling every minute for a multi-minute build). Point it at the full
-        // wait instead of repeating a wait that finds nothing. Only when the caller
-        // EXPLICITLY asked for a sub-cap wait (`wait_ms` present and > 0): the default
-        // (omitted / null => 10s) and instant checks (wait_ms=0) stay silent, so a
-        // plain status poll of a quiet job is never prefixed. An exited job, a
-        // full-cap wait, or a poll that returned new output also stays silent.
-        if a.wait_ms.is_some_and(|w| w > 0 && w < MAX_POLL_WAIT_MS)
-            && r.range.is_empty()
-            && matches!(r.status, Status::Running)
-            && !r.left_running
-        {
-            result.content.insert_str(
-                0,
-                &format!(
-                    "[note: the job is still running and produced no new output this poll. A \
-                 wait_ms of {requested_wait} found nothing — use the full {{\"wait_ms\":{MAX_POLL_WAIT_MS}}} \
-                 in one call (or wait_until=\"output\" to return the moment output appears) instead \
-                 of repeating a short wait. Do not restart the job.]\n"
-                ),
-            );
+        if r.range.is_empty() && matches!(r.status, Status::Running) && !r.left_running {
+            if let Some(note) = BashPollTool::short_wait_notice(a.wait_ms) {
+                result.content.insert_str(0, &note);
+            }
         }
         if r.stopped_idle {
             result

@@ -1575,9 +1575,8 @@ impl ToolCallBlock {
         let prefix = text.strip_suffix("status: running")?;
         let args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
         if !prefix.is_empty() {
-            let wait = args.get("wait_ms")?.as_u64()?;
-            let notice = atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(wait)?;
-            if prefix != notice {
+            let wait = args.get("wait_ms").and_then(serde_json::Value::as_u64);
+            if prefix != atomcode_capabilities::tools::bash::BashPollTool::idle_notice(wait)? {
                 return None;
             }
         }
@@ -4725,6 +4724,25 @@ mod tests {
             idle(u64::MAX, format!("{note}status: exited (code 0)")),
             None
         );
+    }
+
+    /// The advice a quiet short wait carries is the tool's, not the job's output.
+    #[test]
+    fn a_quiet_short_poll_folds_with_the_advice_it_carries() {
+        use super::{Outcome, ToolCallBlock};
+        use atomcode_capabilities::tools::bash::BashPollTool;
+        let idle = |args: serde_json::Value, text: String| {
+            ToolCallBlock::pending("poll", "bash_poll", args.to_string())
+                .with(Outcome::Ok(text))
+                .idle_poll_job()
+        };
+        let short = serde_json::json!({"job_id":"bg-1","wait_ms":60_000});
+        let note = BashPollTool::short_wait_notice(Some(60_000)).unwrap();
+        let quiet = format!("{note}status: running");
+        assert_eq!(idle(short.clone(), quiet.clone()).as_deref(), Some("bg-1"));
+        assert_eq!(idle(short, format!("{note}built\nstatus: running")), None);
+        let default_wait = serde_json::json!({"job_id":"bg-1"});
+        assert_eq!(idle(default_wait, quiet), None, "that call never gets it");
     }
 
     /// A stamp from another day says which day: a bare `HH:MM` would read
