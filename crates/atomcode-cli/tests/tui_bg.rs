@@ -2022,50 +2022,12 @@ async fn shared_question_id() -> u64 {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(atomcode_home)]
 async fn shared_navigation_prepares_the_target_project_before_resuming() {
-    use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
-    use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+    use atomcode_capabilities::session::SessionManager;
     let (rig, original) = a_history_and_fresh_foreground().await;
     let old = rig.client.root();
-    let project = tempfile::tempdir().unwrap();
+    let (project, target) = a_foreign_project_session().await;
     let dirs = atomcode_coding::config::product_dirs_from_env();
     let manager = SessionManager::for_project(project.path(), &dirs);
-    let target = "foreign-webui-session";
-    let lease = manager.acquire_lease(target).unwrap();
-    let mut header = SessionHeader::new(target);
-    header.cwd = Some(project.path().to_string_lossy().into_owned());
-    let mut meta = SessionMeta::new(
-        target,
-        project.path().to_string_lossy(),
-        atomcode_capabilities::session::now_ms(),
-    );
-    meta.owner = StorageOwner::Native;
-    meta.message_count = 1;
-    meta.turn_count = 1;
-    manager
-        .create_event_session(&lease, &header, &meta)
-        .unwrap();
-    manager
-        .append_events(
-            &lease,
-            &[
-                LoggedEvent {
-                    seq: 1,
-                    at: 0,
-                    event: SessionEvent::TurnStart { turn: 1 },
-                },
-                LoggedEvent {
-                    seq: 2,
-                    at: 0,
-                    event: SessionEvent::UserMessage {
-                        turn: 1,
-                        text: "FOREIGN PROJECT HISTORY".into(),
-                        images: vec![],
-                    },
-                },
-            ],
-        )
-        .unwrap();
-    drop(lease);
     let old_bucket = SessionManager::project_hash(rig.project.path(), &dirs);
     let target_bucket = SessionManager::project_hash(project.path(), &dirs);
     share(&rig).await;
@@ -2328,6 +2290,11 @@ async fn webui_joining_a_dequeued_tui_turn_sees_its_prompt_once() {
 /// A stored conversation belonging to another project: its own working
 /// directory and its own storage bucket, leased while it is written and
 /// released before the caller navigates to it.
+///
+/// Its turn is a finished one. Opening a session whose last message has no
+/// answer sends that message again, and a session left while it is answering
+/// goes on in the background with its lease: whether it was still held would
+/// then depend on how fast the disk is.
 async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
     use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
     use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
@@ -2344,7 +2311,7 @@ async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
         atomcode_capabilities::session::now_ms(),
     );
     meta.owner = StorageOwner::Native;
-    meta.message_count = 1;
+    meta.message_count = 2;
     meta.turn_count = 1;
     manager
         .create_event_session(&lease, &header, &meta)
@@ -2365,6 +2332,28 @@ async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
                         turn: 1,
                         text: "FOREIGN PROJECT HISTORY".into(),
                         images: vec![],
+                    },
+                },
+                LoggedEvent {
+                    seq: 3,
+                    at: 0,
+                    event: SessionEvent::AssistantMessage {
+                        turn: 1,
+                        round: 1,
+                        text: "a finished answer".into(),
+                        reasoning: String::new(),
+                        tool_calls: vec![],
+                        reasoning_blocks: vec![],
+                        meta: None,
+                    },
+                },
+                LoggedEvent {
+                    seq: 4,
+                    at: 0,
+                    event: SessionEvent::TurnEnd {
+                        turn: 1,
+                        stop: atomcode_kernel::event::StopReason::Stopped,
+                        error: None,
                     },
                 },
             ],
