@@ -437,6 +437,7 @@ pub(crate) fn chat_runtime_config(
             .stub_recent_budget
             .map(|limit| limit.get()),
         compact_resume_policy: config.compaction.resume_policy.clone(),
+        compact_summary_model: config.compaction.summary_model.clone(),
         dirs: atomcode_coding::config::product_dirs_from_env(),
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
         base_url: p.and_then(|p| p.base_url.clone()).unwrap_or_default(),

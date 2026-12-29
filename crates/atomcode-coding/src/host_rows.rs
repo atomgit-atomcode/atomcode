@@ -2643,14 +2643,28 @@ impl Listener<TurnFinishing> for WorkspaceCaptureBarrier {
 /// under pressure, old tool output is folded in place and the conversation's
 /// words kept (`read_file` exempt, the active turn whole); past 0.78 of the
 /// window, or once a request would not fit beside its reply and a summary sheds
-/// enough of it, older turns are summarized by the conversation's own model — the
+/// enough of it, older turns are summarized by the configured summary model
+/// when `[compaction].summary_model` names one, and by the conversation's own
+/// model otherwise — the
 /// last summary updated rather than rewritten, the first request and about a
 /// quarter of the window of recent turns kept; on an overflow, stub → truncate
 /// → summarize, splitting a turn too long to keep whole. A `/compact` the
 /// person asks for is that summary, steered by their focus. Every summary is
-/// billed to the session through the side provider, and every way it can fail
+/// billed to whoever wrote it — the configured model's account when one is
+/// named, the session's side provider otherwise — and every way it can fail
 /// falls back to something model-free.
-pub(crate) struct CompactionCodingPlugin(pub(crate) crate::on_harness::SharedCompactionProviders);
+pub(crate) struct CompactionCodingPlugin {
+    pub(crate) providers: crate::on_harness::SharedCompactionProviders,
+    /// `[compaction].summary_model` — a model selection id the drain summary is
+    /// written with, so the bill lands on a cheap account instead of the
+    /// conversation's paid one. `None` keeps the side-provider default.
+    pub(crate) summary_model: Option<String>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — signing, product dirs, usage recording and telemetry handled
+    /// once, not re-resolved in the row. `None` when the host built no subagent
+    /// chain.
+    pub(crate) summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
+}
 
 #[derive(serde::Deserialize)]
 struct CompactionCodingRow {
@@ -2690,6 +2704,19 @@ struct CodingCompaction {
     token_limit: Option<u32>,
     stub_recent_budget: Option<u32>,
     provider: crate::on_harness::SharedCompactionProviders,
+    /// `[compaction].summary_model`, as a model selection id. Assembled once at
+    /// `apply()` from the plugin (which `compose_hosted` builds at mount), so a
+    /// config edit reaches the next compaction only after the agent is rebuilt —
+    /// the same lifetime as every other `[compaction]` setting. `None` keeps the
+    /// conversation model.
+    summary_model: Option<String>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — the SAME chain the subagent tiers use, so signing, product
+    /// dirs, usage recording and telemetry are handled once, not re-resolved
+    /// here. `None` when the host built no subagent chain: the configured rung
+    /// then yields nothing and the conversation model stands in — there is no
+    /// in-row bare factory (that would re-resolve the environment in the row).
+    summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 
 impl CodingCompaction {
@@ -2707,15 +2734,45 @@ impl CodingCompaction {
             }
             None => atomcode_capabilities::compaction::StubCompaction::default(),
         };
-        let (primary, summary) = match provider {
+        let (primary, session_summary) = match provider {
             Some(provider) => (Some(provider.primary), Some(provider.summary)),
             None => (None, None),
         };
+        // ADR 0015's next consumer, landed: the drain summary is written by an
+        // explicitly configured cheap model when one is named, and by the
+        // conversation's own model (the side provider — the pre-existing
+        // default) otherwise. There is deliberately NO `llm-utility` rung:
+        // that slot is frozen at mount, so a `/model` swap left it pointing at
+        // the old account (the summary history would ride to a model the person
+        // no longer uses), and an unset config would silently change the
+        // summary model to whatever the utility slot held. The configured rung
+        // fails into the conversation model, and a summary that fails outright
+        // still falls back to the model-free fold downstream, so no rung here
+        // can lose a turn.
+        let summary = self.summary_provider_override().or(session_summary);
         (
             atomcode_capabilities::compaction::OverflowCompaction::new(stub, summary)
                 .with_auto_token_limit(self.token_limit),
             primary,
         )
+    }
+
+    /// Builds the provider `[compaction].summary_model` names through the SAME
+    /// `SubagentModelProviders` chain the subagent tiers use — so signing, the
+    /// host-injected product dirs, usage recording and telemetry are handled
+    /// once, not re-resolved here (a bare in-row factory would omit the AtomGit
+    /// request signer and read the product dirs from the environment, against
+    /// the "env resolution lives in the host only" rule). `None` when nothing
+    /// is configured, the host built no chain, the id does not resolve, or the
+    /// build fails — each lets the conversation model stand rather than
+    /// failing the compaction.
+    fn summary_provider_override(&self) -> Option<Arc<dyn atomcode_kernel::provider::LlmProvider>> {
+        let id = self.summary_model.as_deref()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let providers = self.summary_providers.as_ref()?;
+        providers.get(id).ok().flatten()
     }
 }
 
@@ -2734,7 +2791,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
                 )
             })
             .unwrap_or_default();
-        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the conversation's model summarize older turns; on an overflow, stub, truncate, then summarize")
+        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the configured summary model — or the conversation's model when none is configured — summarize older turns; on an overflow, stub, truncate, then summarize")
     }
 
     fn calls_model(
@@ -2792,7 +2849,7 @@ impl Plugin for CompactionCodingPlugin {
         &["compaction"]
     }
     fn description(&self) -> &'static str {
-        "history compaction: a model-free list under pressure, the conversation model's summary on request"
+        "history compaction: a model-free list under pressure, the configured summary model's (or the conversation model's) summary on request"
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let row: CompactionCodingRow = if config.is_null() {
@@ -2810,7 +2867,9 @@ impl Plugin for CompactionCodingPlugin {
             .provide::<atomcode_harness::seams::CompactionSvc>(Arc::new(CodingCompaction {
                 token_limit: row.token_limit,
                 stub_recent_budget: row.stub_recent_budget,
-                provider: self.0.clone(),
+                provider: self.providers.clone(),
+                summary_model: self.summary_model.clone(),
+                summary_providers: self.summary_providers.clone(),
             }))
             .map_err(|e| e.to_string())?;
         atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
@@ -4173,6 +4232,8 @@ mod tests {
             token_limit: None,
             stub_recent_budget: Some(100_000),
             provider: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            summary_model: None,
+            summary_providers: None,
         };
         let described =
             <super::CodingCompaction as atomcode_harness::seams::Compaction>::describe(&row);
@@ -4234,6 +4295,8 @@ mod tests {
             token_limit: None,
             stub_recent_budget: Some(1),
             provider: provider.clone(),
+            summary_model: None,
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -4251,6 +4314,8 @@ mod tests {
             token_limit: None,
             stub_recent_budget: None,
             provider,
+            summary_model: None,
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -4356,6 +4421,144 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(jobs.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    // ---- `[compaction].summary_model`: which model writes the drain summary ----
+
+    fn compaction_provider(
+        primary: Arc<dyn atomcode_kernel::provider::LlmProvider>,
+        summary: Arc<dyn atomcode_kernel::provider::LlmProvider>,
+    ) -> crate::on_harness::SharedCompactionProviders {
+        Arc::new(std::sync::RwLock::new(Some(
+            crate::on_harness::CompactionProviders { primary, summary },
+        )))
+    }
+
+    fn recorded(name: &'static str) -> Arc<dyn atomcode_kernel::provider::LlmProvider> {
+        Arc::new(RecordingNamed(name))
+    }
+
+    /// A provider that says which rung it is, so a priority assertion names the
+    /// winner instead of only proving "someone answered".
+    struct RecordingNamed(&'static str);
+
+    #[async_trait]
+    impl atomcode_kernel::provider::LlmProvider for RecordingNamed {
+        fn model_name(&self) -> &str {
+            self.0
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[atomcode_kernel::message::Message],
+            _tools: &[atomcode_kernel::tool::ToolDef],
+            _options: &atomcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            Ok(Box::pin(futures::stream::iter(vec![
+                atomcode_kernel::stream::StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+
+    /// The chain the row builds a configured summary model through: a resolver
+    /// that reports the model name the resolved selection carries (`summary-wire`),
+    /// so the winner is pinned by name, not by exclusion. The usage/telemetry
+    /// decoration is the host's (injected before mount), not the row's concern.
+    fn summary_provider_row(model: &'static str) -> Arc<crate::config::SubagentModelProviders> {
+        crate::config::SubagentModelProviders::new(Arc::new(move |selection| {
+            if selection != "cheap/summary" {
+                return Ok(None);
+            }
+            Ok(Some(recorded(model)))
+        }))
+    }
+
+    #[test]
+    fn the_configured_summary_model_writes_the_summary_through_the_host_chain() {
+        let row = super::CodingCompaction {
+            token_limit: None,
+            stub_recent_budget: None,
+            provider: compaction_provider(recorded("primary"), recorded("session")),
+            summary_model: Some("cheap/summary".into()),
+            summary_providers: Some(summary_provider_row("summary-wire")),
+        };
+        let (strategy, _) = row.strategy();
+        let written = strategy
+            .summary_provider()
+            .expect("the configured model stands");
+        assert_eq!(
+            written.model_name(),
+            "summary-wire",
+            "the explicit `[compaction].summary_model` names the summariser: got {}",
+            written.model_name()
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_summary_model_id_falls_back_to_the_conversation_model() {
+        let row = super::CodingCompaction {
+            token_limit: None,
+            stub_recent_budget: None,
+            provider: compaction_provider(recorded("primary"), recorded("session")),
+            // No chain at all: the id cannot resolve, and the side provider
+            // must stand rather than the compaction failing.
+            summary_model: Some("nope/missing".into()),
+            summary_providers: None,
+        };
+        let (strategy, _) = row.strategy();
+        let written = strategy
+            .summary_provider()
+            .expect("the conversation model stands in");
+        assert_eq!(
+            written.model_name(),
+            "session",
+            "an unresolvable id must not lose the summary to the void"
+        );
+    }
+
+    #[test]
+    fn no_summary_model_configured_keeps_the_conversation_model_even_with_a_chain_present() {
+        // The utility rung is gone: an unset `summary_model` must NOT let any
+        // slot or chain pick the summariser — the conversation model stands,
+        // exactly as before this feature existed.
+        let row = super::CodingCompaction {
+            token_limit: None,
+            stub_recent_budget: None,
+            provider: compaction_provider(recorded("primary"), recorded("session")),
+            summary_model: None,
+            summary_providers: Some(summary_provider_row("summary-wire")),
+        };
+        let (strategy, _) = row.strategy();
+        assert_eq!(
+            strategy
+                .summary_provider()
+                .expect("the side provider stands in")
+                .model_name(),
+            "session",
+            "omission keeps the pre-existing default exactly"
+        );
+    }
+
+    #[test]
+    fn with_nothing_configured_the_conversation_model_writes_the_summary() {
+        let row = super::CodingCompaction {
+            token_limit: None,
+            stub_recent_budget: None,
+            provider: compaction_provider(recorded("primary"), recorded("session")),
+            summary_model: None,
+            summary_providers: None,
+        };
+        let (strategy, _) = row.strategy();
+        assert_eq!(
+            strategy
+                .summary_provider()
+                .expect("the side provider stands in")
+                .model_name(),
+            "session",
+            "omission keeps the pre-existing default exactly"
+        );
     }
 
     use async_trait::async_trait;

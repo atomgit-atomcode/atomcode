@@ -1961,6 +1961,15 @@ pub struct HostState {
     pub(crate) reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// The provider a requested compaction's summary is written with.
     pub summary_provider: Option<SharedCompactionProviders>,
+    /// `[compaction].summary_model` — the model selection id the compaction
+    /// summary is written with, so the drain bill can land on a cheap account.
+    /// `None` keeps the side-provider default.
+    pub compaction_summary_model: Option<String>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — signing, product dirs, usage recording and telemetry handled
+    /// once, not re-resolved in the row. `None` when the host built no subagent
+    /// chain.
+    pub compaction_summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
     /// The native snapshot writer a committed compaction is stored through.
     pub compaction_checkpoint: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
     /// Where CodingPlan usage windows come from, when this host has an account.
@@ -2537,7 +2546,11 @@ fn compose_hosted(
         host.middleware.unwrap_or_default(),
     )));
     if let Some(slot) = host.summary_provider {
-        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin(slot)));
+        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin {
+            providers: slot,
+            summary_model: host.compaction_summary_model.clone(),
+            summary_providers: host.compaction_summary_providers.clone(),
+        }));
     }
     if let Some(front_end) = host.front_end {
         registry.register(Arc::new(crate::front_end::FrontEndFeedPlugin(front_end)));

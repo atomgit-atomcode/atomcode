@@ -658,12 +658,21 @@ pub struct CompactionConfig {
     /// so, or act on it, before that request goes out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries, so the drain
+    /// bill lands on a cheap account instead of the conversation's paid one.
+    /// Omission keeps the conversation model exactly as before this setting
+    /// existed. ADR 0015: a summary model
+    /// must not be *too* cheap — a bad title is only ugly, a bad summary makes
+    /// the main conversation carry wrong memory from then on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_model: Option<String>,
 }
 impl CompactionConfig {
     fn is_default(&self) -> bool {
         self.token_limit.is_none()
             && self.stub_recent_budget.is_none()
             && self.resume_policy.is_none()
+            && self.summary_model.is_none()
     }
 }
 

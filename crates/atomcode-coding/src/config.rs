@@ -219,6 +219,11 @@ pub struct CodingAgentConfig {
     /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
     /// `"auto"`. None keeps the default.
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries
+    /// (`[compaction].summary_model`), so the drain bill lands on a cheap
+    /// account instead of the conversation's paid one. None keeps the
+    /// conversation model exactly as before this setting existed.
+    pub compact_summary_model: Option<String>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -335,6 +340,9 @@ pub struct CodingRuntimeConfig {
     /// `[compaction].resume_policy`: what the first request of a resumed session
     /// does about its stored history. None keeps the default (`"prompt"`).
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries, from
+    /// `[compaction].summary_model`. None keeps the side-provider default.
+    pub compact_summary_model: Option<String>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -617,7 +625,11 @@ pub fn describe_config_file_for(
          history - \"off\", \"prompt\" (default, says once that the context came back heavy), \
          or \"auto\" (also folds old tool output first, model-free so no summary bill). \
          A resumed session's first request rides the whole stored history at the cold rate; \
-         this is the one moment to say so, or act on it, before that request goes out.\n\
+         this is the one moment to say so, or act on it, before that request goes out. \
+         `summary_model`: optional model-selection id whose account writes the compaction \
+         summaries, so the drain bill lands there instead of the conversation's paid model. \
+         Omit to keep the conversation model; a bad id or build failure falls back to it \
+         rather than losing the summary.\n\
          - `[webui]` `host` (default `127.0.0.1`) and `port` (omit to scan from 13457, `0` for an OS-assigned port, or a nonzero fixed port). Configure via `/config`; changes apply on the next WebUI start. Explicit WebUI command options override the file.\n\
          - `[modes.plan]` and `[modes.build]` optionally bind a `model` selection id and `reasoning_effort` (unset inherits the model profile; `default` uses the API default). Cross-mode transitions apply them for this session without writing `default_model`; `/model` temporarily overrides until the next mode transition. Configure via `/config` or WebUI mode settings.\n\
          - `[permissions]` `automation_approval`: `always` (default, consent for each schedule change) or `inherit` (preauthorize schedule changes only in current Auto mode; does not elevate scheduled task execution). Apply via capability reprepare. `default_mode`: startup mode (`build`, `plan`, `accept-edits`, `auto`); explicit -y overrides it; terminal mode switches are temporary, while the WebUI records its non-Auto selection here. `allow` / `deny`: rules such as `Bash(git *)`, `Read(<path>)` or \
@@ -777,6 +789,7 @@ impl CodingRuntimeConfig {
                 .stub_recent_budget
                 .map(|limit| limit.get()),
             compact_resume_policy: config.compaction.resume_policy.clone(),
+            compact_summary_model: config.compaction.summary_model.clone(),
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -884,6 +897,7 @@ impl CodingRuntimeConfig {
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
         config.compact_resume_policy = self.compact_resume_policy.clone();
+        config.compact_summary_model = self.compact_summary_model.clone();
         config.context_window = self.context_window;
         config.effective_window = self.effective_window;
         config.supports_vision = self.supports_vision;
@@ -1431,6 +1445,7 @@ impl CodingAgentConfig {
             compact_token_limit: None,
             compact_stub_recent_budget: None,
             compact_resume_policy: None,
+            compact_summary_model: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),

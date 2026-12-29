@@ -59,6 +59,15 @@ impl Context {
         }
     }
 
+    /// A host-level context over a fresh, empty root — the same shape
+    /// [`Context::new`] gives a mounted tree's host, for code that must hold a
+    /// context where no tree is being assembled (unit tests of rows, mostly).
+    /// Services resolve against the empty table, so a lookup here is a plain
+    /// "is anything mounted" answer.
+    pub fn root_context() -> Self {
+        Self::new(Root::new(PluginRegistry::new()))
+    }
+
     pub(crate) fn for_fiber(&self, fiber: FiberId) -> Self {
         Self {
             root: self.root.clone(),
