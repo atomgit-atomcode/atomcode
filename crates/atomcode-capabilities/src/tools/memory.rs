@@ -224,6 +224,7 @@ impl Tool for MemoryTool {
                 let patch = MemoryPatch { content: None, ..patch };
                 match self.store(scope, &ctx.working_dir).remember(content, &patch) {
                     Ok((entry, true)) => ok(format!("remembered ({scope}): {}\nID: {}", entry.content, entry.metadata.id)),
+                    Ok((entry, false)) if entry.expired_at(now) => ok(format!("memory entry already exists but is expired ({scope}), not injected: {}\nID: {}\nexpires_at: {}\nThe expiry was not renewed automatically; renew explicitly with action=update, id={}, ttl_days=<days>, or remove the expiry with action=update, id={}, clear_expiry=true.", entry.content, entry.metadata.id, entry.metadata.expires_at.as_deref().unwrap_or("unknown"), entry.metadata.id, entry.metadata.id)),
                     Ok((entry, false)) => ok(format!("already remembered ({scope}), skipped: {}\nID: {}", entry.content, entry.metadata.id)),
                     Err(e) => err(format!("memory: failed to write: {e}")),
                 }
@@ -732,5 +733,253 @@ mod tests {
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(tmp.project().load(), ["SHARED_KEY project"]);
         assert!(tmp.global().entries().unwrap().is_empty());
+    }
+
+    fn prompt(tmp: &Fixture) -> String {
+        crate::memory::context::MemoryContext::load(
+            &tmp.global(),
+            &tmp.project(),
+            &tmp.local(),
+            "project",
+            &tmp.path().join("missing-index"),
+        )
+        .prompt
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn expired_same_content_remember_reports_expiry_without_renewing() {
+        let tmp = Fixture::new();
+        let (original, _) = tmp
+            .project()
+            .remember(
+                "KEEP-404",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let before = tmp.project().full_text().unwrap();
+        assert!(!prompt(&tmp).contains("KEEP-404"));
+        let result = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"KEEP-404"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("expired"), "{}", result.content);
+        assert!(
+            result.content.contains("not injected"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains(&original.metadata.id),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("ttl_days"), "{}", result.content);
+        assert!(
+            result.content.contains("clear_expiry"),
+            "{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("already remembered"),
+            "{}",
+            result.content
+        );
+        assert_eq!(tmp.project().full_text().unwrap(), before);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert_eq!(stored.metadata.status, MemoryStatus::Active);
+        assert_eq!(stored.metadata.expires_at, original.metadata.expires_at);
+        assert!(!prompt(&tmp).contains("KEEP-404"));
+
+        let renew = serde_json::json!({
+            "action": "update",
+            "id": original.metadata.id,
+            "ttl_days": 30
+        });
+        let updated = tmp
+            .tool()
+            .execute(&renew.to_string(), &ctx(tmp.path()))
+            .await;
+        assert!(!updated.is_error, "{}", updated.content);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert_ne!(stored.metadata.expires_at, original.metadata.expires_at);
+        assert!(prompt(&tmp).contains("KEEP-404"));
+        let duplicate = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"KEEP-404"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(
+            duplicate.content.contains("already remembered"),
+            "{}",
+            duplicate.content
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn active_duplicate_deprecated_replacement_and_scope_isolation() {
+        let tmp = Fixture::new();
+        let (active, _) = tmp
+            .project()
+            .remember("LIVE-FACT", &MemoryPatch::default())
+            .unwrap();
+        let duplicate = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"LIVE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!duplicate.is_error, "{}", duplicate.content);
+        assert!(
+            duplicate.content.contains("already remembered"),
+            "{}",
+            duplicate.content
+        );
+        assert!(duplicate.content.contains(&active.metadata.id));
+
+        let (deprecated, _) = tmp
+            .project()
+            .remember(
+                "OLD-FACT",
+                &MemoryPatch {
+                    status: Some(MemoryStatus::Deprecated),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let added = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"OLD-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!added.is_error, "{}", added.content);
+        assert!(
+            added.content.contains("remembered (project)"),
+            "{}",
+            added.content
+        );
+        let entries = tmp.project().entries().unwrap();
+        let old = entries
+            .iter()
+            .find(|entry| entry.metadata.id == deprecated.metadata.id)
+            .unwrap();
+        assert_eq!(old.metadata.status, MemoryStatus::Deprecated);
+        let live: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.content == "OLD-FACT" && entry.metadata.status == MemoryStatus::Active
+            })
+            .collect();
+        assert_eq!(live.len(), 1);
+
+        let (expired_global, _) = tmp
+            .global()
+            .remember(
+                "SCOPE-FACT",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let global_expired = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"global","content":"SCOPE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(
+            global_expired.content.contains("expired"),
+            "{}",
+            global_expired.content
+        );
+        let project_added = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"SCOPE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!project_added.is_error, "{}", project_added.content);
+        assert!(
+            project_added.content.contains("remembered (project)"),
+            "{}",
+            project_added.content
+        );
+        let global_entries = tmp.global().entries().unwrap();
+        assert_eq!(global_entries.len(), 1);
+        assert_eq!(global_entries[0].metadata.id, expired_global.metadata.id);
+        assert_eq!(
+            global_entries[0].metadata.expires_at,
+            expired_global.metadata.expires_at
+        );
+        assert!(tmp
+            .project()
+            .entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.content == "SCOPE-FACT"
+                && entry.metadata.status == MemoryStatus::Active));
+        assert!(prompt(&tmp).contains("SCOPE-FACT"));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn expired_hit_keeps_metadata_conflicts_and_explicit_clear_expiry_injects() {
+        let tmp = Fixture::new();
+        let (original, _) = tmp
+            .project()
+            .remember(
+                "CONFLICT-FACT",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let before = tmp.project().full_text().unwrap();
+        let conflict = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"CONFLICT-FACT","ttl_days":7}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(conflict.is_error, "{}", conflict.content);
+        assert!(
+            conflict.content.contains("use update"),
+            "{}",
+            conflict.content
+        );
+        assert_eq!(tmp.project().full_text().unwrap(), before);
+        assert!(!prompt(&tmp).contains("CONFLICT-FACT"));
+
+        let clear = serde_json::json!({
+            "action": "update",
+            "id": original.metadata.id,
+            "clear_expiry": true
+        });
+        let cleared = tmp
+            .tool()
+            .execute(&clear.to_string(), &ctx(tmp.path()))
+            .await;
+        assert!(!cleared.is_error, "{}", cleared.content);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert!(stored.metadata.expires_at.is_none());
+        assert!(prompt(&tmp).contains("CONFLICT-FACT"));
     }
 }

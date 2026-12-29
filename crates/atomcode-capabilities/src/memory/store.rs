@@ -162,6 +162,9 @@ impl MemoryStore {
         self.transaction(|document| document.push(entry))
     }
 
+    /// Exact-content dedup returns an existing active entry unchanged, including
+    /// an already-expired one: callers decide how to report it and expiry is only
+    /// renewed by an explicit update.
     pub fn remember(&self, text: &str, patch: &MemoryPatch) -> io::Result<(MemoryEntry, bool)> {
         let entry = MemoryEntry::new(text, patch)?;
         self.transaction(|document| {
