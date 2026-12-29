@@ -1198,10 +1198,10 @@ mod tests {
 
         assert_eq!(count_in(&dir.join("nothing-here"), is_skill), 0);
 
-        assert_eq!(tally(2, 1, true), ",带来 2 个技能、1 条命令、钩子");
+        assert_eq!(tally(2, 1, true), "，带来 2 个技能、1 条命令、钩子");
         assert_eq!(
             tally(0, 0, true),
-            ",带来 钩子",
+            "，带来 钩子",
             "hooks alone are worth saying"
         );
         assert_eq!(

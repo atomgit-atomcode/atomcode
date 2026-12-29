@@ -2286,7 +2286,7 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
                 continue;
             };
             let said: String = first.trim().chars().take(WIDE).collect();
-            lines.push(format!("{} {said}", atomcode_i18n::product::t(who)));
+            lines.push(format!("{}{said}", atomcode_i18n::product::t(who)));
         }
     }
     Ok(lines)

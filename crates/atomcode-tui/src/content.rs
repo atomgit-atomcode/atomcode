@@ -1013,7 +1013,7 @@ impl Content for RecapBlock {
     /// The mark and the word, then the recap, all in the receded ink a turn's
     /// figures take — something to read on the way back in, not news.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        let label = format!("{} ", t(Msg::RecapLabel));
+        let label = t(Msg::RecapLabel);
         wrapped(&self.0, ctx.width, muted(), &label)
     }
 }
@@ -5331,7 +5331,7 @@ mod tests {
     fn an_address_a_command_says_is_a_link_on_every_row_it_wraps_onto() {
         let url = "https://mcp.linear.app/authorize?response_type=code&client_id=2aRtnaX2z9oqKLsZ&state=fdd43d4a-a686-4a8e-a010-2daa9a3cce54";
         let said = CommandSaid {
-            text: format!("浏览器没有打开的话,复制这个链接去打开:{url}"),
+            text: format!("浏览器没有打开的话，复制这个链接去打开：{url}"),
             refused: false,
         };
         let lines = said.lines(&wctx(40, false));
@@ -5418,7 +5418,7 @@ mod tests {
     #[test]
     fn a_welcome_note_sits_under_the_working_directory_and_the_model() {
         let mut block = welcome();
-        block.note = Some("按键提示:全部按键见 /keys".into());
+        block.note = Some("按键提示：全部按键见 /keys".into());
         let lines = block.lines(&crate::block::RenderCtx::bare(100));
         let rows: Vec<String> = lines.iter().map(|l| l.plain()).collect();
         let at = |needle: &str| {
@@ -6141,7 +6141,7 @@ mod tests {
     #[test]
     fn a_welcome_note_of_two_lines_is_two_lines_under_the_block() {
         let mut block = welcome();
-        block.note = Some("按键提示:全部按键见 /keys\n已更新到 v5.2.2:全新架构".into());
+        block.note = Some("按键提示：全部按键见 /keys\n已更新到 v5.2.2：全新架构".into());
         let rows: Vec<String> = block
             .lines(&crate::block::RenderCtx::bare(100))
             .iter()
@@ -8061,7 +8061,7 @@ mod tests {
         let b = InjectedBlock {
             kind: "injected:background",
             origin: "来自后台".into(),
-            text: "后台「审查」的结果回来了:\n\n**没有发现问题**".into(),
+            text: "后台「审查」的结果回来了：\n\n**没有发现问题**".into(),
             result: true,
         };
         let ctx = crate::block::RenderCtx::bare(60);
@@ -8074,7 +8074,10 @@ mod tests {
             !folded.contains("没有发现问题"),
             "the report waits: {folded:?}"
         );
-        assert!(!folded.contains("回来了:"), "no dangling colon: {folded:?}");
+        assert!(
+            !folded.contains("回来了："),
+            "no dangling colon: {folded:?}"
+        );
 
         let open: Vec<String> = b.lines(&ctx).iter().map(|l| l.plain()).collect();
         assert_eq!(open[0], "● 后台「审查」的结果回来了");
@@ -8390,11 +8393,11 @@ mod recap_block_tests {
         let lines = block.lines(&RenderCtx::bare(40));
         assert!(lines.len() > 1, "wraps: {lines:?}");
         assert!(
-            lines[0].plain().starts_with("※ 回顾: 正在修"),
+            lines[0].plain().starts_with("※ 回顾：正在修"),
             "{:?}",
             lines[0].plain()
         );
-        let indent = crate::width::str_width("※ 回顾: ");
+        let indent = crate::width::str_width("※ 回顾：");
         assert!(
             lines[1].plain().starts_with(&" ".repeat(indent)),
             "{:?}",

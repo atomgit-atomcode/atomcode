@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(caret(&moment, rect), (6, 1));
     }
 
-    /// A search counts over what it matched: "搜索 'cargo' 2/3" is the second of
+    /// A search counts over what it matched: "搜索「cargo」2/3" is the second of
     /// three matches. It used to be counted over the whole history — "1/99"
     /// whatever was typed — which said nothing about how many lines had the
     /// word in them. Just opened, nothing is typed and nothing counted.
@@ -1122,12 +1122,12 @@ mod tests {
                 crate::surface::KeyPress::plain(crate::surface::Key::Char(c)),
             );
         }
-        assert_eq!(history_caption(&m).as_deref(), Some("搜索 'cargo' 1/4"));
+        assert_eq!(history_caption(&m).as_deref(), Some("搜索「cargo」1/4"));
         crate::search::key(
             &mut m,
             crate::surface::KeyPress::plain(crate::surface::Key::Up),
         );
-        assert_eq!(history_caption(&m).as_deref(), Some("搜索 'cargo' 2/4"));
+        assert_eq!(history_caption(&m).as_deref(), Some("搜索「cargo」2/4"));
     }
 
     /// The upper rule carries the history position on the left and the session's

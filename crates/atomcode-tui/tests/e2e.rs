@@ -2461,7 +2461,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.quiet().await;
     let screen = s.screen();
     assert!(
-        screen.contains("搜索 'parser' 1/2"),
+        screen.contains("搜索「parser」1/2"),
         "counted over the matches, not the history:\n{screen}"
     );
     let list = part_text(&s, "history-search");
@@ -2478,7 +2478,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.term.press(KeyPress::ctrl('r'));
     s.quiet().await;
     assert!(
-        s.screen().contains("搜索 'parser' 2/2"),
+        s.screen().contains("搜索「parser」2/2"),
         "a second Ctrl+R steps further back:\n{}",
         s.screen()
     );
@@ -2489,7 +2489,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.quiet().await;
     let screen = s.screen();
     assert!(
-        !screen.contains("搜索 '"),
+        !screen.contains("搜索「"),
         "accepting closes the search:\n{screen}"
     );
     assert!(
@@ -10134,7 +10134,7 @@ async fn tools_off_typed_out_says_what_moved() {
     s.quiet().await;
 
     s.term.type_line("/toolbox off write_file");
-    until(&s, "关掉了:write_file").await;
+    until(&s, "关掉了：write_file").await;
     assert_eq!(
         port.did.lock().expect("recording poisoned").as_slice(),
         ["off write_file"],
@@ -10597,7 +10597,7 @@ async fn a_turn_with_no_file_refuses_the_code_scope_in_the_panel() {
 
     assert!(
         port.did.lock().expect("recording poisoned").is_empty(),
-        "没派出去:那一档按下去本来就什么都不会发生"
+        "没派出去：那一档按下去本来就什么都不会发生"
     );
     task.abort();
 }
@@ -12439,7 +12439,7 @@ async fn a_long_answer_ends_with_a_recap_and_a_short_one_does_not() {
     }
     let screen = s.term.text();
     assert!(
-        screen.contains("※ 回顾:") && screen.contains("RECAP-在修端口绑定"),
+        screen.contains("※ 回顾：") && screen.contains("RECAP-在修端口绑定"),
         "the long turn got its recap:\n{screen}"
     );
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);

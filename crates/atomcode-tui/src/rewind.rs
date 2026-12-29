@@ -656,7 +656,7 @@ mod tests {
             view.points().iter().map(|p| p.turn).collect::<Vec<_>>(),
             vec![1, 2]
         );
-        assert_eq!(view.rows(), 3, "两个回合,加上末尾那行「当前」");
+        assert_eq!(view.rows(), 3, "两个回合，加上末尾那行「当前」");
     }
 
     /// 刚拉起来时是「正在读」:此刻列表还空着,而一块画着「没有能回到的回合」的面板

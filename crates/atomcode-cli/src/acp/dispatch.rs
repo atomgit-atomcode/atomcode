@@ -1189,7 +1189,7 @@ mod tests {
     fn a_normal_stop_stays_a_normal_terminal() {
         let stop = prompt_terminal(
             StopReason::Stopped,
-            Some("这一回合没能存下来:磁盘满了".into()),
+            Some("这一回合没能存下来：磁盘满了".into()),
         )
         .expect("a turn that stopped normally is not a protocol failure");
         assert_eq!(

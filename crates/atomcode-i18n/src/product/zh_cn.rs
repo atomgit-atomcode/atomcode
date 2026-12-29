@@ -397,16 +397,16 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderNoProviders =>
             "尚未配置任何 Provider。".into(),
         Msg::ProviderDeleteConfirm { name } =>
-            format!("删除 \"{name}\"？[y/N]").into(),
+            format!("删除「{name}」？[y/N]").into(),
         Msg::ProviderDeleted { name } =>
-            format!("已删除 \"{name}\"。").into(),
+            format!("已删除「{name}」。").into(),
         Msg::ProviderDeleteKept => "（已保留）".into(),
         Msg::ProviderDefaultSet { name } =>
             format!("默认已设为 {name}。").into(),
         Msg::ProviderAdded { name } =>
-            format!("已添加账号 \"{name}\"。已进入其模型列表，按 Ctrl+A 添加模型。").into(),
+            format!("已添加账号「{name}」。已进入其模型列表，按 Ctrl+A 添加模型。").into(),
         Msg::ProviderUpdated { name } =>
-            format!("已更新 \"{name}\"。").into(),
+            format!("已更新「{name}」。").into(),
         Msg::ProviderStepName => "Provider 名称？".into(),
         Msg::ProviderStepType => "类型？（openai / claude / ollama）".into(),
         Msg::ProviderStepTypeWithHint { current } =>
@@ -460,16 +460,16 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelModelCount { count } => format!("{count} 个模型").into(),
         Msg::ProviderPanelAddModelRow => "＋ 添加模型".into(),
         Msg::ProviderPanelAccountsHint =>
-            "筛选 · ↑↓选择 · Enter模型 · Ctrl+A添加 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab切换 · Esc关闭".into(),
+            "筛选 · ↑↓ 选择 · Enter 模型 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab 切换 · Esc 关闭".into(),
         Msg::ProviderPanelManagedAccountHint =>
-            "官方 CodingPlan 账号 · 仅支持查看 · Enter模型 · Tab切换 · Esc关闭".into(),
+            "官方 CodingPlan 账号 · 仅支持查看 · Enter 模型 · Tab 切换 · Esc 关闭".into(),
         Msg::ProviderPanelModelsHint =>
-            "筛选 · ↑↓选择 · Enter默认/添加 · Ctrl+A添加 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab切换 · Esc关闭".into(),
+            "筛选 · ↑↓ 选择 · Enter 默认/添加 · Ctrl+A 添加 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab 切换 · Esc 关闭".into(),
         Msg::ProviderPanelManagedModelsHint =>
-            "CodingPlan 模型由 /login 管理 · ↑↓选择 · Enter设为默认 · Tab全部 · Esc关闭".into(),
+            "CodingPlan 模型由 /login 管理 · ↑↓ 选择 · Enter 设为默认 · Tab 全部 · Esc 关闭".into(),
         Msg::ProviderPanelFilteredModelsHint { account } =>
-            format!("〔{account}〕· ↑↓选择 · Enter默认/添加 · Ctrl+A加模型 · Ctrl+E编辑 · Ctrl+Dx2 删除 · Tab全部 · Esc关闭").into(),
-        Msg::ProviderPanelModelSaved { model } => format!("已保存模型“{model}”。").into(),
+            format!("〔{account}〕· ↑↓ 选择 · Enter 默认/添加 · Ctrl+A 加模型 · Ctrl+E 编辑 · Ctrl+Dx2 删除 · Tab 全部 · Esc 关闭").into(),
+        Msg::ProviderPanelModelSaved { model } => format!("已保存模型「{model}」。").into(),
         Msg::ProviderPanelAddTitle => "【添加 Provider 账号】".into(),
         Msg::ProviderPanelEditAccountTitle { account } =>
             format!("【编辑账号 {account}】").into(),
@@ -566,19 +566,19 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PolicyRecoveryInstructionsDesc => "仅展示本地固定指引和占位符".into(),
         Msg::PolicyRecoveryEnd => "结束任务".into(),
         Msg::PolicyRecoveryEndDesc => "关闭本次介入，不调用模型".into(),
-        Msg::PolicyRecoverySafeInstructions => "安全手动路径：\n  1. 打开一个由你控制的独立终端。\n  2. 使用服务官方登录流程或凭据感知的专用工具。\n  3. 在该终端完成认证操作；不要把密钥粘贴到 {brand}。\n  4. 返回这里并选择“我已在外部完成”。\n{brand} 不会重构或展示刚才被拒绝的命令。".into(),
+        Msg::PolicyRecoverySafeInstructions => "安全手动路径：\n  1. 打开一个由你控制的独立终端。\n  2. 使用服务官方登录流程或凭据感知的专用工具。\n  3. 在该终端完成认证操作；不要把密钥粘贴到 {brand}。\n  4. 返回这里并选择「我已在外部完成」。\n{brand} 不会重构或展示刚才被拒绝的命令。".into(),
         Msg::PolicyRecoveryCompletedLocally => "已确认认证步骤在外部完成。为避免重新生成敏感命令，本次恢复未调用模型；你可以继续提交不涉及凭据的任务。".into(),
         Msg::PolicyRecoverySkippedLocally => "已跳过需要访问凭据的步骤。为避免重新生成敏感命令，本次恢复未调用模型；你可以继续提交其他安全任务。".into(),
         Msg::PolicyRecoverySubmitError => "无法提交安全恢复选择，请重试。".into(),
 
-        Msg::CmdSwitchedAutoMode => "  已切换到自动模式(所有工具自动批准)。\n".into(),
-        Msg::CmdSwitchedAcceptEditsMode => "  已切换到自动接受编辑模式(文件编辑免审批;bash 仍会询问)。\n".into(),
+        Msg::CmdSwitchedAutoMode => "  已切换到自动模式（所有工具自动批准）。\n".into(),
+        Msg::CmdSwitchedAcceptEditsMode => "  已切换到自动接受编辑模式（文件编辑免审批；bash 仍会询问）。\n".into(),
 
         Msg::SessionTimeJustNow => "刚刚".into(),
-        Msg::SessionTimeMinAgo { n } => format!("{n}分钟前").into(),
-        Msg::SessionTimeHourAgo { n } => format!("{n}小时前").into(),
-        Msg::SessionTimeDayAgo { n } => format!("{n}天前").into(),
-        Msg::SessionTimeMonthAgo { n } => format!("{n}个月前").into(),
+        Msg::SessionTimeMinAgo { n } => format!("{n} 分钟前").into(),
+        Msg::SessionTimeHourAgo { n } => format!("{n} 小时前").into(),
+        Msg::SessionTimeDayAgo { n } => format!("{n} 天前").into(),
+        Msg::SessionTimeMonthAgo { n } => format!("{n} 个月前").into(),
         Msg::SessionMsgCount { count } =>
             format!("{count} 条消息").into(),
         Msg::SessionNameEmpty =>
@@ -590,7 +590,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SessionListFailed { error } =>
             format!("列出会话失败：{error}").into(),
         Msg::SessionRenamed { old, new } =>
-            format!("  已重命名：'{old}' -> '{new}'").into(),
+            format!("  已重命名：「{old}」 -> 「{new}」").into(),
         Msg::SessionSaveFailed { error } =>
             format!("保存会话失败：{error}。未持久化新名称。").into(),
         Msg::SessionNoneSelected =>
@@ -629,7 +629,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SessionPickerEmptyFilter =>
             "（无匹配会话）".into(),
         Msg::SessionPickerEmptyFilterQuery { query } =>
-            format!("（无匹配 \"{query}\" — Backspace 清除）").into(),
+            format!("（无匹配「{query}」 — Backspace 清除）").into(),
         Msg::SessionDeleted { name } =>
             format!("「{name}」已删除").into(),
         Msg::SessionDeleteConfirm { name } =>
@@ -667,7 +667,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HarnessJournalInvalidHeader { error } =>
             format!("会话日志头部无效：{error}").into(),
         Msg::SessionRenameEditing { buffer } =>
-            format!("> {buffer}_  [Enter: 确认, Esc: 取消]").into(),
+            format!("> {buffer}_  [Enter：确认，Esc：取消]").into(),
 
         // ── 目录选择器 ──
         Msg::DirPickerTitle { n, total } =>
@@ -713,8 +713,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "使用 /webui 在浏览器中同步会话".into(),
 
         // ── 欢迎屏幕提示 ──
-        Msg::TuiKeysHintNoMouse => "按键提示:思考过程 ctrl-o · 工具输出 ctrl-t · 滚轮或 Fn+↑/↓ 翻页 · ↑↓ 历史 · /raw 跨屏选 · 全部按键见 /keys".into(),
-        Msg::TuiKeysHint => "按键提示:思考过程 ctrl-o · 工具输出 ctrl-t · ctrl-g 交还/收回鼠标 · 全部按键见 /keys".into(),
+        Msg::TuiKeysHintNoMouse => "按键提示：思考过程 ctrl-o · 工具输出 ctrl-t · 滚轮或 Fn+↑/↓ 翻页 · ↑↓ 历史 · /raw 跨屏选 · 全部按键见 /keys".into(),
+        Msg::TuiKeysHint => "按键提示：思考过程 ctrl-o · 工具输出 ctrl-t · ctrl-g 交还/收回鼠标 · 全部按键见 /keys".into(),
         Msg::WelcomeTipsHeading => "上手提示".into(),
         Msg::WelcomeTipLogin => "领取免费额度".into(),
         Msg::WelcomeTipProvider => "添加自定义模型".into(),
@@ -833,7 +833,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::UpgradeSuccess { from, to } =>
             format!("  ✓ 已升级 {} → {}\n", from, to).into(),
         Msg::UpgradeManifestFetched { version } =>
-            format!("  最新版本: {}\n", version).into(),
+            format!("  最新版本：{}\n", version).into(),
         Msg::UpgradeDownloading { pct, bytes, total } =>
             format!("  下载中 {}% ({} / {} bytes)\n", pct, bytes, total).into(),
         Msg::UpgradeVerifying =>
@@ -848,11 +848,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
                 current, latest
             ).into(),
         Msg::UpgradeFailed { error } =>
-            format!("升级失败: {}", error).into(),
+            format!("升级失败：{}", error).into(),
         Msg::UpgradeManifestConnectionFailed =>
             "暂时无法连接更新服务器，升级尚未开始。请检查网络或代理设置后重试。".into(),
         Msg::UpgradeRolledBack { exe, backup } =>
-            format!("\n✓ 已回滚。当前二进制: {}；另一版本保存在 {}\n  正在重启回滚版本...\n", exe, backup).into(),
+            format!("\n✓ 已回滚。当前二进制：{}；另一版本保存在 {}\n  正在重启回滚版本...\n", exe, backup).into(),
         Msg::RollbackUpdatesPaused =>
             "自动更新已关闭，下次启动不会再升级回去。想回到新版本时运行 `atomcode upgrade`（或界面里的 /upgrade），自动更新会随之重新打开。".into(),
         Msg::RollbackUpdatesNotPaused { error } =>
@@ -967,7 +967,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::McpServersHeader =>
             "  MCP 服务器：\n".into(),
         Msg::McpUnknownServer { name, available } =>
-            format!("  未找到名为 '{name}' 的 MCP 服务器 —— 可用：{available}\n").into(),
+            format!("  未找到名为「{name}」的 MCP 服务器 —— 可用：{available}\n").into(),
         Msg::McpHelp =>
             "  /mcp 用法：\n    \
              /mcp                    列出已配置的 MCP 服务器及状态\n    \
@@ -992,15 +992,15 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::McpOAuthLoadConfigFailed { error } =>
             format!("  MCP OAuth 登录失败：无法加载配置：{error}\n").into(),
         Msg::McpOAuthStarting { server } =>
-            format!("  正在浏览器中启动 '{server}' 的 MCP OAuth 流程...\n").into(),
+            format!("  正在浏览器中启动「{server}」的 MCP OAuth 流程...\n").into(),
         Msg::McpOAuthSaved { provider, server } =>
-            format!("  已保存 MCP 服务器 '{server}' 的 {provider} OAuth Token。正在重载 MCP 能力。\n").into(),
+            format!("  已保存 MCP 服务器「{server}」的 {provider} OAuth Token。正在重载 MCP 能力。\n").into(),
         Msg::McpOAuthFailed { error } =>
             format!("  MCP OAuth 失败：{error}\n").into(),
         Msg::McpOAuthTokenRemoved { server } =>
-            format!("  已移除 MCP 服务器 '{server}' 保存的 OAuth Token。\n").into(),
+            format!("  已移除 MCP 服务器「{server}」保存的 OAuth Token。\n").into(),
         Msg::McpOAuthNoToken { server } =>
-            format!("  未找到 MCP 服务器 '{server}' 保存的 OAuth Token。\n").into(),
+            format!("  未找到 MCP 服务器「{server}」保存的 OAuth Token。\n").into(),
         Msg::McpOAuthLogoutFailed { error } =>
             format!("  MCP OAuth 登出失败：{error}\n").into(),
         Msg::McpProjectTrusted =>
@@ -1010,9 +1010,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::McpProjectNotTrusted =>
             "  本项目未被信任。\n".into(),
         Msg::LspServerStarted { name, ext } =>
-            format!("✓ LSP 服务 '{name}' 已为 .{ext} 启动").into(),
+            format!("✓ LSP 服务「{name}」已为 .{ext} 启动").into(),
         Msg::LspServerFailed { name, ext, error } =>
-            format!("× LSP 服务 '{name}'（.{ext}）失败：{error}").into(),
+            format!("× LSP 服务「{name}」（.{ext}）失败：{error}").into(),
 
         // ── /worktree ──
         Msg::WorktreeUsage =>
@@ -1041,11 +1041,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorktreeCleanupUsage =>
             "  用法：/worktree cleanup <分支> [--force]\n".into(),
         Msg::WorktreeCleaned { branch } =>
-            format!("  ✓ 工作树 '{}' 已清理\n", branch).into(),
+            format!("  ✓ 工作树「{}」已清理\n", branch).into(),
         Msg::WorktreeCleanedSwitched { path } =>
             format!("  工作目录已切回：{}\n", path).into(),
         Msg::WorktreeCleanupUncommitted { branch } =>
-            format!("  ⚠ 工作树 '{}' 有未提交的变更。\n  使用 /worktree cleanup {} --force 强制清理\n", branch, branch).into(),
+            format!("  ⚠ 工作树「{}」有未提交的变更。\n  使用 /worktree cleanup {} --force 强制清理\n", branch, branch).into(),
         Msg::WorktreeCleanupFailed { error } =>
             format!("工作树清理失败：{}", error).into(),
 
@@ -1061,13 +1061,13 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── /setup ──
         Msg::SetupHeader { installed, skipped, failed, duration_ms } =>
-            format!("\n✅ Setup 完成 — {} 装好, {} 跳过, {} 失败  · 耗时 {}ms\n\n", installed, skipped, failed, duration_ms).into(),
+            format!("\n✅ Setup 完成 — {} 装好，{} 跳过，{} 失败  · 耗时 {}ms\n\n", installed, skipped, failed, duration_ms).into(),
         Msg::SetupInstalledLabel =>
-            "已安装:\n".into(),
+            "已安装：\n".into(),
         Msg::SetupSkippedLabel =>
-            "\n跳过:\n".into(),
+            "\n跳过：\n".into(),
         Msg::SetupFailedLabel =>
-            "\n失败:\n".into(),
+            "\n失败：\n".into(),
         Msg::SetupInstalledRow { kind, slug, path } =>
             format!("  ✓ {}:{} → {}\n", kind, slug, path).into(),
         Msg::SetupSkippedRow { kind, slug, reason } =>
@@ -1140,7 +1140,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginInstallingByName { plugin } =>
             format!("正在安装 `{plugin}`…").into(),
         Msg::PluginAlreadyInstalled { id } =>
-            format!("  插件 `{id}` 已安装。\n  PS: 如需重新安装，请先执行 `/plugin uninstall {id}`，然后再执行 `/plugin install {id}`\n").into(),
+            format!("  插件 `{id}` 已安装。\n  PS：如需重新安装，请先执行 `/plugin uninstall {id}`，然后再执行 `/plugin install {id}`\n").into(),
         Msg::PluginMgrBrowse => "浏览并安装".into(),
         Msg::PluginMgrAdd => "添加市场…".into(),
         Msg::PluginMgrRemove => "移除市场…".into(),
@@ -1166,7 +1166,7 @@ Msg::PluginMgrInstallingLabel => "安装中…".into(),
         Msg::PluginMgrUpdating { plugin } => format!("正在更新 {plugin}…").into(),
  Msg::PluginMgrEscToCancel => "Esc 取消".into(),
         Msg::PluginMgrRemoveMarketplaceTitle => "  ◆ 移除市场".into(),
-        Msg::PluginMgrRemoveMarketplacePrompt { name } => format!("  \x1b[33m您确定要移除插件市场 '{name}' 吗？\x1b[39m").into(),
+        Msg::PluginMgrRemoveMarketplacePrompt { name } => format!("  \x1b[33m您确定要移除插件市场「{name}」吗？\x1b[39m").into(),
         Msg::PluginMgrRemoveMarketplaceYes => "是，移除".into(),
         Msg::PluginMgrRemoveMarketplaceNo => "否，保留".into(),
         Msg::PluginMgrRemoveMarketplaceHint => "↑/↓ 选择 · Enter 确认 · Esc 取消".into(),
@@ -1296,7 +1296,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::DesktopLaunchFailed { path, err } =>
             format!("找到了应用但启动失败：{}\n  {}\n", err, path).into(),
         Msg::TodoNoList => "当前无任务清单（模型尚未创建 todo）。".into(),
-        Msg::TodoListHeader => "当前任务清单:".into(),
+        Msg::TodoListHeader => "当前任务清单：".into(),
         Msg::TodoAddUsage => "用法：/todo add <任务描述>".into(),
         Msg::GuideMenuHeader => "📖 {brand} 使用指南 — 输入 /guide <问题> 提问".into(),
         Msg::GuideMenuTopics => "常用话题：".into(),
@@ -1317,11 +1317,11 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdGuideInstalling => "正在安装 ask skill，请稍候...".into(),
         Msg::CmdGuideAutoInstall => "ask skill 未安装，正在自动安装 atomcode@atomcode-skills...".into(),
         Msg::CmdGuideAutoInvoke { topic } =>
-            format!("ask skill 安装完成，正在回答: {}", topic).into(),
+            format!("ask skill 安装完成，正在回答：{}", topic).into(),
         Msg::CmdGuideSkillNotFound =>
             "安装完成但未找到 ask skill，请运行 /plugin reload 后重试".into(),
         Msg::CmdGuideInstallFailed { error } =>
-            format!("安装 ask skill 失败: {}. 请手动运行 /plugin install atomcode@atomcode-skills", error).into(),
+            format!("安装 ask skill 失败：{}。请手动运行 /plugin install atomcode@atomcode-skills", error).into(),
         Msg::CmdPasteNoImage => "剪贴板中没有图片。".into(),
         Msg::CmdPasteNoImageOhos => {
             "鸿蒙上读不到系统剪贴板（文字和图片都读不到）。粘贴文字：在输入框里右键或长按，选「粘贴」；添加图片：存成文件后粘贴/输入它的绝对路径（如 /storage/.../pic.png）。".into()
@@ -1468,14 +1468,14 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
              \u{20}\u{20}\u{20}\u{20}ATOMCODE_GOAL_MAX_DURATION_SECS。达到上限后目标暂停——发一条消息即可继续。\n  \
              \u{20}\u{20}- 随时可用 Esc / Ctrl+C 停止目标。\n".into(),
         Msg::GoalStatus { condition, round, mins, secs } =>
-            format!("  ◎ 目标：{}\n  轮次：{}\n  已用时：{}分 {}秒\n", condition, round, mins, secs).into(),
+            format!("  ◎ 目标：{}\n  轮次：{}\n  已用时：{} 分 {} 秒\n", condition, round, mins, secs).into(),
         Msg::GoalNoActive =>
             "  当前没有进行中的目标。\n  用法：/goal <条件>   |   /goal help\n".into(),
         Msg::GoalCleared => "  已清除目标。\n".into(),
 
         // ── /loop ──
         Msg::LoopStatus { label, round, mins, secs } =>
-            format!("  ↻ loop：{} · 第 {} 轮 · {}分 {}秒\n", label, round, mins, secs).into(),
+            format!("  ↻ loop：{} · 第 {} 轮 · {} 分 {} 秒\n", label, round, mins, secs).into(),
         Msg::LoopNoActive =>
             "  当前没有进行中的 /loop。\n  用法：/loop <间隔> <命令>  或  /loop <任务>\n".into(),
         Msg::LoopCleared => "  已停止 /loop。\n".into(),
@@ -1491,7 +1491,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 
         // ── 能力行自己挂的命令，菜单怎么画 ──
         Msg::CmdCatalogWorktree =>
-            "开一个自己的分支与 checkout 并进去干活;`list` 看有哪些,`done` 仅回主检出（不提交或合并）,`cleanup` 清理前请确认成果已合并".into(),
+            "开一个自己的分支与 checkout 并进去干活；`list` 看有哪些，`done` 仅回主检出（不提交或合并），`cleanup` 清理前请确认成果已合并".into(),
         Msg::WorktreeReturned { path } => format!("已切回主检出：{path}。本操作仅切换目录，不提交或合并；原 worktree 的改动和提交仍保留在原处。请确认成果已提交并合并后再清理 worktree。").into(),
         Msg::WorktreeDirty { name } => format!("`{name}` 里仍有未提交改动，清理已拒绝。请先处理并确认成果已合并；`/worktree cleanup {name} --force` 会丢弃未提交内容。").into(),
         Msg::WorktreeHoldsOthers { name, others } => format!("`{name}` 里面还有别的 worktree，清理会把它们一起删掉，已拒绝。请先处理：{others}").into(),
@@ -1500,25 +1500,25 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdCatalogWorktreeUsage =>
             "[create] <名字> [基准] | list | done | cleanup <名字> [--force]".into(),
         Msg::CmdCatalogInit =>
-            "让模型读一遍这个仓库,把 AGENTS.md 写出来或改好".into(),
+            "让模型读一遍这个仓库，把 AGENTS.md 写出来或改好".into(),
         Msg::CmdCatalogWorklog =>
-            "跨所有项目翻一天的会话记录,做成一份工作日报".into(),
+            "跨所有项目翻一天的会话记录，做成一份工作日报".into(),
         Msg::CmdCatalogWorklogUsage => "[今天|昨天|8/27]".into(),
         Msg::CmdCatalogGoal =>
-            "自己干到条件成立为止;`stop` 收工,`pause` 先搁着。".into(),
+            "自己干到条件成立为止；`stop` 收工，`pause` 先搁着。".into(),
         Msg::CmdCatalogGoalUsage => "<要达成的条件> | stop | pause | recheck | report | questions | answer <id> <text>".into(),
         Msg::CmdCatalogLoop =>
-            "一遍遍地做同一件事,直到 `stop`。".into(),
+            "一遍遍地做同一件事，直到 `stop`。".into(),
         Msg::CmdCatalogLoopUsage => "<每轮要做的事> | stop".into(),
         Msg::CmdCatalogQueue =>
-            "排在下一轮前面的话 —— 现在不打断,下一轮模型先看到它。".into(),
+            "排在下一轮前面的话 —— 现在不打断，下一轮模型先看到它。".into(),
         Msg::CmdCatalogQueueUsage => "<要先说的话>".into(),
         Msg::CmdCatalogPolicy =>
-            "卡在策略边界上时,说怎么往下走;不带参数就是问有哪些走法。".into(),
+            "卡在策略边界上时，说怎么往下走；不带参数就是问有哪些走法。".into(),
         Msg::CmdCatalogReview =>
-            "让评审员看一遍现在的改动;只读,不改".into(),
+            "让评审员看一遍现在的改动；只读，不改".into(),
         Msg::CmdCatalogSkills =>
-            "装了哪些 skill;给名字就把它们一起用上".into(),
+            "装了哪些 skill；给名字就把它们一起用上".into(),
         Msg::CmdSkillSpellingSuggestion { candidates } => format!("你是否想使用 {candidates}？未自动纠正或加载。").into(),
         Msg::CmdSkillTaskSpelling { word, candidates } => format!("`{word}` 未识别为技能，仍作为任务正文；你是否想使用 {candidates}？未自动纠正或额外加载技能。").into(),
         Msg::CmdCatalogSkillsEmpty => "一个 skill 都没装".into(),
@@ -1536,7 +1536,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdCatalogMemory => "查看、筛选和管理记忆条目".into(),
         Msg::CmdCatalogMemoryUsage => "[--topic <主题>] [--status <状态>] [--expired|--expiring-within N] | update|pin|unpin|deprecate <ID>".into(),
         Msg::CmdCatalogRemember =>
-            "记住一句话,以后每个会话都带着".into(),
+            "记住一句话，以后每个会话都带着".into(),
         Msg::CmdCatalogRememberUsage => "[--topic <主题>] [--source <来源>] [--pin] [--ttl-days N] <要记住的话>".into(),
         Msg::CmdCatalogForget => "把记住的某句话删掉".into(),
         Msg::CmdCatalogForgetUsage => "<关键词> | --id <ID>".into(),
@@ -1591,13 +1591,13 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             format!("这个条目无法作为技能使用：{reason}").into()
         }
         Msg::ModelNoImageSupport { model } => format!(
-            "当前模型 \"{}\" 不支持图片输入，且未配置 vision_preprocessor_provider。\
+            "当前模型「{}」不支持图片输入，且未配置 vision_preprocessor_provider。\
              请用 /model 切换到支持视觉的模型，或在配置中设置 vision_preprocessor_provider。",
             model
         )
         .into(),
         Msg::VisionPreprocessorUnresolvable { model, provider } => format!(
-            "当前模型 \"{}\" 不支持图片输入；已配置的 vision_preprocessor_provider \"{}\" \
+            "当前模型「{}」不支持图片输入；已配置的 vision_preprocessor_provider 「{}」 \
              无法解析（请检查名称是否与配置中的 provider/model 一致）。\
              请修正该名称，或用 /model 切换到支持视觉的模型。",
             model, provider
@@ -1629,9 +1629,9 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
                 .into(),
 
         // ── /bg（后台会话）──
-        Msg::PreviewModel { model } => format!("模型:{model}").into(),
-        Msg::PreviewSaid => "你:".into(),
-        Msg::PreviewAnswered => "它:".into(),
+        Msg::PreviewModel { model } => format!("模型：{model}").into(),
+        Msg::PreviewSaid => "你：".into(),
+        Msg::PreviewAnswered => "它：".into(),
         Msg::BgHelp =>
             "  /bg                 将当前会话放到后台，打开新的前台会话\n  /bg list            列出后台会话\n  /bg <N>             恢复第 N 号后台会话\n  /bg drop <N>        丢弃第 N 号后台会话\n  /bg help            显示此帮助\n".into(),
         Msg::BgListEmpty => "  没有后台会话。\n".into(),
@@ -1822,12 +1822,12 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::AppliesNextStartup => "下次启动".into(),
         Msg::AppliesNextWebuiStart => "下次启动 WebUI".into(),
         Msg::NoSuchSettingCli { id } => format!("没有 `{id}` 这一项").into(),
-        Msg::ConfigFileUnreadable { error } => format!("配置文件读不动:{error}").into(),
-        Msg::SettingValueRejected { value, error } => format!("`{value}` 不合适:{error}").into(),
+        Msg::ConfigFileUnreadable { error } => format!("配置文件读不动：{error}").into(),
+        Msg::SettingValueRejected { value, error } => format!("`{value}` 不合适：{error}").into(),
         Msg::ApiErrorRetrying { reason, seconds, attempt, max } => format!("API error {reason}，{seconds} 秒后重试({attempt}/{max})...").into(),
         Msg::VisionRecognised { model, text } => format!("[图片内容（由 {model} 识别）]\n{text}").into(),
         Msg::VisionFailed => "[图片识别失败]".into(),
-        Msg::TurnNotStoredCli { why } => format!("这一回合没能存下来:{why}").into(),
+        Msg::TurnNotStoredCli { why } => format!("这一回合没能存下来：{why}").into(),
 
         // ── resuming from the shell (`atomcode-cli`) ──
         Msg::ResumeHint { cmd } => format!("继续此会话，运行：{cmd}").into(),
@@ -2237,8 +2237,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::SpecTurnRunning => "请先停止正在运行的回合，再修改任务规范".into(),
         Msg::SpecSavePending => "正在保存上一项会话修改，请稍后再修改任务规范".into(),
         Msg::McpToolsWithdrawn => "MCP 工具已被撤下，请先重新加载能力".into(),
-        Msg::McpReconnectFailed { server, error } => format!("MCP 服务器 '{server}' 重连失败：{error}").into(),
-        Msg::McpToolsListTimedOut { server } => format!("MCP 服务器 '{server}' 列出工具超时").into(),
+        Msg::McpReconnectFailed { server, error } => format!("MCP 服务器「{server}」重连失败：{error}").into(),
+        Msg::McpToolsListTimedOut { server } => format!("MCP 服务器「{server}」列出工具超时").into(),
         Msg::CmdCatalogStopMember => "停止这个团队成员；它的记录会保留，并注明已被停止".into(),
         Msg::TeamNotAMember { session } => format!("{session} 已不在团队中").into(),
         Msg::TeamLeadGone { name } => format!("`{name}` 的主会话已经不在了").into(),
@@ -2273,7 +2273,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::ReasoningLoopRetry => "检测到推理复读，正在重新生成（1/1）...".into(),
         Msg::ReasoningLoopStopped => "再次检测到推理复读，已停止生成。请调整提示或模型后重试。".into(),
         Msg::ReasoningLoopBudgetSpent => "检测到推理复读，已停止：自动恢复预算已用尽。".into(),
-        Msg::ReplyLoopStopped => "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送“继续”或换用其他模型。".into(),
+        Msg::ReplyLoopStopped => "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送「继续」或换用其他模型。".into(),
         Msg::OutputLeftCutOff => "模型这次回复达到了长度上限，内容可能没写完。可以让它「继续」，会接着把剩下的部分补完。".into(),
         Msg::OutputOnlyReasoning => "模型这次只输出了思考，没有给出正文或工具调用，本轮已结束。".into(),
         Msg::OutputReasoningHitLimit => "模型思考已达到输出上限，尚未生成正文。可以调整输出预算或思考强度后重试。".into(),
@@ -2500,7 +2500,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 
         // ── the web page server ──
         Msg::DaemonRemoteNoAuthRefused { bound, env } => format!("拒绝启动：--no-auth（未鉴权）加上绑定到非本机地址（{bound}）会把完整的 agent 控制、文件系统和配置（含 API key）接口暴露给任何能访问该端口的人（如共享集群里的其他 Pod），属跨租户 RCE 风险。请任选其一：1）去掉 --no-auth，改用 token 鉴权（推荐）；2）绑定回 127.0.0.1；3）若确有网络隔离（K8s NetworkPolicy、私网），设置 {env}=1 显式放行。").into(),
-        Msg::DaemonPortTaken { addr, port, marker, error } => format!("Fatal: 端口 {addr} 已被占用，daemon 未能启动。\n很可能是 JetBrains/VS Code 插件的 daemon 已占用该端口（常驻 13456）。\n处理：改用其它端口 `--port <PORT>`（并让客户端或飞书 daemonBaseUrl 指向同一端口），\n或退出占用 {port} 的程序后重试。\n提示：若用 `&` 后台启动，这行报错容易被忽略；请确认 `{marker}` 是否真的生成，以判断 daemon 是否启动成功。\n（底层错误：{error}）").into(),
+        Msg::DaemonPortTaken { addr, port, marker, error } => format!("Fatal：端口 {addr} 已被占用，daemon 未能启动。\n很可能是 JetBrains/VS Code 插件的 daemon 已占用该端口（常驻 13456）。\n处理：改用其它端口 `--port <PORT>`（并让客户端或飞书 daemonBaseUrl 指向同一端口），\n或退出占用 {port} 的程序后重试。\n提示：若用 `&` 后台启动，这行报错容易被忽略；请确认 `{marker}` 是否真的生成，以判断 daemon 是否启动成功。\n（底层错误：{error}）").into(),
         Msg::DaemonBindFailed { addr, error } => format!("绑定 {addr} 失败（{error}）").into(),
         Msg::WebuiPortHintWindows => "端口可能已被占用或由 Windows 保留（例如 Docker、Hyper-V、WSL2）。可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，也可指定 `--port 0` 让系统分配。".into(),
         Msg::WebuiPortHint => "可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，也可指定 `--port 0` 让系统分配。".into(),
@@ -5612,7 +5612,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CapPluginInterpreterUnavailable => "插件的解释器不可用".into(),
         Msg::CapNeedsWildcardIgnoreRuleWithoutLater { path } => format!("{path} 需要一条通配的忽略规则（*），后面不能有例外，才能保护设置的状态文件").into(),
         Msg::CapMachineLocalGitignoreRegularFile => "本机专用的 .gitignore 必须是普通文件".into(),
-        Msg::CapInvalidHttpHeaderExpectedNameValue => "HTTP 请求头无效，应为「名称: 值」".into(),
+        Msg::CapInvalidHttpHeaderExpectedNameValue => "HTTP 请求头无效，应为「名称：值」".into(),
         Msg::CapAuthorizationCompleteYouCloseTab => "授权完成，可以关闭这个标签页了。".into(),
         Msg::CapRegisterOauthAppProviderFirstCallback => "请先在服务方注册一个 OAuth 应用，回调地址填 http://127.0.0.1/callback（本机回环地址可以使用任意端口）。".into(),
         Msg::CapInvalidMcpServerUrl { mcp_url } => format!("MCP 服务器地址无效：{mcp_url}").into(),

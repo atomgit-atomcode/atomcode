@@ -1165,7 +1165,8 @@ mod tests {
     /// The recovery tip has its own row above the composer.
     #[test]
     fn the_model_slot_reports_unconfigured_without_repeating_the_tip() {
-        let why = "还没有可用的 provider——在 atomcode 终端里用 /login 登录,或用 /provider 添加一个";
+        let why =
+            "还没有可用的 provider——在 atomcode 终端里用 /login 登录，或用 /provider 添加一个";
         let unready = Moment {
             cwd: "~/work/project".into(),
             unready: Some(why.into()),

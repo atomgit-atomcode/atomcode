@@ -6031,7 +6031,7 @@ mod tests {
         match all.dispatch("/model glm-5", &app.context()).await {
             Outcome::Said(said) => {
                 assert!(said.contains("glm-5"), "换成了哪个:{said}");
-                assert!(said.contains("PERM-DENIED"), "以及没存下来:{said}");
+                assert!(said.contains("PERM-DENIED"), "以及没存下来：{said}");
             }
             other => panic!("{other:?}"),
         }
@@ -7595,7 +7595,7 @@ mod tests {
         }
         assert_eq!(
             all.dispatch("/think on", &app.context()).await,
-            Outcome::Said("思考:on".into())
+            Outcome::Said("思考：on".into())
         );
         assert!(matches!(
             all.dispatch("/think 一点点", &app.context()).await,
@@ -8770,7 +8770,7 @@ mod tests {
             }
             vec![Command::said(
                 "review",
-                "让评审员看一遍现在的改动;只读,不改".into(),
+                "让评审员看一遍现在的改动；只读，不改".into(),
             )]
         }
         async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
@@ -10579,7 +10579,7 @@ mod setup_tests {
         }
         async fn install(&self) -> Result<String, String> {
             *self.installs.lock().unwrap() += 1;
-            Ok("✅ Setup 完成 — 1 装好, 0 跳过, 0 失败".into())
+            Ok("✅ Setup 完成 — 1 装好，0 跳过，0 失败".into())
         }
     }
 

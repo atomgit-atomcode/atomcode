@@ -764,7 +764,7 @@ mod tests {
                     model: "deepseek-chat"
                 }
             ),
-            "已保存模型“deepseek-chat”。"
+            "已保存模型「deepseek-chat」。"
         );
 
         let en_row = t_with(Locale::En, Msg::ProviderPanelModelCount { count: 3 });

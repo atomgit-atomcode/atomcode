@@ -3040,7 +3040,7 @@ mod tests {
         assert_eq!(
             changed_files(&dir, "working_tree").await,
             Some(2),
-            "两个还没提交的文件,包括 git 还没看见的那个"
+            "两个还没提交的文件，包括 git 还没看见的那个"
         );
         std::fs::create_dir(dir.join("nested")).unwrap();
         std::fs::write(dir.join("nested/c.txt"), "three").unwrap();

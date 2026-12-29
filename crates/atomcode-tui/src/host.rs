@@ -18515,7 +18515,7 @@ mod tests {
         let h = host();
         h.absorb(&SessionEvent::Injected {
             turn: 1,
-            text: "后台「审查」的结果回来了:\n\nTHE-REPORT-ITSELF".into(),
+            text: "后台「审查」的结果回来了：\n\nTHE-REPORT-ITSELF".into(),
             origin: atomcode_kernel::session::InjectionOrigin::Peer {
                 from: "elsewhere".into(),
                 outside: true,

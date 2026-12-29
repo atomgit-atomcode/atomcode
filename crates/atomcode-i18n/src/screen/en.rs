@@ -410,7 +410,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutTools => "tool output: all of it, one summary each, summarised in groups; cycles with no argument".into(),
         Msg::CmdAboutShowInject => "injected context: folded, label only, in full — cycles; all of them with no name".into(),
         Msg::CmdAboutMouse => "hand the mouse back to the terminal, or take it back".into(),
-        Msg::RecapLabel => "※ recap:".into(),
+        Msg::RecapLabel => "※ recap: ".into(),
         Msg::ProviderDiscoverUnsupported => {
             "This protocol has no model listing; type the model id by hand.".into()
         }
