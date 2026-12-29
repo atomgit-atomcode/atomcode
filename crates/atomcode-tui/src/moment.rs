@@ -642,6 +642,8 @@ pub struct Moment {
     pub provider_retry_started: Option<Timestamp>,
     /// The lead session's working directory.
     pub cwd: String,
+    /// Display snapshot only. The execution policy always consults the store.
+    pub project_trusted: Option<bool>,
     /// What the status row shows and in what colours (`[ui.footer]`), read
     /// from the settings rows at start and after every `/config` write.
     pub footer: crate::footer::Footer,

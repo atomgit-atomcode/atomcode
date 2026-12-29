@@ -545,3 +545,74 @@ async fn allow_does_not_cover_deleting_a_secret_beside_other_files() {
         assert_eq!(out.prompted, asks, "{command}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn directory_choices_preserve_denies_and_require_a_fresh_answer_when_restricted() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let mut prompts = 0;
+    let restricted = run_answered_turn(&root, "pwd", rules(&["Bash(pwd)"], &[]), |payload| {
+        prompts += 1;
+        assert_eq!(payload["requires_explicit_approval"], true);
+        assert_eq!(payload["allow_all_bash"], false);
+        serde_json::json!({"decision":"deny"})
+    })
+    .await;
+    assert!(restricted.denied);
+    assert_eq!(prompts, 1);
+    directory::set(&dirs, &root, &root, Decision::Trusted).unwrap();
+    let regular = run_turn(&root, "pwd", PermissionRules::default()).await;
+    assert!(!regular.prompted && !regular.denied);
+    let blocked = run_turn(&root, "pwd", rules(&[], &["Bash(pwd)"])).await;
+    assert!(!blocked.prompted && blocked.denied);
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let revoked = run_turn(&root, "pwd", PermissionRules::default()).await;
+    assert!(revoked.prompted && revoked.denied);
+}
+
+/// Auto must not log consent before the person answers a restricted call.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn restricted_approval_in_auto_records_only_the_actual_answer() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_harness::seams::{AgentsSvc, ANSWERED_BY_MODE, ANSWER_DENY};
+    use atomcode_kernel::session::SessionEvent;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("kept"), "still here").unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs);
+    let opts = prepare_options();
+    let parts = prepare(&cfg, opts.clone()).await.unwrap();
+    parts
+        .bypass_mode
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut mounted = mount_parts(&parts, &cfg, &opts, bash_provider("rm -rf kept")).await;
+    let turn = support::turn(&mut mounted.handle, "run it", None).await;
+    assert_eq!(turn.asked.len(), 1);
+    assert_eq!(turn.asked[0].1["requires_explicit_approval"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.join("kept")).unwrap(),
+        "still here"
+    );
+    let agents = mounted.context().service::<AgentsSvc>().unwrap();
+    let events = agents.list()[0].session().events();
+    let answers: Vec<_> = events
+        .iter()
+        .filter_map(|logged| match &logged.event {
+            SessionEvent::Answered { by, answer, .. } => {
+                assert_ne!(by, ANSWERED_BY_MODE);
+                Some(answer.as_deref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [Some(ANSWER_DENY)]);
+    mounted.shutdown().await;
+}

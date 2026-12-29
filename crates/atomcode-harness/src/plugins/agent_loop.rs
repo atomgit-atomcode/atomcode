@@ -1541,6 +1541,7 @@ impl Plugin for AgentLoopPlugin {
             "system-prompt",
             "session-projections",
             "tool-driver",
+            "call-review",
             "stream-recovery-progress",
             "tool-args-repair",
         ]

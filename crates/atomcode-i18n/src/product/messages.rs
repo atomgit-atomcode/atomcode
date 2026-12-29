@@ -765,6 +765,27 @@ pub enum Msg<'a> {
     /// shown or kept, and the two ways out.
     PasswordPromptHint,
     /// Startup fails explicitly when the console cannot draw the sole TUI.
+    DirectoryReviewRequired,
+    ProjectCodeWarning {
+        hooks: usize,
+        skills: usize,
+        rules: usize,
+    },
+    TrustRuns,
+    TrustPreauthorizes,
+    TrustAllows,
+    TrustRemoved,
+    TrustNothing,
+    TrustNone,
+    TrustFiles,
+    TrustAuthorized,
+    TrustNotAuthorized,
+    TrustAll,
+    TrustExplain,
+    TrustNeedsTerminal,
+    TrustConfirm,
+    TrustCancelled,
+    TrustGranted,
     AnsiTerminalRequired,
     ClassicScreenRetired,
     /// Title row of the `/resume` picker: current 1-based position in the

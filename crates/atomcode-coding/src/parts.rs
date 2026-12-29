@@ -844,27 +844,14 @@ fn project_code_warning(
     skills_with_shell: usize,
     allow_rules: usize,
 ) -> Option<String> {
-    let mut what = Vec::new();
-    if hooks > 0 {
-        what.push(format!("{hooks} hook(s) in .hooks.json"));
-    }
-    if skills_with_shell > 0 {
-        what.push(format!(
-            "the shell snippets of {skills_with_shell} project skill(s) or command(s)"
-        ));
-    }
-    if allow_rules > 0 {
-        what.push(format!(
-            "{allow_rules} permission allow rule(s) in the project's settings files \
-             (deny rules still apply)"
-        ));
-    }
-    (!what.is_empty()).then(|| {
-        format!(
-            "[trust] Not authorized, so not active: {}. Review and authorize them with \
-             `atomcode trust` in this directory, then start a new session.",
-            what.join("; ")
-        )
+    use atomcode_config::i18n::{t, Msg};
+    (hooks > 0 || skills_with_shell > 0 || allow_rules > 0).then(|| {
+        t(Msg::ProjectCodeWarning {
+            hooks,
+            skills: skills_with_shell,
+            rules: allow_rules,
+        })
+        .into_owned()
     })
 }
 

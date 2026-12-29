@@ -30,6 +30,7 @@ mod skill_cmd;
 mod status_cmd;
 mod telemetry_cmd;
 mod trust_cmd;
+mod trust_picker;
 mod vision;
 use atomcode::uninstall;
 
@@ -2953,6 +2954,15 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 atomcode_config::i18n::t(atomcode_config::i18n::Msg::AnsiTerminalRequired)
             );
         }
+        if !cli.no_tools
+            && !trust_picker::open(
+                &working_dir,
+                &runtime_cfg.dirs,
+                screen_theme(cli.theme.as_deref(), config.ui.theme).as_deref(),
+            )?
+        {
+            return Ok(0);
+        }
     }
     let tui_front_end = (!is_headless).then(atomcode_coding::front_end::FrontEnd::new);
     // Bound to the background sessions once the screen is up (`tui_front::run`);
@@ -4398,14 +4408,17 @@ pub(crate) async fn run_native_headless_detailed(
                     continue;
                 }
                 let response = if request.kind == APPROVAL_KIND {
+                    let explicit = request.payload["requires_explicit_approval"] == true;
                     serde_json::from_value::<ApprovalRequest>(request.payload)
                         .ok()
                         .map(|approval| {
-                            if headless_auto_approve(
-                                strict_unattended,
-                                skip_permissions,
-                                &approval.tool,
-                            ) {
+                            if !explicit
+                                && headless_auto_approve(
+                                    strict_unattended,
+                                    skip_permissions,
+                                    &approval.tool,
+                                )
+                            {
                                 eprintln!("[headless] auto-approved {}", approval.tool);
                                 ApprovalResponse::allow()
                             } else {

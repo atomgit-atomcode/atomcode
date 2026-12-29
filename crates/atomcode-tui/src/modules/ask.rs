@@ -288,6 +288,15 @@ fn question_rows(
                 text: about.tool.clone(),
                 role: Role::Accent,
             });
+            if let Some(reason) = &asked.review_reason {
+                let room = h.saturating_sub(rows.len() + slots.len() + 4);
+                for text in crate::ask::textwrap(reason, body).into_iter().take(room) {
+                    rows.push(Row::Text {
+                        text,
+                        role: Role::Warning,
+                    });
+                }
+            }
             // Keep room for the answers, their blank, the legend and the panel's
             // foot — `slots.len() + 3`, one row each, counted once — so a long
             // command (a heredoc) WRAPS into what is left rather than shoving

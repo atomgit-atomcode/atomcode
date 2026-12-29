@@ -56,8 +56,8 @@ fn approval_preview(
 /// allow / allow-always / deny), so a `reject_always` label would promise
 /// persistence the kernel cannot deliver and the same call would prompt again
 /// on the next turn.
-pub fn permission_options() -> Vec<PermissionOption> {
-    vec![
+pub fn permission_options(once: bool) -> Vec<PermissionOption> {
+    let mut options = vec![
         PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
         PermissionOption::new(
             "allow_always",
@@ -69,7 +69,11 @@ pub fn permission_options() -> Vec<PermissionOption> {
             "Reject once",
             PermissionOptionKind::RejectOnce,
         ),
-    ]
+    ];
+    if once {
+        options.retain(|opt| opt.option_id.0.as_ref() != "allow_always");
+    }
+    options
 }
 
 /// The v2 schema's `PermissionOption` type — same three option ids as the v1
@@ -77,8 +81,8 @@ pub fn permission_options() -> Vec<PermissionOption> {
 /// the v2 `PermissionOptionKind` additionally carries a `RejectAlways` variant
 /// the kernel cannot honour — deliberately not offered, mirroring the v1
 /// rationale in [`permission_options`]).
-pub fn v2_permission_options() -> Vec<V2PermissionOption> {
-    vec![
+pub fn v2_permission_options(once: bool) -> Vec<V2PermissionOption> {
+    let mut options = vec![
         V2PermissionOption::new(
             "allow_once",
             "Allow once",
@@ -94,7 +98,11 @@ pub fn v2_permission_options() -> Vec<V2PermissionOption> {
             "Reject once",
             V2PermissionOptionKind::RejectOnce,
         ),
-    ]
+    ];
+    if once {
+        options.retain(|opt| opt.option_id.0.as_ref() != "allow_always");
+    }
+    options
 }
 
 /// Map an ACP option_id to the kernel's `ApprovalResponse` JSON.
@@ -150,7 +158,7 @@ pub async fn handle_approval(
         .send_request(RequestPermissionRequest::new(
             session_id.clone(),
             tc,
-            permission_options(),
+            permission_options(payload["requires_explicit_approval"] == true),
         ))
         .block_task()
         .await
@@ -206,9 +214,12 @@ pub async fn handle_approval_v2(
     }
     let subject =
         RequestPermissionSubject::ToolCall(Box::new(ToolCallPermissionSubject::new(update)));
-    let request =
-        V2RequestPermissionRequest::new(session_id.clone(), title, v2_permission_options())
-            .subject(subject);
+    let request = V2RequestPermissionRequest::new(
+        session_id.clone(),
+        title,
+        v2_permission_options(payload["requires_explicit_approval"] == true),
+    )
+    .subject(subject);
 
     let decision = match cx.send_request(request).block_task().await {
         Ok(resp) => match resp.outcome {
@@ -257,7 +268,8 @@ mod tests {
 
     #[test]
     fn three_options_offered_without_always_reject() {
-        let opts = permission_options();
+        assert_eq!(permission_options(true).len(), 2);
+        let opts = permission_options(false);
         assert_eq!(opts.len(), 3);
         assert_eq!(opts[0].option_id.0.as_ref(), "allow_once");
         assert_eq!(opts[1].option_id.0.as_ref(), "allow_always");
@@ -271,7 +283,8 @@ mod tests {
 
     #[test]
     fn v2_options_offer_same_three_ids_with_v2_kinds() {
-        let opts = v2_permission_options();
+        assert_eq!(v2_permission_options(true).len(), 2);
+        let opts = v2_permission_options(false);
         assert_eq!(opts.len(), 3);
         assert_eq!(opts[0].option_id.0.as_ref(), "allow_once");
         assert_eq!(opts[1].option_id.0.as_ref(), "allow_always");

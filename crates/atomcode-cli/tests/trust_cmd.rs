@@ -54,12 +54,16 @@ impl Project {
 
     /// Run `atomcode trust` with `args` from inside the project.
     fn trust(&self, args: &[&str]) -> Output {
+        self.trust_in("en", args)
+    }
+
+    fn trust_in(&self, language: &str, args: &[&str]) -> Output {
         assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"))
             .env("ATOMCODE_HOME", &self.home)
             .env("HOME", &self.home)
             .env("ATOMCODE_OFFLINE", "1")
             .current_dir(&self.project)
-            .arg("trust")
+            .args(["--lang", language, "trust"])
             .args(args)
             .timeout(std::time::Duration::from_secs(60))
             .output()
@@ -243,4 +247,14 @@ fn the_store_is_only_written_under_the_user_tree_it_was_told_about() {
         "the authorization belongs to the user tree, not the project"
     );
     assert!(!project.project.join("project_trust.json").exists());
+}
+
+#[test]
+fn chinese_file_review_stays_separate_from_directory_trust() {
+    let project = Project::new();
+    let review = project.trust_in("zh-CN", &[]);
+    assert!(stdout_of(&review).contains("未授权"));
+    assert!(stderr_of(&review).contains("请在终端中运行"));
+    assert!(project.store().is_empty());
+    assert!(!project.home.join("directory_trust.json").exists());
 }

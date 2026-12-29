@@ -948,7 +948,8 @@ impl ApprovalPolicy for Asker {
             .ctx
             .service::<crate::seams::ModesSvc>()
             .is_some_and(|modes| modes.auto.load(std::sync::atomic::Ordering::Acquire));
-        if auto {
+        // A call-scoped review must record the actual answer, even in Auto.
+        if auto && !one_call {
             crate::agent::record_asked(&self.ctx, &question);
             crate::agent::record_answered_by(
                 &self.ctx,

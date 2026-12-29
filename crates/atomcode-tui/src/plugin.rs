@@ -13131,6 +13131,9 @@ impl Tui {
                 crate::command::Outcome::Said(_) if quiet_success => crate::command::Outcome::Quiet,
                 other => other,
             };
+            if line.trim_start_matches('/').split_whitespace().next() == Some("trust") {
+                host.refresh_project_trust();
+            }
             if echo
                 && !(command_starts_turn
                     && matches!(

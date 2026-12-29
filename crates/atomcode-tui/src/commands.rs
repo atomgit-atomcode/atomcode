@@ -3778,12 +3778,61 @@ impl CommandSet for HelpCommands {
 /// retains seed bootstrap → reload → invoke, including seed-only embedders.
 pub struct SetupCommands;
 
+fn directory_command(
+    dirs: &atomcode_capabilities::ProductDirs,
+    cwd: &std::path::Path,
+    action: &str,
+) -> std::io::Result<String> {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    let describe = |path: &std::path::Path, decision| {
+        let status = t(match decision {
+            Decision::Trusted => Msg::TrustStatusTrusted,
+            Decision::Restricted => Msg::TrustStatusRestricted,
+        });
+        format!("{status} · {}", path.display().to_string().escape_debug())
+    };
+    if action == "list" {
+        let choices = directory::list(dirs)?;
+        return Ok(if choices.is_empty() {
+            t(Msg::TrustEmpty).into_owned()
+        } else {
+            choices
+                .iter()
+                .map(|(root, decision)| describe(root, *decision))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    }
+    let Some(project) = directory::lookup(dirs, cwd)? else {
+        return Ok(t(Msg::TrustNoProject).into_owned());
+    };
+    let choice = match action {
+        "allow" => Decision::Trusted,
+        "revoke" => Decision::Restricted,
+        "" => {
+            return Ok(format!(
+                "{}\n{}\n{}\n{}\n{}",
+                describe(
+                    &project.root,
+                    project.decision.unwrap_or(Decision::Restricted)
+                ),
+                t(Msg::TrustStandard),
+                t(Msg::TrustLimited),
+                t(Msg::TrustSeparate),
+                t(Msg::TrustUsage)
+            ))
+        }
+        _ => return Ok(t(Msg::TrustUsage).into_owned()),
+    };
+    directory::set(dirs, cwd, &project.root, choice)?;
+    Ok(describe(&project.root, choice))
+}
+
 fn setup_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "setup",
-        t(Msg::CmdTakesSetup),
-        t(Msg::CmdAboutSetup),
-    )]
+    vec![
+        Command::said_taking("setup", t(Msg::CmdTakesSetup), t(Msg::CmdAboutSetup)),
+        Command::said_taking("trust", "[allow|revoke|list]".into(), t(Msg::TrustAbout)),
+    ]
 }
 
 #[async_trait]
@@ -3795,12 +3844,30 @@ impl CommandSet for SetupCommands {
         setup_catalogue()
     }
     fn overrides(&self) -> Vec<&'static str> {
-        vec!["setup"]
+        vec!["setup", "trust"]
     }
-    async fn run(&self, _name: &str, args: &str, ctx: &Context) -> Outcome {
+    async fn run(&self, name: &str, args: &str, ctx: &Context) -> Outcome {
         let Some(client) = ctx.service::<crate::plugin::AgentClientSvc>() else {
             return Outcome::Refused(t(Msg::NoAgent).into_owned());
         };
+        if name == "trust" {
+            let Some(dirs) = ctx.service::<crate::plugin::ProductDirsSvc>() else {
+                return Outcome::Refused(t(Msg::NoSetupPort).into_owned());
+            };
+            let cwd = match working_dir(client.control(), client.root()).await {
+                Ok(dir) => dir,
+                Err(reason) => return Outcome::Refused(reason),
+            };
+            return match directory_command(&dirs, std::path::Path::new(&cwd), args.trim()) {
+                Ok(text) => Outcome::Said(text),
+                Err(e) => Outcome::Refused(
+                    t(Msg::TrustError {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                ),
+            };
+        }
         let Some(port) = ctx.service::<crate::plugin::SetupSvc>() else {
             return Outcome::Refused(t(Msg::NoSetupPort).into_owned());
         };
@@ -10431,11 +10498,43 @@ mod setup_tests {
         );
     }
 
+    #[test]
+    fn directory_command_changes_only_the_active_project() {
+        use atomcode_capabilities::project_trust::directory::{self, Decision};
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = atomcode_capabilities::ProductDirs::new(tmp.path().join("user"), ".test");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        directory_command(&dirs, &first, "").unwrap();
+        directory_command(&dirs, &first, "allow extra").unwrap();
+        assert!(directory::list(&dirs).unwrap().is_empty());
+        directory_command(&dirs, &first, "allow").unwrap();
+        assert_eq!(
+            directory::lookup(&dirs, &first).unwrap().unwrap().decision,
+            Some(Decision::Trusted)
+        );
+        assert_eq!(
+            directory::lookup(&dirs, &second).unwrap().unwrap().decision,
+            None
+        );
+        assert!(directory_command(&dirs, &second, "list")
+            .unwrap()
+            .contains("first"));
+        directory_command(&dirs, &first, "revoke").unwrap();
+        assert_eq!(
+            directory::lookup(&dirs, &first).unwrap().unwrap().decision,
+            Some(Decision::Restricted)
+        );
+    }
+
     /// The name is claimed whether or not the agent offers it, so a machine with
     /// the seeds and one without end in the same place.
     #[test]
     fn setup_takes_the_name_from_the_agent_catalog() {
-        assert_eq!(SetupCommands.overrides(), vec!["setup"]);
+        assert_eq!(SetupCommands.overrides(), vec!["setup", "trust"]);
         assert!(SetupCommands.commands().iter().any(|c| c.name == "setup"));
     }
 

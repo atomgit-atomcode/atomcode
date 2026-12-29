@@ -326,12 +326,43 @@ struct WriteApprovalRow {
     /// Auto-approve non-sensitive edits, from mount. A host that lets the person
     /// toggle this mid-session provides the `modes` service, which is read live.
     accept_edits: bool,
+    restrict_undecided: bool,
+}
+
+struct DirectoryReview {
+    dirs: Arc<atomcode_capabilities::ProductDirs>,
+    restrict_undecided: bool,
+}
+
+impl atomcode_harness::seams::CallReview for DirectoryReview {
+    fn reason(&self, cwd: &std::path::Path, tool: &str) -> Option<String> {
+        use atomcode_capabilities::{project_trust::directory, tools};
+        use atomcode_config::i18n::{t, Msg};
+        if !tools::write_approval::is_write_tool(tool)
+            && !matches!(tool, "bash" | "bash_start")
+            && !tools::powershell::is_powershell_tool(tool)
+        {
+            return None;
+        }
+        // Resolve at execution, including queued calls, /cd and revocations.
+        match directory::lookup(&self.dirs, cwd) {
+            Ok(None) => None,
+            // Drivers without the startup picker keep their existing policy
+            // until a person makes a choice. Recorded restrictions apply to all.
+            Ok(Some(project)) if project.decision.is_none() && !self.restrict_undecided => None,
+            Ok(Some(project)) if project.decision == Some(directory::Decision::Trusted) => None,
+            _ => Some(t(Msg::DirectoryReviewRequired).into_owned()),
+        }
+    }
 }
 
 pub struct WriteApprovalPlugin;
 
 #[async_trait]
 impl Plugin for WriteApprovalPlugin {
+    fn provides(&self) -> &'static [&'static str] {
+        &["call-review"]
+    }
     fn name(&self) -> &'static str {
         "tool-write-approval"
     }
@@ -351,6 +382,12 @@ impl Plugin for WriteApprovalPlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         let working_dir = std::path::PathBuf::from(row.working_dir.as_deref().unwrap_or("."));
+        let _ = ctx
+            .provide::<atomcode_harness::seams::CallReviewSvc>(Arc::new(DirectoryReview {
+                dirs: atomcode_harness::product_dirs(ctx)?,
+                restrict_undecided: row.restrict_undecided,
+            }))
+            .map_err(|e| e.to_string())?;
         let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(WriteApproval {
                 ctx: ctx.clone(),
@@ -499,5 +536,45 @@ impl Plugin for BashWorkspacePlugin {
             true,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::DirectoryReview;
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_capabilities::ProductDirs;
+    use atomcode_harness::seams::CallReview;
+    use std::sync::Arc;
+
+    #[test]
+    fn directory_review_follows_the_executing_path_and_live_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        let dirs = Arc::new(ProductDirs::new(project.join("home"), ".test"));
+        let policy = DirectoryReview {
+            dirs: dirs.clone(),
+            restrict_undecided: true,
+        };
+        assert!(policy.reason(&project, "read_file").is_none());
+        assert!(policy.reason(&project, "bash_poll").is_none());
+        assert!(policy.reason(&project, "bash_start").is_some());
+        directory::set(&dirs, &project, &project, Decision::Trusted).unwrap();
+        assert!(policy.reason(&project, "bash_start").is_none());
+        directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
+        for name in [
+            "bash",
+            "bash_start",
+            "pwsh",
+            "pwsh_start",
+            "apply_patch",
+            "edit_file",
+            "write_file",
+            "search_replace",
+            "parallel_edit_files",
+        ] {
+            assert!(policy.reason(&project, name).is_some(), "{name}");
+        }
     }
 }

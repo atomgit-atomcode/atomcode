@@ -601,6 +601,23 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "未选中会话".into(),
         Msg::SessionPickerHint =>
             "↑↓ 移动 · Enter 打开 · Ctrl+D×2 删除 · 输入内容搜索 · Esc 取消".into(),
+        Msg::DirectoryReviewRequired => "当前项目受限。请单次确认这条命令或文件修改，也可用 /trust 查看项目信任设置。".into(),
+        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("[trust] 未授权的项目权限已停用 · 钩子 {hooks} 个 · 含命令的技能 {skills} 个 · 允许规则 {rules} 条。拒绝规则仍然生效。可运行 `atomcode trust` 审查授权，然后新建会话。").into(),
+        Msg::TrustRuns => "运行命令".into(),
+        Msg::TrustPreauthorizes => "预授权工具".into(),
+        Msg::TrustAllows => "免审批规则".into(),
+        Msg::TrustRemoved => "已撤销项目文件授权".into(),
+        Msg::TrustNothing => "没有已授权的项目文件".into(),
+        Msg::TrustNone => "当前目录没有需要授权的项目钩子、技能或权限规则。".into(),
+        Msg::TrustFiles => "项目命令与权限".into(),
+        Msg::TrustAuthorized => "已授权".into(),
+        Msg::TrustNotAuthorized => "未授权".into(),
+        Msg::TrustAll => "以上内容均已授权。".into(),
+        Msg::TrustExplain => "授权后，以上命令可以你的身份免确认运行，允许规则也会生效。授权仅绑定上面列出的文件内容，不检查它们调用的脚本是否有变化。".into(),
+        Msg::TrustNeedsTerminal => "尚未授权。请在终端中运行，或传入 --yes。".into(),
+        Msg::TrustConfirm => "是否授权？[y/N]".into(),
+        Msg::TrustCancelled => "未授权".into(),
+        Msg::TrustGranted => "已授权，新建会话后生效。".into(),
         Msg::AnsiTerminalRequired =>
             "当前终端不支持 TUI 所需的 ANSI 功能。请使用 Windows Terminal 等支持 ANSI 的终端，或通过 -p 使用无界面模式。".into(),
         Msg::ClassicScreenRetired =>
@@ -722,7 +739,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ErrorDataDirElsewhere { how } => format!("或者把数据目录换到你能写的地方：{how}").into(),
         Msg::WelcomeTipCompact => "压缩对话，腾出上下文".into(),
         Msg::WelcomeTipEffort => "调整模型思考强度".into(),
-        Msg::WelcomeTipAuto => "工具调用全部自动批准".into(),
+        Msg::WelcomeTipAuto => "自动批准常规工具调用".into(),
         Msg::WelcomeTipOpenrouter => "接入 OpenRouter 免费模型".into(),
         Msg::WelcomeTipReview => "审查当前代码改动".into(),
         Msg::WelcomeTipBg => "把会话放到后台跑".into(),
@@ -1591,9 +1608,9 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         .into(),
         // ── --dangerously-skip-permissions / -y ──
         Msg::BypassWarningBanner =>
-            "\u{26a0} --dangerously-skip-permissions 已启用：所有工具调用将自动批准（无权限提示）\n".into(),
+            "\u{26a0} --dangerously-skip-permissions 已启用。工具调用将自动批准，需单次确认的操作除外。\n".into(),
         Msg::BypassWarningHeadless =>
-            "[headless] --dangerously-skip-permissions：所有工具调用将自动批准".into(),
+            "[headless] --dangerously-skip-permissions 已启用。需要单次确认的操作将被拒绝。".into(),
 
         Msg::AdminWarningBanner =>
             "\x1b[33m\u{26a0} 警告：正在以管理员权限运行。\n   模型可能可以访问系统文件。\n   建议改用普通权限、并在受限的工作目录中运行 {brand}。\x1b[39m\n".into(),

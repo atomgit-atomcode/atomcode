@@ -116,7 +116,7 @@ pub(crate) fn record_review_answer(answer: &serde_json::Value) {
 }
 
 /// An earlier native gate can collect both decisions in a single matching prompt.
-async fn confirm_nested_call(
+async fn confirm_explicit_call(
     call: &atomcode_kernel::tool::ToolCall,
     ctx: &ToolContext,
     reason: &str,
@@ -323,9 +323,17 @@ async fn execute(
             }
         }
     }
+    let host_reason = ctx
+        .service::<crate::seams::CallReviewSvc>()
+        .and_then(|policy| policy.reason(&working_dir, &exec.call.name));
+    let explicit_review = match (explicit_review, host_reason) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (Some(a), None) => Some(a.to_owned()),
+        (None, b) => b,
+    };
     let review = if !model_call || prepared.is_some() || explicit_review.is_some() {
         let reason = prepared.as_ref().and_then(|(p, _, _)| p.ask_reason.clone());
-        let reason = match (reason, explicit_review) {
+        let reason = match (reason, explicit_review.as_deref()) {
             (Some(reason), Some(required)) => Some(format!("{reason}\n{required}")),
             (reason, required) => reason.or_else(|| required.map(str::to_owned)),
         };
@@ -364,6 +372,7 @@ async fn execute(
             let wrapper = wrapper.clone();
             let expected_tool = expected_tool.clone();
             let unwrapped = unwrapped.clone();
+            let explicit_review = explicit_review.clone();
             Box::pin(async move {
                 let Some(toolbox) = ctx.service::<ToolsSvc>() else {
                     return error_result(&call.id, "no tool catalog is mounted");
@@ -430,7 +439,7 @@ async fn execute(
                     requester,
                 };
                 if let Some(reason) = explicit_review {
-                    if let Err(message) = confirm_nested_call(&call, &tool_ctx, reason).await {
+                    if let Err(message) = confirm_explicit_call(&call, &tool_ctx, &reason).await {
                         return error_result(&call.id, message);
                     }
                 }
