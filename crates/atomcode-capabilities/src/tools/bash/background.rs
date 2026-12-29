@@ -1595,6 +1595,9 @@ impl Tool for BashStartTool {
                  For current progress, use {{\"job_id\":\"{id}\",\"wait_ms\":0}} once. \
                  To wait for completion, use {{\"job_id\":\"{id}\",\"wait_ms\":{MAX_POLL_WAIT_MS}}}. \
                  To return early on new output, add wait_until=\"output\" to a positive wait. \
+                 If the job is expected to run longer than that, wait the FULL cap in one call \
+                 instead of polling with a short wait_ms repeatedly — a short wait that finds no \
+                 new output just burns a round. \
                  Repeat a wait only while running. Do not sleep or restart the command. \
                  Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
                 receipt_head(&id)
@@ -1806,6 +1809,29 @@ async fn execute_poll(
         // final preview instead, leaving the terminal status line intact.
         if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
             result.content.insert_str(0, &note);
+        }
+        // Backoff guidance: a still-running job that produced NO new output since the
+        // last poll, waited LESS than the cap, is the shape of a short-wait spin (the
+        // model polling every minute for a multi-minute build). Point it at the full
+        // wait instead of repeating a wait that finds nothing. Only when the caller
+        // EXPLICITLY asked for a sub-cap wait (`wait_ms` present and > 0): the default
+        // (omitted / null => 10s) and instant checks (wait_ms=0) stay silent, so a
+        // plain status poll of a quiet job is never prefixed. An exited job, a
+        // full-cap wait, or a poll that returned new output also stays silent.
+        if a.wait_ms.is_some_and(|w| w > 0 && w < MAX_POLL_WAIT_MS)
+            && r.range.is_empty()
+            && matches!(r.status, Status::Running)
+            && !r.left_running
+        {
+            result.content.insert_str(
+                0,
+                &format!(
+                    "[note: the job is still running and produced no new output this poll. A \
+                 wait_ms of {requested_wait} found nothing — use the full {{\"wait_ms\":{MAX_POLL_WAIT_MS}}} \
+                 in one call (or wait_until=\"output\" to return the moment output appears) instead \
+                 of repeating a short wait. Do not restart the job.]\n"
+                ),
+            );
         }
         if r.stopped_idle {
             result
@@ -4247,6 +4273,77 @@ mod store_tests {
             detail.output_tail,
             "写".repeat(DETAIL_TAIL_CHARS),
             "and it is the tail of what landed"
+        );
+        drop_job(&id).await.unwrap();
+    }
+
+    /// A still-running job polled with an EXPLICIT short `wait_ms` that finds NO new
+    /// output is the shape of a spin; the result must point the model at the full
+    /// wait. The mirror cases stay silent: a poll that returned output, an instant
+    /// `wait_ms=0` progress check, and — critically — the DEFAULT wait (omitted /
+    /// `null`), so a plain status poll of a quiet job is never prefixed (this is the
+    /// case the existing `poll_wait_is_bounded_and_does_not_stop_a_silent_job` pins).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_short_wait_with_no_new_output_points_at_the_full_wait() {
+        let (id, _process, tx) = running_job("long-build").await;
+        // First poll consumes the only output and ends running.
+        tx.send(Chunk::Stdout(b"building\n".to_vec())).unwrap();
+        let first = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        assert!(
+            !first.content.contains("no new output"),
+            "a poll that DID return output gets no backoff note: {}",
+            first.content
+        );
+
+        // Second poll: still running, no new output, EXPLICIT short wait => nudge.
+        let second = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 1000}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            second.content.contains("no new output"),
+            "an explicit short wait finding nothing must surface the backoff note: {}",
+            second.content
+        );
+        assert!(
+            second
+                .content
+                .contains(&format!("wait_ms\":{MAX_POLL_WAIT_MS}")),
+            "the note must name the full wait: {}",
+            second.content
+        );
+
+        // An instant check (wait_ms=0) is a deliberate progress read, not a spin.
+        let instant = BashPollTool
+            .execute(
+                &json!({"job_id": id, "wait_ms": 0}).to_string(),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            !instant.content.contains("no new output"),
+            "a wait_ms=0 progress check gets no backoff note: {}",
+            instant.content
+        );
+
+        // The DEFAULT wait (wait_ms omitted) on a quiet running job stays silent —
+        // this is the regression the tightened condition exists to protect.
+        let default_wait = BashPollTool
+            .execute(&json!({"job_id": id}).to_string(), &ctx())
+            .await;
+        assert!(
+            !default_wait.content.contains("no new output"),
+            "a default-wait status poll of a quiet job gets no backoff note: {}",
+            default_wait.content
         );
         drop_job(&id).await.unwrap();
     }
