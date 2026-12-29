@@ -3233,6 +3233,7 @@ impl UserInterface for Tui {
                     }
                     Wake::Input(
                         Input::Paste(_)
+                        | Input::PasteContinuation(_)
                         | Input::Mouse(..)
                         | Input::ArrowBurst { .. }
                         | Input::Focus(_),
@@ -4388,7 +4389,9 @@ impl UserInterface for Tui {
                 // draft, which is history, and which becomes a `UserMessage`
                 // fact the moment it is sent. A password manager's paste is how
                 // most people answer a prompt like this.
-                Wake::Input(Input::Paste(text)) if self.host.secret_waiting() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.secret_waiting() =>
+                {
                     self.host.secret_paste(&text);
                     stale = true;
                 }
@@ -4396,11 +4399,15 @@ impl UserInterface for Tui {
                     quit = self.act(Action::Paste(text), &client);
                     stale = true;
                 }
+                Wake::Input(Input::PasteContinuation(text)) if self.host.sheet_open() => {
+                    quit = self.act(Action::PasteContinuation(text), &client);
+                    stale = true;
+                }
                 // A paste while a question is up is the question's, like every
                 // key: words for its typing row when one is lit, and nothing
                 // otherwise — the composer is off screen, so falling through
                 // would be typing into something nobody can see.
-                Wake::Input(Input::Paste(text))
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
                     if self.host.asks.is_waiting() && self.panel_mounted() =>
                 {
                     stale |= self.host.ask_paste(&text);
@@ -4408,47 +4415,63 @@ impl UserInterface for Tui {
                 // A paste while the providers panel is up belongs to the field
                 // it is working in: the composer is off screen, so falling
                 // through would be typing into something nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.settings_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.settings_open() =>
+                {
                     let mut moment = self.host.moment.write().expect("moment poisoned");
                     if let Some(panel) = moment.settings_panel.as_mut() {
                         stale |= crate::settings::paste(panel, &text);
                     }
                 }
-                Wake::Input(Input::Paste(text)) if self.host.providers_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.providers_open() =>
+                {
                     stale |= self.host.providers_paste(&zeroize::Zeroizing::new(text));
                 }
                 // And a paste while the plugins panel is up: a marketplace
                 // address is exactly the thing that arrives by paste, and
                 // falling through would put it in a composer nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.plugins_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.plugins_open() =>
+                {
                     stale |= self.host.plugins_paste(&text);
                 }
                 // And a paste while the tools panel is up: a tool name is
                 // exactly the thing that arrives by paste.
-                Wake::Input(Input::Paste(text)) if self.host.tools_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.tools_open() =>
+                {
                     stale |= self.host.tools_paste(&text);
                 }
                 // And a paste while the MCP panel is up, on the same terms: a
                 // server name is exactly the thing that arrives by paste, and
                 // falling through would put it in a composer nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.mcp_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.mcp_open() =>
+                {
                     stale |= self.host.mcp_paste(&text);
                 }
                 // And while the background or the resume panel is up, on the terms
                 // their keys have below: an error to look into and a session's
                 // title both arrive by paste.
-                Wake::Input(Input::Paste(text))
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
                     if self.host.bg_open() && !self.host.asks.is_waiting() =>
                 {
                     stale |= self.host.bg_paste(&text);
                 }
-                Wake::Input(Input::Paste(text)) if self.host.resume_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.resume_open() =>
+                {
                     stale |= self.host.resume_paste(&text);
                 }
-                Wake::Input(Input::Paste(_))
+                Wake::Input(Input::Paste(_) | Input::PasteContinuation(_))
                     if model_setup.as_ref().is_some_and(|setup| setup.required()) => {}
                 Wake::Input(Input::Paste(text)) => {
                     quit = self.act(Action::Paste(text), &client);
+                    stale = true;
+                }
+                Wake::Input(Input::PasteContinuation(text)) => {
+                    quit = self.act(Action::PasteContinuation(text), &client);
                     stale = true;
                 }
                 // A password a blocked process is waiting on has the keyboard
@@ -10572,6 +10595,79 @@ impl Tui {
         false
     }
 
+    /// Shared paste insertion path for `Action::Paste` and `Action::PasteContinuation`.
+    ///
+    /// **Call it with the `host.moment` write lock released.** Probing the
+    /// paste as a file path (`image_for_paste` → `image_from_path`) may read
+    /// and decode an image up to `MAX_PATH_IMAGE_BYTES`, and holding the write
+    /// lock across that read would freeze every reader of the moment for its
+    /// whole duration — the background look and every agent event.
+    ///
+    /// A continuation chunk (`continued`) is a slice of a text paste split at
+    /// [`crate::surface::BURST_CAP`], never an empty-clipboard paste: it skips
+    /// the image probe below so a blank slice lands as the whitespace it
+    /// carries instead of becoming a clipboard image attachment.
+    fn apply_paste(&self, text: String, continued: bool, client: &AgentClient) -> bool {
+        // A pasted image-*file* path is an attachment intent, not prose:
+        // WeChat/iTerm2 save the clipboard image to a temp file and paste
+        // its path, and Finder drag/copy types the path (or a `file://`
+        // URL). Load the bytes now and drop in an `[Image #N]` marker
+        // instead of leaving the raw path in the composer. A blank paste
+        // can recover a clipboard image. A terminal that sends nothing
+        // for Cmd+V never enters this branch — and a continuation chunk is
+        // text by definition, so it never probes at all: a blank chunk must
+        // stay whitespace, not become a clipboard screenshot.
+        let image = if continued {
+            None
+        } else {
+            crate::attach::image_for_paste(&text, self.surface.as_ref())
+        };
+        if let Some(image) = image {
+            // Only a conversation with no model at all has nowhere to put a
+            // picture; a text-only model has the runtime caption it (a
+            // configured or auto-detected VL helper) or say so on send.
+            if let Err(reason) = images_reach_the_model(client) {
+                self.say_refused(&reason);
+                return false;
+            }
+            // Only a clipboard paste answers the hint. Read the mark
+            // outside the lock so a later look recognizes this image.
+            let off_the_clipboard = text.trim().is_empty();
+            let mark = if off_the_clipboard {
+                self.surface.clipboard_image_mark()
+            } else {
+                None
+            };
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            m.insert_image(image);
+            if off_the_clipboard {
+                m.clip.taken(mark);
+                m.clipboard_hint = false;
+            }
+        } else if !continued && text.is_empty() && self.surface.clipboard_unresponsive() {
+            // The empty paste was a picture's door and the picture's
+            // owner never answered: say so, rather than nothing at all.
+            self.say_refused(&t(Msg::ClipboardUnresponsive));
+            return false;
+        } else {
+            // A big block folds into a `[Pasted #N …]` marker rather than
+            // filling the composer; the body is put back at submit
+            // (`expand_pastes`). Paste the same block again to expand it.
+            let clean = sanitize_paste(&text);
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            let now = m.now;
+            if continued {
+                m.insert_paste_continuation(&clean, now);
+            } else {
+                m.insert_paste(&clean, now);
+            }
+        }
+        // The line changed, so the slash menu may need to change with it —
+        // the same refresh the fall-through path gives every line edit.
+        self.refresh_menu();
+        false
+    }
+
     /// Apply one action. Returns `true` to quit.
     fn act(&self, action: Action, client: &AgentClient) -> bool {
         use crate::moment::Activity;
@@ -10586,7 +10682,9 @@ impl Tui {
             action
         };
         let mut m = self.host.moment.write().expect("moment poisoned");
-        if let (Action::Paste(text), Some(sheet)) = (&action, m.sheet.as_mut()) {
+        if let (Action::Paste(text) | Action::PasteContinuation(text), Some(sheet)) =
+            (&action, m.sheet.as_mut())
+        {
             if let crate::sheet::Page::List(list) = &mut sheet.page {
                 let filter = crate::text::one_line(&crate::text::for_buffer(text));
                 if !filter.is_empty() {
@@ -10713,9 +10811,11 @@ impl Tui {
             | Action::DeleteWord
             | Action::DeleteToStart
             | Action::DeleteToEnd => m.completion_held = true,
-            Action::Insert(_) | Action::Paste(_) | Action::Submit | Action::Clear => {
-                m.completion_held = false
-            }
+            Action::Insert(_)
+            | Action::Paste(_)
+            | Action::PasteContinuation(_)
+            | Action::Submit
+            | Action::Clear => m.completion_held = false,
             _ => {}
         }
         // The renderer hides the suggestion while a draft is present. Editing
@@ -10748,6 +10848,7 @@ impl Tui {
                 | Action::Clear
                 | Action::DeleteWord
                 | Action::Paste(_)
+                | Action::PasteContinuation(_)
                 | Action::AttachImage
         ) {
             m.history_at = None;
@@ -11193,58 +11294,15 @@ impl Tui {
                 }
             }
             Action::Paste(text) => {
-                // Release the moment lock before probing the paste as a file path:
-                // `image_from_path` may read and decode a file up to
-                // `MAX_PATH_IMAGE_BYTES`, and holding the write lock across that
-                // would freeze every reader of the moment for the whole read.
+                // Lock released before `apply_paste`: it may read and decode
+                // an image file (see its doc).
                 drop(m);
-                // A pasted image-*file* path is an attachment intent, not prose:
-                // WeChat/iTerm2 save the clipboard image to a temp file and paste
-                // its path, and Finder drag/copy types the path (or a `file://`
-                // URL). Load the bytes now and drop in an `[Image #N]` marker
-                // instead of leaving the raw path in the composer. A blank paste
-                // can recover a clipboard image. A terminal that sends nothing
-                // for Cmd+V never enters this branch.
-                if let Some(image) = crate::attach::image_for_paste(&text, self.surface.as_ref()) {
-                    // Only a conversation with no model at all has nowhere to put a
-                    // picture; a text-only model has the runtime caption it (a
-                    // configured or auto-detected VL helper) or say so on send.
-                    if let Err(reason) = images_reach_the_model(client) {
-                        self.say_refused(&reason);
-                        return false;
-                    }
-                    // Only a clipboard paste answers the hint. Read the mark
-                    // outside the lock so a later look recognizes this image.
-                    let off_the_clipboard = text.trim().is_empty();
-                    let mark = if off_the_clipboard {
-                        self.surface.clipboard_image_mark()
-                    } else {
-                        None
-                    };
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    m.insert_image(image);
-                    if off_the_clipboard {
-                        m.clip.taken(mark);
-                        m.clipboard_hint = false;
-                    }
-                } else if text.is_empty() && self.surface.clipboard_unresponsive() {
-                    // The empty paste was a picture's door and the picture's
-                    // owner never answered: say so, rather than nothing at all.
-                    self.say_refused(&t(Msg::ClipboardUnresponsive));
-                    return false;
-                } else {
-                    // A big block folds into a `[Pasted #N …]` marker rather than
-                    // filling the composer; the body is put back at submit
-                    // (`expand_pastes`). Paste the same block again to expand it.
-                    let clean = sanitize_paste(&text);
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    let now = m.now;
-                    m.insert_paste(&clean, now);
-                }
-                // The line changed, so the slash menu may need to change with it —
-                // the same refresh the fall-through path gives every line edit.
-                self.refresh_menu();
-                return false;
+                return self.apply_paste(text, false, client);
+            }
+            Action::PasteContinuation(text) => {
+                // Lock released before `apply_paste` for the same reason.
+                drop(m);
+                return self.apply_paste(text, true, client);
             }
             Action::AttachImage => {
                 // The clipboard is read with the moment unlocked: a read copies
@@ -14431,10 +14489,16 @@ async fn pump_input<S>(
             }
         }
         let chars: Vec<char> = held.iter().map(|(c, _, _)| *c).collect();
+        let continued = paste_continuation;
         let capped = held.len() == crate::surface::BURST_CAP;
-        let sent = if paste_continuation || capped || crate::surface::is_paste_burst(&chars) {
-            wake.send(Wake::Input(Input::Paste(chars.into_iter().collect())))
-                .is_ok()
+        let sent = if continued || capped || crate::surface::is_paste_burst(&chars) {
+            let text: String = chars.into_iter().collect();
+            let input = if continued {
+                Input::PasteContinuation(text)
+            } else {
+                Input::Paste(text)
+            };
+            wake.send(Wake::Input(input)).is_ok()
         } else {
             held.into_iter()
                 .all(|(_, event, receipt)| forward(event, receipt))
@@ -16774,18 +16838,23 @@ mod paste_burst_tests {
     fn enter() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     }
+    fn tab() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+    }
 
     /// Feed `script` — each event with the gap that precedes it — through the
     /// real pump, and collect what the screen was told.
     ///
-    /// **Real time, deliberately.** The gap between two characters IS the
-    /// judgement here: "60ms apart is a person typing" is a claim that has to
-    /// be tested by really waiting 60ms. On a virtual clock the pump's timeout
-    /// and the script's gap are two timers with no relationship to each other,
-    /// and the assertion would pass or fail on which one tokio picked — green
-    /// while saying nothing (`AGENTS.md`, 测试与构建命令: the lower-bound kind
-    /// of assertion is the one not to convert). The whole file below costs
-    /// under a fifth of a second.
+    /// The gap between two characters IS the judgement here, so the clock is
+    /// the caller's to choose by what is being claimed. A lower-bound claim —
+    /// "60ms apart is a person typing" — must really wait 60ms: real clock,
+    /// never converted (`AGENTS.md`, 测试与构建命令: the lower-bound kind is
+    /// the one not to convert). A window-arithmetic claim — 0/15ms gaps inside
+    /// the burst windows join, 60ms splits — runs under `start_paused`, where
+    /// the pump's timeout and the script's sleeps are tokio timers advanced in
+    /// deadline order: exact, and immune to the scheduler stalls that let a
+    /// real-clock exact vector drift under load. The whole module costs under
+    /// half a second.
     async fn pumped(script: Vec<(u64, Event)>) -> Vec<Input> {
         pumped_with(script, false).await
     }
@@ -16810,8 +16879,11 @@ mod paste_burst_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         super::pump_input(events, tx, move || handed_back, alternate_scroll, || None).await;
         let mut seen = Vec::new();
-        while let Ok(Wake::Input(input)) = rx.try_recv() {
-            seen.push(input);
+        while let Ok(wake) = rx.try_recv() {
+            match wake {
+                Wake::Input(input) => seen.push(input),
+                _ => break,
+            }
         }
         seen
     }
@@ -16885,15 +16957,80 @@ mod paste_burst_tests {
         let seen = pumped(script).await;
         let (host, tui) = assemble(Headless::new(80, 24));
         for input in seen {
-            let Input::Paste(text) = input else {
-                panic!("paste leaked a key")
+            let action = match input {
+                Input::Paste(text) => Action::Paste(text),
+                Input::PasteContinuation(text) => Action::PasteContinuation(text),
+                _ => panic!("paste leaked a key"),
             };
-            tui.act(Action::Paste(text), &tui.client);
+            tui.act(action, &tui.client);
         }
         let moment = host.moment.read().unwrap();
         assert_eq!(
             crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
             text
+        );
+        assert!(!moment.pending_working && !moment.turn_open);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_capped_paste_preserves_single_line_and_lone_newline_tails() {
+        let cap = crate::surface::BURST_CAP;
+        for tail in ["abc\n", "\n"] {
+            let text = format!("{}{tail}", "x".repeat(cap));
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen.len(), 2);
+            assert!(matches!(&seen[0], Input::Paste(chunk) if chunk.len() == cap));
+            assert!(
+                matches!(&seen[1], Input::PasteContinuation(chunk) if chunk == tail),
+                "second chunk after BURST_CAP must carry explicit PasteContinuation: {seen:?}"
+            );
+            let (host, tui) = assemble(Headless::new(80, 24));
+            // Advance `m.now` by a large jump between chunks to prove continuation
+            // preservation does not depend on a wall-clock window between chunks.
+            for (i, input) in seen.into_iter().enumerate() {
+                host.moment.write().unwrap().now =
+                    crate::moment::Timestamp::millis((i as u64) * 5_000);
+                let action = match input {
+                    Input::Paste(chunk) => Action::Paste(chunk),
+                    Input::PasteContinuation(chunk) => Action::PasteContinuation(chunk),
+                    _ => panic!("paste leaked a key"),
+                };
+                tui.act(action, &tui.client);
+            }
+            let moment = host.moment.read().unwrap();
+            assert_eq!(
+                crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
+                text,
+                "tail={tail:?} after BURST_CAP must not lose its trailing newline"
+            );
+            assert!(!moment.pending_working && !moment.turn_open);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_capped_paste_with_identical_burst_cap_chunks_keeps_all_characters() {
+        let text = "x".repeat(crate::surface::BURST_CAP * 2);
+        let script: Vec<(u64, Event)> = text.chars().map(|c| (0, press(c))).collect();
+        let seen = pumped(script).await;
+        assert_eq!(seen.len(), 2);
+        let (host, tui) = assemble(Headless::new(80, 24));
+        for input in seen {
+            let action = match input {
+                Input::Paste(chunk) => Action::Paste(chunk),
+                Input::PasteContinuation(chunk) => Action::PasteContinuation(chunk),
+                _ => panic!("paste leaked a key"),
+            };
+            tui.act(action, &tui.client);
+        }
+        let moment = host.moment.read().unwrap();
+        assert_eq!(
+            crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
+            text,
+            "identical BURST_CAP chunks must preserve all 16384 characters without double-paste expansion"
         );
         assert!(!moment.pending_working && !moment.turn_open);
     }
@@ -17324,6 +17461,653 @@ mod paste_burst_tests {
                 Input::Key(KeyPress::plain(Key::Esc)),
             ]
         );
+    }
+
+    /// `/quit` + Enter in one write (or within the burst window) must stay the
+    /// six keystrokes it was typed as — never one `Input::Paste`. The exact
+    /// vector runs off the wall clock like `fast_text_followed_by_enter_submits_instead_of_inserting_newline`:
+    /// both gaps sit under the burst windows, so this pins window arithmetic,
+    /// not "60ms apart is a person typing" (which
+    /// `typing_a_line_and_pressing_enter_is_still_three_keystrokes` really
+    /// waits for). Driving the real `Tui::run` loop with these keys is
+    /// `fast_quit_followed_by_enter_is_not_swallowed_and_quits`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_quit_burst_stays_the_keystrokes_it_was_typed_as() {
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "/quit".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            assert_eq!(
+                pumped(script).await,
+                vec![
+                    Input::Key(KeyPress::ch('/')),
+                    Input::Key(KeyPress::ch('q')),
+                    Input::Key(KeyPress::ch('u')),
+                    Input::Key(KeyPress::ch('i')),
+                    Input::Key(KeyPress::ch('t')),
+                    Input::Key(KeyPress::plain(Key::Enter)),
+                ],
+                "gap={gap_ms}ms must forward Enter as a key, not Input::Paste"
+            );
+        }
+    }
+
+    /// Fast `/quit` + Enter (in one write, or Enter arriving within the burst
+    /// window) must stay keystrokes, route through the real `Tui::run` loop
+    /// (including the open slash menu's `Enter` -> `slash_menu_key` ->
+    /// `take_command("quit")` -> `Action::Quit` path, and the closed-menu
+    /// `Action::Submit` fallback), and exit cleanly.
+    ///
+    /// Virtual clock, like its companion `fast_quit_burst_stays_the_keystrokes_it_was_typed_as`:
+    /// the gaps are inside the burst windows (window arithmetic, not a
+    /// real-wait lower bound), and consuming `pump_input`'s output key by key
+    /// must not drift with scheduler stalls. The 10s bounds below are virtual
+    /// safety nets that fire only if the loop deadlocks — no wall clock is
+    /// being waited on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_quit_followed_by_enter_is_not_swallowed_and_quits() {
+        struct IdleHost;
+        #[async_trait::async_trait]
+        impl HostControl for IdleHost {
+            async fn call(
+                &self,
+                cmd: HostCommand,
+            ) -> Result<HostReply, atomcode_host_api::HostError> {
+                match cmd {
+                    HostCommand::Readiness { .. } => Ok(HostReply::Readiness {
+                        ready: true,
+                        why: None,
+                        fix: None,
+                    }),
+                    _ => Ok(HostReply::Done),
+                }
+            }
+            fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+                mpsc::unbounded_channel().1
+            }
+        }
+
+        // 1. Menu-open production path: `/quit` + Enter arrives through `pump_input`
+        // and is fed into the live `Tui::run` loop. What the classifier must have
+        // done with these keys (`/quit` + Enter stays six keystrokes, never one
+        // paste) is the exact-vector assertion in
+        // `fast_quit_burst_stays_the_keystrokes_it_was_typed_as`, off the wall
+        // clock; here they are only consumed, and the `Input::Key` match below
+        // says each one arrived as a key.
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "/quit".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            let seen = pumped(script).await;
+
+            let headless = Headless::new(80, 24);
+            let (host, tui) = assemble(headless.clone());
+            tui.keys.add(&crate::keymap::Default_).unwrap();
+            host.commands
+                .add(Arc::new(crate::commands::ScreenCommands))
+                .unwrap();
+            // The 10s bounds below are virtual-time safety nets, not wall-clock
+            // allowances: paused time advances only when every task is idle, so
+            // a bound firing means the loop deadlocked, not that the runner is
+            // loaded. The assertions stay strict.
+
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+            let responder = tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        AgentCommand::Tagged { id, command } => {
+                            let _ = ev_tx.send(AgentEvent::Accepted {
+                                command: id,
+                                turn: None,
+                                steered: false,
+                            });
+                            if matches!(*command, AgentCommand::Subscribe { .. }) {
+                                let _ = ev_tx.send(AgentEvent::Described {
+                                    description: Box::new(AgentDescription {
+                                        session: "lead".into(),
+                                        ..Default::default()
+                                    }),
+                                });
+                                let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                    session: "lead".into(),
+                                    status: AgentStatus::Idle,
+                                });
+                            }
+                        }
+                        AgentCommand::Subscribe { .. } => {
+                            let _ = ev_tx.send(AgentEvent::Described {
+                                description: Box::new(AgentDescription {
+                                    session: "lead".into(),
+                                    ..Default::default()
+                                }),
+                            });
+                            let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                session: "lead".into(),
+                                status: AgentStatus::Idle,
+                            });
+                        }
+                        AgentCommand::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            });
+
+            let ctx = atomcode_plexus::App::new(
+                atomcode_plexus::PluginRegistry::new(),
+                atomcode_plexus::ConfigTree::default(),
+            )
+            .context();
+            let _ = ctx.provide::<ConnectionSvc>(Arc::new(Connection::new(HostConnection {
+                session: "lead".into(),
+                commands: cmd_tx,
+                events: ev_rx,
+                control: Arc::new(IdleHost),
+            })));
+            let _ = ctx.provide::<SurfaceSvc>(headless.clone());
+
+            let ui = Arc::new(tui);
+            let run_ui = Arc::clone(&ui);
+            let run_ctx = ctx.clone();
+            let run_task = tokio::spawn(async move { run_ui.run(&run_ctx, None).await });
+
+            let mut keys_iter = seen.into_iter();
+            for _ in 0..5 {
+                let Some(Input::Key(kp)) = keys_iter.next() else {
+                    panic!("expected keystroke for /quit");
+                };
+                headless.press(kp);
+            }
+            // Wait until the real loop processed `/quit` and opened the slash menu.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                if host.menu_open() && host.menu_selected().as_deref() == Some("quit") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                host.menu_open() && host.menu_selected().as_deref() == Some("quit"),
+                "gap={gap_ms}ms: /quit completion menu must open inside Tui::run"
+            );
+
+            let Some(Input::Key(enter_kp)) = keys_iter.next() else {
+                panic!("expected Enter key");
+            };
+            headless.press(enter_kp);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), run_task)
+                .await
+                .unwrap_or_else(|_| panic!("gap={gap_ms}ms: Tui::run did not exit on /quit + Enter via open slash menu"))
+                .expect("Tui::run task panicked");
+            assert_eq!(
+                result,
+                Ok(()),
+                "gap={gap_ms}ms: Tui::run must exit cleanly with Ok(())"
+            );
+            assert!(host.moment.read().unwrap().input.is_empty());
+            tokio::time::timeout(std::time::Duration::from_secs(10), responder)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("gap={gap_ms}ms: responder must exit cleanly on Shutdown")
+                })
+                .unwrap_or_else(|_| panic!("gap={gap_ms}ms: responder task panicked"));
+        }
+
+        // 2. Closed-menu production path: Esc dismisses `/quit` menu, then Enter
+        // routes through Action::Submit -> run_typed_command -> Wake::Act(Quit).
+        let headless = Headless::new(80, 24);
+        let (host, tui) = assemble(headless.clone());
+        tui.keys.add(&crate::keymap::Default_).unwrap();
+        host.commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    AgentCommand::Tagged { id, command } => {
+                        let _ = ev_tx.send(AgentEvent::Accepted {
+                            command: id,
+                            turn: None,
+                            steered: false,
+                        });
+                        if matches!(*command, AgentCommand::Subscribe { .. }) {
+                            let _ = ev_tx.send(AgentEvent::Described {
+                                description: Box::new(AgentDescription {
+                                    session: "lead".into(),
+                                    ..Default::default()
+                                }),
+                            });
+                            let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                session: "lead".into(),
+                                status: AgentStatus::Idle,
+                            });
+                        }
+                    }
+                    AgentCommand::Subscribe { .. } => {
+                        let _ = ev_tx.send(AgentEvent::Described {
+                            description: Box::new(AgentDescription {
+                                session: "lead".into(),
+                                ..Default::default()
+                            }),
+                        });
+                        let _ = ev_tx.send(AgentEvent::StatusChanged {
+                            session: "lead".into(),
+                            status: AgentStatus::Idle,
+                        });
+                    }
+                    AgentCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+        let ctx = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::default(),
+        )
+        .context();
+        let _ = ctx.provide::<ConnectionSvc>(Arc::new(Connection::new(HostConnection {
+            session: "lead".into(),
+            commands: cmd_tx,
+            events: ev_rx,
+            control: Arc::new(IdleHost),
+        })));
+        let _ = ctx.provide::<SurfaceSvc>(headless.clone());
+
+        let ui = Arc::new(tui);
+        let run_ui = Arc::clone(&ui);
+        let run_ctx = ctx.clone();
+        let run_task = tokio::spawn(async move { run_ui.run(&run_ctx, None).await });
+        for kp in [
+            KeyPress::ch('/'),
+            KeyPress::ch('q'),
+            KeyPress::ch('u'),
+            KeyPress::ch('i'),
+            KeyPress::ch('t'),
+        ] {
+            headless.press(kp);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !host.menu_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(host.menu_open());
+        headless.press(KeyPress::plain(Key::Esc));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && host.menu_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!host.menu_open(), "Esc must dismiss the slash menu");
+        headless.press(KeyPress::plain(Key::Enter));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run_task)
+            .await
+            .expect("Tui::run did not exit on closed-menu /quit + Enter")
+            .expect("Tui::run task panicked");
+        assert_eq!(result, Ok(()));
+        assert!(host.moment.read().unwrap().input.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(10), responder)
+            .await
+            .expect("responder must exit cleanly on Shutdown")
+            .expect("responder task panicked");
+    }
+
+    /// Slow-link split of a multi-line paste whose first line is long: the first
+    /// chunk lands as a paste (its line is over `SINGLE_LINE_ENTER_MAX_CHARS`),
+    /// and the text that arrives after the stall must join *below* it, not be
+    /// glued onto it — the trailing newline of that chunk is load-bearing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_delayed_long_first_line_keeps_its_newline_before_the_next_chunk() {
+        let long = "a".repeat(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 20);
+        let mut script: Vec<(u64, Event)> = long.chars().map(|c| (0, press(c))).collect();
+        script.push((0, enter()));
+        script.push((60, press('s')));
+        script.push((0, press('e')));
+        script.push((0, press('c')));
+        let seen = pumped(script).await;
+        assert!(matches!(&seen[0], Input::Paste(text) if text == &format!("{long}\n")));
+        let (host, tui) = assemble(Headless::new(80, 24));
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+        for input in seen {
+            match input {
+                Input::Paste(chunk) => {
+                    tui.act(Action::Paste(chunk), &tui.client);
+                }
+                Input::Key(kp) => {
+                    tui.act(keys.resolve(kp).expect("bound key"), &tui.client);
+                }
+                other => panic!("unexpected input {other:?}"),
+            }
+        }
+        let moment = host.moment.read().unwrap();
+        assert_eq!(
+            moment.input,
+            format!("{long}\nsec"),
+            "the newline between slow-link chunks must not glue the lines together"
+        );
+    }
+
+    /// A long first line (`> SINGLE_LINE_ENTER_MAX_CHARS`) followed by `\n`
+    /// must remain a paste burst (never leaking an `Enter` submit), even when
+    /// subsequent lines arrive after a >40ms stall.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_first_line_of_delayed_paste_does_not_leak_enter() {
+        let first = "a".repeat(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 20);
+        let expected_first = format!("{first}\n");
+
+        // 1. Delayed second line (> BURST_ACTIVE after first line): first chunk
+        // still stays Input::Paste and never leaks Key::Enter.
+        let mut delayed: Vec<(u64, Event)> = first.chars().map(|c| (0, press(c))).collect();
+        delayed.push((0, enter()));
+        delayed.push((60, press('b')));
+        delayed.push((0, press('c')));
+        let seen = pumped(delayed).await;
+        assert!(
+            !seen.iter().any(|input| matches!(
+                input,
+                Input::Key(KeyPress {
+                    key: Key::Enter,
+                    ..
+                })
+            )),
+            "long pasted line must never leak Key::Enter: {seen:?}"
+        );
+        assert!(matches!(&seen[0], Input::Paste(text) if text == &expected_first));
+
+        // 2. Second line within BURST_ACTIVE: both lines arrive as one paste.
+        let mut bridged: Vec<(u64, Event)> = first.chars().map(|c| (0, press(c))).collect();
+        bridged.push((0, enter()));
+        bridged.push((20, press('b')));
+        bridged.push((0, press('c')));
+        let seen = pumped(bridged).await;
+        assert_eq!(seen, vec![Input::Paste(format!("{first}\nbc"))]);
+    }
+
+    /// JetBrains' terminal commits one IME candidate as a character followed by
+    /// Enter. Replaying that Enter would submit the candidate as a message; the
+    /// whole burst must stay one paste, which `insert_paste` turns into clean
+    /// composer text (no trailing newline, no turn).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ime_single_candidate_commit_stays_a_clean_paste() {
+        for text in ["好\n", "a\n"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("好\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!(m.input, "好");
+        assert!(
+            !m.pending_working && !m.turn_open,
+            "the candidate must not be submitted"
+        );
+    }
+
+    /// JetBrains' terminal commits a multi-character candidate the same way —
+    /// the candidate followed by Enter. Replaying that Enter would submit
+    /// `"你好"` as a message; the whole burst must stay one paste, which
+    /// `insert_paste` turns into clean composer text (no trailing newline, no
+    /// turn).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ime_multi_character_candidate_stays_a_clean_paste() {
+        for text in ["你好\n", "ありがとう\n"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("你好\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!(m.input, "你好");
+        assert!(
+            !m.pending_working && !m.turn_open,
+            "the candidate must not be submitted"
+        );
+    }
+
+    /// Pasted text keeps its tabs. Replayed as keystrokes a Tab would operate
+    /// on the UI (accept the ghost completion, focus the team panel, cycle
+    /// the mode) instead of landing the character, so the run is a paste and
+    /// `insert_paste` lands the tab as text. The tab is driven as a real
+    /// `KeyCode::Tab` — what a terminal sends for the byte a pasted tab
+    /// becomes — and the `Char('\t')` construction pins the same path.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pasted_tab_lands_as_text_not_a_key_operation() {
+        for tab_event in [tab(), press('\t')] {
+            let script: Vec<(u64, Event)> = "foo\tbar\n"
+                .chars()
+                .map(|c| {
+                    (
+                        0,
+                        match c {
+                            '\n' => enter(),
+                            '\t' => tab_event.clone(),
+                            _ => press(c),
+                        },
+                    )
+                })
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste("foo\tbar\n".into())]);
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("foo\tbar\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        // The tab lands as text — `text::for_buffer` expands it to four
+        // spaces, the paste policy — never as a key operation.
+        assert_eq!(m.input, "foo    bar", "the tab must land as text");
+        assert!(!m.turn_open, "landing a pasted tab must not submit");
+    }
+
+    /// A typed Tab-accept and Enter arriving buffered must stay keystrokes:
+    /// the trailing tab is this composer's own key, and swallowing it into
+    /// text would lose the completion and the Enter.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_trailing_typed_tab_stays_a_key_not_pasted_text() {
+        let mut script: Vec<(u64, Event)> = "run the".chars().map(|c| (0, press(c))).collect();
+        script.push((0, tab()));
+        script.push((0, enter()));
+        let seen = pumped(script).await;
+        assert_eq!(
+            seen,
+            vec![
+                Input::Key(KeyPress::ch('r')),
+                Input::Key(KeyPress::ch('u')),
+                Input::Key(KeyPress::ch('n')),
+                Input::Key(KeyPress::ch(' ')),
+                Input::Key(KeyPress::ch('t')),
+                Input::Key(KeyPress::ch('h')),
+                Input::Key(KeyPress::ch('e')),
+                Input::Key(KeyPress::plain(Key::Tab)),
+                Input::Key(KeyPress::plain(Key::Enter)),
+            ],
+            "the tab-accept must reach the composer as a Tab key"
+        );
+    }
+
+    /// A blank continuation chunk is whitespace carried by a split paste, not
+    /// the "empty paste takes the clipboard image" gesture. With a picture on
+    /// the clipboard it must still land as text; the gesture itself — a
+    /// standalone blank paste — still recovers the image.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_blank_continuation_chunk_never_grabs_a_clipboard_image() {
+        let headless = Headless::new(80, 24);
+        headless.set_clipboard_image(atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        });
+        let (host, tui) = assemble(headless.clone());
+        // A described model, so an image may legitimately join the composer.
+        tui.client.follow("lead");
+        tui.client.describe(&AgentDescription {
+            session: "lead".into(),
+            model: Some("mock-model".into()),
+            ..AgentDescription::default()
+        });
+
+        tui.act(Action::Paste("draft".into()), &tui.client);
+        tui.act(Action::PasteContinuation("\n".into()), &tui.client);
+        {
+            let m = host.moment.read().unwrap();
+            assert!(!m.input.contains("[Image #"), "{}", m.input);
+            assert_eq!(
+                m.input, "draft\n",
+                "the blank chunk must land as whitespace"
+            );
+            assert!(m.attachments.is_empty(), "no attachment may be created");
+        }
+
+        // The gesture itself is untouched: a standalone blank paste recovers
+        // the clipboard image.
+        tui.act(Action::Clear, &tui.client);
+        tui.act(Action::Paste(String::new()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert!(m.input.contains("[Image #"), "{}", m.input);
+        assert!(!m.attachments.is_empty());
+    }
+
+    /// Fast ordinary text + Enter (0ms or 15ms) must submit and clear the
+    /// composer instead of being turned into a paste that leaves `abc\n`.
+    ///
+    /// Virtual time, unlike [`pumped`]'s real-wait callers: both gaps sit
+    /// under the burst windows, so what is pinned here is window arithmetic,
+    /// not "60ms apart is a person typing" — that lower-bound claim stays
+    /// with `typing_a_line_and_pressing_enter_is_still_three_keystrokes`,
+    /// which really waits. Off the wall clock the exact vector cannot drift
+    /// with scheduler load the way real-clock aggregation asserts do
+    /// (`AGENTS.md`, 测试与构建命令: convert everything but the lower-bound
+    /// kind).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_text_followed_by_enter_submits_instead_of_inserting_newline() {
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "abc".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            let seen = pumped(script).await;
+            assert_eq!(
+                seen,
+                vec![
+                    Input::Key(KeyPress::ch('a')),
+                    Input::Key(KeyPress::ch('b')),
+                    Input::Key(KeyPress::ch('c')),
+                    Input::Key(KeyPress::plain(Key::Enter)),
+                ],
+                "gap={gap_ms}ms must forward Enter as a key"
+            );
+
+            let (host, tui) = assemble(Headless::new(80, 24));
+            for input in seen {
+                let Input::Key(kp) = input else {
+                    panic!("expected keystroke for abc + Enter");
+                };
+                let action = keys.resolve(kp).expect("bound key");
+                assert!(!tui.act(action, &tui.client));
+            }
+            let m = host.moment.read().unwrap();
+            assert_eq!(
+                m.input, "",
+                "gap={gap_ms}ms: submitted line must clear composer, not leave 'abc\\n'"
+            );
+            assert_eq!(
+                m.last_sent.as_deref().map(String::as_str),
+                Some("abc"),
+                "gap={gap_ms}ms: submitted text must be exact 'abc'"
+            );
+        }
+    }
+
+    /// Multi-line pastes without bracketed paste must still be emitted as
+    /// `Input::Paste` and never trigger `Submit`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multi_line_pastes_without_bracketed_paste_stay_pastes_and_never_submit() {
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+
+        for text in ["one\ntwo", "ab\ncd\n", "中文\n后文"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+
+            let (host, tui) = assemble(Headless::new(80, 24));
+            for input in seen {
+                let action = match input {
+                    Input::Paste(pasted) => Action::Paste(pasted),
+                    Input::Key(kp) => keys.resolve(kp).expect("bound key"),
+                    other => panic!("unexpected input {other:?}"),
+                };
+                assert!(!tui.act(action, &tui.client));
+            }
+            let m = host.moment.read().unwrap();
+            assert_eq!(m.input, text);
+            assert!(
+                !m.pending_working && !m.turn_open,
+                "{text:?} must not submit"
+            );
+        }
+    }
+
+    /// Pasting `"/quit\n"` into an empty composer (e.g. bracketed paste) strips
+    /// the trailing newline and keeps the `/quit` completion menu working,
+    /// while an explicit newline action (`Shift+Enter` / `Alt+Enter`) closes the
+    /// slash menu instead of keeping a stale command highlighted.
+    #[test]
+    fn pasting_quit_with_trailing_newline_keeps_composer_clean_and_shows_menu() {
+        let (host, tui) = assemble(Headless::new(80, 24));
+        host.commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+
+        assert!(!tui.act(Action::Paste("/quit\n".into()), &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "/quit");
+        assert!(
+            host.menu_open(),
+            "/quit completion menu should stay open after pasting '/quit\\n'"
+        );
+        assert_eq!(host.menu_selected().as_deref(), Some("quit"));
+
+        // An explicit line break (Shift+Enter / Alt+Enter -> Action::Newline)
+        // must close the slash menu so a following Enter does not execute the
+        // previously highlighted command.
+        assert!(!tui.act(Action::Newline, &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "/quit\n");
+        assert!(
+            !host.menu_open(),
+            "explicit newline after /quit must close the slash menu"
+        );
+
+        // Same for a bare "/" followed by Action::Newline: menu must close.
+        let (host2, tui2) = assemble(Headless::new(80, 24));
+        host2
+            .commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+        assert!(!tui2.act(Action::Insert('/'), &tui2.client));
+        assert!(host2.menu_open(), "bare '/' opens the slash menu");
+        assert!(!tui2.act(Action::Newline, &tui2.client));
+        assert_eq!(host2.moment.read().unwrap().input, "/\n");
+        assert!(
+            !host2.menu_open(),
+            "explicit newline after '/' must close the slash menu"
+        );
+
+        // Ordinary single-line paste with a trailing newline leaves no stray `\n`.
+        let (host3, tui3) = assemble(Headless::new(80, 24));
+        assert!(!tui3.act(Action::Paste("abc\n".into()), &tui3.client));
+        assert_eq!(host3.moment.read().unwrap().input, "abc");
     }
 }
 

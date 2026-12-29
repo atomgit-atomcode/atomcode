@@ -149,6 +149,9 @@ pub enum Input {
     Key(KeyPress),
     /// A bracketed paste, delivered whole rather than as N keystrokes.
     Paste(String),
+    /// A continuation chunk of a paste that hit [`BURST_CAP`], preserving its
+    /// trailing newline explicitly rather than relying on a wall-clock window.
+    PasteContinuation(String),
     /// A pointer event at a cell, in the frame's own coordinates.
     Mouse(Click, u16, u16),
     Resize(u16, u16),
@@ -3478,6 +3481,11 @@ pub const BURST_ACTIVE: std::time::Duration = std::time::Duration::from_millis(4
 /// The most characters gathered into one synthesised paste.
 pub const BURST_CAP: usize = 8192;
 
+/// Maximum non-newline characters in a single-line run ending with one `\n`
+/// that is treated as fast typing followed by Enter rather than a pasted line
+/// whose next chunk was delayed past [`BURST_ACTIVE`].
+pub const SINGLE_LINE_ENTER_MAX_CHARS: usize = 256;
+
 /// `Some(true)` for a bare ↑ press/repeat, `Some(false)` for a bare ↓, `None` for
 /// anything else — the keys a terminal turns the wheel into (`pump_input`).
 pub fn bare_arrow(event: &crossterm::event::Event) -> Option<bool> {
@@ -3523,20 +3531,46 @@ pub fn burst_char(event: &crossterm::event::Event) -> Option<char> {
 
 /// Whether a run of keystrokes that arrived too fast to be typed is a paste.
 ///
-/// **It has to contain a newline.** That is not a heuristic about what pastes
+/// **It has to be a multi-line run.** That is not a heuristic about what pastes
 /// look like, it is the whole of the damage being prevented: a single-line
-/// paste replayed as keystrokes simply types itself and no harm is done, while
-/// a multi-line one **submits every line as its own message** — the person
-/// pastes twenty lines and sends twenty messages, and there is no undoing that
-/// from the composer.
+/// paste replayed as keystrokes simply types itself and no harm is done — with
+/// one exception: a tab inside the text never types itself (Tab never inserts
+/// one in this composer; the key accepts a completion, moves focus to the
+/// team, cycles the mode), so it can only have come from a paste and lands as
+/// text. A tab at the end of the typed line is different — it is this
+/// composer's own key, and a buffered keystroke batch must land it as that
+/// operation, not swallow it into text. While a multi-line run **submits every
+/// line as its own message** — the person pastes twenty lines and sends twenty
+/// messages, and there is no undoing that from the composer. Likewise, a short
+/// single line ending with one trailing
+/// newline (`"abc\n"`, `"/quit\n"`) is fast typing followed by Enter and must
+/// remain keystrokes so Enter submits instead of inserting a literal newline.
+/// Two shapes arrive the same way and are not typing: an input method
+/// committing a candidate — a lone character plus Enter (`"好\n"`, `"a\n"`),
+/// or any full-width character in the line (`"你好\n"`), which nobody types
+/// fast — where replaying Enter would submit the candidate as a message.
+/// Those stay pastes, which `insert_paste` turns into clean composer text.
+/// Longer single-line chunks also stay protected as pastes in case a slow
+/// multi-line paste paused past [`BURST_ACTIVE`] after a long first line.
 ///
-/// The one false positive worth excluding is an IME: JetBrains' terminal
-/// commits each candidate as a character followed by Enter, which arrives as
-/// exactly this shape. Three or more lines averaging a character each is that
-/// and nothing else — a real paste of three lines has words in them.
+/// The other false positive worth excluding is an IME's run of candidates:
+/// JetBrains' terminal commits each candidate as a character followed by
+/// Enter, so three or more such pairs arrive as lines averaging a character
+/// each — that and nothing else; a real paste of three lines has words in them.
 pub fn is_paste_burst(chars: &[char]) -> bool {
     if chars.len() < 2 {
         return false;
+    }
+    // A tab inside the text (followed by anything but the trailing newline) is
+    // pasted text: replaying it would operate on the UI instead of landing the
+    // character. A tab at the end of the line stays the composer's own key and
+    // falls through to the newline rules below.
+    let interior_tab = chars
+        .iter()
+        .enumerate()
+        .any(|(i, c)| *c == '\t' && chars[i + 1..].iter().any(|next| *next != '\n'));
+    if interior_tab {
+        return true;
     }
     let newlines = chars.iter().filter(|c| **c == '\n').count();
     if newlines == 0 || !chars.iter().any(|c| !c.is_whitespace()) {
@@ -3544,8 +3578,32 @@ pub fn is_paste_burst(chars: &[char]) -> bool {
     }
     let lines = newlines + 1;
     let printed = chars.len() - newlines;
+    // A lone character plus Enter is one IME candidate commit (`"好\n"`), and
+    // a full-width character says the same of a longer one (`"你好\n"`):
+    // nobody types full-width text fast. Keep them pastes so `insert_paste`
+    // lands the candidate instead of replaying Enter into a submit. Anything
+    // else longer before the newline is fast typing (a tab inside the text is
+    // already a paste above; a trailing tab stays the composer's own key).
+    // The width scan sits last,
+    // behind the cheap guards: only a strip-exemption candidate pays for it.
+    if newlines == 1
+        && chars.last() == Some(&'\n')
+        && printed > 1
+        && printed <= SINGLE_LINE_ENTER_MAX_CHARS
+        && !chars[..chars.len() - 1].iter().any(|c| ime_composed(*c))
+    {
+        return false;
+    }
     // Mean of one character per line or less: an IME's candidates, not prose.
     !(lines >= 3 && printed <= lines)
+}
+
+/// Whether an input method composed this character: no keystroke produces a
+/// full-width one, so a fast run with one in it is a commit, not typing.
+/// Unicode width is the authority here, not a table of our own
+/// (`crate::width::the_authority_is_unicode_width_not_our_own_table`).
+fn ime_composed(c: char) -> bool {
+    unicode_width::UnicodeWidthChar::width(c) == Some(2)
 }
 
 /// Only repeat editing/navigation keys. Repeating Enter or a command chord
@@ -4297,24 +4355,127 @@ mod tests {
         assert_eq!(theme((0x00, 0x2b, 0x36)), Theme::Dark);
     }
 
-    /// A run of keystrokes is a paste only when a newline is in it — because a
-    /// newline is the whole of the damage.
+    /// A run of keystrokes is a paste only when a multi-line break is in it —
+    /// because multiple lines are the whole of the damage.
     ///
     /// The reverse is what this really pins: **too eager and a fast typist's
-    /// `hi<Enter>` stops being sent**, which is worse than the bug. So a run
-    /// with no newline is never a paste however long it is, and a single
-    /// keystroke never is either.
+    /// `hi<Enter>` or `/quit<Enter>` stops being sent**, which is worse than
+    /// the bug. So a run with no newline is never a paste however long it is
+    /// (unless it carries a tab inside the text — see
+    /// `a_tab_inside_the_text_is_pasted_a_trailing_tab_stays_the_key`), a
+    /// single keystroke never is either, and a single line followed by one
+    /// trailing newline stays keystrokes so Enter submits.
     #[test]
-    fn a_burst_is_a_paste_only_when_a_newline_is_in_it() {
+    fn a_burst_is_a_paste_only_on_a_multi_line_break() {
         let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
         assert!(run("one\ntwo"), "two lines is the case this exists for");
         assert!(run("fn main() {\n    todo!()\n}"), "pasted code");
-        assert!(run("a\n"), "a line and its newline");
+        assert!(
+            run("ab\ncd\n"),
+            "two lines with a trailing newline is still a multi-line paste"
+        );
+        assert!(run("中文\n后文"), "multi-line CJK paste");
 
+        assert!(!run("abc\n"), "single line + trailing newline is Enter");
+        assert!(
+            !run("/quit\n"),
+            "slash command + trailing newline must submit"
+        );
         assert!(!run("hello"), "no newline: typing it does no harm");
         assert!(!run("h"), "one keystroke is a keystroke");
         assert!(!run(""), "nothing is nothing");
         assert!(!run("\n\n"), "whitespace alone carries nothing to paste");
+
+        let at_cap = format!("{}\n", "a".repeat(SINGLE_LINE_ENTER_MAX_CHARS));
+        let over_cap = format!("{}\n", "a".repeat(SINGLE_LINE_ENTER_MAX_CHARS + 1));
+        assert!(!run(&at_cap), "short single line at cap is still Enter");
+        assert!(
+            run(&over_cap),
+            "long single line over cap stays a paste burst to avoid premature submit"
+        );
+    }
+
+    /// A lone character plus one newline is JetBrains' IME committing a single
+    /// candidate. Replaying its Enter would submit the candidate as a message;
+    /// keeping it a paste lets `insert_paste` turn it into clean composer text,
+    /// same as the multi-candidate runs the IME density rule below protects.
+    #[test]
+    fn a_lone_character_with_trailing_newline_is_an_ime_commit_not_a_submit() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        assert!(run("好\n"), "an IME single-candidate commit");
+        assert!(run("a\n"), "the ASCII shape of the same commit");
+        // More than one plain ASCII character before the newline is fast
+        // typing: submit.
+        assert!(!run("ab\n"));
+        assert!(!run("abc\n"));
+    }
+
+    /// A multi-character candidate is committed the same way — the candidate
+    /// followed by Enter — and what says "candidate" is that nobody types
+    /// full-width text fast. Replaying that Enter would send `"你好"` as a
+    /// message; the shape stays a paste so the candidate only lands in the
+    /// composer, as baseline had it.
+    #[test]
+    fn a_full_width_line_with_trailing_newline_is_an_ime_commit_not_a_submit() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        assert!(run("你好\n"), "an IME multi-character candidate");
+        assert!(run("ありがとう\n"), "a longer one");
+        assert!(
+            run("abc你\n"),
+            "one composed character anywhere says commit"
+        );
+        // Plain typing before the newline is untouched: submit.
+        assert!(!run("ab\n"));
+        assert!(!run("hello world\n"));
+    }
+
+    /// A tab inside the text is pasted text: Tab never inserts one in this
+    /// composer, so replaying it would operate on the UI instead of landing
+    /// the character. A tab at the end of the typed line is this composer's
+    /// own key — accept the completion, take the suggestion, cycle the mode —
+    /// and a buffered keystroke batch must land it as that operation, not
+    /// swallow it into text.
+    #[test]
+    fn a_tab_inside_the_text_is_pasted_a_trailing_tab_stays_the_key() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        assert!(
+            run("foo\tbar\n"),
+            "pasted single line + Enter with a tab inside"
+        );
+        assert!(run("foo\tbar"), "and the newline-free shape");
+        assert!(run("\tfoo\n"), "tab-indented code is pasted text");
+        // A trailing tab is the typed Tab key: accept + Enter must stay
+        // keystrokes, buffered batch or not.
+        assert!(!run("run the\t\n"), "tab-accept + Enter");
+        assert!(!run("\t\n"), "suggestion + Enter");
+        assert!(!run("foo\t"), "tab-accept alone");
+        // Plain typing is untouched: Enter still submits it.
+        assert!(!run("abc\n"));
+        assert!(!run("/quit\n"));
+    }
+
+    #[test]
+    fn a_single_line_with_trailing_newline_is_not_a_paste_burst() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        for single_line_enter in ["ab\n", "abc\n", "/quit\n", "hello world\n", "abc   \n"] {
+            assert!(
+                !run(single_line_enter),
+                "{single_line_enter:?} is a single line followed by Enter, not a paste"
+            );
+        }
+        for multi_line_paste in [
+            "one\ntwo",
+            "ab\ncd\n",
+            "one\ntwo\n",
+            "fn main() {\n    todo!()\n}",
+            "中文\n后文",
+            "好的\n可以\n没问题\n",
+        ] {
+            assert!(
+                run(multi_line_paste),
+                "{multi_line_paste:?} is a multi-line paste"
+            );
+        }
     }
 
     /// The one false positive worth excluding: an IME that commits each
