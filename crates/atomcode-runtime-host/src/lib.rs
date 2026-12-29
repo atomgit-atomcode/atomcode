@@ -33,7 +33,7 @@ use atomcode_coding::runtime::{
     CodingRuntime, CodingRuntimeEvent, CodingRuntimeHandle, CompactionCompletion,
     ProviderUnavailableReason, RuntimeError, SequencedRuntimeEvent, TurnCompletion, UserInput,
 };
-use atomcode_coding::CodingAgentConfig;
+use atomcode_coding::{CodingAgentConfig, SideAnswer};
 
 /// What the adapter needs from the process it runs in, beyond the runtime.
 ///
@@ -2985,16 +2985,25 @@ impl HostControl for RuntimeControl {
                 let tools = self.handle.mcp_tools(server).await.map_err(refused)?;
                 Ok(HostReply::McpTools { tools: tools.tools })
             }
-            // Read off the conversation and handed back; nothing is added to it.
+            // Both are read off the conversation and handed back; nothing is
+            // added to it.
             HostCommand::SideQuestion { session, question } => {
                 self.addressed(&session)?;
-                let text = self
+                let answer = self
                     .handle
                     .side_question(session.clone(), question)
                     .await
                     .map_err(refused)?;
                 self.addressed(&session)?;
-                Ok(HostReply::SideAnswer { text })
+                use atomcode_host_api::SideAnswer as Said;
+                Ok(HostReply::SideAnswer {
+                    answer: match answer {
+                        SideAnswer::Answered(text) => Said::Answered { text },
+                        SideAnswer::Failed { message } => Said::Failed { message },
+                        SideAnswer::TimedOut => Said::TimedOut,
+                        SideAnswer::Incomplete => Said::Incomplete,
+                    },
+                })
             }
             HostCommand::Recap { session } => {
                 self.addressed(&session)?;

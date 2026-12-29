@@ -1134,6 +1134,20 @@ pub struct Moment {
 pub use crate::ask::Sheet as Ask;
 
 impl Moment {
+    /// Whether a panel that takes the keys before a waiting question is up — the
+    /// ones `plugin.rs` dispatches to ahead of it. The background panel is not:
+    /// it hands the keys over when a question comes.
+    pub(crate) fn panel_has_the_keys(&self) -> bool {
+        self.settings_panel.is_some()
+            || self.providers_panel.is_some()
+            || self.plugins_panel.is_some()
+            || self.tools_panel.is_some()
+            || self.mcp_panel.is_some()
+            || self.rewind_panel.is_some()
+            || self.resume_panel.is_some()
+            || self.sheet.is_some()
+    }
+
     /// Record that the model's view shrank, as a compaction measured it.
     ///
     /// One decision can arrive as several of these — the in-place rewrites, then

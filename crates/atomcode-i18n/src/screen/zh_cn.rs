@@ -191,6 +191,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         // ── 提问面板 ──
         Msg::AskLegendChoose => "选择".into(),
         Msg::AskLegendConfirm => "确认".into(),
+        Msg::AskLegendPanelFirst => "先按 esc 关闭打开着的面板，再回到这里选择".into(),
         Msg::AskFromMember { who } => format!("来自成员 {who}").into(),
         Msg::AskGrantWholeTool => "这个工具的全部调用".into(),
         Msg::AskGrantOnly { what } => format!("仅限 {what}").into(),
@@ -445,6 +446,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BtwTitle => "临时问答 · 不写入会话".into(),
         Msg::BtwWaiting => "正在回答，不影响主任务。按 Esc 取消旁问。".into(),
         Msg::BtwUnavailable => "未能获得完整回答。请稍后重试。".into(),
+        Msg::BtwTimedOut => "等待回答超时。请稍后重试。".into(),
+        Msg::BtwReloading => "会话或模型正在重新加载，这次没有回答。请稍后重试。".into(),
+        Msg::BtwPutBack => "问题已放回输入框，关闭面板后可以直接再发。".into(),
         Msg::CmdAboutFork => "复制当前对话并切换到独立会话".into(),
         Msg::SessionForked { source, id } => format!("已分叉到 {id}。原会话：{source}。可在副本执行 /compact，或 /resume {source} 返回。工作目录文件仍共用。").into(),
         Msg::CmdAboutResume => "回到一个存下的会话;不带 id 则挑一个".into(),

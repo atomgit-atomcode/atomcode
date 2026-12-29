@@ -12448,6 +12448,136 @@ async fn a_long_answer_ends_with_a_recap_and_a_short_one_does_not() {
     let _ = task.await;
 }
 
+/// A host that answers side questions itself: the e2e host has no runtime to.
+struct SideHost {
+    inner: Arc<dyn atomcode_host_api::HostControl>,
+    answer: atomcode_host_api::SideAnswer,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl atomcode_host_api::HostControl for SideHost {
+    async fn call(
+        &self,
+        command: atomcode_host_api::HostCommand,
+    ) -> Result<atomcode_host_api::HostReply, atomcode_host_api::HostError> {
+        if let atomcode_host_api::HostCommand::SideQuestion { question, .. } = command {
+            self.asked.lock().unwrap().push(question);
+            return Ok(atomcode_host_api::HostReply::SideAnswer {
+                answer: self.answer.clone(),
+            });
+        }
+        self.inner.call(command).await
+    }
+    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<atomcode_host_api::HostEvent> {
+        self.inner.subscribe()
+    }
+}
+
+/// A side question is in no history. One that failed says what went wrong and
+/// is back on the line, so sending it again is two keys and not a retyping.
+#[tokio::test]
+async fn a_failed_side_question_says_why_and_comes_back_to_the_line() {
+    use atomcode_i18n::screen::{t, Msg};
+    let dir = scratch("btw-failed");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = start_with_host(tree(&dir, &replay(r#"{ text = "hi" }"#), &[]), {
+        let asked = asked.clone();
+        move |inner| {
+            Arc::new(SideHost {
+                inner,
+                answer: atomcode_host_api::SideAnswer::Failed {
+                    message: "HTTP 401: PRIVATE-BODY".into(),
+                },
+                asked,
+            })
+        }
+    })
+    .await;
+    let task = s.open().await;
+
+    s.term.type_line("/btw 写了很久的问题");
+    until(&s, &t(Msg::BtwPutBack)).await;
+    let screen = s.screen();
+    assert!(
+        screen.contains(&*t(Msg::ProviderAuthenticationFailed)),
+        "the reason is said:\n{screen}"
+    );
+    assert!(!screen.contains("PRIVATE-BODY"), "{screen}");
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    until_gone(&s, &t(Msg::BtwPutBack)).await;
+    until(&s, "/btw 写了很久的问题").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, &t(Msg::BtwPutBack)).await;
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["写了很久的问题", "写了很久的问题"],
+        "sent again as it was"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// An approval can arrive under an open panel, and the panel has the keys. The
+/// question must not offer ⏎ and esc as if they were its own — in a short
+/// window its hints are the only ones left on the screen.
+#[tokio::test]
+async fn an_approval_under_an_open_panel_says_to_close_the_panel_first() {
+    use atomcode_i18n::screen::{t, Msg};
+    let dir = scratch("btw-approval");
+    let script = replay(
+        r#"{ text = "Looking.", calls = [ { name = "bash", args = { command = "sleep 1" } } ] },
+           { text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Done." }"#,
+    );
+    let answer = (1..=30)
+        .map(|n| format!("- ANSWER-{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = start_with_host(asking(&dir, &script), move |inner| {
+        Arc::new(SideHost {
+            inner,
+            answer: atomcode_host_api::SideAnswer::Answered { text: answer },
+            asked: Default::default(),
+        })
+    })
+    .await;
+    let task = s.open().await;
+    s.term.resize(80, 14);
+
+    s.term.type_line("write it");
+    until(&s, "sleep 1").await;
+    s.term.type_line("/btw what is it doing?");
+    until(&s, "ANSWER-01").await;
+    let first = t(Msg::AskLegendPanelFirst).into_owned();
+    until(&s, &first).await;
+    let screen = s.screen();
+    assert!(screen.contains("write_file"), "{screen}");
+    assert!(
+        !screen.contains("⏎ 确认"),
+        "a key the question cannot hear is offered:\n{screen}"
+    );
+    s.term.press(KeyPress::plain(Key::Enter));
+
+    // Esc puts the panel away and answers nothing; then the keys are the
+    // question's, and it says so.
+    s.term.press(KeyPress::plain(Key::Esc));
+    until_gone(&s, &first).await;
+    until(&s, "⏎ 确认").await;
+    assert!(!dir.join("out.txt").exists(), "nothing was approved yet");
+    allow_approval(&s).await;
+    s.quiet().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "written"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
 /// Long output stays readable over SSH without a GUI, a clipboard or a mouse.
 #[tokio::test]
 async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {

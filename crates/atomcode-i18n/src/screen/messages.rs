@@ -252,6 +252,8 @@ pub enum Msg<'a> {
     // ── the ask panel (`modules/ask.rs`) ──
     AskLegendChoose,
     AskLegendConfirm,
+    /// Another panel is up and has the keys, so the question cannot hear them.
+    AskLegendPanelFirst,
     AskFromMember {
         who: &'a str,
     },
@@ -638,6 +640,9 @@ pub enum Msg<'a> {
     BtwTitle,
     BtwWaiting,
     BtwUnavailable,
+    BtwTimedOut,
+    BtwReloading,
+    BtwPutBack,
     CmdAboutFork,
     ForkLeadOnly,
     SessionForked {

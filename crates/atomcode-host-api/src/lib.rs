@@ -638,9 +638,9 @@ pub enum HostReply {
     ToolCatalog {
         tools: Vec<CatalogTool>,
     },
-    /// Only for the requesting view. None when the model could not finish.
+    /// Only for the requesting view.
     SideAnswer {
-        text: Option<String>,
+        answer: SideAnswer,
     },
     /// The recap [`HostCommand::Recap`] asked for; `None` when there was
     /// nothing worth saying or no answer in time.
@@ -1848,6 +1848,24 @@ pub enum HostError {
     },
 }
 
+/// What a [`HostCommand::SideQuestion`] came to. A front end says the reason in
+/// its own words, so the fact is here rather than a sentence.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideAnswer {
+    Answered {
+        text: String,
+    },
+    /// The model's provider refused or broke off. Its own words, the ones a
+    /// failed turn carries; not made for showing as they are.
+    Failed {
+        message: String,
+    },
+    TimedOut,
+    /// Cut off, empty, or not an answer.
+    Incomplete,
+}
+
 /// Why there is no model to talk to.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2529,7 +2547,20 @@ mod tests {
                 }],
             },
             HostReply::SideAnswer {
-                text: Some("because".into()),
+                answer: SideAnswer::Answered {
+                    text: "because".into(),
+                },
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::Failed {
+                    message: "HTTP 429: slow down".into(),
+                },
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::TimedOut,
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::Incomplete,
             },
             HostReply::Recap {
                 text: Some("在修端口绑定;下一步等你确认。".into()),

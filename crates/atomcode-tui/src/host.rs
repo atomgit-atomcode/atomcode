@@ -5448,6 +5448,25 @@ impl Host {
             .is_some_and(|sheet| sheet.pending == Some(token))
     }
 
+    /// A side question that got no answer, back on the line it was typed on —
+    /// while its sheet is still up, and only onto an empty line: what a person
+    /// has written since is theirs. True when it is there.
+    pub(crate) fn put_back_side_question(&self, token: u64, line: &str) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let waiting = m
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.pending == Some(token));
+        if !waiting || !m.input.is_empty() {
+            return false;
+        }
+        m.input = line.to_string();
+        m.caret = m.input.len();
+        m.history_at = None;
+        m.draft.clear();
+        true
+    }
+
     /// Put the sheet away. True when it was up.
     pub fn close_sheet(&self) -> bool {
         self.moment
@@ -11532,6 +11551,18 @@ mod tests {
         h.switch_view();
         assert!(!h.settle_sheet_pick(second, Some(panel())));
         assert!(h.moment.read().unwrap().sheet.is_none());
+
+        // The question comes back only for the sheet still waiting for it, and
+        // never over words that are already on the line.
+        assert!(!h.put_back_side_question(second, "/btw why?"));
+        let third = h.open_pending_sheet(panel()).unwrap();
+        h.moment.write().unwrap().input = "a draft".into();
+        assert!(!h.put_back_side_question(third, "/btw why?"));
+        assert_eq!(h.moment.read().unwrap().input, "a draft");
+        h.moment.write().unwrap().input.clear();
+        assert!(h.put_back_side_question(third, "/btw why?"));
+        let m = h.moment.read().unwrap();
+        assert_eq!((m.input.as_str(), m.caret), ("/btw why?", 9));
     }
 
     /// The bottom sheet (`/agents`, `/cd`, `/diff`, `/view`) stands where the

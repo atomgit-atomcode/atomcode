@@ -3483,7 +3483,7 @@ impl CodingRuntimeHandle {
         &self,
         session: String,
         question: String,
-    ) -> Result<Option<String>, RuntimeError> {
+    ) -> Result<crate::SideAnswer, RuntimeError> {
         let available_generation = || {
             let state = self.state.load(Ordering::Acquire);
             (runtime_state_available(state) && !self.is_stopped())
@@ -9065,10 +9065,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         // bounded, read-only text crosses back to the caller.
                         tokio::task::spawn_blocking(move || {
                             if done.is_closed() { return; }
-                            let _ = done.send(inputs.and_then(|(provider, log)| {
-                                let context = crate::next_prompt_suggestion::side_question_context(&log.derive_messages())
-                                    .ok_or(RuntimeError::Unavailable)?;
-                                Ok((provider, context))
+                            let _ = done.send(inputs.map(|(provider, log)| {
+                                let history = log.read_events(atomcode_kernel::session::derive_traced);
+                                (provider, crate::next_prompt_suggestion::side_question_context(&history))
                             }));
                         });
                     }

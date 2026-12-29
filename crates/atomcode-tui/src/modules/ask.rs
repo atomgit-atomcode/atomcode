@@ -99,9 +99,19 @@ pub(crate) fn render_sheet(sheet: &Sheet, moment: &Moment, width: u16, height: u
     let width = width as usize;
     let arrows_used_for_scrolling =
         moment.mouse_handed_back && crate::ansi::alternate_scroll_enabled();
+    let panel_has_the_keys = moment.panel_has_the_keys();
     layout(sheet, width, height)
         .into_iter()
-        .map(|row| draw(sheet, row, moment.caps, width, arrows_used_for_scrolling))
+        .map(|row| match row {
+            // The keys below would go to the other panel: saying them here
+            // makes a person press ⏎ or esc at a question that never hears it.
+            Row::Legend if panel_has_the_keys => Line::styled(
+                format!("  {}", t(Msg::AskLegendPanelFirst)),
+                theme::fg(Role::Warning),
+            )
+            .truncate(width),
+            row => draw(sheet, row, moment.caps, width, arrows_used_for_scrolling),
+        })
         .collect()
 }
 

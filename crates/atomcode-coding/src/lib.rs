@@ -112,7 +112,7 @@ pub use init_prompt::{build_init_prompt, INIT_PROMPT, INIT_PROMPT_ZH_CN};
 /// guess, the recap, the IDE's inline completion) so they hold ONE policy —
 /// low effort asked for, NO output cap, a timeout instead, and a truncated
 /// answer refused.
-pub use next_prompt_suggestion::{sample_side_call_messages, SideSample};
+pub use next_prompt_suggestion::{sample_side_call_messages, SideAnswer, SideSample};
 pub use parts::{
     prepare, prepare_from_config, prepare_with_plugin_hook_source, prepare_with_plugin_hooks,
     subagent_enabled_from_env, CodingParts, HostPlugins, McpRowFacts, PrepareOptions,

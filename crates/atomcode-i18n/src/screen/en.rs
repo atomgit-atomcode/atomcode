@@ -212,6 +212,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── the ask panel ──
         Msg::AskLegendChoose => "select".into(),
         Msg::AskLegendConfirm => "confirm".into(),
+        Msg::AskLegendPanelFirst => "close the open panel with esc first, then choose here".into(),
         Msg::AskFromMember { who } => format!("from member {who}").into(),
         Msg::AskTypeSomething => "Type something.".into(),
         Msg::AskChatInstead => "Chat about this".into(),
@@ -480,6 +481,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BtwTitle => "Side question · Not saved to the conversation".into(),
         Msg::BtwWaiting => "Waiting for an answer. The main task can continue. Esc cancels this question.".into(),
         Msg::BtwUnavailable => "Could not get a complete answer. Please try again.".into(),
+        Msg::BtwTimedOut => "Timed out waiting for an answer. Please try again.".into(),
+        Msg::BtwReloading => "The session or model is reloading, so this was not answered. Please try again.".into(),
+        Msg::BtwPutBack => "Your question is back in the input box. Close this panel to send it again.".into(),
         Msg::CmdAboutFork => "copy this conversation and switch to an independent session".into(),
         Msg::SessionForked { source, id } => format!("Forked to {id}. Original: {source}. Use /compact here, or /resume {source} to return. Files in the working directory are shared.").into(),
         Msg::CmdAboutResume => "go back to a stored session; pick one from a list with no id".into(),

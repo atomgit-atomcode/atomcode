@@ -25,7 +25,9 @@ use async_trait::async_trait;
 // `/fs/search`, which is what the webui `@` picker asks — see `Tui::files`.
 use atomcode_capabilities::file_index::FileIndex;
 use atomcode_harness::seams::{UiSvc, UserInterface};
-use atomcode_host_api::{HostCommand, HostConnection, HostControl, HostEvent, HostReply};
+use atomcode_host_api::{
+    HostCommand, HostConnection, HostControl, HostEvent, HostReply, SideAnswer,
+};
 use atomcode_kernel::agent::{AgentDescription, AgentStatus};
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandId, RequestId};
 use atomcode_kernel::session::{Committed, LoggedEvent, SeqNo};
@@ -8891,6 +8893,7 @@ impl Tui {
             return;
         };
         let host = self.host.clone();
+        let asked = format!("/btw {question}");
         tokio::spawn(async move {
             // Closing or replacing this sheet drops only the side request.
             let result = tokio::select! {
@@ -8902,10 +8905,32 @@ impl Tui {
                     }
                 } => return,
             };
-            let text = match result {
-                Ok(HostReply::SideAnswer { text: Some(text) }) => text,
+            let failed = match result {
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::Answered { text },
+                }) => {
+                    if host.settle_sheet_pick(token, Some(panel(text))) {
+                        let _ = keys.send(Wake::Fact);
+                    }
+                    return;
+                }
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::Failed { message },
+                }) => crate::provider_notice::advice(&message),
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::TimedOut,
+                }) => t(Msg::BtwTimedOut).into_owned(),
+                // The host cannot take commands while it reloads, and an answer
+                // that a reload overtook is dropped the same way.
+                Err(atomcode_host_api::HostError::Unavailable) => t(Msg::BtwReloading).into_owned(),
                 Err(error) => crate::commands::refusal(error),
                 _ => t(Msg::BtwUnavailable).into_owned(),
+            };
+            // The question is in no history, so it goes back on the line.
+            let text = if host.put_back_side_question(token, &asked) {
+                format!("{failed}\n\n{}", t(Msg::BtwPutBack))
+            } else {
+                failed
             };
             if host.settle_sheet_pick(token, Some(panel(text))) {
                 let _ = keys.send(Wake::Fact);

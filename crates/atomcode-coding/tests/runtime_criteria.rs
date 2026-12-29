@@ -52,6 +52,8 @@ struct Recorder {
     /// whether the elapsed time was measured at all, and a virtual clock would
     /// make that assertion vacuous (AGENTS.md,「下界断言…这种测试不要转」).
     answer_delay_ms: std::sync::atomic::AtomicU64,
+    /// Lets go of an answer asked for with a prompt ending in "hold until released".
+    released: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -258,6 +260,10 @@ impl LlmProvider for RecordingProvider {
             .find(|m| m.role == Role::User && !m.synthetic)
             .is_some_and(|m| m.text.starts_with("background "));
         let first = match last {
+            Some(m) if m.role == Role::User && m.text.ends_with("hold until released") => {
+                self.recorder.released.notified().await;
+                StreamEvent::TextDelta("overtaken".into())
+            }
             _ if messages.iter().rev().find(|m|matches!(m.role,Role::User|Role::Tool) && !m.text.contains("context from scout tool") && !m.text.contains("context from mapper tool")).is_some_and(|m|m.role==Role::User) && tools.iter().any(|d|d.name == "web_fetch" && d.description == "Member-only fixture") => StreamEvent::ToolCall(ToolCall {
                 id:format!("member-{n}"),name:"web_fetch".into(),arguments:"{}".into(),
             }),
@@ -8606,7 +8612,7 @@ async fn a_side_question_can_read_a_streaming_turn_without_joining_it() {
         .await
         .is_err());
     assert_eq!(recorder.count.load(Ordering::SeqCst), before);
-    let answer = tokio::time::timeout(
+    let said = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         runtime
             .handle
@@ -8614,9 +8620,9 @@ async fn a_side_question_can_read_a_streaming_turn_without_joining_it() {
     )
     .await
     .expect("side request waited for the main turn")
-    .unwrap()
     .unwrap();
-    assert_eq!(answer, format!("answer {}", before + 1));
+    let answer = format!("answer {}", before + 1);
+    assert_eq!(said, atomcode_coding::SideAnswer::Answered(answer.clone()));
     assert_eq!(
         runtime.handle.status().phase,
         atomcode_coding::RuntimePhase::InTurn
@@ -8640,6 +8646,96 @@ async fn a_side_question_can_read_a_streaming_turn_without_joining_it() {
         .last_request()
         .iter()
         .all(|m| !m.text.contains("temporary question") && !m.text.contains(&answer)));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// After a compaction the main model knows the earlier turns by their summary.
+/// A side question about them is answered from the same summary.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_side_question_after_a_compaction_reads_the_summary() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    plan_then_compact(&mut runtime).await;
+    turn(&mut runtime, "after the cut").await;
+    let summary = recorder
+        .last_turn_request()
+        .into_iter()
+        .find(|m| m.role == Role::System && m.synthetic)
+        .expect("the main request carries the summary")
+        .text;
+    let head: String = summary.lines().next().unwrap().chars().take(60).collect();
+    assert!(!head.is_empty());
+
+    runtime
+        .handle
+        .side_question(id, "what did we do first?".into())
+        .await
+        .unwrap();
+    let side = recorder.last_request().last().unwrap().text.clone();
+    let record: serde_json::Value = side
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|record: &serde_json::Value| record["type"] == "summary")
+        .unwrap_or_else(|| panic!("no summary: {side}"));
+    assert!(
+        record["text"].as_str().unwrap().starts_with(&head),
+        "{side}"
+    );
+    assert!(side.contains("after the cut"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// An answer the runtime reloaded under belongs to the model and the settings
+/// the person has just left. It is dropped, and the next question is answered
+/// by what replaced them.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_reload_drops_the_side_answer_it_overtakes() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "first").await;
+
+    let before = recorder.count.load(Ordering::SeqCst);
+    let asking = tokio::spawn({
+        let handle = runtime.handle.clone();
+        let id = id.clone();
+        async move { handle.side_question(id, "hold until released".into()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while recorder.count.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the side question never reached the model");
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    recorder.released.notify_one();
+    let overtaken = tokio::time::timeout(std::time::Duration::from_secs(10), asking)
+        .await
+        .expect("the side question never ended")
+        .unwrap();
+    assert_eq!(overtaken, Err(atomcode_coding::RuntimeError::Unavailable));
+
+    let said = runtime
+        .handle
+        .side_question(id, "again".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(said, atomcode_coding::SideAnswer::Answered(_)),
+        "{said:?}"
+    );
     runtime.handle.shutdown().await.unwrap();
 }
 
