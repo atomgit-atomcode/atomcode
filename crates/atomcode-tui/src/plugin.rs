@@ -12307,6 +12307,30 @@ impl Tui {
             return false;
         }
         let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
+            // No text is not always "nothing to paste": a screenshot on the
+            // clipboard holds only an image, and the menu's 粘贴 used to say
+            // 「剪贴板里没有文本」 for it. Give the picture the same road Ctrl+V
+            // has, but never answer a password prompt or a provider field with
+            // an attachment, and leave the clipboard untouched when unresponsive.
+            if !self.surface.clipboard_unresponsive()
+                && !self.host.secret_waiting()
+                && !self.host.providers_open()
+            {
+                if let Some(image) = self.surface.clipboard_image() {
+                    if let Err(reason) = images_reach_the_model(client) {
+                        self.say_refused(&reason);
+                        return false;
+                    }
+                    let mark = self.surface.clipboard_image_mark();
+                    let mut m = self.host.moment.write().expect("moment poisoned");
+                    m.insert_image(image);
+                    m.clip.taken(mark);
+                    m.clipboard_hint = false;
+                    drop(m);
+                    self.refresh_menu();
+                    return false;
+                }
+            }
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
             let why = if self.surface.clipboard_unresponsive() {
@@ -19562,6 +19586,55 @@ mod paste_habit_tests {
                 _ => tui.act(Action::AttachImage, &tui.client),
             };
             assert_eq!(typed(&host), "复制来的一句", "{gesture}");
+        }
+    }
+
+    /// A screenshot is the whole clipboard: no text, only a picture. Ctrl+V
+    /// already attached it, but the menu's 粘贴 and the middle button said
+    /// 「剪贴板里没有文本」. Every paste gesture now attaches the picture, and
+    /// none of them refuses with the no-text tip.
+    #[test]
+    fn a_picture_only_clipboard_is_pasted_by_every_paste_gesture() {
+        for gesture in ["middle", "menu", "ctrl-v"] {
+            let headless = Headless::new(60, 24);
+            let (host, tui) = assemble(headless.clone());
+            host.modules
+                .add_view(Arc::new(crate::module::Mounted::<
+                    crate::modules::input::Input,
+                >::new()))
+                .unwrap();
+            tui.client.follow("lead");
+            tui.client.describe(&AgentDescription {
+                session: "lead".into(),
+                model: Some("vision".into()),
+                ..AgentDescription::default()
+            });
+            headless.set_clipboard_image(atomcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "c2NyZWVuc2hvdA==".into(),
+            });
+            let _ = match gesture {
+                "middle" => tui.paste_clipboard_text(&tui.client),
+                "menu" => tui.run_menu_item("paste", &tui.client),
+                _ => tui.act(Action::AttachImage, &tui.client),
+            };
+            let moment = host.moment.read().unwrap();
+            assert!(
+                !moment.attachments.is_empty(),
+                "{gesture}: the screenshot became an attachment"
+            );
+            assert!(
+                moment.input.contains("[Image #1]"),
+                "{gesture}: the marker is in the composer, got {:?}",
+                moment.input
+            );
+            assert!(
+                moment
+                    .notice
+                    .as_ref()
+                    .is_none_or(|notice| notice.text != t(Msg::ClipboardHasNoTextShort)),
+                "{gesture}: no 剪贴板里没有文本 tip"
+            );
         }
     }
 

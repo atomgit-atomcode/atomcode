@@ -1967,7 +1967,16 @@ fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
     }
     #[cfg(not(windows))]
     {
-        from_arboard
+        from_arboard.or_else(|| {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+            {
+                clipboard_diagnostic("linux_image", linux_clipboard_rgba)
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+            {
+                None
+            }
+        })
     }
 }
 
@@ -2059,7 +2068,7 @@ impl StallGate {
 #[cfg(target_os = "macos")]
 static CLIPBOARD_STALL: StallGate = StallGate::new();
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", unix))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChildRead {
     Done(Vec<u8>),
@@ -2071,7 +2080,7 @@ enum ChildRead {
 ///
 /// Stdout is drained on its own thread so a large picture cannot fill the pipe
 /// and stall the child against a reader that is only watching the clock.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", unix))]
 fn read_child_with_limit(
     mut command: std::process::Command,
     limit: std::time::Duration,
@@ -2122,6 +2131,152 @@ fn read_child_with_limit(
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
         }
     }
+}
+
+/// How long reading a picture through a Linux clipboard helper may take.
+///
+/// A Wayland/X11 clipboard owner produces the requested type on demand; one
+/// that is busy or hung must not hold the paste key forever. The helpers are
+/// run under [`read_child_with_limit`] so the child is killed at the deadline.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+const LINUX_CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The image MIME types a clipboard advertises, in the order to try them: the
+/// lossless PNG first, JPEG next, then any other `image/*` the owner lists.
+///
+/// Text types, `TARGETS` and the like are dropped — a Linux clipboard lists
+/// every flavour it can synthesize, and only an image flavour can become an
+/// attachment.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn choose_clipboard_image_types(listed: &[String]) -> Vec<String> {
+    let rank = |ty: &str| {
+        if ty.eq_ignore_ascii_case("image/png") {
+            0
+        } else if ty.eq_ignore_ascii_case("image/jpeg") || ty.eq_ignore_ascii_case("image/jpg") {
+            1
+        } else {
+            2
+        }
+    };
+    let mut types: Vec<String> = listed
+        .iter()
+        .map(|ty| ty.trim().to_string())
+        .filter(|ty| ty.starts_with("image/"))
+        .collect();
+    types.sort_by_key(|ty| rank(ty));
+    types.dedup();
+    types
+}
+
+/// Decode PNG/JPEG bytes from a clipboard helper into `(width, height, RGBA8)`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn decode_image_bytes_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    use image::ImageDecoder as _;
+    let format = image::guess_format(bytes).ok()?;
+    let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        picture.apply_orientation(orientation);
+    }
+    let rgba = picture.into_rgba8();
+    Some((
+        rgba.width() as usize,
+        rgba.height() as usize,
+        rgba.into_raw(),
+    ))
+}
+
+/// Run one clipboard helper command, bounded by what is left of `deadline`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn run_clipboard_command(bin: &str, args: &[&str], limit: std::time::Duration) -> ChildRead {
+    let mut command = std::process::Command::new(bin);
+    command.args(args);
+    read_child_with_limit(command, limit)
+}
+
+/// Read the clipboard's picture through `wl-paste` (Wayland) or `xclip` (X11).
+///
+/// `arboard` on Linux can only read images through a toolkit clipboard it was
+/// built against; a GNOME Wayland screenshot that `wl-paste` and `xclip` both
+/// see as `image/png` came back as no image at all. Ask each helper which
+/// image types the clipboard offers, read the preferred one, and decode it.
+/// `run` is the child runner, injectable so tests can script helper output
+/// without a display server or `wl-clipboard`/`xclip` installed.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn linux_clipboard_rgba_with(
+    run: &dyn Fn(&str, &[&str], std::time::Duration) -> ChildRead,
+) -> Option<(usize, usize, Vec<u8>)> {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + LINUX_CLIPBOARD_IMAGE_LIMIT;
+    let remaining = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    };
+
+    // wl-paste speaks the Wayland clipboard directly; xclip reaches the X11
+    // clipboard (including XWayland's bridge). Try the session's own first.
+    let helpers: &[(&str, &[&str], &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-paste", &["--list-types"], &["--no-newline", "--type"]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+                &["-selection", "clipboard", "-t"],
+            ),
+        ]
+    } else {
+        &[
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+                &["-selection", "clipboard", "-t"],
+            ),
+            ("wl-paste", &["--list-types"], &["--no-newline", "--type"]),
+        ]
+    };
+
+    const FALLBACK_TYPES: &[&str] = &["image/png", "image/jpeg"];
+
+    for (bin, list_args, read_args) in helpers {
+        let Some(left) = remaining() else { break };
+        let listed = match run(bin, list_args, left) {
+            ChildRead::Done(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                choose_clipboard_image_types(&text.lines().map(str::to_string).collect::<Vec<_>>())
+            }
+            ChildRead::TimedOut => return None,
+            ChildRead::Failed => Vec::new(),
+        };
+        let types: Vec<&str> = if listed.is_empty() {
+            FALLBACK_TYPES.to_vec()
+        } else {
+            listed.iter().map(String::as_str).collect()
+        };
+        for ty in types {
+            let Some(left) = remaining() else { return None };
+            let mut args: Vec<&str> = read_args.to_vec();
+            args.push(ty);
+            match run(bin, &args, left) {
+                ChildRead::Done(bytes) => {
+                    if let Some(found) = decode_image_bytes_rgba(&bytes) {
+                        return Some(found);
+                    }
+                }
+                ChildRead::TimedOut => return None,
+                ChildRead::Failed => {}
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn linux_clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    linux_clipboard_rgba_with(&run_clipboard_command)
 }
 
 #[cfg(target_os = "macos")]
@@ -4469,5 +4624,79 @@ mod tests {
         assert!(gate.holding(at));
         assert!(gate.holding(at + CLIPBOARD_STALL_PAUSE - std::time::Duration::from_millis(1)));
         assert!(!gate.holding(at + CLIPBOARD_STALL_PAUSE));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn image_types_are_ranked_png_then_jpeg_then_the_rest() {
+        use super::choose_clipboard_image_types;
+        let listed: Vec<String> = [
+            "text/plain",
+            "image/webp",
+            "image/jpeg",
+            "TARGETS",
+            "image/png",
+            "image/png",
+            "image/bmp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            choose_clipboard_image_types(&listed),
+            vec!["image/png", "image/jpeg", "image/webp", "image/bmp"]
+        );
+        assert!(choose_clipboard_image_types(&["text/plain".into(), "TARGETS".into()]).is_empty());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_linux_screenshot_is_read_from_the_advertised_image_type() {
+        use super::{encode_rgba_png, linux_clipboard_rgba_with, ChildRead};
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let png = encode_rgba_png(2, 1, &rgba).unwrap();
+        let scripted = |bin: &str, args: &[&str], _: std::time::Duration| -> ChildRead {
+            if bin == "xclip" {
+                return ChildRead::Failed;
+            }
+            if args.contains(&"--list-types") {
+                return ChildRead::Done(b"text/plain\nimage/jpeg\nimage/png\n".to_vec());
+            }
+            if args.contains(&"image/png") {
+                return ChildRead::Done(png.clone());
+            }
+            ChildRead::Failed
+        };
+        assert_eq!(
+            linux_clipboard_rgba_with(&scripted),
+            Some((2, 1, rgba)),
+            "listing picks image/png and decodes it to RGBA"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_linux_clipboard_that_never_answers_or_has_no_image_stays_none() {
+        use super::{linux_clipboard_rgba_with, ChildRead};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let refusing = |_: &str, _: &[&str], _: std::time::Duration| -> ChildRead {
+            calls.fetch_add(1, Ordering::SeqCst);
+            ChildRead::Failed
+        };
+        assert_eq!(linux_clipboard_rgba_with(&refusing), None);
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+
+        let timed_out = AtomicUsize::new(0);
+        let hanging = |_: &str, _: &[&str], _: std::time::Duration| -> ChildRead {
+            timed_out.fetch_add(1, Ordering::SeqCst);
+            ChildRead::TimedOut
+        };
+        assert_eq!(linux_clipboard_rgba_with(&hanging), None);
+        assert_eq!(
+            timed_out.load(Ordering::SeqCst),
+            1,
+            "a timed-out helper is not asked again"
+        );
     }
 }
