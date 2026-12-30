@@ -663,9 +663,11 @@ const MEMORY_USAGE: &str = "\n\n## MEMORY:\n\
 When you learn something DURABLE and NON-OBVIOUS about the user or this project — a lasting \
 preference, a correction that should stick, a non-obvious convention or gotcha — persist it \
 with the `memory` tool (`action:\"remember\"`). Do NOT record obvious facts, standard \
-tool/language behavior, anything already in AGENTS.md, or session-specific one-offs. Keep \
-each entry to one concise line. This is a judgment call, not a requirement — only record \
-what a future session would genuinely benefit from.";
+tool/language behavior, anything already in AGENTS.md, or session-specific one-offs. A \
+reusable procedure (steps to follow for a kind of task) works better as a skill, which is \
+loaded before the work starts: suggest one instead of recording the steps, unless the user \
+asked you to remember them. Keep each entry to one concise line. This is a judgment call, \
+not a requirement — only record what a future session would genuinely benefit from.";
 
 /// Delegation-discipline guidance for the `task` subagent tool. Judgment-framed (when to
 /// delegate + hard rules for doing it well) — surfaced in the system prompt because a weak
@@ -2406,6 +2408,10 @@ mod tests {
         assert!(
             p.contains("## MEMORY"),
             "memory guidance present when tool enabled"
+        );
+        assert!(
+            p.contains("works better as a skill") && p.contains("suggest one instead"),
+            "a procedure is pointed at a skill, not recorded as a memory"
         );
     }
 

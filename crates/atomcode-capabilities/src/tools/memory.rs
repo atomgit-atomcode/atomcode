@@ -26,13 +26,7 @@ and `deprecate` keeps an obsolete entry without injecting it. `ttl_days` on reme
 an expiry (`clear_expiry` removes it); expired entries stay stored but are no longer injected. \
 ID mutations affect only the requested scope (project by default); `forget` without a scope covers \
 project and local memory, never global. Updating memory does not \
-rewrite this session's injected context. Before `remember`, judge the entry's KIND: a fact, \
-preference or one-off convention belongs in memory, but a reusable PROCEDURE, WORKFLOW or \
-DISCIPLINE (a sequence of steps to follow before/while doing a task) works better as a skill — \
-memory entries are passive background text that may not influence the moment of action, while \
-a skill is a pre-flight gate loaded before the task starts. When a remember candidate reads \
-like a procedure, say so and suggest solidifying it as a skill instead of (or alongside) the \
-memory entry.";
+rewrite this session's injected context.";
 
 /// Where each tier lives is the tool's to know, not the store's to look up: the
 /// host hands in its [`ProductDirs`], and may name a different global file on
@@ -555,29 +549,6 @@ mod tests {
             .execute(r#"{"action":"remember"}"#, &ctx(tmp.path()))
             .await;
         assert!(r.is_error);
-    }
-
-    #[test]
-    fn description_asks_remember_to_judge_kind_and_suggest_skill_for_procedures() {
-        // The description is the only nudge the model sees at the moment of a
-        // `remember` call. It must tell the model to judge whether the entry is a
-        // fact/preference (memory) or a reusable procedure/discipline (better as a
-        // skill), because memory entries are passive background text that may not
-        // influence the moment of action. Pin the three load-bearing phrases so a
-        // rewrite cannot silently drop the nudge.
-        let d = MEMORY_DESC;
-        assert!(
-            d.contains("judge the entry's KIND"),
-            "description must ask the model to judge the entry kind: {d}"
-        );
-        assert!(
-            d.contains("skill"),
-            "description must name skill as the alternative for procedures: {d}"
-        );
-        assert!(
-            d.contains("pre-flight gate"),
-            "description must explain WHY skill beats memory for procedures: {d}"
-        );
     }
 
     #[tokio::test]
