@@ -1146,8 +1146,9 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     );
 
     // The next turn's request carries each edit as a call immediately followed
-    // by its result — the pairing a provider rejects a request without.
-    term.type_line("继续");
+    // by its result — the pairing a provider rejects a request without. Not
+    // "继续": that resumes the open plan, and the model would be called again.
+    term.type_line("先说说这两项");
     until_text(&term, "the turn answered", |text| text.contains("answer 1")).await;
     let sent = count.1.lock().unwrap().clone();
     let edits: Vec<usize> = sent
@@ -1168,7 +1169,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     }
     let said = sent
         .iter()
-        .rposition(|m| m.text == "继续")
+        .rposition(|m| m.text == "先说说这两项")
         .expect("the person's words were sent");
     assert!(
         edits.iter().all(|&at| at + 1 < said),
