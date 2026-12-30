@@ -133,6 +133,8 @@ const PAGE_BYTES: usize = 8 * 1024;
 /// it the rest is left out and said to be: refusing the whole search instead made
 /// recall stop working for good once a project had this much behind it.
 const SEARCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How many damaged sessions a result names; the rest are only counted.
+const DAMAGED_NAMED: usize = 5;
 /// How much text is held before it is cut to what could still be a result.
 const HELD_BYTES: usize = 32 * 1024 * 1024;
 /// Allowance between a file's time and the times of the facts in it.
@@ -242,6 +244,26 @@ impl RecallTool {
                 "\n({} session(s) written by a newer version could not be read \
                  and were not searched.)",
                 left_out.newer
+            ));
+        }
+        if !left_out.damaged.is_empty() {
+            let named: Vec<String> = left_out
+                .damaged
+                .iter()
+                .take(DAMAGED_NAMED)
+                .map(|id| format!("{id:?}"))
+                .collect();
+            let more = left_out.damaged.len() - named.len();
+            result.push_str(&format!(
+                "\n({} session(s) have a damaged log and were not searched, so this may not be \
+                 all there is: {}{}.)",
+                left_out.damaged.len(),
+                named.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
             ));
         }
         if left_out.too_much > 0 {
@@ -625,11 +647,13 @@ impl<'a> Found<'a> {
     }
 }
 
-/// How many sessions a search had to leave out, so the result can say so.
+/// The sessions a search had to leave out, so the result can say so.
 #[derive(Default)]
 struct LeftOut {
     /// Only a newer build can read them.
     newer: usize,
+    /// Their logs hold something that is not a record.
+    damaged: Vec<String>,
     /// There was more history than one search reads.
     too_much: usize,
 }
@@ -704,10 +728,11 @@ fn gone(error: &SessionStoreError) -> bool {
 
 /// Offer `found` every turn kept under `dir` that `request` could ask for,
 /// reading at most `budget` bytes: from the end of the history asked about, so
-/// what is left out is the least likely to be wanted. A present but corrupt or
-/// unsafe file is an error, because silently omitting history would make recall
-/// report a false success. A session a newer build wrote is left out whole and
-/// counted: one of them is no reason to fail every search in the project.
+/// what is left out is the least likely to be wanted. A session that is damaged,
+/// or that a newer build wrote, is left out whole and counted: one of them is no
+/// reason to fail every search in the project, and leaving it out unsaid would
+/// report a false success. Damage is an error when it is in the session asked
+/// for, and an unsafe file always is.
 fn search_files(
     dir: &Path,
     request: &RecallRequest<'_>,
@@ -738,6 +763,10 @@ fn search_files(
         .map(|before| u64::try_from(before.saturating_add(CLOCK_SKEW_MS)).unwrap_or(0));
 
     let mut left_out = LeftOut::default();
+    // Of the sessions asked for by name: whether one was read, and what is wrong
+    // with the first that is damaged.
+    let mut named_read = false;
+    let mut named_damage = None;
     let mut left = budget;
     for file in files {
         if cancelled() {
@@ -775,11 +804,21 @@ fn search_files(
             })
             .map(|_| Default::default())
         };
+        let named = session.is_some_and(|session| file.id.starts_with(session));
         match undone {
-            Ok(undone) => found.end_session(&undone),
+            Ok(undone) => {
+                found.end_session(&undone);
+                named_read |= named;
+            }
             Err(error) => {
                 found.drop_session();
                 match error {
+                    error @ SessionStoreError::Corrupt { .. } => {
+                        if named {
+                            named_damage.get_or_insert(error);
+                        }
+                        left_out.damaged.push(file.id);
+                    }
                     SessionStoreError::FutureSchema { .. } => left_out.newer += 1,
                     SessionStoreError::TooLarge { .. } => left_out.too_much += 1,
                     error if unreadable(&error) || gone(&error) => {}
@@ -788,7 +827,10 @@ fn search_files(
             }
         }
     }
-    Ok(left_out)
+    match named_damage {
+        Some(error) if !named_read => Err(error),
+        _ => Ok(left_out),
+    }
 }
 
 /// One transcript line. The version is looked at even when the record does not
@@ -1095,12 +1137,29 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_transcript_is_an_explicit_error() {
+    fn a_corrupt_transcript_is_said_and_an_error_only_when_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("broken.jsonl"), b"not-json\n").unwrap();
+        write_jsonl(dir.path(), "a.jsonl", &[rec("a", 1, "anything", "answer")]);
 
+        let tool = RecallTool::new(dir.path());
+        let found = tool
+            .search_dir(dir.path(), "anything", None, None, 8)
+            .unwrap();
+        assert!(found.contains("answer"), "{found}");
+        assert!(
+            found.contains("1 session(s) have a damaged log") && found.contains("\"broken\""),
+            "{found}"
+        );
         assert!(matches!(
-            RecallTool::new(dir.path()).search_dir(dir.path(), "anything", None, None, 8),
+            tool.search(
+                dir.path(),
+                &RecallRequest {
+                    session: Some("broken"),
+                    limit: 8,
+                    ..Default::default()
+                }
+            ),
             Err(SessionStoreError::Corrupt {
                 kind: "transcript record",
                 ..
@@ -1461,7 +1520,9 @@ mod tests {
     }
 
     use atomcode_kernel::event::StopReason;
-    use atomcode_kernel::session::{LoggedEvent, RewindScope, SessionEvent, SessionHeader};
+    use atomcode_kernel::session::{
+        LoggedEvent, RewindScope, SessionEvent, SessionHeader, SESSION_FORMAT_VERSION,
+    };
     use atomcode_kernel::tool::ToolCall;
 
     /// A turn saying `words`, with one call whose result is `output`.
@@ -1544,6 +1605,168 @@ mod tests {
         std::fs::metadata(dir.join(format!("{id}.events")))
             .unwrap()
             .len()
+    }
+
+    /// Append a whole line that is not a record, as a write cut short by a power
+    /// loss and then written on from leaves in the middle of a log.
+    fn damage(dir: &Path, id: &str) {
+        use std::io::Write;
+        std::fs::File::options()
+            .append(true)
+            .open(dir.join(format!("{id}.events")))
+            .unwrap()
+            .write_all(b"{BROKEN\n")
+            .unwrap();
+    }
+
+    /// Issue #1937: one damaged log used to fail every search in the project.
+    #[test]
+    fn a_damaged_session_is_left_out_of_a_project_search_and_said_so() {
+        // Read before the healthy session, and after it.
+        for damaged_at in [3_000_000, 1_000_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |id: &str| dir.path().join(format!("{id}.events"));
+            for id in ["healthy", "damaged", "newer"] {
+                session(
+                    dir.path(),
+                    id,
+                    500_000,
+                    None,
+                    turn(1, &format!("kiwi {id}"), ""),
+                );
+            }
+            damage(dir.path(), "damaged");
+            let version = |n: u32| format!("\"version\":{n}");
+            let written = SessionHeader::new("newer").version;
+            let log = std::fs::read_to_string(path("newer")).unwrap();
+            assert!(log.contains(&version(written)), "{log}");
+            std::fs::write(
+                path("newer"),
+                log.replacen(&version(written), &version(SESSION_FORMAT_VERSION + 1), 1),
+            )
+            .unwrap();
+            touched(dir.path(), "damaged", damaged_at);
+            touched(dir.path(), "healthy", 2_000_000);
+            touched(dir.path(), "newer", 2_500_000);
+            let before = std::fs::read(path("damaged")).unwrap();
+
+            let mut tool = RecallTool::new(dir.path());
+            let search = |tool: &RecallTool, request: RecallRequest<'_>| {
+                tool.search(
+                    dir.path(),
+                    &RecallRequest {
+                        limit: 3,
+                        ..request
+                    },
+                )
+            };
+            let said = |result: &str| {
+                result.contains("1 session(s) have a damaged log")
+                    && result.contains("all there is: \"damaged\".)")
+                    && result.contains("1 session(s) written by a newer version")
+            };
+            let kiwi = || RecallRequest {
+                query: "kiwi",
+                ..Default::default()
+            };
+
+            // The turn before the damage is whole, and still not offered.
+            let found = search(&tool, kiwi()).unwrap();
+            assert!(found.contains("Recalled 1 matching turn(s)"), "{found}");
+            assert!(found.contains("kiwi healthy"), "{found}");
+            assert!(!found.contains("kiwi damaged"), "{found}");
+            assert!(said(&found), "{found}");
+
+            // Said when nothing matched too, or it reads as "never discussed".
+            let none = search(
+                &tool,
+                RecallRequest {
+                    query: "absent",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(none.contains("No matching turns"), "{none}");
+            assert!(said(&none), "{none}");
+
+            // Asked for by name it is the answer; another session is not touched by it.
+            assert!(matches!(
+                search(
+                    &tool,
+                    RecallRequest {
+                        session: Some("dam"),
+                        ..kiwi()
+                    }
+                ),
+                Err(SessionStoreError::Corrupt { .. })
+            ));
+            let healthy = search(
+                &tool,
+                RecallRequest {
+                    session: Some("healthy"),
+                    ..kiwi()
+                },
+            )
+            .unwrap();
+            assert!(healthy.contains("kiwi healthy"), "{healthy}");
+            assert!(!healthy.contains("damaged log"), "{healthy}");
+
+            // What was read of it counts: there is no more room than without it.
+            tool.search_bytes = size(dir.path(), "damaged").max(size(dir.path(), "newer"));
+            let bounded = search(&tool, kiwi()).unwrap();
+            assert!(!bounded.contains("kiwi healthy"), "{bounded}");
+            assert!(
+                bounded.contains("session(s) were not searched"),
+                "{bounded}"
+            );
+
+            assert_eq!(std::fs::read(path("damaged")).unwrap(), before);
+        }
+    }
+
+    /// A prefix can name several sessions: the damaged one does not hide the other.
+    #[test]
+    fn a_prefix_shared_with_a_damaged_session_still_gives_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["same-1", "same-2"] {
+            session(
+                dir.path(),
+                id,
+                1_000,
+                None,
+                turn(1, &format!("kiwi {id}"), ""),
+            );
+        }
+        damage(dir.path(), "same-2");
+        let found = RecallTool::new(dir.path())
+            .search(
+                dir.path(),
+                &RecallRequest {
+                    query: "kiwi",
+                    session: Some("same"),
+                    limit: 8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(found.contains("kiwi same-1"), "{found}");
+        assert!(found.contains("all there is: \"same-2\".)"), "{found}");
+    }
+
+    #[test]
+    fn many_damaged_sessions_are_counted_and_only_some_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..DAMAGED_NAMED + 2 {
+            let id = format!("damaged-{n}");
+            session(dir.path(), &id, 1_000, None, turn(1, "kiwi", ""));
+            damage(dir.path(), &id);
+        }
+        let found = RecallTool::new(dir.path())
+            .search_dir(dir.path(), "kiwi", None, None, 8)
+            .unwrap();
+        assert!(found.contains("7 session(s) have a damaged log"), "{found}");
+        assert!(found.contains(" and 2 more.)"), "{found}");
+        assert_eq!(found.matches("\"damaged-").count(), DAMAGED_NAMED);
     }
 
     /// Read turn by turn, a log gives what folding it whole does.
