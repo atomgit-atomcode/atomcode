@@ -91,7 +91,7 @@
         <tbody>
           <tr><td><code>/remember &lt;内容&gt;</code></td><td>记一条到 <strong>项目级</strong> 记忆(默认作用域,绑定当前工作目录)</td></tr>
           <tr><td><code>/remember --global &lt;内容&gt;</code></td><td>记一条到 <strong>全局</strong> 记忆(所有项目共享)</td></tr>
-          <tr><td><code>/forget &lt;关键词&gt;</code></td><td>删除全局 + 项目记忆中含该关键词的所有条目(大小写不敏感),输出会列出删了哪些条目</td></tr>
+          <tr><td><code>/forget &lt;关键词&gt;</code></td><td>删除当前项目记忆(含本机的 <code>local</code>)中含该关键词的所有条目(大小写不敏感),并列出删了哪些;全局记忆不动,要删请用 <code>/forget --global &lt;关键词&gt;</code></td></tr>
           <tr><td><code>/memory</code></td><td>查看当前生效的所有记忆,按 <code>[Global]</code> / <code>[Project]</code> 分组并显示磁盘路径</td></tr>
         </tbody>
       </table></div>
@@ -106,7 +106,9 @@
           <tr><td>项目</td><td><code>&lt;project_root&gt;/.atomcode/memory.md</code></td></tr>
         </tbody>
       </table></div>
-      <p>格式是普通 Markdown,每行一条 <code>- </code> 开头的列表项。可以用 <code>/remember</code> 也可以直接手编辑——AtomCode 在下一轮会重新读取。<strong>非 <code>- </code> 开头的行会被忽略</strong>,所以可以加注释、空行、标题分组,记忆条目本身不受影响。</p>
+      <p>格式是普通 Markdown,每行一条 <code>- </code> 开头的列表项。可以用 <code>/remember</code> 也可以直接手编辑——新会话的第一条消息会带上当时文件里的内容,已经开始的会话不会更新。<strong>非 <code>- </code> 开头的行会被忽略</strong>,所以可以加注释、空行、标题分组,记忆条目本身不受影响。</p>
+
+      <p>模型也能自己记:写进当前项目的记忆不会打断你;要写进全局记忆,或者要删除记忆,会先问你;计划模式下不改记忆。</p>
 
       <h2 id="模型怎么用这些记忆">模型怎么"用"这些记忆</h2>
       <p>会话启动时,AtomCode 会通过 coding runtime 的 memory hook 合并<strong>全局 + 项目记忆</strong>(<code>crates/atomcode-coding/src/parts.rs</code>),格式如下:</p>
@@ -155,8 +157,8 @@ The user has asked you to remember these facts and preferences:
 
       <h3 id="4-清理过时记忆">4. 清理过时记忆</h3>
       <pre><code>&gt; /forget npm run check
-  [project] - 用 npm run check 跑类型检查(不是 npm run typecheck)
-  (removed 1 matching entry)
+  已删除 1 条记忆：
+  - [project] 用 npm run check 跑类型检查(不是 npm run typecheck)
 
 &gt; /memory
   [Global] (/Users/alice/.atomcode/memory.md)

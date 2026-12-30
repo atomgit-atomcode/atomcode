@@ -3621,7 +3621,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           if (res.kind === 'remember') { pushCommandNotice(res.text ?? t('cmd.remember.done', { scope: res.scope })); return; }
           if (res.kind === 'quality') { pushCommandNotice(res.text); return; }
           if (res.kind === 'memory_action') { pushCommandNotice(res.text); return; }
-          if (res.kind === 'forget') { pushCommandNotice(t('cmd.forget.done', { n: res.removed.length })); return; }
+          if (res.kind === 'forget') { pushCommandNotice(res.text ?? t('cmd.forget.done', { n: res.removed.length })); return; }
           if (res.kind === 'memory') {
             if (res.text !== undefined) { pushCommandNotice(res.text); return; }
             const lines = [...res.global.map((e) => `[global] ${e}`), ...res.project.map((e) => `[project] ${e}`), ...(res.local ?? []).map((e) => `[local] ${e}`)];

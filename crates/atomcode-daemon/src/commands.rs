@@ -62,6 +62,7 @@ pub(crate) enum CommandResult {
     },
     Forget {
         removed: Vec<String>,
+        text: String,
     },
     Memory {
         global: Vec<String>,
@@ -613,12 +614,18 @@ async fn exec_memory_command(
     let input =
         atomcode_capabilities::memory::input::parse(base, arg).map_err(anyhow::Error::msg)?;
     let action = input.call["action"].as_str().unwrap();
-    // Preserve the old keyword-deletion result (actual removed strings), with
-    // all managed stores still enforcing strict parsing and atomic writes.
-    if action == "forget" && input.call.as_object().unwrap().len() == 2 {
-        return exec_forget(working_dir, input.call["keyword"].as_str().unwrap(), &dirs);
+    let tool = atomcode_capabilities::tools::MemoryTool::new(dirs.clone());
+    // Keyword deletion keeps its own result kind: the strings it removed.
+    if let ("forget", Some(keyword)) = (action, input.call["keyword"].as_str()) {
+        let done = tool
+            .forget(keyword, input.call["scope"].as_str(), working_dir)
+            .map_err(|failed| anyhow::anyhow!(failed.describe()))?;
+        return Ok(CommandResult::Forget {
+            text: done.describe(keyword),
+            removed: done.removed.into_iter().map(|(_, entry)| entry).collect(),
+        });
     }
-    let result = atomcode_capabilities::tools::MemoryTool::new(dirs.clone())
+    let result = tool
         .execute(
             &input.call.to_string(),
             &ToolContext {
@@ -651,29 +658,6 @@ async fn exec_memory_command(
     Ok(CommandResult::MemoryAction {
         text: result.content,
     })
-}
-
-fn exec_forget(
-    working_dir: &Path,
-    keyword: &str,
-    dirs: &atomcode_capabilities::ProductDirs,
-) -> anyhow::Result<CommandResult> {
-    let mut removed = Vec::new();
-    for store in [
-        MemoryStore::global(dirs.user()),
-        MemoryStore::project(&dirs.project(working_dir)),
-        MemoryStore::local(&dirs.project(working_dir)),
-    ] {
-        match store.remove_matching(keyword) {
-            Ok(entries) => removed.extend(entries),
-            Err(error) => anyhow::bail!(pt(PMsg::WebMemoryDeletionFailedAfterEntriesRemoved {
-                removed: &removed.len().to_string(),
-                path: &store.path().display().to_string(),
-                error: &error.to_string()
-            })),
-        }
-    }
-    Ok(CommandResult::Forget { removed })
 }
 
 async fn exec_compact(
@@ -1674,7 +1658,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(result, CommandResult::Forget { removed } if removed == vec!["temporary fact"])
+            matches!(result, CommandResult::Forget { removed, text } if removed == vec!["temporary fact"] && text.contains("[local] temporary fact"))
         );
         assert!(store.entries().unwrap().is_empty());
     }

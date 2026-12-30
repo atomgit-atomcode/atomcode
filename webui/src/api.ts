@@ -1739,7 +1739,7 @@ export type CommandResult =
   | { kind: 'undo'; undone: number }
   | { kind: 'remember'; scope: 'global' | 'project' | 'local'; text?: string }
   | { kind: 'memory_action'; text: string }
-  | { kind: 'forget'; removed: string[] }
+  | { kind: 'forget'; removed: string[]; text?: string }
   | { kind: 'memory'; global: string[]; project: string[]; local?: string[]; text?: string }
   | { kind: 'context'; used_tokens: number; total_messages: number; ctx_window: number; utilization: number; ctx_name: string }
   | { kind: 'compact'; diagnostic?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }

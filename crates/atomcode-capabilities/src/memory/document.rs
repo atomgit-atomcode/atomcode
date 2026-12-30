@@ -1,5 +1,5 @@
 //! Lossless surrounding Markdown and one serialized transaction for all writers.
-use super::entry::{invalid, parse_line, MemoryEntry, MARKER};
+use super::entry::{invalid, parse_line, MemoryEntry};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -10,27 +10,28 @@ pub(crate) struct Line {
 }
 pub(crate) struct Document {
     pub lines: Vec<Line>,
+    /// One-based numbers of the lines that carry entry metadata nobody can read.
+    pub damaged: Vec<usize>,
 }
 impl Document {
-    pub fn parse(text: &str) -> io::Result<Self> {
+    /// A line that cannot be read costs that line, not the file. It is kept as
+    /// it is and never used: its metadata may say the entry is no longer valid.
+    /// Two entries with one ID, which a merge can leave behind, are both kept;
+    /// only a change by that ID is refused ([`super::MemoryStore::update`]).
+    pub fn parse(text: &str) -> Self {
         let mut lines = Vec::new();
-        let mut ids = std::collections::HashMap::<String, bool>::new();
-        for raw in text.split_inclusive('\n') {
-            let entry = parse_line(raw)?;
-            if let Some(entry) = &entry {
-                let managed = raw.contains(MARKER);
-                if let Some(previous_managed) = ids.insert(entry.metadata.id.clone(), managed) {
-                    if managed || previous_managed {
-                        return Err(invalid("duplicate persisted memory ID"));
-                    }
-                }
-            }
+        let mut damaged = Vec::new();
+        for (n, raw) in text.split_inclusive('\n').enumerate() {
+            let entry = parse_line(raw).unwrap_or_else(|_| {
+                damaged.push(n + 1);
+                None
+            });
             lines.push(Line {
                 raw: raw.into(),
                 entry,
             });
         }
-        Ok(Self { lines })
+        Self { lines, damaged }
     }
     pub fn entries(&self) -> Vec<MemoryEntry> {
         self.lines
@@ -143,7 +144,7 @@ pub(crate) fn edit<R>(
         .open(lock_path)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let before = read(&target)?;
-    let mut document = Document::parse(&before)?;
+    let mut document = Document::parse(&before);
     let result = change(&mut document)?;
     let after = document.text();
     if after.len() as u64 > MAX_DOCUMENT_BYTES {

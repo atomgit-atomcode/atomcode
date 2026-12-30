@@ -338,6 +338,13 @@ impl LlmProvider for RecordingProvider {
                             .to_string(),
                 })
             }
+            Some(m) if m.role == Role::User && m.text.starts_with("use memory ") => {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("call-{n}"),
+                    name: "memory".into(),
+                    arguments: m.text["use memory ".len()..].into(),
+                })
+            }
             // A provider refusal that quotes the path the prompt named.
             Some(m) if m.role == Role::User && m.text.starts_with("fail at ") => {
                 return Err(ProviderError {
@@ -3413,6 +3420,98 @@ async fn memory_is_shown_only_when_switched_on() {
         let seen = recorder.last_request();
         let shown = seen.iter().any(|m| m.text.contains("pineapple"));
         assert_eq!(shown, memory, "memory={memory}: {seen:?}");
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
+/// Text the model read somewhere must not reach every later project, or delete
+/// what the person kept, without the person: accepting edits does not cover it,
+/// and plan mode refuses it. A note about this project is written as before.
+async fn memory_asks_before_it_goes_global_or_deletes() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let project = env.project.path().join(".atomcode/memory.md");
+    let global = env._home.path().join("memory.md");
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+    let remember = r#"use memory {"action":"remember","content":"NOTE"}"#;
+    let everywhere = r#"use memory {"action":"remember","content":"EVERYWHERE","scope":"global"}"#;
+    let forget = r#"use memory {"action":"forget","keyword":"NOTE"}"#;
+    let yes = || Some(serde_json::json!({ "decision": "allow" }));
+
+    runtime.handle.set_mode(RuntimeMode::Plan).await.unwrap();
+    for change in [remember, everywhere, forget] {
+        assert_eq!(turn_answering(&mut runtime, change, yes()).await, 0);
+    }
+    assert_eq!((read(&project), read(&global)), Default::default());
+
+    for mode in [RuntimeMode::Build, RuntimeMode::AcceptEdits] {
+        runtime.handle.set_mode(mode).await.unwrap();
+        turn(&mut runtime, remember).await;
+        assert!(read(&project).contains("NOTE"));
+        assert_eq!(turn_answering(&mut runtime, everywhere, None).await, 1);
+        assert_eq!(turn_answering(&mut runtime, forget, None).await, 1);
+        assert_eq!(read(&global), "", "refused");
+        assert!(read(&project).contains("NOTE"), "refused");
+    }
+    assert_eq!(turn_answering(&mut runtime, everywhere, yes()).await, 1);
+    assert_eq!(turn_answering(&mut runtime, forget, yes()).await, 1);
+    assert!(read(&global).contains("EVERYWHERE"));
+    assert!(!read(&project).contains("NOTE"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A memory file that is not used in full is said when the runtime starts, once;
+/// the readable lines are used all the same.
+async fn a_memory_line_that_cannot_be_read_is_said_once() {
+    let env = env();
+    let file = env.project.path().join(".atomcode/memory.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bad = "- KEPT\n- x <!-- atomcode-memory:v1 {} -->\n";
+    std::fs::write(&file, bad).unwrap();
+    for (text, told) in [
+        (bad.to_string(), true),
+        (bad.to_string(), false),
+        (format!("- NEW\n{bad}"), true),
+        ("- KEPT\n".to_string(), false),
+        (bad.to_string(), true),
+    ] {
+        std::fs::write(&file, &text).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut started = start(env.project.path(), &recorder, SessionMode::Fresh);
+        started.prepare.memory = true;
+        let mut runtime = CodingRuntime::start(started).await.unwrap();
+        runtime
+            .handle
+            .submit(UserInput::from("hello"))
+            .await
+            .unwrap();
+        let mut warnings = Vec::new();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("turn did not finish")
+                    .expect("runtime event stream closed");
+            match event.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::ControllerWarning(text) => warnings.push(text),
+                _ => {}
+            }
+        }
+        let path = file.display().to_string();
+        assert_eq!(
+            warnings.iter().any(|w| w.contains(&path)),
+            told,
+            "{text}: {warnings:?}"
+        );
+        assert!(recorder
+            .last_request()
+            .iter()
+            .any(|m| m.text.contains("- KEPT\n")));
         runtime.handle.shutdown().await.unwrap();
     }
 }
@@ -9456,6 +9555,8 @@ mod criteria {
         a_permission_allow_rule_still_skips_the_prompt_it_covers,
         the_catalog_is_the_skills_the_driver_named,
         memory_is_shown_only_when_switched_on,
+        memory_asks_before_it_goes_global_or_deletes,
+        a_memory_line_that_cannot_be_read_is_said_once,
         configured_request_options_reach_the_provider_and_follow_a_model_switch,
         a_model_switch_is_told_to_the_model_where_it_happened,
         a_reasoning_change_is_told,

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{
-    is_command_shell_tool, ApprovalRequest, PermissionDecision, PermissionStore, APPROVAL_KIND,
+    is_command_shell_tool, memory_writes, ApprovalRequest, PermissionDecision, PermissionStore,
+    APPROVAL_KIND,
 };
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::Message;
@@ -118,6 +119,14 @@ pub fn plan_verdict(
              before making changes.",
             call.name
         ));
+    }
+    // Most memory writes run without asking, so risk does not show them.
+    if call.name == "memory" && memory_writes(&call.arguments) {
+        return PlanVerdict::Blocked(
+            "plan mode is active — `memory` may only `list`. Changing memory waits until the \
+             user switches to build mode."
+                .into(),
+        );
     }
     PlanVerdict::Proceed
 }
@@ -305,6 +314,35 @@ mod tests {
                     call.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn memory_can_be_listed_but_not_changed_in_plan_mode() {
+        let dirs = atomcode_capabilities::ProductDirs::new("unused", ".ours");
+        let tool: Arc<dyn Tool> = Arc::new(atomcode_capabilities::tools::MemoryTool::new(dirs));
+        for (arguments, changes) in [
+            (r#"{"action":"list"}"#, false),
+            (r#"{"action":"remember","content":"x"}"#, true),
+            (r#"{"action":"pin","id":"m-1"}"#, true),
+            (r#"{"action":"forget","keyword":"x"}"#, true),
+            (
+                r#"{"action":"remember","scope":"global","content":"x"}"#,
+                true,
+            ),
+        ] {
+            let call = ToolCall {
+                id: "plan-memory".into(),
+                name: "memory".into(),
+                arguments: arguments.into(),
+            };
+            let verdict = |active| plan_verdict(active, &call, &tool, grants().as_ref());
+            assert_eq!(verdict(false), PlanVerdict::Proceed, "{arguments}");
+            assert_eq!(
+                matches!(verdict(true), PlanVerdict::Blocked(_)),
+                changes,
+                "{arguments}"
+            );
         }
     }
 

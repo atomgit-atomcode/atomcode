@@ -337,8 +337,11 @@ async fn a_product_can_keep_its_users_state_out_of_the_atomcode_home() {
         .expect("seed the product's global memory");
 
     let root = bundle::toml_string(&dir.to_string_lossy());
+    // Nobody can be asked here, so the product says itself that global memory
+    // may be written: without this row the call is refused.
     let rows = format!(
-        "[[insert]]\nname = \"memory\"\nconfig = {{ project_root = {root}, global = {global} }}\n\n\
+        "[[patch]]\nid = \"approval\"\nconfig = {{ mode = \"deny-risky\", allow = [\"memory\"] }}\n\n\
+         [[insert]]\nname = \"memory\"\nconfig = {{ project_root = {root}, global = {global} }}\n\n\
          [[patch]]\nid = \"session-persistence-jsonl\"\nconfig = {{ root = {sessions}, project_root = {root} }}\n\n\
          [[patch]]\nid = \"llm\"\nname = \"llm-replay\"\nconfig = {{ script = [\n  \
          {{ text = \"noting\", calls = [ {{ name = \"memory\", args = {{ action = \"remember\", content = \"learned this session m9q3\", scope = \"global\" }} }} ] }},\n  \
@@ -395,9 +398,7 @@ async fn a_product_can_keep_its_users_state_out_of_the_atomcode_home() {
         .next()
         .expect("one agent");
     //
-    // `forget` rather than `remember`, because `remember` without a scope writes
-    // the project tier — it is `forget` that reaches across every tier, global
-    // included, which is exactly the reach that has to land in the right file.
+    // `forget --global`: the deletion has to land in the file the row named.
     let forget = app
         .context()
         .service::<atomcode_harness::seams::CommandsSvc>()
@@ -405,7 +406,7 @@ async fn a_product_can_keep_its_users_state_out_of_the_atomcode_home() {
         .find("forget", &agent)
         .expect("the `forget` command the memory row registers");
     forget
-        .run(agent, "m9q3")
+        .run(agent, "--global m9q3")
         .await
         .expect("the command must go through");
     assert!(

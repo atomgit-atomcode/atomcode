@@ -97,7 +97,7 @@ pub fn is_command_shell_tool(name: &str) -> bool {
 }
 
 #[cfg(feature = "memory")]
-pub use memory::MemoryTool;
+pub use memory::{memory_writes, MemoryTool};
 
 #[cfg(feature = "atomgit")]
 pub use crate::atomgit::push_label_mw::GitPushLabelMiddleware;

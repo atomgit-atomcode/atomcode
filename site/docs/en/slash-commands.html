@@ -200,7 +200,7 @@ timeout_secs = 60</code></pre>
         <tbody>
           <tr><td><code>/remember &lt;content&gt;</code></td><td>Write to project-scoped memory (default scope, bound to the current working directory)</td></tr>
           <tr><td><code>/remember --global &lt;content&gt;</code></td><td>Write to global memory (shared across all projects)</td></tr>
-          <tr><td><code>/forget &lt;keyword&gt;</code></td><td>Delete every entry in global + project memory matching the keyword (case-insensitive)</td></tr>
+          <tr><td><code>/forget &lt;keyword&gt;</code></td><td>Delete every entry in this project's memory matching the keyword (case-insensitive); add <code>--global</code> for global memory</td></tr>
           <tr><td><code>/memory</code></td><td>Show all active memories, grouped by <code>[Global]</code> / <code>[Project]</code></td></tr>
         </tbody>
       </table></div>

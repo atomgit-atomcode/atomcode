@@ -355,6 +355,29 @@ pub enum Msg<'a> {
     MemoryReadFailed {
         error: &'a str,
     },
+    MemoryLinesSkipped {
+        lines: &'a str,
+    },
+    /// Said once when a session starts, not only in `/memory`: until the person
+    /// puts the file right, what it holds is not used.
+    MemoryUnreadable {
+        path: &'a str,
+        error: &'a str,
+    },
+    MemoryLinesUnreadable {
+        path: &'a str,
+        lines: &'a str,
+    },
+    /// The answer to `/forget`; the entries follow, one a line.
+    MemoryForgotten {
+        count: usize,
+    },
+    MemoryForgetNoMatch {
+        keyword: &'a str,
+    },
+    MemoryForgetKeptGlobal {
+        count: usize,
+    },
     MemoryKnowledgeReview {
         path: &'a str,
         state: &'a str,

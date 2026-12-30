@@ -904,6 +904,33 @@ fn project_code_warning(
     })
 }
 
+/// Memory files that are not used in full until the person puts them right. The
+/// `/memory` listing always shows it; this says it once, until it changes.
+fn memory_warnings(cfg: &CodingAgentConfig) -> Vec<String> {
+    use atomcode_capabilities::memory::{context::MemoryContext, MemoryStore};
+    let project = cfg.dirs.project(&cfg.working_dir);
+    MemoryContext::load(
+        &MemoryStore::global(cfg.dirs.user()),
+        &MemoryStore::project(&project),
+        &MemoryStore::local(&project),
+        "",
+        &project.join("knowledge/INDEX.md"),
+    )
+    .scopes
+    .iter()
+    .filter_map(|scope| {
+        let problem = scope.problem();
+        crate::told_once::is_news(
+            cfg.dirs.user(),
+            &format!("memory:{}", scope.path.display()),
+            problem.as_deref(),
+        )
+        .then_some(problem)
+        .flatten()
+    })
+    .collect()
+}
+
 /// Phase 1 — gather + connect everything the agent needs (async: MCP connect,
 /// snapshot load, skill-dir scans). Errors only on a broken EXPLICIT persistent
 /// session request whose native aggregate is invalid; everything optional degrades
@@ -1194,6 +1221,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     let (skill_dirs, explicit_skill_dirs, directory_warnings) = resolve_skill_dirs(cfg, &opts);
     startup_warnings.extend(directory_warnings);
     startup_warnings.extend(session_context_hook.instructions().warnings());
+    if opts.tools && opts.memory {
+        startup_warnings.extend(memory_warnings(cfg));
+    }
     // Plugin-contributed skills: each (dir, namespace) pair registered as
     // `<namespace>:<skill-name>`, matching the slash-menu's core registry
     // convention. Empty when the driver saw no installed plugins (the L1

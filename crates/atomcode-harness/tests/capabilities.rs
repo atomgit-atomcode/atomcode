@@ -1414,6 +1414,54 @@ async fn memory_review_distinguishes_disk_changes_from_logged_and_resumed_contex
     assert!(review.contains("Matches latest disk preview: false"));
 }
 
+/// The session a person is about to start is the one they mean when they type
+/// `/remember` or `/forget` before their first message.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn memory_changed_before_the_first_message_is_what_the_session_is_given() {
+    for kept in ["", "- STALE_FACT\n"] {
+        let dir = scratch("memory-before-first");
+        std::fs::create_dir_all(dir.join(".atomcode")).unwrap();
+        std::fs::write(dir.join(".atomcode/memory.md"), kept).unwrap();
+        let app = start(tree(&dir, STOP, &[])).await;
+        let agent = atomcode_harness::create_agent(&app).await.unwrap();
+        let catalog = app
+            .context()
+            .service::<atomcode_harness::seams::CommandsSvc>()
+            .unwrap();
+        let run = |name: &'static str, args: &'static str| {
+            let (command, agent) = (catalog.find(name, &agent).unwrap(), agent.clone());
+            async move { command.run(agent, args).await.unwrap() }
+        };
+        run("remember", "FRESH_FACT").await;
+        let said = run("forget", "stale").await;
+        assert_eq!(
+            said.contains("[project] STALE_FACT"),
+            !kept.is_empty(),
+            "{said}"
+        );
+        let promised = run("memory", "").await;
+        run_turn(&app, "hello").await.unwrap();
+        run_turn(&app, "again").await.unwrap();
+        let given: Vec<String> = agent
+            .session()
+            .events()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                SessionEvent::Injected {
+                    text,
+                    origin: InjectionOrigin::Memory,
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(given.len(), 1, "once, on the first turn: {given:?}");
+        assert!(given[0].contains("- FRESH_FACT\n"), "{given:?}");
+        assert!(!given[0].contains("STALE_FACT"), "{given:?}");
+        assert!(promised.contains(&given[0]), "/memory showed another text");
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn knowledge_index_is_optional_logged_bounded_and_does_not_load_documents() {
     let dir = scratch("memory-knowledge");

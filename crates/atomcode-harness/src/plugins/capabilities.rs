@@ -1195,7 +1195,6 @@ struct MemoryCommand {
     /// onto one memory disagreeing about where it is.
     global: PathBuf,
     knowledge_index: PathBuf,
-    prepared: String,
     inject: bool,
 }
 
@@ -1276,7 +1275,7 @@ impl crate::commands::CatalogCommand for MemoryCommand {
                     .any(|e| matches!(e.event, SessionEvent::TurnStart { .. })) =>
                 {
                     review.push_str(&t(Msg::MemoryNotLoggedYet));
-                    review.push_str(&self.prepared);
+                    review.push_str(&preview.prompt);
                     review.push_str("\n\n");
                 }
                 None => review.push_str(&t(Msg::MemoryNotLogged)),
@@ -1352,9 +1351,19 @@ impl crate::commands::CatalogCommand for MemoryCommand {
             }
             return Ok(review);
         }
-        let call = input.call;
-        let result = atomcode_capabilities::tools::MemoryTool::new(self.dirs.clone())
-            .with_global(self.global.clone())
+        let tool = atomcode_capabilities::tools::MemoryTool::new(self.dirs.clone())
+            .with_global(self.global.clone());
+        let call = &input.call;
+        if let ("forget", Some(keyword)) = (
+            call["action"].as_str().unwrap_or_default(),
+            call["keyword"].as_str(),
+        ) {
+            return tool
+                .forget(keyword, scope, &self.project)
+                .map(|done| done.describe(keyword))
+                .map_err(|failed| failed.describe());
+        }
+        let result = tool
             .execute(
                 &call.to_string(),
                 &ToolContext {
@@ -1426,14 +1435,6 @@ impl Plugin for MemoryPlugin {
                 }
             })
             .unwrap_or_else(|| project_dir.join("knowledge/INDEX.md"));
-        let memory = atomcode_capabilities::memory::context::MemoryContext::load(
-            &MemoryStore::new(global.clone()),
-            &MemoryStore::project(&project_dir),
-            &MemoryStore::local(&project_dir),
-            &project_name,
-            &knowledge_index,
-        );
-        let merged = memory.prompt;
         // The write half. Until this the agent could read the user's memory but
         // never add to it, which made "remember that I prefer X" a request only
         // a human could carry out — in a system whose whole point is that the
@@ -1461,7 +1462,6 @@ impl Plugin for MemoryPlugin {
                 dirs: dirs.clone(),
                 global: global.clone(),
                 knowledge_index: knowledge_index.clone(),
-                prepared: merged.clone(),
                 inject: row.inject,
             }) as Arc<dyn crate::commands::CatalogCommand>,
             Arc::new(MemoryCommand {
@@ -1473,7 +1473,6 @@ impl Plugin for MemoryPlugin {
                 dirs: dirs.clone(),
                 global: global.clone(),
                 knowledge_index: knowledge_index.clone(),
-                prepared: merged.clone(),
                 inject: row.inject,
             }),
             Arc::new(MemoryCommand {
@@ -1485,7 +1484,6 @@ impl Plugin for MemoryPlugin {
                 dirs: dirs.clone(),
                 global: global.clone(),
                 knowledge_index: knowledge_index.clone(),
-                prepared: merged.clone(),
                 inject: row.inject,
             }),
         ] {
@@ -1511,7 +1509,8 @@ impl Plugin for MemoryPlugin {
                  /remember --ttl-days N CONTENT sets an optional expiry; /memory update ID --ttl-days N renews it, \
                  --clear-expiry removes it; /memory --expired or --expiring-within N lists affected entries. \
                  Expiry excludes entries from new session selection, retaining files and existing logged context. \
-                 --global/--project/--local select a scope (project is the mutation default). \
+                 --global/--project/--local select a scope (project is the mutation default; \
+                 /forget KEYWORD covers project and local, global only when named). \
                  Optional knowledge routing index: {}. When injection is enabled only its bounded index is included; \
                  read relevant linked files on demand with existing file/search tools. \
                  Missing index means no knowledge library; create it to opt in.",
@@ -1523,7 +1522,7 @@ impl Plugin for MemoryPlugin {
             ),
         );
 
-        if merged.is_empty() || !row.inject {
+        if !row.inject {
             return Ok(());
         }
 
@@ -1539,12 +1538,24 @@ impl Plugin for MemoryPlugin {
                 let Some(session) = crate::agent::scoped(&ctx).service::<SessionSvc>() else {
                     return;
                 };
+                // Read now and not at mount: a person may `/remember` or
+                // `/forget` before saying anything, and means this session too.
+                let memory = atomcode_capabilities::memory::context::MemoryContext::load(
+                    &MemoryStore::new(global.clone()),
+                    &MemoryStore::project(&project_dir),
+                    &MemoryStore::local(&project_dir),
+                    &project_name,
+                    &knowledge_index,
+                );
+                if memory.prompt.is_empty() {
+                    return;
+                }
                 crate::session::commit(
                     &ctx,
                     &session,
                     SessionEvent::Injected {
                         turn: started.turn,
-                        text: merged.clone(),
+                        text: memory.prompt,
                         origin: InjectionOrigin::Memory,
                     },
                 );
