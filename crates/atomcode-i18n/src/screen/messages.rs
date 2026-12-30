@@ -5,7 +5,7 @@
 //! ones: a translator reading `{rounds}` knows what it is, and a reordered
 //! sentence in the other language cannot silently swap two arguments.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     ModelCardTitle,
     ModelCardViewing,

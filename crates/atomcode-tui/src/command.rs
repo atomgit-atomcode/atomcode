@@ -74,31 +74,23 @@ pub struct Command {
     /// category are grouped together under one header. `None` means "no
     /// category" — rendered under the localized "Other" group at the end.
     ///
-    /// A category is either a product-table entry or a screen-table entry,
-    /// because the words some groups need (会话/版本/技能) already exist in the
-    /// screen table and `gates/tui-i18n.sh` forbids the same sentence in both.
-    /// Each variant renders through its own table's `t`; the discriminant order
-    /// is what groups sort by, so the order is stable and locale-independent.
+    /// The group order is a rendering decision and lives in the renderer as
+    /// an explicit list (`HELP_GROUP_ORDER` in `commands.rs`), not here: the
+    /// variants below carry no ordering meaning, and the two tables'
+    /// declaration order must not leak into what the person reads.
     pub category: Option<Category>,
 }
 
-/// Which word table a `/help` group header reads from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Category {
-    /// A product-table entry, rendered through `atomcode_i18n::product::t`.
-    Product(PMsg<'static>),
-    /// A screen-table entry, rendered through `crate::i18n::t` (the screen
-    /// table). Used where the screen table already says the same word.
-    Screen(Msg<'static>),
-}
+/// A `/help` group header, read from the product word table. The group's
+/// title — brackets and all — is one localized entry, so the renderer never
+/// hardcodes a bracket style of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Category(pub PMsg<'static>);
 
 impl Category {
     /// The group header, in the locale in force.
     pub fn title(self) -> std::borrow::Cow<'static, str> {
-        match self {
-            Category::Product(m) => pt(m),
-            Category::Screen(m) => t(m),
-        }
+        pt(self.0)
     }
 }
 
