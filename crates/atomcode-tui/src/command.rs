@@ -70,10 +70,36 @@ pub struct Command {
     /// *dispatch* (refuse a bare run). A command can be `Required` and yet
     /// not `require_arg`, or vice versa.
     pub args_requirement: ArgsRequirement,
-    /// Category for grouping in `/help` display. Commands with the same category
-    /// are grouped together with a header. Empty string means "no category" (displayed
-    /// in an "Other" group at the end).
-    pub category: &'static str,
+    /// Category for grouping in `/help` display. Commands with the same
+    /// category are grouped together under one header. `None` means "no
+    /// category" — rendered under the localized "Other" group at the end.
+    ///
+    /// A category is either a product-table entry or a screen-table entry,
+    /// because the words some groups need (会话/版本/技能) already exist in the
+    /// screen table and `gates/tui-i18n.sh` forbids the same sentence in both.
+    /// Each variant renders through its own table's `t`; the discriminant order
+    /// is what groups sort by, so the order is stable and locale-independent.
+    pub category: Option<Category>,
+}
+
+/// Which word table a `/help` group header reads from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    /// A product-table entry, rendered through `atomcode_i18n::product::t`.
+    Product(PMsg<'static>),
+    /// A screen-table entry, rendered through `crate::i18n::t` (the screen
+    /// table). Used where the screen table already says the same word.
+    Screen(Msg<'static>),
+}
+
+impl Category {
+    /// The group header, in the locale in force.
+    pub fn title(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Category::Product(m) => pt(m),
+            Category::Screen(m) => t(m),
+        }
+    }
 }
 
 /// One value a command offers to pick inline in the slash menu.
@@ -128,7 +154,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: "",
+            category: None,
         }
     }
     pub const fn taking(name: &'static str, takes: &'static str, about: &'static str) -> Self {
@@ -141,7 +167,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: "",
+            category: None,
         }
     }
     /// The same, described by the language table.
@@ -162,7 +188,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: "",
+            category: None,
         }
     }
     /// [`said`](Self::said) for a command that takes something.
@@ -180,7 +206,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: "",
+            category: None,
         }
     }
 
@@ -192,8 +218,8 @@ impl Command {
 
     /// The same command, grouped under this category in `/help`. See
     /// [`category`](Self::category).
-    pub const fn with_category(mut self, category: &'static str) -> Self {
-        self.category = category;
+    pub const fn with_category(mut self, category: Category) -> Self {
+        self.category = Some(category);
         self
     }
 

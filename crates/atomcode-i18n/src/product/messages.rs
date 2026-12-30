@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Msg<'a> {
     RecapTaskCounts {
         completed: usize,
@@ -440,6 +440,18 @@ pub enum Msg<'a> {
     /// Group header rendered by `/help` when the command list is grouped by
     /// category (`【…】` bracket form is added by the renderer, not here).
     HelpCategoryOther,
+    /// The `/help` group headers that the product table owns. Each is looked up
+    /// by `Command::category` and rendered through `t`, so no command definition
+    /// carries a literal category name. Where the screen table already says the
+    /// same word (会话/版本/技能), the renderer reads the screen entry instead —
+    /// `gates/tui-i18n.sh` forbids the same sentence in both tables.
+    HelpCategoryScreen,
+    HelpCategoryConfig,
+    HelpCategoryMode,
+    HelpCategoryInfo,
+    HelpCategoryTask,
+    HelpCategoryContent,
+    HelpCategoryPlugin,
     /// Full keyboard-shortcuts reference dumped to scrollback by the
     /// `/keys` slash command. Carries every line of the panel as a
     /// single multi-line string so translators can adjust column
