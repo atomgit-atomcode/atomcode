@@ -1434,6 +1434,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setPolicyIntervention(null);
       onPermissionResolved?.(null);
 
+      openAtLatest();
       const cached = sessionId ? messageCacheRef.current.get(sessionId) : undefined;
       if (cached && cached.length > 0) {
         const cachedTodos = sessionId ? todoCacheRef.current.get(sessionId) : undefined;
@@ -1472,7 +1473,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
-        if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
         const epoch = syncEpoch.current;
         const ready = postLiveSwitchSession(sessionId, terminalFollow().leads() ? 'when_free' : undefined)
@@ -1489,7 +1489,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               return false;
             }
             if (result.ok) {
-              if (!carried) setSessionSwitchNotice(null);
               // The stream open here announces the switch only if its own
               // session's runtime moved. Otherwise it stays with the session
               // left behind, and nothing said here would ever show (#1905).
@@ -1748,6 +1747,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (atBottom && timelineStart !== null && range.end >= messages.length) setTimelineStart(null);
     atBottomRef.current = atBottom;
     setShowJumpBtn((v) => (v === !atBottom ? v : !atBottom));
+  };
+  // A conversation opens at its latest message, wherever the one before it was
+  // being read. Emptying the view tells nobody: one left at its very top does not
+  // scroll, so its arrow stayed over the loading page and the next conversation
+  // opened at its beginning.
+  const openAtLatest = () => {
+    scrollRestorationRef.current?.interact();
+    atBottomRef.current = true;
+    setShowJumpBtn(false);
   };
   const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
     timelineIgnoreScrollRef.current = performance.now() + 800; timelineAnchorRef.current = null;
@@ -2421,11 +2429,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       // A new session starts at the bottom. Reconnection to the same session
       // must preserve whether the reader was following or inspecting history.
-      if (e.session_id && isNewSession) {
-        scrollRestorationRef.current?.interact();
-        atBottomRef.current = true;
-        setShowJumpBtn(false);
-      }
+      if (e.session_id && isNewSession) openAtLatest();
       // A persisted snapshot does not carry live activity. Replay emits the
       // authoritative input/state observations immediately after it; only those
       // may restore `busy`. In particular, a history ending in a user message can
@@ -2554,8 +2558,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
       }
-      setSessionSwitchNotice(current =>
-        current === t('browse.switchBusy') || current === t('sync.switching') ? null : current);
+      setSessionSwitchNotice(current => current === t('browse.switchBusy') ? null : current);
       setSwitchRetryTarget(null);
       liveSessionIdRef.current = e.session_id;
       // 本端正是发起此次切换的视图（侧栏切到已存在会话→postLiveSwitchSession→广播
@@ -2573,6 +2576,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         todoTitlesRef.current.clear();
         resetTodoBatch(true, false);
         replies.discard();
+        openAtLatest();
         setMessages([]);
         historyAbortRef.current?.abort();
         historyTailRef.current = null;
@@ -5465,6 +5469,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // instead of flashing the other layout while its (empty) history loads.
   const justCreated = !restoring && sessionId !== null && activeSession?.id === sessionId
     && Boolean(activeSession.project_hash) && activeSession.message_count === 0;
+  // Nothing to read yet: the page shows only where the conversation will be.
+  const loadingConversation = messages.length === 0 && !historyHint && !historyFailed && !metadataUnavailable && awaitingConversation;
   const landing = messages.length === 0 && !historyHint && !historyFailed && (!awaitingConversation || justCreated);
   // The two layouts each mount a message box. Whoever is typing when they swap
   // keeps the caret, or every further key would go nowhere.
@@ -6099,8 +6105,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         ? t('browse.switchApproval') : t('browse.switchInteraction');
     } else if (deferred && label) {
       notice = t('browse.switchStayed', { name: label });
-    } else if (notice === t('sync.switching') && label) {
-      notice = t('browse.switchTo', { name: label });
     }
     return <>
       {modelNotice && <Notice class="session-switch-notice">{modelNotice}</Notice>}
@@ -6280,7 +6284,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
         <HistoryLoading active={page.loading || (initialHistory === 'loading' && messages.length > 0)} />
         {(page.error || timelineSearch.error) && <Notice tone="error" actions={<button onClick={page.retry}>{t('chat.historyRetry')}</button>}>{t('chat.historyFailed')}</Notice>}
-        {messages.length === 0 && !historyHint && !historyFailed && !metadataUnavailable && awaitingConversation && (
+        {loadingConversation && (
           <SkeletonConversation label={t(awaitingMetadata ? 'chat.loadingMetadata' : 'chat.loadingHistory')} />
         )}
 
@@ -6403,7 +6407,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         </div>
         {/* Zero-height sticky seat, following Harness: the control belongs to the
             conversation scroller and is centered on the same content lane. */}
-        {showJumpBtn && (
+        {showJumpBtn && !loadingConversation && (
           <div class="jump-to-bottom-slot">
             <button
               class="jump-to-bottom"

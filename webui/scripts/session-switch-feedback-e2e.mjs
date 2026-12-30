@@ -11,7 +11,9 @@ const copy = {...target, id:'switch-copy', name:'Copied session'};
 const created = {...original, id:'switch-created', name:'New session', message_count:0};
 const slow = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const metadata = id => [original,target,copy,created].find(row => row.id === id) ?? original;
-const messages = [{role:'user',content:'Persisted question'}, {role:'assistant',content:'Persisted answer'}];
+const short = [{role:'user',content:'Persisted question'}, {role:'assistant',content:'Persisted answer'}];
+const long = [...Array.from({length:30},(_,i) => [{role:'user',content:`Question ${i}`},{role:'assistant',content:'A line of the reply.\n\n'.repeat(6)}]).flat(), ...short];
+let messages = short;
 let mode = 'reject';
 let current = original.id;
 let switches = 0;
@@ -25,6 +27,7 @@ const server = createServer(async (req,res) => {
     let body='';for await(const chunk of req) body+=chunk;
     const {session_id:id} = JSON.parse(body);switches++;
     if(mode === 'new' && id === created.id) {await slow(250);current=id;return json({ok:true,session_id:id});}
+    if(mode === 'slow') await slow(700);
     if(mode === 'cold') return json({ok:false,active_turn:false,error:'session switch rejected: Unbound'});
     if(id === target.id) {
       if(mode === 'busy') return json({ok:false,active_turn:true,error:'session switch rejected: ActiveTurn'});
@@ -181,5 +184,36 @@ try {
     assert.equal(await page.locator('.messages-container').getByText('Sent early',{exact:true}).count(),1);
     await page.close();
   }
+  // Left at its very top, a conversation passes neither its place nor its arrow
+  // on: nothing to jump to while the next one loads, and that one opens at its
+  // latest message. So does the first when it is opened again. The loading page
+  // says enough; only a switch that fails is reported.
+  for(const sync of ['&sync=1','']) {
+    mode='slow';current=original.id;messages=long;
+    const page=await browser.newPage({viewport:{width:1200,height:900}});
+    await page.addInitScript(() => {localStorage.setItem('atomcode.sidebar.view.v1','flat');localStorage.setItem('atomcode.lang','en');});
+    await page.route('**/projects/fixture/sessions/*', async route => {await slow(700);await route.continue();});
+    await page.goto(`http://127.0.0.1:${server.address().port}/?session=switch-original${sync}`);
+    const fromEnd=() => page.locator('.messages-container').evaluate(el => Math.round(el.scrollHeight-el.scrollTop-el.clientHeight));
+    const arrow=page.locator('.jump-to-bottom');
+    for(const name of [target.name,original.name]) {
+      await page.getByText('Persisted answer',{exact:true}).waitFor({timeout:10000});
+      await page.locator('.messages-container').hover();
+      await page.mouse.wheel(0,-99999);
+      await arrow.waitFor();
+      await page.locator('.session-item-main').filter({hasText:name}).click();
+      if(name === target.name) {
+        await page.locator('.skeleton-conversation').waitFor();
+        assert.equal(await arrow.count(),0,'no arrow over the loading page');
+        assert.equal(await page.locator('.session-switch-notice').count(),0,'a switch that works needs no notice');
+        await page.locator('.skeleton-conversation').waitFor({state:'detached'});
+      }
+      await page.waitForTimeout(1000);
+      assert.equal(await arrow.count(),0,`${name} opens without the arrow`);
+      assert(await fromEnd() <= 2,`${name} opens at its latest message`);
+    }
+    await page.close();
+  }
+  messages=short;
   console.log('Session rejection rollback, fork history and structured HTTP errors remain visible');
 } finally {await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
