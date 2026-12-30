@@ -70,6 +70,10 @@ pub struct Command {
     /// *dispatch* (refuse a bare run). A command can be `Required` and yet
     /// not `require_arg`, or vice versa.
     pub args_requirement: ArgsRequirement,
+    /// Category for grouping in `/help` display. Commands with the same category
+    /// are grouped together with a header. Empty string means "no category" (displayed
+    /// in an "Other" group at the end).
+    pub category: &'static str,
 }
 
 /// One value a command offers to pick inline in the slash menu.
@@ -124,6 +128,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: "",
         }
     }
     pub const fn taking(name: &'static str, takes: &'static str, about: &'static str) -> Self {
@@ -136,6 +141,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: "",
         }
     }
     /// The same, described by the language table.
@@ -156,6 +162,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: "",
         }
     }
     /// [`said`](Self::said) for a command that takes something.
@@ -173,12 +180,20 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: "",
         }
     }
 
     /// The same command, reachable by these extra names.
     pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
         self.aliases = aliases;
+        self
+    }
+
+    /// The same command, grouped under this category in `/help`. See
+    /// [`category`](Self::category).
+    pub const fn with_category(mut self, category: &'static str) -> Self {
+        self.category = category;
         self
     }
 

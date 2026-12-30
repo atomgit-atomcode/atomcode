@@ -31,23 +31,27 @@ pub struct ScreenCommands;
 fn screen_catalogue() -> Vec<Command> {
     vec![
         // `/exit` keeps working as an alias — one row, not two.
-        Command::said("quit", t(Msg::CmdAboutQuit)).with_aliases(&["exit"]),
-        Command::said("reasoning", t(Msg::CmdAboutReasoning)),
+        Command::said("quit", t(Msg::CmdAboutQuit))
+            .with_aliases(&["exit"])
+            .with_category("界面"),
+        Command::said("reasoning", t(Msg::CmdAboutReasoning)).with_category("界面"),
         Command::said_taking(
             "tools",
             "[full|head|each|group]".into(),
             t(Msg::CmdAboutTools),
-        ),
+        )
+        .with_category("界面"),
         Command::said_taking(
             "errors",
             "[show|hide|toggle]".into(),
             t(Msg::CmdAboutErrors),
-        ),
-        Command::said("showinject", t(Msg::CmdAboutShowInject)),
-        Command::said("mouse", t(Msg::CmdAboutMouse)),
-        Command::said("raw", t(Msg::CmdAboutRaw)),
-        Command::said("read", t(Msg::CmdAboutRead)),
-        Command::said("keys", t(Msg::CmdAboutKeys)),
+        )
+        .with_category("界面"),
+        Command::said("showinject", t(Msg::CmdAboutShowInject)).with_category("界面"),
+        Command::said("mouse", t(Msg::CmdAboutMouse)).with_category("界面"),
+        Command::said("raw", t(Msg::CmdAboutRaw)).with_category("界面"),
+        Command::said("read", t(Msg::CmdAboutRead)).with_category("界面"),
+        Command::said("keys", t(Msg::CmdAboutKeys)).with_category("界面"),
         // Taking its row stops on the line (`/todo `) for `add <task>` and the
         // rest to be typed; enter on the bare name still prints the plan. Run
         // bare from the menu, `add` could never be reached from it.
@@ -56,12 +60,14 @@ fn screen_catalogue() -> Vec<Command> {
             "[add <task>|clear|show|hide]".into(),
             t(Msg::CmdAboutTodo),
         )
-        .requiring(),
-        Command::said("team", t(Msg::CmdAboutTeam)),
-        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste)),
-        Command::said("config", t(Msg::CmdAboutConfig)),
-        Command::said("theme", t(Msg::CmdAboutTheme)),
-        Command::said("provider", t(Msg::CmdAboutProviderPanel)),
+        .requiring()
+        .with_category("任务"),
+        Command::said("team", t(Msg::CmdAboutTeam)).with_category("任务"),
+        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste))
+            .with_category("界面"),
+        Command::said("config", t(Msg::CmdAboutConfig)).with_category("配置"),
+        Command::said("theme", t(Msg::CmdAboutTheme)).with_category("界面"),
+        Command::said("provider", t(Msg::CmdAboutProviderPanel)).with_category("配置"),
     ]
 }
 
@@ -428,10 +434,13 @@ fn view_file_within(
 
 fn take_away_catalogue() -> Vec<Command> {
     vec![
-        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy)),
-        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave)),
+        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy))
+            .with_category("内容"),
+        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave))
+            .with_category("内容"),
         // Not `requiring`: a bare `/view` is the list of files to pick one from.
-        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView)),
+        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView))
+            .with_category("内容"),
     ]
 }
 
@@ -1188,23 +1197,30 @@ fn session_catalogue() -> Vec<Command> {
         Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue)),
         Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle)),
         Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch)),
-        Command::said("compact", t(Msg::CmdAboutCompact)),
-        Command::said("cancel-all", t(Msg::CmdAboutCancelAll)),
+        Command::said("compact", t(Msg::CmdAboutCompact)).with_category("会话"),
+        Command::said("cancel-all", t(Msg::CmdAboutCancelAll)).with_category("会话"),
         Command::said_taking(
             "context",
             "[prompt|persona]".into(),
             t(Msg::CmdAboutContext),
-        ),
-        Command::said("agents", t(Msg::CmdAboutAgents)).with_aliases(&["subagents"]),
-        Command::said("transcript", t(Msg::CmdAboutTranscript)),
-        Command::said("clear", t(Msg::CmdAboutClear)),
+        )
+        .with_category("会话"),
+        Command::said("agents", t(Msg::CmdAboutAgents))
+            .with_aliases(&["subagents"])
+            .with_category("会话"),
+        Command::said("transcript", t(Msg::CmdAboutTranscript)).with_category("会话"),
+        Command::said("clear", t(Msg::CmdAboutClear)).with_category("会话"),
         // `/session` is the same fresh start, named the way the reference does,
         // with `/new` as its memorable alias — one row, not two.
         Command::said_taking("btw", t(Msg::CmdTakesBtw), t(Msg::CmdAboutBtw))
-            .with_aliases(&["side"]),
-        Command::said("fork", t(Msg::CmdAboutFork)),
-        Command::said("session", t(Msg::CmdAboutSession)).with_aliases(&["new"]),
-        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume)),
+            .with_aliases(&["side"])
+            .with_category("会话"),
+        Command::said("fork", t(Msg::CmdAboutFork)).with_category("会话"),
+        Command::said("session", t(Msg::CmdAboutSession))
+            .with_aliases(&["new"])
+            .with_category("会话"),
+        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume))
+            .with_category("会话"),
         // One command for everything about background sessions: bare, it moves
         // this one there; with words, those words are a task for a new one; and
         // `list` / `<N>` / `drop <N>` look at, switch to and drop them. `/bg` is
@@ -1232,22 +1248,28 @@ fn session_catalogue() -> Vec<Command> {
         Command::said("effort", t(Msg::CmdAboutEffort)).selecting(effort_options()),
         Command::said_taking("undo", t(Msg::CmdTakesTurn), t(Msg::CmdAboutUndo)),
         Command::said_taking("rewind", t(Msg::CmdTakesTurnScope), t(Msg::CmdAboutRewind)),
-        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel)),
-        Command::said("autonomy", t(Msg::CmdAboutAutonomy)),
-        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename)).requiring(),
-        Command::said("retitle", t(Msg::CmdAboutRetitle)),
-        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff)),
-        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode)),
-        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd)),
+        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel))
+            .with_category("配置"),
+        Command::said("autonomy", t(Msg::CmdAboutAutonomy)).with_category("配置"),
+        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename))
+            .requiring()
+            .with_category("会话"),
+        Command::said("retitle", t(Msg::CmdAboutRetitle)).with_category("会话"),
+        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff))
+            .with_category("版本"),
+        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode))
+            .with_category("模式"),
+        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd))
+            .with_category("会话"),
         // The three modes people reach for by name. `/mode` is the one
         // implementation; these are the words tuix taught everyone to type.
-        Command::said("plan", t(Msg::CmdAboutPlan)),
-        Command::said("build", t(Msg::CmdAboutBuild)),
-        Command::said("auto", t(Msg::CmdAboutAuto)),
-        Command::said("status", t(Msg::CmdAboutStatus)),
-        Command::said("cost", t(Msg::CmdAboutCost)),
-        Command::said("usage", t(Msg::CmdAboutUsage)),
-        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp)),
+        Command::said("plan", t(Msg::CmdAboutPlan)).with_category("模式"),
+        Command::said("build", t(Msg::CmdAboutBuild)).with_category("模式"),
+        Command::said("auto", t(Msg::CmdAboutAuto)).with_category("模式"),
+        Command::said("status", t(Msg::CmdAboutStatus)).with_category("信息"),
+        Command::said("cost", t(Msg::CmdAboutCost)).with_category("信息"),
+        Command::said("usage", t(Msg::CmdAboutUsage)).with_category("信息"),
+        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp)).with_category("配置"),
         Command::said_taking("browser", t(Msg::CmdTakesBrowser), t(Msg::CmdAboutBrowser))
             .selecting(
                 [
@@ -3847,30 +3869,62 @@ impl CommandSet for HelpCommands {
         help_catalogue()
     }
     async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
-        // 经典界面 /help 的同一款式：表头一行，命令名列对齐，描述跟在同一列上。
-        // 参数占位不进这一列——那是斜杠菜单的活；别名括号保留，`/help` 与
-        // 斜杠菜单仍以同一方式称呼一条命令（`/session (new)`）。
+        // 分组显示：按 category 分组，无 category 的归入词表的"其他"，按分组渲染。
         let listed = self.all.help_listed();
         let width = listed
             .iter()
             .map(|c| c.display_name().len())
             .max()
             .unwrap_or(8);
-        let rows: Vec<String> = listed
-            .iter()
-            .map(|c| {
-                format!(
-                    "    /{:<width$}  {}",
+
+        // 按 category 分组（BTreeMap 保证分组标题顺序稳定），组内保持命令名排序。
+        let mut groups: std::collections::BTreeMap<&str, Vec<&Command>> =
+            std::collections::BTreeMap::new();
+        for cmd in &listed {
+            let cat = if cmd.category.is_empty() {
+                ""
+            } else {
+                cmd.category
+            };
+            groups.entry(cat).or_default().push(cmd);
+        }
+
+        let mut out = String::new();
+        // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
+        out.push_str(&crate::i18n::product::t(
+            crate::i18n::product::Msg::HelpAvailableCommands,
+        ));
+
+        // "其他"兜底分组（空 category）排最后，其余分组按名排序。
+        let mut ordered: Vec<(&str, Vec<&Command>)> = groups.into_iter().collect();
+        ordered.sort_by_key(|(k, _)| if k.is_empty() { (1, "") } else { (0, *k) });
+
+        for (cat, cmds) in ordered {
+            // 分组标题：分类名本身来自命令定义，"其他"兜底读词表。
+            let title = if cat.is_empty() {
+                crate::i18n::product::t(crate::i18n::product::Msg::HelpCategoryOther).into_owned()
+            } else {
+                cat.to_string()
+            };
+            out.push_str(&format!("\n  【{title}】\n"));
+            // 组内命令按名排序
+            let mut sorted: Vec<_> = cmds.into_iter().collect();
+            sorted.sort_by_key(|c| &c.name);
+            for c in sorted {
+                out.push_str(&format!(
+                    "    /{:<width$}  {}\n",
                     c.display_name(),
                     c.about,
                     width = width
-                )
-            })
-            .collect();
-        // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
-        let mut out =
-            crate::i18n::product::t(crate::i18n::product::Msg::HelpAvailableCommands).into_owned();
-        out.push_str(&rows.join("\n"));
+                ));
+            }
+        }
+
+        // 去掉末尾多余换行
+        while out.ends_with('\n') {
+            out.pop();
+        }
+
         Outcome::Said(out)
     }
 }
@@ -4306,6 +4360,7 @@ impl CommandSet for AgentCatalogCommands {
                     // The agent's commands are described, not typed with keys.
                     secret_args: false,
                     args_requirement: c.args_requirement,
+                    category: "插件",
                 }
             })
             .collect()
@@ -4326,6 +4381,7 @@ impl CommandSet for AgentCatalogCommands {
                 require_arg: false,
                 secret_args: false,
                 args_requirement: c.args_requirement,
+                category: "技能",
             })
             .collect()
     }
@@ -4984,11 +5040,13 @@ mod tests {
         );
     }
 
-    /// `/help` speaks the classic layout: a header line, then every command on
-    /// a `    /name  about` row whose description starts at one shared column.
-    /// Takes placeholders stay in the slash menu; hidden commands stay out.
-    /// The wording is whichever locale the process runs under — the assertion
-    /// reads it back through the same `t`, so it holds under either.
+    /// `/help` speaks the grouped layout: a header line, then `【category】`
+    /// headers with each command on a `    /name  about` row beneath its group.
+    /// Every command belongs to exactly one group (empty category renders under
+    /// the localized "Other" header, which sorts last). Takes placeholders stay
+    /// in the slash menu; hidden commands stay out. The wording is whichever
+    /// locale the process runs under — the assertion reads it back through the
+    /// same `t`, so it holds under either.
     #[tokio::test]
     async fn help_reads_like_the_classic_list() {
         let all = builtin_for_test();
@@ -5012,7 +5070,11 @@ mod tests {
             expected_header.trim_end(),
             "the list opens with the header"
         );
-        let rows: Vec<&str> = lines.collect();
+        // Rows are command rows; `【…】` group headers and blank separators
+        // separate them.
+        let rows: Vec<&str> = lines
+            .filter(|l| !l.starts_with("  【") && !l.starts_with("【") && !l.trim().is_empty())
+            .collect();
         assert!(!rows.is_empty(), "commands follow the header");
         for row in &rows {
             assert!(
@@ -5033,6 +5095,12 @@ mod tests {
                 "the description starts two spaces right of the widest name: {row:?}"
             );
         }
+        // Grouping is real: at least one `【…】` header appears.
+        let text = said.as_str();
+        assert!(
+            text.contains('【'),
+            "commands are grouped under 【…】 headers:\n{text}"
+        );
         assert!(
             rows.iter().all(|r| !r.starts_with("    /look")),
             "hidden commands are not listed"
@@ -9525,15 +9593,16 @@ mod tests {
             Outcome::Said(text) => {
                 assert!(text.contains("/help"));
                 // 参数占位留在斜杠菜单；/help 一行一条命令本身（`/resume`，
-                // 不带 `[会话 id]`），表头之外一行一条。
+                // 不带 `[会话 id]`）。分组标题行（`【…】`）不算命令行。
                 assert!(
                     text.contains("    /resume"),
                     "command rows are listed:\n{text}"
                 );
+                let command_rows = text.lines().filter(|l| l.starts_with("    /")).count();
                 assert_eq!(
-                    text.lines().count(),
-                    c.all().len() + 1,
-                    "header + one row per command"
+                    command_rows,
+                    c.all().len(),
+                    "one row per command under its group header"
                 );
             }
             other => panic!("{other:?}"),

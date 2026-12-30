@@ -293,6 +293,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         // ── 帮助 ──
         Msg::HelpAvailableCommands =>
             "  可用命令：\n".into(),
+        Msg::HelpCategoryOther => "其他".into(),
         Msg::KeybindingsHelp => r#"  键盘快捷键
 
   ── 输入 ──

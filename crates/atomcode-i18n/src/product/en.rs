@@ -311,6 +311,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── Help ──
         Msg::HelpAvailableCommands =>
             "  Available commands:\n".into(),
+        Msg::HelpCategoryOther => "Other".into(),
         Msg::KeybindingsHelp => r#"  Keyboard shortcuts
 
   ── Input ──

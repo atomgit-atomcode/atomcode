@@ -437,6 +437,9 @@ pub enum Msg<'a> {
 
     // ── Help / commands ──
     HelpAvailableCommands,
+    /// Group header rendered by `/help` when the command list is grouped by
+    /// category (`【…】` bracket form is added by the renderer, not here).
+    HelpCategoryOther,
     /// Full keyboard-shortcuts reference dumped to scrollback by the
     /// `/keys` slash command. Carries every line of the panel as a
     /// single multi-line string so translators can adjust column
