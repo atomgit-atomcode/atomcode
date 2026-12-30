@@ -483,18 +483,18 @@ impl BeforeWaterfall<ToolsExecute> for BashWorkspace {
             &tool.always_grant_scope(&exec.call.arguments),
         )
         .await;
-        let (grantable, scope) = match verdict {
+        let (grantable, scope, reach) = match verdict {
             // In-workspace is a DEFER, not an allow: a recursive `rm` is still risky
             // and must reach the ordinary approval behind us.
             BashWorkspaceVerdict::Defer => return None,
-            BashWorkspaceVerdict::Ask { grantable, scope } => (grantable, scope),
+            BashWorkspaceVerdict::Ask {
+                grantable,
+                scope,
+                reach,
+            } => (grantable, scope, reach),
         };
         let asking: Arc<dyn Tool> = Arc::new(AsRisky {
-            name: if grantable {
-                format!("{} (writes outside the workspace)", tool.name())
-            } else {
-                format!("{} (destructive, sensitive target)", tool.name())
-            },
+            name: format!("{} ({})", tool.name(), reach.title(grantable)),
             inner: tool,
             scope: Some(scope),
             grantable,

@@ -21,6 +21,7 @@
 //! | destructive, target is SENSITIVE (any location) | prompt EVERY time, never remembered |
 //! | destructive, target OUT of workspace | prompt; "Always" grants PER canonical directory |
 //! | destructive but targets UNRESOLVABLE (`cd`-then-relative, `$()`, unexpanded `$var`, no clean target) | prompt (fail-closed: we cannot prove it stays in-workspace); "Always" IS remembered for the session |
+//! | only reads | the same by location; a literal `cd` and a `for` over literal words are followed (`read_paths`) before giving up |
 //!
 //! Mode independence: this gate is about WORKSPACE SCOPE, not edit-accept, so it fires
 //! regardless of the accept-edits flag. In full `Auto` (免审批) mode the driver auto-answers
@@ -878,7 +879,7 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
 /// agent runs with the host's ambient authority, and on Android that is
 /// all-files access — `cat /data/data/<other app>/...` is a read the person never
 /// approved. `[coding]` approval modes still decide how the prompt is answered.
-const READ_CMDS: &[&str] = &[
+pub(super) const READ_CMDS: &[&str] = &[
     "cat",
     "head",
     "tail",
@@ -901,11 +902,11 @@ const READ_CMDS: &[&str] = &[
 ];
 
 /// Read commands whose FIRST positional operand is a pattern, not a path.
-const PATTERN_FIRST_READS: &[&str] = &["rg", "grep", "findstr", "select-string"];
+pub(super) const PATTERN_FIRST_READS: &[&str] = &["rg", "grep", "findstr", "select-string"];
 
 /// The paths a read command names, or `None` when one cannot be resolved
 /// statically (an unexpanded `$var` / `$(...)`).
-fn read_targets(cmd: &str, args: &[String]) -> Option<Vec<String>> {
+pub(super) fn read_targets(cmd: &str, args: &[String]) -> Option<Vec<String>> {
     let mut targets = Vec::new();
     let mut skip_pattern = PATTERN_FIRST_READS.contains(&cmd);
     let mut index = 0;
@@ -1012,7 +1013,11 @@ pub(crate) fn scan_read_bash(command: &str) -> BashScan {
         return BashScan::NotDestructive;
     }
     if unresolvable {
-        return BashScan::Unresolvable;
+        // `cd` to a literal directory, or a loop over literal words, still says where.
+        return match super::read_paths::literal_read_paths(cmd) {
+            Some(paths) => BashScan::Targets(paths),
+            None => BashScan::Unresolvable,
+        };
     }
     BashScan::Targets(targets)
 }
@@ -1218,6 +1223,39 @@ impl BashWorkspaceGate {
     }
 }
 
+/// What a prompt about a shell command is about, for its title. A line whose paths cannot
+/// be told is said to *maybe* go outside: claiming it does would be a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Reads,
+    MayRead,
+    Writes,
+    MayWrite,
+}
+
+impl Reach {
+    fn new(only_read: bool, resolved: bool) -> Self {
+        match (only_read, resolved) {
+            (true, true) => Self::Reads,
+            (true, false) => Self::MayRead,
+            (false, true) => Self::Writes,
+            (false, false) => Self::MayWrite,
+        }
+    }
+
+    /// The words put behind the tool's name; `grantable` as in [`BashWorkspaceVerdict::Ask`].
+    pub fn title(self, grantable: bool) -> &'static str {
+        match (grantable, self) {
+            (true, Self::Reads) => "reads outside the workspace",
+            (true, Self::MayRead) => "may read outside the workspace",
+            (true, Self::Writes) => "writes outside the workspace",
+            (true, Self::MayWrite) => "may write outside the workspace",
+            (false, Self::Reads | Self::MayRead) => "sensitive target",
+            (false, Self::Writes | Self::MayWrite) => "destructive, sensitive target",
+        }
+    }
+}
+
 /// What the destructive-bash policy says about one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BashWorkspaceVerdict {
@@ -1231,6 +1269,8 @@ pub enum BashWorkspaceVerdict {
         grantable: bool,
         /// What an `allow always` is remembered against. Empty when not grantable.
         scope: String,
+        /// What the title says the command does.
+        reach: Reach,
     },
 }
 
@@ -1258,15 +1298,16 @@ pub async fn bash_workspace_verdict(
     cwd: Option<&Path>,
     fallback_scope: &str,
 ) -> BashWorkspaceVerdict {
-    let ungrantable = BashWorkspaceVerdict::Ask {
+    let ungrantable = |reach| BashWorkspaceVerdict::Ask {
         grantable: false,
         scope: String::new(),
+        reach,
     };
     if !super::is_command_shell_tool(tool_name) {
         return BashWorkspaceVerdict::Defer;
     }
     if super::powershell::is_powershell_tool(tool_name) {
-        return ungrantable;
+        return ungrantable(Reach::MayWrite);
     }
     let Some(command) = bash_command(arguments) else {
         return BashWorkspaceVerdict::Defer; // unparseable — the bash tool / risk flow handles it
@@ -1280,20 +1321,23 @@ pub async fn bash_workspace_verdict(
     let targets = match scan {
         BashScan::NotDestructive => return BashWorkspaceVerdict::Defer,
         BashScan::Unresolvable => {
+            let reach = Reach::new(only_read, false);
             return if sensitive.references(arguments) {
-                ungrantable
+                ungrantable(reach)
             } else {
                 BashWorkspaceVerdict::Ask {
                     grantable: true,
                     scope: format!("bash-unresolvable::{fallback_scope}"),
+                    reach,
                 }
-            }
+            };
         }
         BashScan::Targets(t) => t,
     };
+    let reach = Reach::new(only_read, true);
     let Some(cwd) = cwd else {
         return if any_target_sensitive(sensitive, &targets, None) {
-            ungrantable
+            ungrantable(reach)
         } else {
             BashWorkspaceVerdict::Defer
         };
@@ -1302,7 +1346,7 @@ pub async fn bash_workspace_verdict(
     // of the whole command) so a benign command that merely MENTIONS a secret name
     // (`echo id_rsa >> ./notes.txt`) is not caught.
     if any_target_sensitive(sensitive, &targets, Some(cwd)) {
-        return ungrantable;
+        return ungrantable(reach);
     }
     // Canonicalizes paths (filesystem I/O) — off the async worker and bounded, so a hung
     // mount cannot freeze the caller's loop. On timeout → "not in workspace" → an ordinary
@@ -1347,11 +1391,12 @@ pub async fn bash_workspace_verdict(
     // Empty keys = the FS-timeout fallback. Nothing to remember, so ask un-grantably
     // rather than remember a scope that means "we could not tell".
     if out_keys.is_empty() {
-        return ungrantable;
+        return ungrantable(reach);
     }
     BashWorkspaceVerdict::Ask {
         grantable: true,
         scope: out_keys.join("+"),
+        reach,
     }
 }
 
@@ -2639,6 +2684,63 @@ mod tests {
                 BashWorkspaceVerdict::Ask { grantable, .. } => Some(grantable),
             };
             assert_eq!(asks, expected, "{command}");
+        }
+    }
+
+    async fn reach_of(command: &str, cwd: &Path) -> Option<(bool, &'static str)> {
+        let guard = crate::tools::sensitive_path::test_guard();
+        let args = serde_json::json!({ "command": command }).to_string();
+        match bash_workspace_verdict(&guard, "bash", &args, Some(cwd), "x").await {
+            BashWorkspaceVerdict::Defer => None,
+            BashWorkspaceVerdict::Ask {
+                grantable, reach, ..
+            } => Some((grantable, reach.title(grantable))),
+        }
+    }
+
+    /// Following a `cd` or a loop answers only where the files are: outside still asks, a
+    /// secret still asks every time, and deleting is judged as strictly as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_followed_read_is_asked_about_only_when_it_leaves_the_workspace() {
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        std::fs::create_dir_all(cwd.join("docs/deep")).unwrap();
+        // `..` behind a link is where the link leads, not the project.
+        std::os::unix::fs::symlink("/usr/lib", cwd.join("link")).unwrap();
+        let reads = Some((true, "reads outside the workspace"));
+        let may_read = Some((true, "may read outside the workspace"));
+        for (command, expected) in [
+            ("cd docs && cat a.md ../b.md", None),
+            (
+                "for f in docs/a.md b.md; do test -e $f && cat \"$f\"; done",
+                None,
+            ),
+            ("cd docs/deep && grep -rn x ../..", None),
+            ("cd docs && cat ../../../../../../../../../srv/b.md", reads),
+            ("cd link && cat ../bin/env", reads),
+            ("cd /etc && cat hosts", reads),
+            (
+                "for f in a.md /etc/hosts; do test -e $f && cat \"$f\"; done",
+                reads,
+            ),
+            ("cat $UNKNOWN", may_read),
+            ("cd docs && cat .env", Some((false, "sensitive target"))),
+            (
+                "for f in a.md server.key; do test -e $f && cat $f; done",
+                Some((false, "sensitive target")),
+            ),
+            (
+                "for f in a b; do rm $f; done",
+                Some((true, "may write outside the workspace")),
+            ),
+            (
+                "cd docs && rm a.md",
+                Some((true, "may write outside the workspace")),
+            ),
+            ("rm /srv/x", Some((true, "writes outside the workspace"))),
+        ] {
+            assert_eq!(reach_of(command, cwd).await, expected, "{command}");
         }
     }
 }

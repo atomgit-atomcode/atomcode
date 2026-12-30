@@ -64,6 +64,7 @@ pub mod parallel_edit;
 pub mod pdf;
 pub mod permission_rules;
 pub mod read;
+mod read_paths;
 pub mod repair;
 pub mod report_finding;
 pub mod request_user_input;
