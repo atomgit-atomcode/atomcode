@@ -437,6 +437,24 @@ pub enum Msg<'a> {
 
     // ── Help / commands ──
     HelpAvailableCommands,
+    /// One `/help` group header, including its brackets: the bracket style is
+    /// part of the sentence, so the English table draws `[Config]` where the
+    /// Chinese table draws `【配置】` — a renderer that hardcodes `【】` would
+    /// put CJK brackets around an English title.
+    HelpGroupOther,
+    /// The `/help` group headers that the product table owns. Each is looked up
+    /// by `Command::category` and rendered through `t`, so no command definition
+    /// carries a literal category name.
+    HelpGroupScreen,
+    HelpGroupSession,
+    HelpGroupConfig,
+    HelpGroupMode,
+    HelpGroupInfo,
+    HelpGroupTask,
+    HelpGroupContent,
+    HelpGroupVersion,
+    HelpGroupPlugin,
+    HelpGroupSkill,
     /// Full keyboard-shortcuts reference dumped to scrollback by the
     /// `/keys` slash command. Carries every line of the panel as a
     /// single multi-line string so translators can adjust column

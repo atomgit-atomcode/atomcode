@@ -19,7 +19,7 @@ use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::session::{derive_messages, SessionEvent};
 use atomcode_plexus::Context;
 
-use crate::command::{Command, CommandOption, CommandSet, Commands, Outcome};
+use crate::command::{Category, Command, CommandOption, CommandSet, Commands, Outcome};
 use crate::host::ToolOutput;
 use crate::keymap::Action;
 
@@ -31,23 +31,30 @@ pub struct ScreenCommands;
 fn screen_catalogue() -> Vec<Command> {
     vec![
         // `/exit` keeps working as an alias — one row, not two.
-        Command::said("quit", t(Msg::CmdAboutQuit)).with_aliases(&["exit"]),
-        Command::said("reasoning", t(Msg::CmdAboutReasoning)),
+        Command::said("quit", t(Msg::CmdAboutQuit))
+            .with_aliases(&["exit"])
+            .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("reasoning", t(Msg::CmdAboutReasoning))
+            .with_category(Category(PMsg::HelpGroupScreen)),
         Command::said_taking(
             "tools",
             "[full|head|each|group]".into(),
             t(Msg::CmdAboutTools),
-        ),
+        )
+        .with_category(Category(PMsg::HelpGroupScreen)),
         Command::said_taking(
             "errors",
             "[show|hide|toggle]".into(),
             t(Msg::CmdAboutErrors),
-        ),
-        Command::said("showinject", t(Msg::CmdAboutShowInject)),
-        Command::said("mouse", t(Msg::CmdAboutMouse)),
-        Command::said("raw", t(Msg::CmdAboutRaw)),
-        Command::said("read", t(Msg::CmdAboutRead)),
-        Command::said("keys", t(Msg::CmdAboutKeys)),
+        )
+        .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("showinject", t(Msg::CmdAboutShowInject))
+            .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("mouse", t(Msg::CmdAboutMouse))
+            .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("raw", t(Msg::CmdAboutRaw)).with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("read", t(Msg::CmdAboutRead)).with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("keys", t(Msg::CmdAboutKeys)).with_category(Category(PMsg::HelpGroupScreen)),
         // Taking its row stops on the line (`/todo `) for `add <task>` and the
         // rest to be typed; enter on the bare name still prints the plan. Run
         // bare from the menu, `add` could never be reached from it.
@@ -56,12 +63,17 @@ fn screen_catalogue() -> Vec<Command> {
             "[add <task>|clear|show|hide]".into(),
             t(Msg::CmdAboutTodo),
         )
-        .requiring(),
-        Command::said("team", t(Msg::CmdAboutTeam)),
-        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste)),
-        Command::said("config", t(Msg::CmdAboutConfig)),
-        Command::said("theme", t(Msg::CmdAboutTheme)),
-        Command::said("provider", t(Msg::CmdAboutProviderPanel)),
+        .requiring()
+        .with_category(Category(PMsg::HelpGroupTask)),
+        Command::said("team", t(Msg::CmdAboutTeam)).with_category(Category(PMsg::HelpGroupTask)),
+        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste))
+            .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("config", t(Msg::CmdAboutConfig))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("theme", t(Msg::CmdAboutTheme))
+            .with_category(Category(PMsg::HelpGroupScreen)),
+        Command::said("provider", t(Msg::CmdAboutProviderPanel))
+            .with_category(Category(PMsg::HelpGroupConfig)),
     ]
 }
 
@@ -428,10 +440,13 @@ fn view_file_within(
 
 fn take_away_catalogue() -> Vec<Command> {
     vec![
-        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy)),
-        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave)),
+        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy))
+            .with_category(Category(PMsg::HelpGroupContent)),
+        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave))
+            .with_category(Category(PMsg::HelpGroupContent)),
         // Not `requiring`: a bare `/view` is the list of files to pick one from.
-        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView)),
+        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView))
+            .with_category(Category(PMsg::HelpGroupContent)),
     ]
 }
 
@@ -1179,42 +1194,60 @@ fn session_catalogue() -> Vec<Command> {
             "hooks",
             "[list|paths|show <id>|test <id>]".into(),
             t(Msg::HooksTitle),
-        ),
+        )
+        .with_category(Category(PMsg::HelpGroupTask)),
         Command::said_taking(
             "followup",
             "[set <prompt>|show|clear]".into(),
             t(Msg::FollowUpAbout),
-        ),
-        Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue)),
-        Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle)),
-        Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch)),
-        Command::said("compact", t(Msg::CmdAboutCompact)),
-        Command::said("cancel-all", t(Msg::CmdAboutCancelAll)),
+        )
+        .with_category(Category(PMsg::HelpGroupTask)),
+        Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue))
+            .with_category(Category(PMsg::HelpGroupTask)),
+        Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle))
+            .with_category(Category(PMsg::HelpGroupTask)),
+        Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch))
+            .with_category(Category(PMsg::HelpGroupVersion)),
+        Command::said("compact", t(Msg::CmdAboutCompact))
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("cancel-all", t(Msg::CmdAboutCancelAll))
+            .with_category(Category(PMsg::HelpGroupSession)),
         Command::said_taking(
             "context",
             "[prompt|persona]".into(),
             t(Msg::CmdAboutContext),
-        ),
-        Command::said("agents", t(Msg::CmdAboutAgents)).with_aliases(&["subagents"]),
-        Command::said("transcript", t(Msg::CmdAboutTranscript)),
-        Command::said("clear", t(Msg::CmdAboutClear)),
+        )
+        .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("agents", t(Msg::CmdAboutAgents))
+            .with_aliases(&["subagents"])
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("transcript", t(Msg::CmdAboutTranscript))
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("clear", t(Msg::CmdAboutClear))
+            .with_category(Category(PMsg::HelpGroupSession)),
         // `/session` is the same fresh start, named the way the reference does,
         // with `/new` as its memorable alias — one row, not two.
         Command::said_taking("btw", t(Msg::CmdTakesBtw), t(Msg::CmdAboutBtw))
-            .with_aliases(&["side"]),
-        Command::said("fork", t(Msg::CmdAboutFork)),
-        Command::said("session", t(Msg::CmdAboutSession)).with_aliases(&["new"]),
-        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume)),
+            .with_aliases(&["side"])
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("fork", t(Msg::CmdAboutFork)).with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("session", t(Msg::CmdAboutSession))
+            .with_aliases(&["new"])
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume))
+            .with_category(Category(PMsg::HelpGroupSession)),
         // One command for everything about background sessions: bare, it moves
         // this one there; with words, those words are a task for a new one; and
         // `list` / `<N>` / `drop <N>` look at, switch to and drop them. `/bg` is
         // the short name people type.
         Command::said_taking("background", t(Msg::CmdTakesBg), t(Msg::CmdAboutBg))
-            .with_aliases(&["bg"]),
+            .with_aliases(&["bg"])
+            .with_category(Category(PMsg::HelpGroupSession)),
         // The shell commands still running — NOT the sessions above. `/bg` is a
         // conversation out of view; `/work` is a command still going, and the
         // two are different enough that one name would hide the other.
-        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork)),
+        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork))
+            .with_category(Category(PMsg::HelpGroupTask)),
         // A review runs in a session of its own by default — the reviewer is a
         // whole runtime, and a review takes minutes the person's conversation is
         // not a place to wait them out in. Same road as `/background`, with the
@@ -1225,30 +1258,47 @@ fn session_catalogue() -> Vec<Command> {
         // it is not worth *firing on the pick*: somebody who opened the menu and
         // took this row is about to say which changes. Enter without an argument
         // runs the default, which is what the row would have started anyway.
-        Command::said_taking("review", t(Msg::CmdTakesReview), t(Msg::CmdAboutReview)).requiring(),
+        Command::said_taking("review", t(Msg::CmdTakesReview), t(Msg::CmdAboutReview))
+            .requiring()
+            .with_category(Category(PMsg::HelpGroupTask)),
         // A closed set of levels, so the menu offers them inline (one row each,
         // marked with the one in force) rather than a modal — the same way `/`
         // shows the commands themselves.
-        Command::said("effort", t(Msg::CmdAboutEffort)).selecting(effort_options()),
-        Command::said_taking("undo", t(Msg::CmdTakesTurn), t(Msg::CmdAboutUndo)),
-        Command::said_taking("rewind", t(Msg::CmdTakesTurnScope), t(Msg::CmdAboutRewind)),
-        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel)),
-        Command::said("autonomy", t(Msg::CmdAboutAutonomy)),
-        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename)).requiring(),
-        Command::said("retitle", t(Msg::CmdAboutRetitle)),
-        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff)),
-        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode)),
-        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd)),
+        Command::said("effort", t(Msg::CmdAboutEffort))
+            .selecting(effort_options())
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said_taking("undo", t(Msg::CmdTakesTurn), t(Msg::CmdAboutUndo))
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said_taking("rewind", t(Msg::CmdTakesTurnScope), t(Msg::CmdAboutRewind))
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("autonomy", t(Msg::CmdAboutAutonomy))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename))
+            .requiring()
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said("retitle", t(Msg::CmdAboutRetitle))
+            .with_category(Category(PMsg::HelpGroupSession)),
+        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff))
+            .with_category(Category(PMsg::HelpGroupVersion)),
+        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode))
+            .with_category(Category(PMsg::HelpGroupMode)),
+        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd))
+            .with_category(Category(PMsg::HelpGroupSession)),
         // The three modes people reach for by name. `/mode` is the one
         // implementation; these are the words tuix taught everyone to type.
-        Command::said("plan", t(Msg::CmdAboutPlan)),
-        Command::said("build", t(Msg::CmdAboutBuild)),
-        Command::said("auto", t(Msg::CmdAboutAuto)),
-        Command::said("status", t(Msg::CmdAboutStatus)),
-        Command::said("cost", t(Msg::CmdAboutCost)),
-        Command::said("usage", t(Msg::CmdAboutUsage)),
-        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp)),
+        Command::said("plan", t(Msg::CmdAboutPlan)).with_category(Category(PMsg::HelpGroupMode)),
+        Command::said("build", t(Msg::CmdAboutBuild)).with_category(Category(PMsg::HelpGroupMode)),
+        Command::said("auto", t(Msg::CmdAboutAuto)).with_category(Category(PMsg::HelpGroupMode)),
+        Command::said("status", t(Msg::CmdAboutStatus))
+            .with_category(Category(PMsg::HelpGroupInfo)),
+        Command::said("cost", t(Msg::CmdAboutCost)).with_category(Category(PMsg::HelpGroupInfo)),
+        Command::said("usage", t(Msg::CmdAboutUsage)).with_category(Category(PMsg::HelpGroupInfo)),
+        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp))
+            .with_category(Category(PMsg::HelpGroupConfig)),
         Command::said_taking("browser", t(Msg::CmdTakesBrowser), t(Msg::CmdAboutBrowser))
+            .with_category(Category(PMsg::HelpGroupConfig))
             .selecting(
                 [
                     ("status", Msg::BrowserStatusAbout),
@@ -1262,12 +1312,19 @@ fn session_catalogue() -> Vec<Command> {
                 .map(|(value, about)| CommandOption::new(value, t(about)))
                 .collect(),
             ),
-        Command::said("language", t(Msg::CmdAboutLanguage)).selecting(language_options()),
-        Command::said("reload", t(Msg::CmdAboutReload)),
-        Command::said("logout", t(Msg::CmdAboutLogout)),
-        Command::said("login", t(Msg::CmdAboutLogin)),
-        Command::said("whoami", t(Msg::CmdAboutWhoami)),
-        Command::said_taking("think", "[on|off]".into(), t(Msg::CmdAboutThink)),
+        Command::said("language", t(Msg::CmdAboutLanguage))
+            .selecting(language_options())
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("reload", t(Msg::CmdAboutReload))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("logout", t(Msg::CmdAboutLogout))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("login", t(Msg::CmdAboutLogin))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said("whoami", t(Msg::CmdAboutWhoami))
+            .with_category(Category(PMsg::HelpGroupInfo)),
+        Command::said_taking("think", "[on|off]".into(), t(Msg::CmdAboutThink))
+            .with_category(Category(PMsg::HelpGroupConfig)),
     ]
 }
 
@@ -3835,7 +3892,9 @@ fn help_catalogue() -> Vec<Command> {
     // with an argument. The menu is what `/help` already is, and the question
     // half is the `ask` skill, which is a command of its own wherever it is
     // installed — so the name resolves here rather than growing a second help.
-    vec![Command::said("help", t(Msg::CmdAboutHelp)).with_aliases(&["guide"])]
+    vec![Command::said("help", t(Msg::CmdAboutHelp))
+        .with_aliases(&["guide"])
+        .with_category(Category(PMsg::HelpGroupInfo))]
 }
 
 #[async_trait]
@@ -3847,30 +3906,91 @@ impl CommandSet for HelpCommands {
         help_catalogue()
     }
     async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
-        // 经典界面 /help 的同一款式：表头一行，命令名列对齐，描述跟在同一列上。
-        // 参数占位不进这一列——那是斜杠菜单的活；别名括号保留，`/help` 与
-        // 斜杠菜单仍以同一方式称呼一条命令（`/session (new)`）。
+        // 分组显示：按 category 分组，None 归入词表的"其他"，按分组渲染。
+        // 标题全部走 product 词表（t），命令定义里不写任何分类字面量。
         let listed = self.all.help_listed();
         let width = listed
             .iter()
             .map(|c| c.display_name().len())
             .max()
             .unwrap_or(8);
-        let rows: Vec<String> = listed
-            .iter()
-            .map(|c| {
-                format!(
-                    "    /{:<width$}  {}",
+
+        // 分组顺序是渲染决策：显式有序数组，会话大组靠前；兜底组（None）排
+        // 最后。不依赖 i18n 枚举的声明顺序——词表里为本功能之外的用途插一个
+        // 变体，不应静默改变 /help 的分组顺序。
+        const GROUP_ORDER: &[PMsg<'static>] = &[
+            PMsg::HelpGroupSession,
+            PMsg::HelpGroupTask,
+            PMsg::HelpGroupConfig,
+            PMsg::HelpGroupMode,
+            PMsg::HelpGroupScreen,
+            PMsg::HelpGroupInfo,
+            PMsg::HelpGroupContent,
+            PMsg::HelpGroupVersion,
+            PMsg::HelpGroupPlugin,
+            PMsg::HelpGroupSkill,
+        ];
+        let group = |m: PMsg<'static>| Category(m);
+
+        // 按 category 分组。`None` 是兜底组（"其他"），排最后。
+        let mut groups: Vec<(Category, Vec<&Command>)> = Vec::new();
+        let mut uncategorized: Vec<&Command> = Vec::new();
+        for cmd in &listed {
+            match cmd.category {
+                Some(cat) => match groups.iter_mut().find(|(c, _)| *c == cat) {
+                    Some((_, cmds)) => cmds.push(cmd),
+                    None => groups.push((cat, vec![cmd])),
+                },
+                None => uncategorized.push(cmd),
+            }
+        }
+
+        let mut out = String::new();
+        // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
+        out.push_str(&crate::i18n::product::t(
+            crate::i18n::product::Msg::HelpAvailableCommands,
+        ));
+
+        // 先按显式顺序渲染有分类的组，再渲染兜底组。组内命令按名排序。
+        let mut render_group = |title: std::borrow::Cow<'static, str>, cmds: &mut Vec<&Command>| {
+            out.push_str(&format!("\n  {title}\n"));
+            cmds.sort_by_key(|c| &c.name);
+            for c in cmds {
+                out.push_str(&format!(
+                    "    /{:<width$}  {}\n",
                     c.display_name(),
                     c.about,
                     width = width
-                )
-            })
-            .collect();
-        // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
-        let mut out =
-            crate::i18n::product::t(crate::i18n::product::Msg::HelpAvailableCommands).into_owned();
-        out.push_str(&rows.join("\n"));
+                ));
+            }
+        };
+        for m in GROUP_ORDER {
+            let cat = group(*m);
+            if let Some(pos) = groups.iter().position(|(c, _)| *c == cat) {
+                let (_, mut cmds) = groups.remove(pos);
+                render_group(cat.title(), &mut cmds);
+            }
+        }
+        // 显式顺序之外若还有分组（新增分类忘了进 GROUP_ORDER），按标题字母
+        // 序排在兜底组之前，不静默丢弃。
+        let mut stragglers = std::mem::take(&mut groups);
+        stragglers.sort_by_key(|(cat, _)| cat.title().to_lowercase());
+        for (cat, mut cmds) in stragglers {
+            render_group(cat.title(), &mut cmds);
+        }
+        if !uncategorized.is_empty() {
+            let mut cmds = uncategorized;
+            render_group(
+                crate::i18n::product::t(crate::i18n::product::Msg::HelpGroupOther),
+                &mut cmds,
+            );
+        }
+
+        // 去掉末尾多余换行
+        while out.ends_with('\n') {
+            out.pop();
+        }
+
         Outcome::Said(out)
     }
 }
@@ -3930,8 +4050,10 @@ fn directory_command(
 
 fn setup_catalogue() -> Vec<Command> {
     vec![
-        Command::said_taking("setup", t(Msg::CmdTakesSetup), t(Msg::CmdAboutSetup)),
-        Command::said_taking("trust", "[allow|revoke|list]".into(), t(Msg::TrustAbout)),
+        Command::said_taking("setup", t(Msg::CmdTakesSetup), t(Msg::CmdAboutSetup))
+            .with_category(Category(PMsg::HelpGroupConfig)),
+        Command::said_taking("trust", "[allow|revoke|list]".into(), t(Msg::TrustAbout))
+            .with_category(Category(PMsg::HelpGroupConfig)),
     ]
 }
 
@@ -4306,6 +4428,7 @@ impl CommandSet for AgentCatalogCommands {
                     // The agent's commands are described, not typed with keys.
                     secret_args: false,
                     args_requirement: c.args_requirement,
+                    category: Some(Category(PMsg::HelpGroupPlugin)),
                 }
             })
             .collect()
@@ -4326,6 +4449,7 @@ impl CommandSet for AgentCatalogCommands {
                 require_arg: false,
                 secret_args: false,
                 args_requirement: c.args_requirement,
+                category: Some(Category(PMsg::HelpGroupSkill)),
             })
             .collect()
     }
@@ -4577,7 +4701,8 @@ fn as_markdown(events: &[atomcode_kernel::session::LoggedEvent]) -> String {
 pub struct ImportCommands;
 
 fn import_catalogue() -> Vec<Command> {
-    vec![Command::said("import", t(Msg::CmdAboutImport))]
+    vec![Command::said("import", t(Msg::CmdAboutImport))
+        .with_category(Category(PMsg::HelpGroupContent))]
 }
 
 /// `CommandSet` is an `#[async_trait]` trait (`command.rs:296`), so the impl
@@ -4984,11 +5109,14 @@ mod tests {
         );
     }
 
-    /// `/help` speaks the classic layout: a header line, then every command on
-    /// a `    /name  about` row whose description starts at one shared column.
-    /// Takes placeholders stay in the slash menu; hidden commands stay out.
-    /// The wording is whichever locale the process runs under — the assertion
-    /// reads it back through the same `t`, so it holds under either.
+    /// `/help` speaks the grouped layout: a header line, then one header per
+    /// group (brackets and wording both from the word table) with each command
+    /// on a `    /name  about` row beneath its group. Every command belongs to
+    /// exactly one group; a command with no category renders under the
+    /// localized "Other" header, which sorts last. Takes placeholders stay in
+    /// the slash menu; hidden commands stay out. The wording is whichever locale
+    /// the process runs under — the assertion reads it back through the same
+    /// `t`, so it holds under either.
     #[tokio::test]
     async fn help_reads_like_the_classic_list() {
         let all = builtin_for_test();
@@ -5012,7 +5140,13 @@ mod tests {
             expected_header.trim_end(),
             "the list opens with the header"
         );
-        let rows: Vec<&str> = lines.collect();
+        // Rows are command rows; group headers and blank separators separate
+        // them. The bracket style is not known here — it lives in the word
+        // table — so a command row is exactly what starts with the four-space
+        // indent; anything else non-empty is a group header or a blank.
+        let rows: Vec<&str> = lines
+            .filter(|l| l.starts_with("    /") && !l.trim().is_empty())
+            .collect();
         assert!(!rows.is_empty(), "commands follow the header");
         for row in &rows {
             assert!(
@@ -5033,6 +5167,27 @@ mod tests {
                 "the description starts two spaces right of the widest name: {row:?}"
             );
         }
+        // Grouping is real: at least two distinct group headers appear, and
+        // none of them is the fallback "Other" — the shipped sets declare a
+        // category for every command, so the fallback group must stay empty.
+        // A single-header output (everything collapsed into one group, or all
+        // commands falling into "Other") fails here instead of passing an
+        // assertion that is true for any grouping at all.
+        let text = said.as_str();
+        let headers: Vec<&str> = said
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with("    /"))
+            .collect();
+        assert!(
+            headers.len() > 1,
+            "commands are split into multiple groups, got {headers:?}:\n{text}"
+        );
+        let other_title =
+            crate::i18n::product::t(crate::i18n::product::Msg::HelpGroupOther).into_owned();
+        assert!(
+            !headers.iter().any(|h| h.contains(&other_title)),
+            "no command falls into the fallback group:\n{text}"
+        );
         assert!(
             rows.iter().all(|r| !r.starts_with("    /look")),
             "hidden commands are not listed"
@@ -8855,8 +9010,27 @@ mod tests {
         let _ = c.add(Arc::new(ToolCommands));
         let _ = c.add(Arc::new(SetupCommands));
         let _ = c.add(Arc::new(TakeAwayCommands));
+        let _ = c.add(Arc::new(ImportCommands));
         let _ = c.add(Arc::new(HelpCommands { all: c.clone() }));
         c
+    }
+
+    /// 评审 P3：分组覆盖必须完整——内置命令集里每条命令都要有分类。
+    /// 漏一条就落进"其他"兜底组，而兜底组会随漏网数量变大，把分组收益吃掉。
+    /// 新增命令忘打分类会在这里判红，而不是等用户在 /help 里看见一堆"其他"。
+    #[test]
+    fn every_builtin_command_declares_a_category() {
+        let c = builtin_for_test();
+        let missing: Vec<String> = c
+            .all()
+            .into_iter()
+            .filter(|cmd| cmd.category.is_none())
+            .map(|cmd| cmd.name.into_owned())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these commands have no /help category — add `.with_category(..)`: {missing:?}"
+        );
     }
 
     fn work_sheet_text(outcome: Outcome) -> String {
@@ -9525,15 +9699,16 @@ mod tests {
             Outcome::Said(text) => {
                 assert!(text.contains("/help"));
                 // 参数占位留在斜杠菜单；/help 一行一条命令本身（`/resume`，
-                // 不带 `[会话 id]`），表头之外一行一条。
+                // 不带 `[会话 id]`）。分组标题行不算命令行。
                 assert!(
                     text.contains("    /resume"),
                     "command rows are listed:\n{text}"
                 );
+                let command_rows = text.lines().filter(|l| l.starts_with("    /")).count();
                 assert_eq!(
-                    text.lines().count(),
-                    c.all().len() + 1,
-                    "header + one row per command"
+                    command_rows,
+                    c.all().len(),
+                    "one row per command under its group header"
                 );
             }
             other => panic!("{other:?}"),
@@ -9955,11 +10130,10 @@ mod tests {
 pub struct ToolCommands;
 
 fn tools_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "toolbox",
-        t(Msg::CmdTakesToolbox),
-        t(Msg::CmdAboutToolbox),
-    )]
+    vec![
+        Command::said_taking("toolbox", t(Msg::CmdTakesToolbox), t(Msg::CmdAboutToolbox))
+            .with_category(Category(PMsg::HelpGroupPlugin)),
+    ]
 }
 
 #[async_trait]
@@ -10029,11 +10203,10 @@ impl CommandSet for ToolCommands {
 pub struct PluginCommands;
 
 fn plugin_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "plugin",
-        t(Msg::CmdTakesPlugin),
-        t(Msg::CmdAboutPlugin),
-    )]
+    vec![
+        Command::said_taking("plugin", t(Msg::CmdTakesPlugin), t(Msg::CmdAboutPlugin))
+            .with_category(Category(PMsg::HelpGroupPlugin)),
+    ]
 }
 
 /// What `--scope` was set to, and everything that was not that.

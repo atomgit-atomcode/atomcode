@@ -70,6 +70,28 @@ pub struct Command {
     /// *dispatch* (refuse a bare run). A command can be `Required` and yet
     /// not `require_arg`, or vice versa.
     pub args_requirement: ArgsRequirement,
+    /// Category for grouping in `/help` display. Commands with the same
+    /// category are grouped together under one header. `None` means "no
+    /// category" — rendered under the localized "Other" group at the end.
+    ///
+    /// The group order is a rendering decision and lives in the renderer as
+    /// an explicit list (`HELP_GROUP_ORDER` in `commands.rs`), not here: the
+    /// variants below carry no ordering meaning, and the two tables'
+    /// declaration order must not leak into what the person reads.
+    pub category: Option<Category>,
+}
+
+/// A `/help` group header, read from the product word table. The group's
+/// title — brackets and all — is one localized entry, so the renderer never
+/// hardcodes a bracket style of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Category(pub PMsg<'static>);
+
+impl Category {
+    /// The group header, in the locale in force.
+    pub fn title(self) -> std::borrow::Cow<'static, str> {
+        pt(self.0)
+    }
 }
 
 /// One value a command offers to pick inline in the slash menu.
@@ -124,6 +146,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: None,
         }
     }
     pub const fn taking(name: &'static str, takes: &'static str, about: &'static str) -> Self {
@@ -136,6 +159,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: None,
         }
     }
     /// The same, described by the language table.
@@ -156,6 +180,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: None,
         }
     }
     /// [`said`](Self::said) for a command that takes something.
@@ -173,12 +198,20 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: None,
         }
     }
 
     /// The same command, reachable by these extra names.
     pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
         self.aliases = aliases;
+        self
+    }
+
+    /// The same command, grouped under this category in `/help`. See
+    /// [`category`](Self::category).
+    pub const fn with_category(mut self, category: Category) -> Self {
+        self.category = Some(category);
         self
     }
 
