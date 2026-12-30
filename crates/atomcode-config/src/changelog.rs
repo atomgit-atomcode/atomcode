@@ -42,7 +42,8 @@ pub fn shipped() -> Vec<Release> {
 /// is not — a release is never missing because nobody translated it yet.
 ///
 /// Issues are kept once, in the Chinese file, under their own titles: an
-/// English section without an Issues part shows the Chinese section's.
+/// English section without an Issues part, or with an empty one, shows the
+/// Chinese section's.
 pub fn localized(zh: &str, en: &str, locale: crate::locale::Locale) -> Vec<Release> {
     let chinese = releases(zh);
     if locale != crate::locale::Locale::En {
@@ -58,7 +59,7 @@ pub fn localized(zh: &str, en: &str, locale: crate::locale::Locale) -> Vec<Relea
         }
         let issues = twin.parts().issues;
         if release.parts().issues.is_empty() && !issues.is_empty() {
-            release.body = format!("{}\n\n### Issues\n\n{issues}", release.body.trim_end());
+            release.body = with_issues(&release.body, &issues);
         }
     }
     for release in chinese {
@@ -68,6 +69,24 @@ pub fn localized(zh: &str, en: &str, locale: crate::locale::Locale) -> Vec<Relea
     }
     out.sort_by(|a, b| b.version.cmp(&a.version));
     out
+}
+
+/// `body` with `issues` in it: under the Issues heading it has with nothing
+/// below, and under one of its own at the end when it has none.
+fn with_issues(body: &str, issues: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let heading = lines.iter().position(|line| {
+        line.strip_prefix("### ")
+            .is_some_and(|name| part_named(name) == Some(Part::Issues))
+    });
+    let Some(at) = heading else {
+        return format!("{}\n\n### Issues\n\n{issues}", body.trim_end());
+    };
+    let above = lines[..=at].join("\n");
+    let below = lines[at + 1..].join("\n");
+    format!("{above}\n\n{issues}\n\n{}", below.trim_start())
+        .trim_end()
+        .to_string()
 }
 
 /// How many highlights the one-line notice names.
@@ -735,6 +754,48 @@ mod tests {
             localized(zh, own, Locale::En)[0].parts().issues,
             "- [#1 QR](https://example.com/1)",
             "an English Issues part of its own wins"
+        );
+    }
+
+    /// Issue #1941: an English section that has the heading and nothing under it
+    /// is filled where it stands, not given a second heading.
+    #[test]
+    fn an_empty_english_issues_heading_is_filled_in_place() {
+        use crate::locale::Locale;
+        let zh = "## v1.2.3\n### 更新内容\n- 例\n### 问题\n- [#1 示例](https://example.com/1)\n- [#2 又一个](https://example.com/2)\n";
+        let issues = "- [#1 示例](https://example.com/1)\n- [#2 又一个](https://example.com/2)";
+        let body = |zh: &str, en: &str| localized(zh, en, Locale::En)[0].body.clone();
+        for (en, expected) in [
+            (
+                "## v1.2.3\n### Changes\n- Example\n### Issues\n",
+                format!("### Changes\n- Example\n### Issues\n\n{issues}"),
+            ),
+            (
+                "## v1.2.3\n### Issues\n\n### Changes\n- Example\n  more\n\n### Thanks\n- You\n",
+                format!(
+                    "### Issues\n\n{issues}\n\n### Changes\n- Example\n  more\n\n### Thanks\n- You"
+                ),
+            ),
+            (
+                "## v1.2.3\n### Changes\n- Example\n### 问题\n",
+                format!("### Changes\n- Example\n### 问题\n\n{issues}"),
+            ),
+            (
+                "## v1.2.3\n### Changes\n- Example\n",
+                format!("### Changes\n- Example\n\n### Issues\n\n{issues}"),
+            ),
+            (
+                "## v1.2.3\n### Changes\n- Example\n### Issues\n- [#1 Own](https://example.com/1)\n",
+                "### Changes\n- Example\n### Issues\n- [#1 Own](https://example.com/1)".to_string(),
+            ),
+        ] {
+            assert_eq!(body(zh, en), expected);
+        }
+        let english = "## v1.2.3\n### Changes\n- Example\n";
+        assert_eq!(
+            body("## v1.2.3\n### 更新内容\n- 例\n", english),
+            "### Changes\n- Example",
+            "no issues anywhere, no heading"
         );
     }
 }
