@@ -2558,6 +2558,13 @@ impl LiveViewHub {
                 );
                 replay = false;
             }
+            CodingRuntimeEvent::UndoFinished(Ok(undone)) => {
+                // Before it is told to the pages: they reconnect on hearing it,
+                // and must find the conversation as it now stands.
+                state.snapshot = Some(undone.snapshot.clone());
+                state.snapshot_error = None;
+                replay = false;
+            }
             CodingRuntimeEvent::RuntimeStopped(_) => {
                 // A stop with no turn in flight is not a finished turn — only report
                 // one that was actually running.
@@ -5035,6 +5042,41 @@ mod tests {
                     AgentEvent::PolicyIntervention { .. }
                 ))
             )));
+    }
+
+    /// `/undo` in the terminal: a page connecting from then on gets the
+    /// conversation it left, and one already there is told.
+    #[test]
+    fn an_undo_replaces_the_conversation_pages_are_given() {
+        let hub = LiveViewHub::new();
+        let (control, _) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let mut page = hub.join().unwrap();
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: 2,
+                sequence: 1,
+                event: CodingRuntimeEvent::UndoFinished(Ok(atomcode_coding::runtime::UndoResult {
+                    generation: atomcode_coding::RuntimeGeneration(2),
+                    snapshot: Arc::new(snapshot("kept")),
+                    restored_prompt: "taken back".into(),
+                    target_n: 2,
+                    prompts_before: 2,
+                })),
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            page.receiver.try_recv().unwrap().event,
+            LiveViewEvent::Runtime(CodingRuntimeEvent::UndoFinished(Ok(_)))
+        ));
+        let joined = hub.join().unwrap();
+        assert_eq!(joined.snapshot.messages, snapshot("kept").messages);
+        assert!(joined.replay.is_empty(), "nothing tells it twice");
     }
 
     #[test]

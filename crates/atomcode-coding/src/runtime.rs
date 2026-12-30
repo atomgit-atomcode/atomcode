@@ -244,6 +244,10 @@ pub enum CodingRuntimeEvent {
     WorkingDirectoryChanged(std::path::PathBuf),
     GoalChanged(GoalProgress),
     LoopChanged(LoopProgress),
+    /// Part of the conversation was taken back (`/undo`, `/rewind`), leaving
+    /// the snapshot carried here. The runtime sends it whoever asked, so every
+    /// view of the session hears of it. A refusal goes to the caller; a driver
+    /// whose caller cannot be answered sends that as an `Err` here.
     UndoFinished(Result<UndoResult, RuntimeError>),
     RewindCatalogRefreshed(Result<RewindCatalog, RuntimeError>),
     RewindFinished(Result<RewindResult, RuntimeError>),
@@ -11200,13 +11204,16 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::Reconfigured {
                                 operation: ReconfigureKind::Undo,
                             });
-                            let _ = done.send(Ok(UndoResult {
+                            let undone = UndoResult {
                                 generation: RuntimeGeneration(generation),
                                 snapshot,
                                 restored_prompt,
                                 target_n,
                                 prompts_before,
-                            }));
+                            };
+                            let _ = runtime_event_tx
+                                .send(CodingRuntimeEvent::UndoFinished(Ok(undone.clone())));
+                            let _ = done.send(Ok(undone));
                             continue;
                         }
                         let stop_report = stop_current_agent(
@@ -11274,13 +11281,16 @@ fn spawn_runtime_owner_with_optional_agent(
                                         operation: ReconfigureKind::Undo,
                                     },
                                 );
-                                let _ = done.send(Ok(UndoResult {
+                                let undone = UndoResult {
                                     generation: RuntimeGeneration(generation),
                                     snapshot,
                                     restored_prompt,
                                     target_n,
                                     prompts_before,
-                                }));
+                                };
+                                let _ = runtime_event_tx
+                                    .send(CodingRuntimeEvent::UndoFinished(Ok(undone.clone())));
+                                let _ = done.send(Ok(undone));
                             }
                             Err(candidate_error) => {
                                 let restore_error = restore_runtime_undo(

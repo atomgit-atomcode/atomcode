@@ -385,9 +385,12 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
                         break;
                     };
                     let event = match control {
-                        atomcode_coding::DriverCommand::UndoToPrompt(nth) => Some(
-                            CodingRuntimeEvent::UndoFinished(handle.undo_to_prompt(nth).await),
-                        ),
+                        // One that went through is said by the runtime itself.
+                        atomcode_coding::DriverCommand::UndoToPrompt(nth) => handle
+                            .undo_to_prompt(nth)
+                            .await
+                            .err()
+                            .map(|error| CodingRuntimeEvent::UndoFinished(Err(error))),
                         atomcode_coding::DriverCommand::RefreshContextStats => Some(
                             CodingRuntimeEvent::ContextStatsRefreshed(handle.context_stats().await),
                         ),

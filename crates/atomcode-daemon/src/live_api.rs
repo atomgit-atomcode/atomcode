@@ -1355,6 +1355,10 @@ pub(crate) enum LiveWireEvent {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         handed_over: bool,
     },
+    /// Part of the conversation was taken back (`/undo`, `/rewind`). What a page
+    /// shows is no longer what the session holds; a new connection's snapshot is.
+    #[serde(rename = "history_changed")]
+    HistoryChanged,
     /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
     /// tab only updates its title when IT is viewing that session — the live
     /// broadcast reaches every subscribed tab, so an unscoped update would flip
@@ -1913,6 +1917,9 @@ impl NativeLiveWireProjector {
                 })
                 .into_owned(),
             },
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::UndoFinished(Ok(_))) => {
+                LiveWireEvent::HistoryChanged
+            }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::UndoFinished(Err(error))) => {
                 LiveWireEvent::Error {
                     message: t(Msg::WebUndoFailed {
@@ -4570,6 +4577,29 @@ mod tests {
         assert_eq!(json["success"], false);
         assert_eq!(json["output"], "captured");
         assert_eq!(json["id"], "picture-call");
+    }
+
+    /// A page showing the session learns that some of it was taken back.
+    #[test]
+    fn an_undo_crosses_the_live_wire() {
+        let wire = NativeLiveWireProjector::default()
+            .project(crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::UndoFinished(Ok(
+                    atomcode_coding::runtime::UndoResult {
+                        generation: atomcode_coding::RuntimeGeneration(2),
+                        snapshot: SessionSnapshot::new(Vec::new()).into(),
+                        restored_prompt: "taken back".into(),
+                        target_n: 2,
+                        prompts_before: 2,
+                    },
+                )),
+            ))
+            .unwrap();
+        // Nothing of what was taken back goes with it.
+        assert_eq!(
+            serde_json::to_value(wire).unwrap(),
+            serde_json::json!({ "type": "history_changed" })
+        );
     }
 
     /// Issue #1909: the queue reaches the browser with the receipts deleted

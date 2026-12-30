@@ -156,6 +156,40 @@ try {
     await context.close();
   }
 
+  // `/undo` in the terminal: a page on the same session follows, and stays live.
+  {
+    const history = [
+      { role: 'user', content: '留下来的问题' }, { role: 'assistant', content: '留下来的回答' },
+      { role: 'user', content: '被撤销的问题' }, { role: 'assistant', content: '被撤销的回答' },
+    ];
+    const shared = await startFixture({ history });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.addInitScript(() => { localStorage.setItem('atomcode.lang', 'zh'); localStorage.setItem('atomcode.onboarding.done', '1'); });
+    const watching = await context.newPage();
+    watching.on('pageerror', error => errors.push(error.message));
+    let used = 31400;
+    await watching.route('**/command', route => route.fulfill({ json:
+      { kind: 'context', used_tokens: used, total_messages: 4, ctx_window: 128000, utilization: used / 128000, ctx_name: 'm' } }));
+    await watching.goto(`${shared.url}/?sync=1&session=s1`);
+    const talk = watching.locator('.messages-container').last();
+    await talk.getByText('被撤销的回答').waitFor();
+    await watching.locator('.session-info').getByText('已用 31.4k，共 128k').waitFor();
+    await watching.locator('.message-input').fill('还没发出去的草稿');
+    history.splice(2);
+    used = 24000;
+    shared.emit({ type: 'history_changed' });
+    await talk.getByText('被撤销的回答').waitFor({ state: 'detached' });
+    assert.equal(await talk.getByText('被撤销的问题').count(), 0);
+    await talk.getByText('留下来的回答').waitFor();
+    await watching.locator('.session-info').getByText('已用 24k，共 128k').waitFor();
+    assert.equal(await watching.locator('.message-input').inputValue(), '还没发出去的草稿');
+    shared.emit({ type: 'user', text: '撤销之后的新问题' });
+    await talk.getByText('撤销之后的新问题').waitFor();
+    assert.equal(await talk.getByText('撤销之后的新问题').count(), 1, 'one connection is left');
+    await context.close();
+    await shared.close();
+  }
+
   // A new conversation keeps the composer in the middle, from phones to large screens.
   for (const [width, height] of [[1440, 900], [1024, 700], [390, 844], [390, 560]]) {
     const context = await browser.newContext({ viewport: { width, height } });

@@ -1463,6 +1463,8 @@ export type LiveWireEvent =
   | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
   /** `handed_over`: the session left behind keeps its runtime, and its queue. */
   | { type: 'session_switched'; session_id: string; handed_over?: boolean }
+  /** Part of the conversation was taken back elsewhere; a new connection has it as it stands. */
+  | { type: 'history_changed' }
   | { type: 'session_renamed'; session_id: string; name: string }
   | { type: 'working_dir'; working_dir: string }
   | { type: 'command_output'; text: string };

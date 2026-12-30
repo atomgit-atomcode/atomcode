@@ -1423,6 +1423,53 @@ async fn an_undone_turn_is_gone_from_what_the_model_sees() {
     resumed.handle.shutdown().await.unwrap();
 }
 
+/// Every view of the session is told what an undo left, by the runtime and not
+/// by whoever asked for it: a page beside the terminal hears nothing else.
+async fn an_undo_and_a_rewind_announce_the_conversation_they_leave() {
+    async fn announced(runtime: &mut CodingRuntime) -> Vec<String> {
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("the undo was not announced")
+                    .expect("runtime event stream closed");
+            if let CodingRuntimeEvent::UndoFinished(result) = event.event {
+                let undone = result.unwrap();
+                assert_eq!(undone.generation.0, event.generation);
+                return user_texts(&undone.snapshot.messages);
+            }
+        }
+    }
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    for session in [SessionMode::Fresh, SessionMode::Disabled] {
+        let kept = matches!(session, SessionMode::Fresh);
+        let mut runtime = CodingRuntime::start(start(env.project.path(), &recorder, session))
+            .await
+            .unwrap();
+        for text in ["first", "second", "third"] {
+            turn(&mut runtime, text).await;
+        }
+        runtime.handle.undo_to_prompt(None).await.unwrap();
+        assert_eq!(announced(&mut runtime).await, ["first", "second"]);
+        if kept {
+            let points = runtime.handle.rewind_points().await.unwrap().points;
+            let second = points.iter().find(|p| p.prompt_preview == "second");
+            runtime
+                .handle
+                .rewind(
+                    second.expect("the second turn is a rewind point").turn_id,
+                    atomcode_coding::runtime::RewindScope::Conversation,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(announced(&mut runtime).await, ["first"]);
+        }
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
 /// Same, without a session: the runtime's in-memory snapshot is the store.
 async fn a_sessionless_undo_is_gone_from_what_the_model_sees() {
     let env = env();
@@ -9364,6 +9411,7 @@ mod criteria {
         a_session_a_released_build_stored_is_converted_when_resumed,
         a_failed_write_to_the_log_stops_the_session,
         an_undone_turn_is_gone_from_what_the_model_sees,
+        an_undo_and_a_rewind_announce_the_conversation_they_leave,
         a_sessionless_undo_is_gone_from_what_the_model_sees,
         switching_sessions_switches_what_the_model_sees,
         a_changed_directory_is_where_tools_run,

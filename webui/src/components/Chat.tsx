@@ -2605,6 +2605,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
 
     switch (e.type) {
+      case 'history_changed':
+        // An undo in the terminal. The snapshot of a new connection replaces
+        // the messages here; the context use beside them is read again.
+        setUndoRevision(value => value + 1);
+        startLiveStream();
+        break;
+
       case 'user': {
         const wasRunning = liveLifecycleRef.current.running;
         if (!wasRunning) {
