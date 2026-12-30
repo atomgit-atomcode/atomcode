@@ -227,12 +227,17 @@ fn secret_tool_probe_outcome(
         // exists: the store could not answer, so keep it active.
         None => bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid)),
         Some(true) => {
-            let has_secret = std::str::from_utf8(stdout)
-                .ok()
-                .is_some_and(|text| text.lines().any(|line| line.starts_with("secret = ")));
-            if has_secret {
+            let text = std::str::from_utf8(stdout)
+                .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidSecretServiceResponse)))?;
+            if text.lines().any(|line| line.starts_with("secret = ")) {
                 Ok(CredentialPresence::Present)
+            } else if text.trim().is_empty() {
+                // `secret-tool search --all` exits 0 with no output when
+                // nothing matches: that is a confirmed absence.
+                Ok(CredentialPresence::Missing)
             } else {
+                // Output without a secret line means the entry exists but is
+                // locked, or the response is malformed; neither confirms absence.
                 bail!(t(Msg::AuthSecretServiceItemLockedMissing))
             }
         }
@@ -326,6 +331,20 @@ mod tests {
             secret_tool_probe_outcome(Some(true), b"label = key\nsecret = pass\n", b"").unwrap(),
             CredentialPresence::Present
         );
+        assert_eq!(
+            secret_tool_probe_outcome(Some(true), b"", b"").unwrap(),
+            CredentialPresence::Missing
+        );
+        assert_eq!(
+            secret_tool_probe_outcome(Some(true), b"  \n", b"").unwrap(),
+            CredentialPresence::Missing
+        );
+        assert!(secret_tool_probe_outcome(
+            Some(true),
+            b"[/org/freedesktop/secrets/collection/login/1]\nlabel = key\n",
+            b""
+        )
+        .is_err());
         assert!(secret_tool_probe_outcome(Some(true), b"label = key\n", b"").is_err());
         assert!(secret_tool_probe_outcome(Some(true), b"\xff", b"").is_err());
     }

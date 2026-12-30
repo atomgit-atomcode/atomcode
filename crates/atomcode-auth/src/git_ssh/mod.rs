@@ -723,7 +723,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(registered_keys(root.path()).unwrap()[0].lifetime_secs, None);
+        assert_eq!(
+            registered_keys_with(root.path(), &vault).unwrap()[0].lifetime_secs,
+            None
+        );
         unlock_with(root.path(), 0, &vault, |_, lifetime, _| {
             assert_eq!(lifetime, None);
             Ok(())
@@ -749,7 +752,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(vault.values.borrow().is_empty());
-        assert_eq!(registered_count(root.path()).unwrap(), 0);
+        assert_eq!(registration_status_with(root.path(), &vault).unwrap().0, 0);
     }
 
     #[test]
@@ -768,7 +771,7 @@ mod tests {
             &|| !vault.values.borrow().is_empty(),
         )
         .is_err());
-        let keys = registered_keys(root.path()).unwrap();
+        let keys = registered_keys_with(root.path(), &vault).unwrap();
         assert_eq!(keys.len(), 1);
         assert!(!keys[0].active);
     }
@@ -787,7 +790,10 @@ mod tests {
             accept,
         )
         .unwrap();
-        assert_eq!(registered_count(root.path()).unwrap(), 1);
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (1, 0)
+        );
         assert!(!fs::read_to_string(registry_path(root.path()))
             .unwrap()
             .contains("never-write-this-secret"));
@@ -817,7 +823,7 @@ mod tests {
             &vault,
         )
         .unwrap();
-        assert_eq!(registered_count(root.path()).unwrap(), 0);
+        assert_eq!(registration_status_with(root.path(), &vault).unwrap().0, 0);
         assert!(vault.values.borrow().is_empty());
     }
     #[test]
@@ -835,11 +841,33 @@ mod tests {
             accept
         )
         .is_err());
-        assert_eq!(registered_count(root.path()).unwrap(), 0);
-        assert_eq!(read_registry(root.path()).unwrap().keys.len(), 1);
+        assert_eq!(
+            read_registry(root.path()).unwrap().keys[0].state,
+            BindingState::PendingCleanup
+        );
+        vault.fail_set.set(false);
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 0)
+        );
+        assert!(read_registry(root.path()).unwrap().keys.is_empty());
+
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
         vault.fail_delete.set(true);
         assert!(forget_with(root.path(), &key, &vault).is_err());
-        assert_eq!(registered_count(root.path()).unwrap(), 0);
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 1)
+        );
+        assert_eq!(read_registry(root.path()).unwrap().keys.len(), 1);
         vault.fail_delete.set(false);
         forget_with(root.path(), &key, &vault).unwrap();
         assert!(read_registry(root.path()).unwrap().keys.is_empty());
@@ -1041,6 +1069,34 @@ mod tests {
             registration_status_with(root.path(), &vault).unwrap(),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn status_query_skips_repair_and_stays_readable_while_the_registry_is_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.fail_delete.set(true);
+        assert!(forget_with(root.path(), &key, &vault).is_err());
+        vault.fail_delete.set(false);
+
+        let _guard = lock(root.path()).unwrap();
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 1)
+        );
+        let keys = registered_keys_with(root.path(), &vault).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].state, BindingState::PendingCleanup);
     }
 
     #[test]
