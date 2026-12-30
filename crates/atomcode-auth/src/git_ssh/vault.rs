@@ -47,12 +47,8 @@ impl Vault for SystemVault {
         }
     }
     fn probe(&self, account: &str) -> Result<CredentialPresence> {
-        // Only called in the isolated worker, never in the live host. This API
-        // changes process-wide Keychain interaction policy on macOS.
-        #[cfg(target_os = "macos")]
-        let _no_ui =
-            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
-                .map_err(|_| anyhow::anyhow!(t(Msg::AuthDisableKeyringInteraction)))?;
+        // Status/list queries call probe in the live host, so it must not
+        // change process-wide Keychain interaction policy on macOS.
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|_| anyhow::anyhow!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)))?;
         match entry.get_password() {

@@ -396,10 +396,18 @@ fn repair_pending_with(root: &Path, vault: &dyn Vault) -> Result<()> {
     {
         return Ok(());
     }
-    let _lock = lock(root)?;
+    let _lock = match lock(root) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(%error, "skipping SSH registration repair while locked");
+            return Ok(());
+        }
+    };
     let mut registry = read_registry(root)?;
     if repair_pending_unlocked(&mut registry, vault)? {
-        write_registry(root, &registry)?;
+        if let Err(error) = write_registry(root, &registry) {
+            tracing::warn!(%error, "failed to persist repaired SSH registrations");
+        }
     }
     Ok(())
 }

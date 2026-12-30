@@ -1624,6 +1624,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_auth_without_created_at_refreshes_and_falls_back_to_the_stored_token() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut legacy = login_expiring_in(3600);
+        legacy.expires_in = None;
+        legacy.created_at = 0;
+        save_auth(tree.path(), &legacy).unwrap();
+
+        let mut refreshed = login_expiring_in(3600);
+        refreshed.access_token = "renewed".into();
+        let auth = get_valid_auth_info_with_clock(
+            tree.path(),
+            |token| {
+                assert_eq!(token, "current");
+                Ok(refreshed.clone())
+            },
+            || 0,
+        )
+        .unwrap();
+        assert_eq!(auth.access_token, "renewed");
+
+        let auth = get_valid_auth_info_with_clock(
+            tree.path(),
+            |token| {
+                assert_eq!(token, "current");
+                Err(broker_status(503))
+            },
+            || 0,
+        )
+        .unwrap();
+        assert_eq!(auth.access_token, "current");
+    }
+
+    #[test]
     fn a_slow_refresh_that_outlasts_the_token_never_reuses_the_expired_token() {
         let tree = tempfile::tempdir().unwrap();
         let now = now_epoch_secs();
