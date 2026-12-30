@@ -194,16 +194,16 @@ fn secret_tool_probe(account: &str) -> Result<CredentialPresence> {
         stderr.take(4096).read_to_end(&mut bytes).map(|_| bytes)
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    let success = loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Err(_) => break false,
+            Ok(Some(status)) => break Some(status.success()),
+            Err(_) => break None,
             _ => {}
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            break false;
+            break None;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -217,22 +217,35 @@ fn secret_tool_probe(account: &str) -> Result<CredentialPresence> {
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    if success {
-        let has_secret = std::str::from_utf8(&bytes)
-            .ok()
-            .is_some_and(|text| text.lines().any(|line| line.starts_with("secret = ")));
-        return if has_secret {
-            Ok(CredentialPresence::Present)
-        } else {
-            bail!(t(Msg::AuthSecretServiceItemLockedMissing));
-        };
-    }
-    // `secret-tool search` exits non-zero with no diagnostics when there is no
-    // matching item; any error text means the store itself could not answer.
-    if stderr.iter().all(u8::is_ascii_whitespace) {
-        Ok(CredentialPresence::Missing)
-    } else {
-        bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid))
+    secret_tool_probe_outcome(status, &bytes, &stderr)
+}
+
+#[cfg(target_os = "linux")]
+fn secret_tool_probe_outcome(
+    status: Option<bool>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<CredentialPresence> {
+    match status {
+        // A timeout or wait failure says nothing about whether the item
+        // exists: the store could not answer, so keep it active.
+        None => bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid)),
+        Some(true) => {
+            let has_secret = std::str::from_utf8(stdout)
+                .ok()
+                .is_some_and(|text| text.lines().any(|line| line.starts_with("secret = ")));
+            if has_secret {
+                Ok(CredentialPresence::Present)
+            } else {
+                bail!(t(Msg::AuthSecretServiceItemLockedMissing))
+            }
+        }
+        // `secret-tool search` exits non-zero with no diagnostics when there
+        // is no matching item; any error text means the store could not answer.
+        Some(false) if stderr.iter().all(u8::is_ascii_whitespace) => {
+            Ok(CredentialPresence::Missing)
+        }
+        Some(false) => bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid)),
     }
 }
 
@@ -294,5 +307,30 @@ impl Vault for SystemVault {
     }
     fn probe(&self, _: &str) -> Result<CredentialPresence> {
         bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_timeout_or_wait_failure_is_not_a_confirmed_missing_credential() {
+        assert!(secret_tool_probe_outcome(None, b"", b"").is_err());
+        assert_eq!(
+            secret_tool_probe_outcome(Some(false), b"", b"").unwrap(),
+            CredentialPresence::Missing
+        );
+        assert_eq!(
+            secret_tool_probe_outcome(Some(false), b"", b"  \n").unwrap(),
+            CredentialPresence::Missing
+        );
+        assert!(secret_tool_probe_outcome(Some(false), b"", b"store unavailable").is_err());
+        assert_eq!(
+            secret_tool_probe_outcome(Some(true), b"label = key\nsecret = pass\n", b"").unwrap(),
+            CredentialPresence::Present
+        );
+        assert!(secret_tool_probe_outcome(Some(true), b"label = key\n", b"").is_err());
+        assert!(secret_tool_probe_outcome(Some(true), b"\xff", b"").is_err());
     }
 }

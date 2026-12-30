@@ -474,24 +474,23 @@ fn unlock_with(
     vault: &dyn Vault,
     load: impl FnOnce(&Path, Option<u32>, &str) -> Result<()>,
 ) -> Result<()> {
-    repair_pending_with(root, vault)?;
-    if read_registry(root)?
-        .keys
-        .iter()
-        .filter(|k| k.state == BindingState::Active)
-        .nth(index)
-        .is_none()
-    {
-        bail!(t(Msg::AuthSshRegistrationNoLongerExists));
-    }
     let _lock = lock(root)?;
-    let registry = read_registry(root)?;
-    let key = registry
-        .keys
-        .iter()
-        .filter(|k| k.state == BindingState::Active)
-        .nth(index)
-        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshRegistrationNoLongerExists)))?;
+    let mut registry = read_registry(root)?;
+    if repair_pending_unlocked(&mut registry, vault)? {
+        write_registry(root, &registry)?;
+    }
+    let mut active_index = 0;
+    let mut key = None;
+    for binding in &registry.keys {
+        if effective_binding_state(binding, vault)? == BindingState::Active {
+            if active_index == index {
+                key = Some(binding);
+                break;
+            }
+            active_index += 1;
+        }
+    }
+    let key = key.ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshRegistrationNoLongerExists)))?;
     verified(root, key)?;
     let secret = vault.get(&account(key)?)?;
     loader::validate_passphrase(&secret)?;
@@ -1110,5 +1109,64 @@ mod tests {
             (1, 0)
         );
         assert_eq!(registered_keys_with(root.path(), &vault).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unlocking_skips_an_active_record_whose_credential_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("key-a");
+        let second = root.path().join("key-b");
+        fs::write(&first, "first encrypted key").unwrap();
+        fs::write(&second, "second encrypted key").unwrap();
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &first,
+            None,
+            Zeroizing::new("first-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        remember_with(
+            root.path(),
+            &second,
+            None,
+            Zeroizing::new("second-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        let first_path = fs::canonicalize(&first).unwrap();
+        let missing_account = {
+            let registry = read_registry(root.path()).unwrap();
+            let binding = registry
+                .keys
+                .iter()
+                .find(|binding| binding.path == first_path)
+                .unwrap();
+            account(binding).unwrap()
+        };
+        vault.values.borrow_mut().remove(&missing_account);
+
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (1, 1)
+        );
+        let keys = registered_keys_with(root.path(), &vault).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys[0].active);
+        assert!(keys[1].active);
+        assert_eq!(keys[0].state, BindingState::PendingCleanup);
+
+        unlock_with(root.path(), 0, &vault, |path, _, _| {
+            assert_eq!(path, fs::canonicalize(&second).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(unlock_with(root.path(), 1, &vault, |_, _, _| panic!(
+            "the missing-credential record must not be selectable"
+        ))
+        .is_err());
     }
 }
