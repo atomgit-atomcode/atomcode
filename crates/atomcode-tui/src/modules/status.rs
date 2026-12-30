@@ -170,11 +170,8 @@ impl View for Status {
         let footer = &vp.moment.footer;
         let sep_style = footer.separator.map_or(dim, |c| Style::new().fg(c));
 
-        // How much this session may do without asking — at the head of the row
-        // by default, which is where tuix draws its mode badge and where the eye
-        // lands first. `None` for `ask`, where every session starts: a badge for
-        // it would be permanent chrome and would stop meaning "somebody changed
-        // something".
+        // The mode leads the default row unless a directory restriction takes
+        // precedence. The default mode (ask) needs no badge.
         let mode = footer
             .shows(Field::Mode)
             .then(|| mode_badge(vp.moment.mode, caps))
@@ -373,6 +370,14 @@ impl View for Status {
         };
 
         let mut parts: Vec<Part> = Vec::new();
+        // The lead's directory can require approval even in auto mode. Put
+        // that warning first so it outlasts the mode on narrow terminals.
+        if merged && vp.moment.member_cwd.is_none() && vp.moment.project_trusted == Some(false) {
+            parts.push(Part::kept(
+                t(Msg::TrustStatusRestricted).into_owned(),
+                theme::fg(Role::Warning),
+            ));
+        }
         let mut shell_hint = shell_hint;
         let (mut mode, mut member, mut activity, mut autonomy, mut allowance) =
             (mode, member, activity, autonomy, allowance);
@@ -407,19 +412,6 @@ impl View for Status {
                     .as_ref()
                     .map(|(_, _, project, _)| Part::extra(project.clone(), dim)),
                 // In the built-in row the branch rides on the directory.
-                // Shorten a long path before dropping the approval status.
-                Field::Branch if merged && vp.moment.member_cwd.is_none() => {
-                    vp.moment.project_trusted.map(|trusted| {
-                        if trusted {
-                            Part::kept(t(Msg::TrustStatusTrusted).into_owned(), dim)
-                        } else {
-                            Part::kept(
-                                t(Msg::TrustStatusRestricted).into_owned(),
-                                theme::fg(Role::Warning),
-                            )
-                        }
-                    })
-                }
                 Field::Branch if merged => None,
                 Field::Branch => place
                     .as_ref()
@@ -1592,14 +1584,7 @@ mod tests {
         );
     }
 
-    /// The badge is the *first* thing on the row, not the last.
-    ///
-    /// Where tuix draws it, and the reason is the row's own reading order: the
-    /// mode is the one part a person *did* — the rest (model, directory, how
-    /// full the window is) is what the session *is*. At the tail it sat beside
-    /// the exit hint and the spinner, which are the row's transient half, and a
-    /// badge that moved about as they came and went would be one a reader has
-    /// to hunt for.
+    /// Without a directory warning the mode stays ahead of the other fields.
     #[test]
     fn the_mode_badge_leads_the_row() {
         let caps = crate::caps::Caps::default();
@@ -2398,27 +2383,42 @@ mod tests {
     }
 
     #[test]
-    fn project_trust_survives_a_long_directory_on_a_narrow_row() {
+    fn project_trust_only_warns_for_restricted_directories() {
+        use crate::i18n::{set_locale, test_lock, Locale};
+
+        let _locale = test_lock();
         let st = State {
             model: "demo".into(),
             ..Default::default()
         };
-        for (trusted, label) in [
-            (false, Msg::TrustStatusRestricted),
-            (true, Msg::TrustStatusTrusted),
-        ] {
-            let m = Moment {
+        for locale in [Locale::ZhCn, Locale::En] {
+            set_locale(locale);
+            let mut m = Moment {
                 cwd: format!("~/{}project", "long-directory/".repeat(6)),
-                project_trusted: Some(trusted),
+                mode: Some(atomcode_host_api::Mode::Auto),
                 ctx_window: 128_000,
                 ..Default::default()
             };
+            let plain = draw::<Status>(&st, 180, &m);
+            m.project_trusted = Some(true);
+            let trusted = draw::<Status>(&st, 180, &m);
+            assert_eq!(trusted, plain, "trust must not add a badge or separator");
+            assert!(trusted.contains("auto"), "{trusted}");
+
+            m.project_trusted = Some(false);
+            let warning = t(Msg::TrustStatusRestricted);
             let line = draw::<Status>(&st, 96, &m);
-            assert!(
-                line.contains("project") && line.contains(t(label).as_ref()),
-                "{line}"
-            );
+            assert!(line.starts_with(warning.as_ref()), "{line}");
+            assert!(line.contains("auto") && line.contains("project"), "{line}");
             assert!(!line.contains("long-directory"), "{line}");
+
+            let narrow = draw::<Status>(&st, 18, &m);
+            assert!(narrow.starts_with(warning.as_ref()), "{narrow}");
+            assert!(!narrow.contains("auto"), "{narrow}");
+
+            m.member_cwd = Some("~/member".into());
+            let member = draw::<Status>(&st, 96, &m);
+            assert!(!member.contains(warning.as_ref()), "{member}");
         }
     }
 
