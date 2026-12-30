@@ -2454,7 +2454,7 @@ pub struct LspConfig {
     #[serde(default)]
     pub trace: crate::lsp_registry::LspTrace,
     /// Custom server configurations keyed by file extension.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lsp_registry::deserialize_servers")]
     pub servers: std::collections::HashMap<String, crate::lsp_registry::LspServerConfig>,
     /// Time in milliseconds to wait after file sync before reading diagnostics.
     /// LSP servers need time to process notifications and publish diagnostics.
