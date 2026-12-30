@@ -258,6 +258,14 @@ async fn an_ordinary_in_workspace_write_is_not_asked_about() {
     );
 }
 
+#[tokio::test]
+async fn a_write_that_names_no_file_is_not_asked_about() {
+    let dir = scratch("write-nowhere");
+    let script = script_one("write_file", r#"{ content = "x" }"#);
+    let asked = questions_from(&dir, "tool-write-approval", &script).await;
+    assert!(asked.is_empty(), "there is nothing to approve: {asked:?}");
+}
+
 /// What the gate rows change, stated as a pair.
 ///
 /// Mounting them was the point of putting them in `plugins::catalog()`: they

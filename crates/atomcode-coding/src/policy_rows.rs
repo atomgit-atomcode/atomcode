@@ -269,6 +269,15 @@ impl BeforeWaterfall<ToolsExecute> for WriteApproval {
         .await;
         let (grantable, scope) = match verdict {
             WriteVerdict::NotOurs => return None,
+            // The call is broken, not risky: tell the model instead of the person.
+            WriteVerdict::Invalid(why) => {
+                return Some(ToolResult {
+                    call_id: exec.call.id.clone(),
+                    content: why,
+                    is_error: true,
+                    images: vec![],
+                })
+            }
             // The gate's own judgement — in-workspace, or accept-edits — not
             // anyone's answer. Say so downstream so no later gate asks.
             WriteVerdict::Allow(_) => {
