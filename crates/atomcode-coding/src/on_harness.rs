@@ -3113,9 +3113,11 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Skil
     {
         // Opening turn only, and round 1 of it: the reminder has to land before
         // the model's first action, not after it has already gone exploring.
-        // `ModelRequest` carries both numbers, so this is the same condition the
-        // hook writes as `ctx.turn_id != 1 || ctx.round != 1`.
-        if req.turn != 1 || req.round != 1 {
+        let opening = req.round == 1
+            && atomcode_harness::agent::scoped(&self.ctx)
+                .service::<atomcode_harness::seams::SessionSvc>()
+                .map_or(req.turn == 1, |session| !session.begun_before(req.turn));
+        if !opening {
             return next.run(req).await;
         }
         let enabled = self

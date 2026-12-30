@@ -2425,6 +2425,70 @@ async fn a_session_start_hook_a_stop_cut_short_runs_with_the_next_message() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// Memory goes in with the first message that gets into the conversation. One
+/// that was stopped, or refused, while a hook was judging it took turn 1 and left
+/// nothing, and memory left with it for the rest of the session.
+#[cfg(unix)]
+async fn memory_comes_with_the_first_message_a_hook_lets_in() {
+    for refused in [false, true] {
+        let env = env();
+        let project = env.project.path();
+        let started = env._home.path().join("hook-started");
+        let first = if refused {
+            r#"echo '{"action":"block","reason":"not this one"}'"#
+        } else {
+            "exec sleep 60"
+        };
+        let command = format!(
+            "[ -e '{0}' ] && exit 0; touch '{0}'; {first}",
+            started.display()
+        );
+        std::fs::write(
+            project.join(".hooks.json"),
+            serde_json::json!({"hooks": {"judge": {
+                "event": "UserPromptSubmit",
+                "command": command,
+                "timeout_ms": 60_000,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        authorize_project_hooks(&env);
+        std::fs::create_dir_all(project.join(".atomcode")).unwrap();
+        std::fs::write(project.join(".atomcode/memory.md"), "- KEPT-IN-MEMORY\n").unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let begin = |session| {
+            let mut start = start(project, &recorder, session);
+            start.prepare.memory = true;
+            CodingRuntime::start(start)
+        };
+        let mut runtime = begin(SessionMode::Fresh).await.unwrap();
+
+        if refused {
+            turn(&mut runtime, "refused").await;
+        } else {
+            assert!(stop_while_taking_in(&mut runtime, "stopped", &started).await);
+        }
+        assert!(recorder.requests.lock().unwrap().is_empty());
+        let shown = || {
+            let request = recorder.last_turn_request();
+            let said = request.iter().filter(|m| m.text.contains("KEPT-IN-MEMORY"));
+            said.count()
+        };
+        turn(&mut runtime, "hello").await;
+        assert_eq!(shown(), 1, "refused: {refused}");
+        turn(&mut runtime, "and again").await;
+        assert_eq!(shown(), 1, "once is enough, refused: {refused}");
+        let id = runtime.session.clone().unwrap().id;
+        runtime.handle.shutdown().await.unwrap();
+
+        let mut runtime = begin(SessionMode::Resume(id)).await.unwrap();
+        turn(&mut runtime, "after a restart").await;
+        assert_eq!(shown(), 1, "resumed, refused: {refused}");
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
 /// Git is asked about the checkout before each message is logged, and can take
 /// its whole time limit. A stop gives up on the answer: waited for, the probe
 /// that timed out leaves an "unknown" note about a turn nobody wants any more.
@@ -9532,6 +9596,8 @@ mod criteria {
         a_stop_does_not_wait_for_a_prompt_hook,
         #[cfg(unix)]
         a_session_start_hook_a_stop_cut_short_runs_with_the_next_message,
+        #[cfg(unix)]
+        memory_comes_with_the_first_message_a_hook_lets_in,
         #[cfg(unix)]
         a_stop_does_not_wait_for_git_to_look_at_the_checkout,
         #[cfg(unix)]

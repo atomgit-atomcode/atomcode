@@ -1530,14 +1530,26 @@ impl Plugin for MemoryPlugin {
         let _ = ctx
             .clone()
             .on_emit::<TurnStart>(move |started: &TurnStarted| {
-                // First turn only: a resumed log already carries the injection, and
-                // repeating it every turn would break the cacheable prefix.
-                if started.turn != 1 {
-                    return;
-                }
                 let Some(session) = crate::agent::scoped(&ctx).service::<SessionSvc>() else {
                     return;
                 };
+                // Once, with the first message that gets into the conversation: a
+                // resumed log already carries the injection, and adding one to a
+                // conversation under way would break the cacheable prefix.
+                let injected = session.read_events(|events| {
+                    events.iter().any(|logged| {
+                        matches!(
+                            logged.event,
+                            SessionEvent::Injected {
+                                origin: InjectionOrigin::Memory,
+                                ..
+                            }
+                        )
+                    })
+                });
+                if injected || session.begun_before(started.turn) {
+                    return;
+                }
                 // Read now and not at mount: a person may `/remember` or
                 // `/forget` before saying anything, and means this session too.
                 let memory = atomcode_capabilities::memory::context::MemoryContext::load(

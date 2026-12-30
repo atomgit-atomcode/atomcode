@@ -296,6 +296,22 @@ impl SessionLog {
         self.turn.load(Ordering::SeqCst)
     }
 
+    /// Whether an earlier turn than `turn` is in the conversation. The first
+    /// turn of a conversation is not always number 1: a message stopped or
+    /// refused while a hook was still judging it uses up a number and leaves
+    /// nothing, and so does a turn that was taken back.
+    pub fn begun_before(&self, turn: u64) -> bool {
+        self.read_events(|events| {
+            atomcode_kernel::session::retained_events(events).any(|logged| {
+                logged.event.turn() < turn
+                    && matches!(
+                        logged.event,
+                        SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. }
+                    )
+            })
+        })
+    }
+
     /// Read-only identity of the current committed turn, without cloning tool
     /// results/images or inventing a second invocation counter.
     pub fn current_turn_start(&self) -> Option<(u64, SeqNo)> {
