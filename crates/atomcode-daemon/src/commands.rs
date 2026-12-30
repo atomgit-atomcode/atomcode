@@ -1120,7 +1120,7 @@ pub(crate) async fn run_command(
                 .map(|text| CommandResult::Quality { text })
                 .map_err(|error| {
                     anyhow::anyhow!(pt(PMsg::WebQualityCommandRequiresCurrentLiveSession {
-                        error: &format!("{:?}", error)
+                        error: &error.to_string()
                     }))
                 }),
             None => Err(anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredQuality))),

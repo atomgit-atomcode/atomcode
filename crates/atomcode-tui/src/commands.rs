@@ -1360,7 +1360,7 @@ fn cost_report(models: &[atomcode_host_api::ModelCost], unattributed: u64) -> St
     )
 }
 
-pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> String {
+pub fn refusal_words(error: &atomcode_kernel::event::CommandError) -> String {
     use atomcode_kernel::event::CommandError as E;
     match error {
         E::StaleQuestion => t(Msg::RefusedStaleQuestion).into_owned(),
@@ -1368,8 +1368,7 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
         E::Unavailable => t(Msg::RefusedUnavailable).into_owned(),
         E::Busy { reason } => t(Msg::HostBusy { reason }).into_owned(),
         E::NotFound => t(Msg::HostNotFound).into_owned(),
-        E::Unsupported => t(Msg::RefusedUnsupported).into_owned(),
-        other => format!("{other:?}"),
+        _ => t(Msg::RefusedUnsupported).into_owned(),
     }
 }
 
@@ -1395,12 +1394,6 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 /// outside: a job id, a session id, a command, a title somebody typed. An id
 /// that came back with `{user_dir}` filled in would be one the screen had
 /// renamed.
-///
-/// **`ProviderUnavailable` is not a precedent.** Its branch still speaks
-/// `{reason:?}` — a variant name, a Debug form — because no localized sentence
-/// exists for those reasons yet. That branch is one of the leftovers this
-/// function exists to remove, not an example of how to put a value on screen;
-/// do not copy it when adding a branch.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
@@ -1418,11 +1411,10 @@ pub(crate) fn refusal(error: HostError) -> String {
         HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
             t(Msg::HostNoTurnToGoBackTo).into_owned()
         }
-        HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
-            reason: &format!("{reason:?}"),
-        })
-        .into_owned(),
-        HostError::Failed { message } => message,
+        HostError::ProviderUnavailable { reason } => no_model(reason),
+        HostError::Failed { message }
+        | HostError::InvalidWorkingDirectory { message }
+        | HostError::CodeRewindUnavailable { message } => message,
         HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
             // **The same fence the success branch uses.** An id is foreign
             // text like any other: it goes through both layers, so a job id
@@ -1430,8 +1422,23 @@ pub(crate) fn refusal(error: HostError) -> String {
             job_id: &crate::text::one_line(&crate::text::for_buffer(&job_id)),
         })
         .into_owned(),
-        other => format!("{other:?}"),
+        other => {
+            tracing::warn!(?other, "the host refused without words for it");
+            t(Msg::HostUnavailable).into_owned()
+        }
     }
+}
+
+/// Why there is no model to talk to, and how to get one.
+pub fn no_model(reason: atomcode_host_api::ProviderUnavailableReason) -> String {
+    use atomcode_host_api::ProviderUnavailableReason as Reason;
+    t(match reason {
+        Reason::NotConfigured => Msg::NoProviderConfigured,
+        Reason::AuthenticationRequired => Msg::LoginExpired,
+        Reason::UnsupportedBuild => Msg::ProviderUnsupportedByBuild,
+        _ => Msg::NoProviderConfigured,
+    })
+    .into_owned()
 }
 
 #[async_trait]
@@ -4002,7 +4009,6 @@ impl CommandSet for SetupCommands {
                             "/setup automations",
                             t(Msg::SetupAutomations),
                         ));
-                        rows.push(crate::sheet::Row::new("/setup skip", t(Msg::SetupDismiss)));
                         Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(
                             crate::sheet::List::new("setup", t(Msg::SetupCapabilities), rows),
                         )))
@@ -4016,10 +4022,6 @@ impl CommandSet for SetupCommands {
                         None => Outcome::Refused(t(Msg::SetupUsage).into_owned()),
                     },
                     Ok(None) => Outcome::Refused(t(Msg::NoSetupPort).into_owned()),
-                    Err(error) => Outcome::Refused(error),
-                },
-                ["skip"] => match port.dismiss(&root).await {
-                    Ok(text) => Outcome::Said(text),
                     Err(error) => Outcome::Refused(error),
                 },
                 ["install", id] => match port.plan(&root, id).await {

@@ -145,7 +145,7 @@ fn mode_can_persist(mode: ApprovalMode) -> bool {
 fn persist_default_model(provider: &str) -> Result<(), String> {
     atomcode_config::provider_book::ProviderBook::default_book()
         .set_default(provider)
-        .map_err(|error| format!("{error:?}"))
+        .map_err(crate::api_provider_accounts::said)
 }
 
 fn provider_saved_warning(provider: &str) -> Option<String> {
@@ -1629,7 +1629,11 @@ impl NativeLiveWireProjector {
                     completion: meta.tokens.completion as usize,
                     total: (meta.tokens.prompt + meta.tokens.completion) as usize,
                 },
-                Kernel::Error { message, .. } => LiveWireEvent::Error { message },
+                Kernel::Error {
+                    message, retryable, ..
+                } => LiveWireEvent::Error {
+                    message: crate::shown_error(message, retryable),
+                },
                 Kernel::Warning(message) | Kernel::Hint(message) => {
                     LiveWireEvent::Warning { message }
                 }
@@ -1647,34 +1651,10 @@ impl NativeLiveWireProjector {
                     })
                     .into_owned(),
                 },
-                Kernel::StreamRecovery {
-                    attempt,
-                    max_attempts,
-                    recovered,
-                } => LiveWireEvent::Warning {
-                    message: if recovered {
-                        t(Msg::WebRecoveredInterruptedStream).into_owned()
-                    } else {
-                        t(Msg::WebStreamInterruptedSafelyContinuingSavedProgress {
-                            attempt: &attempt.to_string(),
-                            max_attempts: &max_attempts.to_string(),
-                        })
-                        .into_owned()
-                    },
-                },
-                Kernel::OutputTruncationRecovery {
-                    attempt,
-                    max_attempts,
-                    reason,
-                } => LiveWireEvent::Warning {
-                    message: reason.unwrap_or_else(|| {
-                        t(Msg::WebOutputLimitReachedAutomaticallyContinuing {
-                            attempt: &attempt.to_string(),
-                            max_attempts: &max_attempts.to_string(),
-                        })
-                        .into_owned()
-                    }),
-                },
+                // The reply goes on by itself: nothing to tell.
+                Kernel::StreamRecovery { .. } | Kernel::OutputTruncationRecovery { .. } => {
+                    return None
+                }
                 Kernel::RateLimited {
                     reset_at_display,
                     reset_label,
@@ -1885,18 +1865,12 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::Runtime(Runtime::PersistenceWarning(message)) => {
                 LiveWireEvent::PersistenceWarning { message }
             }
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::RuntimeStopped(exit)) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::RuntimeStopped(_)) => {
                 self.tools.clear();
                 LiveWireEvent::State {
                     running: false,
                     stop_reason: Some("runtime_stopped".into()),
-                    message: Some(
-                        t(Msg::WebCodingRuntimeStopped {
-                            reason: &format!("{:?}", exit.reason),
-                            which: &(if exit.forced { " (forced)" } else { "" }).to_string(),
-                        })
-                        .into_owned(),
-                    ),
+                    message: Some(t(Msg::WebCodingRuntimeStopped).into_owned()),
                     stats: None,
                 }
             }
@@ -2055,7 +2029,7 @@ pub(crate) async fn sync_live_provider_config(
                 provider: None,
                 message: Some(
                     t(Msg::WebConfigSavedLiveProviderSynchronizationFailed {
-                        error: &format!("{:?}", error),
+                        error: &error.to_string(),
                     })
                     .into_owned(),
                 ),
@@ -2090,7 +2064,7 @@ pub(crate) async fn sync_live_provider_config(
                     result.status = "failed";
                     result.message = Some(
                         t(Msg::WebConfigSavedLiveProviderReloadFailed {
-                            error: &format!("{:?}", error),
+                            error: &error.to_string(),
                         })
                         .into_owned(),
                     );
@@ -2522,7 +2496,7 @@ pub(crate) async fn live_queue_action(
         Ok(applied) => Json(serde_json::json!({ "applied": applied })),
         Err(error) => Json(serde_json::json!({
             "applied": false,
-            "error": format!("{error:?}"),
+            "error": error.to_string(),
         })),
     }
 }
@@ -2909,7 +2883,7 @@ pub(crate) async fn live_message(
                     return Json(serde_json::json!({
                         "accepted": false,
                         "active_turn": false,
-                        "error": t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
+                        "error": t(Msg::WebProviderReloadRejected { error: &error.to_string() }).into_owned(),
                     }));
                 }
             }
@@ -2939,7 +2913,7 @@ pub(crate) async fn live_message(
             Ok(current) => current,
             Err(error) => {
                 return Json(
-                    serde_json::json!({"accepted":false,"error":t(Msg::WebDetermineImageInputModel { error: &format!("{:?}", error) }).into_owned()}),
+                    serde_json::json!({"accepted":false,"error":t(Msg::WebDetermineImageInputModel { error: &error.to_string() }).into_owned()}),
                 )
             }
         }
@@ -3051,7 +3025,7 @@ pub(crate) async fn live_message(
         }
         Err(error) => Json(serde_json::json!({
             "accepted": false,
-            "error": t(Msg::WebLiveSubmitRejected { error: &format!("{:?}", error) }).into_owned(),
+            "error": t(Msg::WebLiveSubmitRejected { error: &error.to_string() }).into_owned(),
         })),
     }
 }
@@ -3376,7 +3350,8 @@ pub(crate) async fn live_switch_session_endpoint(
             Json(serde_json::json!({
                 "ok": false,
                 "active_turn": active_turn,
-                "error": t(Msg::WebSessionSwitchRejected { error: &format!("{:?}", error) }).into_owned(),
+                "code": error.code(),
+                "error": t(Msg::WebSessionSwitchRejected { error: &error.to_string() }).into_owned(),
             }))
         }
     }
@@ -3445,7 +3420,7 @@ pub(crate) async fn live_provider(
         Err(error) => {
             return Json(serde_json::json!({
                 "ok": false,
-                "error": t(Msg::WebProviderSessionRejected { error: &format!("{:?}", error) }).into_owned(),
+                "error": t(Msg::WebProviderSessionRejected { error: &error.to_string() }).into_owned(),
             }));
         }
     };
@@ -3486,7 +3461,7 @@ pub(crate) async fn live_provider(
         })),
         Err(error) => Json(serde_json::json!({
             "ok": false,
-            "error": t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
+            "error": t(Msg::WebProviderReloadRejected { error: &error.to_string() }).into_owned(),
         })),
     }
 }
@@ -3632,9 +3607,9 @@ where
     match set().await {
         Err(crate::live_hub::HubError::Unbound) => {
             start.await?;
-            set().await.map_err(|error| format!("{error:?}"))
+            set().await.map_err(|error| error.to_string())
         }
-        result => result.map_err(|error| format!("{error:?}")),
+        result => result.map_err(|error| error.to_string()),
     }
 }
 
@@ -3680,9 +3655,9 @@ async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     match crate::native_live::binding() {
         Ok(_) => crate::native_live::set_mode(native_runtime_mode(mode))
             .await
-            .map_err(|error| format!("{error:?}"))?,
+            .map_err(|error| error.to_string())?,
         Err(crate::live_hub::HubError::Unbound) => {}
-        Err(error) => return Err(format!("{error:?}")),
+        Err(error) => return Err(error.to_string()),
     }
     live_set_mode(mode);
     Ok(())
@@ -3997,8 +3972,8 @@ pub(crate) async fn live_reasoning_effort(
                 "ok": false,
                 "active_turn": active_turn,
                 "error": match rollback_error {
-                    Some(rollback) => t(Msg::WebProviderReloadRejectedConfigRollbackFailed { error: &format!("{:?}", error), rollback: &rollback.to_string() }).into_owned(),
-                    None => t(Msg::WebProviderReloadRejected { error: &format!("{:?}", error) }).into_owned(),
+                    Some(rollback) => t(Msg::WebProviderReloadRejectedConfigRollbackFailed { error: &error.to_string(), rollback: &rollback.to_string() }).into_owned(),
+                    None => t(Msg::WebProviderReloadRejected { error: &error.to_string() }).into_owned(),
                 },
             }))
             .into_response();
@@ -4205,7 +4180,7 @@ pub(crate) async fn live_user_input(
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
-            "error": t(Msg::WebUserInputRequestNotAccepted { error: &format!("{:?}", error) }).into_owned(),
+            "error": t(Msg::WebUserInputRequestNotAccepted { error: &error.to_string() }).into_owned(),
         })),
     }
 }
@@ -4242,7 +4217,7 @@ pub(crate) async fn live_policy_intervention_resolution(
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
-            "error": t(Msg::WebPolicyInterventionResolutionNotAccepted { error: &format!("{:?}", error) }).into_owned(),
+            "error": t(Msg::WebPolicyInterventionResolutionNotAccepted { error: &error.to_string() }).into_owned(),
         })),
     }
 }
@@ -4436,7 +4411,7 @@ fn mcp_session_reply(result: Result<bool, crate::live_hub::HubError>) -> axum::r
         Ok(paused) => Json(serde_json::json!({"paused": paused})).into_response(),
         Err(error) => (
             axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": format!("{error:?}")})),
+            Json(serde_json::json!({"error": error.to_string(), "code": error.code()})),
         )
             .into_response(),
     }
@@ -5930,7 +5905,7 @@ pub(crate) async fn live_import_patch(
             .into_response(),
         Err(error) => (
             axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({"error":format!("{error:?}")})),
+            axum::Json(serde_json::json!({"error":error.to_string(),"code":error.code()})),
         )
             .into_response(),
     }
@@ -6063,11 +6038,11 @@ impl PluginCommandRequest {
     }
 }
 
-pub(crate) fn plugin_command_error(error: impl std::fmt::Debug) -> axum::response::Response {
+pub(crate) fn plugin_command_error(error: impl std::fmt::Display) -> axum::response::Response {
     use axum::response::IntoResponse;
     (
         axum::http::StatusCode::CONFLICT,
-        Json(serde_json::json!({"error":format!("{error:?}")})),
+        Json(serde_json::json!({"error":error.to_string()})),
     )
         .into_response()
 }
@@ -6150,7 +6125,7 @@ pub(crate) async fn run_plugin_command(
                 _ = cancel.cancelled() => serde_json::json!({"type":"error","error":"command cancelled"}),
                 result = req.run_text(&handle, generation) => match result {
                     Ok(text) => serde_json::json!({"type":"result","text":text}),
-                    Err(error) => serde_json::json!({"type":"error","error":format!("{error:?}")}),
+                    Err(error) => serde_json::json!({"type":"error","error":error.to_string()}),
                 }
             };
             cancel.cancel();
@@ -6204,7 +6179,7 @@ pub(crate) async fn live_task_specs(Json(req): Json<TaskSpecsReq>) -> axum::resp
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":format!("{error:?}")})),
+            Json(serde_json::json!({"error":error.to_string(),"code":error.code()})),
         )
             .into_response(),
     }
@@ -6221,7 +6196,7 @@ pub(crate) async fn live_persona(Json(req): Json<PersonaReq>) -> axum::response:
         Ok(persona) => Json(serde_json::json!({"persona":persona})).into_response(),
         Err(error) => (
             axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":format!("{error:?}")})),
+            Json(serde_json::json!({"error":error.to_string(),"code":error.code()})),
         )
             .into_response(),
     }
@@ -6239,7 +6214,7 @@ pub(crate) async fn live_follow_up(Json(req): Json<FollowUpReq>) -> axum::respon
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":format!("{error:?}")})),
+            Json(serde_json::json!({"error":error.to_string(),"code":error.code()})),
         )
             .into_response(),
     }

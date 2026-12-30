@@ -1283,11 +1283,10 @@ impl CompactBeforeRequest {
         if utilization < self.threshold {
             return;
         }
-        let detail = format!(
-            "resumed with {used} of {window} prompt tokens in context ({:.0}%); \
-             /compact to fold the earlier history, or start a new session",
-            utilization * 100.0
-        );
+        let detail = atomcode_config::i18n::t(atomcode_config::i18n::Msg::ResumedHeavy {
+            percent: (utilization * 100.0).round() as u32,
+        })
+        .into_owned();
         if self.resume_policy == ResumePolicy::Prompt {
             super::recovery::hint(&self.ctx, session.id(), detail);
             return;
@@ -1327,6 +1326,12 @@ pub(crate) fn degraded_notice(
     session: &crate::session::SessionLog,
     reason: atomcode_kernel::message::CompactionDiagnostic,
 ) {
+    // Nothing old enough to fold is not a failure, and asking again changes
+    // nothing.
+    if reason == atomcode_kernel::message::CompactionDiagnostic::NotSmaller {
+        tracing::info!(session_id = session.id(), "nothing to compact");
+        return;
+    }
     let bytes = session
         .derive_messages()
         .iter()

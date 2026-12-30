@@ -325,13 +325,15 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
-        return Err(format!("{}: empty", path.display()));
+        return Err(format!("{}: {}", path.display(), t(Msg::RoleFileEmpty)));
     };
     if first.trim() != "---" {
         return Err(format!(
-            "{}: a role file begins with `---`; this one begins with `{}`",
+            "{}: {}",
             path.display(),
-            beginning_of(first)
+            t(Msg::RoleFileNoHeader {
+                first: &beginning_of(first)
+            })
         ));
     }
     let mut permission = None;
@@ -370,9 +372,8 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                     match value {
                         "explore" => permission = Some(Permission::Explore),
                         "worker" => permission = Some(Permission::Worker),
-                        other => problems.push(format!(
-                            "permission must be explore or worker, not `{other}`"
-                        )),
+                        other => problems
+                            .push(t(Msg::RolePermissionInvalid { value: other }).into_owned()),
                     }
                 }
                 "difficulty" => {
@@ -381,7 +382,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                         "simple" => difficulty = Some(Difficulty::Simple),
                         "hard" => difficulty = Some(Difficulty::Hard),
                         other => problems
-                            .push(format!("difficulty must be simple or hard, not `{other}`")),
+                            .push(t(Msg::RoleDifficultyInvalid { value: other }).into_owned()),
                     }
                 }
                 // A typo here would be a member that quietly thinks at the
@@ -390,10 +391,13 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                 // too rather than falling back to no opinion.
                 "effort" => match ReasoningEffort::from_config(Some(value)) {
                     Some(level) => effort = Some(level),
-                    None => problems.push(format!(
-                        "effort must be one of {}, not `{value}`",
-                        REASONING_EFFORT_LEVELS.join(", ")
-                    )),
+                    None => problems.push(
+                        t(Msg::RoleEffortInvalid {
+                            levels: &REASONING_EFFORT_LEVELS.join(", "),
+                            value,
+                        })
+                        .into_owned(),
+                    ),
                 },
                 "when" => when = value.to_string(),
                 // Not validated here: the catalog is a runtime fact and this
@@ -407,11 +411,9 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                         _ => &mut tools,
                     };
                     if slot.is_some() {
-                        problems.push(format!(
-                            "duplicate `{key}` list (tools and allowed_tools are aliases)"
-                        ));
+                        problems.push(t(Msg::RoleListDuplicate { key }).into_owned());
                     } else if key != "tools" && !(value.starts_with('[') && value.ends_with(']')) {
-                        problems.push(format!("`{key}` must be an inline list, such as []"));
+                        problems.push(t(Msg::RoleListNotInline { key }).into_owned());
                     } else {
                         *slot = Some(
                             value
@@ -433,7 +435,11 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
         }
     }
     if in_front {
-        return Err(format!("{}: frontmatter never closed", path.display()));
+        return Err(format!(
+            "{}: {}",
+            path.display(),
+            t(Msg::RoleHeaderNotClosed)
+        ));
     }
     let mut written_queries = Vec::new();
     for name in [&mut tools, &mut denied_tools]
@@ -451,22 +457,15 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     }
     let persona = body.trim().to_string();
     if persona.is_empty() {
-        problems.push("no persona after the frontmatter".to_string());
+        problems.push(t(Msg::RolePersonaMissing).into_owned());
     }
     // Missing fields name the values they take: the person writing the file
     // should not have to find them by trying.
     if !permission_said {
-        problems.push(
-            "`permission` is required: explore (looks, changes nothing) or worker (may edit \
-             files inside its scope)"
-                .to_string(),
-        );
+        problems.push(t(Msg::RolePermissionMissing).into_owned());
     }
     if !difficulty_said {
-        problems.push(
-            "`difficulty` is required: simple (the fast model) or hard (the strong one)"
-                .to_string(),
-        );
+        problems.push(t(Msg::RoleDifficultyMissing).into_owned());
     }
     let (Some(permission), Some(difficulty), true) = (permission, difficulty, problems.is_empty())
     else {
@@ -481,13 +480,16 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
             .find(|tool| !allowed.contains(tool) && !query::is_query_name(tool))
         {
             return Err(format!(
-                "{}: a {} member may not have `{extra}`; tools can only narrow its permissions. tell_parent and tell_sibling are provided automatically; omit them from tools. Choose a granted read-only MCP query or one of: {}",
+                "{}: {}",
                 path.display(),
-                match permission {
-                    Permission::Explore => "explore",
-                    Permission::Worker => "worker",
-                },
-                allowed.join(", ")
+                t(Msg::RoleToolNotAllowed {
+                    permission: match permission {
+                        Permission::Explore => "explore",
+                        Permission::Worker => "worker",
+                    },
+                    tool: extra,
+                    allowed: &allowed.join(", "),
+                })
             ));
         }
     }
@@ -584,7 +586,11 @@ fn load_roles(dirs: &[RoleDir]) -> Result<(Vec<Role>, Vec<(String, String)>), St
                     // the built-in in place — said, so "left out" is not read
                     // as the role being gone.
                     let reason = if roles.iter().any(|r| r.id == id) {
-                        format!("{reason} (the built-in `{id}` is used instead)")
+                        t(Msg::RoleBuiltInUsed {
+                            why: &reason,
+                            role: &id,
+                        })
+                        .into_owned()
                     } else {
                         reason
                     };
@@ -2644,7 +2650,7 @@ impl Plugin for TeamPlugin {
                         })
                         .collect();
                     for (id, why) in &skipped {
-                        let detail = format!("team role `{id}` was left out: {why}");
+                        let detail = t(Msg::RoleLeftOut { role: id, why }).into_owned();
                         if said.contains(&detail) {
                             continue;
                         }

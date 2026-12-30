@@ -75,6 +75,7 @@ pub mod team;
 mod team_progress;
 pub mod telemetry;
 mod told;
+pub mod told_once;
 pub mod vision;
 
 mod context_maintenance;
@@ -103,8 +104,8 @@ pub use config::{
     TierProvider,
 };
 pub use controllers::{
-    GoalPhase, GoalProgress, GoalRecoveryKind, GoalRecoveryProgress, GoalRunReport, GoalTerminal,
-    GoalTokenUsage, LoopProgress,
+    ended_because, GoalPhase, GoalProgress, GoalRecoveryKind, GoalRecoveryProgress, GoalRunReport,
+    GoalTerminal, GoalTokenUsage, LoopProgress,
 };
 pub use init_prompt::{build_init_prompt, INIT_PROMPT, INIT_PROMPT_ZH_CN};
 /// The side-call helper: one stateless, tool-less request whose answer a

@@ -3764,7 +3764,7 @@ mod tests {
             let error = require_utf8_code_pages(input, output)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("粘贴的 Unicode") && error.contains("表情符号"));
+            assert!(error.contains("粘贴的文字会出错") && error.contains("Windows Terminal"));
             assert!(error.contains(&format!("输入 {input}，输出 {output}")));
         }
     }

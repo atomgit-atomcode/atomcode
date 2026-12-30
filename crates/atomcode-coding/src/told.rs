@@ -131,23 +131,16 @@ pub(crate) fn context_window_warning(
     }
     let used = used_tokens?;
     let window = u64::from(to.context_window);
-    let mut trigger = (to.compaction_window() as f32 * to.compact_threshold) as u64;
-    if let Some(limit) = to.compact_token_limit {
-        trigger = trigger.min(u64::from(limit));
-    }
-    if used == 0 || (used < window && used < trigger) {
+    // Past the compaction trigger the history is summarized as it always is.
+    // What a person may want to know is that the new model cannot take it whole.
+    if used < window {
         return None;
     }
 
     // Use the same rounding as the status line. The old model's input count
     // is only an estimate in the new model's tokenizer.
     let percent = (used as f64 / window as f64 * 100.0).round() as u64;
-    let warning = if used >= window {
-        Msg::ModelWindowExceeded { percent }
-    } else {
-        Msg::ModelWindowPastThreshold { percent }
-    };
-    Some(t(warning).into_owned())
+    Some(t(Msg::ModelWindowExceeded { percent }).into_owned())
 }
 
 fn mode_name(mode: RuntimeMode) -> &'static str {
@@ -595,21 +588,16 @@ mod tests {
         );
         new.context_window = 128_000;
 
-        let warning = context_window_warning(&old, &new, Some(92_000))
-            .expect("usage exceeds the configured compaction trigger");
-        assert!(warning.contains("72%"), "{warning}");
-        assert!(
-            warning.contains("tried before the next request"),
-            "{warning}"
+        assert_eq!(
+            context_window_warning(&old, &new, Some(92_000)),
+            None,
+            "it fits: it is compacted as usual"
         );
 
         old.context_window = 1_000_000;
         new.context_window = 512_000;
         let warning = context_window_warning(&old, &new, Some(634_853)).unwrap();
-        assert_eq!(
-            warning,
-            "The context takes about 124% of the new model's window; automatic compaction will be tried before the next request."
-        );
+        assert_eq!(warning, t(Msg::ModelWindowExceeded { percent: 124 }));
     }
 
     /// A model with a compaction budget compacts at the budget's trigger, so
@@ -628,9 +616,6 @@ mod tests {
         new.context_window = 1_000_000;
         assert_eq!(context_window_warning(&old, &new, Some(200_000)), None);
         new.effective_window = Some(256_000);
-        assert!(context_window_warning(&old, &new, Some(200_000))
-            .unwrap()
-            .contains("20%"));
         let said = reconfigured(&old, &new, Some(200_000)).unwrap();
         assert!(said.contains("compaction trigger (179"), "{said}");
     }
@@ -657,33 +642,6 @@ mod tests {
         assert_eq!(context_window_warning(&old, &new, None), None);
         new.context_window = 0;
         assert_eq!(context_window_warning(&old, &new, Some(200_000)), None);
-    }
-
-    #[test]
-    fn a_lower_token_limit_warns_without_claiming_the_window_is_near_full() {
-        let mut old = CodingAgentConfig::new(
-            "key",
-            "https://example.test/v1",
-            "big",
-            ".",
-            crate::config::product_dirs_from_env(),
-        );
-        old.context_window = 200_000;
-        let mut new = CodingAgentConfig::new(
-            "key",
-            "https://example.test/v1",
-            "small",
-            ".",
-            crate::config::product_dirs_from_env(),
-        );
-        new.context_window = 128_000;
-        new.compact_token_limit = Some(20_000);
-
-        let warning = context_window_warning(&old, &new, Some(25_000))
-            .expect("usage exceeds the configured token cap");
-        assert!(warning.contains("20%"), "{warning}");
-        assert!(warning.contains("compaction threshold"), "{warning}");
-        assert!(!warning.contains("nearly full"), "{warning}");
     }
 
     #[test]

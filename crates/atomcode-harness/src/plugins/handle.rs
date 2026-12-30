@@ -411,6 +411,11 @@ impl Projector {
                 retry,
                 ..
             } => {
+                // Shrinking the history to fit is the harness's own work: it is
+                // on record, and no driver has anything to do about it.
+                if matches!(notice, crate::session::NoticeKind::OverflowCompacted) {
+                    return Vec::new();
+                }
                 vec![match notice {
                     crate::session::NoticeKind::RateLimited => AgentEvent::RateLimited {
                         reset_at_display: detail.clone(),
@@ -445,12 +450,6 @@ impl Projector {
                         },
                         None => AgentEvent::Warning(detail.clone()),
                     },
-                    // Compaction is not a recovery the protocol names; it stays
-                    // a warning rather than being forced into a shape that means
-                    // something else.
-                    crate::session::NoticeKind::OverflowCompacted => {
-                        AgentEvent::Warning(detail.clone())
-                    }
                     // A warning in the kernel protocol too: nothing is being
                     // recovered, the person is being told to ask for the rest.
                     crate::session::NoticeKind::OutputLeftCutOff => {
@@ -470,7 +469,8 @@ impl Projector {
                         self.compacting = Some(trigger.clone());
                         AgentEvent::CompactionStarted { trigger }
                     }
-                    crate::session::NoticeKind::CompactionDegraded
+                    crate::session::NoticeKind::OverflowCompacted
+                    | crate::session::NoticeKind::CompactionDegraded
                     | crate::session::NoticeKind::ConfigSkipped
                     | crate::session::NoticeKind::MemberNotRestored
                     | crate::session::NoticeKind::SessionInterrupted

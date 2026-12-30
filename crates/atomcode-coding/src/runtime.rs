@@ -6915,7 +6915,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
                             finish_reason = Some(StopReason::ProviderError);
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(pt(PMsg::RunGoalEvaluatorFailed { error: &error.to_string() }).into_owned()));
                         }
                     }
                     if let Some(reason) = finish_reason {
@@ -9902,9 +9901,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                     turn_model_before_selection = Some((generation, turn, current.clone()));
                                     let _ = runtime_event_tx.send(CodingRuntimeEvent::ProviderSelectionPending { current: Some(current) });
                                 }
-                                if resources.as_ref().and_then(|runtime| runtime.config.subagent_config.as_ref()).is_some_and(|config| !config.modes.is_empty()) {
-                                    let _=runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(i18n_text(Msg::ModelTemporaryUntilModeChange)));
-                                }
                                 let _ = runtime_event_tx.send(
                                     CodingRuntimeEvent::ProviderChanged {
                                         provider: provider.clone(),
@@ -12104,8 +12100,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(warning) = resources.as_ref().and_then(|runtime| {
                                 runtime.parts.take_cost_persistence_warning()
                             }) {
-                                let _ = runtime_event_tx
-                                    .send(CodingRuntimeEvent::ControllerWarning(warning));
+                                // Costs are an estimate shown on request; the work
+                                // goes on without this one.
+                                tracing::warn!(%warning, "cost record not saved");
                             }
                         }
                         let event = handle_compaction_event(
@@ -12513,8 +12510,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 "time limit" => StopReason::Timeout,
                                                 _ => StopReason::ProviderError,
                                             };
+                                            // The paused goal carries the note; every front end shows it.
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(pt(PMsg::RunGoal { note: &note.to_string() }).into_owned()));
                                         } else if evaluate {
                                             state.begin_evaluation();
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
@@ -12560,13 +12557,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                             // Retrying blind would fail the same way, but ending
                                             // it threw away hours of goal state over one bad
                                             // request: the person's next message resumes it.
-                                            state.pause_for_recovery(pt(PMsg::RunTurnFailedGoalRetainedSendMessage { reason: &format!("{:?}", reason) }).into_owned());
+                                            state.pause_for_recovery(pt(PMsg::RunTurnFailedGoalRetainedSendMessage { reason: &crate::controllers::ended_because(reason) }).into_owned());
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else {
                                             state.finish(
                                                 GoalTerminal::Failed,
-                                                pt(PMsg::RunEnded { reason: &format!("{:?}", reason) }).into_owned(),
+                                                crate::controllers::ended_because(reason),
                                             );
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         }
@@ -12635,7 +12632,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                             state.active = false;
                                             state.last_reason = Some(if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
                                                 pt(PMsg::RunLoopQuotaRecoveryScheduledAccountBinding).into()
-                                            } else { pt(PMsg::RunEnded { reason: &format!("{:?}", reason) }).into_owned() });
+                                            } else { crate::controllers::ended_because(reason) });
                                             if reason == StopReason::RateLimited && main_quota_reset_secs.is_some() {
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(state.last_reason.clone().unwrap_or_default()));
                                             } else if matches!(reason, StopReason::ProviderError | StopReason::Timeout | StopReason::RateLimited) {
@@ -12693,7 +12690,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(message));
                                             } else {
                                             let text = format!("[Automatic follow-up / 自动后续任务 — user preset]\n{}", pending.prompt);
-                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(text.clone()));
                                             // This is a user-authored preset, not an autonomous reminder.
                                             // Keep its automatic marker in the authoritative user message so
                                             // history and per-turn execution restrictions retain its provenance.
@@ -13181,12 +13177,7 @@ fn spawn_runtime_owner_with_optional_agent(
         {
             let timed_out = registry.shutdown().await;
             if timed_out != 0 {
-                let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                    pt(PMsg::RunMcpCleanupExceededShutdownBudgetServer {
-                        timed_out: &timed_out.to_string(),
-                    })
-                    .into_owned(),
-                ));
+                tracing::warn!(timed_out, "MCP servers did not close in time");
             }
         }
         // Release the active-session lease before publishing the shutdown terminal,
@@ -16555,7 +16546,7 @@ fn emit_terminal_persistence_warnings(
         let _ = runtime_event_tx.send(CodingRuntimeEvent::PersistenceWarning(warning));
     }
     if let Some(warning) = status.take_cost_warning() {
-        let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(warning));
+        tracing::warn!(%warning, "cost record not saved");
     }
 }
 
@@ -17622,11 +17613,10 @@ mod tests {
             Ok(CodingRuntimeEvent::PersistenceWarning(message))
                 if message == "transcript write failed"
         ));
-        assert!(matches!(
-            events.try_recv(),
-            Ok(CodingRuntimeEvent::ControllerWarning(message)) if message == "cost write failed"
-        ));
-        assert!(events.try_recv().is_err());
+        assert!(
+            events.try_recv().is_err(),
+            "a cost that was not recorded is for the log"
+        );
     }
 
     struct TestProviderFactory {
@@ -18788,7 +18778,7 @@ mod tests {
         while let Ok(event) = runtime_events.try_recv() {
             match event {
                 CodingRuntimeEvent::Agent(AgentEvent::Error { message, .. }) => {
-                    saw_error |= message.contains("persistence became uncertain");
+                    saw_error |= message.contains("may not have been saved");
                 }
                 CodingRuntimeEvent::TurnFinished(TurnCompletion::SnapshotUnavailable {
                     reason: StopReason::ProviderError,
@@ -18827,7 +18817,7 @@ mod tests {
         assert!(matches!(
             handle.reassemble_provider(next.clone()).await,
             Err(RuntimeError::ReconfigureFailed(message))
-                if message.contains("persistence became uncertain")
+                if message.contains("may not have been saved")
         ));
         assert_eq!(
             handle.status(),
@@ -18863,7 +18853,7 @@ mod tests {
         assert!(matches!(
             handle.reassemble_provider(next).await,
             Err(RuntimeError::ReconfigureFailed(message))
-                if message.contains("persistence became uncertain")
+                if message.contains("may not have been saved")
         ));
         assert_eq!(
             handle.status(),
@@ -18945,7 +18935,7 @@ mod tests {
             loop {
                 match runtime_events.recv().await {
                     Some(CodingRuntimeEvent::Agent(AgentEvent::Error { message, .. })) => {
-                        saw_error = message.contains("persistence became uncertain")
+                        saw_error = message.contains("may not have been saved")
                     }
                     Some(CodingRuntimeEvent::TurnFinished(completion)) => break completion,
                     Some(_) => {}
@@ -19051,7 +19041,7 @@ mod tests {
         .await
         .expect("uncertain compaction failure was not propagated");
         assert!(saw_failed_compaction);
-        assert!(error_message.contains("compaction persistence became uncertain"));
+        assert!(error_message.contains("compacted conversation may not have been saved"));
         assert_eq!(handle.status().phase, RuntimePhase::Failed);
         assert!(matches!(
             kernel_commands.recv().await,
@@ -20602,7 +20592,7 @@ mod tests {
                 active: false,
                 last_reason: Some(reason),
                 ..
-            })) if reason.contains("ToolLoopDetected")
+            })) if reason.contains("kept repeating the same steps")
         ));
         assert!(matches!(
             runtime_events.recv().await,
@@ -23877,7 +23867,7 @@ mod tests {
                         active: false,
                         last_reason,
                         ..
-                    })) if last_reason.as_deref() == Some("continuation dispatch failed") => {
+                    })) if last_reason.as_deref() == Some("it could not go on by itself") => {
                         inactive_goal = true;
                     }
                     Some(CodingRuntimeEvent::TurnFinished(completion)) => break completion,

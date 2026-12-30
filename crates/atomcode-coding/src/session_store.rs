@@ -166,7 +166,7 @@ impl Store {
             store
                 .create_event_session(&lease, &header, &meta)
                 .map_err(|e| e.to_string())?;
-        } else if let Some(mut summary) = store
+        } else if let Some(summary) = store
             .recover_interrupted_turn(&lease)
             .map_err(|e| e.to_string())?
         {
@@ -174,13 +174,9 @@ impl Store {
             // lease has just been acquired; refresh the seed from the log so
             // the next commit uses the sequence after the recovery facts.
             let events = store.load_events(&id).map_err(|e| e.to_string())?;
-            let messages = atomcode_kernel::session::derive_messages_with_meta(&events);
-            if let Some(tasks) = crate::todo::recovery_task_summary(&messages, store, &id) {
-                summary.push('\n');
-                summary.push_str(&tasks);
-            }
             agent.session().restore(events);
-            self.warn(format!("{}: {summary}", header.id));
+            let name = header.member.as_ref().map_or(&header.id, |m| &m.name);
+            self.warn(format!("{name}: {summary}"));
         }
         self.delegated
             .lock()

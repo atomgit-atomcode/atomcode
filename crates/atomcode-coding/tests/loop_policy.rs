@@ -2008,8 +2008,8 @@ async fn a_resumed_session_is_told_once_its_context_came_back_heavy() {
         )
     });
     assert!(
-        notice.contains("resumed with"),
-        "the notice names what came back: {notice}"
+        notice.contains("already uses") && notice.contains("/compact"),
+        "the notice says how full it is and what to do: {notice}"
     );
     // Non-persisted: the hint is NOT in the session log — that is the whole point
     // (a display fact must not couple to the session format version).

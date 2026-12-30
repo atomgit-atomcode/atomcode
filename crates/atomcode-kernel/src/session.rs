@@ -137,6 +137,22 @@ pub enum NoticeKind {
     ResumedContextHeavy,
 }
 
+impl NoticeKind {
+    /// Whether the harness dealt with this by itself: it is on record, and
+    /// there is nothing in it for a person to know or do. A front end keeps it
+    /// out of the conversation; the events that drive a live indicator, and
+    /// machine-readable output, still carry it.
+    pub fn settled_by_itself(self) -> bool {
+        matches!(
+            self,
+            Self::OverflowCompacted
+                | Self::StreamRecovered
+                | Self::OutputTruncated
+                | Self::Compacting
+        )
+    }
+}
+
 /// Where a recovery notice stands, as numbers a screen can say in
 /// its own language — rather than a sentence it would have to parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

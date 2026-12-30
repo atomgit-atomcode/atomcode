@@ -2268,10 +2268,6 @@ pub struct Tui {
     /// Once per screen: the account stays out until the window turns over, and a
     /// line that came back every turn would be one more thing to read past.
     allowance_nudged: Arc<AtomicBool>,
-    /// Whether "this turn's reasoning is hidden — ctrl-o" has been said. Once
-    /// per screen, for the reason `allowance_nudged` is: it is news the first
-    /// time, and after that it is one more line to read past.
-    reasoning_hinted: AtomicBool,
     /// When the Usage page was last asked about.
     ///
     /// Two askers, one throttle: a person opening the page (or switching onto
@@ -2740,12 +2736,6 @@ impl UserInterface for Tui {
                 })
             }
         };
-        // Keep the existing transient hint too; the welcome carries the durable
-        // startup explanation even when another tip replaces this one.
-        if let Some(tip) = native_mouse_notice {
-            self.host.say_for(tip, false, MOUSE_NOTICE_MS * 2);
-        }
-
         // Before anything is typed: would a turn be taken at all?
         //
         // The gap this closes: this front end used to find out that there is no
@@ -3446,10 +3436,6 @@ impl UserInterface for Tui {
                         // and nothing else asks.
                         owes_opening = true;
                         setup_opening = None;
-                        self.host.say(
-                            t(Msg::SwitchedToSession { session: &session }).into_owned(),
-                            false,
-                        );
                     }
                     stale = true;
                 }
@@ -9813,24 +9799,6 @@ impl Tui {
             AgentEvent::ToolProgress { call_id, message } => {
                 self.host.tool_progress(&call_id, &message)
             }
-            AgentEvent::StreamRecovery {
-                attempt,
-                max_attempts,
-                recovered,
-            } => {
-                use crate::i18n::product::{t as product_t, Msg as ProductMsg};
-                let message = product_t(if recovered {
-                    ProductMsg::StreamRecoverySucceeded
-                } else {
-                    ProductMsg::StreamRecoveryRunning {
-                        attempt,
-                        max_attempts,
-                    }
-                })
-                .into_owned();
-                self.host.say_for(message, false, 6_000);
-                true
-            }
             AgentEvent::Invoked {
                 id, output, failed, ..
             } => {
@@ -10132,19 +10100,6 @@ impl Tui {
                         // be read as the start of a later turn this screen did
                         // not see begin.
                         *self.turn_began.lock().expect("turn poisoned") = None;
-                    }
-                    // The turn thought, and it is off the screen with no lid to
-                    // say so: tell the person the key, once. On the tip row, not
-                    // in the conversation — it is a hint about the screen, not
-                    // something that happened in the session, and a `●` line in
-                    // the transcript read as one more thing the agent said. Held
-                    // longer than a "saved": it arrives as the turn ends, when
-                    // the eyes are on the answer.
-                    if self.host.last_turn_reasoning_hidden()
-                        && !self.reasoning_hinted.swap(true, Ordering::Relaxed)
-                    {
-                        self.host
-                            .say_for(t(Msg::ReasoningHiddenHint).into_owned(), false, 10_000);
                     }
                 }
                 // A turn just spent some of the allowance, so this is the
@@ -13782,13 +13737,13 @@ fn goal_stage_notice(
         return None;
     }
     Some(match stage {
-        GoalStage::Working => return None,
-        GoalStage::Evaluating => t(Msg::GoalStageEvaluating).into_owned(),
+        // The status line says these while they last, and nothing is asked of
+        // the person.
+        GoalStage::Working | GoalStage::Evaluating | GoalStage::Recovering => return None,
         GoalStage::Continuing => t(Msg::GoalStageContinuing {
             detail: current.goal_detail.as_deref().unwrap_or("/goal report"),
         })
         .into_owned(),
-        GoalStage::Recovering => t(Msg::GoalStageRecovering).into_owned(),
         GoalStage::Paused => t(Msg::GoalStagePaused {
             detail: current.paused.as_deref().unwrap_or("/goal report"),
         })
@@ -14590,7 +14545,6 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             allowance_figures_generation: Arc::new(AtomicU64::new(0)),
             allowance_asks_out: Arc::new(AtomicU64::new(0)),
             allowance_nudged: Arc::new(AtomicBool::new(false)),
-            reasoning_hinted: AtomicBool::new(false),
             usage_checked: Mutex::new(None),
             usage_asks_out: Arc::new(AtomicU64::new(0)),
             usage_generation: Arc::new(AtomicU64::new(0)),
@@ -15666,6 +15620,24 @@ mod autonomy_tests {
         progress.recovering = true;
         progress.goal_stage = Some(GoalStage::Evaluating);
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
+        assert_eq!(
+            host.stream.read().unwrap().len(),
+            0,
+            "the status line says that it is being checked"
+        );
+        progress.recovering = false;
+        progress.round = 1;
+        progress.goal_stage = Some(GoalStage::Continuing);
+        progress.goal_detail = Some("coverage needs verification".into());
+        let notice = super::goal_stage_notice(None, &progress).unwrap();
+        assert!(notice.contains("coverage needs verification"));
+        super::took_goal_progress(&host, "member", Some(progress.clone()));
+        assert_eq!(
+            host.stream.read().unwrap().len(),
+            0,
+            "background work polluted the visible transcript"
+        );
+        super::took_goal_progress(&host, "lead", Some(progress.clone()));
         assert_eq!(host.stream.read().unwrap().len(), 1);
         progress.elapsed_secs += 1;
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
@@ -15674,32 +15646,16 @@ mod autonomy_tests {
             1,
             "a clock update repeated the stage announcement"
         );
-        super::took_goal_progress(&host, "member", Some(progress.clone()));
-        assert_eq!(
-            host.stream.read().unwrap().len(),
-            1,
-            "background work polluted the visible transcript"
-        );
-        progress.recovering = false;
-        progress.round = 1;
-        progress.goal_stage = Some(GoalStage::Continuing);
-        progress.goal_detail = Some("coverage needs verification".into());
-        let notice = super::goal_stage_notice(None, &progress).unwrap();
-        assert!(notice.contains("coverage needs verification"));
-        super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 2);
         progress.goal_stage = Some(GoalStage::Recovering);
         progress.recovering = true;
-        super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 3);
         progress.retry_in_secs = Some(30);
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 3);
+        assert_eq!(host.stream.read().unwrap().len(), 1);
         progress.recovering = false;
         progress.goal_stage = Some(GoalStage::Paused);
         progress.paused = Some("retry budget exhausted".into());
         super::took_goal_progress(&host, "lead", Some(progress));
-        assert_eq!(host.stream.read().unwrap().len(), 4);
+        assert_eq!(host.stream.read().unwrap().len(), 2);
     }
 
     /// A status line can only move on its own if something pushes to it. The
@@ -20568,22 +20524,16 @@ mod midturn_command_tests {
     }
 
     #[test]
-    fn stream_continuation_progress_is_visible_on_the_tip_row() {
+    fn a_reply_that_is_continued_by_itself_leaves_no_tip() {
         let (host, tui, _) = screen();
-        assert!(tui.on_event(AgentEvent::StreamRecovery {
-            attempt: 1,
-            max_attempts: 1,
-            recovered: false,
-        }));
-        assert!(host
-            .moment
-            .read()
-            .unwrap()
-            .notice
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("1/1"));
+        for recovered in [false, true] {
+            tui.on_event(AgentEvent::StreamRecovery {
+                attempt: 1,
+                max_attempts: 1,
+                recovered,
+            });
+            assert!(host.moment.read().unwrap().notice.is_none());
+        }
     }
 
     #[test]

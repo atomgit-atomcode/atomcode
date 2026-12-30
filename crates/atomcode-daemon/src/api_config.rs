@@ -587,7 +587,7 @@ pub(crate) async fn set_mode_models(
             Err(error) => json_error(
                 axum::http::StatusCode::CONFLICT,
                 t(Msg::WebModePreferencesSavedLiveApplicationFailed {
-                    error: &format!("{:?}", error),
+                    error: &error.to_string(),
                 })
                 .into_owned(),
             )

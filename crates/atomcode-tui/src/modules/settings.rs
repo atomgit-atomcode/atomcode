@@ -2694,9 +2694,9 @@ mod tests {
         });
         let no_meter = drawn(&no_meter, 80, 20).join("\n");
         let no_answer = drawn(&no_answer, 80, 20).join("\n");
-        assert!(no_meter.contains("不计额度"), "{no_meter}");
+        assert!(no_meter.contains("查不到用量额度"), "{no_meter}");
         assert!(
-            !no_answer.contains("不计额度"),
+            !no_answer.contains("查不到用量额度"),
             "问不到的时候不能说成不计:{no_answer}"
         );
         assert!(
@@ -2720,9 +2720,9 @@ mod tests {
         });
         let not_kept = drawn(&not_kept, 80, 20).join("\n");
         let not_answered = drawn(&not_answered, 80, 20).join("\n");
-        assert!(not_kept.contains("不记账"), "{not_kept}");
+        assert!(not_kept.contains("没有用量统计"), "{not_kept}");
         assert!(
-            !not_answered.contains("不记账"),
+            !not_answered.contains("没有用量统计"),
             "没取到不能说成不记账:{not_answered}"
         );
         assert!(
@@ -4006,7 +4006,7 @@ mod tests {
             ..Moment::default()
         };
         let shown = drawn(&waiting, 80, 20).join("\n");
-        assert!(shown.contains("正在问宿主"), "{shown}");
+        assert!(shown.contains("正在读取"), "{shown}");
         assert!(
             !shown.contains('█'),
             "and nothing that looks like data: {shown}"
@@ -4763,7 +4763,7 @@ mod tests {
             // placeholders is a second way to draw a page, kept alive by its
             // own tests.
             assert!(
-                joined.contains("正在问宿主"),
+                joined.contains("正在读取"),
                 "{tab:?} draws what it has:\n{joined}"
             );
         }

@@ -335,18 +335,12 @@ pub mod tui_front {
             crate::tui_places::row_layer(),
             crate::tui_share::row_layer(),
         ];
-        let hint_root = working_dir.clone();
-        let hint_dirs = dirs.clone();
         let sessions_root = atomcode_capabilities::session::SessionManager::sessions_root(&dirs);
         let notice_root = sessions_root.clone();
-        let (capabilities, low_space) = tokio::task::spawn_blocking(move || {
-            (
-                crate::project_setup::startup_hint(&hint_root, &hint_dirs),
-                crate::tui_gc::low_space_notice(&notice_root),
-            )
-        })
-        .await
-        .unwrap_or_default();
+        let low_space =
+            tokio::task::spawn_blocking(move || crate::tui_gc::low_space_notice(&notice_root))
+                .await
+                .unwrap_or_default();
         let opening_notice = match (opening_notice, low_space) {
             (Some(notice), Some(low_space)) => Some(format!("{notice}\n{low_space}")),
             (notice, low_space) => notice.or(low_space),
@@ -380,7 +374,6 @@ pub mod tui_front {
                 notice: opening_notice,
                 keys: keys_note,
                 news,
-                capabilities,
             }),
             Arc::new(crate::tui_upgrade::UpgradeRow),
             Arc::new(crate::tui_gc::GcRow { sessions_root }),

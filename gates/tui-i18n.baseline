@@ -23,6 +23,6 @@
 # 有意保留的：DSH 与 MCP 传输层的协议错误、ACP 与 harness 自带终端的诊断输出、定时任务工具
 # 返回给模型的错误、升级程序会解析的那一句。
 said_twice=0
-hardcoded_cjk=26
-hardcoded_cjk_engine=499
+hardcoded_cjk=24
 hardcoded_english=216
+hardcoded_cjk_engine=498

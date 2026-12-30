@@ -327,11 +327,9 @@ pub enum Msg<'a> {
     },
     StatusStopping,
     StatusGoal,
-    GoalStageEvaluating,
     GoalStageContinuing {
         detail: &'a str,
     },
-    GoalStageRecovering,
     GoalStagePaused {
         detail: &'a str,
     },
@@ -527,9 +525,6 @@ pub enum Msg<'a> {
     InjectedFromBackground,
     /// Work or steering the lead sent into a member's conversation.
     InjectedFromLead,
-    TranscriptDropped {
-        through: u64,
-    },
     /// A 429 the runtime is waiting out on its own; the turn goes on after it.
     TranscriptRateLimitWaiting {
         secs: u64,
@@ -715,9 +710,6 @@ pub enum Msg<'a> {
     HostStale,
     /// An undo or rewind past the first turn, or to one that is not there.
     HostNoTurnToGoBackTo,
-    HostNoProvider {
-        reason: &'a str,
-    },
     HostSaidSomethingElse {
         reply: &'a str,
     },
@@ -1286,9 +1278,7 @@ pub enum Msg<'a> {
     ModelNotKept {
         error: &'a str,
     },
-    RuntimeStopped {
-        how: &'a str,
-    },
+    RuntimeStopped,
     GoalMet {
         condition: &'a str,
     },
@@ -1487,7 +1477,6 @@ pub enum Msg<'a> {
     SetupRunningSkill,
     SetupCapabilities,
     SetupAutomations,
-    SetupDismiss,
     SetupConfirm,
     SetupWorking,
     SetupUsage,
@@ -1694,10 +1683,6 @@ pub enum Msg<'a> {
     LegendRestoreDefault,
     LegendClearSearch,
 
-    // ── the host loop: what it says while it works (`plugin.rs`) ──
-    SwitchedToSession {
-        session: &'a str,
-    },
     TurnNotStored {
         message: &'a str,
     },
@@ -1837,9 +1822,6 @@ pub enum Msg<'a> {
     MouseDisabledByTmux,
     /// ctrl-g on a terminal that reports no mouse.
     MouseUnreported,
-    /// Said once, after a turn whose reasoning is off the screen: the key that
-    /// brings it back, since nothing on screen says there is any.
-    ReasoningHiddenHint,
     ReasoningNotReceived,
     NoProviderPanel,
     NoPluginPanel,
@@ -2067,6 +2049,12 @@ pub enum Msg<'a> {
     ProviderUnavailable,
     ProviderAccessDenied,
     ProviderAuthenticationFailed,
+    ProviderOutOfCredit,
+    ProviderNotFound,
+    ProviderRequestTooLarge,
+    ProviderRequestRefused,
+    ProviderCertificateFailed,
+    ProviderAddressInvalid,
     ProviderRateLimitError,
     ProviderConnectionError,
     ProviderSystemProxyReadFailed,
@@ -2086,6 +2074,20 @@ pub enum Msg<'a> {
     ProviderTryAgain,
     ProviderCheckAccess,
     ProviderCheckCredentials,
+    ProviderTopUp,
+    ProviderCheckModelAndAddress,
+    ProviderShrinkRequest,
+    ProviderCheckCertificate,
+    ProviderFixAddress,
+    ProviderOriginalError {
+        error: &'a str,
+    },
+    /// A reason followed by the service's own words, for a failure that has no
+    /// name of its own here.
+    ProviderReasonQuoted {
+        reason: &'a str,
+        words: &'a str,
+    },
     ProviderCheckConnection,
     ProviderCheckRequest,
     ProviderNoFallback,
@@ -2109,6 +2111,7 @@ pub enum Msg<'a> {
     StopTimeout,
     StopInvariantViolated,
     StopInternalError,
+    StopUnfinished,
     StopMaxContinuations,
 
     // ── the live strip and the folded-lines notes (`modules/live.rs`, `host.rs`) ──
@@ -2396,11 +2399,6 @@ pub enum Msg<'a> {
         id: &'a str,
     },
 
-    // ── installing plugins, from the launcher's side (`atomcode-cli`) ──
-    SeedMarketFetched {
-        name: &'a str,
-        plugins: usize,
-    },
     SeedPluginInstalled {
         plugin: &'a str,
         marketplace: &'a str,
@@ -2482,16 +2480,6 @@ pub enum Msg<'a> {
     },
     QuotaAvailableContinueManually,
     QuotaRefreshCheckingCurrentConfig,
-    // ── the CodingPlan model list, refreshed in the background ──
-    CpRefreshUpdated {
-        detail: &'a str,
-    },
-    CpRefreshAdded {
-        models: &'a str,
-    },
-    CpRefreshRemoved {
-        models: &'a str,
-    },
     CpRefreshSwitched {
         to: &'a str,
     },
@@ -2499,6 +2487,7 @@ pub enum Msg<'a> {
     CpRefreshReloadFailed {
         error: &'a str,
     },
+    CpRefreshNoAnswer,
     CpRefreshDetailJoiner,
     GoalQuotaWaiting {
         secs: u64,

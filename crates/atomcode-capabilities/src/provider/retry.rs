@@ -946,18 +946,18 @@ mod tests {
         assert!(!chain_has_tls_corruption(&error));
         assert!(stream_read_error_code(&error).is_some());
         let partial = stream_read_error_message(&error, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("TLS connection was not closed properly"));
-        assert!(partial.contains("it was not replayed"));
+        assert!(partial.contains("secure connection was closed abnormally"));
+        assert!(partial.contains("not repeated automatically"));
         assert!(partial.contains("continue"));
         let exhausted =
             stream_read_error_message(&error, StreamReadRecovery::RetryExhausted { attempts: 2 });
-        assert!(exhausted.contains("2 automatic reconnects failed"));
-        assert!(exhausted.contains("TLS connection was not closed properly"));
+        assert!(exhausted.contains("reconnecting 2 times did not help"));
+        assert!(exhausted.contains("secure connection was closed abnormally"));
         // A generic timeout must not be diagnosed as a TLS shutdown error.
         let timeout = Wrap(std::io::Error::from(std::io::ErrorKind::TimedOut));
         assert!(
             !stream_read_error_message(&timeout, StreamReadRecovery::PartialResponse)
-                .contains("TLS connection was not closed properly")
+                .contains("secure connection was closed abnormally")
         );
     }
 
@@ -978,7 +978,7 @@ mod tests {
         );
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("Connection lost"),
+            msg.contains("connection dropped"),
             "leads with a plain-language notice: {msg}"
         );
         assert!(
@@ -1121,14 +1121,14 @@ mod tests {
         ));
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 2 });
         assert!(
-            msg.contains("Connection lost"),
+            msg.contains("connection dropped"),
             "leads with a plain-language notice: {msg}"
         );
         assert!(
             msg.contains("os error 10054"),
             "still appends the raw cause for diagnosis: {msg}"
         );
-        assert!(msg.contains("2 automatic reconnects failed"));
+        assert!(msg.contains("reconnecting 2 times did not help"));
         // os error 10054 (Windows WSAECONNRESET) appends the corporate-network hint.
         assert!(
             msg.contains("company networks and behind proxies"),
@@ -1136,18 +1136,17 @@ mod tests {
         );
 
         let partial = stream_read_error_message(&e, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("no output or tool call happens twice"));
-        assert!(partial.contains("kept safely was kept"));
+        assert!(partial.contains("nothing is said or run twice"));
+        assert!(partial.contains("the part that arrived was kept"));
         // Recovery is now ACTIONABLE (the report's gap: "可继续" told users nothing,
-        // so they reopened the session). It must point at replying to continue, and
-        // that no session reopen is needed.
+        // so they reopened the session). It must point at replying to continue.
         assert!(
-            partial.contains("reply") && partial.contains("No new session is needed"),
+            partial.contains("Send “continue”"),
             "PartialResponse must give an actionable recovery entry: {partial}"
         );
-        assert!(!partial.contains("automatic reconnects failed"));
-        // The PartialResponse lead is self-contained — no second "Connection lost".
-        assert!(!partial.contains("Connection lost"));
+        assert!(!partial.contains("reconnecting"));
+        // The PartialResponse lead is self-contained — no second "connection dropped".
+        assert!(!partial.contains("connection dropped"));
         // The 10054 hint is cause-scoped, so it rides both recovery modes.
         assert!(partial.contains("company networks and behind proxies"));
     }
@@ -1163,7 +1162,7 @@ mod tests {
         ));
         let msg = stream_read_error_message(&e, StreamReadRecovery::RetryExhausted { attempts: 1 });
         assert!(
-            msg.contains("Connection lost"),
+            msg.contains("connection dropped"),
             "still a plain-language notice: {msg}"
         );
         assert!(
@@ -1185,7 +1184,7 @@ mod tests {
             "verbatim form for logical errors: {msg}"
         );
         assert!(
-            !msg.contains("Connection lost"),
+            !msg.contains("connection dropped"),
             "must not mislabel a logical error: {msg}"
         );
     }

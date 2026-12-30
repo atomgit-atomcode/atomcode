@@ -761,6 +761,47 @@ pub enum Msg<'a> {
         skills: usize,
         rules: usize,
     },
+    InstructionsUnreadable {
+        path: &'a str,
+    },
+    SpecTooLargeForModel,
+    RoleLeftOut {
+        role: &'a str,
+        why: &'a str,
+    },
+    RoleBuiltInUsed {
+        why: &'a str,
+        role: &'a str,
+    },
+    RoleFileEmpty,
+    RoleFileNoHeader {
+        first: &'a str,
+    },
+    RoleHeaderNotClosed,
+    RolePersonaMissing,
+    RolePermissionInvalid {
+        value: &'a str,
+    },
+    RoleDifficultyInvalid {
+        value: &'a str,
+    },
+    RoleEffortInvalid {
+        levels: &'a str,
+        value: &'a str,
+    },
+    RoleListDuplicate {
+        key: &'a str,
+    },
+    RoleListNotInline {
+        key: &'a str,
+    },
+    RolePermissionMissing,
+    RoleDifficultyMissing,
+    RoleToolNotAllowed {
+        permission: &'a str,
+        tool: &'a str,
+        allowed: &'a str,
+    },
     TrustRuns,
     TrustPreauthorizes,
     TrustAllows,
@@ -1877,6 +1918,10 @@ pub enum Msg<'a> {
     OverflowRefused,
     OverflowToolOutputReduced,
     OverflowPartialExcerpts,
+    OverflowKeptExcerpts,
+    ResumedHeavy {
+        percent: u32,
+    },
     OverflowSummaryDone,
     CompactSummaryFailed,
     CompactSummaryTimedOut,
@@ -2337,10 +2382,6 @@ pub enum Msg<'a> {
     /// when it usually isn't. The elapsed timer already conveys duration; this adds
     /// only the one thing not otherwise surfaced mid-stream — that esc cancels.
     StreamStalled,
-    StreamRecoveryRunning {
-        attempt: u32,
-        max_attempts: u32,
-    },
     StreamRecoverySucceeded,
     StreamRecoveryRetry {
         attempt: u32,
@@ -2473,10 +2514,6 @@ pub enum Msg<'a> {
     CmdSkillsHistory,
     CmdSkillUsed {
         count: usize,
-        turn: u64,
-    },
-    CmdSkillReload {
-        name: &'a str,
         turn: u64,
     },
     CmdSkillUnknownExplicit {
@@ -3187,6 +3224,7 @@ pub enum Msg<'a> {
     ReasoningLoopRetry,
     ReasoningLoopStopped,
     ReasoningLoopBudgetSpent,
+    TeamMemberBudgetSpent,
     ReplyLoopStopped,
     OutputLeftCutOff,
     OutputOnlyReasoning,
@@ -3378,25 +3416,7 @@ pub enum Msg<'a> {
         id: &'a str,
         error: &'a str,
     },
-    RecoveryTasksUnavailable,
-    RecoveryTasks {
-        completed: usize,
-        active: usize,
-        pending: usize,
-    },
-    RecoveryTaskActive {
-        task: &'a str,
-    },
-    RecoveryTaskPending {
-        task: &'a str,
-    },
-    RecoveryTasksMore {
-        n: usize,
-    },
     ModelWindowExceeded {
-        percent: u64,
-    },
-    ModelWindowPastThreshold {
         percent: u64,
     },
     SessionKeepsNoSnapshots,
@@ -3472,14 +3492,8 @@ pub enum Msg<'a> {
     PluginRepoNeedsLogin,
     PluginRepoNoAccess,
     PluginGitSaidNothing,
-    SessionRecovered {
-        replies: usize,
-        results: usize,
-        unknown: usize,
-    },
-    SessionRecoveredLastTool {
-        name: &'a str,
-    },
+    SessionRecovered,
+    SessionStoppedUnfinished,
     SessionRecoveredUnknown {
         names: &'a str,
         more: bool,
@@ -3650,7 +3664,6 @@ pub enum Msg<'a> {
         controller: &'a str,
     },
     GoalPausedByReload,
-    ModelTemporaryUntilModeChange,
     LoopRoundRetry {
         secs: u32,
         failed: u32,
@@ -3687,11 +3700,6 @@ pub enum Msg<'a> {
         id: &'a str,
     },
 
-    // ── errors and notices of the command line ──
-    CliConsoleCodePagesBeforeTuiSetup {
-        input: &'a str,
-        output: &'a str,
-    },
     CliSshAutomaticKeyLoadingFailedRun,
     CliAtomcodeErrorImageAppliesMainHeadless,
     CliAtomcodeError {
@@ -3987,9 +3995,6 @@ pub enum Msg<'a> {
         path: &'a str,
         error: &'a str,
     },
-    CliFailedWriteCodingplanSyncMarker {
-        error: &'a str,
-    },
     CliNoPersistentConfigurationEntryModel {
         selection: &'a str,
     },
@@ -4021,7 +4026,6 @@ pub enum Msg<'a> {
     CliSaveDefaultModelCheckSelectionId,
     CliReadParseModelConfiguration,
     CliConfiguredDefaultModelMissingCatalog,
-    CliUnsupportedCapabilityNoticeVersion,
     CliReadSettingsCapabilityInspection,
     CliUnknownProjectCapability {
         id: &'a str,
@@ -4126,20 +4130,12 @@ pub enum Msg<'a> {
     CliCoverageRecoveredFindingSReReview {
         added: &'a str,
     },
-    CliCoverageSkippedHighSignalUncoveredFiles {
-        findings: &'a str,
-    },
     CliCoverageSkippedInitialPassIncomplete {
         incomplete_reasons: &'a str,
     },
     CliRetryApiErrorRetryingS {
         reason: &'a str,
         backoff_secs: &'a str,
-        attempt: &'a str,
-        max_attempts: &'a str,
-    },
-    CliOkRecoveredInterruptedStream,
-    CliRetrySafelyContinuingSavedProgress {
         attempt: &'a str,
         max_attempts: &'a str,
     },
@@ -5351,6 +5347,13 @@ pub enum Msg<'a> {
     RunGoal {
         note: &'a str,
     },
+    RunEndedModelFailed,
+    RunEndedModelSilent,
+    RunEndedLimited,
+    RunEndedRepeating,
+    RunEndedAtLimit,
+    RunEndedCancelled,
+    RunEndedEarly,
     RunBoundedLoggedEvidenceRemainsInsufficientGoal {
         detail: &'a str,
     },
@@ -5358,9 +5361,6 @@ pub enum Msg<'a> {
         detail: &'a str,
     },
     RunEvaluatorFailedGoalRetained {
-        error: &'a str,
-    },
-    RunGoalEvaluatorFailed {
         error: &'a str,
     },
     RunAccountChanged,
@@ -5426,9 +5426,6 @@ pub enum Msg<'a> {
     },
     RunTurnFailedGoalRetainedSendMessage {
         reason: &'a str,
-    },
-    RunMcpCleanupExceededShutdownBudgetServer {
-        timed_out: &'a str,
     },
     RunResumedPromptPreparedReplayStaysPending {
         error: &'a str,
@@ -5753,14 +5750,6 @@ pub enum Msg<'a> {
     WebCompactCompletedWithoutResumableSessionSnapshot,
     WebSessionNamingFailed {
         error: &'a str,
-    },
-    WebStreamInterruptedSafelyContinuingSavedProgress {
-        attempt: &'a str,
-        max_attempts: &'a str,
-    },
-    WebOutputLimitReachedAutomaticallyContinuing {
-        attempt: &'a str,
-        max_attempts: &'a str,
     },
     WebCompactFailed {
         error: &'a str,
@@ -6383,9 +6372,6 @@ pub enum Msg<'a> {
     },
     WebSessionCatalogTaskFailed {
         error: &'a str,
-    },
-    WebRejectedRuntimePerformRequestTryAgain {
-        action: &'a str,
     },
     WebDirectoryNotExist {
         resolved: &'a str,
@@ -7414,7 +7400,6 @@ pub enum Msg<'a> {
     CliWarning {
         notice: &'a str,
     },
-    CliDevAutoUpdateDisabled,
     CliDefaultModel,
     CliConfiguredModels,
     CliUtcScheduleZone {
@@ -7631,9 +7616,6 @@ pub enum Msg<'a> {
     RunKernelEventStreamClosedBeforeSnapshot,
     RunContinuingAfterAutonomousWakeup,
     RunFollowUpRequiresPersistentSourceSession,
-    RunEnded {
-        reason: &'a str,
-    },
     RunLoopQuotaRecoveryScheduledAccountBinding,
     RunQuotaAccountUnavailableAutomaticRecoveryPaused,
     RunProviderRecoveryBudgetExhaustedGoalRetained,
@@ -7873,11 +7855,9 @@ pub enum Msg<'a> {
     WebAuthenticationFailed,
     WebBuildCannotAuthenticateGateway,
     WebConfigSavedActiveTurnKeepsCurrent,
-    WebCodingRuntimeStopped {
-        reason: &'a str,
-        which: &'a str,
-    },
-    WebRecoveredInterruptedStream,
+    WebCodingRuntimeStopped,
+    WebRequestNoLongerWaiting,
+    WebNothingRunning,
     WebCodingRuntimeStoppedBeforeTurnTerminal,
     WebPermissionsDefaultModeNotKnownSetting,
     WebRuntimeNoSessionId,
@@ -8673,7 +8653,6 @@ pub enum Msg<'a> {
         percent: &'a str,
         resets: &'a str,
     },
-    CliCoverageSkipped,
     CliFindingCounts {
         findings: &'a str,
         p0: &'a str,

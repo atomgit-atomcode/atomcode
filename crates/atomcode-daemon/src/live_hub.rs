@@ -165,6 +165,38 @@ pub enum HubError {
     RuntimeRejected(String),
 }
 
+impl HubError {
+    /// What a page decides by; the sentence is only for reading.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Unbound => Some("unbound"),
+            Self::RuntimeUnavailable => Some("runtime_unavailable"),
+            _ => None,
+        }
+    }
+}
+
+/// What a person is told: what is the matter and what to do, never the variant.
+impl std::fmt::Display for HubError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use atomcode_i18n::product::{t, Msg};
+        let said = match self {
+            Self::Unbound => t(Msg::WebCodingRuntimeAttachedProjectYetStart),
+            Self::StaleBinding => t(Msg::WebRuntimeBindingStaleSessionReplacedRefresh),
+            Self::StaleEvent | Self::RuntimeGenerationChanged { .. } => {
+                t(Msg::WebRuntimeStateChangedWhileRequestFlight)
+            }
+            Self::RuntimeUnavailable => t(Msg::WebCodingRuntimeUnavailableRestartDaemonOpen),
+            Self::UnknownRequest(_) => t(Msg::WebRequestNoLongerWaiting),
+            Self::ActiveTurn => t(Msg::WebCurrentSessionStillWorkingTurnCompaction),
+            Self::NoActiveTurn => t(Msg::WebNothingRunning),
+            Self::McpPaused => t(Msg::WebMcpPausedSessionResumeFirst),
+            Self::SnapshotUnavailable(reason) | Self::RuntimeRejected(reason) => reason.into(),
+        };
+        f.write_str(&said)
+    }
+}
+
 struct BoundRuntime {
     identity: LiveBinding,
     control: Arc<dyn LiveRuntimeControl>,
@@ -5455,7 +5487,7 @@ mod tests {
         );
         assert_eq!(
             map_session_transition_error(atomcode_coding::RuntimeError::Unavailable),
-            HubError::RuntimeRejected("coding runtime is unavailable".into())
+            HubError::RuntimeRejected(atomcode_coding::RuntimeError::Unavailable.to_string())
         );
     }
 

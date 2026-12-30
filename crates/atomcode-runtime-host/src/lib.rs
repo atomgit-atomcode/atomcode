@@ -386,9 +386,8 @@ fn attach_inner(
                 // 运行时没了。走之前说一声 —— 此前这里直接 `break`,于是一个
                 // 正在进行的回合永远停在「工作中」,而什么都不会再来。
                 CodingRuntimeEvent::RuntimeStopped(exit) => {
-                    let _ = out.send(said(tr(SMsg::RuntimeStopped {
-                        how: &format!("{exit:?}"),
-                    })));
+                    tracing::info!(?exit, "the session's runtime stopped");
+                    let _ = out.send(said(tr(SMsg::RuntimeStopped)));
                     break;
                 }
                 CodingRuntimeEvent::SessionChanged(changed) => {
@@ -416,8 +415,8 @@ fn attach_inner(
                     let session = watched.session.lock().expect("session poisoned").clone();
                     // 结束的时候说一句。徒有徽标消失的话,「达成了」和「判不了
                     // 算不算达成,停了」在屏上一模一样 —— 而第二种会被当成第一种。
-                    // 另外两种终态(停死、评估失败)运行时自己会发
-                    // `ControllerWarning`,不在这儿再说一遍。
+                    // 别的停法不在这儿说:暂停带着原因留在目标状态里,
+                    // 画目标的那一行会说。
                     //
                     // As an event, not as `said(..)`: that road is the error
                     // road, and a goal met came out red, read as a failure.
@@ -813,15 +812,14 @@ fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, an
 /// this channel to hear it on.
 fn refused_words(error: &CommandError) -> String {
     match error {
-        CommandError::StaleQuestion => "that question is no longer waiting for an answer".into(),
-        CommandError::NotRunning => "nothing is running to act on".into(),
-        CommandError::Unavailable => "the agent cannot take commands now".into(),
+        CommandError::StaleQuestion => tr(SMsg::RefusedStaleQuestion).into(),
+        CommandError::NotRunning => tr(SMsg::RefusedNotRunning).into(),
+        CommandError::Unavailable => tr(SMsg::RefusedUnavailable).into(),
         CommandError::Busy { reason } => reason.clone(),
-        CommandError::NotFound => "no session by that id".into(),
-        CommandError::Unsupported => "that command is not supported here".into(),
+        CommandError::NotFound => tr(SMsg::HostNotFound).into(),
         // `CommandError` is `non_exhaustive`: a refusal added later still has
         // to reach the person as *something*.
-        _ => "the command was refused".into(),
+        _ => tr(SMsg::RefusedUnsupported).into(),
     }
 }
 
@@ -1436,8 +1434,9 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
             // 而上下文还是原来那么长 —— 下一句话照样会撞上它。
             CompactionCompletion::Interrupted { .. } => Some(said(tr(SMsg::CompactionInterrupted))),
         },
-        CodingRuntimeEvent::ControllerWarning(message)
-        | CodingRuntimeEvent::PersistenceWarning(message) => Some(AgentEvent::Error {
+        // Something to know, not something that failed: the turn goes on.
+        CodingRuntimeEvent::ControllerWarning(message) => Some(AgentEvent::Hint(message)),
+        CodingRuntimeEvent::PersistenceWarning(message) => Some(AgentEvent::Error {
             message,
             http_status: None,
             code: None,
@@ -1571,8 +1570,8 @@ fn notify_waiting(
 ///
 /// 只管两种终态:**达成**和**停了但判不了算不算达成**。徒有徽标消失
 /// 的话,这两种在屏上一模一样 —— 而第二种会被当成第一种,人以为目标
-/// 完成了。另外两种(停死、评估失败、发不出下一轮)运行时自己会发
-/// `ControllerWarning` 带着原因,在这儿再说一遍就是说两遍。
+/// 完成了。另外几种(停死、评估失败、发不出下一轮)是暂停,原因在目标状态里,
+/// 在这儿再说一遍就是说两遍。
 ///
 /// `Cancelled` 也不说:那是人自己停的,命令已经答过一句了。
 fn goal_ending(progress: &atomcode_coding::GoalProgress) -> Option<bool> {
@@ -1587,8 +1586,8 @@ fn goal_ending(progress: &atomcode_coding::GoalProgress) -> Option<bool> {
 
 /// 一句给人看的话,走屏幕画警告的那条路。
 ///
-/// `AgentEvent::Error` 是这块屏幕唯一会把它画出来的形状
-/// (`tui/src/plugin.rs` 的 `say_refused`),和 `ControllerWarning` 走的是同一条。
+/// `AgentEvent::Error` 画成红色(`tui/src/plugin.rs` 的 `say_refused`):没做成的事
+/// 走这条;只是要让人知道的走 `AgentEvent::Hint`,`ControllerWarning` 就是。
 fn said(message: std::borrow::Cow<'_, str>) -> AgentEvent {
     AgentEvent::Error {
         message: message.into_owned(),
@@ -3708,7 +3707,7 @@ impl HostControl for RuntimeControl {
                 None => Err(HostError::NotFound),
             },
             _ => Err(HostError::Failed {
-                message: "this host does not do that yet".into(),
+                message: tr(SMsg::RefusedUnsupported).into(),
             }),
         }
     }
@@ -4601,8 +4600,8 @@ mod tests {
     /// 目标结束时,「达成」和「判不了算不算达成」不能长得一样。
     ///
     /// 徽标消失是两者共有的,所以只看屏幕的话第二种会被当成第一种 —— 人以为
-    /// 目标完成了。另外两种终态(停死、评估失败)运行时自己会发
-    /// `ControllerWarning` 带着原因,在这儿再说一遍就是说两遍;人自己停的
+    /// 目标完成了。停死、评估失败是暂停,原因在目标状态里,
+    /// 在这儿再说一遍就是说两遍;人自己停的
     /// (`Cancelled`)命令已经答过一句了。
     #[test]
     fn goal_projection_keeps_cumulative_usage_and_unknown_checkpoint_history() {

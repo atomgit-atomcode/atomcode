@@ -209,14 +209,15 @@ fn say(messages: &mut Vec<Message>, notes: Vec<(usize, String)>) {
 
 /// A request the provider refused for its size — the body, not the context.
 fn too_large(error: &RequestError) -> bool {
-    if error.http_status == Some(413) {
+    // The code names our own check of the size, whatever words it comes with.
+    let code = error.code.as_deref().unwrap_or_default();
+    if error.http_status == Some(413) || code.contains("body_too_large") {
         return true;
     }
     let text = error.message.to_ascii_lowercase();
     text.contains("body_too_large")
         || text.contains("payload too large")
         || text.contains("request entity too large")
-        || error.message.contains("请求体超过")
 }
 
 /// Nothing came back before the failure — no text, no reasoning, no tool call
@@ -1262,6 +1263,9 @@ mod tests {
         let mut by_status = RequestError::message("whatever");
         by_status.http_status = Some(413);
         assert!(too_large(&by_status));
+        let mut by_code = RequestError::message("whatever");
+        by_code.code = Some("request_body_too_large".into());
+        assert!(too_large(&by_code));
         assert!(too_large(&RequestError::message(
             "HTTP 413: [ATOMCODE_BODY_TOO_LARGE] 请求体超过 20MB 限制"
         )));

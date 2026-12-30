@@ -132,7 +132,7 @@ impl ScheduleCommands {
                     prompt: false,
                 })
                 .await
-                .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+                .map_err(|e| anyhow::anyhow!(crate::tui_tools::said(e)))?;
             let atomcode_host_api::HostReply::Context { working_dir, .. } = reply else {
                 anyhow::bail!(pt(PMsg::CliWorkingDirectoryUnavailable));
             };

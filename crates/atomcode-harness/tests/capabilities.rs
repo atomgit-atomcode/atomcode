@@ -687,8 +687,8 @@ async fn skills_with_names_on_it_runs_them_together_rather_than_listing() {
         .await
         .unwrap();
     assert!(
-        first_use.contains("7"),
-        "repeat notice must name the logged turn: {first_use}"
+        first_use.contains("plan") && !first_use.contains('7'),
+        "using a skill again needs no notice; the listing has the count: {first_use}"
     );
     let again = agent.inbox().claim();
     assert_eq!(
@@ -707,8 +707,8 @@ async fn skills_with_names_on_it_runs_them_together_rather_than_listing() {
         .await
         .unwrap();
     assert!(
-        direct.contains("7"),
-        "direct skill commands share repeat notices: {direct}"
+        direct.contains("plan") && !direct.contains('7'),
+        "nor does a skill's own command: {direct}"
     );
     agent.inbox().claim();
 
@@ -1355,7 +1355,7 @@ async fn memory_review_distinguishes_disk_changes_from_logged_and_resumed_contex
         .review
         .as_ref()
         .unwrap()
-        .contains("No memory injection has been logged yet"));
+        .contains("No memory has been given to the model yet"));
     run_turn(&app, "hello").await.unwrap();
     let events = agent.session().events();
     let count = agent.session().len();
@@ -1477,7 +1477,7 @@ async fn configured_knowledge_index_and_disabled_injection_are_reported() {
     let sections: Vec<atomcode_capabilities::memory::store::MemorySection> =
         serde_json::from_str(&output).unwrap();
     let review = sections[0].review.as_ref().unwrap();
-    assert!(review.contains("injection is disabled"));
+    assert!(review.contains("Memory is turned off"));
     assert!(review.contains("CUSTOM.md"));
     assert!(review.contains("Routing index included"));
 }

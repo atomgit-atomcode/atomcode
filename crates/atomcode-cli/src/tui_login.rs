@@ -357,7 +357,7 @@ impl World {
                     .await
                 {
                     Err(error) => screen.say(&tr(SMsg::ConfigWrittenReloadFailedCli {
-                        error: &format!("{error:?}"),
+                        error: &crate::tui_tools::said(error),
                     })),
                     Ok(atomcode_host_api::HostReply::DoneWithNote { note }) => screen.say(&note),
                     Ok(_) => {

@@ -194,28 +194,13 @@ fn why_not(why: atomcode_host_api::CodeUnavailable) -> CodeOff {
         // 而不是「回得去」。少给一次回退是误差,多给一次是把人的工作区搅了。
         other => {
             tracing::warn!(reason = ?other, "code rewind is unavailable");
-            CodeOff::Failed(format!("{other:?}"))
+            CodeOff::Failed(tr(SMsg::HostUnavailable).into_owned())
         }
     }
 }
 
-/// 宿主拒绝的话,说给人听。屏幕那边有一份同样的映射,这里不借它:那是 tui 的
-/// `pub(crate)`,而一个为了共用它而开放的函数,就是为一句话开一条公开面。ACP 的
-/// `/undo` 在同一个 crate 里,用的就是这一份。
-pub(crate) fn said(error: atomcode_host_api::HostError) -> String {
-    use atomcode_host_api::HostError;
-    match error {
-        HostError::Busy { reason } => tr(SMsg::HostBusy { reason: &reason }).into_owned(),
-        HostError::Unavailable => tr(SMsg::HostUnavailable).into_owned(),
-        HostError::NotFound => tr(SMsg::HostNotFoundShort).into_owned(),
-        HostError::Stale { .. } => tr(SMsg::HostStale).into_owned(),
-        HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
-            tr(SMsg::HostNoTurnToGoBackTo).into_owned()
-        }
-        HostError::Failed { message } => message,
-        other => format!("{other:?}"),
-    }
-}
+/// ACP 的 `/undo` 从这里取。
+pub(crate) use crate::tui_tools::said;
 
 /// 这一行的那一层,给装配用。
 pub fn row_layer() -> String {

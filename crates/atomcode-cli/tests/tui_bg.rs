@@ -1444,7 +1444,7 @@ async fn stop_taking_writes(rig: &Rig, session: &str) -> std::path::PathBuf {
     .unwrap();
     read_only(&log, true);
     rig.term.type_line("lost words");
-    rig.until_screen("运行环境已停止").await;
+    rig.until_screen("可能没有保存成功").await;
     log
 }
 

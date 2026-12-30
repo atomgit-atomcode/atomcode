@@ -2963,52 +2963,14 @@ pub(crate) fn update_project_state(project: &mut ProjectState, new_path: &std::p
 /// The /cd refusal shown to a remote client. `action` names what the client
 /// actually asked for — with a session_id it is a session switch, without one
 /// a plain directory change — so a directory change is never reported as a
-/// failed session switch. A deferred request (ActiveTurn) is not a failure; a
-/// RuntimeRejected reason is already a person-readable sentence. The variants
-/// the navigation paths can raise are named individually; the Debug shape
-/// stays only for variants that cannot reach this handler (issue #1740).
+/// failed session switch. A request during a turn is not a failure, and not
+/// "deferred" either: nothing queues it, the client asks again afterwards.
 fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) -> String {
-    use crate::live_hub::HubError;
-    let (verdict, reason) = match error {
-        // t(Msg::WebNavigationNotApplied), not "deferred": nothing queues the switch — the
-        // client must issue it again once the turn is done.
-        HubError::ActiveTurn => (
-            t(Msg::WebNavigationNotApplied),
-            t(Msg::WebCurrentSessionStillWorkingTurnCompaction),
-        ),
-        HubError::RuntimeRejected(reason) => {
-            (t(Msg::WebNavigationRejected), reason.as_str().into())
-        }
-        HubError::Unbound => (
-            t(Msg::WebNavigationRejected),
-            t(Msg::WebCodingRuntimeAttachedProjectYetStart),
-        ),
-        HubError::RuntimeUnavailable => (
-            t(Msg::WebNavigationRejected),
-            t(Msg::WebCodingRuntimeUnavailableRestartDaemonOpen),
-        ),
-        HubError::StaleBinding => (
-            t(Msg::WebNavigationRejected),
-            t(Msg::WebRuntimeBindingStaleSessionReplacedRefresh),
-        ),
-        HubError::RuntimeGenerationChanged { .. } => (
-            t(Msg::WebNavigationRejected),
-            t(Msg::WebRuntimeStateChangedWhileRequestFlight),
-        ),
-        HubError::SnapshotUnavailable(reason) => {
-            (t(Msg::WebNavigationRejected), reason.as_str().into())
-        }
-        // Keep the shape out of the client message, as on the
-        // embedded-navigation side (issue #1740); the diagnostic goes to the
-        // log. Only variants that cannot reach the /cd paths land here.
-        other => {
-            tracing::warn!(?other, "live navigation: unmapped hub error");
-            return t(Msg::WebRejectedRuntimePerformRequestTryAgain {
-                action: &action.to_string(),
-            })
-            .into_owned();
-        }
+    let verdict = match error {
+        crate::live_hub::HubError::ActiveTurn => t(Msg::WebNavigationNotApplied),
+        _ => t(Msg::WebNavigationRejected),
     };
+    let reason = error.to_string();
     t(Msg::WebNavigationRefused {
         action,
         verdict: &verdict,
@@ -4545,7 +4507,7 @@ async fn create_session(
     if req.sync && crate::native_live::embedded_binding().is_none() {
         if let Err(error) = crate::live_api::live_switch_session(id).await {
             let message = t(Msg::WebSessionCreatedLiveSwitchFailed {
-                error: &format!("{:?}", error),
+                error: &error.to_string(),
             })
             .into_owned();
             return (StatusCode::CONFLICT, Json(message)).into_response();
@@ -5626,6 +5588,15 @@ pub(crate) fn session_turn_id(
     }
 }
 
+/// What a person is told of an engine error: a failed request (the one kind that
+/// says whether it can be retried) is explained, with the original error under it.
+pub(crate) fn shown_error(message: String, retryable: Option<bool>) -> String {
+    match retryable {
+        Some(_) => atomcode_i18n::provider_error::advice_with_original(&message),
+        None => message,
+    }
+}
+
 pub(crate) fn stop_reason_wire(reason: atomcode_kernel::event::StopReason) -> &'static str {
     use atomcode_kernel::event::StopReason;
 
@@ -5757,7 +5728,7 @@ mod chat_event_type_tests {
         // With nothing said, the generic line.
         assert!(ChatRuntimeProjector::default()
             .unterminated_reason()
-            .contains("closed before turn terminal"));
+            .contains("stopped before the turn finished"));
     }
 
     #[test]
@@ -6065,7 +6036,7 @@ mod chat_event_type_tests {
                 stop_reason: Some(reason),
                 message: Some(message),
                 ..
-            }] if reason == "provider_error" && message == "provider failed"
+            }] if reason == "provider_error" && message.contains("provider failed")
         ));
     }
 }
@@ -6789,7 +6760,10 @@ impl ChatRuntimeProjector {
                     total,
                 }]
             }
-            Agent::Error { message, .. } => {
+            Agent::Error {
+                message, retryable, ..
+            } => {
+                let message = shown_error(message, retryable);
                 self.last_error = Some(message.clone());
                 // Agent errors are diagnostics until the runtime emits TurnFinished.
                 // Emitting a terminal HTTP error here would create Error + Done for one turn.
@@ -6810,19 +6784,8 @@ impl ChatRuntimeProjector {
                 })
                 .into_owned(),
             }],
-            Agent::OutputTruncationRecovery {
-                attempt,
-                max_attempts,
-                reason,
-            } => vec![ChatEvent::Warning {
-                message: reason.unwrap_or_else(|| {
-                    t(Msg::WebOutputLimitReachedAutomaticallyContinuing {
-                        attempt: &attempt.to_string(),
-                        max_attempts: &max_attempts.to_string(),
-                    })
-                    .into_owned()
-                }),
-            }],
+            // The reply goes on by itself: nothing to tell.
+            Agent::OutputTruncationRecovery { .. } | Agent::StreamRecovery { .. } => Vec::new(),
             Agent::PolicyIntervention { intervention } => {
                 vec![ChatEvent::PolicyIntervention {
                     intervention_id: intervention.id,
@@ -11370,21 +11333,46 @@ mod tests {
     }
 
     #[test]
-    fn chat_projector_keeps_output_truncation_recovery_visible() {
+    fn a_reply_that_goes_on_by_itself_is_no_warning() {
+        use atomcode_kernel::event::AgentEvent;
         let mut projector = ChatRuntimeProjector::default();
-        let events = projector.project_agent(
-            atomcode_kernel::event::AgentEvent::OutputTruncationRecovery {
+        for event in [
+            AgentEvent::OutputTruncationRecovery {
                 attempt: 1,
                 max_attempts: 2,
                 reason: None,
             },
-        );
+            AgentEvent::StreamRecovery {
+                attempt: 1,
+                max_attempts: 2,
+                recovered: false,
+            },
+        ] {
+            let events = projector.project_agent(event);
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
 
-        assert!(matches!(
-            events.as_slice(),
-            [ChatEvent::Warning { message }]
-                if message == "output limit reached; automatically continuing (1/2)"
-        ));
+    #[test]
+    fn a_failed_request_is_explained_and_its_original_error_kept() {
+        let mut projector = ChatRuntimeProjector::default();
+        let raw = "HTTP 401: invalid API key";
+        let events = projector.project_agent(atomcode_kernel::event::AgentEvent::Error {
+            message: raw.into(),
+            http_status: Some(401),
+            code: None,
+            retryable: Some(false),
+            retry_after_secs: None,
+            ends_turn: true,
+        });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ChatEvent::Warning { message }]
+                    if message.contains("/provider") && message.ends_with(raw)
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -15200,11 +15188,11 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert!(
-            !normal.iter().any(|w| w.starts_with("[instructions]")),
+            !normal.iter().any(|w| w.contains("AGENTS.md")),
             "{normal:?}"
         );
 
-        std::fs::write(dir.join("AGENTS.md"), "").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), b"\xff").unwrap();
         // An unpolled response can be dropped before its queued warning reaches SSE.
         drop(run_turn(&home, &dir, id, "chat-advisory-abandoned", "abandoned").await);
 
@@ -15215,12 +15203,9 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert_eq!(
-            first
-                .iter()
-                .filter(|w| w.contains("AGENTS.md") && w.contains("empty"))
-                .count(),
+            first.iter().filter(|w| w.contains("AGENTS.md")).count(),
             1,
-            "first response must show the empty file once: {first:?}"
+            "first response must show the unreadable file once: {first:?}"
         );
 
         // 第 2 条输入：同一会话，同样的提示不再重复。
@@ -15230,12 +15215,13 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert!(
-            !second.iter().any(|w| w.starts_with("[instructions]")),
+            !second.iter().any(|w| w.contains("AGENTS.md")),
             "second turn must not repeat the advisory: {second:?}"
         );
 
-        // An unreadable file must still produce a new diagnostic.
-        std::fs::write(dir.join("AGENTS.md"), [0xff]).unwrap();
+        // Another unreadable file must still produce a new diagnostic.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [0xff]).unwrap();
         let third = warnings(
             run_turn(&home, &dir, id, "chat-advisory-turn-3", "three").await,
             &advisories,
@@ -15244,7 +15230,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(
             third
                 .iter()
-                .any(|w| w.contains("AGENTS.md") && w.contains("UTF-8")),
+                .any(|w| w.contains("CLAUDE.md") && w.contains("UTF-8")),
             "a changed instruction state must surface its new advisory: {third:?}"
         );
     }

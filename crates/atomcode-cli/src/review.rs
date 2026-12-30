@@ -461,7 +461,7 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     //   the shared --max-duration budget (observed: both Cancelled on 5min recipe runs)
     // - after priority / scaffold filter, nothing high-signal left
     if args.no_coverage {
-        eprintln!("{}", t(Msg::CliCoverageSkipped));
+        // Asked for.
     } else if !annotated_diff.is_empty() && incomplete_reasons.is_empty() {
         let uncovered = uncovered_files(&changed_files, &findings);
         let sub = sub_diff_for_files(&annotated_diff, &uncovered);
@@ -506,13 +506,6 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                 "{}",
                 t(Msg::CliCoverageRecoveredFindingSReReview {
                     added: &added.to_string()
-                })
-            );
-        } else if !changed_files.is_empty() {
-            eprintln!(
-                "{}",
-                t(Msg::CliCoverageSkippedHighSignalUncoveredFiles {
-                    findings: &findings.len().to_string()
                 })
             );
         }
@@ -658,8 +651,15 @@ impl ReviewRun {
                 u.completion += meta.tokens.completion;
                 u.cached += meta.tokens.cached;
             }
-            AgentEvent::Error { message, .. } => {
-                eprintln!("    [error] {message}");
+            AgentEvent::Error {
+                message, retryable, ..
+            } => {
+                // `retryable` marks a model service's own error.
+                let shown = match retryable {
+                    Some(_) => atomcode_i18n::provider_error::advice_with_original(&message),
+                    None => message.clone(),
+                };
+                eprintln!("    [error] {shown}");
                 self.error = Some(message);
             }
             AgentEvent::Warning(w) => eprintln!("    [warn] {w}"),
@@ -677,23 +677,8 @@ impl ReviewRun {
                     max_attempts: &max_attempts.to_string()
                 })
             ),
-            AgentEvent::StreamRecovery {
-                attempt,
-                max_attempts,
-                recovered,
-            } => {
-                if recovered {
-                    eprintln!("{}", t(Msg::CliOkRecoveredInterruptedStream));
-                } else {
-                    eprintln!(
-                        "{}",
-                        t(Msg::CliRetrySafelyContinuingSavedProgress {
-                            attempt: &attempt.to_string(),
-                            max_attempts: &max_attempts.to_string()
-                        })
-                    );
-                }
-            }
+            // The reply goes on by itself.
+            AgentEvent::StreamRecovery { .. } => {}
             AgentEvent::TurnComplete { reason, .. } => {
                 self.stop = reason;
                 return false;

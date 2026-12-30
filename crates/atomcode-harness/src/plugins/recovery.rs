@@ -447,6 +447,19 @@ impl OverflowLadder {
                 let before = self.projected(&req.messages);
                 crate::session::apply_compaction(&self.ctx, &session, decision);
                 super::loop_policy::reproject(req, &session);
+                // Part of the conversation is now excerpts rather than a
+                // summary: said to the person. Everything else the ladder does
+                // is on record only.
+                if result.diagnostic
+                    == Some(atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete)
+                    && action == t(Msg::OverflowPartialExcerpts)
+                {
+                    notice(
+                        &self.ctx,
+                        NoticeKind::CompactionDegraded,
+                        t(Msg::OverflowKeptExcerpts).into_owned(),
+                    );
+                }
                 notice(
                     &self.ctx,
                     NoticeKind::OverflowCompacted,

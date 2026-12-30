@@ -879,14 +879,22 @@ pub struct CodingParts {
 
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
-/// looks exactly like one that passed.
+/// looks exactly like one that passed. Once per project, until it changes.
 fn project_code_warning(
+    cfg: &CodingAgentConfig,
     hooks: usize,
     skills_with_shell: usize,
     allow_rules: usize,
 ) -> Option<String> {
     use atomcode_config::i18n::{t, Msg};
-    (hooks > 0 || skills_with_shell > 0 || allow_rules > 0).then(|| {
+    let withheld = hooks > 0 || skills_with_shell > 0 || allow_rules > 0;
+    let state = format!("{hooks}/{skills_with_shell}/{allow_rules}");
+    crate::told_once::is_news(
+        cfg.dirs.user(),
+        &format!("project-permissions:{}", cfg.working_dir.display()),
+        withheld.then_some(state.as_str()),
+    )
+    .then(|| {
         t(Msg::ProjectCodeWarning {
             hooks,
             skills: skills_with_shell,
@@ -1224,6 +1232,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // Without tool grants, a skill's tool calls follow the usual approval flow.
     // Reserve startup warnings for hooks and snippets that actually stop running.
     startup_warnings.extend(project_code_warning(
+        cfg,
         cc_hooks.withheld_project_hooks(),
         skills
             .withheld()
@@ -1398,15 +1407,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             // kernel's empty-start seam — that would silently fresh-start under the
             // SAME session id and corrupt on-disk state.
             check_snapshot_version(&loaded.snapshot)?;
-            if let Some(mut summary) = recovery_summary {
-                if let Some(tasks) =
-                    crate::todo::recovery_task_summary(&loaded.snapshot.messages, &manager, id)
-                {
-                    summary.push('\n');
-                    summary.push_str(&tasks);
-                }
-                startup_warnings.push(summary);
-            }
+            startup_warnings.extend(recovery_summary);
             Some(SessionBinding {
                 id: id.clone(),
                 manager,
@@ -2762,7 +2763,7 @@ mod tests {
         assert!(
             said_off
                 .iter()
-                .any(|w| w.contains("codex-bypass") && w.contains("read-only")),
+                .any(|w| w.contains("codex-bypass") && w.contains("can only read")),
             "the downgrade is said: {said_off:?}"
         );
         assert!(!ctx_off[2].allow_dangerous);
@@ -4116,7 +4117,7 @@ mod tests {
         write_skill("grants", "allowed-tools: Read\n", "Read the file.");
         let mut parts = prepare_skills().await.unwrap();
         let warnings = parts.take_startup_warnings().join("\n");
-        assert!(!warnings.contains("[trust]"), "{warnings}");
+        assert!(!warnings.contains("atomcode trust"), "{warnings}");
         let withheld = parts.skill_registry().unwrap().registry.withheld();
         assert_eq!(withheld.len(), 1);
         assert_eq!(withheld[0].name, "grants");
@@ -4130,6 +4131,9 @@ mod tests {
             rules: 0,
         });
         assert!(warnings.contains(&*expected), "{warnings}");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(!warnings.contains(&*expected), "said once: {warnings}");
     }
 
     /// A canned provider that reports usage then ends — enough for a telemetry

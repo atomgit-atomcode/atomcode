@@ -6,6 +6,7 @@
 //!
 //! [`SessionContextHook`]: crate::session::SessionContextHook
 
+use atomcode_i18n::product::{t, Msg};
 use std::path::{Path, PathBuf};
 
 /// Per-tier size cap (v1 parity): a runaway instructions file can't blow the prompt.
@@ -48,32 +49,22 @@ pub struct LoadedInstructions {
     text: String,
 }
 
-const EMPTY_NOTICE: &str = ": selected instruction file is empty; no instructions loaded";
-
-/// Startup diagnostics travel as plain text. Keep recognition next to the
-/// formatter so drivers need not duplicate its wording.
-pub fn is_empty_instruction_notice(message: &str) -> bool {
-    message.starts_with("[instructions] ") && message.ends_with(EMPTY_NOTICE)
-}
-
 impl LoadedInstructions {
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    /// What a person has to put right. An empty file, or one another file takes
+    /// precedence over, is a normal state and is shown in /status.
     pub fn warnings(&self) -> Vec<String> {
         self.sources
             .iter()
-            .filter_map(|source| {
-                let reason = match source.state {
-                    InstructionState::Empty => EMPTY_NOTICE,
-                    InstructionState::Unreadable => {
-                        ": selected instruction file cannot be read as UTF-8; no instructions loaded"
-                    }
-                    // Priority is a normal selection, still visible in /status.
-                    InstructionState::Loaded | InstructionState::Missing | InstructionState::Shadowed => return None,
-                };
-                Some(format!("[instructions] {}{reason}", source.path.display()))
+            .filter(|source| source.state == InstructionState::Unreadable)
+            .map(|source| {
+                t(Msg::InstructionsUnreadable {
+                    path: &source.path.display().to_string(),
+                })
+                .into_owned()
             })
             .collect()
     }
@@ -270,13 +261,13 @@ mod tests {
                 InstructionState::Shadowed
             );
             let warnings = loaded.warnings();
+            if state == InstructionState::Empty {
+                assert!(warnings.is_empty(), "{warnings:?}");
+                continue;
+            }
             assert_eq!(warnings.len(), 1);
             let warning = &warnings[0];
             assert!(warning.contains(".atomcode.md") && !warning.contains("AGENTS.md"));
-            assert_eq!(
-                is_empty_instruction_notice(warning),
-                state == InstructionState::Empty
-            );
             assert!(!warning.contains("must not be injected"));
         }
     }

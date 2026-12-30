@@ -1179,10 +1179,6 @@ async fn a_new_session_started_from_the_screen_opens_with_the_welcome_too() {
     s.quiet().await;
 
     let fresh = s.screen();
-    assert!(
-        fresh.contains("已切换到会话"),
-        "the switch happened:\n{fresh}"
-    );
     // The same two things the first session showed: the tips heading, and the
     // cat's art. The cat is not decoration here — it is the reason this
     // criterion looks at the glyph rather than only at the heading, since the
@@ -2162,7 +2158,7 @@ async fn a_turn_the_model_never_answers_says_so_and_stops_spinning() {
     s.quiet().await;
 
     let screen = s.screen();
-    assert!(screen.contains("模型服务错误"), "the outcome:\n{screen}");
+    assert!(screen.contains("模型请求失败"), "the outcome:\n{screen}");
     assert!(
         screen.contains("无法连接模型服务"),
         "the cause, wrapped rather than dropped:\n{screen}"
@@ -2851,8 +2847,8 @@ async fn skill_commands_and_dollar_alias_deliver_the_attached_images() {
         assert!(!s.screen().contains("命令带不了图片"), "{}", s.screen());
     }
     assert!(
-        s.screen().contains("本次将再次注入"),
-        "repeat notices are projected from facts: {}",
+        !s.screen().contains("再次注入"),
+        "using a skill again needs no notice: {}",
         s.screen()
     );
     s.term.type_line("ordinary next message");
@@ -6965,7 +6961,7 @@ async fn a_working_agent_keeps_follow_up_messages_visible_in_the_queue() {
         "{}",
         s.screen()
     );
-    assert!(!s.screen().contains("coding runtime is busy"));
+    assert!(!s.screen().contains("会话正忙"));
     assert!(part_text(&s, "live").contains("正在等待模型"));
     task.abort();
 }
@@ -8902,10 +8898,6 @@ async fn the_screen_moves_between_sessions_without_repeating_or_freezing() {
         !fresh.contains("first question"),
         "the session left behind is not drawn over the new one:\n{fresh}"
     );
-    assert!(
-        fresh.contains("已切换到会话"),
-        "the switch is said:\n{fresh}"
-    );
 
     s.term.type_line("second question");
     s.quiet().await;
@@ -9205,9 +9197,9 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
             snapshot: None,
         })
         .unwrap();
-    until(&s, "AI 摘要失败").await;
+    until(&s, "没有得到可用的总结").await;
     let screen = s.screen();
-    assert!(screen.contains("历史保持不变"), "{screen}");
+    assert!(screen.contains("内容没有丢失"), "{screen}");
     assert!(!screen.contains("暂时没有值得压缩的"), "{screen}");
     task.abort();
 }
@@ -11715,11 +11707,10 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
     s.term.set_mouse(false);
     let task = s.open().await;
-    // The start says how to turn it on, whole on an 80-column screen: under the
-    // welcome, and on the one-line tip row.
+    // The start says how to turn it on, whole on an 80-column screen, and once.
     let how = "运行 tmux set -g mouse on 即可用滚轮";
     until(&s, how).await;
-    assert_eq!(s.screen().matches(how).count(), 2, "{}", s.screen());
+    assert_eq!(s.screen().matches(how).count(), 1, "{}", s.screen());
     s.term.type_line("REMEMBERED-PROMPT");
     until(&s, "LINE-60").await;
     s.quiet().await;

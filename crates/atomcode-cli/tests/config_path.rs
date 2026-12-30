@@ -159,7 +159,7 @@ fn headless_required_approval_rejects_a_project_hook_without_a_user_hook() {
         .timeout(std::time::Duration::from_secs(10))
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("coding runtime prepare failed"))
+        .stderr(predicates::str::contains("the session could not start"))
         .stderr(predicates::str::contains(
             "--require-approval-hook requires",
         ));

@@ -786,21 +786,10 @@ impl crate::commands::CatalogCommand for RunSkill {
                     },
                 },
             ),
-            output: {
-                let started = t(Msg::CmdSkillStarted {
-                    names: &format!("`{name}`"),
-                })
-                .into_owned();
-                if self.command {
-                    started
-                } else {
-                    with_skill_notice(
-                        started,
-                        &agent.session().events(),
-                        std::slice::from_ref(&self.skill.name),
-                    )
-                }
-            },
+            output: t(Msg::CmdSkillStarted {
+                names: &format!("`{name}`"),
+            })
+            .into_owned(),
         }))
     }
 
@@ -859,33 +848,12 @@ fn skill_history(events: &[LoggedEvent]) -> BTreeMap<String, BTreeSet<u64>> {
     history
 }
 
-fn skill_repeat_notice(events: &[LoggedEvent], names: &[String]) -> String {
-    let history = skill_history(events);
-    names
-        .iter()
-        .filter_map(|name| {
-            let turn = *history.get(name)?.last()?;
-            Some(t(Msg::CmdSkillReload { name, turn }).into_owned())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn quoted_skill_names(names: &[String]) -> String {
     names
         .iter()
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn with_skill_notice(output: String, events: &[LoggedEvent], names: &[String]) -> String {
-    let notice = skill_repeat_notice(events, names);
-    if notice.is_empty() {
-        output
-    } else {
-        format!("{output}\n{notice}")
-    }
 }
 
 /// The leading run of skill names in `args`, and the rest as one task.
@@ -1176,18 +1144,14 @@ impl ListSkills {
                 },
             ),
             output: {
-                let output = with_skill_notice(
-                    t(Msg::CmdSkillStarted {
-                        names: &names
-                            .iter()
-                            .map(|name| bare_name(name))
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    })
-                    .into_owned(),
-                    &agent.session().events(),
-                    &names,
-                );
+                let output = t(Msg::CmdSkillStarted {
+                    names: &names
+                        .iter()
+                        .map(|name| bare_name(name))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                })
+                .into_owned();
                 match spelling_notice {
                     Some(notice) => format!("{output}\n{notice}"),
                     None => output,

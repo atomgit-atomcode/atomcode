@@ -96,9 +96,6 @@ struct Open {
     /// in the authoritative log. Hold them long enough to draw them under that
     /// invocation, where a tool result would appear.
     skills: Vec<(String, String)>,
-    /// A compact view index, rebuilt on replay. It never grants permissions.
-    skill_uses: Vec<(atomcode_harness::session::SeqNo, u64, String)>,
-    skill_notices: Vec<String>,
     /// Where the injections just folded began, while nothing else came since.
     ahead: Option<atomcode_harness::session::SeqNo>,
 }
@@ -141,6 +138,23 @@ impl Open {
         Some(About::Job(title.clone()))
     }
 
+    /// Add one line to this request's diagnostics. The group draws nothing by
+    /// itself; `/errors` opens it.
+    fn note_retry(&mut self, out: &mut StreamWriter<'_>, at: Coord, line: &str) {
+        if !self.retry_details.is_empty() {
+            self.retry_details.push('\n');
+        }
+        self.retry_details.push_str(line);
+        let block = Arc::new(crate::provider_notice::RetryBlock {
+            detail: self.retry_details.clone(),
+        });
+        if let Some(id) = self.retry_block {
+            out.amend(id, block);
+        } else {
+            self.retry_block = Some(out.open(at, block));
+        }
+    }
+
     fn note_reply(&mut self, text: &str) {
         if !text.trim().is_empty() {
             self.sources.note_reply(text);
@@ -148,44 +162,18 @@ impl Open {
         }
     }
 
-    fn note_skill(
-        &mut self,
-        seq: atomcode_harness::session::SeqNo,
-        turn: u64,
-        name: &str,
-        text: &str,
-    ) {
-        let mut names = Vec::new();
+    fn note_skill(&mut self, name: &str, text: &str) {
+        // A bounded history seed carries names without bodies.
+        if text.is_empty() {
+            return;
+        }
+        let mut names: Vec<&str> = Vec::new();
         for skill in name.split(" · ") {
-            let previous = self
-                .skill_uses
-                .iter()
-                .rev()
-                .find_map(|(_, used, name)| (name == skill && *used != turn).then_some(*used));
-            if !skill.starts_with("[command] ") {
-                self.skill_uses.push((seq, turn, skill.into()));
-            }
-            // A bounded history seed carries names without bodies.
-            if text.is_empty() {
-                continue;
-            }
             if !names.contains(&skill) {
                 names.push(skill);
             }
-            if let Some(turn) = previous {
-                let notice = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
-                    name: skill,
-                    turn,
-                })
-                .into_owned();
-                if !self.skill_notices.contains(&notice) {
-                    self.skill_notices.push(notice);
-                }
-            }
         }
-        if !text.is_empty() {
-            self.skills.push((names.join(" · "), text.into()));
-        }
+        self.skills.push((names.join(" · "), text.into()));
     }
 }
 
@@ -426,11 +414,8 @@ impl Producer for Transcript {
             .lock()
             .expect("transcript poisoned")
             .absorb(fact);
-        if let SessionEvent::Interrupted { turn, undone: true } = fact {
-            open.skill_uses
-                .retain(|(_, used_turn, _)| used_turn != turn);
+        if let SessionEvent::Interrupted { undone: true, .. } = fact {
             open.skills.clear();
-            open.skill_notices.clear();
         }
         match fact {
             // Where the turns start, so an undo can say which one it went back
@@ -451,9 +436,7 @@ impl Producer for Transcript {
             }
             SessionEvent::Rewound { to, scope, .. } => {
                 if scope.takes_back_conversation() {
-                    open.skill_uses.retain(|(seq, _, _)| seq < to);
                     open.skills.clear();
-                    open.skill_notices.clear();
                     open.sources = Sources::default();
                 }
                 let to_turn = self
@@ -534,17 +517,14 @@ impl Producer for Transcript {
                             names.push(name);
                         }
                     }
-                    // What was loaded, then what of it an earlier turn had.
                     let started = t(Msg::TranscriptSkillsStarted {
                         names: &names.join(" · "),
                     })
                     .into_owned();
-                    let mut said = vec![started];
-                    said.append(&mut open.skill_notices);
                     out.emit(
                         at,
                         Arc::new(CommandSaid {
-                            text: said.join("\n"),
+                            text: started,
                             refused: false,
                         }),
                     );
@@ -752,81 +732,64 @@ impl Producer for Transcript {
                 retry,
                 ..
             } => {
-                if let (atomcode_harness::session::NoticeKind::ProviderRetry, Some(retry)) =
-                    (notice, retry)
-                {
-                    if !open.retry_details.is_empty() {
-                        open.retry_details.push('\n');
-                    }
-                    open.retry_details
-                        .push_str(&t(Msg::TranscriptProviderRetry {
-                            reason: detail,
-                            seconds: retry.backoff_secs,
-                            attempt: retry.attempt,
-                            max: retry.max_attempts,
-                        }));
-                    let block = Arc::new(crate::provider_notice::RetryBlock {
-                        detail: open.retry_details.clone(),
+                use atomcode_harness::session::NoticeKind;
+                if let (NoticeKind::ProviderRetry, Some(retry)) = (notice, retry) {
+                    let said = t(Msg::TranscriptProviderRetry {
+                        reason: detail,
+                        seconds: retry.backoff_secs,
+                        attempt: retry.attempt,
+                        max: retry.max_attempts,
                     });
-                    if let Some(id) = open.retry_block {
-                        out.amend(id, block);
-                    } else {
-                        open.retry_block = Some(out.open(at, block));
-                    }
+                    open.note_retry(out, at, &said);
+                    return;
+                }
+                // Something the harness settled by itself. The live row says that
+                // a request is being retried while it is; once it went on there is
+                // nothing left for a person to know or do. The sentence stays with
+                // the request's folded details, for `/errors`.
+                if matches!(notice, NoticeKind::ProviderRetry)
+                    && crate::provider_notice::continues_by_itself(detail)
+                {
+                    open.note_retry(out, at, detail);
+                    return;
+                }
+                // An interrupted run is told when its session is opened, and the
+                // line that closes its turn marks the place.
+                if notice.settled_by_itself() || matches!(notice, NoticeKind::SessionInterrupted) {
                     return;
                 }
                 // The runtime writes its rate-limit wait as an English sentence
                 // (`host_rows::RateLimitCoding`); said here in the person's
                 // language, as the classic screen says it. A provider retry
-                // carries its numbers apart from the provider's error, so it is
-                // said the same way. Older retries without structured counters
-                // keep their raw text in details without inventing retry numbers.
-                let raw_detail = detail.clone();
-                // Already a finished sentence about what happens next, not an
-                // error to sum up.
-                if matches!(notice, atomcode_harness::session::NoticeKind::ProviderRetry)
-                    && retry.is_none()
-                    && crate::provider_notice::continues_by_itself(detail)
-                {
-                    out.emit(at, Arc::new(NoticeBlock { detail: raw_detail }));
-                    return;
-                }
-                let detail = match (notice, retry) {
-                    (atomcode_harness::session::NoticeKind::RateLimited, _) => {
-                        rate_limit_wait(detail).unwrap_or_else(|| detail.clone())
-                    }
-                    (atomcode_harness::session::NoticeKind::ProviderRetry, Some(retry)) => {
-                        t(Msg::TranscriptProviderRetry {
-                            reason: &crate::provider_notice::reason(detail),
-                            seconds: retry.backoff_secs,
-                            attempt: retry.attempt,
-                            max: retry.max_attempts,
-                        })
-                        .into_owned()
-                    }
-                    (atomcode_harness::session::NoticeKind::ProviderRetry, None) => {
-                        crate::provider_notice::reason(detail)
-                    }
-                    _ => detail.clone(),
-                };
-                let detail =
-                    if matches!(notice, atomcode_harness::session::NoticeKind::ProviderRetry) {
-                        format!("{detail} · {}", t(Msg::ProviderRetryDetailsHint))
-                    } else {
-                        detail
-                    };
-                let summary = Arc::new(NoticeBlock { detail });
-                if matches!(notice, atomcode_harness::session::NoticeKind::ProviderRetry) {
-                    out.emit(
+                // without counters is from an older log: its raw text stays in
+                // the details, and no retry numbers are invented for it.
+                match notice {
+                    NoticeKind::ProviderRetry => out.emit(
                         at,
                         Arc::new(crate::provider_notice::DiagnosticBlock {
-                            summary,
-                            detail: raw_detail,
+                            summary: Arc::new(NoticeBlock {
+                                detail: format!(
+                                    "{} · {}",
+                                    crate::provider_notice::reason(detail),
+                                    t(Msg::ProviderRetryDetailsHint)
+                                ),
+                            }),
+                            detail: detail.clone(),
                         }),
-                    );
-                } else {
-                    out.emit(at, summary);
-                }
+                    ),
+                    NoticeKind::RateLimited => out.emit(
+                        at,
+                        Arc::new(NoticeBlock {
+                            detail: rate_limit_wait(detail).unwrap_or_else(|| detail.clone()),
+                        }),
+                    ),
+                    _ => out.emit(
+                        at,
+                        Arc::new(NoticeBlock {
+                            detail: detail.clone(),
+                        }),
+                    ),
+                };
             }
 
             // ---- things the harness did that change what the model sees -----
@@ -851,15 +814,7 @@ impl Producer for Transcript {
             }
             // Tool-output cleanup is bookkeeping, not a summary of the conversation.
             // Keep the fact in the log without adding a transcript notice.
-            SessionEvent::MessagesRewritten { .. } => {}
-            SessionEvent::ToolResultsStubbed { through, .. } => {
-                out.emit(
-                    at,
-                    Arc::new(NoticeBlock {
-                        detail: t(Msg::TranscriptDropped { through: *through }).into_owned(),
-                    }),
-                );
-            }
+            SessionEvent::MessagesRewritten { .. } | SessionEvent::ToolResultsStubbed { .. } => {}
             SessionEvent::RateLimitPaused { pause, .. } => {
                 out.emit(
                     at,
@@ -881,12 +836,12 @@ impl Producer for Transcript {
                 );
             }
 
-            SessionEvent::Injected { turn, text, origin } => {
+            SessionEvent::Injected { text, origin, .. } => {
                 // The log commits model context before the user message it
                 // accompanies. Keep that authority and only reorder its visual
                 // projection: `/name args`, then a folded, inspectable body.
                 if let InjectionOrigin::Skill { name } = origin {
-                    open.note_skill(logged.seq, *turn, name, text);
+                    open.note_skill(name, text);
                     return;
                 }
                 // A member's report is drawn the way a background result is: a
@@ -1647,8 +1602,8 @@ mod tests {
             "routine cleanup stays silent:\n{drawn}"
         );
         assert!(
-            drawn.contains("#9") && drawn.contains("没有再发给模型"),
-            "and where results stopped being sent:\n{drawn}"
+            !drawn.contains("没有再发给模型"),
+            "and so does leaving old results out of the request:\n{drawn}"
         );
     }
 
@@ -1917,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seeded_skill_only_names_the_reload_once_and_keeps_the_new_body() {
+    fn a_seeded_skill_is_named_once_and_keeps_the_new_body() {
         let _locale = crate::i18n::test_lock();
         let skill = |turn, text: &str| SessionEvent::Injected {
             turn,
@@ -1940,11 +1895,6 @@ mod tests {
         let started = t(Msg::TranscriptSkillsStarted { names: "review" });
         assert_eq!(shown.matches(started.as_ref()).count(), 1, "{shown}");
         assert_eq!(shown.matches("Skill: review").count(), 1, "{shown}");
-        let reload = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
-            name: "review",
-            turn: 1,
-        });
-        assert!(shown.contains(reload.as_ref()), "{shown}");
         assert!(shown.contains("new instructions"), "{shown}");
         let folded = stream.slots()[2]
             .block()
@@ -1957,10 +1907,10 @@ mod tests {
         );
     }
 
+    /// Using a skill again is an ordinary thing to do: it is loaded and named,
+    /// and nothing is said about the earlier time (`/skills` lists that).
     #[test]
-    fn repeated_skills_have_fact_derived_notices_and_rewind_removes_the_history() {
-        use atomcode_harness::session::RewindScope;
-        // Asserted in this binary's Chinese, without moving the locale.
+    fn a_skill_used_again_is_only_said_to_have_started() {
         let _locale = crate::i18n::test_lock();
         let skill = |turn, name: &str| SessionEvent::Injected {
             turn,
@@ -1972,65 +1922,31 @@ mod tests {
             text: "/skills review task".into(),
             images: Vec::new(),
         };
-        let last_load = |facts: &[SessionEvent]| {
-            let stream = fold(facts);
-            stream
-                .slots()
-                .iter()
-                .rev()
-                .take_while(|slot| slot.block().kind() != "user")
-                .flat_map(|slot| {
-                    slot.block()
-                        .content
-                        .lines(&crate::block::RenderCtx::bare(200))
-                })
-                .map(|line| line.plain())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let mut facts = vec![
+        let stream = fold(&[
             SessionEvent::TurnStart { turn: 1 },
             skill(1, "review"),
             user(1),
             SessionEvent::TurnStart { turn: 2 },
             skill(2, "review · plan · plan"),
             user(2),
-        ];
-        let notice = crate::i18n::product::t(crate::i18n::product::Msg::CmdSkillReload {
-            name: "review",
-            turn: 1,
-        });
-        let loaded = last_load(&facts);
-        assert!(loaded.contains(notice.as_ref()), "{loaded}");
-        assert!(loaded.contains("Skill: review · plan "), "{loaded}");
-        let started = t(Msg::TranscriptSkillsStarted {
-            names: "review · plan",
-        });
-        assert!(loaded.contains(started.as_ref()), "{loaded}");
-        facts.push(SessionEvent::Rewound {
-            turn: 2,
-            to: 1,
-            scope: RewindScope::Conversation,
-        });
-        facts.extend([
-            SessionEvent::TurnStart { turn: 3 },
-            skill(3, "review"),
-            user(3),
         ]);
-        let after_rewind = last_load(&facts);
-        assert!(after_rewind.contains("Skill: review"), "{after_rewind}");
-        assert!(!after_rewind.contains("再次注入"));
-        // A custom command with the same name never establishes skill history.
-        let after_command = last_load(&[
-            SessionEvent::TurnStart { turn: 1 },
-            skill(1, "[command] review"),
-            user(1),
-            SessionEvent::TurnStart { turn: 2 },
-            skill(2, "review"),
-            user(2),
-        ]);
-        assert!(after_command.contains("Skill: review"), "{after_command}");
-        assert!(!after_command.contains("再次注入"));
+        let started: Vec<String> = stream
+            .slots()
+            .iter()
+            .filter(|slot| slot.block().kind() == "command")
+            .map(|slot| {
+                let lines = slot
+                    .block()
+                    .content
+                    .lines(&crate::block::RenderCtx::bare(200));
+                lines.iter().map(|line| line.plain()).collect()
+            })
+            .collect();
+        assert_eq!(started.len(), 2, "{started:?}");
+        for (line, names) in started.iter().zip(["review", "review · plan"]) {
+            let said = t(Msg::TranscriptSkillsStarted { names });
+            assert!(line.trim_end().ends_with(said.as_ref()), "{line}");
+        }
     }
 
     #[test]

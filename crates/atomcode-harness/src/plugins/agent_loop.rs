@@ -11,6 +11,7 @@
 //! request is assembled, and the request is assembled *from* the log
 //! ([`SessionLog::derive_messages`]). There is no second list.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -183,7 +184,8 @@ impl PluginAgentLoop {
                 // Pictures are judged here, on exactly what is sent: a row may
                 // have rebuilt the request from the log since `image-budget` ran.
                 req.images.unviewable = !provider.supports_vision();
-                let messages = super::image_budget::copy_for_send(&mut req.messages, &mut req.images);
+                let messages =
+                    super::image_budget::copy_for_send(&mut req.messages, &mut req.images);
                 let tools = if text_only {
                     Vec::new()
                 } else {
@@ -205,7 +207,7 @@ impl PluginAgentLoop {
                         })
                         .map_err(RequestError::message)?;
                     if retained_bytes > super::spec::allowance(provider.context_window()) {
-                        return Err(RequestError::message("Task specifications exceed the current model's context allowance. Use /spec to unpin messages or choose a larger context model."));
+                        return Err(RequestError::message(t(Msg::SpecTooLargeForModel)));
                     }
                     let remember = options.tool_choice == ToolChoice::Auto
                         && messages.iter().all(|message| message.images.is_empty());
@@ -412,7 +414,6 @@ async fn stream_once(
     first_content: Option<std::time::Duration>,
     loop_retried: &std::sync::atomic::AtomicBool,
 ) -> Result<ModelResponse, RequestError> {
-    use atomcode_config::i18n::{t, Msg};
     use atomcode_kernel::reasoning_loop::REASONING_LOOP_CODE;
     loop {
         let started = tokio::time::Instant::now();
@@ -468,28 +469,23 @@ async fn stream_once(
                 ..RequestError::message(t(Msg::ReasoningLoopBudgetSpent))
             });
         }
-        let retry = !loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let detail = t(if retry {
-            Msg::ReasoningLoopRetry
-        } else {
-            Msg::ReasoningLoopStopped
-        });
+        if loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Said by the turn's end, which carries this message.
+            return Err(RequestError {
+                code: Some(REASONING_LOOP_CODE.into()),
+                ..RequestError::message(t(Msg::ReasoningLoopStopped))
+            });
+        }
         crate::session::commit(
             ctx,
             session,
             SessionEvent::Notice {
                 turn,
                 notice: crate::session::NoticeKind::ProviderRetry,
-                detail: detail.to_string(),
+                detail: t(Msg::ReasoningLoopRetry).into_owned(),
                 retry: None,
             },
         );
-        if !retry {
-            return Err(RequestError {
-                code: Some(REASONING_LOOP_CODE.into()),
-                ..RequestError::message(detail)
-            });
-        }
         // The caller races this entire operation with cancellation. Each actual
         // attempt still charges options.request_recovery inside stream_attempt.
         tokio::task::yield_now().await;
@@ -547,7 +543,9 @@ async fn stream_attempt(
             return Err(RequestError {
                 policy_denied: true,
                 code: Some("turn_request_budget".into()),
-                ..RequestError::message("Member provider request budget exhausted")
+                ..RequestError::message(atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::TeamMemberBudgetSpent,
+                ))
             }
             .into());
         }

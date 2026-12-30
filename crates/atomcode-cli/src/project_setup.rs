@@ -1,6 +1,5 @@
 //! Project capability inspection and confirmed local setup. No agent or connection owner.
 use atomcode_config::i18n::{t, Msg};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,11 +11,7 @@ use atomcode_capabilities::setup::recommendations::{
 use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock, scan};
 use atomcode_capabilities::ProductDirs;
 use atomcode_tui::setup::{CapabilityEntry, CapabilityPlan, CapabilityReport};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-const NOTICE_FILE: &str = "capability-notices.json";
-const NOTICE_VERSION: u32 = 1;
 
 pub(crate) fn words<'a>(en: &'a str, zh: &'a str) -> &'a str {
     if atomcode_i18n::current_locale() == atomcode_i18n::Locale::ZhCn {
@@ -41,94 +36,9 @@ enum PreparedAction {
     },
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Notices {
-    version: u32,
-    #[serde(default)]
-    seen: BTreeMap<String, u32>,
-}
-
-fn read_notices(project_dir: &Path) -> Result<Notices> {
-    match std::fs::read(project_dir.join(NOTICE_FILE)) {
-        Ok(bytes) => {
-            let state: Notices = serde_json::from_slice(&bytes)?;
-            if state.version != NOTICE_VERSION {
-                bail!(t(Msg::CliUnsupportedCapabilityNoticeVersion));
-            }
-            Ok(state)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Notices {
-            version: NOTICE_VERSION,
-            ..Default::default()
-        }),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// A notice is acknowledged only by the screen's existing drawn-welcome callback.
-#[derive(Debug, Clone)]
-pub struct CapabilityHint {
-    pub text: String,
-    project_dir: PathBuf,
-    recommendations: Vec<Recommendation>,
-}
-
-impl CapabilityHint {
-    pub fn shown(&self) -> Result<()> {
-        remember(&self.project_dir, &self.recommendations)
-    }
-}
-
-fn remember(project_dir: &Path, recommendations: &[Recommendation]) -> Result<()> {
-    let _lock = lock::acquire_local(project_dir, false)?;
-    let mut notices = read_notices(project_dir)?;
-    for rec in recommendations {
-        notices.seen.insert(rec.id.into(), rec.revision);
-    }
-    atomic_write(
-        &project_dir.join(NOTICE_FILE),
-        &serde_json::to_vec_pretty(&notices)?,
-        0o600,
-    )
-}
-
-pub fn startup_hint(root: &Path, dirs: &ProductDirs) -> Option<CapabilityHint> {
-    let signals = scan::scan(root);
-    if signals.stacks.is_empty() {
-        return None;
-    }
-    let project_dir = dirs.project(root).join("local");
-    // Unreadable/future state is preserved rather than reset on every startup.
-    let state = read_notices(&project_dir).ok()?;
-    let recommendations: Vec<_> = recommendations_for(&signals.stacks)
-        .into_iter()
-        .filter(|r| state.seen.get(r.id).copied().unwrap_or(0) < r.revision)
-        .collect();
-    if recommendations.is_empty() {
-        return None;
-    }
-    Some(CapabilityHint {
-        text: words("Code project detected. Run /setup to check language tools and optional documentation access.", "检测到代码项目，可运行 /setup 检查语言工具与可选的库文档能力。").into(),
-        project_dir,
-        recommendations,
-    })
-}
-
 impl ProjectSetup {
     fn catalog(&self) -> Vec<Recommendation> {
         recommendations_for(&scan::scan(&self.root).stacks)
-    }
-
-    pub fn dismiss(&self) -> Result<String> {
-        remember(
-            &self.dirs.project(&self.root).join("local"),
-            &self.catalog(),
-        )?;
-        Ok(words(
-            "These recommendations were acknowledged. /setup can check again at any time.",
-            "已记录这些推荐；随时可用 /setup 重新检查。",
-        )
-        .into())
     }
 
     pub async fn check(&self, _force: bool) -> Result<CapabilityReport> {
@@ -226,13 +136,6 @@ impl ProjectSetup {
                 }
             }
             entries.push(entry);
-        }
-        // Explicit inspection acknowledges the current catalog, independent of seed state.
-        // Force always recomputes; no stale capability cache is used.
-        if let Err(error) = remember(&self.dirs.project(&self.root).join("local"), &catalog) {
-            // A read-only project or newer notice format must not prevent inspection.
-            // Preserve the notice document and allow an explicit skip to report failure.
-            tracing::warn!(%error, "could not remember capability inspection");
         }
         Ok(CapabilityReport { summary: words("Project capabilities — select a missing tool to review its setup plan. Inspection does not start language servers or connect MCP.", "项目能力检查——选择缺失工具查看安装计划。检查不会启动语言服务器或连接 MCP。").into(), entries })
     }
@@ -614,31 +517,6 @@ mod tests {
         );
         assert!(configured_lsp(&config, "py").is_none());
     }
-    #[test]
-    fn notice_survives_manifest_changes_and_preserves_future_state() {
-        let root = tempfile::tempdir().unwrap();
-        let user = tempfile::tempdir().unwrap();
-        let setup = service(root.path(), user.path());
-        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname='a'\n").unwrap();
-        let hint = startup_hint(&setup.root, &setup.dirs).unwrap();
-        // Merely preparing a hint does not acknowledge it.
-        assert!(startup_hint(&setup.root, &setup.dirs).is_some());
-        hint.shown().unwrap();
-        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname='b'\n").unwrap();
-        assert!(startup_hint(&setup.root, &setup.dirs).is_none());
-        std::fs::write(root.path().join("package.json"), "{}").unwrap();
-        assert!(startup_hint(&setup.root, &setup.dirs).is_some());
-        let path = setup
-            .dirs
-            .project(&setup.root)
-            .join("local")
-            .join(NOTICE_FILE);
-        std::fs::write(&path, r#"{"version":99,"seen":{}}"#).unwrap();
-        assert!(setup.dismiss().is_err());
-        assert!(startup_hint(&setup.root, &setup.dirs).is_none());
-        assert!(std::fs::read_to_string(path).unwrap().contains("99"));
-    }
-
     #[test]
     fn context7_edits_are_disabled_and_preserve_existing_servers_and_trust() {
         let root = tempfile::tempdir().unwrap();

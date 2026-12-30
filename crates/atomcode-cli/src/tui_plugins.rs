@@ -128,20 +128,13 @@ fn bootstrap(ctx: Context, config_path: PathBuf) {
 
 /// 开机那一下有什么值得说的。
 ///
-/// 只说**变化**:装上了什么、加上了哪个市场。更新到同一个 commit、没网、没装 git,
+/// 只说**变化**:装上了什么。加上了哪个市场、更新到同一个 commit、没网、没装 git,
 /// 都不说——每次启动都念一遍「今天也没拉到」的产品,人会学会不看它说的任何话。
 fn startup_lines(events: &[atomcode_capabilities::plugin::PluginJobEvent]) -> Vec<String> {
     use atomcode_capabilities::plugin::PluginJobEvent as Ev;
     let mut out = Vec::new();
     for event in events {
         match event {
-            Ev::MarketplaceAdded(info) => out.push(
-                tr(SMsg::SeedMarketFetched {
-                    name: &info.name,
-                    plugins: info.plugins.len(),
-                })
-                .into_owned(),
-            ),
             Ev::PluginInstalled(info) => out.push(
                 tr(SMsg::SeedPluginInstalled {
                     plugin: &info.plugin,
@@ -149,7 +142,9 @@ fn startup_lines(events: &[atomcode_capabilities::plugin::PluginJobEvent]) -> Ve
                 })
                 .into_owned(),
             ),
-            Ev::MarketplaceUpdated(_)
+            // Where plugins can come from; the list is in /plugin.
+            Ev::MarketplaceAdded(_)
+            | Ev::MarketplaceUpdated(_)
             | Ev::PluginUpdated(_)
             | Ev::PluginAlreadyInstalled { .. }
             | Ev::Failed { .. }
@@ -1063,12 +1058,8 @@ mod tests {
             }),
         ];
         let said = startup_lines(&loud);
-        assert_eq!(said.len(), 2);
-        assert!(
-            said[0].contains("official") && said[0].contains('2'),
-            "{said:?}"
-        );
-        assert!(said[1].contains("tidy@official"), "{said:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("tidy@official"), "{said:?}");
     }
 
     /// An installed plugin is matched by the name the marketplace lists it

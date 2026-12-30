@@ -127,7 +127,17 @@ pub(crate) struct ProbeRequest {
 
 /// A refusal from the book, as an HTTP answer with a code the page words.
 fn refused(error: BookError) -> axum::response::Response {
-    let (status, code, message) = match error {
+    let (status, code, message) = words(error);
+    coded_json_error(status, code, message, false).into_response()
+}
+
+/// The same refusal as a sentence.
+pub(crate) fn said(error: BookError) -> String {
+    words(error).2
+}
+
+fn words(error: BookError) -> (StatusCode, &'static str, String) {
+    match error {
         BookError::NameRules => (
             StatusCode::BAD_REQUEST,
             "name_rules",
@@ -188,8 +198,7 @@ fn refused(error: BookError) -> axum::response::Response {
             .into_owned(),
         ),
         BookError::Write(why) => (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", why),
-    };
-    coded_json_error(status, code, message, false).into_response()
+    }
 }
 
 /// A level list and a default level as the configuration stores them: every

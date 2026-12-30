@@ -646,6 +646,21 @@ pub fn goal_cap_stop_note(why: &str, max_rounds: Option<u32>) -> String {
     .into_owned()
 }
 
+/// Why a round ended without finishing, in words.
+pub fn ended_because(reason: atomcode_kernel::event::StopReason) -> String {
+    use atomcode_kernel::event::StopReason;
+    t(match reason {
+        StopReason::ProviderError => Msg::RunEndedModelFailed,
+        StopReason::Timeout => Msg::RunEndedModelSilent,
+        StopReason::RateLimited => Msg::RunEndedLimited,
+        StopReason::Cancelled => Msg::RunEndedCancelled,
+        StopReason::ToolLoopDetected | StopReason::RepeatLoop => Msg::RunEndedRepeating,
+        StopReason::MaxRounds | StopReason::MaxContinuations => Msg::RunEndedAtLimit,
+        _ => Msg::RunEndedEarly,
+    })
+    .into_owned()
+}
+
 /// What a loop says about a round the provider failed: when it tries again (seconds,
 /// failures in a row, how many it takes), or that it has stopped.
 fn loop_failure_note(again: Option<(u32, u32, u32)>) -> String {

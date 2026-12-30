@@ -12,8 +12,6 @@ pub enum Capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recommendation {
     pub id: &'static str,
-    /// Bump only when this recommendation changes enough to warrant a new notice.
-    pub revision: u32,
     pub name: &'static str,
     pub capability: Capability,
 }
@@ -23,14 +21,12 @@ pub const CONTEXT7_URL: &str = "https://mcp.context7.com/mcp";
 pub fn recommendations_for(stacks: &[Stack]) -> Vec<Recommendation> {
     let mut result = vec![Recommendation {
         id: "ast-grep",
-        revision: 1,
         name: "ast-grep",
         capability: Capability::AstGrep,
     }];
     if !stacks.is_empty() {
         result.push(Recommendation {
             id: "context7",
-            revision: 1,
             name: "Context7",
             capability: Capability::Context7,
         });
@@ -46,7 +42,6 @@ pub fn recommendations_for(stacks: &[Stack]) -> Vec<Recommendation> {
         if !result.iter().any(|r| r.id == id) {
             result.push(Recommendation {
                 id,
-                revision: 1,
                 name,
                 capability: Capability::NativeLsp { extension },
             });

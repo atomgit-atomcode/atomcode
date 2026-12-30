@@ -40,12 +40,12 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
                 format!(" The server said: {}", detail.trim())
             };
             format!(
-                "This model cannot be used right now (HTTP {code}): the server has no endpoint for it — most likely taken down, renamed or no longer free, or unable to serve what this request needs (such as tool calls). Switch with /model.{said}"
+                "This model cannot be used right now (HTTP {code}): it was most likely taken down, renamed or is no longer free, or it cannot do what this request needs (such as calling tools). Switch with /model.{said}"
             )
             .into()
         }
         Msg::ChatUpstreamErrorBody { url, detail } => format!(
-            "The upstream answered with an error instead of a stream: {detail} (POST {url}). Most likely a temporary outage or rate limit; try again shortly."
+            "The model service answered with an error instead of a reply: {detail} (POST {url}). Most likely a temporary outage or rate limit; try again shortly."
         )
         .into(),
         Msg::ProviderContentBlocked { output, detail } => {
@@ -66,7 +66,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!(
                 "The model provider's content moderation blocked {what} — the provider's call, not an atomcode error. \
                  You can: 1) simply send it again (the model words it differently each time, and it often passes); \
-                 2) {reword}; 3) use /model to switch to a model from another provider. Original error: {detail}"
+                 2) {reword}; 3) use /model to switch to a model from another provider. Details: {detail}"
             )
             .into()
         }
@@ -102,7 +102,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ChatNotAnEventStream { url, content_type, head, suggestion } => {
             let try_it = suggestion.map(|s| format!(" — try {s}")).unwrap_or_default();
             format!(
-                "The upstream did not answer with a stream: POST {url} returned no streamed data (content-type: {content_type}); it began with: {head}. A base_url missing its version path (such as /v1 or /v4) lands the request on a gateway's web page or another endpoint{try_it}; check this provider's base_url."
+                "What answered is not a model service. The base_url is most likely missing its version path (such as /v1 or /v4), so the request landed on a web page or another endpoint{try_it}; check this provider's base_url. Request: POST {url}; content-type: {content_type}; it began with: {head}"
             )
             .into()
         }
@@ -293,8 +293,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MemoryIndexNotIncluded => "Not injected (missing, empty, unreadable, or over budget)".into(),
         Msg::MemoryIndexLimited => "\nIndex shortened or omitted; read the complete index on demand.\n".into(),
         Msg::MemorySessionLogged { present, matches } => format!("## Session-logged memory\n\nPresent in projected context: {present}. Matches latest disk preview: {matches}.\n\n").into(),
-        Msg::MemoryInjectionDisabled => "Memory injection is disabled for this runtime.\n\n".into(),
-        Msg::MemoryNotLoggedYet => "No memory injection has been logged yet. Prepared first-turn payload (frozen at runtime mount):\n\n".into(),
+        Msg::MemoryInjectionDisabled => "Memory is turned off for this session.\n\n".into(),
+        Msg::MemoryNotLoggedYet => "No memory has been given to the model yet. This is what the first message will carry:\n\n".into(),
         Msg::MemoryNotLogged => "No memory injection is recorded in this session. Disk edits are not automatically injected into existing sessions.\n\n".into(),
         Msg::MemoryEntrySelected => "selected".into(),
         Msg::MemoryEntryOmitted => "omitted".into(),
@@ -626,7 +626,23 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SessionPickerHint =>
             "↑↓ move · Enter open · Ctrl+D×2 delete · Type to search · Esc cancel".into(),
         Msg::DirectoryReviewRequired => "Restricted project. This step needs its own approval. To lift the restriction, enter /trust allow in the AtomCode terminal.".into(),
-        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("[trust] Inactive project permissions · hooks {hooks} · skills with shell commands {skills} · allow rules {rules}. Deny rules still apply. Review with `atomcode trust`, then start a new session.").into(),
+        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("This project asks for permissions you have not granted, so they are off: {hooks} hooks, {skills} skills that run commands, {rules} allow rules. If you trust the project, run `atomcode trust` and open a new session.").into(),
+        Msg::InstructionsUnreadable { path } => format!("The instruction file {path} is not UTF-8 text, so it is not used. Save it as UTF-8 and open a new session.").into(),
+        Msg::SpecTooLargeForModel => "The pinned messages are too long for this model. Use /spec to unpin some, or switch to a model with a larger context.".into(),
+        Msg::RoleLeftOut { role, why } => format!("Team role `{role}` is not used because its file has a mistake: {why}").into(),
+        Msg::RoleBuiltInUsed { why, role } => format!("{why} (the built-in `{role}` is used instead)").into(),
+        Msg::RoleFileEmpty => "the file is empty".into(),
+        Msg::RoleFileNoHeader { first } => format!("the first line has to be `---`; this file begins with `{first}`").into(),
+        Msg::RoleHeaderNotClosed => "the settings at the top have no closing `---` line".into(),
+        Msg::RolePersonaMissing => "nothing is written after the settings; describe the role there".into(),
+        Msg::RolePermissionInvalid { value } => format!("permission must be explore or worker, not `{value}`").into(),
+        Msg::RoleDifficultyInvalid { value } => format!("difficulty must be simple or hard, not `{value}`").into(),
+        Msg::RoleEffortInvalid { levels, value } => format!("effort must be one of {levels}, not `{value}`").into(),
+        Msg::RoleListDuplicate { key } => format!("duplicate `{key}` list (tools and allowed_tools are aliases)").into(),
+        Msg::RoleListNotInline { key } => format!("`{key}` must be an inline list, such as []").into(),
+        Msg::RolePermissionMissing => "`permission` is required: explore (looks, changes nothing) or worker (may edit files inside its scope)".into(),
+        Msg::RoleDifficultyMissing => "`difficulty` is required: simple (the fast model) or hard (the strong one)".into(),
+        Msg::RoleToolNotAllowed { permission, tool, allowed } => format!("a {permission} member may not have `{tool}`; tools can only narrow its permissions. tell_parent and tell_sibling are provided automatically; omit them from tools. Choose a granted read-only MCP query or one of: {allowed}").into(),
         Msg::TrustRuns => "runs:".into(),
         Msg::TrustPreauthorizes => "preauthorizes tools:".into(),
         Msg::TrustAllows => "allows without asking:".into(),
@@ -644,8 +660,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustGranted => "Authorized. Start a new session for it to take effect.".into(),
         Msg::AnsiTerminalRequired =>
             "This terminal cannot display the TUI. Use an ANSI-capable terminal such as Windows Terminal, or run with -p for headless mode.".into(),
-        Msg::ClassicScreenRetired =>
-            "The classic screen has been retired. Using the current TUI; change [ui] screen to rows.".into(),
+        Msg::ClassicScreenRetired => "The classic screen no longer exists; the current one is used. You can remove `screen` under [ui] in the configuration file.".into(),
         Msg::PasswordPromptHint =>
             "🔒 A command is asking for a password · not shown, not kept · Enter send · Esc cancel".into(),
         Msg::SessionPickerTitle { n, total, project } =>
@@ -1158,12 +1173,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Marketplace sync skipped (chat unaffected): {detail}").into(),
         Msg::OfflineModeActive =>
             "Offline mode: web tools, telemetry, and auto-update are disabled.".into(),
-        Msg::PluginHooksUntrusted { count, names: _ } => format!(
-            "Hooks from {count} plugin(s) need authorization and will not run. Enter /plugin to review and trust."
-        ).into(),
-        Msg::PluginHooksIncompatible { count } => format!(
-            "Hooks from {count} plugin(s) are incompatible and will not run. Run atomcode hooks list for details; trusting again will not fix them."
-        ).into(),
+        Msg::PluginHooksUntrusted { count, names: _ } => format!("{count} plugins have hooks you have not authorized, so those hooks do not run. Review them with /plugin.").into(),
+        Msg::PluginHooksIncompatible { count } => format!("{count} plugins have hooks this version cannot run. Run `atomcode hooks list` to see why; updating the plugin may help.").into(),
         Msg::PluginInstalling { plugin, marketplace } =>
             format!("installing `{plugin}@{marketplace}`…").into(),
         Msg::PluginInstallingByName { plugin } =>
@@ -1450,20 +1461,22 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::OverflowRefused => "context overflow".into(),
         Msg::OverflowToolOutputReduced => "tool output reduced".into(),
         Msg::OverflowPartialExcerpts => "AI summary incomplete; retained partial dialogue excerpts instead".into(),
+        Msg::OverflowKeptExcerpts => "The conversation was too long and the automatic summary came back incomplete, so excerpts of the earlier part were kept instead. Remind the model of anything important from early on.".into(),
+        Msg::ResumedHeavy { percent } => format!("This conversation already uses {percent}% of the model's context. To save tokens, compact the earlier part with /compact, or start a new session.").into(),
         Msg::OverflowSummaryDone => "summary completed".into(),
-        Msg::CompactSummaryFailed => "AI summary failed or returned an invalid/incomplete answer".into(),
-        Msg::CompactSummaryTimedOut => "AI summary first-response or idle timeout".into(),
-        Msg::CompactSummaryContextExceeded => "AI summary input cannot fit the model window".into(),
-        Msg::CompactSummaryIncomplete => "AI summary was empty, truncated, or incomplete".into(),
-        Msg::CompactSummaryAuthenticationFailed => "AI summary authentication or access denied; check credentials and model access".into(),
-        Msg::CompactSummaryRequestRejected => "AI summary request rejected; check model, parameters, quota or service restrictions".into(),
-        Msg::CompactSummaryRateLimited => "AI summary rate limited; wait before retrying".into(),
-        Msg::CompactSummaryRequestFailed => "AI summary request failed after bounded retries".into(),
-        Msg::CompactNotSmaller => "The proposed compaction did not reduce context".into(),
-        Msg::CompactNotSmallerRetained => "Nothing to compact yet (a summary would not be smaller than the history it replaces); history unchanged.".into(),
-        Msg::CompactDiagnosticRetained { reason, before, after } => format!("{reason}; history retained unchanged ({before} → {after} text bytes). Address the cause above before retrying /compact; check logs for diagnostics.").into(),
+        Msg::CompactSummaryFailed => "No usable summary was returned".into(),
+        Msg::CompactSummaryTimedOut => "The model took too long to write the summary".into(),
+        Msg::CompactSummaryContextExceeded => "The conversation is too long for this model to summarize".into(),
+        Msg::CompactSummaryIncomplete => "The summary came back empty or cut short".into(),
+        Msg::CompactSummaryAuthenticationFailed => "The model service refused the summary request; check the API key and access to the model".into(),
+        Msg::CompactSummaryRequestRejected => "The model service did not accept the summary request; check the model, its quota and its limits".into(),
+        Msg::CompactSummaryRateLimited => "The model service is limiting requests; wait a moment".into(),
+        Msg::CompactSummaryRequestFailed => "The summary request failed, also after retrying".into(),
+        Msg::CompactNotSmaller => "Compacting would not make the conversation smaller".into(),
+        Msg::CompactNotSmallerRetained => "There is nothing old enough to compact yet; the conversation is unchanged.".into(),
+        Msg::CompactDiagnosticRetained { reason, before, after } => format!("The conversation was not compacted: {reason}. Nothing was lost; you can go on, or try /compact again later (text {before} → {after} bytes).").into(),
         Msg::CompactSummaryModelReplaced { model, reason } => format!("Summary model {model} did not write this summary; the conversation model does instead: {reason}").into(),
-        Msg::CompactDiagnosticReduced { reason, before, after } => format!("{reason}; only tool output was folded ({before} → {after} text bytes). Conversation history retained.").into(),
+        Msg::CompactDiagnosticReduced { reason, before, after } => format!("The conversation was not summarized: {reason}. Only old tool output was shortened (text {before} → {after} bytes); the messages are all kept.").into(),
         Msg::CompactNothingShort => "(nothing to compact — conversation is short)\n".into(),
         Msg::CompactStarting => "(compacting with LLM summary...)\n".into(),
         Msg::CompactInterrupted =>
@@ -1569,7 +1582,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CmdSkillsListOption => "Usage and session history; combine with $a $b task".into(),
         Msg::CmdSkillsHelp => "List usage/history: /skills --list\nUse multiple skills: /skills <name> [name2 ...] [task]\nTUI shorthand: $<name> $<name2> [task] (¥ and ￥ are also accepted).\nExplicit $names must all exist. Once task text begins, later $words remain task text.\nRun again to inject again. Usage history does not imply active permissions or retained model context.".into(),
         Msg::CmdSkillUsed { count, turn } => format!("Used in this session: {count} turn(s), latest turn {turn}" ).into(),
-        Msg::CmdSkillReload { name, turn } => format!("{name} was used in turn {turn}; this invocation will inject it again.").into(),
         Msg::CmdSkillUnknownExplicit { name } => format!("Unknown or non-invocable skill `{name}`; no skills were submitted. Use /skills to list available names.").into(),
         Msg::CmdCatalogSkillsUsage => "[name… [what to tell them]]".into(),
         Msg::CmdCatalogSkillUsage => "[what to tell it]".into(),
@@ -1671,13 +1683,11 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         )
         .into(),
         // ── --dangerously-skip-permissions / -y ──
-        Msg::BypassWarningBanner =>
-            "\u{26a0} --dangerously-skip-permissions is active. Tool calls are auto-approved unless explicit confirmation is required.\n".into(),
+        Msg::BypassWarningBanner => "\u{26a0} Tool calls are approved automatically (--dangerously-skip-permissions); only the few that must be confirmed each time still ask.\n".into(),
         Msg::BypassWarningHeadless =>
             "[headless] --dangerously-skip-permissions is active. Calls requiring explicit confirmation will be denied.".into(),
 
-        Msg::AdminWarningBanner =>
-            "\x1b[33m\u{26a0} Warning: Running with Administrator privileges.\n   The model may have access to system files.\n   Consider running without elevation, inside a scoped working directory.\x1b[39m\n".into(),
+        Msg::AdminWarningBanner => "\u{26a0} Running with administrator rights, so the model may be able to change system files. A normal account is safer.".into(),
         Msg::AdminWarningHeadless =>
             "[warning] Running with Administrator privileges — model may have access to system files.".into(),
 
@@ -1720,7 +1730,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             format!("  New foreground session [{new_id}]\n  Background: [#{slot}] {old_id} (state: {state})\n").into(),
         Msg::BgInvalidSlot { slot, available } =>
             format!("invalid background slot {slot} (available: {available})").into(),
-        Msg::BgNoRuntimeClient => "background slot has no runtime client".into(),
+        Msg::BgNoRuntimeClient => "the background session is not running".into(),
         Msg::BgResumed { slot, short_id } =>
             format!("  Resumed background [#{slot}] {short_id}\n").into(),
         Msg::BgPreviousForegroundMoved { slot } =>
@@ -1852,20 +1862,16 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             ).into(),
         Msg::GoalStarted => "Goal enabled; work will continue until it is complete.".into(),
         Msg::StreamStalled => "esc to cancel".into(),
-        Msg::StreamRecoveryRunning { attempt, max_attempts } => format!(
-            "stream interrupted; safely continuing from saved progress ({attempt}/{max_attempts})…"
-        )
-        .into(),
         Msg::StreamRecoveryPreserved { max_recoveries } => format!("Model response interrupted. Received content was preserved; attempting to continue (up to {max_recoveries} automatic recoveries per turn).").into(),
         Msg::StreamRecoveryRetry { attempt, max_recoveries, delay_secs } => format!("Connection interrupted; progress preserved. Continuing in {delay_secs}s ({attempt}/{max_recoveries}); press Esc to cancel.").into(),
-        Msg::StreamRecoveryExhausted { max_recoveries: 0 } => "Automatic recovery is disabled. Safely preservable content was kept. Check the connection or model service, then send 'continue'.".into(),
-        Msg::StreamRecoveryExhausted { max_recoveries } => format!("Automatic recovery reached this turn's limit ({max_recoveries}). Safely preservable content was kept. Check the connection or model service, then send 'continue'. If the conversation is long, running /compact first shrinks the request body, which helps on a weak network.").into(),
-        Msg::StreamRecoveryUnsafeTools => "Response interrupted with incomplete or unconfirmed tool output; automatic recovery stopped to avoid duplicate execution. Safely preservable content was kept. Check tool results before continuing.".into(),
-        Msg::StreamRecoveryNoProgress => "Response interrupted without enough safe progress to continue; no automatic continuation was attempted. Check the connection or model service and retry.".into(),
+        Msg::StreamRecoveryExhausted { max_recoveries: 0 } => "The connection was cut off, and continuing automatically is turned off. What had arrived was kept; send “continue” to go on.".into(),
+        Msg::StreamRecoveryExhausted { max_recoveries } => format!("The connection kept being cut off and automatic continuation reached its limit ({max_recoveries}). What had arrived was kept; send “continue” once the network is back. In a long conversation, /compact first makes it more likely to get through.").into(),
+        Msg::StreamRecoveryUnsafeTools => "The connection was cut off during a tool call, and whether the call ran is not known, so it was not repeated automatically. Check its result, then send “continue”.".into(),
+        Msg::StreamRecoveryNoProgress => "The connection was cut off before any reply arrived. Check the network or the model service, then send again.".into(),
         Msg::StreamRecoverySucceeded => "✓ recovered from the interrupted stream".into(),
         Msg::ContextFromPeer => "said to the agent by".into(),
         Msg::ContextFromMemory => "from memory".into(),
-        Msg::ContextFromReminder => "runtime note".into(),
+        Msg::ContextFromReminder => "AtomCode note".into(),
         Msg::ContextFromContinuation => "the engine asked for another round".into(),
         Msg::ContextFromCompaction => "summary of folded history".into(),
         Msg::OutputTruncationRunning { attempt, max_attempts } =>
@@ -1895,7 +1901,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::NoSuchSettingCli { id } => format!("there is no `{id}`").into(),
         Msg::ConfigFileUnreadable { error } => format!("the config file cannot be read: {error}").into(),
         Msg::SettingValueRejected { value, error } => format!("`{value}` will not do: {error}").into(),
-        Msg::ApiErrorRetrying { reason, seconds, attempt, max } => format!("API error {reason}; retrying in {seconds}s ({attempt}/{max})...").into(),
+        Msg::ApiErrorRetrying { reason, seconds, attempt, max } => format!("Model service error ({reason}). Trying again in {seconds}s ({attempt}/{max})").into(),
         Msg::VisionRecognised { model, text } => format!("[what is in the picture, read by {model}]\n{text}").into(),
         Msg::VisionFailed => "[the picture could not be read]".into(),
         Msg::TurnNotStoredCli { why } => format!("this turn could not be stored: {why}").into(),
@@ -2395,8 +2401,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 
         // ── a reply that was cut off, or went in circles ──
         Msg::ReasoningLoopRetry => "The model's reasoning is repeating itself; generating it again (1/1)…".into(),
-        Msg::ReasoningLoopStopped => "The model's reasoning repeated itself again, so generation stopped. Change the prompt or the model and try again.".into(),
-        Msg::ReasoningLoopBudgetSpent => "The model's reasoning is repeating itself; stopped, because this turn's automatic recovery is used up.".into(),
+        Msg::ReasoningLoopStopped => "The model kept repeating the same thinking, so it was stopped. Rephrase, or switch with /model.".into(),
+        Msg::ReasoningLoopBudgetSpent => "The model kept repeating the same thinking and automatic retries are used up, so it was stopped. Rephrase, or switch with /model.".into(),
+        Msg::TeamMemberBudgetSpent => "This team member has used up the model requests it was given for this task, so it was stopped.".into(),
         Msg::ReplyLoopStopped => "The model's reply was repeating itself, so it was stopped; the repeated part was not kept. Send “continue” or switch to another model.".into(),
         Msg::OutputLeftCutOff => "The reply reached the length limit and may be unfinished. Send “continue” to have the rest written.".into(),
         Msg::OutputOnlyReasoning => "The model only reasoned this time and gave no answer or tool call; the turn has ended.".into(),
@@ -2429,20 +2436,20 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::GoalRestoredPaused => "The goal was restored and is paused. Check where the work stands, then send a message to go on; if the main work is done, /goal recheck only evaluates it.".into(),
         Msg::GoalRestoredTimeSpent => "The restored goal has used up its time limit; it gets a new budget once you tell it to go on.".into(),
         Msg::GoalRestoredRoundsSpent => "The restored goal has used up its rounds; it gets a new budget once you tell it to go on.".into(),
-        Msg::GoalRoundsSpentOf { max } => format!("round budget used up ({max} rounds) · send a message to go on").into(),
-        Msg::GoalRoundsSpent => "round budget used up · send a message to go on".into(),
-        Msg::GoalTimeSpent => "time limit reached · send a message to go on".into(),
-        Msg::GoalStoppedFor { why } => format!("stopped ({why}) · send a message to go on").into(),
+        Msg::GoalRoundsSpentOf { max } => format!("The limit of {max} rounds is reached · send a message to go on").into(),
+        Msg::GoalRoundsSpent => "The limit of rounds is reached · send a message to go on".into(),
+        Msg::GoalTimeSpent => "The time limit is reached · send a message to go on".into(),
+        Msg::GoalStoppedFor { why } => format!("Stopped ({why}) · send a message to go on").into(),
         Msg::GoalRecheckNotMet { verdict } => format!("Evaluated again: the goal is not met yet. {verdict}. Check it, then send a message to go on with the main task.").into(),
         Msg::GoalNoReport => "This session has no goal report.".into(),
         Msg::GoalNothingToRecheck => "There is no finished work to evaluate again; check it and go on with the main task first.".into(),
         Msg::GoalAwaitingAnswers => "Waiting for your answers. This round had no other work, so the goal has stopped going on by itself. See /goal questions.".into(),
-        Msg::GoalQuestionsFull => "Too many questions are waiting, so this one was not kept, and nothing was chosen for you. Answer the ones in /goal questions.".into(),
-        Msg::GoalQuestionKept { id } => format!("The question went unanswered for too long; the goal may go on with other work. /goal questions lists what is waiting, and /goal answer {id} <answer> answers this one. No answer does not count as consent.").into(),
-        Msg::GoalKeptOnExit => "The runtime ended and the goal is kept. After resuming the session, check where the work stands before going on.".into(),
+        Msg::GoalQuestionsFull => "There are too many unanswered questions, so this one was dropped and nothing was chosen for you. Answer the others with /goal questions.".into(),
+        Msg::GoalQuestionKept { id } => format!("No answer yet, so the question was kept and the goal goes on with what does not depend on it. Answer with /goal answer {id} <answer>, or see them all with /goal questions.").into(),
+        Msg::GoalKeptOnExit => "AtomCode has closed; the goal is kept. Open this session again and send a message to go on.".into(),
         Msg::GoalCheckpointUnavailable { error } => format!("The goal's checkpoint is unavailable, so it has stopped going on by itself: {error}").into(),
-        Msg::GoalRestoreUnavailable { error } => format!("The goal's saved state is unavailable: {error}").into(),
-        Msg::GoalCheckpointNotSaved { error } => format!("The goal's checkpoint could not be saved: {error}").into(),
+        Msg::GoalRestoreUnavailable { error } => format!("The goal of this session could not be brought back; the conversation is not affected. Set it again with /goal if needed. Details: {error}").into(),
+        Msg::GoalCheckpointNotSaved { error } => format!("The progress of the goal could not be saved, so it may be behind when this session is reopened. Check disk space and permissions. Details: {error}").into(),
         Msg::GoalCheckpointNotSavedOnLeave { error } => format!("The goal's checkpoint was not saved when leaving the session: {error}").into(),
         Msg::GoalCheckpointMismatch => "The goal's checkpoint belongs to another version or session; it was neither restored nor overwritten.".into(),
         Msg::GoalReport { condition, phase, running, rounds, elapsed_secs, tool_calls, tokens, recoveries, evaluations, waiting_secs, reason, recheck } => {
@@ -2494,16 +2501,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         // ── follow-ups, recovery and model switches ──
         Msg::FollowUpTitle => "One-shot follow-up".into(),
         Msg::FollowUpLaunched { id, state } => format!("Follow-up {id}: {state}").into(),
-        Msg::FollowUpCleared => "Follow-up cleared: your new message takes priority.".into(),
-        Msg::FollowUpSkipped => "Follow-up skipped: the task did not finish normally, or still has work pending.".into(),
-        Msg::FollowUpUnconfirmed { id, error } => format!("The start of the follow-up was not confirmed; see history {id}: {error}").into(),
-        Msg::RecoveryTasksUnavailable => "The task list is unavailable; check it before going on.".into(),
-        Msg::RecoveryTasks { completed, active, pending } => format!("Task list (last recorded): {completed} completed, {active} in progress, {pending} pending.").into(),
-        Msg::RecoveryTaskActive { task } => format!("- in progress: {task}").into(),
-        Msg::RecoveryTaskPending { task } => format!("- pending: {task}").into(),
-        Msg::RecoveryTasksMore { n } => format!("{n} more unfinished not shown.").into(),
-        Msg::ModelWindowExceeded { percent } => format!("The context takes about {percent}% of the new model's window; automatic compaction will be tried before the next request.").into(),
-        Msg::ModelWindowPastThreshold { percent } => format!("The context is past the compaction threshold (about {percent}% of the new model's window); automatic compaction will be tried before the next request.").into(),
+        Msg::FollowUpCleared => "You sent a new message, so the follow-up task was cancelled.".into(),
+        Msg::FollowUpSkipped => "The follow-up task did not run, because this turn did not finish everything.".into(),
+        Msg::FollowUpUnconfirmed { id, error } => format!("Whether the follow-up task started is not known; look for {id} in the history. Details: {error}").into(),
+        Msg::ModelWindowExceeded { percent } => format!("The conversation is larger than the new model can take (about {percent}% of its window). Its earlier part will be summarized before the next request; switch back to the other model to keep it whole.").into(),
         Msg::SessionKeepsNoSnapshots => "This session keeps no workspace snapshots".into(),
 
         // ── what the model provider answered, or did not ──
@@ -2516,18 +2517,18 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         },
         Msg::ProviderHeadersLate { waited } => format!("The model service sent no response headers within {waited}").into(),
         Msg::ProviderHeadersBudgetSpent { waited } => format!("The model service sent no response headers: connecting and retrying took {waited} in all. Try again later").into(),
-        Msg::ProviderToolArgsTooLarge => "The tool call arguments passed the safety limit; the response was stopped and the incomplete call was not run.".into(),
-        Msg::ProviderToolDeltasTooMany => "The tool call came in more pieces than the safety limit; the response was stopped and the incomplete call was not run.".into(),
-        Msg::ProviderOutputFiltered => "The model's output was cut off by content filtering; the incomplete response was not taken as finished.".into(),
-        Msg::ProviderFinishUnknown => "The model ended with a reason that does not confirm success; the incomplete response was not taken as finished.".into(),
-        Msg::ProviderStreamEndedEarly { missing } => format!("The model's response stream ended before it was finished (no {missing}); what had arrived was kept.").into(),
+        Msg::ProviderToolArgsTooLarge => "The model wrote a tool call too large to be safe, so the reply was stopped and the call was not run. Ask it to do the work in smaller steps.".into(),
+        Msg::ProviderToolDeltasTooMany => "The model sent a tool call in far too many pieces, so the reply was stopped and the call was not run. Try again, or switch with /model.".into(),
+        Msg::ProviderOutputFiltered => "The provider's content filter cut this reply off, so it is not complete. Rephrase and send again, or switch with /model.".into(),
+        Msg::ProviderFinishUnknown => "The model service ended this reply without saying it was finished, so it may not be complete. Send “continue”.".into(),
+        Msg::ProviderStreamEndedEarly { missing } => format!("The reply stopped before it was finished; what had arrived was kept. Send “continue” to go on. Details: no {missing}").into(),
         Msg::ProviderNeedsResponses { model } => format!("{model} needs OpenAI Responses to call tools; change the connection protocol to openai-responses.").into(),
         Msg::ProviderEffortUnsupported => "This model does not take a reasoning effort; it is now off for this session. Please send again.".into(),
-        Msg::ProviderBodyTooLarge { actual, limit } => format!("The request body is over the gateway's 20MB limit: {actual} bytes, limit {limit}. It was stopped before sending. Compact the history with /compact, attach less, or have tools read output in parts; sending it again as it is will not help.").into(),
-        Msg::ProviderConnectionDropped => "Connection lost: the remote end closed or reset it. ".into(),
-        Msg::ProviderConnectionDroppedAfter { attempts } => format!("Connection lost: the remote end closed or reset it, and {attempts} automatic reconnects failed. You can try again. ").into(),
-        Msg::ProviderReplyInterrupted => "Response interrupted: it was not replayed, so that no output or tool call happens twice; the part that could be kept safely was kept. No new session is needed: reply, for example “continue”, and the model goes on from there. ".into(),
-        Msg::ProviderTlsNotClosed => "The TLS connection was not closed properly; check the network, the proxy or the server's connection. ".into(),
+        Msg::ProviderBodyTooLarge { actual, limit } => format!("This request is too large for the service ({actual} bytes; the limit is {limit}), so it was not sent. Compact the conversation with /compact, attach less, or have files read in parts; sending it again as it is will not help.").into(),
+        Msg::ProviderConnectionDropped => "The network connection dropped before the reply was finished; send “continue” to go on. ".into(),
+        Msg::ProviderConnectionDroppedAfter { attempts } => format!("The network connection dropped, and reconnecting {attempts} times did not help. Check the network, then send “continue”. ").into(),
+        Msg::ProviderReplyInterrupted => "The reply was cut off. It was not repeated automatically, so that nothing is said or run twice; the part that arrived was kept. Send “continue” and the model goes on from there. ".into(),
+        Msg::ProviderTlsNotClosed => "The secure connection was closed abnormally; check the network, the proxy or the server. ".into(),
         Msg::ProviderConnectionReset => "This is common on company networks and behind proxies; check the proxy, VPN and firewall settings and try again. ".into(),
         Msg::ProviderErrorDetail { detail } => format!("Details: {detail}").into(),
         Msg::ProviderProxyAt { address } => format!("the proxy {address}").into(),
@@ -2547,12 +2548,12 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::PluginRepoNeedsLogin => "the repository is private and needs authentication. Run /login first (credentials for gitcode.com / atomgit.com are then used automatically), or use its SSH address (git@…).".into(),
         Msg::PluginRepoNoAccess => "the private repository could not be reached with the signed-in account (it may have no access, or the sign-in has expired; run /login and try again).".into(),
         Msg::PluginGitSaidNothing => "git gave no details".into(),
-        Msg::SessionRecovered { replies, results, unknown } => format!("The last turn did not end normally; its saved output and records were restored. Tools with no recorded result are in an unknown state: check before going on, so that nothing runs twice.\nRestored: {replies} saved replies, {results} tool results, {unknown} with an unknown result.").into(),
-        Msg::SessionRecoveredLastTool { name } => format!("Last confirmed tool: {name}.").into(),
+        Msg::SessionRecovered => "AtomCode did not close normally last time. Everything saved up to then is back; send “continue” to go on.".into(),
+        Msg::SessionStoppedUnfinished => "AtomCode closed before this turn finished.".into(),
         Msg::SessionRecoveredUnknown { names, more } => {
             let more = if more { " and more" } else { "" };
-            format!("Calls with an unknown result: {names}{more}.").into()
-        },
+            format!("Whether these finished is not known, so check them before going on: {names}{more}.").into()
+        }
         Msg::SnapshotUnavailableNow => "The workspace snapshot cannot be taken now".into(),
         Msg::SnapshotNone => "This session has no workspace snapshot".into(),
         Msg::SnapshotUntouched => "This session has not touched the workspace yet".into(),
@@ -2639,7 +2640,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebuiExposedWarning => "⚠️ Bound to an address other machines can reach: anyone who can reach it gets in with this token. Use it only on a network you trust (there is no TLS).".into(),
         Msg::WebuiStopped => "The WebUI server has stopped".into(),
         Msg::WebuiNotRunning => "The WebUI server is not running".into(),
-        Msg::WebuiRelayNotHere => "The relay cannot be started from the web page on this host".into(),
+        Msg::WebuiRelayNotHere => "The relay cannot be started from this page".into(),
         Msg::ChatModeSwitchFailed { error } => format!("Could not switch the mode: {error}").into(),
         Msg::ChatSubmitFailed { error } => format!("Could not send the message: {error}").into(),
         Msg::PackageSourceInvalid => "The marketplace address is not valid".into(),
@@ -2653,7 +2654,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RuntimeJobsInTheWay { jobs } => format!("A background command has not finished: {jobs}. Wait for it to end, or have {{brand}} stop it, then try again.").into(),
         Msg::RuntimeNothingToStop { controller } => format!("There is no /{controller} to stop, so nothing was stopped. Press Esc to stop the current task.").into(),
         Msg::GoalPausedByReload => "The session was reloaded, so the goal is paused. Send a message to go on.".into(),
-        Msg::ModelTemporaryUntilModeChange => "Temporary model/effort selection; entering a configured mode reapplies its binding.".into(),
         Msg::LoopRoundRetry { secs, failed, limit } => format!("the model service failed this round; trying again in {secs}s ({failed}/{limit})").into(),
         Msg::LoopStoppedByProvider => "The loop stopped: the model service failed this round. Start it again with /loop once that is put right.".into(),
         Msg::InitReading => "Reading the repository to write its instruction file.".into(),
@@ -2673,9 +2673,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CodingPlanWindowUsed { percent } => format!("About {percent}% of the current window used").into(),
         Msg::ConfigNoLegacyProvider { id } => format!("The configuration has no [providers.{id}]").into(),
         // ── errors and notices of the command line ──
-        Msg::CliConsoleCodePagesBeforeTuiSetup { input, output } => {
-            format!("Console code pages before TUI setup: input {input}, output {output} (UTF-8 is 65001).\nThe TUI will request UTF-8 and verify it before accepting input. Legacy console paths may alter pasted Unicode, including emoji, not just its display. If setup fails, use Windows Terminal or launch with:\ncmd.exe /c \"chcp 65001 >nul & atomcode\"").into()
-        }
         Msg::CliSshAutomaticKeyLoadingFailedRun => {
             "SSH automatic key loading failed. Run `atomcode git-auth unlock` externally to diagnose; no password prompt or retry was attempted.".into()
         }
@@ -2935,9 +2932,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliFailedSaveConfig { path, error } => {
             format!("  ⚠ Failed to save config to {path}: {error}").into()
         }
-        Msg::CliFailedWriteCodingplanSyncMarker { error } => {
-            format!("  ⚠ Failed to write codingplan sync marker: {error}").into()
-        }
         Msg::CliNoPersistentConfigurationEntryModel { selection } => {
             format!("no persistent configuration entry for model `{selection}`").into()
         }
@@ -2971,9 +2965,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliReadParseModelConfiguration => "Cannot read or parse model configuration".into(),
         Msg::CliConfiguredDefaultModelMissingCatalog => {
             "Configured default model is missing from the catalog".into()
-        }
-        Msg::CliUnsupportedCapabilityNoticeVersion => {
-            "unsupported capability notice version".into()
         }
         Msg::CliReadSettingsCapabilityInspection => {
             "Cannot read settings for capability inspection".into()
@@ -3068,21 +3059,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliCoverageRecoveredFindingSReReview { added } => {
             format!("[coverage] recovered {added} finding(s) from the re-review").into()
         }
-        Msg::CliCoverageSkippedHighSignalUncoveredFiles { findings } => {
-            format!("[coverage] skipped — no high-signal uncovered files after filter (first_pass_findings={findings})").into()
-        }
         Msg::CliCoverageSkippedInitialPassIncomplete { incomplete_reasons } => {
             format!("[coverage] skipped — initial pass incomplete ({incomplete_reasons})").into()
         }
-        Msg::CliRetryApiErrorRetryingS { reason, backoff_secs, attempt, max_attempts } => {
-            format!("    [retry] API error {reason}; retrying in {backoff_secs}s ({attempt}/{max_attempts})").into()
-        }
-        Msg::CliOkRecoveredInterruptedStream => {
-            "    [ok] recovered from the interrupted stream".into()
-        }
-        Msg::CliRetrySafelyContinuingSavedProgress { attempt, max_attempts } => {
-            format!("    [retry] safely continuing from saved progress ({attempt}/{max_attempts})").into()
-        }
+        Msg::CliRetryApiErrorRetryingS { reason, backoff_secs, attempt, max_attempts } => format!("    [retry] Model service error ({reason}). Trying again in {backoff_secs}s ({attempt}/{max_attempts})").into(),
         Msg::CliFailedParseConfigToml => "failed to parse config.toml".into(),
         Msg::CliCannotReadConfigFile { path } => format!("cannot read config file: {path}").into(),
         Msg::CliMalformedConfigFile { path } => format!("malformed config file: {path}").into(),
@@ -3175,9 +3155,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliAutomationConversationBelongsCreateNewTask { previous_cwd } => {
             format!("automation conversation belongs to {previous_cwd}; create a new task to change its working directory").into()
         }
-        Msg::CliAutomationRuntimeNoPersistentSession => {
-            "automation runtime has no persistent session".into()
-        }
+        Msg::CliAutomationRuntimeNoPersistentSession => "the scheduled task has no session that can be saved".into(),
         Msg::CliResolveSessionWorkingDirectoryFilter => {
             "Resolve the session working directory filter".into()
         }
@@ -3216,7 +3194,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliEstimatedNext { at, time_zone } => {
             format!("Estimated next: {at} · {time_zone}").into()
         }
-        Msg::CliHostControlUnavailable => "host control unavailable".into(),
+        Msg::CliHostControlUnavailable => "the session is not responding".into(),
         Msg::CliWorkingDirectoryUnavailable => "working directory unavailable".into(),
         Msg::CliOpenSession { at } => format!("{at} · Open session").into(),
         Msg::CliPermissionsDefaultHostModel { permission_mode } => {
@@ -4219,9 +4197,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::TuiAtomcodeEarlierShellLinesOmitted { omitted } => {
             format!("[atomcode: {omitted} earlier shell lines omitted]").into()
         }
-        Msg::TuiSetWindowsConsoleUtfCodePages { input, output } => {
-            format!("Could not set Windows console UTF-8 code pages (input {input}, output {output}). Legacy console paths may alter pasted Unicode characters, including emoji. Launch with cmd.exe /c \"chcp 65001 >nul & atomcode\" or use Windows Terminal.").into()
-        }
+        Msg::TuiSetWindowsConsoleUtfCodePages { input, output } => format!("AtomCode did not start: this Windows console cannot use UTF-8, so pasted text would be damaged. Use Windows Terminal, or start with cmd.exe /c \"chcp 65001 >nul & atomcode\". (Code pages: input {input}, output {output})").into(),
         Msg::TuiThemeNotAutoDarkLight { value } => {
             format!("theme `{value}` is not auto, dark or light").into()
         }
@@ -4357,9 +4333,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunSessionWritingLogFailed2 { id, error } => {
             format!("session {id}: writing its log failed: {error}").into()
         }
-        Msg::RunSessionRuntimeHoldsNoLease { session_id } => {
-            format!("session {session_id}: this runtime holds no lease on it").into()
-        }
+        Msg::RunSessionRuntimeHoldsNoLease { session_id } => format!("session {session_id} is not open here").into(),
         Msg::RunSessionLogCannotKeptNotRun { session_id, error } => {
             format!("session {session_id}: its log cannot be kept, so it does not run: {error}").into()
         }
@@ -4377,7 +4351,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunModelNotSupportRestoredReasoningEffort { provider_name, effort } => {
             format!("Model {provider_name} does not support restored reasoning effort {effort}").into()
         }
-        Msg::RunInvalidQueueCheckpoint => "invalid queue checkpoint".into(),
+        Msg::RunInvalidQueueCheckpoint => "The saved queue of messages cannot be read".into(),
         Msg::RunInvalidDuplicateQueueReceipt => "invalid or duplicate queue receipt".into(),
         Msg::RunQualityUnavailableHost => "Quality is unavailable in this host.".into(),
         Msg::RunGoalRecheckUnavailable => "goal recheck is unavailable".into(),
@@ -4395,28 +4369,28 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunScheduledS { delay_seconds, reason } => {
             format!("scheduled in {delay_seconds}s: {reason}").into()
         }
-        Msg::RunStoppedNewToolEvidenceConsecutiveRounds { no_progress } => {
-            format!("stopped: no new tool evidence for {no_progress} consecutive rounds and the goal is still unmet. Check the blocker and provide a concrete next step.").into()
-        }
+        Msg::RunStoppedNewToolEvidenceConsecutiveRounds { no_progress } => format!("stopped: {no_progress} rounds in a row made no progress and it is not reached yet. Tell the model what to try next.").into(),
         Msg::RunGoal { note } => format!("goal {note}").into(),
+        Msg::RunEndedModelFailed => "the model request failed".into(),
+        Msg::RunEndedModelSilent => "the model did not answer in time".into(),
+        Msg::RunEndedLimited => "the model service is limiting requests".into(),
+        Msg::RunEndedRepeating => "the model kept repeating the same steps".into(),
+        Msg::RunEndedAtLimit => "the round reached its step limit".into(),
+        Msg::RunEndedCancelled => "cancelled".into(),
+        Msg::RunEndedEarly => "the round did not finish normally".into(),
         Msg::RunBoundedLoggedEvidenceRemainsInsufficientGoal { detail } => {
             format!("bounded logged evidence remains insufficient; goal retained: {detail}").into()
         }
         Msg::RunEvaluationRecoveryBudgetExhaustedGoalRetained { detail } => {
             format!("evaluation recovery budget exhausted; goal retained: {detail}").into()
         }
-        Msg::RunEvaluatorFailedGoalRetained { error } => {
-            format!("evaluator failed; goal retained: {error}").into()
-        }
-        Msg::RunGoalEvaluatorFailed { error } => format!("goal evaluator failed: {error}").into(),
+        Msg::RunEvaluatorFailedGoalRetained { error } => format!("whether it is reached could not be checked; the goal is kept, send a message to go on. Details: {error}").into(),
         Msg::RunAccountChanged => "account changed".into(),
         Msg::RunQuotaAccountChanged => "quota account changed".into(),
         Msg::RunMcpReconnectTaskFailed { error } => {
             format!("MCP reconnect task failed: {error}").into()
         }
-        Msg::RunSessionLogReadUndoRuntimeStopped { error, health } => {
-            format!("the session log could not be read for an undo; runtime stopped: {error}; canonical native session health check failed: {health}").into()
-        }
+        Msg::RunSessionLogReadUndoRuntimeStopped { error, health } => format!("The session file could not be read for the undo ({error}; {health}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
         Msg::RunRewindCheckpointUpdateFailed { error } => {
             format!("rewind checkpoint update failed: {error}").into()
         }
@@ -4438,42 +4412,25 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunCanonicalNativeSessionHealthCheckFailed { health } => {
             format!("; canonical native session health check failed: {health}").into()
         }
-        Msg::RunUndoPersistenceProvenSafeRuntimeStopped { error, detail } => {
-            format!("undo persistence could not be proven safe; runtime stopped: {error}{detail}").into()
-        }
+        Msg::RunUndoPersistenceProvenSafeRuntimeStopped { error, detail } => format!("The undo may not have been saved ({error}{detail}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
         Msg::RunUndoRollbackPersistenceFailed { error } => {
             format!("undo rollback persistence failed: {error}").into()
         }
-        Msg::RunUndoRollbackPersistenceFailedRuntimeStopped { error } => {
-            format!("undo rollback persistence failed; runtime stopped: {error}").into()
-        }
+        Msg::RunUndoRollbackPersistenceFailedRuntimeStopped { error } => format!("The undo could not be taken back ({error}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
         Msg::RunUndoRollbackFailed { rollback_error } => {
             format!("undo rollback failed: {rollback_error}").into()
         }
         Msg::RunSnapshotRestoreFailed { error } => {
             format!("; snapshot restore failed: {error}").into()
         }
-        Msg::RunConversationRestorePersistenceFailedRuntimeStopped { reason } => {
-            format!("conversation restore persistence failed; runtime stopped: {reason}").into()
-        }
+        Msg::RunConversationRestorePersistenceFailedRuntimeStopped { reason } => format!("The restored conversation could not be saved ({reason}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
         Msg::RunConversationRestoreRollbackFailed { rollback_error } => {
             format!("conversation restore rollback failed: {rollback_error}").into()
         }
-        Msg::RunCompactionPersistenceBecameUncertainRuntimeStopped { error } => {
-            format!("compaction persistence became uncertain; runtime stopped: {error}").into()
-        }
-        Msg::RunSessionPersistenceBecameUncertainRuntimeStopped { error } => {
-            format!("session persistence became uncertain; runtime stopped: {error}").into()
-        }
-        Msg::RunTurnFailedGoalRetainedSendMessage { reason } => {
-            format!("turn failed ({reason}); goal retained; send a message to continue").into()
-        }
-        Msg::RunMcpCleanupExceededShutdownBudgetServer { timed_out } => {
-            format!("MCP cleanup exceeded its shutdown budget for {timed_out} server(s); external resources may still be running.").into()
-        }
-        Msg::RunResumedPromptPreparedReplayStaysPending { error } => {
-            format!("the resumed prompt could not be prepared for replay: {error}; it stays pending and will be replayed when the runtime is rebuilt").into()
-        }
+        Msg::RunCompactionPersistenceBecameUncertainRuntimeStopped { error } => format!("The compacted conversation may not have been saved ({error}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
+        Msg::RunSessionPersistenceBecameUncertainRuntimeStopped { error } => format!("The session may not have been saved ({error}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
+        Msg::RunTurnFailedGoalRetainedSendMessage { reason } => format!("{reason}; the goal is kept, send a message to go on").into(),
+        Msg::RunResumedPromptPreparedReplayStaysPending { error } => format!("The unanswered message from last time could not be sent again. Open the session again to retry; the message is kept. Details: {error}").into(),
         Msg::RunCannotForkSession { error } => format!("cannot fork session: {error}").into(),
         Msg::RunPreparedSessionLeaseNot { id, other } => {
             format!("prepared session lease is for {id}, not {other}").into()
@@ -4504,9 +4461,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunSessionPersistenceBecameUncertainWhileStopping { error } => {
             format!("session persistence became uncertain while stopping the current agent: {error}").into()
         }
-        Msg::RunSessionPersistenceBecameUncertainWhileStopping2 { error } => {
-            format!("session persistence became uncertain while stopping the current agent; runtime stopped: {error}").into()
-        }
+        Msg::RunSessionPersistenceBecameUncertainWhileStopping2 { error } => format!("The session may not have been saved ({error}). The session was stopped so that nothing is lost. Check the free disk space and folder permissions, then open the session again.").into(),
 
         // ── errors and notices of the web service ──
         Msg::WebFailedLoadConfig { error } => format!("Failed to load config: {error}").into(),
@@ -4516,9 +4471,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "Provider name cannot contain /, \\, NUL, newline, carriage return, or tab".into()
         }
         Msg::WebFailedUpdateConfig { error } => format!("Failed to update config: {error}").into(),
-        Msg::WebModePreferencesSavedLiveApplicationFailed { error } => {
-            format!("Mode preferences saved, but live application failed: {error}. Reload before switching modes.").into()
-        }
+        Msg::WebModePreferencesSavedLiveApplicationFailed { error } => format!("The mode settings are saved, but the open session does not use them yet: {error}").into(),
         Msg::WebModelSelectionIdEmptyContainsInvalid => {
             "model selection id is empty or contains an invalid character".into()
         }
@@ -4526,9 +4479,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebProviderAccountNotFound { account_id } => {
             format!("provider account `{account_id}` not found").into()
         }
-        Msg::WebRuntimeProviderAccountsCannotModified => {
-            "runtime-only provider accounts cannot be modified".into()
-        }
+        Msg::WebRuntimeProviderAccountsCannotModified => "this account is only for the current run and cannot be changed".into(),
         Msg::WebModelCannotEmpty => "model cannot be empty".into(),
         Msg::WebContextWindowGreaterZero => "context_window must be greater than zero".into(),
         Msg::WebMaxTokensGreaterZero => "max_tokens must be greater than zero".into(),
@@ -4665,9 +4616,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebModelProxy { mode } => format!("  Model proxy:  {mode}\n").into(),
         Msg::WebSessionIdRequiredCost => "session_id required for cost".into(),
         Msg::WebSessionIdRequiredTodo => "session_id required for todo".into(),
-        Msg::WebQualityCommandRequiresCurrentLiveSession { error } => {
-            format!("Quality command requires the current live session: {error}").into()
-        }
+        Msg::WebQualityCommandRequiresCurrentLiveSession { error } => format!("The quality command works only in the open session: {error}").into(),
         Msg::WebSessionIdRequiredQuality => "session_id required for quality".into(),
         Msg::WebUnknownCommand { value } => format!("unknown command: {value}").into(),
         Msg::WebHomeSetGitSCredentialStore => {
@@ -4746,30 +4695,16 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "compact completed without a resumable session snapshot".into()
         }
         Msg::WebSessionNamingFailed { error } => format!("session naming failed: {error}").into(),
-        Msg::WebStreamInterruptedSafelyContinuingSavedProgress { attempt, max_attempts } => {
-            format!("stream interrupted; safely continuing from saved progress ({attempt}/{max_attempts})").into()
-        }
-        Msg::WebOutputLimitReachedAutomaticallyContinuing { attempt, max_attempts } => {
-            format!("output limit reached; automatically continuing ({attempt}/{max_attempts})").into()
-        }
         Msg::WebCompactFailed { error } => format!("compact failed: {error}").into(),
-        Msg::WebProviderReloadFailed { error } => format!("provider reload failed: {error}").into(),
-        Msg::WebProviderDeactivationFailed { error } => {
-            format!("provider deactivation failed: {error}").into()
-        }
-        Msg::WebSnapshotRestoreFailed { error } => {
-            format!("snapshot restore failed: {error}").into()
-        }
-        Msg::WebUndoFailed { error } => format!("undo failed: {error}").into(),
+        Msg::WebProviderReloadFailed { error } => format!("Could not switch the model: {error}").into(),
+        Msg::WebProviderDeactivationFailed { error } => format!("Could not stop using this model: {error}").into(),
+        Msg::WebSnapshotRestoreFailed { error } => format!("The conversation could not be restored: {error}").into(),
+        Msg::WebUndoFailed { error } => format!("Could not undo: {error}").into(),
         Msg::WebProviderLongerConfiguredSelectAvailableModel { provider } => {
             format!("Provider {provider} is no longer configured. Select an available model in chat before continuing.").into()
         }
-        Msg::WebConfigSavedLiveProviderSynchronizationFailed { error } => {
-            format!("Config saved, but live provider synchronization failed: {error}").into()
-        }
-        Msg::WebConfigSavedLiveProviderReloadFailed { error } => {
-            format!("Config saved, but live provider reload failed: {error}").into()
-        }
+        Msg::WebConfigSavedLiveProviderSynchronizationFailed { error } => format!("The configuration is saved, but the open session does not use it yet: {error}").into(),
+        Msg::WebConfigSavedLiveProviderReloadFailed { error } => format!("The configuration is saved, but the open session does not use it yet: {error}").into(),
         Msg::WebLiveEventSerializationFailed { error } => {
             format!("live event serialization failed: {error}").into()
         }
@@ -4798,26 +4733,20 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebLoadProviderConfigFailed { error } => {
             format!("load provider config failed: {error}").into()
         }
-        Msg::WebProviderReloadRejected { error } => {
-            format!("provider reload rejected: {error}").into()
-        }
+        Msg::WebProviderReloadRejected { error } => format!("Could not switch the model: {error}").into(),
         Msg::WebDetermineImageInputModel { error } => {
             format!("Cannot determine the image input model: {error}").into()
         }
-        Msg::WebLiveSubmitRejected { error } => format!("live submit rejected: {error}").into(),
+        Msg::WebLiveSubmitRejected { error } => format!("Your message was not sent: {error}").into(),
         Msg::WebRequestBodyNotRead { error } => {
             format!("the request body could not be read: {error}").into()
         }
         Msg::WebSessionIdNot { field, named } => {
             format!("`{field}` must be a session id, not {named}").into()
         }
-        Msg::WebSessionSwitchRejected { error } => {
-            format!("session switch rejected: {error}").into()
-        }
+        Msg::WebSessionSwitchRejected { error } => format!("Could not switch to this session: {error}").into(),
         Msg::WebProviderNotFound5 { provider } => format!("provider {provider} not found").into(),
-        Msg::WebProviderSessionRejected { error } => {
-            format!("provider session rejected: {error}").into()
-        }
+        Msg::WebProviderSessionRejected { error } => format!("Could not switch the model for this session: {error}").into(),
         Msg::WebStopCurrentTaskBeforeChangingMode => {
             "Stop the current task before changing a mode-bound model".into()
         }
@@ -4834,15 +4763,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebSaveProviderConfigFailed { error } => {
             format!("save provider config failed: {error}").into()
         }
-        Msg::WebProviderReloadRejectedConfigRollbackFailed { error, rollback } => {
-            format!("provider reload rejected: {error}; config rollback failed: {rollback}").into()
-        }
-        Msg::WebUserInputRequestNotAccepted { error } => {
-            format!("user input request was not accepted: {error}").into()
-        }
-        Msg::WebPolicyInterventionResolutionNotAccepted { error } => {
-            format!("policy intervention resolution was not accepted: {error}").into()
-        }
+        Msg::WebProviderReloadRejectedConfigRollbackFailed { error, rollback } => format!("The model could not be switched ({error}), and the settings could not be put back ({rollback})").into(),
+        Msg::WebUserInputRequestNotAccepted { error } => format!("Your answer was not delivered: {error}").into(),
+        Msg::WebPolicyInterventionResolutionNotAccepted { error } => format!("Your choice was not delivered: {error}").into(),
         Msg::WebCannotBuildHttpClient2 { error } => {
             format!("cannot build HTTP client: {error}").into()
         }
@@ -5103,7 +5026,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebWorkingDirectoryNotExist { working_dir } => {
             format!("working directory does not exist: {working_dir}").into()
         }
-        Msg::WebCannotStartRuntime { error } => format!("cannot start the runtime: {error}").into(),
+        Msg::WebCannotStartRuntime { error } => format!("the session could not start: {error}").into(),
         Msg::WebMcpNotBecomeReady { error } => format!("MCP did not become ready: {error}").into(),
         Msg::WebCannotSubmitTaskPrompt { error } => {
             format!("cannot submit the task prompt: {error}").into()
@@ -5217,7 +5140,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         }
         Msg::WebInvalidMcpServerList => "Invalid MCP server list".into(),
         Msg::WebLiveSessionRequired => "Live session required".into(),
-        Msg::WebRuntimeUnavailable { message } => format!("runtime unavailable: {message}").into(),
+        Msg::WebRuntimeUnavailable { message } => format!("the session is not responding: {message}").into(),
         Msg::WebChatSessionBecameActiveWhileTurn { session_id } => {
             format!("chat session {session_id} became active while this turn started").into()
         }
@@ -5230,9 +5153,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         }
         Msg::WebSessionCatalogTaskFailed { error } => {
             format!("session catalog task failed: {error}").into()
-        }
-        Msg::WebRejectedRuntimePerformRequestTryAgain { action } => {
-            format!("{action} rejected: the runtime could not perform the request. Try again.").into()
         }
         Msg::WebDirectoryNotExist { resolved } => {
             format!("Directory does not exist: {resolved}").into()
@@ -5275,9 +5195,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             format!("Failed to create session: {error}").into()
         }
         Msg::WebFailedSaveSession { error } => format!("Failed to save session: {error}").into(),
-        Msg::WebSessionCreatedLiveSwitchFailed { error } => {
-            format!("Session created, but live switch failed: {error}").into()
-        }
+        Msg::WebSessionCreatedLiveSwitchFailed { error } => format!("The session was created, but could not be opened: {error}").into(),
         Msg::WebUnsupportedMessageRole { role } => {
             format!("Unsupported message role: {role}").into()
         }
@@ -6142,7 +6060,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliSessionAlreadyOpenAnotherAtomcodeWindow { id } => format!("Session {id} is already open in another AtomCode window; close it there before switching.").into(),
         Msg::CliSessionFoundOneSessionsInvolvedSwitch => "Session not found: one of the sessions involved in this switch is no longer available. Refresh the session list and try again.".into(),
         Msg::CliSessionSProjectDirectoryUnavailableBelongs => "The session's project directory is unavailable or belongs to another storage bucket.".into(),
-        Msg::CliNewRuntimeNoSession => "the new runtime has no session".into(),
+        Msg::CliNewRuntimeNoSession => "the new session could not be opened".into(),
         Msg::CliOriginScopeDenyAllOrigins => "Origin scope: deny all origins.".into(),
         Msg::CliOriginScopeNotEnforcedStockBackend => "Origin scope: not enforced by the stock backend.".into(),
         Msg::CliOriginScopeDenyAllOriginsConfigured => "Origin scope: deny all origins (configured only).".into(),
@@ -6174,9 +6092,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliSetup { error } => format!("setup: {error}").into(),
         Msg::CliImport { error } => format!("import: {error}").into(),
         Msg::CliRunFailedSeeExecutionSessionDetails => "Run failed; see the execution session for details".into(),
-        Msg::CliRuntimeStoppedBeforeTurnTerminal => "runtime stopped before a turn terminal".into(),
+        Msg::CliRuntimeStoppedBeforeTurnTerminal => "the session stopped before the turn finished".into(),
         Msg::CliWarning { notice } => format!("Warning: {notice}").into(),
-        Msg::CliDevAutoUpdateDisabled => "[dev] auto-update disabled".into(),
         Msg::CliDefaultModel => "No default model.".into(),
         Msg::CliConfiguredModels => "No configured models.".into(),
         Msg::CliUtcScheduleZone { at, time_zone } => format!("~{at} (UTC; schedule zone: {time_zone})").into(),
@@ -6264,11 +6181,11 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunExternalSnapshotSessionMatchCanonicalNative { id } => format!("external snapshot for session {id} does not match the canonical native snapshot").into(),
         Msg::RunSkillsExtraDirsEntriesNonemptyPaths => "[skills] extra_dirs entries must be nonempty paths; ~user is not supported".into(),
         Msg::RunSkillsExpandExtraDirsUserHome => "[skills] cannot expand ~ in extra_dirs: user home is unavailable".into(),
-        Msg::RunSubagentRequestedBypassWithoutAllowanceContext { name } => format!("subagent: `{name}` requested bypass without allowance in this context; downgrading to read-only").into(),
-        Msg::RunSubagentUnknownPermissionUsingRead { name, p } => format!("subagent: `{name}` has unknown permission `{p}`; using read-only").into(),
-        Msg::RunSubagentSkipping { name, reason } => format!("subagent: skipping `{name}`: {reason}").into(),
-        Msg::RunSubagentSkippingTimeoutSecsPositive { name } => format!("subagent: skipping `{name}`: timeout_secs must be positive").into(),
-        Msg::RunSubagentSkippingExternalAgentUnknownKind { name, kind } => format!("subagent: skipping external agent `{name}` — unknown kind `{kind}`").into(),
+        Msg::RunSubagentRequestedBypassWithoutAllowanceContext { name } => format!("Subagent `{name}` asks to run without approval, which is not allowed here, so it can only read.").into(),
+        Msg::RunSubagentUnknownPermissionUsingRead { name, p } => format!("Subagent `{name}`: permission `{p}` in config.toml is not known, so it can only read.").into(),
+        Msg::RunSubagentSkipping { name, reason } => format!("Subagent `{name}` is not available: {reason}").into(),
+        Msg::RunSubagentSkippingTimeoutSecsPositive { name } => format!("Subagent `{name}` is not available: timeout_secs in config.toml has to be greater than 0.").into(),
+        Msg::RunSubagentSkippingExternalAgentUnknownKind { name, kind } => format!("Subagent `{name}` is not available: the kind `{kind}` in config.toml is not known.").into(),
         Msg::RunToolRequiresApprovalUnderOrdinarySafety => "This tool requires approval under the ordinary safety policy.".into(),
         Msg::RunProjectChangedApprovalStale => "The project changed; this approval is stale.".into(),
         Msg::RunWorkingDirectoryUnavailableApprovalRequired => "Working directory is unavailable; approval required.".into(),
@@ -6302,33 +6219,32 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunHumanWaiverPreviousResult { reason, reason2 } => format!("Human waiver: {reason}. Previous result: {reason2}").into(),
         Msg::RunPreviousProcessEndedWithoutCompletedVerification => "The previous process ended without completed verification.".into(),
         Msg::RunAnswerDeclined => "No answer (declined).".into(),
-        Msg::RunCodingRuntimeUnavailable => "coding runtime is unavailable".into(),
+        Msg::RunCodingRuntimeUnavailable => "the session is not running; open it again".into(),
         Msg::RunEndedActiveAgentNotStopSafely => "ended: active agent did not stop safely".into(),
         Msg::RunEndedSessionPersistenceBecameUncertain => "ended: session persistence became uncertain".into(),
-        Msg::RunRuntimeStoppedBeforeCanonicalSnapshotAvailable => "runtime stopped before a canonical snapshot was available".into(),
+        Msg::RunRuntimeStoppedBeforeCanonicalSnapshotAvailable => "the session stopped before the conversation could be read".into(),
         Msg::RunNativeSessionHealthProbePanicked => "native session health probe panicked".into(),
         Msg::RunCanonicalSnapshotChangedBeforeUndoRollback => "canonical snapshot changed before undo rollback".into(),
         Msg::RunNativeUndoRollbackLostSessionBinding => "native undo rollback lost its session binding".into(),
         Msg::RunCanonicalSnapshotChangedBeforeUndoCommit => "canonical snapshot changed before undo commit".into(),
-        Msg::RunRuntimeUnavailable => "runtime unavailable".into(),
-        Msg::RunRuntimeReplaced => "runtime replaced".into(),
-        Msg::RunRuntimeClosed => "runtime closed".into(),
+        Msg::RunRuntimeUnavailable => "the session is not running; open it again".into(),
+        Msg::RunRuntimeReplaced => "the session was replaced by another one".into(),
+        Msg::RunRuntimeClosed => "the session is closed".into(),
         Msg::RunEvaluatorTaskFailed => "evaluator task failed".into(),
         Msg::RunNotBuildEvaluatorProvider => "could not build evaluator provider".into(),
         Msg::RunForkSourceNoLongerCurrentSession => "fork source is no longer the current session".into(),
         Msg::RunForkRequiresPersistedSession => "fork requires a persisted session".into(),
         Msg::RunChangeProductDataDirectoriesWhileKeeping => "cannot change product data directories while keeping an active session; restart with the intended data directory and explicitly resume the session".into(),
-        Msg::RunMcpUnavailableRuntime => "MCP is unavailable in this runtime".into(),
+        Msg::RunMcpUnavailableRuntime => "MCP cannot be used in this session".into(),
         Msg::RunStopDelegatedAgentsBeforePausingResuming => "Stop delegated agents before pausing or resuming all MCP servers".into(),
-        Msg::RunResumedPromptHandedAgentReplayedWhen => "the resumed prompt could not be handed to the agent; it will be replayed when the runtime is rebuilt".into(),
-        Msg::RunResumedPromptReplayedBecauseConversationMoved => "the resumed prompt was not replayed because the conversation moved on".into(),
-        Msg::RunRuntimeExited => "runtime exited".into(),
+        Msg::RunResumedPromptHandedAgentReplayedWhen => "The unanswered message from last time could not be sent again. Open the session again to retry; the message is kept.".into(),
+        Msg::RunResumedPromptReplayedBecauseConversationMoved => "The unanswered message from last time was not sent again, because the conversation has moved on.".into(),
+        Msg::RunRuntimeExited => "the session has ended".into(),
         Msg::RunEndedKernelEventStreamClosed => "ended: kernel event stream closed".into(),
         Msg::RunKernelEventStreamClosedBeforeSnapshot => "kernel event stream closed before snapshot terminal".into(),
         Msg::RunContinuingAfterAutonomousWakeup => "continuing after an autonomous wakeup".into(),
         Msg::RunFollowUpRequiresPersistentSourceSession => "follow-up requires a persistent source session".into(),
-        Msg::RunEnded { reason } => format!("ended: {reason}").into(),
-        Msg::RunLoopQuotaRecoveryScheduledAccountBinding => "loop quota recovery not scheduled: account binding or recovery budget unavailable".into(),
+        Msg::RunLoopQuotaRecoveryScheduledAccountBinding => "The loop has stopped: the quota is used up. Start it again with /loop once it is back.".into(),
         Msg::RunQuotaAccountUnavailableAutomaticRecoveryPaused => "quota account unavailable; automatic recovery paused; goal retained".into(),
         Msg::RunProviderRecoveryBudgetExhaustedGoalRetained => "provider recovery budget exhausted; goal retained; check provider/network and send a message to continue".into(),
         Msg::RunQuotaResetExceedsRecoveryBudgetGoal => "quota reset exceeds the recovery budget; goal retained".into(),
@@ -6343,9 +6259,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunQualityCurrentlySupportsOrdinaryTasksDisable => "Quality currently supports ordinary tasks only; disable it before starting goal/loop.".into(),
         Msg::RunGoalChanged => "The goal has changed".into(),
         Msg::RunSupersededGoal => "superseded by /goal".into(),
-        Msg::RunRuntimeReconfigured => "runtime reconfigured".into(),
+        Msg::RunRuntimeReconfigured => "the session settings changed".into(),
         Msg::RunSessionResumePreflightTimedOutAfter => "session resume preflight timed out after 30 seconds".into(),
-        Msg::RunInstructionsFilesDiskChangedSkillReload => "[instructions] Files on disk changed; skill reload kept this session's loaded instructions. Resume the session to load the edited instructions.".into(),
+        Msg::RunInstructionsFilesDiskChangedSkillReload => "The project instruction files (such as AGENTS.md) have changed. This session keeps the old ones; open the session again to use the new ones.".into(),
         Msg::RunProviderDeactivated => "provider deactivated".into(),
         Msg::RunProviderReconfigurationTimedOutWhileStopping => "provider reconfiguration timed out while stopping the active agent; the latest conversation snapshot could not be verified".into(),
         Msg::RunMcpPausedSessionResumeMcpFirst => "MCP is paused for this session; resume MCP first".into(),
@@ -6370,28 +6286,28 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunReadingSourceTimedOutFailed => "reading source timed out or failed".into(),
         Msg::RunCommandNotAcceptImages => "This command does not accept images".into(),
         Msg::RunCatalogUnavailable => "catalog unavailable".into(),
-        Msg::RunLoopStoppedContinuationDispatchFailed => "loop stopped: continuation dispatch failed".into(),
-        Msg::RunContinuationDispatchFailed => "continuation dispatch failed".into(),
+        Msg::RunLoopStoppedContinuationDispatchFailed => "The loop has stopped: it could not go on by itself. Start it again with /loop.".into(),
+        Msg::RunContinuationDispatchFailed => "it could not go on by itself".into(),
         Msg::RunAutomaticGoalRecoveryProgress => "automatic goal recovery in progress".into(),
         Msg::RunQuotaStillUnavailableUnknownRecoveryBudget => "quota still unavailable or unknown; recovery budget exhausted; goal retained".into(),
         Msg::RunQuotaAccountChangedSignedOutAutomatic => "quota account changed or signed out; automatic recovery paused; goal retained".into(),
         Msg::RunRecoveryTimeBudgetExhaustedGoalRetained => "recovery time budget exhausted; goal retained".into(),
-        Msg::RunAutomaticRecoveryBlockedResolveRuntimePending => "automatic recovery blocked; resolve the runtime or pending policy first".into(),
-        Msg::RunLoopQuotaAccountChangedSignedOut => "loop quota account changed or signed out".into(),
-        Msg::RunLoopQuotaUnavailableUnknownRecoveryBudget => "loop quota unavailable or unknown; recovery budget exhausted".into(),
-        Msg::RunLoopQuotaContinuationDispatchFailed => "loop quota continuation dispatch failed".into(),
+        Msg::RunAutomaticRecoveryBlockedResolveRuntimePending => "could not go on automatically: a safety question is still waiting for your answer".into(),
+        Msg::RunLoopQuotaAccountChangedSignedOut => "The loop has stopped: the account changed or was signed out. Start it again with /loop.".into(),
+        Msg::RunLoopQuotaUnavailableUnknownRecoveryBudget => "The loop has stopped: the quota is still not back after several tries. Start it again with /loop later.".into(),
+        Msg::RunLoopQuotaContinuationDispatchFailed => "The loop has stopped: it could not go on after the quota came back. Start it again with /loop.".into(),
         Msg::RunQuotaRestoredContinuingInterruptedIteration => "quota restored; continuing the interrupted iteration".into(),
-        Msg::RunLoopQuotaRecoveryBlockedBudgetExhausted => "loop quota recovery blocked or budget exhausted".into(),
-        Msg::RunGoalStoppedContinuationDispatchFailed => "goal stopped: continuation dispatch failed".into(),
+        Msg::RunLoopQuotaRecoveryBlockedBudgetExhausted => "The loop has stopped: the quota did not come back. Start it again with /loop later.".into(),
+        Msg::RunGoalStoppedContinuationDispatchFailed => "The goal has stopped: it could not go on by itself. Set it again with /goal.".into(),
         Msg::RunWaitingTeamMembersStillWorking => "waiting for the team members still working".into(),
         Msg::RunWaitingExplicitlyRequestedBackgroundCompletion => "waiting for explicitly requested background completion".into(),
-        Msg::RunRuntimeShutdown => "runtime shutdown".into(),
+        Msg::RunRuntimeShutdown => "the session was closed".into(),
         Msg::RunPatchExceedsMibImportLimit => "patch exceeds 8 MiB import limit".into(),
         Msg::RunPluginCommandChangedUnavailable => "Plugin command changed or is unavailable".into(),
-        Msg::RunCodingRuntimeAssembleFailed { error } => format!("coding runtime assemble failed: {error}").into(),
-        Msg::RunCodingRuntimeProviderFailed { error } => format!("coding runtime provider failed: {error}").into(),
-        Msg::RunSessionAlreadyUseAnotherRuntime { id } => format!("session {id} is already in use by another runtime").into(),
-        Msg::RunCodingRuntimePrepareFailed { error } => format!("coding runtime prepare failed: {error}").into(),
+        Msg::RunCodingRuntimeAssembleFailed { error } => format!("the session could not start: {error}").into(),
+        Msg::RunCodingRuntimeProviderFailed { error } => format!("the model service could not be used: {error}").into(),
+        Msg::RunSessionAlreadyUseAnotherRuntime { id } => format!("session {id} is already in use in another window or editor; close it there first").into(),
+        Msg::RunCodingRuntimePrepareFailed { error } => format!("the session could not start: {error}").into(),
         Msg::RunBuildAccessAtomgitGatewayUseOfficial => "this build cannot access the AtomGit gateway — use an official build or switch provider".into(),
         Msg::RunProviderAuthenticationRequiredRunLogin => "provider authentication required — run /login".into(),
         Msg::RunSignedOutRunLoginProvider => "signed out — run /login or /provider".into(),
@@ -6401,16 +6317,16 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RunCodeRewindUnavailable { reason } => format!("code rewind is unavailable: {reason}").into(),
         Msg::RunRewindPointTurnUnavailable { turn_id } => format!("rewind point for turn {turn_id} is unavailable").into(),
         Msg::RunCannotUndoPromptUserPromptsAvailable { requested, available } => format!("cannot undo prompt {requested}; only {available} user prompts are available").into(),
-        Msg::RunRuntimeReconfigurationFailed { message } => format!("runtime reconfiguration failed: {message}").into(),
+        Msg::RunRuntimeReconfigurationFailed { message } => format!("the new settings could not be applied: {message}").into(),
         Msg::RunSessionReferenceUnavailable { message } => format!("session reference unavailable: {message}").into(),
         Msg::RunProviderUnavailable { reason } => format!("provider unavailable: {reason}").into(),
         Msg::RunKernelCommandDeliveryFailed => "kernel command delivery failed".into(),
         Msg::RunSecurityPolicyRecoveryActionNotAvailable => "security policy recovery action is not available".into(),
         Msg::RunNoSecurityPolicyInterventionPending => "no security policy intervention is pending".into(),
         Msg::RunRuntimeRequestStale { id } => format!("runtime request {id} is stale").into(),
-        Msg::RunCodingRuntimeOperationCancelled => "coding runtime operation was cancelled".into(),
+        Msg::RunCodingRuntimeOperationCancelled => "the operation was cancelled".into(),
         Msg::RunPreviousTurnStillStopping => "the previous turn is still stopping".into(),
-        Msg::RunCodingRuntimeBusy => "coding runtime is busy".into(),
+        Msg::RunCodingRuntimeBusy => "the session is busy; wait for the current work to finish, then try again".into(),
         Msg::RunEmptyResponse => "empty response".into(),
         Msg::RunNoProgressS => "no progress for 30s".into(),
         Msg::RunRequestFailed => "request failed".into(),
@@ -6486,7 +6402,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebChatTaskFailed => "chat task failed".into(),
         Msg::WebRequestIdAlreadyActiveChatOperation => "This request id already has an active chat operation".into(),
         Msg::WebSessionAlreadyActiveChatOperation => "This session already has an active chat operation".into(),
-        Msg::WebCodingRuntimeEventStreamClosedBefore => "coding runtime event stream closed before turn terminal".into(),
+        Msg::WebCodingRuntimeEventStreamClosedBefore => "the session stopped before the turn finished".into(),
         Msg::WebRequiresApproval => "Requires approval".into(),
         Msg::WebFailedDeleteSessionCheckAtomcodeLogs => "Failed to delete the session. Check the AtomCode logs for details.".into(),
         Msg::WebFailedReleaseCurrentSessionBeforeDeleting => "Failed to release the current session before deleting it.".into(),
@@ -6514,23 +6430,23 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebSessionSwitch => "Session switch".into(),
         Msg::WebDirectory { resolved } => format!("Not a directory: {resolved}").into(),
         Msg::WebPreviousDirectoryGoBack => "No previous directory to go back to".into(),
-        Msg::WebRuntimeStateChangedWhileRequestFlight => "The runtime state changed while this request was in flight. Try again.".into(),
-        Msg::WebRuntimeBindingStaleSessionReplacedRefresh => "The runtime binding is stale: the session may have been replaced. Refresh and try again.".into(),
-        Msg::WebCodingRuntimeUnavailableRestartDaemonOpen => "The coding runtime is unavailable. Restart the daemon or open a new session, then try again.".into(),
-        Msg::WebCodingRuntimeAttachedProjectYetStart => "No coding runtime is attached to this project yet. Start a session first, then try again.".into(),
-        Msg::WebCurrentSessionStillWorkingTurnCompaction => "The current session is still working (a turn or a compaction). Try again in a moment.".into(),
+        Msg::WebRuntimeStateChangedWhileRequestFlight => "The session changed while this was being done. Try again.".into(),
+        Msg::WebRuntimeBindingStaleSessionReplacedRefresh => "This session has been closed or replaced. Refresh the page and try again.".into(),
+        Msg::WebCodingRuntimeUnavailableRestartDaemonOpen => "The session is not responding. Open a new session, or restart AtomCode, then try again.".into(),
+        Msg::WebCodingRuntimeAttachedProjectYetStart => "No session is open in this project yet. Start one, then try again.".into(),
+        Msg::WebCurrentSessionStillWorkingTurnCompaction => "The current session is still working. Wait for it to finish, or stop it, then try again.".into(),
         Msg::WebCrossOriginRequestRefusedOriginServer => "cross-origin request refused: this origin is not the server's own".into(),
         Msg::WebRequestRefusedServerAnswersLocalhost => "request refused: this server answers on localhost only".into(),
         Msg::WebSessionIdRequired => "session_id required".into(),
         Msg::WebRefreshMcpStatusConfirmProjectBefore => "Refresh MCP status and confirm the project before trusting it.".into(),
         Msg::WebRefreshMcpStatusSendProjectBefore => "Refresh MCP status and send its project before trusting it.".into(),
-        Msg::WebLiveRuntimeUnavailable => "The live runtime is unavailable".into(),
+        Msg::WebLiveRuntimeUnavailable => "The session is not running. Open it again.".into(),
         Msg::WebLiveSessionChanged => "The live session has changed".into(),
         Msg::WebInvalidGoalId => "Invalid goal ID".into(),
         Msg::WebGoalConditionEmpty => "goal condition is empty".into(),
         Msg::WebRunningChatNotSwitched => "The running chat could not be switched".into(),
         Msg::WebTurnRunningStopBeforeSwitchingModel => "a turn is running; stop it before switching the model".into(),
-        Msg::WebLiveRuntimeUnavailable2 => "live runtime unavailable".into(),
+        Msg::WebLiveRuntimeUnavailable2 => "The session is not running. Open it again.".into(),
         Msg::WebLiveSessionBindingChanged => "live session binding changed".into(),
         Msg::WebObject => "an object".into(),
         Msg::WebArray => "an array".into(),
@@ -6538,13 +6454,14 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebAuthenticationFailed => "authentication failed".into(),
         Msg::WebBuildCannotAuthenticateGateway => "this build cannot authenticate with the gateway".into(),
         Msg::WebConfigSavedActiveTurnKeepsCurrent => "Config saved. The active turn keeps its current provider; the updated configuration will be checked on the next message or explicit model switch.".into(),
-        Msg::WebCodingRuntimeStopped { reason, which } => format!("coding runtime stopped: {reason}{which}").into(),
-        Msg::WebRecoveredInterruptedStream => "recovered from the interrupted stream".into(),
-        Msg::WebCodingRuntimeStoppedBeforeTurnTerminal => "coding runtime stopped before turn terminal".into(),
+        Msg::WebCodingRuntimeStopped => "This session has stopped. Open it again to go on.".into(),
+        Msg::WebRequestNoLongerWaiting => "This question is no longer waiting for an answer. It was answered elsewhere or cancelled.".into(),
+        Msg::WebNothingRunning => "Nothing is running at the moment.".into(),
+        Msg::WebCodingRuntimeStoppedBeforeTurnTerminal => "the session stopped before the turn finished".into(),
         Msg::WebPermissionsDefaultModeNotKnownSetting => "permissions.default_mode is not a known setting".into(),
-        Msg::WebRuntimeNoSessionId => "runtime has no session id".into(),
+        Msg::WebRuntimeNoSessionId => "the session has no ID".into(),
         Msg::WebSessionSnapshotPending => "session snapshot pending".into(),
-        Msg::WebRuntimeStopped => "runtime stopped".into(),
+        Msg::WebRuntimeStopped => "The session is not running. Open it again.".into(),
         Msg::WebQualityCommandTargetsDifferentSession => "Quality command targets a different session.".into(),
         Msg::WebLoginCredentialPersistenceStateIncomplete => "Login credential persistence state is incomplete".into(),
         Msg::WebLoginSessionStateIncomplete => "Login session state is incomplete".into(),
@@ -6552,7 +6469,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebMarketNotConfigured => "market not configured".into(),
         Msg::WebForkLeaseNotMatchRequestedSession => "fork lease does not match requested session".into(),
         Msg::WebMissingPendingForkLease => "missing pending fork lease".into(),
-        Msg::WebFailedStopPreviousLiveRuntime => "failed to stop previous live runtime".into(),
+        Msg::WebFailedStopPreviousLiveRuntime => "the previous session could not be stopped".into(),
         Msg::WebSymlinksUnixFeature => "symlinks are a unix feature".into(),
         Msg::WebPackagesRootNoParent => "packages root has no parent".into(),
         Msg::WebRequiresInstallBeforePackage { name, missing, which } => format!("{name} requires {missing} — install {which} before this package").into(),
@@ -6860,7 +6777,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::AcpUndoOnly { turns } => format!("undo: only {turns} turn(s) to go back to").into(),
         Msg::AcpUndoBefore { prompt } => format!("undo: back to before `{prompt}`").into(),
         Msg::AcpUndoOne => "undo: back one turn".into(),
-        Msg::AcpUndoUnknownAnswer => "the host gave an answer this version does not know".into(),
+        Msg::AcpUndoUnknownAnswer => "the undo gave a result this version does not know".into(),
         Msg::AcpUndoFailed { why } => format!("undo failed: {why}").into(),
         Msg::AcpCompactRequested { cwd } => format!("compact requested for {cwd}; the next request continues on the compacted context").into(),
         Msg::AcpCompactFailed { error } => format!("compact failed: {error}").into(),
@@ -6976,7 +6893,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliPlanStatus { status } => format!("CodingPlan: {status}").into(),
         Msg::CliPlanWindow { hours, metric, percent, resets } => format!("{hours}h {metric}  {percent}% used  resets {resets}").into(),
         Msg::CliPlanWindowUsedUp { hours, metric, percent, resets } => format!("{hours}h {metric}  {percent}% used (exhausted)  resets {resets}").into(),
-        Msg::CliCoverageSkipped => "[coverage] skipped — --no-coverage".into(),
         Msg::CliFindingCounts { findings, p0, p1, p2, p3 } => format!("{findings} finding(s): {p0} P0, {p1} P1, {p2} P2, {p3} P3\n\n").into(),
         Msg::ReviewActivity => "review".into(),
         Msg::ReviewActivityFindings { findings } => format!("{findings} findings").into(),

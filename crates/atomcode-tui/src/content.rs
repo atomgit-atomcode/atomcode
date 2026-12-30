@@ -3892,16 +3892,6 @@ fn table_row_wrapped(line: &str, w: u16, style: Style, lead: &str) -> Option<Vec
     Some(out)
 }
 
-impl CommandSaid {
-    fn refusal_style(&self) -> Style {
-        if atomcode_capabilities::instructions::is_empty_instruction_notice(&self.text) {
-            crate::theme::fg(Role::Warning)
-        } else {
-            bad()
-        }
-    }
-}
-
 impl Content for CommandSaid {
     fn kind(&self) -> &'static str {
         "command"
@@ -3918,7 +3908,7 @@ impl Content for CommandSaid {
         // 不 refused 的那种是"我说了一件事"(`/review 已经在后台启动…`),在对话里该读
         // 得像一句话而不是一条会淡掉的提示:正常前景色,前头带一个圆点。空指令文件只需提醒，读取失败仍用红字。
         let style = match self.refused {
-            true => self.refusal_style(),
+            true => bad(),
             false => Style::new(),
         };
         let lead = match self.refused {
@@ -3943,11 +3933,7 @@ impl Content for CommandSaid {
         let w = ctx.width;
         Line::styled(
             width::take_width(first_line(&self.text), w as usize),
-            if self.refused {
-                self.refusal_style()
-            } else {
-                muted()
-            },
+            if self.refused { bad() } else { muted() },
         )
     }
 }
@@ -4646,6 +4632,19 @@ impl Content for TurnEndBlock {
         {
             said = t(Msg::StopContextFull).into_owned();
         }
+        // A run that ended with its process, closed on the next open: nothing
+        // failed, and the line says all there is.
+        let unfinished = self.stop == StopReason::InternalError
+            && self
+                .error
+                .as_deref()
+                .is_some_and(crate::provider_notice::is_unfinished_run);
+        let (mark, style) = if unfinished {
+            said = t(Msg::StopUnfinished).into_owned();
+            (Glyph::Interrupted, muted())
+        } else {
+            (mark, style)
+        };
         let clean = matches!(self.stop, StopReason::Stopped) && self.open_items == 0;
         let open_items_stop = matches!(self.stop, StopReason::Stopped) && self.open_items > 0;
         // When it ended rides beside the word for a clean finish
@@ -4703,7 +4702,7 @@ impl Content for TurnEndBlock {
         // provider sentence wrapped there was a block of it. Wrapped to the
         // width however long it is, so a cause is never cut to nothing. Before
         // the figures, which are what it cost and not why it stopped.
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error.as_ref().filter(|_| !unfinished) {
             let gutter = format!("  {} ", caps.g(Glyph::Gutter));
             out.extend(wrapped(error, w, Style::new(), &gutter));
         }
@@ -5292,33 +5291,6 @@ mod tests {
             open.iter().any(|l| l.plain().contains("line two")),
             "the recognition is there when opened"
         );
-    }
-
-    #[test]
-    fn empty_instructions_are_yellow_but_unreadable_instructions_stay_red() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = wctx(160, false);
-        for (bytes, role) in [
-            (b" ".as_slice(), Role::Warning),
-            (b"\xff".as_slice(), Role::Error),
-        ] {
-            std::fs::write(dir.path().join("AGENTS.md"), bytes).unwrap();
-            let loaded = atomcode_capabilities::instructions::load_instructions(
-                &dir.path().join("home"),
-                dir.path(),
-            );
-            let block = CommandSaid {
-                text: loaded.warnings().pop().unwrap(),
-                refused: true,
-            };
-            let color = Some(Color::role(role));
-            assert_eq!(block.summary(&ctx).spans[0].style.fg, color);
-            assert!(block
-                .lines(&ctx)
-                .iter()
-                .flat_map(|row| &row.spans)
-                .any(|span| span.text.contains("selected instruction") && span.style.fg == color));
-        }
     }
 
     /// An address a command says is a link on every row it wraps onto.
@@ -6316,7 +6288,7 @@ mod tests {
             .map(|l| l.plain())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("模型服务错误"), "{text}");
+        assert!(text.contains("模型请求失败"), "{text}");
         assert!(
             text.contains("nodename nor servname"),
             "the cause must reach the screen:\n{text}"
@@ -6342,7 +6314,7 @@ mod tests {
         };
         let lines = short.lines(&crate::block::RenderCtx::bare(100));
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].plain().contains("模型服务错误"));
+        assert!(lines[0].plain().contains("模型请求失败"));
         assert!(!lines[0].plain().contains("quota reached"));
         assert_eq!(lines[1].plain().trim_end(), "  ⎿ quota reached");
         let cause = lines[1]
@@ -6417,7 +6389,7 @@ mod tests {
         );
 
         let internal = drawn(StopReason::InternalError);
-        assert!(internal.contains("内部错误"), "{internal}");
+        assert!(internal.contains("内部出错"), "{internal}");
         let unsound = drawn(StopReason::InvariantViolated);
         assert!(
             unsound.contains("不宜再续"),
@@ -6443,7 +6415,7 @@ mod tests {
         );
 
         let failed = drawn(StopReason::ProviderError);
-        assert!(failed.contains("模型服务错误"), "{failed}");
+        assert!(failed.contains("模型请求失败"), "{failed}");
 
         // Every reason is one of two outcomes, and the mark says which. The clean
         // end wears the `✻` sparkle; nothing cut short does.
@@ -6561,7 +6533,7 @@ mod tests {
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         assert_eq!(lines.len(), 1, "nothing to say means no extra row");
         let text = drawn(&block, 80);
-        assert!(text.contains("模型服务错误"), "{text:?}");
+        assert!(text.contains("模型请求失败"), "{text:?}");
         for absent in ["轮", "工具", "tokens", "缓存"] {
             assert!(!text.contains(absent), "{absent} in {text:?}");
         }

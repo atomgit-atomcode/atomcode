@@ -237,7 +237,7 @@ mcp = [
 # The project-instructions loader alone (AGENTS.md / CLAUDE.md / .atomcode.md).
 # Uses the config leaf for bounded file reads; callers do not need the session
 # subsystem to read a repository's standing instructions.
-instructions = ["dep:atomcode-config"]
+instructions = ["dep:atomcode-i18n", "dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []

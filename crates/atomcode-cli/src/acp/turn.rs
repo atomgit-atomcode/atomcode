@@ -564,14 +564,19 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                         _ => None,
                     }
                 }
-                Some(AgentEvent::Error { message, .. }) => {
-                    last_error = Some(message);
+                Some(AgentEvent::Error { message, retryable, .. }) => {
+                    // Only a model request says whether trying again can help.
+                    last_error = Some(if retryable.is_some() {
+                        atomcode_i18n::provider_error::advice_with_original(&message)
+                    } else {
+                        message
+                    });
                     None
                 }
                 Some(AgentEvent::Rejected { command, error }) if waiting.as_ref().is_some_and(|prompt| prompt.id == command) => {
                     Some(match error {
                         CommandError::NotRunning => Outcome::stopped(StopReason::Cancelled),
-                        error => Outcome::failed(format!("acp: runtime rejected prompt: {error:?}")),
+                        error => Outcome::failed(atomcode_tui::commands::refusal_words(&error)),
                     })
                 }
                 Some(event @ AgentEvent::Invoked { .. }) => {

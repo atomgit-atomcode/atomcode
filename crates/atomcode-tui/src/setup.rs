@@ -45,9 +45,6 @@ pub trait Setup: Send + Sync {
     async fn cancel(&self) -> Result<String, String> {
         Err(t(Msg::CliSetupOperationRunning).into())
     }
-    async fn dismiss(&self, _root: &std::path::Path) -> Result<String, String> {
-        Ok(String::new())
-    }
 }
 
 #[derive(Debug, Clone)]

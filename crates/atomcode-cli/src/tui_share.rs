@@ -70,7 +70,7 @@ pub fn follow_with<T>(next: Arc<dyn Live>, commit: impl FnOnce() -> T) -> Result
                 SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
             },
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
         *guard = Some(binding);
         atomcode_daemon::live_set_mode(mode);
         Ok(committed.expect("successful handover committed the driver"))
@@ -152,7 +152,7 @@ fn attach_configured(
             fingerprint,
             Arc::new(handle.clone()),
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
         *bound = Some(binding.clone());
         atomcode_daemon::live_set_mode(mode);
         // Keep sink and pump registration under the binding lock too: a detach
@@ -195,7 +195,7 @@ fn detach_binding(expected: Option<&LiveBinding>) -> Result<bool, String> {
         return Ok(false);
     }
     atomcode_daemon::native_live::unregister_embedded_runtime(binding)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
     *guard = None;
     if let Some(pump) = relay_pump().lock().expect("pump poisoned").take() {
         pump.abort();

@@ -845,7 +845,7 @@ async fn extra_skill_roots_and_loaded_instruction_status_survive_a_live_reload()
     assert_eq!(
         warnings
             .iter()
-            .filter(|w| w.contains("Files on disk changed"))
+            .filter(|w| w.contains("have changed. This session keeps the old ones"))
             .count(),
         1,
         "{warnings:?}"
@@ -1340,7 +1340,7 @@ async fn a_failed_write_to_the_log_stops_the_session() {
             CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Error {
                 message,
                 ..
-            }) => stopped |= message.contains("runtime stopped"),
+            }) => stopped |= message.contains("session was stopped"),
             CodingRuntimeEvent::TurnFinished(_) => break,
             _ => {}
         }
@@ -3548,7 +3548,7 @@ async fn a_heavy_resumed_session_is_said_once_and_not_logged() {
         }
     }
     assert_eq!(hints.len(), 1, "{hints:?}");
-    assert!(hints[0].contains("resumed with"), "{hints:?}");
+    assert!(hints[0].contains("already uses"), "{hints:?}");
     runtime.handle.shutdown().await.unwrap();
     let _ = runtime.task.await;
     let log = SessionManager::for_project(
@@ -5827,9 +5827,8 @@ async fn recovers_abandoned_progress(how: ColdResume) {
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("1 with an unknown result")
-                && warning.contains("1 completed, 1 in progress, 1 pending")
-                && warning.contains("finish fix")),
+            .any(|warning| warning.contains("did not close normally")
+                && warning.contains("check them before going on")),
         "{warnings:?}"
     );
     let seen = recorder.last_request();

@@ -40,8 +40,6 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     let mut answered = HashSet::new();
     let mut calls = Vec::new();
     let mut names = BTreeMap::new();
-    let mut last_confirmed = None;
-    let mut results = 0;
     for logged in atomcode_kernel::session::retained_events(events)
         .filter(|logged| logged.event.turn() == turn)
     {
@@ -77,19 +75,8 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
             SessionEvent::ToolStarted { round, call, .. } => {
                 names.insert((*round, call.id.clone()), call.name.clone());
             }
-            SessionEvent::ToolResultLogged {
-                round,
-                call_id,
-                is_error,
-                ..
-            } => {
-                let key = (*round, call_id.clone());
-                if answered.insert(key.clone()) {
-                    results += 1;
-                }
-                if !is_error {
-                    last_confirmed = names.get(&key).cloned();
-                }
+            SessionEvent::ToolResultLogged { round, call_id, .. } => {
+                answered.insert((*round, call_id.clone()));
             }
             _ => {}
         }
@@ -105,18 +92,7 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
         .find(|(round, (text, reasoning))| {
             !completed.contains(round) && (!text.is_empty() || !reasoning.is_empty())
         });
-    let mut detail = t(Msg::SessionRecovered {
-        replies: completed.len() + usize::from(recovered_reply.is_some()),
-        results,
-        unknown: unknown.len(),
-    })
-    .into_owned();
-    if let Some(name) = last_confirmed {
-        detail.push('\n');
-        detail.push_str(&t(Msg::SessionRecoveredLastTool {
-            name: &summary_label(&name),
-        }));
-    }
+    let mut detail = t(Msg::SessionRecovered).into_owned();
     if !unknown.is_empty() {
         let shown: Vec<_> = unknown
             .iter()
@@ -161,10 +137,7 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     facts.push(SessionEvent::TurnEnd {
         turn,
         stop: StopReason::InternalError,
-        error: Some(
-            "Runtime exited before this turn finished; execution was not automatically resumed."
-                .into(),
-        ),
+        error: Some(t(Msg::SessionStoppedUnfinished).into_owned()),
     });
     facts
 }
@@ -310,7 +283,7 @@ mod tests {
         );
         let lease = manager.acquire_lease("recovery").unwrap();
         let summary = manager.recover_interrupted_turn(&lease).unwrap().unwrap();
-        assert!(summary.contains("1 saved replies"), "{summary}");
+        assert_eq!(summary, t(Msg::SessionRecovered));
         let stored = manager.load_events("recovery").unwrap();
         assert!(stored.iter().any(
             |e| matches!(&e.event, SessionEvent::PartialReply { text, .. } if text == "已查到根因")
@@ -391,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_distinguishes_recorded_results_success_and_unknown_calls() {
+    fn the_summary_names_only_the_calls_whose_result_is_unknown() {
         let mut events = start();
         events.push(SessionEvent::AssistantMessage {
             turn: 1,
@@ -428,18 +401,11 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(
-            detail.contains("2 tool results, 1 with an unknown result"),
-            "{detail}"
-        );
-        assert!(
-            detail.contains("Last confirmed tool: read_file"),
-            "{detail}"
-        );
-        assert!(
-            detail.contains("Calls with an unknown result: write_file"),
-            "{detail}"
-        );
+        let unknown = t(Msg::SessionRecoveredUnknown {
+            names: "write_file",
+            more: false,
+        });
+        assert_eq!(*detail, format!("{}\n{unknown}", t(Msg::SessionRecovered)));
         assert!(!detail.contains("private-"));
         assert_eq!(
             summary_label(&format!("\x1b\n{}", "字".repeat(100)))
@@ -483,7 +449,7 @@ mod tests {
         let facts = recovery_facts(&log(events));
         assert_eq!(facts.iter().filter(|e| matches!(e, SessionEvent::ToolResultLogged { round: 2, call_id, .. } if call_id == "reused")).count(), 1);
         assert!(facts.iter().any(
-            |e| matches!(e, SessionEvent::Notice { detail, .. } if detail.contains("1 with an unknown result"))
+            |e| matches!(e, SessionEvent::Notice { detail, .. } if detail.matches("bash").count() == 1)
         ));
     }
 

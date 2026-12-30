@@ -1066,17 +1066,14 @@ enum Commands {
         #[arg(long)]
         force: bool,
         /// Inspect capabilities without installing seed skills.
-        #[arg(long, conflicts_with_all = ["install", "skip"])]
+        #[arg(long, conflicts_with = "install")]
         check: bool,
         /// Review a setup plan: ast-grep or context7. Requires --yes to apply it.
-        #[arg(long, value_parser = ["ast-grep", "context7"], conflicts_with = "skip")]
+        #[arg(long, value_parser = ["ast-grep", "context7"])]
         install: Option<String>,
         /// Apply the requested installation/configuration plan.
         #[arg(long, requires = "install")]
         yes: bool,
-        /// Acknowledge the current project recommendations without installing.
-        #[arg(long)]
-        skip: bool,
     },
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
@@ -1407,25 +1404,6 @@ const UPGRADED_FROM_ENV: &str = atomcode::tui_opening::UPGRADED_FROM_ENV;
 /// parent can be Ctrl+C'd without cancelling the download.
 const INTERNAL_PREPARE_UPGRADE_ENV: &str = "ATOMCODE_INTERNAL_PREPARE_UPGRADE";
 
-fn warn_console_encoding() {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Globalization::CP_UTF8;
-        use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleOutputCP};
-        // SAFETY: neither API takes arguments or retains pointers.
-        let (input, output) = unsafe { (GetConsoleCP(), GetConsoleOutputCP()) };
-        if input != CP_UTF8 || output != CP_UTF8 {
-            eprintln!(
-                "{}",
-                t(Msg::CliConsoleCodePagesBeforeTuiSetup {
-                    input: &input.to_string(),
-                    output: &output.to_string()
-                })
-            );
-        }
-    }
-}
-
 fn main() {
     let process_start = std::time::Instant::now();
     // Remembered before an update in another window can rename this file.
@@ -1646,7 +1624,15 @@ fn plugin_hook_notices() -> Vec<String> {
     let dirs = atomcode_coding::config::product_dirs_from_env();
     atomcode_capabilities::plugin::hook_trust::ensure_migrated(&dirs);
     let statuses = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(&dirs);
-    hook_status_notices(&statuses)
+    let notices = hook_status_notices(&statuses);
+    // It stays so until somebody authorizes them; /plugin shows it.
+    let state = notices.join("\n");
+    let state = (!notices.is_empty()).then_some(state.as_str());
+    if atomcode_coding::told_once::is_news(dirs.user(), "plugin-hooks", state) {
+        notices
+    } else {
+        Vec::new()
+    }
 }
 
 fn hook_status_notices(statuses: &[atomcode_capabilities::plugin::PluginHookTrust]) -> Vec<String> {
@@ -1826,7 +1812,6 @@ async fn async_main(
         elapsed_ms = planned_in.as_millis() as u64,
         "tokio worker count"
     );
-    warn_console_encoding();
     // Detached upgrade-prep worker mode. The parent atomcode spawns a
     // subprocess with this env var set; that subprocess does one full
     // download + verify + `pending.json` write, then exits. Because the
@@ -1848,9 +1833,6 @@ async fn async_main(
     // slash command inside the TUI — that's user-initiated and fine.
     let is_backup = is_running_as_backup();
     let dev_mode = is_dev_mode();
-    if dev_mode {
-        eprintln!("{}", t(Msg::CliDevAutoUpdateDisabled));
-    }
 
     // Bootstrap: if a prior session staged an upgrade, apply it NOW — before
     // we spin up tokio, the TUI, or any other heavy state. On success we
@@ -2761,7 +2743,6 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                 check,
                 install,
                 yes,
-                skip,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 let exit_code = run_setup_command(
@@ -2769,7 +2750,6 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     check,
                     install.as_deref(),
                     yes,
-                    skip,
                     cli.config.clone().unwrap_or_else(Config::default_path),
                 )
                 .await;
@@ -3125,7 +3105,13 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
     // One screen and one runtime owner. Older classic inputs remain readable,
     // but never select a second frontend or a fallback runtime.
     if !is_headless {
-        if config.ui.screen == atomcode_config::config::Screen::Classic {
+        // Said once: the setting stays in the file and changes nothing.
+        let classic = config.ui.screen == atomcode_config::config::Screen::Classic;
+        if atomcode_coding::told_once::is_news(
+            atomcode_coding::config::product_dirs_from_env().user(),
+            "classic-screen",
+            classic.then_some("retired"),
+        ) {
             eprintln!(
                 "{}",
                 atomcode_config::i18n::t(atomcode_config::i18n::Msg::ClassicScreenRetired)
@@ -4490,6 +4476,11 @@ pub(crate) async fn run_native_headless_detailed(
                         code,
                         retryable,
                     })?;
+                } else if retryable.is_some() {
+                    eprintln!(
+                        "[error] {}",
+                        atomcode_i18n::provider_error::advice_with_original(&message)
+                    );
                 } else {
                     eprintln!("[error] {message}");
                 }
@@ -4554,7 +4545,12 @@ pub(crate) async fn run_native_headless_detailed(
                 KernelEvent::Warning(message) | KernelEvent::Hint(message),
             )
             | CodingRuntimeEvent::ControllerWarning(message)
-            | CodingRuntimeEvent::PersistenceWarning(message) => {
+            | CodingRuntimeEvent::PersistenceWarning(message)
+            | CodingRuntimeEvent::GoalChanged(atomcode_coding::GoalProgress {
+                phase: atomcode_coding::GoalPhase::Paused | atomcode_coding::GoalPhase::PausedAtCap,
+                last_reason: Some(message),
+                ..
+            }) => {
                 if jsonl {
                     write_headless_json_event(&headless_json::HeadlessEvent::Warning { message })?;
                 } else {
@@ -4861,7 +4857,6 @@ async fn run_setup_command(
     check: bool,
     install: Option<&str>,
     yes: bool,
-    skip: bool,
     config_path: std::path::PathBuf,
 ) -> i32 {
     let result: anyhow::Result<()> = async {
@@ -4873,10 +4868,6 @@ async fn run_setup_command(
             dirs: dirs.clone(),
             config_path,
         };
-        if skip {
-            println!("{}", service.dismiss()?);
-            return Ok(());
-        }
         if let Some(id) = install {
             let plan = service.plan(id).await?;
             println!("{}", plan.detail);
@@ -6351,12 +6342,7 @@ fn run_codingplan_core(
             if let Err(e) = atomcode_codingplan::write_last_sync_now(
                 atomcode_coding::config::product_dirs_from_env().user(),
             ) {
-                eprintln!(
-                    "{}",
-                    t(Msg::CliFailedWriteCodingplanSyncMarker {
-                        error: &format!("{:#}", e)
-                    })
-                );
+                tracing::debug!(error = %format!("{e:#}"), "could not note when the models were synced");
             }
         }
     }

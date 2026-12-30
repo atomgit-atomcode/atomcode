@@ -161,9 +161,6 @@ impl Setup for DiskSetup {
     async fn cancel(&self) -> Result<String, String> {
         self.operations.cancel()
     }
-    async fn dismiss(&self, root: &std::path::Path) -> Result<String, String> {
-        self.capabilities(root).dismiss().map_err(|e| e.to_string())
-    }
 
     async fn install(&self) -> Result<String, String> {
         let root = self.working_dir.clone();

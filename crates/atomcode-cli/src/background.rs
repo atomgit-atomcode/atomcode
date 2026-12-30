@@ -161,7 +161,7 @@ impl atomcode_review::ReviewDelegate for ReviewElsewhere {
                 Some(Ok(atomcode_review::DelegatedReview { slot, files }))
             }
             Ok(Some(other)) => Some(Err(format!("{other:?}"))),
-            Err(error) => Some(Err(format!("{error:?}"))),
+            Err(error) => Some(Err(crate::tui_tools::said(error))),
         }
     }
 }
@@ -415,8 +415,12 @@ fn completion_report(log: &[LoggedEvent], reason: &StopReason) -> String {
     };
     let reason = match error {
         Some(e) if from_tool(e) => e.to_owned(),
-        Some(e) => format!("{reason:?}: {e}"),
-        None => format!("{reason:?}"),
+        // The model's service failed: say why and what helps.
+        Some(e) if *reason == StopReason::ProviderError => {
+            atomcode_i18n::provider_error::advice_with_original(e)
+        }
+        Some(e) => format!("{}: {e}", atomcode_coding::ended_because(*reason)),
+        None => atomcode_coding::ended_because(*reason),
     };
     let partial = last_turn_answer(log).unwrap_or_default();
     t(Msg::BackgroundIncomplete {
@@ -3265,7 +3269,14 @@ mod tests {
         // A real provider failure, with no tool result behind it, keeps its name.
         log.remove(1);
         let report = completion_report(&log, &StopReason::ProviderError);
-        assert!(report.contains("ProviderError"), "{report}");
+        assert!(!report.contains("ProviderError"), "{report}");
+        assert_eq!(
+            report,
+            atomcode_i18n::screen::t(atomcode_i18n::screen::Msg::BackgroundIncomplete {
+                reason: &atomcode_i18n::provider_error::advice_with_original(failure),
+                partial: "",
+            })
+        );
     }
 
     /// 投回去的是最后一个回合的结论;最后一个回合没出字,就没有结论可投。
@@ -3300,10 +3311,10 @@ mod tests {
         second.push(said(2, ""));
         assert_eq!(last_turn_answer(&second), None);
         let failed = completion_report(&second, &StopReason::ProviderError);
-        assert!(failed.contains("ProviderError"));
+        assert!(failed.contains(&atomcode_coding::ended_because(StopReason::ProviderError)));
         assert!(!failed.contains("结论:两处要改"));
         let cancelled = completion_report(&second, &StopReason::Cancelled);
-        assert!(cancelled.contains("Cancelled"));
+        assert!(cancelled.contains(&atomcode_coding::ended_because(StopReason::Cancelled)));
 
         second.push(said(2, "补充:第三处也要改"));
         assert_eq!(
