@@ -53,20 +53,28 @@ fn prepare_options() -> PrepareOptions {
 }
 
 fn bash_provider(command: &str) -> Arc<RecordingProvider> {
-    Arc::new(RecordingProvider::new(vec![
-        vec![
-            StreamEvent::ToolCall(ToolCall {
-                id: "c1".into(),
-                name: "bash".into(),
-                arguments: serde_json::json!({ "command": command }).to_string(),
-            }),
-            StreamEvent::Done { truncated: false },
-        ],
-        vec![
-            StreamEvent::TextDelta("done".into()),
-            StreamEvent::Done { truncated: false },
-        ],
-    ]))
+    bash_provider_for(command, 1)
+}
+
+/// The same command in each of `turns` turns.
+fn bash_provider_for(command: &str, turns: usize) -> Arc<RecordingProvider> {
+    let turn = |n: usize| {
+        [
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("c{n}"),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("done".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        ]
+    };
+    Arc::new(RecordingProvider::new((1..=turns).flat_map(turn).collect()))
 }
 
 /// Outcome of one turn: whether the driver was asked to approve, and whether the tool
@@ -638,4 +646,51 @@ async fn a_project_without_a_choice_asks_only_where_the_choice_is_offered() {
         assert_eq!(turn.asked.len(), usize::from(offered), "offered: {offered}");
         mounted.shutdown().await;
     }
+}
+
+/// Started in an empty folder, the work itself makes it a project: the manifest
+/// or the repository did not arrive with it, so the calls after it are judged
+/// like the ones before — also once `/new` mounts the policy again. A folder that
+/// was a project already, and a recorded restriction, still ask.
+#[tokio::test]
+async fn a_project_made_in_the_opened_folder_does_not_start_asking() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let asked = |root: std::path::PathBuf, command: &'static str| {
+        let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs.clone());
+        async move {
+            let mut opts = prepare_options();
+            opts.front_end = Some(atomcode_coding::front_end::FrontEnd::new());
+            opts.restrict_undecided_projects = true;
+            let parts = prepare(&cfg, opts.clone()).await.unwrap();
+            parts
+                .bypass_mode
+                .store(true, std::sync::atomic::Ordering::Release);
+            let provider = bash_provider_for(command, 2);
+            let mut mounted = mount_parts(&parts, &cfg, &opts, provider).await;
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let turn = support::turn(&mut mounted.handle, "run it", None).await;
+                asked.push(turn.asked.len());
+            }
+            mounted.shutdown().await;
+            asked
+        }
+    };
+
+    for makes_it_one in ["mkdir -p .git", "touch package.json"] {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        assert_eq!(asked(root.clone(), makes_it_one).await, [0, 0]);
+        assert!(directory::lookup(&dirs, &root).unwrap().is_some());
+        assert_eq!(asked(root.clone(), "pwd").await, [0, 0], "opened again");
+        directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+        assert_eq!(asked(root, "pwd").await, [1, 1], "the person said so");
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    assert_eq!(asked(root, "pwd").await, [1, 1], "it was a project");
 }

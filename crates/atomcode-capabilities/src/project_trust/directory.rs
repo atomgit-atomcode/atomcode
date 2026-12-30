@@ -4,10 +4,11 @@
 use crate::product_dirs::DIRECTORY_TRUST_FILE as FILE;
 use crate::ProductDirs;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +50,35 @@ pub struct Project {
     /// The choice in force here: the root's own, else a restriction on a
     /// directory above it, else that of the repository it is a worktree of.
     pub decision: Option<Decision>,
+    /// It became a project after a session was opened here ([`opened`]).
+    pub begun_here: bool,
+}
+
+impl Project {
+    /// Nobody chose and nothing arrived with the directory, so there is no
+    /// question to wait for. A recorded choice always counts.
+    pub fn needs_no_choice(&self) -> bool {
+        self.decision.is_none() && self.begun_here
+    }
+}
+
+/// Directories a session was opened in while no project contained them. What
+/// makes one of them a project afterwards — a manifest, `git init` — is the work
+/// done there, not something a stranger wrote, so it must not start asking about
+/// every step halfway through. Kept for the life of the process, because `/new`
+/// and `/resume` mount the policy again in the same directory; opened by another
+/// process, it is a project like any other and the person is asked.
+static OPENED_WITHOUT_PROJECT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// A session is opened in `cwd`, where the person can be asked for a choice.
+/// Called before anything runs there.
+pub fn opened(dirs: &ProductDirs, cwd: &Path) {
+    if let (Ok(None), Ok(cwd)) = (lookup(dirs, cwd), fs::canonicalize(cwd)) {
+        OPENED_WITHOUT_PROJECT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(cwd);
+    }
 }
 
 fn marker(path: &Path) -> io::Result<bool> {
@@ -100,9 +130,18 @@ pub fn lookup(dirs: &ProductDirs, cwd: &Path) -> io::Result<Option<Project>> {
         })
     };
     let project = |path: &Path| {
+        let opened = OPENED_WITHOUT_PROJECT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let main = main_checkout(path);
+        // `cwd` itself: a project made around the directory that was opened.
+        let begun_here = opened.contains(path)
+            || opened.contains(&cwd)
+            || main.as_ref().is_some_and(|main| opened.contains(main));
         Some(Project {
             root: path.to_owned(),
-            decision: decision(path).or_else(|| decision(&main_checkout(path)?)),
+            decision: decision(path).or_else(|| decision(main.as_deref()?)),
+            begun_here,
         })
     };
     for dir in cwd.ancestors().take_while(|dir| below_home(dir)) {
@@ -266,6 +305,55 @@ mod tests {
         assert_eq!(found().root, module);
         set(&dirs, &module, &module, Decision::Trusted).unwrap();
         assert_eq!(found().decision, Some(Decision::Trusted));
+    }
+
+    /// What is made in an empty directory is the work itself; what was there
+    /// before, or came with a repository inside it, still needs a choice.
+    #[test]
+    fn a_project_begun_in_an_opened_directory_needs_no_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dirs = ProductDirs::new(root.join("user"), ".test");
+        let found = |dir: &Path| lookup(&dirs, dir).unwrap().unwrap();
+        for made in ["package.json", "Cargo.toml", "AGENTS.md", ".git"] {
+            let dir = root.join(format!("new-{made}"));
+            fs::create_dir(&dir).unwrap();
+            opened(&dirs, &dir);
+            assert!(lookup(&dirs, &dir).unwrap().is_none());
+            fs::create_dir(dir.join(made)).unwrap();
+            assert!(found(&dir).needs_no_choice(), "{made}");
+            // Opened again while it is a project: still the one begun here.
+            opened(&dirs, &dir);
+            assert!(found(&dir).needs_no_choice(), "{made}, again");
+        }
+
+        // `git init` above the directory that was opened, then a look from both.
+        let outer = root.join("outer");
+        fs::create_dir_all(outer.join("app")).unwrap();
+        opened(&dirs, &outer.join("app"));
+        fs::create_dir(outer.join(".git")).unwrap();
+        assert!(found(&outer.join("app")).needs_no_choice());
+        assert!(!found(&outer).needs_no_choice(), "nobody opened it");
+
+        let arrived = root.join("arrived");
+        fs::create_dir_all(arrived.join(".git")).unwrap();
+        opened(&dirs, &arrived);
+        assert!(!found(&arrived).needs_no_choice(), "it was a project");
+        let nested = root.join("new-.git/vendor");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        assert!(!found(&nested).needs_no_choice(), "a repository of its own");
+
+        // Its own worktrees follow it, as they follow a choice.
+        let copy = root.join("copy");
+        worktree(&root.join("new-.git"), &copy);
+        assert!(found(&copy).needs_no_choice());
+        worktree(&arrived, &root.join("other-copy"));
+        assert!(!found(&root.join("other-copy")).needs_no_choice());
+
+        let begun = root.join("new-package.json");
+        set(&dirs, &begun, &begun, Decision::Restricted).unwrap();
+        assert!(!found(&begun).needs_no_choice(), "the person chose");
+        assert_eq!(found(&begun).decision, Some(Decision::Restricted));
     }
 
     #[test]

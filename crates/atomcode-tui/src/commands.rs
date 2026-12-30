@@ -3956,7 +3956,11 @@ fn directory_command(
                 "{}\n{}\n{}\n{}\n{}",
                 describe(
                     &project.root,
-                    project.decision.unwrap_or(Decision::Restricted)
+                    match project.decision {
+                        Some(decision) => decision,
+                        None if project.needs_no_choice() => Decision::Trusted,
+                        None => Decision::Restricted,
+                    }
                 ),
                 t(Msg::TrustStandard),
                 t(Msg::TrustLimited),

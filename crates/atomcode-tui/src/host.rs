@@ -2087,7 +2087,8 @@ impl Host {
         let Some(dirs) = self.dirs.get() else { return };
         let cwd = self.moment.read().expect("moment poisoned").cwd.clone();
         let status = match directory::lookup(dirs, std::path::Path::new(&cwd)) {
-            Ok(project) => project.map(|p| p.decision == Some(directory::Decision::Trusted)),
+            Ok(project) => project
+                .map(|p| p.needs_no_choice() || p.decision == Some(directory::Decision::Trusted)),
             Err(_) => Some(false),
         };
         let mut m = self.moment.write().expect("moment poisoned");

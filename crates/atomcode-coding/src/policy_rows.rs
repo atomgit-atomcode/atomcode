@@ -360,7 +360,7 @@ impl AutoProject {
     ) -> bool {
         use atomcode_capabilities::project_trust::directory::Decision;
         let next = project
-            .filter(|p| p.decision != Some(Decision::Trusted))
+            .filter(|p| p.decision != Some(Decision::Trusted) && !p.needs_no_choice())
             .map(|p| (p.root, p.decision));
         let mut current = self.0.write().expect("auto project poisoned");
         if *current == next {
@@ -413,6 +413,8 @@ impl atomcode_harness::seams::CallReview for DirectoryReview {
             // A driver that cannot offer the choice keeps its existing policy
             // until a person makes one. Recorded restrictions apply to all.
             Ok(Some(project)) if project.decision.is_none() && !self.restrict_undecided => None,
+            // It was not a project when it was opened: this session made it one.
+            Ok(Some(project)) if project.needs_no_choice() => None,
             Ok(Some(project)) if project.decision == Some(directory::Decision::Trusted) => None,
             Ok(Some(project)) if self.auto_project.covers(&project) => None,
             _ => Some(t(Msg::DirectoryReviewRequired).into_owned()),
@@ -446,9 +448,13 @@ impl Plugin for WriteApprovalPlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         let working_dir = std::path::PathBuf::from(row.working_dir.as_deref().unwrap_or("."));
+        let dirs = atomcode_harness::product_dirs(ctx)?;
+        if row.restrict_undecided {
+            atomcode_capabilities::project_trust::directory::opened(&dirs, &working_dir);
+        }
         let _ = ctx
             .provide::<atomcode_harness::seams::CallReviewSvc>(Arc::new(DirectoryReview {
-                dirs: atomcode_harness::product_dirs(ctx)?,
+                dirs,
                 restrict_undecided: row.restrict_undecided,
                 auto_project: self.0.clone(),
             }))
