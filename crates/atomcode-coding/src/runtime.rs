@@ -2816,6 +2816,7 @@ impl CodingRuntimeHandle {
                 let (done, _result) = oneshot::channel();
                 CodingRuntimeControl::SetMode {
                     generation,
+                    user_selected: false,
                     mode,
                     done,
                 }
@@ -3373,11 +3374,26 @@ impl CodingRuntimeHandle {
     }
 
     pub async fn set_mode(&self, mode: RuntimeMode) -> Result<(), RuntimeError> {
+        self.change_mode(mode, false).await
+    }
+
+    /// Only for a direct user choice. Startup, replay and background inheritance
+    /// must use set_mode so a copied Auto flag cannot authorize another project.
+    pub async fn select_mode(&self, mode: RuntimeMode) -> Result<(), RuntimeError> {
+        self.change_mode(mode, true).await
+    }
+
+    async fn change_mode(
+        &self,
+        mode: RuntimeMode,
+        user_selected: bool,
+    ) -> Result<(), RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::SetMode {
                 generation: runtime_state_generation(state),
+                user_selected,
                 mode,
                 done,
             })
@@ -3413,10 +3429,26 @@ impl CodingRuntimeHandle {
     /// `None` for "a host that does not govern modes at all" is a different
     /// fact, kept by the host that knows it (`atomcode_host_api::HostReply`).
     pub async fn mode(&self) -> Result<RuntimeMode, RuntimeError> {
+        self.mode_with_project_access().await.map(|(mode, _)| mode)
+    }
+
+    /// The mode and any temporary exemption from directory review, read together.
+    pub async fn mode_with_project_access(&self) -> Result<(RuntimeMode, bool), RuntimeError> {
+        self.read_mode(false).await
+    }
+
+    /// A session-only choice must never turn into plain Auto elsewhere, even
+    /// when the project's saved decision has changed or can no longer be read.
+    pub async fn mode_for_new_session(&self) -> Result<RuntimeMode, RuntimeError> {
+        self.read_mode(true).await.map(|(mode, _)| mode)
+    }
+
+    async fn read_mode(&self, for_new_session: bool) -> Result<(RuntimeMode, bool), RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Mode {
+                for_new_session,
                 generation: runtime_state_generation(state),
                 done,
             })
@@ -5367,6 +5399,7 @@ pub enum CodingRuntimeControl {
     },
     SetMode {
         generation: u64,
+        user_selected: bool,
         mode: RuntimeMode,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
@@ -5386,7 +5419,8 @@ pub enum CodingRuntimeControl {
     /// the same queue, so a read that follows a set sees it.
     Mode {
         generation: u64,
-        done: oneshot::Sender<Result<RuntimeMode, RuntimeError>>,
+        for_new_session: bool,
+        done: oneshot::Sender<Result<(RuntimeMode, bool), RuntimeError>>,
     },
     UpdateModeBindings {
         generation: u64,
@@ -9052,7 +9086,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _ = done.send(result);
                     }
                     Some(CodingRuntimeControl::SetMode {
-                        generation: request_generation, mode, done,
+                        generation: request_generation, mode, user_selected, done,
                     }) => {
                         let Some(runtime) = resources.as_mut() else {
                             let _ = done.send(Err(RuntimeError::Unavailable)); continue;
@@ -9061,7 +9095,22 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Busy)); continue;
                         }
                         let before = current_mode(&runtime.parts);
-                        if before == mode { let _ = done.send(Ok(())); continue; }
+                        let project = if user_selected && mode == RuntimeMode::Auto {
+                            match atomcode_capabilities::project_trust::directory::lookup(&runtime.config.dirs, &runtime.config.working_dir) {
+                                Ok(project) => project,
+                                Err(error) => {
+                                    let _ = done.send(Err(RuntimeError::CommandRefused(error.to_string())));
+                                    continue;
+                                }
+                            }
+                        } else { None };
+                        if before == mode {
+                            // The person may explicitly choose Auto after inheriting it.
+                            if user_selected && runtime.parts.auto_project.select(project) {
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::ModeChanged { mode });
+                            }
+                            let _ = done.send(Ok(())); continue;
+                        }
                         let owner = (runtime.parts.session.as_ref().map(|s| s.id.clone()), runtime.config.working_dir.clone());
                         if mode_model_return.as_ref().is_some_and(|saved| saved.owner != owner) { mode_model_return = None; }
                         let next = match crate::mode_models::next_config(&runtime.config, before, mode, mode_model_return.as_ref()) {
@@ -9110,7 +9159,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged { provider: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort, applicable: runtime.config.supports_reasoning_effort, transition: None });
                         }
                         if before == RuntimeMode::Plan { mode_model_return = None; }
+                        // Commit only after every fallible part of the transition.
+                        // Revoke before turning Auto off and grant only after turning it on.
+                        if mode != RuntimeMode::Auto { runtime.parts.auto_project.select(None); }
                         set_mode_flags(&runtime.parts, mode);
+                        if mode == RuntimeMode::Auto { runtime.parts.auto_project.select(project); }
                         tell(runtime, crate::told::mode_changed(before, mode));
                         let _ = runtime_event_tx.send(CodingRuntimeEvent::ModeChanged { mode });
                         let _ = done.send(Ok(()));
@@ -9146,7 +9199,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let _=done.send(answer);
                     }
                     Some(CodingRuntimeControl::Mode {
-                        generation: request_generation,
+                        generation: request_generation, for_new_session,
                         done,
                     }) => {
                         let Some(runtime) = resources.as_ref() else {
@@ -9157,7 +9210,16 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
                         }
-                        let _ = done.send(Ok(current_mode(&runtime.parts)));
+                        let mode = current_mode(&runtime.parts);
+                        let scoped = mode == RuntimeMode::Auto && runtime.parts.auto_project.is_set();
+                        if for_new_session && scoped {
+                            let _ = done.send(Ok((RuntimeMode::Build, false)));
+                            continue;
+                        }
+                        let temporary = scoped && atomcode_capabilities::project_trust::directory::lookup(
+                            &runtime.config.dirs, &runtime.config.working_dir
+                        ).ok().flatten().is_some_and(|project| runtime.parts.auto_project.covers(&project));
+                        let _ = done.send(Ok((mode, temporary)));
                     }
                     Some(CodingRuntimeControl::ContextStats {
                         generation: request_generation,
@@ -10808,6 +10870,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         };
 
+                        // A project-scoped Auto choice must not become unrestricted
+                        // Auto on the next project, even before its first turn.
+                        let leave_scoped_auto = changes_session && runtime.parts.auto_project.is_set();
                         if operation == ReconfigureKind::Reprepare {
                             candidate.parts.inherit_runtime_continuity(&runtime.parts);
                         } else {
@@ -10816,7 +10881,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 Ordering::Release,
                             );
                             candidate.parts.bypass_mode.store(
-                                runtime.parts.bypass_mode.load(Ordering::Acquire),
+                                !leave_scoped_auto && runtime.parts.bypass_mode.load(Ordering::Acquire),
                                 Ordering::Release,
                             );
                             candidate.parts.accept_edits.store(
@@ -11058,6 +11123,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             );
                         }
                         runtime_event_tx.session_changed(changed.clone(), resources.as_ref());
+                        if leave_scoped_auto {
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ModeChanged { mode: RuntimeMode::Build });
+                        }
                         if changes_session {
                             if let Some(intervention) = pending_policy_intervention.take() {
                                 let _ = runtime_event_tx.send(
@@ -14612,6 +14680,7 @@ fn harness_host_state(
             .then(permission_rows),
         datalog: config.datalog.enabled.then(|| config.datalog.clone()),
         modes: Some(crate::on_harness::HostModes {
+            auto_project: parts.auto_project.clone(),
             modes: atomcode_harness::seams::Modes {
                 plan: Arc::clone(&parts.plan_mode),
                 accept_edits: Arc::clone(&parts.accept_edits),

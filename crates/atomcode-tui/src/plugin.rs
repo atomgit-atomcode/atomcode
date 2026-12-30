@@ -2838,15 +2838,17 @@ impl UserInterface for Tui {
             let host = self.host.clone();
             let keys = wake_tx.clone();
             tokio::spawn(async move {
-                let Ok(HostReply::Mode { mode }) =
-                    control.call(HostCommand::Mode { session }).await
+                let Ok(HostReply::Mode {
+                    mode,
+                    temporary_project_access,
+                }) = control.call(HostCommand::Mode { session }).await
                 else {
                     return;
                 };
                 // Through the same filter the pushed news takes: what arrived
                 // is about the session this screen follows, and `took_mode` is
                 // where that is decided.
-                if took_mode(&host.moment, &announced, mode) {
+                if took_mode(&host.moment, &announced, mode, temporary_project_access) {
                     let _ = keys.send(Wake::Fact);
                 }
             });
@@ -3434,13 +3436,21 @@ impl UserInterface for Tui {
                         // This runtime may have changed mode while it was in the
                         // background, when its host events were not forwarded.
                         if let Some(control) = client.control() {
-                            if let Ok(HostReply::Mode { mode }) = control
+                            if let Ok(HostReply::Mode {
+                                mode,
+                                temporary_project_access,
+                            }) = control
                                 .call(HostCommand::Mode {
                                     session: session.clone(),
                                 })
                                 .await
                             {
-                                took_mode(&self.host.moment, &session, mode);
+                                took_mode(
+                                    &self.host.moment,
+                                    &session,
+                                    mode,
+                                    temporary_project_access,
+                                );
                             }
                         }
                         // The session that arrives owes its own first word.
@@ -3515,7 +3525,27 @@ impl UserInterface for Tui {
                     }
                 }
                 Wake::Host(HostEvent::ModeChanged { session, mode }) => {
-                    stale |= took_mode(&self.host.moment, &session, Some(mode));
+                    // Startup and inherited Auto need not lift directory review.
+                    let temporary = if mode == atomcode_host_api::Mode::Auto {
+                        if let Some(control) = client.control() {
+                            matches!(
+                                control
+                                    .call(HostCommand::Mode {
+                                        session: session.clone()
+                                    })
+                                    .await,
+                                Ok(HostReply::Mode {
+                                    mode: Some(atomcode_host_api::Mode::Auto),
+                                    temporary_project_access: true
+                                })
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    stale |= took_mode(&self.host.moment, &session, Some(mode), temporary);
                 }
                 // What waits to run after the turn (issue #1909). The lead's
                 // queue: members have none of their own.
@@ -10672,10 +10702,8 @@ impl Tui {
     /// front end.
     ///
     /// The change goes out as the command a person would type, so the key, the
-    /// word and `/mode` are one implementation — delivered without the prose,
-    /// the mode shows on the status row (`run_command_quietly`). Unless the
-    /// person took the mode off that row: then the key would change what is
-    /// allowed with nothing on screen saying so, and `/mode`'s own line says it.
+    /// word and `/mode` are one implementation. Keep the notice when the
+    /// shortcut lifts directory review or the mode badge is hidden.
     fn cycle_mode(&self) -> bool {
         // A mode the host has not reported cannot be stepped from: the next one
         // is the *following* mode, and guessing `ask` as the starting point would
@@ -10683,18 +10711,21 @@ impl Tui {
         // Nothing happens instead, which is the honest answer — and the update
         // that carries the mode is already on its way (`HostCommand::Mode` asked
         // at startup, `ModeChanged` after).
-        let Some(mode) = self.host.moment.read().expect("moment poisoned").mode else {
-            return false;
+        let (next, quiet) = {
+            let moment = self.host.moment.read().expect("moment poisoned");
+            let Some(mode) = moment.mode else {
+                return false;
+            };
+            let next = mode.next();
+            let lifts_review =
+                next == atomcode_host_api::Mode::Auto && moment.project_trusted == Some(false);
+            (
+                next,
+                moment.footer.shows(crate::footer::Field::Mode) && !lifts_review,
+            )
         };
-        let line = format!("/mode {}", crate::commands::mode_word(mode.next()));
-        let shown = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .footer
-            .shows(crate::footer::Field::Mode);
-        if shown {
+        let line = format!("/mode {}", crate::commands::mode_word(next));
+        if quiet {
             self.run_command_quietly(&line);
         } else {
             self.spawn_command(&line, false, false, false);
@@ -14098,15 +14129,17 @@ pub fn took_mode(
     moment: &std::sync::RwLock<crate::moment::Moment>,
     session: &str,
     mode: Option<atomcode_host_api::Mode>,
+    temporary_project_access: bool,
 ) -> bool {
     let mut m = moment.write().expect("moment poisoned");
     if m.viewing != session && m.lead != session {
         return false;
     }
-    if m.mode == mode {
+    if m.mode == mode && m.temporary_project_access == temporary_project_access {
         return false;
     }
     m.mode = mode;
+    m.temporary_project_access = temporary_project_access;
     true
 }
 
@@ -20467,6 +20500,20 @@ mod midturn_command_tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), woken.recv()).await;
         assert_eq!(&kinds(&host)[before..], &[] as &[&str], "the row shows it");
 
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.mode = Some(atomcode_host_api::Mode::AcceptEdits);
+            moment.project_trusted = Some(false);
+        }
+        tui.cycle_mode();
+        answered(&mut woken).await;
+        assert_eq!(
+            &kinds(&host)[before..],
+            &["command"],
+            "explain temporary access"
+        );
+        host.moment.write().unwrap().mode = Some(atomcode_host_api::Mode::Ask);
+        let before = kinds(&host).len();
         let (footer, problems) = crate::footer::Footer::read("model, cwd", "");
         assert!(problems.is_empty());
         host.moment.write().unwrap().footer = footer;

@@ -3378,6 +3378,7 @@ async fn the_mode_a_session_is_in_can_be_read_back_from_the_runtime() {
             })
             .await,
         Ok(HostReply::Mode {
+            temporary_project_access: false,
             mode: Some(atomcode_host_api::Mode::Ask),
         })
     );
@@ -3400,6 +3401,7 @@ async fn the_mode_a_session_is_in_can_be_read_back_from_the_runtime() {
             })
             .await,
         Ok(HostReply::Mode {
+            temporary_project_access: false,
             mode: Some(atomcode_host_api::Mode::Auto),
         })
     );
@@ -3975,6 +3977,120 @@ async fn a_listed_turn_says_which_files_it_changed() {
     use atomcode_capabilities::project_trust::directory::Decision;
     check_listed_write(Decision::Trusted).await;
     check_listed_write(Decision::Restricted).await;
+}
+
+#[tokio::test]
+async fn explicit_auto_only_lifts_directory_review_for_this_session_until_exit() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_host_api::Mode;
+    let env = env_with_code_rewind();
+    let project = env.project.path().canonicalize().unwrap();
+    let dirs = atomcode_capabilities::ProductDirs::new(
+        atomcode_config::config::Config::config_dir(),
+        atomcode_config::distribution::PROJECT_DIR_NAME,
+    );
+    directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
+    let saved = directory::list(&dirs).unwrap();
+    let mut connection = connected(&env).await;
+    let session = connection.session.clone();
+    connection.commands.send(subscribe(&session)).unwrap();
+    let control = connection.control.clone();
+    let enable = HostCommand::EnableAutoForProject {
+        session: session.clone(),
+    };
+    let read = HostCommand::Mode {
+        session: session.clone(),
+    };
+    // An inherited Auto and an explicit selection can have the same mode flag.
+    control
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: Mode::Auto,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control.call(read.clone()).await,
+        Ok(HostReply::Mode {
+            temporary_project_access: false,
+            ..
+        })
+    ));
+    control.call(enable.clone()).await.unwrap();
+    assert_eq!(
+        control.call(read.clone()).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: true
+        })
+    );
+    assert_eq!(directory::list(&dirs).unwrap(), saved);
+    let written = project.join("auto.txt");
+    connection
+        .commands
+        .send(message(&format!("write {}", written.display())))
+        .unwrap();
+    let request_or_end = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::Request { .. } | AgentEvent::TurnComplete { .. }
+        )
+    };
+    assert!(matches!(
+        until(&mut connection, request_or_end).await.last(),
+        Some(AgentEvent::TurnComplete { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written\n");
+    control
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: Mode::Ask,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control.call(read).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Ask),
+            temporary_project_access: false
+        })
+    );
+    let guarded = project.join("guarded.txt");
+    connection
+        .commands
+        .send(message(&format!("write {}", guarded.display())))
+        .unwrap();
+    let Some(AgentEvent::Request { id, payload, .. }) =
+        until(&mut connection, request_or_end).await.pop()
+    else {
+        panic!("approval not restored")
+    };
+    assert_eq!(payload["requires_explicit_approval"], true);
+    assert!(!guarded.exists());
+    connection
+        .commands
+        .send(AgentCommand::Respond {
+            id,
+            value: serde_json::json!({"decision":"deny"}),
+        })
+        .unwrap();
+    through_turn(&mut connection).await;
+    control.call(enable).await.unwrap();
+    let HostReply::SessionChanged { session: other } = control
+        .call(HostCommand::NewSession { session })
+        .await
+        .unwrap()
+    else {
+        panic!("session did not change")
+    };
+    assert!(matches!(
+        control.call(HostCommand::Mode { session: other }).await,
+        Ok(HostReply::Mode {
+            temporary_project_access: false,
+            mode: Some(Mode::Ask)
+        })
+    ));
+    assert_eq!(directory::list(&dirs).unwrap(), saved);
 }
 
 async fn check_listed_write(trust: atomcode_capabilities::project_trust::directory::Decision) {

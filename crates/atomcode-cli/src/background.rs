@@ -2069,16 +2069,7 @@ impl Background {
             Some(left) => left,
             None => {
                 let here = front.control.working_dir_now().await;
-                let mode = match front
-                    .control
-                    .call(HostCommand::Mode {
-                        session: session.clone(),
-                    })
-                    .await
-                {
-                    Ok(HostReply::Mode { mode }) => mode,
-                    _ => None,
-                };
+                let mode = front.control.mode_for_new_session().await.ok();
                 self.state.lock().expect("background poisoned").left = Some((here.clone(), mode));
                 (here, mode)
             }
@@ -2465,7 +2456,7 @@ impl Background {
         // its approval mode still follows the conversation that assigned it.
         let mode = control
             .runtime()
-            .mode()
+            .mode_for_new_session()
             .await
             .map_err(crate::host::refused)?;
         // 说得出范围的(审查就是),顺手把"这次有几个文件在变"算出来 —— 那行要说它。

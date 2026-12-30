@@ -702,6 +702,65 @@ async fn bg_drop_cancels_a_running_one() {
     rig.quit().await;
 }
 
+/// A saved trust change can make the temporary exception unnecessary here,
+/// but it cannot make that session's Auto safe to copy into another one.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomcode_home)]
+async fn project_auto_is_not_inherited_after_a_saved_trust_change() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_host_api::Mode;
+    let rig = Rig::new().await;
+    let parent = rig.client.root();
+    let control = rig.control();
+    let root = rig.project.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    control
+        .call(HostCommand::EnableAutoForProject {
+            session: parent.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control
+            .call(HostCommand::Mode {
+                session: parent.clone()
+            })
+            .await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: true
+        })
+    ));
+    directory::set(&dirs, &root, &root, Decision::Trusted).unwrap();
+    let HostReply::Backgrounded { session: child, .. } = control
+        .call(HostCommand::StartBackground {
+            text: "slow job".into(),
+            scope: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a background session")
+    };
+    control
+        .call(HostCommand::Foreground {
+            session: parent,
+            target: child.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control.call(HostCommand::Mode { session: child }).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Ask),
+            temporary_project_access: false
+        })
+    );
+    rig.quit().await;
+}
+
 /// New tasks use the parent's live mode, not the spawn factory's defaults.
 /// A later change on the parent never silently raises a child's permissions.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -759,7 +818,7 @@ async fn background_tasks_and_reviews_snapshot_the_parents_live_mode() {
             .unwrap();
         assert!(matches!(
             control.call(HostCommand::Mode { session: child }).await.unwrap(),
-            HostReply::Mode { mode: Some(actual) } if actual == expected
+            HostReply::Mode { mode: Some(actual), .. } if actual == expected
         ));
         rig.quit().await;
     }
@@ -1577,7 +1636,8 @@ async fn a_failed_reopening_can_be_tried_again_in_the_same_mode() {
         matches!(
             now,
             HostReply::Mode {
-                mode: Some(atomcode_host_api::Mode::Plan)
+                mode: Some(atomcode_host_api::Mode::Plan),
+                ..
             }
         ),
         "{now:?}"

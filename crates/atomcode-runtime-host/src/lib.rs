@@ -1729,6 +1729,15 @@ impl RuntimeControl {
         &self.handle
     }
 
+    /// The mode a replacement session may inherit from this one.
+    pub async fn mode_for_new_session(&self) -> Result<atomcode_host_api::Mode, HostError> {
+        self.handle
+            .mode_for_new_session()
+            .await
+            .map(host_mode)
+            .map_err(refused)
+    }
+
     /// Replay the latest queue to a screen that joined late or returned from
     /// another foreground slot. Do not replay a previous deletion.
     pub fn queue_snapshot(&self) -> Option<HostEvent> {
@@ -2964,6 +2973,17 @@ impl HostControl for RuntimeControl {
             // The four a person means, onto the four this runtime has. `Ask` is
             // its `Build`: the names differ because the contract names what a
             // person chooses and the runtime names what it does.
+            HostCommand::EnableAutoForProject { session } => {
+                self.addressed(&session)?;
+                self.handle
+                    .select_mode(atomcode_coding::RuntimeMode::Auto)
+                    .await
+                    .map_err(refused)?;
+                if let Ok(current) = self.handle.configuration().await {
+                    *self.config.lock().expect("config poisoned") = current;
+                }
+                Ok(HostReply::Done)
+            }
             HostCommand::SetMode { session, mode } => {
                 self.addressed(&session)?;
                 self.handle
@@ -2982,9 +3002,14 @@ impl HostControl for RuntimeControl {
             // `None` is for a host whose tree carries none (see the contract).
             HostCommand::Mode { session } => {
                 self.addressed(&session)?;
-                let mode = self.handle.mode().await.map_err(refused)?;
+                let (mode, temporary_project_access) = self
+                    .handle
+                    .mode_with_project_access()
+                    .await
+                    .map_err(refused)?;
                 Ok(HostReply::Mode {
                     mode: Some(host_mode(mode)),
+                    temporary_project_access,
                 })
             }
             // A new session, because what a conversation read and wrote belongs

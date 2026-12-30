@@ -10853,6 +10853,12 @@ impl atomcode_host_api::HostControl for ModeHost {
     ) -> Result<atomcode_host_api::HostReply, atomcode_host_api::HostError> {
         use atomcode_host_api::{HostCommand, HostReply};
         match command {
+            HostCommand::EnableAutoForProject { .. } => {
+                let mode = atomcode_host_api::Mode::Auto;
+                self.asked.lock().expect("asked poisoned").push(mode);
+                *self.current.lock().expect("current poisoned") = Some(mode);
+                Ok(HostReply::Done)
+            }
             HostCommand::SetMode { mode, .. } => {
                 self.asked.lock().expect("asked poisoned").push(mode);
                 *self.current.lock().expect("current poisoned") = Some(mode);
@@ -10861,6 +10867,7 @@ impl atomcode_host_api::HostControl for ModeHost {
             // The reading half, answered from what this host was told — the same
             // way `atomcode::host` reads its runtime's flags, minus the runtime.
             HostCommand::Mode { .. } => Ok(HostReply::Mode {
+                temporary_project_access: false,
                 mode: *self.current.lock().expect("current poisoned"),
             }),
             other => self.inner.call(other).await,

@@ -338,7 +338,52 @@ struct WriteApprovalRow {
     restrict_undecided: bool,
 }
 
+/// A person's Auto selection belongs to one runtime session and one resolved
+/// project. It only lifts the extra per-call review. It is never a saved choice
+/// or permission to load code from the project.
+#[derive(Clone, Default)]
+pub(crate) struct AutoProject(Arc<std::sync::RwLock<Option<ProjectChoice>>>);
+
+type ProjectChoice = (
+    std::path::PathBuf,
+    Option<atomcode_capabilities::project_trust::directory::Decision>,
+);
+
+impl AutoProject {
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.read().expect("auto project poisoned").is_some()
+    }
+
+    pub(crate) fn select(
+        &self,
+        project: Option<atomcode_capabilities::project_trust::directory::Project>,
+    ) -> bool {
+        use atomcode_capabilities::project_trust::directory::Decision;
+        let next = project
+            .filter(|p| p.decision != Some(Decision::Trusted))
+            .map(|p| (p.root, p.decision));
+        let mut current = self.0.write().expect("auto project poisoned");
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    }
+
+    pub(crate) fn covers(
+        &self,
+        project: &atomcode_capabilities::project_trust::directory::Project,
+    ) -> bool {
+        self.0.read().is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_some_and(|(root, choice)| *root == project.root && *choice == project.decision)
+        })
+    }
+}
+
 struct DirectoryReview {
+    auto_project: AutoProject,
     dirs: Arc<atomcode_capabilities::ProductDirs>,
     restrict_undecided: bool,
 }
@@ -369,12 +414,13 @@ impl atomcode_harness::seams::CallReview for DirectoryReview {
             // until a person makes one. Recorded restrictions apply to all.
             Ok(Some(project)) if project.decision.is_none() && !self.restrict_undecided => None,
             Ok(Some(project)) if project.decision == Some(directory::Decision::Trusted) => None,
+            Ok(Some(project)) if self.auto_project.covers(&project) => None,
             _ => Some(t(Msg::DirectoryReviewRequired).into_owned()),
         }
     }
 }
 
-pub struct WriteApprovalPlugin;
+pub struct WriteApprovalPlugin(pub(crate) AutoProject);
 
 #[async_trait]
 impl Plugin for WriteApprovalPlugin {
@@ -404,6 +450,7 @@ impl Plugin for WriteApprovalPlugin {
             .provide::<atomcode_harness::seams::CallReviewSvc>(Arc::new(DirectoryReview {
                 dirs: atomcode_harness::product_dirs(ctx)?,
                 restrict_undecided: row.restrict_undecided,
+                auto_project: self.0.clone(),
             }))
             .map_err(|e| e.to_string())?;
         let _ = ctx.on_before_waterfall::<ToolsExecute>(
@@ -593,7 +640,9 @@ mod directory_tests {
         let project = tmp.path().canonicalize().unwrap();
         std::fs::create_dir(project.join(".git")).unwrap();
         let dirs = Arc::new(ProductDirs::new(project.join("home"), ".test"));
+        let auto_project = super::AutoProject::default();
         let policy = |restrict_undecided| DirectoryReview {
+            auto_project: auto_project.clone(),
             dirs: dirs.clone(),
             restrict_undecided,
         };
@@ -633,6 +682,17 @@ mod directory_tests {
         for name in guarded {
             assert!(asks(name, false, false), "{name}: restricted");
         }
+        auto_project.select(directory::lookup(&dirs, &project).unwrap());
+        for name in guarded {
+            assert!(!asks(name, false, true), "{name}: selected Auto here");
+        }
+        let nested = project.join("child");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        for other in [nested, project.join("missing")] {
+            assert!(policy(true).reason(&other, &Named("bash", false)).is_some());
+        }
+        auto_project.select(None);
+        assert!(asks("bash", false, true));
         for (name, read_only) in open {
             assert!(!asks(name, read_only, true), "{name}");
         }

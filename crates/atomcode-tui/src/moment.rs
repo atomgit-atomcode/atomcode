@@ -644,6 +644,8 @@ pub struct Moment {
     pub cwd: String,
     /// Display snapshot only. The execution policy always consults the store.
     pub project_trusted: Option<bool>,
+    /// Confirmed by the runtime for this session, never inferred from the mode.
+    pub temporary_project_access: bool,
     /// What the status row shows and in what colours (`[ui.footer]`), read
     /// from the settings rows at start and after every `/config` write.
     pub footer: crate::footer::Footer,

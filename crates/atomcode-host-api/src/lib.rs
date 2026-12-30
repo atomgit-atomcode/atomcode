@@ -151,6 +151,9 @@ pub enum HostCommand {
     /// How much `session` may do without asking, from now on
     /// (`docs/plans/2026-09-18-tui-panels-and-commands-inventory.md` A1).
     SetMode { session: String, mode: Mode },
+    /// Direct interaction only. Unlike a copied mode, temporarily lifts the
+    /// current project's extra review while Auto lasts in this session.
+    EnableAutoForProject { session: String },
     /// How much `session` may do without asking, as it stands now.
     ///
     /// [`HostCommand::SetMode`]'s reading half, and it is not redundant with
@@ -474,6 +477,7 @@ impl HostCommand {
             | Self::SetSetting { session, .. }
             | Self::ResetSetting { session, .. }
             | Self::SetMode { session, .. }
+            | Self::EnableAutoForProject { session }
             | Self::Mode { session }
             | Self::ChangeDirectory { session, .. }
             | Self::Models { session }
@@ -692,6 +696,8 @@ pub enum HostReply {
     /// between `None` and a stopped goal.
     Mode {
         mode: Option<Mode>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        temporary_project_access: bool,
     },
     /// How much of the window this session occupies.
     Context {
@@ -1916,6 +1922,20 @@ pub struct HostConnection {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn old_mode_replies_never_imply_temporary_project_access() {
+        let reply = HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: false,
+        };
+        let old = serde_json::to_value(&reply).unwrap();
+        assert!(!old["Mode"]
+            .as_object()
+            .unwrap()
+            .contains_key("temporary_project_access"));
+        assert_eq!(serde_json::from_value::<HostReply>(old).unwrap(), reply);
+    }
+
+    #[test]
     fn source_summaries_are_optional_on_existing_wire_replies() {
         let old = serde_json::json!({"label":"sources", "files":[]});
         let group: super::SourceGroup = serde_json::from_value(old.clone()).unwrap();
@@ -2058,6 +2078,9 @@ mod tests {
                 session: "a".into(),
                 id: "ui.theme".into(),
                 value: "dark".into(),
+            },
+            HostCommand::EnableAutoForProject {
+                session: "a".into(),
             },
             HostCommand::SetMode {
                 session: "a".into(),
@@ -2245,6 +2268,7 @@ mod tests {
                 | HostCommand::Settings { .. }
                 | HostCommand::SetSetting { .. }
                 | HostCommand::SetMode { .. }
+                | HostCommand::EnableAutoForProject { .. }
                 | HostCommand::Mode { .. }
                 | HostCommand::ChangeDirectory { .. }
                 | HostCommand::Models { .. }
@@ -2503,11 +2527,15 @@ mod tests {
                 fix: Some("login".into()),
             },
             HostReply::Mode {
+                temporary_project_access: false,
                 mode: Some(Mode::Plan),
             },
             // And the host that cannot say, which is a different answer from
             // the most careful mode.
-            HostReply::Mode { mode: None },
+            HostReply::Mode {
+                temporary_project_access: false,
+                mode: None,
+            },
             HostReply::Context {
                 window: 200_000,
                 used: 48_000,

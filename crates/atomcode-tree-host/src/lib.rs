@@ -356,7 +356,10 @@ impl HostControl for TreeHost {
                         return Err(HostError::NotFound);
                     }
                 }
-                Ok(HostReply::Mode { mode: None })
+                Ok(HostReply::Mode {
+                    temporary_project_access: false,
+                    mode: None,
+                })
             }
             _ => Err(HostError::Failed {
                 message: "this host does not do that".into(),

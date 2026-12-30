@@ -2062,6 +2062,7 @@ impl Host {
         m.title = None;
         // The replacement session's mode is read from its host after switching.
         m.mode = None;
+        m.temporary_project_access = false;
         // (`m.usage` is cleared by `switch_view`, which this calls — the one
         // view-switch choke point, also reached by `look_at`.)
     }

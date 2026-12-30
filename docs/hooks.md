@@ -75,6 +75,12 @@ names the file, and treats projects as restricted until it is repaired. Other
 drivers honor saved restrictions without showing the startup picker. With no
 choice on file they keep their existing approval policies.
 
+In a restricted project, choosing Auto in the terminal with `/auto`,
+`/mode auto` or the mode shortcut temporarily lifts the extra directory
+checks for this session. Leaving Auto, switching projects or starting another
+session restores the saved policy. `/trust revoke` also exits Auto.
+Starting with an Auto flag does not grant this exception.
+
 Project hook files, skill commands and permission rules still need the
 separate review below. MCP servers use `/mcp trust`. Switching directory
 trust leaves those grants unchanged.

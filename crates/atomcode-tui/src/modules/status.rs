@@ -372,7 +372,12 @@ impl View for Status {
         let mut parts: Vec<Part> = Vec::new();
         // The lead's directory can require approval even in auto mode. Put
         // that warning first so it outlasts the mode on narrow terminals.
-        if merged && vp.moment.member_cwd.is_none() && vp.moment.project_trusted == Some(false) {
+        if merged
+            && vp.moment.member_cwd.is_none()
+            && vp.moment.project_trusted == Some(false)
+            && !(vp.moment.mode == Some(atomcode_host_api::Mode::Auto)
+                && vp.moment.temporary_project_access)
+        {
             parts.push(Part::kept(
                 t(Msg::TrustStatusRestricted).into_owned(),
                 theme::fg(Role::Warning),
@@ -2415,6 +2420,16 @@ mod tests {
             let narrow = draw::<Status>(&st, 18, &m);
             assert!(narrow.starts_with(warning.as_ref()), "{narrow}");
             assert!(!narrow.contains("auto"), "{narrow}");
+
+            m.temporary_project_access = true;
+            let auto = draw::<Status>(&st, 96, &m);
+            assert!(
+                auto.contains("auto") && !auto.contains(warning.as_ref()),
+                "{auto}"
+            );
+            m.mode = Some(atomcode_host_api::Mode::Ask);
+            let restricted = draw::<Status>(&st, 96, &m);
+            assert!(restricted.starts_with(warning.as_ref()), "{restricted}");
 
             m.member_cwd = Some("~/member".into());
             let member = draw::<Status>(&st, 96, &m);

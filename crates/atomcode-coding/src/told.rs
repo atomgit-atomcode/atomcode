@@ -390,6 +390,7 @@ mod tests {
         let (done, _) = tokio::sync::oneshot::channel();
         assert!(matches!(
             heard(&CodingRuntimeControl::SetMode {
+                user_selected: false,
                 generation: 0,
                 mode: RuntimeMode::Plan,
                 done,
@@ -399,6 +400,7 @@ mod tests {
         let (done, _) = tokio::sync::oneshot::channel();
         assert!(matches!(
             heard(&CodingRuntimeControl::Mode {
+                for_new_session: false,
                 generation: 0,
                 done
             }),

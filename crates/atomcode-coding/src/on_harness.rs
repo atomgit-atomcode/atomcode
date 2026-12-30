@@ -1792,6 +1792,10 @@ impl Plugin for InjectProvider {
 /// per-mount state (the provider table one host built), so they belong to
 /// whoever mounts rather than to the catalog.
 pub fn plugins() -> Vec<Arc<dyn Plugin>> {
+    plugins_for_session(Default::default())
+}
+
+fn plugins_for_session(auto_project: crate::policy_rows::AutoProject) -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(VerifyCadencePlugin),
         Arc::new(CodingPersonaPlugin),
@@ -1809,7 +1813,7 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
         // from. Here rather than in `mount` because an external assembler takes
         // this list and expects it to be everything this crate brings.
         Arc::new(crate::policy_rows::CredentialShellPlugin),
-        Arc::new(crate::policy_rows::WriteApprovalPlugin),
+        Arc::new(crate::policy_rows::WriteApprovalPlugin(auto_project)),
         Arc::new(crate::policy_rows::BashWorkspacePlugin),
         Arc::new(crate::git_index_policy::GitIndexPlugin),
         // Every tool call states its reason in one line, for the person reading
@@ -1831,13 +1835,16 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
 /// [`CODING_DEFAULTS`] also names rows the harness provides, and the review
 /// rows it inserts (`tool-code-review`) are this crate's, not the harness's.
 pub fn catalog() -> atomcode_plexus::PluginRegistry {
-    catalog_with_dsh(crate::dsh::DshHost(None))
+    catalog_with_dsh(crate::dsh::DshHost(None), Default::default())
 }
 
-fn catalog_with_dsh(dsh: crate::dsh::DshHost) -> atomcode_plexus::PluginRegistry {
+fn catalog_with_dsh(
+    dsh: crate::dsh::DshHost,
+    auto_project: crate::policy_rows::AutoProject,
+) -> atomcode_plexus::PluginRegistry {
     let mut registry = atomcode_harness::plugins::catalog();
     registry.register(Arc::new(dsh));
-    for row in plugins() {
+    for row in plugins_for_session(auto_project) {
         registry.register(row);
     }
     registry
@@ -2044,6 +2051,7 @@ pub struct HostContext {
 
 /// The switches `set_mode` writes, handed to the rows that obey them.
 pub struct HostModes {
+    pub(crate) auto_project: crate::policy_rows::AutoProject,
     pub modes: atomcode_harness::seams::Modes,
     pub plan_mcp_grants: Arc<dyn atomcode_capabilities::tools::PermissionStore>,
     /// Every other "always allow", in the store the approval seam remembers into.
@@ -2478,24 +2486,30 @@ fn compose_hosted(
     // and every other assembly from ever mounting them.
     //
     // What IS registered here is what this crate owns: the coding discipline.
-    let mut registry = catalog_with_dsh(crate::dsh::DshHost(
-        host.session
-            .id
-            .clone()
-            .zip(host.runtime_commands.clone())
-            .map(|(session, commands)| crate::dsh::SessionMount {
-                session,
-                commands,
-                resume: host.session.resume,
-                stored: host
-                    .session
-                    .stored
-                    .as_ref()
-                    .map(|stored| (stored.store.clone(), stored.status.clone())),
-                cwd: working_dir.to_path_buf(),
-                background_start: host.front_end.is_some(),
-            }),
-    ));
+    let mut registry = catalog_with_dsh(
+        crate::dsh::DshHost(
+            host.session
+                .id
+                .clone()
+                .zip(host.runtime_commands.clone())
+                .map(|(session, commands)| crate::dsh::SessionMount {
+                    session,
+                    commands,
+                    resume: host.session.resume,
+                    stored: host
+                        .session
+                        .stored
+                        .as_ref()
+                        .map(|stored| (stored.store.clone(), stored.status.clone())),
+                    cwd: working_dir.to_path_buf(),
+                    background_start: host.front_end.is_some(),
+                }),
+        ),
+        host.modes
+            .as_ref()
+            .map(|m| m.auto_project.clone())
+            .unwrap_or_default(),
+    );
     registry.register(Arc::new(InjectProvider(providers.clone())));
     if let Some(control) = host.quality.clone() {
         registry.register(Arc::new(crate::quality::QualityPlugin {

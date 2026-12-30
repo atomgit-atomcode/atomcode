@@ -1161,6 +1161,7 @@ pub enum Msg<'a> {
         wanted: &'a str,
     },
     ModeWhatEachDoes,
+    AutoEnabled,
     ModeUnknown {
         what: &'a str,
     },

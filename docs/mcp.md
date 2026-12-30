@@ -80,6 +80,8 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 
 终端首次打开项目时的「信任并继续」只影响命令和文件修改的审批。用 `/trust` 查看目录权限，`/trust allow` 恢复常规审批，`/trust revoke` 切换到受限模式，`/trust list` 列出已保存的选择。项目钩子和技能命令由 `atomcode trust` 单独授权。目录信任的变更不会授予或撤销 MCP 权限。
 
+在受限项目中，主动通过终端的 `/auto`、`/mode auto` 或模式快捷键开启 Auto，会在当前会话临时取消该项目的额外审批。退出 Auto、切换项目或新建会话后恢复原规则，`/trust revoke` 也会退出 Auto。临时授权不会写入信任列表，也不会自动启动项目 MCP 服务。
+
 **项目级 `.mcp.json` 里的 server，在未信任的项目里根本不会连**，状态显示 `blocked: untrusted project`（`registry.rs::partition_by_trust`）。用户级 `~/.atomcode/mcp.json` 不受此限。
 
 ```

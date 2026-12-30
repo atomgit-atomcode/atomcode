@@ -2662,13 +2662,17 @@ impl CommandSet for SessionCommands {
                     Ok(control) => control,
                     Err(refused) => return refused,
                 };
-                match control
-                    .call(HostCommand::SetMode {
+                let auto = wanted == atomcode_host_api::Mode::Auto;
+                let command = if auto {
+                    HostCommand::EnableAutoForProject { session: root }
+                } else {
+                    HostCommand::SetMode {
                         session: root,
                         mode: wanted,
-                    })
-                    .await
-                {
+                    }
+                };
+                match control.call(command).await {
+                    Ok(_) if auto => Outcome::Said(t(Msg::AutoEnabled).into_owned()),
                     Ok(_) => Outcome::Said(t(Msg::ModeSet { mode: args.trim() }).into_owned()),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
@@ -3994,11 +3998,54 @@ impl CommandSet for SetupCommands {
             let Some(dirs) = ctx.service::<crate::plugin::ProductDirsSvc>() else {
                 return Outcome::Refused(t(Msg::NoSetupPort).into_owned());
             };
-            let cwd = match working_dir(client.control(), client.root()).await {
+            // Keep the directory lookup and any mode change on the same lead.
+            let session = client.root();
+            let Some(control) = client.control() else {
+                return Outcome::Refused(t(Msg::NoHost).into_owned());
+            };
+            let cwd = match working_dir(Some(control.clone()), session.clone()).await {
                 Ok(dir) => dir,
                 Err(reason) => return Outcome::Refused(reason),
             };
-            return match directory_command(&dirs, std::path::Path::new(&cwd), args.trim()) {
+            let action = args.trim();
+            let mut temporary = false;
+            if matches!(action, "" | "revoke") {
+                match control
+                    .call(HostCommand::Mode {
+                        session: session.clone(),
+                    })
+                    .await
+                {
+                    Ok(HostReply::Mode {
+                        mode: Some(atomcode_host_api::Mode::Auto),
+                        temporary_project_access,
+                    }) => {
+                        temporary = temporary_project_access;
+                        // An explicit revocation must take effect even when the
+                        // saved choice was already Restricted.
+                        if action == "revoke" {
+                            if let Err(error) = control
+                                .call(HostCommand::SetMode {
+                                    session: session.clone(),
+                                    mode: atomcode_host_api::Mode::Ask,
+                                })
+                                .await
+                            {
+                                return Outcome::Refused(refusal(error));
+                            }
+                        }
+                    }
+                    Err(error) if action == "revoke" => return Outcome::Refused(refusal(error)),
+                    _ => {}
+                }
+            }
+            if client.root() != session {
+                return Outcome::Refused(t(Msg::HostStale).into_owned());
+            }
+            return match directory_command(&dirs, std::path::Path::new(&cwd), action) {
+                Ok(text) if temporary && action.is_empty() => {
+                    Outcome::Said(format!("{}\n{text}", t(Msg::AutoEnabled)))
+                }
                 Ok(text) => Outcome::Said(text),
                 Err(e) => Outcome::Refused(
                     t(Msg::TrustError {
@@ -7229,7 +7276,6 @@ mod tests {
         for (typed, wanted) in [
             ("/plan", atomcode_host_api::Mode::Plan),
             ("/build", atomcode_host_api::Mode::Ask),
-            ("/auto", atomcode_host_api::Mode::Auto),
         ] {
             let _ = all.dispatch(typed, &app.context()).await;
             assert_eq!(
@@ -7239,6 +7285,17 @@ mod tests {
                     mode: wanted,
                 }),
                 "{typed}"
+            );
+        }
+        for typed in ["/auto", "/mode auto"] {
+            assert!(
+                matches!(all.dispatch(typed, &app.context()).await, Outcome::Said(text) if text == t(Msg::AutoEnabled))
+            );
+            assert_eq!(
+                host.asked.lock().unwrap().last(),
+                Some(&HostCommand::EnableAutoForProject {
+                    session: "lead".into()
+                })
             );
         }
         // And `/mode plan` still reaches the same place, so the two doors agree.

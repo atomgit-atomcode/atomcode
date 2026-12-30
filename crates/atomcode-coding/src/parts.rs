@@ -825,6 +825,7 @@ pub struct CodingParts {
     /// Runtime auto-approve (bypass) flag. `SetMode(Auto)` sets it; the runtime
     /// approval seam auto-allows while set. Mirrors `plan_mode`.
     pub bypass_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) auto_project: crate::policy_rows::AutoProject,
     /// Auto-accept-edits flag. `SetMode(AcceptEdits)` sets it; the
     /// [`WriteApprovalGate`](crate::tools) reads it to auto-approve NON-sensitive
     /// file edits without a prompt (bash + sensitive paths still prompt). Unlike
@@ -1577,6 +1578,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         shared_cwd: std::sync::Arc::new(std::sync::RwLock::new(cfg.working_dir.clone())),
         plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bypass_mode,
+        auto_project: Default::default(),
         accept_edits: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         turn_execution_policy,
         background_waits: Default::default(),
@@ -1906,6 +1908,7 @@ impl CodingParts {
         self.quality.inherit(&previous.quality);
         self.plan_mode = Arc::clone(&previous.plan_mode);
         self.bypass_mode = Arc::clone(&previous.bypass_mode);
+        self.auto_project = previous.auto_project.clone();
         self.accept_edits = Arc::clone(&previous.accept_edits);
         self.approval = Arc::clone(&previous.approval);
         self.mcp_plan_grants = Arc::clone(&previous.mcp_plan_grants);
