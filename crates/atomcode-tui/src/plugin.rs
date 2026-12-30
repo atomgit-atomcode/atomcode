@@ -11349,24 +11349,7 @@ impl Tui {
                     )));
                     return false;
                 };
-                // Refused only when there is no model at all; a text-only model
-                // has the runtime caption the image (a configured or auto-detected
-                // VL helper) or report on send that it could not.
-                if let Err(reason) = images_reach_the_model(client) {
-                    self.say_refused(&reason);
-                    return false;
-                }
-                // Read with the picture, which is where it is still the same
-                // picture: the look on the next keystroke has to recognize what
-                // was just taken instead of reading it as a new one.
-                let mark = self.surface.clipboard_image_mark();
-                let mut m = self.host.moment.write().expect("moment poisoned");
-                m.insert_image(image);
-                // The offer is answered.
-                m.clip.taken(mark);
-                m.clipboard_hint = false;
-                drop(m);
-                self.refresh_menu();
+                self.attach_clipboard_image(image, client);
                 return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
@@ -13147,9 +13130,50 @@ impl Tui {
         }
     }
 
-    /// Paste the clipboard's text into the focused field: the menu's `粘贴`, the
-    /// middle button, and Ctrl+V with no picture to attach. Returns `true` to
-    /// quit, as `act` does.
+    /// Put the picture just read off the clipboard on the line, whichever paste
+    /// gesture asked for it.
+    fn attach_clipboard_image(
+        &self,
+        image: atomcode_kernel::message::ImageContent,
+        client: &AgentClient,
+    ) {
+        // Refused only when there is no model at all; a text-only model has the
+        // runtime caption the image (a configured or auto-detected VL helper) or
+        // report on send that it could not.
+        if let Err(reason) = images_reach_the_model(client) {
+            self.say_refused(&reason);
+            return;
+        }
+        // Read with the picture, which is where it is still the same picture:
+        // the look on the next keystroke has to recognize what was just taken
+        // instead of reading it as a new one.
+        let mark = self.surface.clipboard_image_mark();
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.insert_image(image);
+        // The offer is answered.
+        m.clip.taken(mark);
+        m.clipboard_hint = false;
+        drop(m);
+        self.refresh_menu();
+    }
+
+    /// Whether the composer is what the person is working in, and so where a
+    /// picture may go. A password never takes one. Behind a panel, a modal or a
+    /// question the picture would land in a draft the person is not looking at —
+    /// some panels (`/mcp`, `/plugins`, `/resume`) leave the composer drawn, so
+    /// "is it on screen" is not the question.
+    fn composer_has_the_person(&self) -> bool {
+        if self.host.overlays.is_open() {
+            return false;
+        }
+        let m = self.host.moment.read().expect("moment poisoned");
+        m.secret.is_none() && !crate::host::panel_is_up(&m) && !crate::host::displaces_composer(&m)
+    }
+
+    /// Paste the clipboard into the focused field: the menu's `粘贴`, the middle
+    /// button, and Ctrl+V with no picture to attach. Text first; a clipboard with
+    /// no text but a picture — a screenshot — attaches it, as Ctrl+V does.
+    /// Returns `true` to quit, as `act` does.
     fn paste_clipboard_text(&self, client: &AgentClient) -> bool {
         // Every paste gesture has the same SSH boundary. Do not read the
         // server clipboard or turn ordinary client-paste guidance into an error.
@@ -13159,6 +13183,13 @@ impl Tui {
             return false;
         }
         let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
+            // A screenshot is a picture and no text.
+            if !self.surface.clipboard_unresponsive() && self.composer_has_the_person() {
+                if let Some(image) = self.surface.clipboard_image() {
+                    self.attach_clipboard_image(image, client);
+                    return false;
+                }
+            }
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
             let why = if self.surface.clipboard_unresponsive() {
@@ -21472,6 +21503,219 @@ mod paste_habit_tests {
                 _ => tui.act(Action::AttachImage, &tui.client),
             };
             assert_eq!(typed(&host), "复制来的一句", "{gesture}");
+        }
+    }
+
+    fn screenshot() -> atomcode_kernel::message::ImageContent {
+        atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }
+    }
+
+    /// A screen with a model answering, a draft on the line and a screenshot
+    /// — a picture and no text — on the clipboard.
+    fn screen_with_a_screenshot() -> (Arc<Host>, Tui, Arc<Headless>) {
+        let headless = Headless::new(60, 24);
+        let (host, tui) = assemble(headless.clone());
+        host.modules
+            .add_view(Arc::new(crate::module::Mounted::<
+                crate::modules::input::Input,
+            >::new()))
+            .unwrap();
+        tui.client.follow("lead");
+        tui.client.describe(&AgentDescription {
+            session: "lead".into(),
+            model: Some("m".into()),
+            ..AgentDescription::default()
+        });
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "look: ".into();
+            moment.caret = moment.input.len();
+        }
+        headless.set_clipboard_image(screenshot());
+        (host, tui, headless)
+    }
+
+    fn paste_by(gesture: &str, tui: &Tui) {
+        let quit = match gesture {
+            "middle" => tui.paste_clipboard_text(&tui.client),
+            "menu" => tui.run_menu_item("paste", &tui.client),
+            _ => tui.act(Action::AttachImage, &tui.client),
+        };
+        assert!(!quit, "{gesture}");
+    }
+
+    /// Issue #1938: Ctrl+V attached a screenshot while the menu's 粘贴 and the
+    /// middle button said 「剪贴板里没有文本」 about the same clipboard.
+    #[test]
+    fn a_screenshot_is_pasted_by_every_paste_gesture() {
+        for gesture in ["middle", "menu", "ctrl-v"] {
+            let (host, tui, _) = screen_with_a_screenshot();
+            host.moment.write().unwrap().clipboard_hint = true;
+            paste_by(gesture, &tui);
+            let moment = host.moment.read().unwrap();
+            assert!(!moment.attachments.is_empty(), "{gesture}");
+            assert!(
+                moment.input.starts_with("look: ") && moment.input.contains("[Image #1]"),
+                "{gesture}: {:?}",
+                moment.input
+            );
+            assert!(moment.notice.is_none(), "{gesture}: nothing was refused");
+            assert!(!moment.clipboard_hint, "{gesture}: the offer is answered");
+        }
+    }
+
+    /// Copying from a page often leaves words and a picture together. The mouse's
+    /// paste keeps giving the words, as it did before it knew about pictures.
+    #[test]
+    fn the_mouse_pastes_the_text_when_the_clipboard_holds_both() {
+        for gesture in ["middle", "menu"] {
+            let (host, tui, headless) = screen_with_a_screenshot();
+            headless.set_clipboard_text("words");
+            paste_by(gesture, &tui);
+            assert_eq!(typed(&host), "look: words", "{gesture}");
+            assert!(host.moment.read().unwrap().attachments.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_screenshot_pasted_with_no_model_says_why_and_leaves_the_draft() {
+        for gesture in ["middle", "menu", "ctrl-v"] {
+            let (host, mut tui, _) = screen_with_a_screenshot();
+            tui.client = Arc::new(AgentClient::default());
+            let before = host.stream.read().unwrap().len();
+            paste_by(gesture, &tui);
+            assert_eq!(typed(&host), "look: ", "{gesture}");
+            assert!(host.moment.read().unwrap().attachments.is_empty());
+            assert_eq!(host.stream.read().unwrap().len(), before + 1, "{gesture}");
+        }
+    }
+
+    /// A password prompt, a panel or a question has the keyboard: a picture
+    /// would land in a draft that is not what the person is working in.
+    #[test]
+    fn a_screenshot_is_not_attached_behind_whatever_has_the_screen() {
+        use crate::module::Mounted;
+        use crate::modules;
+        use crate::sheet::{List, Row, Sheet};
+
+        let open = |what: &str, host: &Arc<Host>| -> bool {
+            macro_rules! mount {
+                ($view:ty) => {
+                    host.modules
+                        .add_view(Arc::new(Mounted::<$view>::new()))
+                        .unwrap()
+                };
+            }
+            match what {
+                "password" => {
+                    let (reply, answered) = tokio::sync::oneshot::channel();
+                    std::mem::forget(answered);
+                    host.ask_secret("password:", reply);
+                    host.secret_waiting()
+                }
+                "modal" => {
+                    let step =
+                        crate::wizard::StepDef::new("name", "Name", crate::wizard::StepKind::Note);
+                    host.overlays.open(
+                        crate::wizard::Wizard::new(
+                            "setup",
+                            "Setup",
+                            vec![step],
+                            Box::new(|_| {}),
+                            "/done",
+                        ),
+                        Box::new(|_| {}),
+                    );
+                    host.overlays.is_open()
+                }
+                "question" => {
+                    mount!(modules::ask::Ask);
+                    let question = crate::ask::question_for(
+                        atomcode_capabilities::tools::approval::APPROVAL_KIND,
+                        &serde_json::json!({
+                            "tool": "write_file",
+                            "args": r#"{"file_path":"note.txt"}"#,
+                        }),
+                        &[],
+                    )
+                    .expect("a tool approval");
+                    std::mem::forget(host.asks.push(question));
+                    host.sync_asking();
+                    host.asks.is_waiting()
+                }
+                "sheet" => {
+                    mount!(modules::sheet::SheetView);
+                    host.open_sheet(Sheet::list(List::new(
+                        "work",
+                        "",
+                        vec![Row::new("/work see bg-52", "bg-52")],
+                    )))
+                }
+                "settings" => {
+                    mount!(modules::settings::Settings);
+                    host.toggle_settings()
+                }
+                "providers" => {
+                    mount!(modules::providers::Providers);
+                    host.toggle_providers()
+                }
+                "plugins" => {
+                    mount!(modules::plugins::Plugins);
+                    host.toggle_plugins()
+                }
+                "tools" => {
+                    mount!(modules::tools::Tools);
+                    host.toggle_tools()
+                }
+                "mcp" => {
+                    mount!(modules::mcp::Mcp);
+                    host.toggle_mcp()
+                }
+                "rewind" => {
+                    mount!(modules::rewind::Rewind);
+                    host.toggle_rewind()
+                }
+                "resume" => {
+                    mount!(modules::resume::Resume);
+                    host.open_resume()
+                }
+                "background" => {
+                    mount!(modules::bg::Bg);
+                    host.open_bg(None)
+                }
+                other => panic!("no such thing to open: {other}"),
+            }
+        };
+        for what in [
+            "password",
+            "modal",
+            "question",
+            "sheet",
+            "settings",
+            "providers",
+            "plugins",
+            "tools",
+            "mcp",
+            "rewind",
+            "resume",
+            "background",
+        ] {
+            for gesture in ["middle", "menu"] {
+                let (host, tui, _) = screen_with_a_screenshot();
+                assert!(open(what, &host), "{what} is up");
+                paste_by(gesture, &tui);
+                let moment = host.moment.read().unwrap();
+                assert_eq!(moment.input, "look: ", "{what}, {gesture}");
+                assert!(moment.attachments.is_empty(), "{what}, {gesture}");
+                assert_eq!(
+                    moment.notice.as_ref().unwrap().text,
+                    t(Msg::ClipboardHasNoTextShort),
+                    "{what}, {gesture}: it takes text, and there is none"
+                );
+            }
         }
     }
 
