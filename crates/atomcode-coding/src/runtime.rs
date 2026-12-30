@@ -2481,6 +2481,7 @@ pub async fn compact_log(
     .last_pressure();
     let log = SessionLog::new(id);
     log.restore(events);
+    let tokens_before = log.context_tokens() as usize;
     let live_window = provider.compaction_window();
     let ask = atomcode_harness::seams::CompactionAsk {
         history_limit: None,
@@ -2514,9 +2515,10 @@ pub async fn compact_log(
         bytes_before,
         bytes_after,
         !facts.is_empty(),
-        Some(ask.used_tokens as usize),
+        Some(tokens_before),
     );
     outcome.diagnostic = attempt.diagnostic;
+    outcome.measured(log.compaction_sizes());
     LogCompaction { facts, outcome }
 }
 
@@ -2550,6 +2552,16 @@ impl CompactionOutcome {
             estimated_tokens_before,
             estimated_tokens_after,
             committed_snapshot: None,
+        }
+    }
+
+    /// Take the sizes the session log gives (`compaction_sizes`) over the
+    /// estimate made from bytes alone, so the figure told beside a compaction is
+    /// the one every screen then shows.
+    fn measured(&mut self, sizes: Option<(u32, u32)>) {
+        if let Some((before, after)) = sizes.filter(|_| self.committed) {
+            self.estimated_tokens_before = before as usize;
+            self.estimated_tokens_after = after as usize;
         }
     }
 
@@ -2587,9 +2599,14 @@ impl CompactionOutcome {
     }
 }
 
+/// What is left of `tokens_before` once the messages went from `bytes_before` to
+/// `bytes_after`. The count is of a whole request, and the system prompt and tool
+/// definitions in it are not among those bytes and do not shrink: so what went is
+/// subtracted, at four bytes a token, and the count is only scaled when it is
+/// smaller than the messages alone would come to.
 fn estimate_after_tokens(tokens_before: usize, bytes_before: usize, bytes_after: usize) -> usize {
-    if bytes_before == 0 {
-        return tokens_before;
+    if bytes_before / 4 <= tokens_before {
+        return (tokens_before + bytes_after / 4).saturating_sub(bytes_before / 4);
     }
 
     ((tokens_before as u128 * bytes_after as u128) / bytes_before as u128) as usize
@@ -9151,15 +9168,11 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
                         }
-                        let used_tokens = observed_tokens
+                        let observed = observed_tokens
                             .unwrap_or_default()
                             .min(u32::MAX as usize) as u32;
+                        let log = live_root_agent(runtime).map(|agent| agent.session());
                         let context_window = runtime.config.context_window;
-                        let utilization = if context_window == 0 {
-                            0.0
-                        } else {
-                            used_tokens as f32 / context_window as f32
-                        };
                         // 每一段都是挂着的某一行写的,所以这里渲染的就是模型
                         // 真正收到的那一份 —— 不是这一层照着记忆重拼一份。
                         let system_prompt = prompt
@@ -9171,16 +9184,33 @@ fn spawn_runtime_owner_with_optional_agent(
                                 Some(prompts.render())
                             })
                             .flatten();
-                        let _ = done.send(Ok(RuntimeContextStats {
+                        let mut stats = RuntimeContextStats {
                             context_window,
-                            used_tokens,
-                            utilization,
+                            used_tokens: observed,
+                            utilization: 0.0,
                             model: runtime.config.model.clone(),
                             working_dir: runtime.config.working_dir.clone(),
                             system_prompt,
                             persona: prompt.then(|| runtime_persona_info(runtime)).flatten(),
                             assets: prompt.then(|| runtime_asset_sources(runtime)),
-                        }));
+                        };
+                        // The log is the authority on the conversation, and says
+                        // what is left of it after an undo or a compaction, and
+                        // when it was opened again. Off this loop: sizing a long
+                        // history right after a compaction projects it.
+                        tokio::task::spawn_blocking(move || {
+                            if done.is_closed() {
+                                return;
+                            }
+                            if let Some(log) = log {
+                                stats.used_tokens = log.context_tokens();
+                            }
+                            if stats.context_window > 0 {
+                                stats.utilization =
+                                    stats.used_tokens as f32 / stats.context_window as f32;
+                            }
+                            let _ = done.send(Ok(stats));
+                        });
                     }
                     Some(CodingRuntimeControl::WaitMcpReady {
                         generation: request_generation,
@@ -12100,10 +12130,23 @@ fn spawn_runtime_owner_with_optional_agent(
                                 tracing::warn!(%warning, "cost record not saved");
                             }
                         }
+                        // By the log: a session opened again has been observed
+                        // by nobody yet.
+                        let sizes = matches!(
+                            &event,
+                            AgentEvent::Compacted {
+                                committed: true,
+                                ..
+                            }
+                        )
+                        .then(|| resources.as_ref().and_then(live_root_agent))
+                        .flatten()
+                        .and_then(|agent| agent.session().compaction_sizes());
                         let event = handle_compaction_event(
                             event,
                             &mut compactions,
                             &mut observed_tokens,
+                            sizes,
                             &runtime_event_tx,
                         );
                         if let Some(error) = uncertain_compaction {
@@ -16248,10 +16291,13 @@ fn compute_runtime_undo(
     })
 }
 
+/// `sizes` is what the session log says of a committed compaction, `None` when
+/// nobody asked it.
 fn handle_compaction_event(
     event: AgentEvent,
     compactions: &mut CompactionTracker,
     observed_tokens: &mut Option<usize>,
+    sizes: Option<(u32, u32)>,
     runtime_event_tx: &RuntimeEventEmitter,
 ) -> Option<AgentEvent> {
     match event {
@@ -16281,6 +16327,7 @@ fn handle_compaction_event(
                 *observed_tokens,
             );
             outcome.diagnostic = diagnostic;
+            outcome.measured(sizes);
             outcome.committed_snapshot = snapshot.map(Arc::new);
             if committed {
                 *observed_tokens = Some(outcome.estimated_tokens_after);
@@ -16372,6 +16419,7 @@ async fn quiesce_current_agent(
                         event,
                         compactions,
                         observed_tokens,
+                        None,
                         runtime_event_tx,
                     ) {
                         Some(AgentEvent::Usage(meta)) => {
@@ -16453,6 +16501,7 @@ async fn stop_current_agent(
                         event,
                         compactions,
                         observed_tokens,
+                        None,
                         runtime_event_tx,
                     ) {
                         Some(AgentEvent::Usage(meta)) => {
@@ -16484,7 +16533,7 @@ async fn stop_current_agent(
 
     while let Ok(event) = agent.events.try_recv() {
         record_stopped_conversation_event(&mut report, &event);
-        match handle_compaction_event(event, compactions, observed_tokens, runtime_event_tx) {
+        match handle_compaction_event(event, compactions, observed_tokens, None, runtime_event_tx) {
             Some(AgentEvent::Usage(meta)) => {
                 *observed_tokens = Some(meta.used_tokens as usize);
             }
@@ -20864,7 +20913,7 @@ mod tests {
     }
 
     #[test]
-    fn outcome_scales_observed_usage_by_byte_ratio() {
+    fn outcome_takes_what_went_off_the_observed_usage() {
         let outcome = CompactionOutcome::from_kernel(
             CompactTrigger::Auto { utilization: 0.8 },
             2,
@@ -20875,7 +20924,16 @@ mod tests {
             Some(42_900),
         );
 
-        assert_eq!(outcome.estimated_tokens_after, 11_103);
+        assert_eq!(outcome.estimated_tokens_after, 11_400);
+
+        // Most of a short conversation's request is the system prompt and the
+        // tool definitions, and a compaction leaves them where they are.
+        let after = |before, bytes_before, bytes_after| {
+            super::estimate_after_tokens(before, bytes_before, bytes_after)
+        };
+        assert_eq!(after(39_100, 60_000, 4_000), 25_100);
+        // Counted smaller than its text: there is nothing to leave standing.
+        assert_eq!(after(10_000, 60_000, 6_000), 1_000);
     }
 
     #[test]

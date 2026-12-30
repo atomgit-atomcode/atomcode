@@ -19,6 +19,11 @@ export function formatTurnTokens(tokens: number): string {
   return `${Math.round(tokens / 100_000) / 10}M`;
 }
 
+/** False when the provider reported no usage: the turn was not free, its cost is unknown. */
+export function turnTokensReported(stats: TurnStats): boolean {
+  return stats.prompt_tokens > 0 || stats.completion_tokens > 0;
+}
+
 export function turnCacheHit(stats: TurnStats): number | null {
   if (stats.cached_tokens === 0 || stats.prompt_tokens === 0) return null;
   return Math.min(100, Math.floor(stats.cached_tokens / stats.prompt_tokens * 100));

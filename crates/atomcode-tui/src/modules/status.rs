@@ -34,6 +34,9 @@ pub struct State {
     pub session_cached: u64,
     pub tool_calls: u32,
     pub last_stop: Option<String>,
+    /// The model has answered, so a context still at zero is one the provider
+    /// does not report rather than an empty one.
+    pub answered: bool,
 }
 
 pub struct Status;
@@ -97,7 +100,11 @@ impl View for Status {
                 // with it. A max would stay pinned at the pre-compaction peak, a stale
                 // over-100% red long after the context came back down. This mirrors the
                 // live line (`modules::live`), which already tracks the latest request.
-                state.prompt_tokens = usage.prompt;
+                // A prompt of zero is a provider that sent the report without the
+                // figure, so what the row knows stands.
+                if usage.prompt > 0 {
+                    state.prompt_tokens = usage.prompt;
+                }
                 state.completion_tokens += usage.completion;
                 // The cached share belongs to one request, so it is the last
                 // reading rather than a max: a hit rate is only meaningful against
@@ -106,6 +113,7 @@ impl View for Status {
                 state.session_prompt += u64::from(usage.prompt);
                 state.session_cached += u64::from(usage.cached);
             }
+            SessionEvent::AssistantMessage { .. } => state.answered = true,
             SessionEvent::StepEnd { tool_calls, .. } => state.tool_calls += tool_calls,
             SessionEvent::TurnEnd { stop, .. } => state.last_stop = Some(format!("{stop:?}")),
             _ => {}
@@ -350,12 +358,14 @@ impl View for Status {
             }
         };
 
-        // What the model is carrying now: the last request's prompt, or — when a
-        // fold has shrunk the view since it was reported — what the fold left.
+        // What the model is carrying now: the last request's prompt, or — once a
+        // compaction or an undo took history out and before the next request
+        // reports — what the host says is left.
         // Green, shifting to yellow then red as the window fills toward the
         // auto-compaction threshold. Only what means something: it appears once
-        // there are tokens or a window to report, never as a bare zero.
-        let used = gauge_tokens(state, vp.moment);
+        // there are tokens or a window to report, never as a bare zero, and not
+        // as an empty context after answers nobody reported the size of.
+        let used = vp.moment.ctx_left.unwrap_or(state.prompt_tokens);
         let ctx_style = match ctx_fill_pct(used, vp.moment.ctx_window) {
             p if p >= 90 => theme::fg(Role::Error),
             p if p >= 70 => theme::fg(Role::Warning),
@@ -416,20 +426,22 @@ impl View for Status {
                     .and_then(|(_, _, _, branch)| branch.clone())
                     .map(|branch| Part::extra(branch, branch_style)),
                 Field::Quota => quota_part(&vp.moment.quota),
-                Field::Ctx => (used > 0 || vp.moment.ctx_window > 0).then(|| {
-                    let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
-                    let full = match text.split_once(" · ") {
-                        Some((usage, count)) => {
-                            vec![(usage.to_string(), ctx_style), (format!(" · {count}"), dim)]
+                Field::Ctx => {
+                    (used > 0 || (vp.moment.ctx_window > 0 && !state.answered)).then(|| {
+                        let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
+                        let full = match text.split_once(" · ") {
+                            Some((usage, count)) => {
+                                vec![(usage.to_string(), ctx_style), (format!(" · {count}"), dim)]
+                            }
+                            None => vec![(text, ctx_style)],
+                        };
+                        Part {
+                            full,
+                            short: None,
+                            fit: Fit::Drop(1),
                         }
-                        None => vec![(text, ctx_style)],
-                    };
-                    Part {
-                        full,
-                        short: None,
-                        fit: Fit::Drop(1),
-                    }
-                }),
+                    })
+                }
                 Field::Cache => {
                     cache_indicator(state.session_cached, state.session_prompt).map(|text| Part {
                         full: vec![(text, theme::fg(Role::Warning))],
@@ -598,23 +610,6 @@ fn ctx_fill_pct(used: u32, window: u32) -> u64 {
         0
     } else {
         (used as u64).saturating_mul(100) / window as u64
-    }
-}
-
-/// The context the row reports: the last request's prompt, or — once a fold has
-/// shrunk the view and before the next request reports — what the fold left,
-/// scaled by the byte ratio the compaction measured. The same estimate the
-/// runtime keeps for itself, so the row and the runtime agree on the size.
-///
-/// The record goes when a request reports a prompt of its own
-/// (`Host::absorb_logged`), so a fold's ratio is never applied to a reading that
-/// already contains it.
-fn gauge_tokens(state: &State, moment: &Moment) -> u32 {
-    match moment.ctx_shrunk_since_reading {
-        Some((base, now)) if base > 0 && now < base => {
-            ((state.prompt_tokens as u128 * now as u128) / base as u128) as u32
-        }
-        _ => state.prompt_tokens,
     }
 }
 
@@ -1839,7 +1834,7 @@ mod tests {
     }
 
     /// A compaction is not a request, so the row cannot wait for one to report
-    /// the drop: it stands on the fold's own byte ratio until a reading lands.
+    /// the drop: it stands on what the host says is left until a reading lands.
     #[test]
     fn the_context_gauge_drops_at_the_fold_rather_than_a_request_later() {
         use atomcode_kernel::stream::TokenUsage;
@@ -1854,9 +1849,7 @@ mod tests {
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("700.0K/1M tok (70%)"), "{line:?}");
 
-        // The fold: the compaction measured the view shrinking to a fifth of its
-        // bytes, and no request has reported since.
-        m.note_fold(2_500_000, 500_000);
+        m.ctx_left = Some(140_000);
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("140.0K/1M tok (14%)"), "{line:?}");
 
@@ -1875,9 +1868,55 @@ mod tests {
                 },
             },
         );
-        m.ctx_shrunk_since_reading = None;
+        m.context_was_read();
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("150.0K/1M tok (15%)"), "{line:?}");
+    }
+
+    /// Some gateways send the usage report with the prompt left at zero. That is
+    /// not an empty context.
+    #[test]
+    fn a_report_without_a_prompt_leaves_the_gauge_standing() {
+        use atomcode_kernel::stream::TokenUsage;
+        let mut st = State::default();
+        for prompt in [32_000, 0] {
+            Status::absorb(
+                &mut st,
+                &SessionEvent::Usage {
+                    turn: 1,
+                    round: 1,
+                    usage: TokenUsage {
+                        prompt,
+                        completion: 10,
+                        cached: 0,
+                    },
+                },
+            );
+        }
+        let m = Moment {
+            ctx_window: 128_000,
+            ..Default::default()
+        };
+        let row =
+            |st: &State| Status::render(st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
+        assert!(row(&st).contains("32.0K/128K tok (25%)"), "{:?}", row(&st));
+
+        // Never reported at all: empty before the first answer, unknown after.
+        let mut st = State::default();
+        assert!(row(&st).contains("0/128K tok (0%)"), "{:?}", row(&st));
+        Status::absorb(
+            &mut st,
+            &SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 1,
+                text: "done".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                meta: None,
+            },
+        );
+        assert!(!row(&st).contains("tok"), "{:?}", row(&st));
     }
 
     #[test]

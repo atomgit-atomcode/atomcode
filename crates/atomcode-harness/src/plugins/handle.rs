@@ -349,16 +349,20 @@ impl Projector {
             }
 
             SessionEvent::Usage { turn, round, usage } => {
-                self.last_prompt_tokens = usage.prompt;
+                // Zero is a provider that left the figure out: the context is as
+                // last measured, as in a round without a report.
+                if usage.prompt > 0 {
+                    self.last_prompt_tokens = usage.prompt;
+                }
                 self.usage_round = Some((*turn, *round));
                 vec![AgentEvent::Usage(MessageMeta {
                     tokens: *usage,
                     ctx_window: self.ctx_window,
-                    used_tokens: usage.prompt,
+                    used_tokens: self.last_prompt_tokens,
                     utilization: if self.ctx_window == 0 {
                         0.0
                     } else {
-                        usage.prompt as f32 / self.ctx_window as f32
+                        self.last_prompt_tokens as f32 / self.ctx_window as f32
                     },
                     round: *round,
                     turn_id: *turn,

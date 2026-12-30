@@ -5,6 +5,7 @@ import {
   formatTurnDuration,
   formatTurnTokens,
   turnCacheHit,
+  turnTokensReported,
 } from './turnStats.ts';
 
 test('formats compact turn durations and token totals', () => {
@@ -39,6 +40,13 @@ test('cache hit is only shown when the provider reported cached input', () => {
     completion_tokens: 1,
     cached_tokens: 2,
   }), 66, 'matches the TUI integer percentage');
+});
+
+test('a turn without a usage report has no token figure', () => {
+  const stats = { duration_ms: 1, rounds: 1, tool_calls: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
+  assert.equal(turnTokensReported(stats), false);
+  assert.equal(turnTokensReported({ ...stats, prompt_tokens: 100 }), true);
+  assert.equal(turnTokensReported({ ...stats, completion_tokens: 5 }), true);
 });
 
 test('turn stats are exposed only for a naturally completed turn', () => {

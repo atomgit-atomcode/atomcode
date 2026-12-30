@@ -5307,6 +5307,69 @@ async fn compact_and_wait(runtime: &mut CodingRuntime) {
     }
 }
 
+/// What the runtime says of the context is what the log says, whatever happened
+/// since the last request: the provider's own count, less what an undo or a
+/// compaction took out, and the same once the session is opened again.
+///
+/// The system prompt and the tool definitions are in the provider's count and
+/// not in the log: a compaction leaves them standing.
+async fn the_context_figure_follows_an_undo_a_compaction_and_a_resume() {
+    const FIXED: u32 = 24_000;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    let mut said = 0;
+    for n in 0..6 {
+        let prompt = format!("prompt {n} {}", "context ".repeat(500));
+        said += atomcode_kernel::message::Message::user(prompt.as_str()).estimate_tokens();
+        recorder
+            .prompt_tokens
+            .store(FIXED + said as u32, Ordering::SeqCst);
+        turn(&mut runtime, &prompt).await;
+    }
+    let full = FIXED + said as u32;
+    assert_eq!(
+        runtime.handle.context_stats().await.unwrap().used_tokens,
+        full
+    );
+
+    // Undone: as it was before that turn, not as it stood at the last request.
+    recorder.prompt_tokens.store(full + 8_000, Ordering::SeqCst);
+    turn(&mut runtime, "one more").await;
+    runtime.handle.undo_to_prompt(None).await.unwrap();
+    assert_eq!(
+        runtime.handle.context_stats().await.unwrap().used_tokens,
+        full
+    );
+
+    compact_and_wait(&mut runtime).await;
+    let left = runtime.handle.context_stats().await.unwrap().used_tokens;
+    assert!(
+        (FIXED..full).contains(&left),
+        "what is in every request is still there: {left} of {full}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+
+    let resumed = CodingRuntime::start(start(
+        env.project.path(),
+        &recorder,
+        SessionMode::Resume(id),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed.handle.context_stats().await.unwrap().used_tokens,
+        left,
+        "opened again, it is the same conversation"
+    );
+    resumed.handle.shutdown().await.unwrap();
+}
+
 /// The first request that carried the person's `text`, checked to be one the
 /// plan is no longer in — otherwise it proves nothing about the sidecar.
 fn first_asking(requests: &[Vec<Message>], text: &str) -> usize {
@@ -9389,6 +9452,7 @@ mod criteria {
         telemetry_and_the_session_log_agree_on_where_they_are,
         a_written_task_list_outlives_the_messages_it_came_from,
         an_update_after_a_compaction_is_what_the_next_round_sees,
+        the_context_figure_follows_an_undo_a_compaction_and_a_resume,
         a_compacted_plan_still_asks_to_close_out_what_is_open,
         a_compacted_plan_is_not_planned_again,
         a_meaningless_temperature_is_ignored_rather_than_breaking_a_model_switch,

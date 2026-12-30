@@ -12,6 +12,8 @@ export interface ConversationInfo {
   sessionId: string | null;
   todos: TodoItem[];
   provider: string | null;
+  /** Moves when turns were undone from here. */
+  undoRevision: number;
 }
 
 interface Usage { used: number; window: number }
@@ -87,7 +89,7 @@ export function SessionInfo({ sessionId, projectHash, cwd, info, running, teamCo
       })
       .catch(() => { if (!stale) setUsageFailed(true); });
     return () => { stale = true; };
-  }, [sessionId, projectHash, cwd, provider, running]);
+  }, [sessionId, projectHash, cwd, provider, running, mine?.undoRevision]);
 
   const done = todos.filter(item => item.status === 'completed').length;
   const percent = usage?.window ? Math.min(100, Math.round(usage.used / usage.window * 100)) : null;

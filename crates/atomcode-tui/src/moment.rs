@@ -671,17 +671,17 @@ pub struct Moment {
     pub effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// Frame snapshot of the transcript's reasoning visibility.
     pub reasoning_open: bool,
-    /// What the last fold left, as the compaction measured it: the model's view
-    /// in bytes when the reading the row holds was measured, and now. A
-    /// compaction is not a request, so nothing else can say the context just
-    /// shrank — the status row scales its reading by this until the provider
-    /// reports a fresh one.
+    /// What the conversation holds, in tokens, since a compaction or an undo took
+    /// something out of it: neither is a request, so the reading the status row
+    /// folded from the log is of more than is left.
     ///
-    /// Injected from the compaction's own event rather than folded from the log:
-    /// the log records the fold, not its size. Set through [`Moment::note_fold`]
-    /// and dropped by [`crate::host::Host::absorb_logged`] on a request's own
-    /// report — see `modules::status` for the ratio it carries.
-    pub ctx_shrunk_since_reading: Option<(usize, usize)>,
+    /// The host's answer (`HostCommand::Context`), not worked out here: a long
+    /// session is opened from its newest turns, and what is not on this screen
+    /// counts too. Dropped when a request reports a prompt of its own.
+    pub ctx_left: Option<u32>,
+    /// Counts what makes an answer on its way about [`ctx_left`](Self::ctx_left)
+    /// out of date: a newer ask, a request's own report, another conversation.
+    pub ctx_asks: u64,
     /// The agents running under this one, as the registry has them now.
     /// Empty for a screen that never delegates, which is most of them.
     pub members: Vec<MemberNow>,
@@ -1148,18 +1148,11 @@ impl Moment {
             || self.sheet.is_some()
     }
 
-    /// Record that the model's view shrank, as a compaction measured it.
-    ///
-    /// One decision can arrive as several of these — the in-place rewrites, then
-    /// the cut — and each reports its own step (`handle.rs::project_at` measures
-    /// what the log said at that fact), so the base is kept and only the size
-    /// moves. The ratio left behind is the whole decision's rather than its last
-    /// step's, which is the ratio the runtime keeps as it walks the same events.
-    pub fn note_fold(&mut self, bytes_before: usize, bytes_after: usize) {
-        let base = self
-            .ctx_shrunk_since_reading
-            .map_or(bytes_before, |(base, _)| base);
-        self.ctx_shrunk_since_reading = (bytes_after < base).then_some((base, bytes_after));
+    /// The figure the status row folded from the log is right again, or belongs
+    /// to another conversation: no answer still on its way may replace it.
+    pub fn context_was_read(&mut self) {
+        self.ctx_left = None;
+        self.ctx_asks = self.ctx_asks.wrapping_add(1);
     }
     pub fn working(mut self) -> Self {
         self.activity = Activity::Working;
@@ -2006,33 +1999,6 @@ mod tests {
             format!("{long}second line"),
             "the newline between slow-link paste chunks must survive"
         );
-    }
-
-    /// One compaction can arrive as several steps — the tool output stubbed in
-    /// place, then the cut — and each reports only its own. The base stays the
-    /// reading's, so the row scales by the whole decision rather than its last
-    /// step, which is what the runtime does as it walks the same events.
-    #[test]
-    fn a_decision_that_arrives_as_steps_keeps_the_whole_decision_s_ratio() {
-        let mut m = Moment::default();
-        m.note_fold(1_000, 400);
-        m.note_fold(400, 100);
-        assert_eq!(
-            m.ctx_shrunk_since_reading,
-            Some((1_000, 100)),
-            "the last step's ratio alone would read as a quarter of the shrink"
-        );
-
-        // A request reported its own prompt in between: the next fold starts from
-        // its own before-size rather than the one before it.
-        m.ctx_shrunk_since_reading = None;
-        m.note_fold(900, 300);
-        assert_eq!(m.ctx_shrunk_since_reading, Some((900, 300)));
-
-        // A step that leaves the view no smaller than the reading says nothing.
-        let mut m = Moment::default();
-        m.note_fold(300, 320);
-        assert_eq!(m.ctx_shrunk_since_reading, None);
     }
 
     #[test]

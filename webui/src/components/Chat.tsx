@@ -182,7 +182,7 @@ import { SkeletonConversation, WorkingMark } from './Loading';
 import { ArrowDown, ArrowUp, ChatIcon, ChevronDown, CloseIcon, CompressIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, InfoIcon, ListIcon, ReviewIcon, ShieldIcon, SparklesIcon, SuccessIcon, SyncIcon, TargetIcon, TerminalIcon, UndoIcon, WarningIcon, PuzzleIcon } from './icons';
 import { copyToClipboard } from '../lib/clipboard';
 import { showToast } from '../lib/toast';
-import { completedTurnStats, formatTurnDuration, formatTurnTime, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
+import { completedTurnStats, formatTurnDuration, formatTurnTime, formatTurnTokens, turnCacheHit, turnTokensReported } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
 
@@ -997,9 +997,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [todoPreview, setTodoPreview] = useState<TodoItem[] | null>(null);
   const [todoPanelVisible, setTodoPanelVisibleState] = useState(false);
   const todoPanelVisibleRef = useRef(false);
+  // An undo is not a run: nothing else says the context use beside it changed.
+  const [undoRevision, setUndoRevision] = useState(0);
   useEffect(() => {
-    onConversationInfo?.({ sessionId, provider, todos: todoPanelVisible ? todoPreview ?? todoItems : [] });
-  }, [sessionId, provider, todoPanelVisible, todoPreview, todoItems]);
+    onConversationInfo?.({ sessionId, provider, undoRevision, todos: todoPanelVisible ? todoPreview ?? todoItems : [] });
+  }, [sessionId, provider, undoRevision, todoPanelVisible, todoPreview, todoItems]);
   const todoVisibilityCacheRef = useRef<Map<string, boolean>>(new Map());
   const todoItemsRef = useRef<TodoItem[]>([]);
   const todoCacheRef = useRef<Map<string, TodoItem[]>>(new Map());
@@ -3604,6 +3606,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
           if (res.kind === 'error') { pushCommandNotice(res.message); return; }
           if (res.kind === 'undo') {
+            if (res.undone > 0) setUndoRevision(value => value + 1);
             if (res.undone > 0 && sessionId) await reloadSessionTranscript(sessionId);
             pushCommandNotice(res.undone > 0 ? t('cmd.undo.done', { n: res.undone }) : t('cmd.undo.none'));
             return;
@@ -5903,10 +5906,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     t('stats.counts', { rounds: turnStats.rounds, tools: turnStats.tool_calls }),
     t('stats.duration', { duration: formatTurnDuration(turnStats.duration_ms) }),
     cacheHit !== null ? t('stats.cacheHit', { percent: cacheHit }) : null,
-    t('stats.tokens', {
+    turnTokensReported(turnStats) ? t('stats.tokens', {
       input: formatTurnTokens(turnStats.prompt_tokens),
       output: formatTurnTokens(turnStats.completion_tokens),
-    }),
+    }) : null,
   ].filter((part): part is string => part !== null).join(' · ') : null;
   const turnStatsLine = turnStats && !busy && (
     <div class="turn-stats" role="status">

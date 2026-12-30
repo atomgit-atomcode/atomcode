@@ -1118,14 +1118,7 @@ impl AgentClient {
         if view.high.is_some_and(|h| committed.seq <= h) {
             return false;
         }
-        if matches!(
-            committed.event,
-            atomcode_kernel::session::SessionEvent::Rewound { .. }
-                | atomcode_kernel::session::SessionEvent::Interrupted { undone: true, .. }
-                | atomcode_kernel::session::SessionEvent::Compacted { .. }
-                | atomcode_kernel::session::SessionEvent::MessagesRewritten { .. }
-                | atomcode_kernel::session::SessionEvent::ToolResultsStubbed { .. }
-        ) {
+        if takes_history_out(&committed.event) {
             // The log is append-only. Rebase the omitted range only after this
             // view observed the mutation; a response based on the earlier
             // revision is discarded. Current undo markers are applied after
@@ -1198,6 +1191,20 @@ impl AgentClient {
             view.outstanding.remove(receipt);
         }
     }
+}
+
+/// Whether `event` takes something out of the conversation rather than adding to
+/// it: what was read of it before is of more than is left.
+fn takes_history_out(event: &atomcode_kernel::session::SessionEvent) -> bool {
+    use atomcode_kernel::session::SessionEvent as E;
+    matches!(
+        event,
+        E::Rewound { .. }
+            | E::Interrupted { undone: true, .. }
+            | E::Compacted { .. }
+            | E::MessagesRewritten { .. }
+            | E::ToolResultsStubbed { .. }
+    )
 }
 
 /// Put `picked`, a row of the `@` menu, in place of the `@…` token under the
@@ -7976,6 +7983,81 @@ impl Tui {
         });
     }
 
+    /// The conversation on screen just lost some of its history. No request has
+    /// measured what is left, so the status row would stand at the old reading
+    /// until the next answer: ask the host what the log says.
+    ///
+    /// Only the lead's: it is the one the host answers for. A member compacts in
+    /// the middle of its own turn, and its next request reports at once.
+    fn ask_what_is_left(&self) {
+        /// An undo is on record before the runtime has finished moving to it,
+        /// and it answers no question in between.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+        const TRIES: usize = 60;
+        let session = self.client.session();
+        if session != self.client.root() {
+            return;
+        }
+        let ask = {
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            m.ctx_asks = m.ctx_asks.wrapping_add(1);
+            m.ctx_asks
+        };
+        let host = self.host.clone();
+        // `true` when it is on the row; an ask since, a request's own report or
+        // another conversation makes the answer out of date.
+        let show = move |used: u32| {
+            let mut m = host.moment.write().expect("moment poisoned");
+            let current = m.ctx_asks == ask;
+            if current {
+                m.ctx_left = Some(used);
+            }
+            current
+        };
+        // With nobody to ask, or a host with no agent to read it off, what this
+        // screen was sent is all there is to go by.
+        let client = self.client.clone();
+        let sent_here = move || client.with_events(atomcode_kernel::session::context_tokens);
+        let ctx = self.ctx.lock().expect("ctx poisoned").clone();
+        let (Some(ctx), Some(control)) = (ctx, self.client.control()) else {
+            show(sent_here());
+            return;
+        };
+        let repaint = ctx.service::<RepaintSvc>();
+        let draw = move || {
+            if let Some(repaint) = &repaint {
+                repaint.now();
+            }
+        };
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            for _ in 0..TRIES {
+                // A stored conversation is drawn fact by fact, old compactions
+                // included, and the requests after them have reported since.
+                if host.moment.read().expect("moment poisoned").ctx_asks != ask {
+                    return;
+                }
+                let asked = control.call(HostCommand::Context {
+                    session: session.clone(),
+                    prompt: false,
+                });
+                match asked.await {
+                    Ok(HostReply::Context { used, .. }) if used > 0 => {
+                        if show(used) {
+                            draw();
+                        }
+                        return;
+                    }
+                    Ok(_) => break,
+                    Err(_) => tokio::time::sleep(PATIENCE).await,
+                }
+            }
+            if show(sent_here()) {
+                draw();
+            }
+        });
+    }
+
     /// Bring in what was typed into this project's other sessions, once.
     ///
     /// **Older than everything this session has**, so it goes in front: the
@@ -8774,6 +8856,18 @@ impl Tui {
         // — the start was dropped while a member was on screen, not undone.
         m.turn_open = session == self.client.root() && activity.is_some();
         drop(m);
+        // Drawn from what it was sent, with nothing after the last undo or
+        // compaction to say what that left.
+        let unread = known
+            .iter()
+            .rev()
+            .take_while(|logged| {
+                !matches!(&logged.event, atomcode_kernel::session::SessionEvent::Usage { usage, .. } if usage.prompt > 0)
+            })
+            .any(|logged| takes_history_out(&logged.event));
+        if unread {
+            self.ask_what_is_left();
+        }
         // A goal of this session's that ended while another was on screen.
         flush_held_goal_end(&self.host);
         true
@@ -9495,7 +9589,10 @@ impl Tui {
                     ..
                 } = &committed.event
                 {
-                    self.members.used(&committed.session, meta.used_tokens);
+                    // Zero is a provider that did not say, not an empty context.
+                    if meta.used_tokens > 0 {
+                        self.members.used(&committed.session, meta.used_tokens);
+                    }
                 }
                 if !self.client.keep(&committed) {
                     return false;
@@ -9523,6 +9620,9 @@ impl Tui {
                         | atomcode_kernel::session::SessionEvent::Interrupted { .. }
                 ) {
                     self.mark_undone();
+                }
+                if takes_history_out(&committed.event) {
+                    self.ask_what_is_left();
                 }
                 // The other road a stopped turn ends on (see `Moment::retract`),
                 // and the one that names it: the runtime's `TurnComplete` does
@@ -10195,8 +10295,6 @@ impl Tui {
                 diagnostic,
                 trigger,
                 committed,
-                bytes_before,
-                bytes_after,
                 ..
             } => {
                 let _ = self.host.stop_compacting();
@@ -10207,16 +10305,6 @@ impl Tui {
                     ));
                 }
                 if committed {
-                    // The window just emptied, and no request has reported it yet:
-                    // hand the sizes to the status row so its reading scales down
-                    // at once instead of standing at the pre-fold figure until the
-                    // next answer. The row lets go of it by itself when a real
-                    // reading arrives — see `modules::status`.
-                    self.host
-                        .moment
-                        .write()
-                        .expect("moment poisoned")
-                        .note_fold(bytes_before, bytes_after);
                     // Automatic cleanup also arrives as Compacted. Genuine
                     // summary folds already have their own transcript notice.
                     if diagnostic.is_none()
@@ -20630,6 +20718,124 @@ mod midturn_command_tests {
         assert_eq!(moment.input, "new draft");
         assert!(moment.queued.is_empty());
         assert!(moment.steering.is_empty());
+    }
+
+    /// Facts of the lead, as the feed sends them.
+    fn feed(tui: &Tui, facts: Vec<atomcode_kernel::session::SessionEvent>) {
+        let from = tui.client.events().last().map_or(1, |e| e.seq + 1);
+        for (seq, event) in (from..).zip(facts) {
+            tui.on_event(AgentEvent::Fact(Box::new(Committed {
+                session: "lead".into(),
+                seq,
+                at: 0,
+                event,
+            })));
+        }
+    }
+
+    /// A question of 1000 words and a request counted at `prompt`: four facts.
+    fn measured(turn: u64, prompt: u32) -> Vec<atomcode_kernel::session::SessionEvent> {
+        use atomcode_kernel::session::SessionEvent as E;
+        vec![
+            E::TurnStart { turn },
+            E::UserMessage {
+                turn,
+                text: "word".repeat(1_000),
+                images: vec![],
+            },
+            E::Usage {
+                turn,
+                round: 1,
+                usage: atomcode_kernel::stream::TokenUsage {
+                    prompt,
+                    completion: 5,
+                    cached: 0,
+                },
+            },
+            E::TurnEnd {
+                turn,
+                stop: atomcode_kernel::event::StopReason::Stopped,
+                error: None,
+            },
+        ]
+    }
+
+    fn undo_of(turn: u64, to: u64) -> atomcode_kernel::session::SessionEvent {
+        atomcode_kernel::session::SessionEvent::Rewound {
+            turn,
+            to,
+            scope: atomcode_kernel::session::RewindScope::Conversation,
+        }
+    }
+
+    /// Says what is left of the conversation, once it is asked a third time: a
+    /// runtime still moving to an undo answers nothing.
+    #[derive(Default)]
+    struct SaysWhatIsLeft(AtomicU64);
+    #[async_trait]
+    impl HostControl for SaysWhatIsLeft {
+        async fn call(
+            &self,
+            command: HostCommand,
+        ) -> Result<HostReply, atomcode_host_api::HostError> {
+            let asked = matches!(command, HostCommand::Context { .. });
+            if !asked || self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(atomcode_host_api::HostError::Unavailable);
+            }
+            Ok(HostReply::Context {
+                window: 128_000,
+                used: 25_000,
+                model: "m".into(),
+                working_dir: "/w".into(),
+                system_prompt: None,
+                persona: None,
+            })
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    /// Neither an undo nor a compaction is a request, so the row would stand at
+    /// the figure from before until the next answer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_context_figure_moves_when_history_is_taken_out() {
+        let (host, tui, _woken) = screen();
+        tui.client.follow("lead");
+        let left = || host.moment.read().unwrap().ctx_left;
+        // With no host, by what this screen was sent.
+        feed(&tui, measured(1, 24_000));
+        feed(&tui, measured(2, 31_400));
+        assert_eq!(left(), None, "the last request says it itself");
+        feed(&tui, vec![undo_of(2, 5)]);
+        assert_eq!(left(), Some(24_000));
+
+        // A host is asked, until it can say.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let says = Arc::new(SaysWhatIsLeft::default());
+        tui.client.connect(tx, says.clone());
+        feed(&tui, measured(3, 39_100));
+        assert_eq!(left(), None);
+        let fold = atomcode_kernel::session::SessionEvent::Compacted {
+            turn: 3,
+            from: 0,
+            through: 11,
+            summary: "short".into(),
+        };
+        feed(&tui, vec![fold.clone()]);
+        assert_eq!(left(), None, "not before the host has said");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(left(), Some(25_000));
+
+        // The next request has the last word, over an answer on its way too.
+        feed(&tui, measured(4, 26_000));
+        assert_eq!(left(), None);
+        feed(&tui, vec![fold]);
+        feed(&tui, measured(5, 27_000));
+        let asked = says.0.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(left(), None);
+        assert_eq!(says.0.load(Ordering::SeqCst), asked, "nor is it asked for");
     }
 
     /// What the conversation draws of the echo of a send.

@@ -4281,8 +4281,11 @@ impl TurnStats {
             fmt_dur(self.elapsed_ms),
             t(Msg::TurnRounds { steps: self.steps }).into_owned(),
             t(Msg::TurnTools { tools: self.tools }).into_owned(),
-            format!("{} tokens", fmt_tokens(billable)),
         ];
+        // A provider that reports no usage has not said the turn was free.
+        if self.prompt > 0 || self.completion > 0 {
+            parts.push(format!("{} tokens", fmt_tokens(billable)));
+        }
         if with_cached {
             if let Some(pct) = self.cache_pct() {
                 parts.push(t(Msg::TurnCached { pct }).into_owned());
@@ -6513,6 +6516,30 @@ mod tests {
             text.contains("6.25K tokens"),
             "the rest is still said: {text:?}"
         );
+    }
+
+    /// The same for the tokens: a provider that reports no usage at all has not
+    /// said the turn was free. The rest of the line is known and stays.
+    #[test]
+    fn a_turn_without_a_usage_report_has_no_token_figure() {
+        let block = TurnEndBlock {
+            stop: StopReason::Stopped,
+            error: None,
+            stats: TurnStats {
+                steps: 2,
+                tools: 1,
+                elapsed_ms: 1_200,
+                ..TurnStats::default()
+            },
+            done_index: 0,
+            open_items: 0,
+            ended_at: None,
+        };
+        let text = drawn(&block, 80);
+        assert!(!text.contains("tokens"), "{text:?}");
+        for want in ["1.2s", "2 轮", "1 工具"] {
+            assert!(text.contains(want), "{want} missing from {text:?}");
+        }
     }
 
     /// A turn the log recorded nothing about — cut before its first request —

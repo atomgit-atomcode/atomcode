@@ -397,6 +397,19 @@ impl SessionLog {
             .unwrap_or(0)
     }
 
+    /// What the conversation takes of the window now, for showing to a person
+    /// ([`atomcode_kernel::session::context_tokens`]). Not what a compaction is
+    /// triggered by: that is [`Self::last_prompt_tokens`], a measurement or nothing.
+    pub fn context_tokens(&self) -> u32 {
+        self.read_events(atomcode_kernel::session::context_tokens)
+    }
+
+    /// What the last compaction made of [`context_tokens`](Self::context_tokens)
+    /// ([`atomcode_kernel::session::compaction_sizes`]).
+    pub fn compaction_sizes(&self) -> Option<(u32, u32)> {
+        self.read_events(atomcode_kernel::session::compaction_sizes)
+    }
+
     /// Inspect the suffix after a committed sequence, without copying the prefix.
     pub fn read_after<T>(&self, seq: SeqNo, read: impl FnOnce(&[LoggedEvent]) -> T) -> T {
         let events = self.events.read().expect("session log poisoned");

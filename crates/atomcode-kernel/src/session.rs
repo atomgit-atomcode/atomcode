@@ -1174,6 +1174,98 @@ pub fn retained_events(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEv
     })
 }
 
+/// What the provider counted a request's prompt at. A count of zero is no
+/// count: some gateways send the report and leave the figure out.
+fn prompt_reading(event: &SessionEvent) -> Option<u32> {
+    let prompt = match event {
+        SessionEvent::Usage { usage, .. } => usage.prompt,
+        // A session brought over from a stored conversation has its readings
+        // on its answers only.
+        SessionEvent::AssistantMessage {
+            meta: Some(meta), ..
+        } => meta.used_tokens,
+        _ => 0,
+    };
+    (prompt > 0).then_some(prompt)
+}
+
+/// A compaction's fact: the conversation goes on with less of what was said.
+fn shortens(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Compacted { .. }
+            | SessionEvent::MessagesRewritten { .. }
+            | SessionEvent::ToolResultsStubbed { .. }
+    )
+}
+
+/// [`context_tokens`] right before and right after the last compaction in the
+/// log, whatever was added since: a turn goes on while whoever reports its
+/// compaction gets there. `None` without a compaction, or while nothing says.
+///
+/// One decision can be several facts in a row, and is reported as one.
+pub fn compaction_sizes(events: &[LoggedEvent]) -> Option<(u32, u32)> {
+    let last = events.iter().rposition(|logged| shortens(&logged.event))?;
+    let first = events[..last]
+        .iter()
+        .rposition(|logged| !shortens(&logged.event))
+        .map_or(0, |at| at + 1);
+    let before = context_tokens(&events[..first]);
+    (before > 0).then(|| (before, context_tokens(&events[..=last])))
+}
+
+/// How many tokens the conversation takes of the model's window as the log
+/// stands, for showing to a person; `0` while nothing says.
+///
+/// That is the provider's count of the last request still in the conversation:
+/// one an undo took back says nothing of what is left, and the one before it does.
+///
+/// A compaction leaves a view no request has measured. What it took out is then
+/// subtracted by the local estimate, never the whole reading scaled down: the
+/// system prompt and the tool definitions are in the reading too, often most of
+/// it, and no compaction touches them. Where two readings stand, how they grew
+/// against the estimate prices what goes — an adapter that does not send prior
+/// thinking back counts far less than the text suggests. Never more than the
+/// estimate, though: tools mounted between the two are not history.
+pub fn context_tokens(events: &[LoggedEvent]) -> u32 {
+    let (mut first, mut last, mut shortened) = (None, None, false);
+    for logged in retained_events(events) {
+        if let Some(prompt) = prompt_reading(&logged.event) {
+            first = first.or(Some((logged.seq, prompt)));
+            last = Some((logged.seq, prompt));
+            shortened = false;
+        }
+        shortened |= shortens(&logged.event);
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return 0;
+    };
+    if !shortened {
+        return last.1;
+    }
+    let estimate = |events: &[LoggedEvent]| -> f64 {
+        let messages = derive_messages(events);
+        messages
+            .iter()
+            .map(|m| f64::from(m.estimate_tokens()))
+            .sum()
+    };
+    // The request a reading is of: everything logged before it.
+    let sent = |seq| estimate(&events[..events.partition_point(|logged| logged.seq < seq)]);
+    let (read, sent_then) = (f64::from(last.1), sent(last.0));
+    let gone = sent_then - estimate(events);
+    if gone <= 0.0 {
+        return last.1;
+    }
+    let (base_read, base_sent) = (f64::from(first.1), sent(first.0));
+    let price = if read > base_read && sent_then > base_sent {
+        (read - base_read) / (sent_then - base_sent)
+    } else {
+        read / sent_then
+    };
+    (read - gone * price.min(1.0)).max(0.0).round() as u32
+}
+
 /// Chronological journal after conversation rewinds. An interrupted turn is
 /// still part of this history, including the fact that withdrew its inputs.
 pub fn events_after_rewinds(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {

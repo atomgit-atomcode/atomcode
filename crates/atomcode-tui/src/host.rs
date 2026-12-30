@@ -2151,6 +2151,7 @@ impl Host {
         m.generation = Default::default();
         m.last_turn_stop = None;
         m.quiet_since = None;
+        m.context_was_read();
         m.provider_retry_started = None;
         m.steering.clear();
         // What a stop withdrew was taken off before this (`Host::take_stopped`);
@@ -2645,16 +2646,16 @@ impl Host {
         }
 
         // A request is the authority on the prompt it really sent, so its report
-        // retires the fold record and the status row goes back to the measured
-        // number. Here rather than in the status module because this is the one
-        // place that sees both the fact and the reading: cleared on its own, a
-        // frame could paint the pre-fold reading between the two and flash the
-        // very number the fold had just taken down.
-        if matches!(fact, SessionEvent::Usage { .. }) {
+        // retires what the host said was left, and the status row goes back to
+        // the measured number. Here rather than in the status module because this
+        // is the one place that sees both the fact and the reading: cleared on
+        // its own, a frame could paint the reading from before the compaction
+        // between the two.
+        if matches!(fact, SessionEvent::Usage { usage, .. } if usage.prompt > 0) {
             self.moment
                 .write()
                 .expect("moment poisoned")
-                .ctx_shrunk_since_reading = None;
+                .context_was_read();
         }
 
         // Pinned while the reader is holding a position: what the fact does to
@@ -10624,49 +10625,39 @@ mod tests {
         assert_eq!(h.moment.read().unwrap().activity, Activity::Idle);
     }
 
-    /// A fold fact does not touch the record the status row scales its reading
-    /// by; the request that reports a prompt of its own does. Merged, one of the
-    /// two would be applied to the other's number: a fold's ratio onto a reading
-    /// that already includes it, or a scale that outlives the reading it fits.
+    /// What the host said was left after a compaction stands until a request
+    /// reports a prompt of its own — not one that reports none — and an answer
+    /// still on its way by then is of no use any more.
     #[test]
-    fn a_requests_report_retires_the_fold() {
+    fn a_requests_report_retires_what_the_host_said_was_left() {
         let h = host();
-        h.moment
-            .write()
-            .expect("moment poisoned")
-            .note_fold(1_000, 250);
+        h.moment.write().unwrap().ctx_left = Some(250);
+        let usage = |prompt| SessionEvent::Usage {
+            turn: 1,
+            round: 1,
+            usage: atomcode_kernel::stream::TokenUsage {
+                prompt,
+                completion: 5,
+                cached: 0,
+            },
+        };
+        let now = |h: &Host| {
+            let m = h.moment.read().unwrap();
+            (m.ctx_left, m.ctx_asks)
+        };
+        let asked = now(&h).1;
         h.absorb(&SessionEvent::Compacted {
             turn: 1,
             through: 3,
             summary: "folded".into(),
             from: 1,
         });
-        assert!(
-            h.moment
-                .read()
-                .expect("moment poisoned")
-                .ctx_shrunk_since_reading
-                .is_some(),
-            "the fold's own fact left the record alone"
-        );
+        h.absorb(&usage(0));
+        assert_eq!(now(&h), (Some(250), asked));
 
-        h.absorb(&SessionEvent::Usage {
-            turn: 1,
-            round: 1,
-            usage: atomcode_kernel::stream::TokenUsage {
-                prompt: 900,
-                completion: 5,
-                cached: 0,
-            },
-        });
-        assert_eq!(
-            h.moment
-                .read()
-                .expect("moment poisoned")
-                .ctx_shrunk_since_reading,
-            None,
-            "a request's own prompt supersedes the fold's estimate"
-        );
+        h.absorb(&usage(900));
+        assert_eq!(now(&h).0, None);
+        assert_ne!(now(&h).1, asked);
     }
 
     /// A session's name is read off the log, and the newest one wins — the

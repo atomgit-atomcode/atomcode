@@ -135,6 +135,27 @@ try {
   await page.getByRole('complementary', { name: 'scout' }).getByText('其他页面没有写死的宽度。').waitFor();
   await page.close();
 
+  // An undo is not a run, and still leaves less in the context.
+  {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.addInitScript(() => { localStorage.setItem('atomcode.lang', 'zh'); localStorage.setItem('atomcode.onboarding.done', '1'); });
+    const alone = await context.newPage();
+    alone.on('pageerror', error => errors.push(error.message));
+    let used = 31400;
+    await alone.route('**/command', route => {
+      const undo = route.request().postDataJSON().command === 'undo';
+      if (undo) used = 24000;
+      return route.fulfill({ json: undo ? { kind: 'undo', undone: 1 }
+        : { kind: 'context', used_tokens: used, total_messages: 9, ctx_window: 128000, utilization: used / 128000, ctx_name: 'm' } });
+    });
+    await alone.goto(`${fixture.url}/?session=s1`);
+    await alone.locator('.session-info').getByText('已用 31.4k，共 128k').waitFor();
+    await alone.locator('.message-input').fill('/undo ');
+    await alone.keyboard.press('Enter');
+    await alone.locator('.session-info').getByText('已用 24k，共 128k').waitFor();
+    await context.close();
+  }
+
   // A new conversation keeps the composer in the middle, from phones to large screens.
   for (const [width, height] of [[1440, 900], [1024, 700], [390, 844], [390, 560]]) {
     const context = await browser.newContext({ viewport: { width, height } });

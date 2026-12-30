@@ -1510,6 +1510,39 @@ async fn a_hint_reaches_the_driver_only_from_its_own_conversation() {
 
 // ---- the fold, on its own -----------------------------------------------
 
+/// Some gateways send the usage report with the prompt left at zero. The context
+/// is then as last measured, as in a round without a report, and not empty.
+#[test]
+fn a_report_without_a_prompt_does_not_empty_the_context() {
+    let usage = |round, prompt| atomcode_harness::session::SessionEvent::Usage {
+        turn: 1,
+        round,
+        usage: atomcode_kernel::stream::TokenUsage {
+            prompt,
+            completion: 7,
+            cached: 0,
+        },
+    };
+    let used: Vec<_> = atomcode_harness::plugins::handle::replay(
+        &[usage(1, 32_000), usage(2, 0), usage(3, 33_000)],
+        128_000,
+    )
+    .into_iter()
+    .filter_map(|event| match event {
+        AgentEvent::Usage(meta) => Some((meta.used_tokens, meta.utilization, meta.tokens.prompt)),
+        _ => None,
+    })
+    .collect();
+    assert_eq!(
+        used,
+        [
+            (32_000, 0.25, 32_000),
+            (32_000, 0.25, 0),
+            (33_000, 33_000.0 / 128_000.0, 33_000)
+        ]
+    );
+}
+
 #[test]
 fn the_projection_is_a_pure_fold_over_the_log() {
     use atomcode_harness::plugins::handle::replay as project;

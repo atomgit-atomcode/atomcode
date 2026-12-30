@@ -189,8 +189,20 @@ fn load_command_session_view(
     project_hash: Option<&str>,
     id: &str,
 ) -> anyhow::Result<crate::legacy_convert::CatalogSessionView> {
+    Ok(load_command_session(working_dir, project_hash, id)?.0)
+}
+
+/// The view, and the log it was read from where it has one.
+fn load_command_session(
+    working_dir: &std::path::Path,
+    project_hash: Option<&str>,
+    id: &str,
+) -> anyhow::Result<(
+    crate::legacy_convert::CatalogSessionView,
+    crate::legacy_convert::SessionLog,
+)> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
-    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?.ok_or_else(|| {
+    crate::legacy_convert::load_catalog_session_in_project(&bucket, id)?.ok_or_else(|| {
         anyhow::anyhow!(atomcode_i18n::product::t(
             atomcode_i18n::product::Msg::DaemonSessionNotFound { id }
         ))
@@ -530,19 +542,15 @@ fn exec_undo(
     exec_native_undo(native, arg)
 }
 
-/// The session's current context size for `/context`: the prompt tokens the
-/// provider reported on the most recent assistant turn (`meta.used_tokens`), or
-/// 0 before any assistant turn. Mirrors kernel `Conversation::last_pressure`'s
-/// used-tokens read, but works directly off a persisted snapshot so `/context`
-/// reflects what the live (native) turn actually sent — no parallel tool assembly.
-pub(crate) fn snapshot_used_tokens(messages: &[atomcode_kernel::message::Message]) -> u32 {
-    use atomcode_kernel::message::Role;
+/// The context size a session stored without a log last reported: what the
+/// provider counted, kept on the answer it came with.
+fn last_reading(messages: &[atomcode_kernel::message::Message]) -> u32 {
     messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant)
-        .and_then(|m| m.meta.as_ref())
+        .filter_map(|m| m.meta.as_ref())
         .map(|meta| meta.used_tokens)
+        .find(|used| *used > 0)
         .unwrap_or(0)
 }
 
@@ -553,11 +561,12 @@ async fn exec_context(
     provider: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
     let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredContext)))?;
-    let session = load_command_session_view(working_dir, project_hash, sid)?;
-    // Report the SAME context the live (native) turn tracks: the prompt tokens the
-    // provider reported on the last assistant turn, projected onto the CURRENT
-    // provider window. No parallel core tool-assembly (which diverged from the
-    // native turn's actual tools/prompt and produced misleading per-zone numbers).
+    let (session, log) = load_command_session(working_dir, project_hash, sid)?;
+    // Report the SAME context the live (native) turn tracks, off the same log:
+    // what the provider counted of the last request that still stands, less what
+    // was taken out since, projected onto the CURRENT provider window. No parallel
+    // tool assembly (which diverged from the native turn's actual tools/prompt and
+    // produced misleading per-zone numbers).
     let config =
         atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())?;
     let resolved = crate::live_api::resolve_provider_name(&config, provider);
@@ -569,7 +578,10 @@ async fn exec_context(
             }))
         })?;
     let ctx_window = provider_config.context_window as u32;
-    let used_tokens = snapshot_used_tokens(&session.snapshot.messages);
+    let used_tokens = match &log {
+        Some(events) => atomcode_kernel::session::context_tokens(events),
+        None => last_reading(&session.snapshot.messages),
+    };
     let utilization = if ctx_window > 0 {
         used_tokens as f32 / ctx_window as f32
     } else {
@@ -1312,23 +1324,23 @@ mod tests {
         assert!(status.contains("(PROJECT)") || status.contains("（PROJECT）"));
     }
 
+    /// Without a log, the last answer that carries a reading has the figure: one
+    /// stopped halfway, or from a provider that reported nothing, does not.
     #[test]
-    fn snapshot_used_tokens_reads_latest_assistant_meta() {
+    fn a_session_without_a_log_shows_its_last_reading() {
         use atomcode_kernel::message::{Message, MessageMeta};
-
-        // No assistant turn yet → zero.
-        assert_eq!(snapshot_used_tokens(&[Message::user("hi")]), 0);
-
-        // The most recent assistant meta's recorded prompt tokens win.
-        let mut a = Message::assistant("ans", Vec::new());
-        a.meta = Some(MessageMeta {
-            ctx_window: 128_000,
-            used_tokens: 40_000,
-            utilization: 0.3125,
-            ..Default::default()
-        });
-        let msgs = vec![Message::user("hi"), a];
-        assert_eq!(snapshot_used_tokens(&msgs), 40_000);
+        let answer = |used_tokens| {
+            let mut answer = Message::assistant("ans", Vec::new());
+            answer.meta = Some(MessageMeta {
+                used_tokens,
+                ..Default::default()
+            });
+            answer
+        };
+        assert_eq!(super::last_reading(&[Message::user("hi")]), 0);
+        let half = Message::assistant("half", Vec::new());
+        let messages = [Message::user("hi"), answer(40_000), answer(0), half];
+        assert_eq!(super::last_reading(&messages), 40_000);
     }
 
     #[test]
