@@ -21,6 +21,6 @@ test('hooks inspection is read-only and a test sends only the exact selection ID
     globalThis.fetch = async () => Response.json({error:'configuration changed'},{status:400});
     await assert.rejects(testHook('stale-id'),/configuration changed/);
     globalThis.fetch = async () => Response.json([]);
-    await assert.rejects(getHooks(),/Invalid hooks catalogue/);
+    await assert.rejects(getHooks(),/返回的内容无法识别/);
   } finally {globalThis.fetch=previous;}
 });

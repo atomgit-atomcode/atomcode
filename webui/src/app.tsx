@@ -1,3 +1,4 @@
+import { SaidError, pageText } from './lib/httpFailure';
 import { sessionLabel } from './lib/sessionLabel';
 import type { DshCardAssets, PanelPlacement } from './components/DshToolCard';
 import { DshCardCatalog } from './components/DshCardCatalog';
@@ -888,7 +889,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           const generation = automationNavigation.current;
           const session = await resolveSession(id);
           if (generation !== automationNavigation.current || isCurrent?.() === false) return;
-          if (!session) throw new Error('Execution session is unavailable');
+          if (!session) throw new SaidError(pageText('net.sessionGone'));
           handleSelectSession(session); closePage();
         }} />}
         {page === 'mcp' && <McpPage mcp={mcp} leaveGuard={leaveGuard} onClose={() => leavePage(closePage)} />}

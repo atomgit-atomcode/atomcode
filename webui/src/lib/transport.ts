@@ -1,3 +1,4 @@
+import { SaidError, pageText } from './httpFailure.ts';
 import { type ConnectionChoice, routeTag, prepareDevice, isDevice, forgetDevice } from './rememberDevice.ts';
 import { canReplacePairing } from './relayDraft.ts';
 import { previewSeason } from './festive.ts';
@@ -121,24 +122,20 @@ export function relayRequest(
  * It says nothing about provider health or whether an accepted turn has stopped.
  * Do not include the URL, credentials or raw browser error in this message.
  */
-export class ApiTransportError extends Error {
+export class ApiTransportError extends SaidError {
   readonly code = 'webui_transport_unreachable';
   readonly endpoint: 'local' | 'relay';
   constructor(endpoint: 'local' | 'relay') {
-    super(endpoint === 'local'
-      ? 'Cannot reach the AtomCode local service. Check the AtomCode process and service address, then refresh. / 无法访问 AtomCode 本地服务，请检查 AtomCode 进程和服务地址，恢复后刷新页面。'
-      : 'Cannot reach the WebUI relay. Check the relay connection and the AtomCode host, then reconnect. / 无法访问 WebUI 中继，请检查中继连接和 AtomCode 宿主，恢复后重新连接。');
+    super(pageText(endpoint === 'local' ? 'net.local' : 'net.relay'));
     this.name = 'ApiTransportError';
     this.endpoint = endpoint;
   }
 }
 
 /** The response arrived, but its body stopped arriving before the reader finished. */
-export class ApiStreamInterruptedError extends Error {
+export class ApiStreamInterruptedError extends SaidError {
   constructor() {
-    super(relayPage
-      ? 'The WebUI relay connection dropped while receiving a reply. Reconnect and refresh to check the turn. / 正在接收回复时，WebUI 中继连接中断。重新连接后刷新页面，查看当前回合状态。'
-      : 'The connection to the AtomCode service dropped while receiving a reply. Refresh after reconnecting to check the turn. / 正在接收回复时，与 AtomCode 服务的连接中断。连接恢复后刷新页面，查看当前回合状态。');
+    super(pageText('net.interrupted'));
     this.name = 'ApiStreamInterruptedError';
   }
 }
@@ -152,7 +149,7 @@ export function createApiFetch(
 ): typeof fetch {
   return async (input, init) => {
     if (remote && !credentials) return Promise.resolve(Response.json({
-      error: 'Relay is not paired. Open a fresh pairing link or scan the QR code again. / 中继未配对，请重新打开配对链接或扫码。',
+      error: pageText('net.unpaired'),
       code: 'relay_unpaired',
     }, { status: 401 }));
     const args = credentials ? relayRequest(credentials, input, init) : [input, init] as const;

@@ -159,8 +159,7 @@ export function Automation({ cwd, onClose, leaveGuard, onSession, onCreateInChat
       if (!alive(life, seat)) return;
       setDeletedId(id); setNotice(result.warning || text('任务已删除，运行记录和会话仍保留。', 'Task deleted. Run records and sessions are retained.'));
       await refresh();
-    } catch (error) { throw new Error(String(error)); }
-    finally { if (lifetime.current === life) setBusy(false); }
+    } finally { if (lifetime.current === life) setBusy(false); }
   }
   async function changeEnabled() {
     if (!selected || busy || dirty || missing) return;

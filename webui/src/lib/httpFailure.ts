@@ -9,6 +9,17 @@ function pageLang(): Lang {
   return typeof document !== 'undefined' && document.documentElement?.lang?.startsWith('en') ? 'en' : 'zh';
 }
 
+/** A sentence in the page's language, for errors raised outside a component. */
+export function pageText(key: MsgKey): string {
+  return messages[pageLang()][key];
+}
+
+/** An error whose message is a sentence for the person. Most panels show
+ *  `String(error)`, which would otherwise put the class name before it. */
+export class SaidError extends Error {
+  toString(): string { return this.message; }
+}
+
 /** What a refusal that came without a word of its own means. The status stays
  *  at the end: it is what a bug report needs. */
 export function httpFailureText(status: number, lang: Lang = pageLang()): string {

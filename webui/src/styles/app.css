@@ -4506,6 +4506,8 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .notice-error { --notice-tone: var(--app-error-foreground); --notice-tint: rgba(241, 76, 76, 0.1); }
 .notice-icon { display: inline-flex; flex-shrink: 0; margin-top: 2px; color: var(--notice-tone); }
 .notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* What a turn failed with comes on lines of its own: the advice, then the original error. */
+.msg-notice .notice-text { white-space: pre-line; }
 .notice-actions { display: flex; flex-shrink: 0; flex-wrap: wrap; gap: 6px; }
 .notice-actions button,
 .workbench-error button {

@@ -239,7 +239,7 @@ try {
       await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/chat'), page.locator('.btn-send').click()]);
       emit(chat, { type: 'error', message: 'EARLY_FAILURE' });
       chat.end();
-      await page.getByText('Error: EARLY_FAILURE', {exact:true}).waitFor();
+      await page.getByText('EARLY_FAILURE', {exact:true}).waitFor();
       await page.locator('.btn-stop').waitFor({state:'detached'});
       assert.equal(await page.locator('.turn-stats').count(),0,'an early failure cannot inherit previous stats');
       await start(10);
@@ -247,7 +247,7 @@ try {
       chat.end();
       const disconnected = page.locator('.timeline-message').filter({hasText:'Answer 10'});
       await disconnected.locator('.notice-error').waitFor();
-      assert.match(await disconnected.textContent(), /Last fragment.*WebUI communication/s);
+      assert.match(await disconnected.textContent(), /Last fragment.*connection dropped/s);
     }
     assert.deepEqual(errors, []);
     await page.close();

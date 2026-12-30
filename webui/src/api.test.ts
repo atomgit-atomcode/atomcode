@@ -143,7 +143,7 @@ test('a refused live stop keeps its session scope and does not retry', async () 
   };
   try {
     const { postLiveStop } = await import('./api.ts');
-    await assert.rejects(postLiveStop('session/A&B'), /rejected/);
+    await assert.rejects(postLiveStop('session/A&B'), /没有可以停止的回复/);
     assert.deepEqual(requests, [['/live/stop', {session_id:'session/A&B'}]]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -159,7 +159,7 @@ test('a stop bound to a turn never falls back to the current turn', async () => 
   };
   try {
     const {postLiveStop} = await import('./api.ts');
-    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /rejected/);
+    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /没有可以停止的回复/);
     assert.deepEqual(requests,[['/live/stop-turn',{session_id:'s',binding_id:'process:3',generation:1,turn_id:9}]]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -676,7 +676,7 @@ test('streamChat preserves partial output and identifies a disconnected response
     await assert.rejects(() => streamChat({ message: 'hello' }, event => events.push(event)), error => {
       assert.ok(error instanceof Error);
       assert.equal(error.name, 'ApiStreamInterruptedError');
-      assert.match(error.message, /正在接收回复时/);
+      assert.match(error.message, /接收回复时连接断了/);
       assert.doesNotMatch(error.message, /network error/);
       return true;
     });
@@ -903,7 +903,7 @@ test('a queued message is acted on in the session it is queued in', async () => 
 
 test('a live switch with nothing running yet leaves it to the stream to start the session', async () => {
   const api = await import('./api.ts');
-  await serving(200, '{"ok":false,"active_turn":false,"error":"session switch rejected: Unbound"}', 'application/json', async () => {
+  await serving(200, '{"ok":false,"active_turn":false,"code":"unbound","error":"Could not switch to this session"}', 'application/json', async () => {
     assert.deepEqual(await api.postLiveSwitchSession('s1'), { ok: true, activeTurn: false });
   });
 });
@@ -1058,7 +1058,7 @@ test('workbench reports HTML fallback with an actionable diagnostic', async () =
     const { workbenchRequest } = await import('./api.ts');
     await assert.rejects(workbenchRequest('files?session_id=test&path='), (error: unknown) => {
       assert.equal((error as { code: string }).code, 'unexpected_html');
-      assert.match(String(error), /relay pairing/);
+      assert.match(String(error), /检查地址和配对/);
       assert.doesNotMatch(String(error), /<html>/);
       return true;
     });

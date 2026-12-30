@@ -22,7 +22,7 @@ test('failed and malformed catalogs are errors rather than an empty task list',a
     globalThis.fetch=async()=>{calls++;return Response.json({error:'service unavailable'},{status:503});};
     await assert.rejects(listSchedules(),/service unavailable/);assert.equal(calls,1,'no automatic retry');
     globalThis.fetch=async()=>Response.json({});
-    await assert.rejects(listSchedules(),/Invalid automation catalog/);
+    await assert.rejects(listSchedules(),/返回的内容无法识别/);
   } finally {globalThis.fetch=original;}
 });
 test('history cursor is a read-only query and subscription parses split CRLF chunks',async()=>{

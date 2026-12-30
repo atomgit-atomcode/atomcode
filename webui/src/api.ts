@@ -1,5 +1,5 @@
 import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
-import { httpFailureText } from './lib/httpFailure.ts';
+import { SaidError, httpFailureText, pageText } from './lib/httpFailure.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -21,7 +21,7 @@ const CHAT_REQUEST_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 function encodeChatBody(body: StreamChatBody | { message: string; images?: ImageData[] }): string {
   const json = JSON.stringify(body);
   if (new Blob([json]).size > CHAT_REQUEST_BODY_LIMIT_BYTES) {
-    throw new ApiCallError('Chat request exceeds 32 MiB', 413);
+    throw new ApiCallError(httpFailureText(413), 413);
   }
   return json;
 }
@@ -44,8 +44,7 @@ async function readJson<T>(r: Response): Promise<T> {
   if (!r.ok) throw await failure(r);
   if (r.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html') {
     throw new ApiCallError(
-      'The API returned a page instead of data. Check the server address and relay pairing. / 接口返回了页面而不是数据，请检查服务地址与中继配对。',
-      r.status, 'unexpected_html',
+      pageText('net.html'), r.status, 'unexpected_html',
     );
   }
   return r.json() as Promise<T>;
@@ -178,7 +177,7 @@ export interface ModelInfo {
 export async function getModels(): Promise<ModelInfo[]> {
   const r = await apiFetch('/models', { headers: authHeaders() });
   const body: unknown = await readJson(r);
-  if (!Array.isArray(body)) throw new Error('list models returned an invalid payload');
+  if (!Array.isArray(body)) throw new SaidError(pageText('net.invalid'));
   return body as ModelInfo[];
 }
 
@@ -219,7 +218,7 @@ export async function getActiveChatSessions(signal?: AbortSignal): Promise<strin
     const resp = await startupRead('/chat/active', { signal: controller.signal, headers: authHeaders() });
     const body: unknown = await readJson(resp);
     if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
-      throw new Error('active chats returned an invalid payload');
+      throw new SaidError(pageText('net.invalid'));
     }
     return body;
   } finally {
@@ -248,9 +247,9 @@ export async function cancelDetachedChat(
 // envelopes and inline content such as images in live snapshots.
 const SSE_EVENT_LIMIT_BYTES = 32 * 1024 * 1024;
 
-export class SseEventTooLargeError extends Error {
+export class SseEventTooLargeError extends SaidError {
   constructor() {
-    super('Server-sent event exceeds 32 MiB');
+    super(pageText('net.replyTooLarge'));
     this.name = 'SseEventTooLargeError';
   }
 }
@@ -677,7 +676,7 @@ export async function renameSession(
   if (!resp.ok) throw await failure(resp);
 }
 
-export class DeleteSessionError extends Error {
+export class DeleteSessionError extends SaidError {
   readonly code?: string;
 
   constructor(message: string, code?: string) {
@@ -850,7 +849,7 @@ export interface ProjectInfo {
 export async function getProjects(signal?: AbortSignal): Promise<ProjectInfo[]> {
   const resp = await startupRead('/projects', { signal, headers: authHeaders() });
   const body: unknown = await readJson(resp);
-  if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
+  if (!Array.isArray(body)) throw new SaidError(pageText('net.invalid'));
   return body as ProjectInfo[];
 }
 
@@ -952,7 +951,7 @@ export async function getSkills(): Promise<SkillInfo[]> {
   const resp = await apiFetch('/skills', { headers: authHeaders() });
   const value: unknown = await readJson(resp);
   if (!Array.isArray(value) || value.some(item => !item || typeof item.name !== 'string' || typeof item.description !== 'string' || (item.display_name !== undefined && typeof item.display_name !== 'string'))) {
-    throw new Error('Invalid skill list response / 技能列表响应格式异常');
+    throw new SaidError(pageText('net.invalid'));
   }
   return value as SkillInfo[];
 }
@@ -1025,15 +1024,20 @@ export async function discoverProviderModels(body: {
     body: JSON.stringify(body),
   });
   const payload = await readJson<{ models?: unknown }>(r);
-  if (!Array.isArray(payload.models)) throw new Error('model discovery returned an invalid payload');
+  if (!Array.isArray(payload.models)) throw new SaidError(pageText('net.invalid'));
   return payload.models as DiscoveredModelInfo[];
 }
 
 // --- Provider accounts (account → models), written by the shared provider book ---
 
+/** No live session answers here: the page has to be connected to one first. */
+export function sessionNotConnected(error: unknown): boolean {
+  return error instanceof ApiCallError && (error.code === 'unbound' || error.code === 'runtime_unavailable');
+}
+
 /** A refusal from the daemon: `code` names it so the page can say it in the
  * person's language; `message` is the daemon's own words. */
-export class ApiCallError extends Error {
+export class ApiCallError extends SaidError {
   code?: string;
   status: number;
   constructor(message: string, status: number, code?: string) {
@@ -1041,14 +1045,11 @@ export class ApiCallError extends Error {
     this.status = status;
     this.code = code;
   }
-  /** The sentence alone: `String(error)` is what most panels show. */
-  toString(): string { return this.message; }
 }
 
 export class RelayRejectedError extends ApiCallError {
   constructor(code: 'daemon_offline' | 'daemon_busy') {
-    super(code === 'daemon_busy' ? 'Relay request limit reached. / 中继请求已达并发上限。'
-      : 'Relay tunnel offline. Check the host or reopen the latest pairing link. / 中继隧道离线，请检查主机或重新打开最新配对链接。', 503, code);
+    super(pageText(code === 'daemon_busy' ? 'net.relayBusy' : 'net.relayOffline'), 503, code);
   }
 }
 
@@ -1530,7 +1531,7 @@ export async function postLiveMessage(
   clientInputId?: string,
 ): Promise<LiveSubmitReceipt<'started' | 'steered'>> {
   const receipt = await submitLive(message, images, provider, sessionId, clientInputId, false);
-  if (receipt.disposition === 'queued') throw new Error('live runtime queued a message that was sent');
+  if (receipt.disposition === 'queued') throw new SaidError(pageText('net.invalid'));
   return receipt as LiveSubmitReceipt<'started' | 'steered'>;
 }
 
@@ -1592,7 +1593,7 @@ async function submitLive(
     typeof body.generation !== 'number' ||
     typeof body.turn_id !== 'number'
   ) {
-    throw new Error('live runtime returned an invalid submit receipt');
+    throw new SaidError(pageText('net.invalid'));
   }
   return {
     disposition: body.disposition,
@@ -1629,7 +1630,7 @@ export async function postLiveStop(sessionId?: string | null, turn?: LiveTurnTar
     body: JSON.stringify(turn ? { ...turn, session_id: sessionId } : sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
-  if (!body.accepted) throw new Error('live runtime rejected the stop request');
+  if (!body.accepted) throw new SaidError(pageText('net.notStopped'));
 }
 
 export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
@@ -1690,6 +1691,7 @@ export async function postLiveSwitchSession(
   const body = await readJson(resp) as {
     ok?: boolean;
     active_turn?: boolean;
+    code?: string | null;
     error?: string;
     session_id?: string | null;
     forked_from?: string | null;
@@ -1698,7 +1700,7 @@ export async function postLiveSwitchSession(
   // Nothing is running yet (a daemon just started): there is no runtime to
   // move, and subscribing to the session starts one. To the page that is a
   // session opened on a runtime of its own.
-  if (body.ok !== true && /^session switch rejected: Unbound$/.test(body.error ?? '')) return { ok: true, activeTurn: false };
+  if (body.ok !== true && (body.code === 'unbound' || /^session switch rejected: Unbound$/.test(body.error ?? ''))) return { ok: true, activeTurn: false };
   return {
     ok: body.ok === true,
     // Older embedded daemons flattened Busy into a nested debug string.
@@ -2302,7 +2304,7 @@ export async function downloadHelperApk(
   const query = name ? `?name=${encodeURIComponent(name)}` : '';
   const resp = await apiFetch(`/packages/market/helper${query}`, { headers: authHeaders() });
   const body = await readJson<{ path?: string; version?: string; package?: string }>(resp);
-  if (!body.path) throw new Error('the daemon did not return a provider file');
+  if (!body.path) throw new SaidError(pageText('net.invalid'));
   return { path: body.path, version: body.version ?? '', packageId: body.package ?? null };
 }
 
@@ -2410,7 +2412,7 @@ export async function discoverLocalPackages(
   }
 
   if (streamError) throw new Error(streamError);
-  if (!finished) throw new Error('package discovery stream ended without a result');
+  if (!finished) throw new SaidError(pageText('net.invalid'));
 }
 
 /** One event on the install progress stream. */
@@ -2478,7 +2480,7 @@ export async function installPackageStreaming(
   }
 
   if (streamError) throw new Error(streamError);
-  if (!installed) throw new Error('install stream ended without a result');
+  if (!installed) throw new SaidError(pageText('net.invalid'));
   return installed;
 }
 
@@ -2696,12 +2698,12 @@ export async function readGitCommit(session: string, rev: string): Promise<GitCo
 
 /** Explicit raw upload: no text decoding, base64 or model echo. */
 export async function importPatchFile(session: string, file: File, signal?: AbortSignal): Promise<string> {
-  if (file.size > 8 * 1024 * 1024) throw new Error('Patch exceeds 8 MiB');
+  if (file.size > 8 * 1024 * 1024) throw new ApiCallError(httpFailureText(413), 413);
   const response = await apiFetch('/live/patch?' + new URLSearchParams({ session_id: session }), {
     method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/octet-stream'}, body: file, signal,
   });
   const value = await readJson<{ reference?: unknown }>(response);
-  if (typeof value.reference !== 'string') throw new Error('Invalid patch reference');
+  if (typeof value.reference !== 'string') throw new SaidError(pageText('net.invalid'));
   return value.reference;
 }
 
@@ -2823,7 +2825,7 @@ export interface HookCatalogue {
 export interface HookTestResult { completed: boolean; exit_code: number | null; stdout: string; stderr: string }
 export async function getHooks(signal?: AbortSignal): Promise<HookCatalogue> {
   const value = await readJson<HookCatalogue>(await apiFetch('/hooks', { headers: authHeaders(), signal }));
-  if (!value || typeof value.cwd !== 'string' || !Array.isArray(value.items) || !Array.isArray(value.files) || !Array.isArray(value.plugins)) throw new Error('Invalid hooks catalogue response');
+  if (!value || typeof value.cwd !== 'string' || !Array.isArray(value.items) || !Array.isArray(value.files) || !Array.isArray(value.plugins)) throw new SaidError(pageText('net.invalid'));
   return value;
 }
 export async function testHook(id: string): Promise<{ item: HookEntry; result: HookTestResult }> {
@@ -2894,7 +2896,7 @@ export async function changeDshModelAccess(row: DshPackage): Promise<void> {
 }
 
 export async function trustDshPackage(row: DshPackage): Promise<void> {
-  if (!row.installed_digest) throw new Error('Missing installed package digest');
+  if (!row.installed_digest) throw new SaidError(pageText('net.invalid'));
   return postDshChange({ operation: 'trust', package: row.name, digest: row.installed_digest });
 }
 

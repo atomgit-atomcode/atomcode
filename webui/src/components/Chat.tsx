@@ -17,7 +17,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayRejectedError, sessionNotConnected, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
@@ -146,6 +146,7 @@ import {
   chatRecoveryPolicy,
   classifyChatDone,
   createLiveLifecycleState,
+  incompleteReason,
   isCurrentChatStream,
   liveDetachDisposition,
   liveSessionSwitchDisposition,
@@ -299,6 +300,11 @@ function messageFullText(m: Message, t: ReturnType<typeof useT>): string {
 /** Whether a message contains any tool segments. */
 function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
+}
+
+/** An error's own sentence; without the `Error:` that `String` puts before it. */
+function failureMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // A disconnected relay does not change which runtime owns the conversation.
@@ -3024,7 +3030,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
-      reportFailure(t('chat.connError', { msg: String(error) }));
+      reportFailure(failureMessage(error));
     } finally {
       setQueueSending((count) => count - 1);
     }
@@ -3353,7 +3359,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       providerPinnedRef.current = false;
       if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
       else if (relayUnavailable(error)) setModelNotice(t('cmd.model.unconfirmed'));
-      else reportFailure(t('chat.connError', { msg: String(error) }));
+      else reportFailure(failureMessage(error));
     });
   }
 
@@ -3526,7 +3532,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             if (generation !== sessionGenerationRef.current) return;
             pushCommandNotice(arg.trim().startsWith('history') ? value.prompt ?? '' : value.execution_id ? t('cmd.followup.new', {id:value.execution_id, spec:JSON.stringify(value.new_session, null, 2)}) : value.prompt !== null ? t('cmd.followup.pending', {prompt:value.prompt}) : t(arg.trim()==='clear' ? 'cmd.followup.cleared' : 'cmd.followup.none'));
           } catch (error) {
-            if (generation === sessionGenerationRef.current) pushCommandNotice(t('chat.connError',{msg:String(error)}));
+            if (generation === sessionGenerationRef.current) pushCommandNotice(failureMessage(error));
           }
           return;
         }
@@ -3566,7 +3572,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 }
               } catch (e) {
                 if (commandGeneration === sessionGenerationRef.current) {
-                  pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+                  pushCommandNotice(failureMessage(e));
                 }
               } finally {
                 if (commandGeneration === sessionGenerationRef.current) setCompactCommand(false);
@@ -3592,7 +3598,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             });
           } catch (e) {
             if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
-            pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+            pushCommandNotice(failureMessage(e));
             return;
           }
           if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
@@ -3679,7 +3685,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const turn = turnProcesses(messages).get(messages.length - 1);
       return Boolean(turn && hasProcessRow(turn));
     });
-    else pushReplyNotice(t('chat.incomplete', { msg: detail }), 'warning', detail);
+    else {
+      const why = incompleteReason(stopReason, detail, Boolean(replies.current?.errors.size));
+      if (why) pushReplyNotice(t('chat.incomplete', { msg: 'key' in why ? t(why.key) : why.text }), 'warning', detail);
+    }
   }
 
   function pushRateLimitedToLastAssistant(text: string) {
@@ -4160,7 +4169,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // No longer pending means its echo came: it was taken, and handed back it
         // would be sent twice.
         if (steering || echoIndex >= 0) restoreDraft(text, images);
-        reportFailure(t('chat.connError', { msg: String(error) }));
+        reportFailure(failureMessage(error));
         return false;
       }
       // 消息发出后延迟刷新侧栏列表，给后端落盘时间；
@@ -4313,8 +4322,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // busy state and prohibit sends/queue drain until recovery is explicit.
         keepStopAlias = true;
         transitionChatRecovery({ type: 'transport_lost' });
-        const msg = err instanceof Error ? err.message : String(err);
-        pushReplyNotice(t('chat.connError', { msg }), 'error', msg);
+        const msg = failureMessage(err);
+        pushReplyNotice(msg, 'error', msg);
       }
       if (stillCurrent) {
         setBusy(false);
@@ -4365,7 +4374,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setSlashOpen(false);
         setHistoryHint(null);
         void dispatchSlashCommand(text, slashCommandMap, slashHandlers)
-          .catch((e) => pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) })));
+          .catch((e) => pushCommandNotice(failureMessage(e)));
         return;
       }
     }
@@ -5518,7 +5527,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         });
       }
     } catch (error) {
-      if (!controller.signal.aborted && generation === sessionGenerationRef.current) setAttachError(/Unbound|RuntimeUnavailable/.test(String(error)) ? t('patch.connect') : t('patch.failed', {error:String(error)}));
+      if (!controller.signal.aborted && generation === sessionGenerationRef.current) setAttachError(sessionNotConnected(error) ? t('patch.connect') : t('patch.failed', {error:String(error)}));
     } finally {
       if (patchUpload.current === controller) { patchUpload.current = null; setPatchUploading(false); }
     }

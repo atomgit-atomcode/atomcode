@@ -41,7 +41,7 @@ test('an unpaired relay page asks to pair again without contacting local endpoin
   assert.equal(response.status, 401);
   const diagnostic = await response.json();
   assert.equal(diagnostic.code, 'relay_unpaired');
-  assert.match(diagnostic.error, /pairing link/);
+  assert.match(diagnostic.error, /还没有配对/);
   assert.equal((await remote('/auth/status')).status, 401);
   assert.equal(calls, 0);
   const local = createApiFetch(false, null, fetchFn);
@@ -100,7 +100,7 @@ test('network failures identify the WebUI endpoint without disclosing request UR
     await assert.rejects(request('/models?token=PRIVATE_TOKEN'), (error: unknown) => {
       assert.ok(error instanceof ApiTransportError);
       assert.equal(error.endpoint, remote ? 'relay' : 'local');
-      assert.ok(error.message.includes(remote ? 'WebUI 中继' : 'AtomCode 本地服务'));
+      assert.ok(error.message.includes(remote ? '远程连接' : '连接不上 AtomCode'));
       assert.ok(!error.message.includes('PRIVATE'));
       assert.ok(!error.message.includes(credentials.token));
       return true;
