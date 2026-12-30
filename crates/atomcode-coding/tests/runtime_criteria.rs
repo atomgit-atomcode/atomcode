@@ -2251,6 +2251,173 @@ async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// Send `text`, stop it once `busy` says its turn is still being taken in, and
+/// wait for that turn to end. Says whether the message was handed back.
+#[cfg(unix)]
+async fn stop_while_taking_in(
+    runtime: &mut CodingRuntime,
+    text: &str,
+    busy: &std::path::Path,
+) -> bool {
+    use atomcode_kernel::event::{AgentEvent, CommandError};
+    runtime
+        .handle
+        .submit_tagged("sent".into(), UserInput::from(text))
+        .await
+        .unwrap();
+    for _ in 0..2_000 {
+        if busy.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(busy.exists(), "nothing held the message up");
+    runtime.handle.cancel().await.unwrap();
+    let mut handed_back = false;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), runtime.events.recv())
+            .await
+            .expect("the stop waited for what held the message up")
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, error }) => {
+                assert_eq!(command, "sent");
+                assert_eq!(error, CommandError::NotRunning);
+                handed_back = true;
+            }
+            CodingRuntimeEvent::TurnFinished(_) => return handed_back,
+            _ => {}
+        }
+    }
+}
+
+/// A prompt hook may take its whole time limit. A stop does not wait for it —
+/// and words the hook never got to judge do not reach the model later either.
+#[cfg(unix)]
+async fn a_stop_does_not_wait_for_a_prompt_hook() {
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("hook-started");
+    // Slow the first time only, so the next message goes through.
+    let command = format!(
+        "[ -e '{0}' ] && exit 0; touch '{0}'; exec sleep 60",
+        started.display()
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({"hooks": {"judge": {
+            "event": "UserPromptSubmit",
+            "command": command,
+            "timeout_ms": 60_000,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    let handed_back = stop_while_taking_in(&mut runtime, "never judged", &started).await;
+    assert!(handed_back, "the words go back to whoever sent them");
+    assert!(recorder.requests.lock().unwrap().is_empty());
+
+    turn(&mut runtime, "judged and let through").await;
+    let request = recorder.last_turn_request();
+    assert!(request
+        .iter()
+        .any(|m| m.text.contains("judged and let through")));
+    assert!(
+        !request.iter().any(|m| m.text.contains("never judged")),
+        "a hook that never answered did not let these words in: {request:?}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A SessionStart hook a stop cut short has not run: its context reaches the
+/// model with the next message.
+#[cfg(unix)]
+async fn a_session_start_hook_a_stop_cut_short_runs_with_the_next_message() {
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("hook-started");
+    let command = format!(
+        "[ -e '{0}' ] && echo CONTEXT-FROM-START && exit 0; touch '{0}'; exec sleep 60",
+        started.display()
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({"hooks": {"open": {
+            "event": "SessionStart",
+            "command": command,
+            "timeout_ms": 60_000,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    assert!(stop_while_taking_in(&mut runtime, "too early", &started).await);
+    turn(&mut runtime, "hello").await;
+    let request = recorder.last_turn_request();
+    let said = |needle: &str| request.iter().filter(|m| m.text.contains(needle)).count();
+    assert_eq!(said("CONTEXT-FROM-START"), 1, "{request:?}");
+    assert_eq!(said("too early"), 0, "{request:?}");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Git is asked about the checkout before each message is logged, and can take
+/// its whole time limit. A stop gives up on the answer: waited for, the probe
+/// that timed out leaves an "unknown" note about a turn nobody wants any more.
+#[cfg(unix)]
+async fn a_stop_does_not_wait_for_git_to_look_at_the_checkout() {
+    const START_REMINDER: &str = "WORKTREE AT START OF USER INPUT";
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("git-started");
+    git(project, &["init", "-q"]);
+    git(project, &["config", "user.email", "t@t"]);
+    git(project, &["config", "user.name", "t"]);
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    std::fs::write(project.join(".gitattributes"), "a.txt filter=slow\n").unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "first"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    // The same size, so Git has to read the file — through the slow filter.
+    std::fs::write(project.join("a.txt"), "two\n").unwrap();
+    let slow = format!("touch '{}'; exec sleep 5", started.display());
+    git(project, &["config", "filter.slow.clean", &slow]);
+    stop_while_taking_in(&mut runtime, "look around", &started).await;
+
+    // Off the log: a turn that was stopped is not in the next request.
+    let id = runtime.session.clone().unwrap().id;
+    let log =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env())
+            .events_path(&id)
+            .unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("look around"), "{logged}");
+    assert!(
+        !logged.contains(START_REMINDER),
+        "the stop waited for Git to run out of time: {logged}"
+    );
+
+    git(project, &["config", "--unset", "filter.slow.clean"]);
+    turn(&mut runtime, "and now").await;
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(START_REMINDER), "and the next one is told");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// Even in accept-edits mode, a required approval must authorize the write.
 #[cfg(unix)]
 async fn a_failed_required_approval_prevents_the_tool_from_writing() {
@@ -9151,6 +9318,12 @@ mod criteria {
         a_model_still_polling_a_job_the_host_wakes_for_is_reminded_on_the_request,
         a_turn_is_transcribed_and_metered,
         a_persons_hooks_and_a_plugins_hooks_both_run,
+        #[cfg(unix)]
+        a_stop_does_not_wait_for_a_prompt_hook,
+        #[cfg(unix)]
+        a_session_start_hook_a_stop_cut_short_runs_with_the_next_message,
+        #[cfg(unix)]
+        a_stop_does_not_wait_for_git_to_look_at_the_checkout,
         #[cfg(unix)]
         a_failed_required_approval_prevents_the_tool_from_writing,
         #[cfg(unix)]

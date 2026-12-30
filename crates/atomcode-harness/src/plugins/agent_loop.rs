@@ -857,10 +857,11 @@ impl PluginAgentLoop {
                 }),
                 _ => None,
             };
-            let folded = match (&claimed.message, step > 0) {
-                (Some(text), true) => Some((text.clone(), claimed.origin.clone())),
-                _ => None,
-            };
+            let folding = step > 0;
+            let taken = claimed
+                .message
+                .as_ref()
+                .map(|text| (text.clone(), claimed.origin.clone()));
             let mut decision = StepDecision {
                 session_id: session.id().to_string(),
                 cancel: turn_stop.clone(),
@@ -872,6 +873,7 @@ impl PluginAgentLoop {
                 images: claimed.images,
                 injections: claimed.injections,
                 rejected: None,
+                withdrawn: false,
                 starts_request_series: step == 0,
             };
 
@@ -894,12 +896,22 @@ impl PluginAgentLoop {
             // — in the conversation, never answered, never handed back. So it is
             // withdrawn like the rest: not logged, its receipt refused, a peer's
             // report kept as a note and its context kept for the next turn.
-            if let (Some((text, origin)), true) = (&folded, agent.cancelled()) {
+            //
+            // The message that opens a turn is committed even then, so a stop
+            // leaves it in the conversation to be taken back — unless a listener
+            // gave up on it because of the stop: a hook that never got to say
+            // whether these words may go to the model has not said they may.
+            let overtaken = (folding || decision.withdrawn) && agent.cancelled();
+            if let (Some((text, origin)), true) = (&taken, overtaken) {
                 if let Some(input) = &answering {
                     agent.ctx().emit::<crate::events::InputWithdrawn>(input);
                 }
                 for (context, from) in std::mem::take(&mut decision.injections) {
-                    agent.note(context, from);
+                    // What the checkout looked like for this input goes with
+                    // it: the next one gets an observation of its own.
+                    if !atomcode_capabilities::worktree_status::is_start_reminder(&context) {
+                        agent.note(context, from);
+                    }
                 }
                 if let Some(peer) = origin.peer_fact(&ctx, false) {
                     agent.note(text.clone(), peer);

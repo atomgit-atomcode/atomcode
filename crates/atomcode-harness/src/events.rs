@@ -367,6 +367,11 @@ pub struct StepDecision {
     pub injections: Vec<(String, crate::session::InjectionOrigin)>,
     /// Set by a listener to refuse this input. The turn ends without a step.
     pub rejected: Option<String>,
+    /// Set by a listener the person's stop (`cancel`) overtook while it was
+    /// still deciding about `message`. Nobody has said the words may go in, so
+    /// they are withdrawn like the ones the stop found waiting: not logged,
+    /// their receipt refused.
+    pub withdrawn: bool,
     /// Start a fresh model message series rather than appending to the existing
     /// prefix. A listener that invalidates history (a compactor, a model swap)
     /// sets it so the request header records the break.

@@ -1572,12 +1572,14 @@ impl Waterfall<PreStep> for TaskWorktreeContext {
                 .and_then(|session| self.ctx.service::<AgentsSvc>()?.by_session(session.id()))
                 .is_some_and(|agent| agent.parent().is_none());
             if root {
-                if let Some(reminder) = self
-                    .hook
-                    .task_worktree_status()
-                    .await
-                    .and_then(|status| status.reminder(step.turn))
-                {
+                // Git can take its whole two seconds on a large or cold
+                // checkout, and the message is not in the log until it answers.
+                // A stop does not wait for it: the turn asks nothing any more.
+                let status = tokio::select! {
+                    status = self.hook.task_worktree_status() => status,
+                    _ = step.cancel.cancelled() => None,
+                };
+                if let Some(reminder) = status.and_then(|status| status.reminder(step.turn)) {
                     step.injections.push((reminder, InjectionOrigin::Reminder));
                 }
             }

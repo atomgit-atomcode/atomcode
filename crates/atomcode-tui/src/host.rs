@@ -1673,20 +1673,29 @@ pub struct Host {
     row_index: Mutex<RowIndex>,
     drawn_rows: Mutex<crate::block::DrawnRows>,
     history_layout_rows: std::sync::atomic::AtomicUsize,
-    /// The in-flow user bar shown while a picture is being recognised for a
-    /// text-only model, before the message that carries it is logged.
+    /// The person's message as they sent it, shown until it is in the log.
     ///
-    /// The person's words reach the screen the instant they submit — in the
-    /// conversation flow, not the bottom strip — rather than only once the
-    /// multi-second recognition finishes and the folded message is written. It is
-    /// a live block on its own `echo` producer ([`Host::open_echo`]); when the
+    /// The words reach the screen the instant they submit — in the conversation
+    /// flow, not the bottom strip — rather than only once the message is logged.
+    /// What is in between is not the screen's to hurry: Git is asked about the
+    /// checkout, the person's hooks read the prompt, a picture is recognised. It
+    /// is a live block on its own `echo` producer ([`Host::open_echo`]); when the
     /// real message lands from the log the transcript draws the permanent user
     /// line and this one is amended to nothing ([`Host::clear_echo`]), so replay,
     /// which never opens it, is unchanged and the two never both show.
-    pending_echo: Mutex<Option<BlockId>>,
+    pending_echo: Mutex<Option<Echo>>,
 }
 
-/// The producer id the pre-turn recognising echo writes under — its own, so
+/// See [`Host::pending_echo`].
+struct Echo {
+    block: BlockId,
+    /// The receipt it was sent under, and the words: what a refusal names, and
+    /// what it hands back.
+    sent: String,
+    text: String,
+}
+
+/// The producer id the echo of a send writes under — its own, so
 /// amending it away never touches a transcript block, and so `settle_all` on any
 /// other producer leaves it alone.
 const ECHO: &str = "echo";
@@ -1695,8 +1704,8 @@ const RECAP: &str = "recap";
 
 /// A block amended to nothing: it draws no rows, and a slot that draws no rows is
 /// not a neighbour, so the seams around where it was stay where they were
-/// (`lid_row`, and the `rows > 0` guard in `row_index`). What the recognising
-/// echo becomes once the real user line has arrived.
+/// (`lid_row`, and the `rows > 0` guard in `row_index`). What the echo of a send
+/// becomes once the real user line has arrived.
 #[derive(Debug)]
 struct Gone;
 
@@ -2091,6 +2100,9 @@ impl Host {
     /// does the team: only what was drawn from the one on screen goes.
     pub fn switch_view(&self) {
         *self.stream.write().expect("stream poisoned") = Stream::new();
+        // Went with the stream it was drawn in. Its message is drawn from the
+        // log like any other when this conversation is looked at again.
+        *self.pending_echo.lock().expect("echo poisoned") = None;
         *self.presentation.write().expect("presentation poisoned") = Presentation::default_folds();
         *self.row_index.lock().expect("row index poisoned") = RowIndex {
             #[cfg(test)]
@@ -2759,10 +2771,6 @@ impl Host {
                 visual_changed = true;
             }
         });
-        // A turn that ended before its first fact (an immediate error) takes the
-        // recognising line down here rather than through `settle_working`; the
-        // echo that stood in for the message goes with it.
-        self.clear_echo();
         visual_changed
     }
 
@@ -2856,10 +2864,9 @@ impl Host {
         );
     }
 
-    /// Echo the message the person just submitted into the conversation, now,
-    /// while its picture is being recognised for a text-only model — so their
-    /// words are in the flow the instant they hit Enter, not held back the several
-    /// seconds recognition takes.
+    /// Echo the message the person just submitted under `receipt` into the
+    /// conversation, now — so their words are in the flow the instant they hit
+    /// Enter, not held back by whatever runs before the message is logged.
     ///
     /// A live block on the [`ECHO`] producer: in the stream, so it sits in the
     /// conversation flow (not the bottom strip the `正在识别图片` line rides), and
@@ -2867,37 +2874,61 @@ impl Host {
     /// logged user line arrives. `text` is exactly what the submit sent — the same
     /// words the transcript will later fold out of the message — so the echo and
     /// the permanent line show the same thing.
-    pub fn open_echo(&self, text: String) {
+    pub fn open_echo(&self, receipt: &str, text: String) {
         if text.is_empty() {
             return;
         }
-        // Sweep any echo still up: a second image submitted before the first
-        // finished recognising would otherwise leave the first one live forever,
-        // a stale bar nothing takes down. One echo at a time.
+        // One echo at a time: one still up would otherwise be left live forever,
+        // a stale bar nothing takes down.
         self.clear_echo();
-        let id = {
+        let block = {
             let mut stream = self.stream.write().expect("stream poisoned");
             stream.writer(ECHO).open(
                 crate::block::Coord::default(),
-                Arc::new(crate::content::UserSaid::new(text)),
+                Arc::new(crate::content::UserSaid::new(text.clone())),
             )
         };
-        *self.pending_echo.lock().expect("echo poisoned") = Some(id);
+        *self.pending_echo.lock().expect("echo poisoned") = Some(Echo {
+            block,
+            sent: receipt.to_string(),
+            text,
+        });
     }
 
-    /// Take the recognising echo down: the real user line is on screen now (or the
-    /// send never became one), so the placeholder amends to nothing and settles.
-    /// A no-op when there is no echo up, and on replay, which never opens one.
-    pub fn clear_echo(&self) {
-        let Some(id) = self.pending_echo.lock().expect("echo poisoned").take() else {
-            return;
-        };
+    /// The receipt of the message whose echo is up, when one is.
+    pub fn echoing(&self) -> Option<String> {
+        let echo = self.pending_echo.lock().expect("echo poisoned");
+        echo.as_ref().map(|echo| echo.sent.clone())
+    }
+
+    /// Take the echo down: the real user line is on screen now (or the send never
+    /// became one), so the placeholder amends to nothing and settles. `false` when
+    /// there is no echo up — on replay, for one, which never opens one.
+    pub fn clear_echo(&self) -> bool {
+        let echo = self.pending_echo.lock().expect("echo poisoned").take();
+        echo.map(|echo| self.drop_echo(&echo)).is_some()
+    }
+
+    /// The message sent under `receipt` was refused: take its echo down and hand
+    /// back the words. `None` when the echo is another message's, or none is up.
+    pub(crate) fn refuse_echo(&self, receipt: &str) -> Option<String> {
+        let mut pending = self.pending_echo.lock().expect("echo poisoned");
+        if pending.as_ref()?.sent != receipt {
+            return None;
+        }
+        let echo = pending.take()?;
+        drop(pending);
+        self.drop_echo(&echo);
+        Some(echo.text)
+    }
+
+    fn drop_echo(&self, echo: &Echo) {
         let mut stream = self.stream.write().expect("stream poisoned");
         let mut writer = stream.writer(ECHO);
         // Amend first (only a live block can be), then settle: the block stays,
         // drawing no rows, rather than lingering live to be swept at turn's end.
-        writer.amend(id, Arc::new(Gone));
-        writer.settle(id);
+        writer.amend(echo.block, Arc::new(Gone));
+        writer.settle(echo.block);
     }
 
     /// A turn has started: remember to raise the working line, but not yet —
@@ -2939,9 +2970,6 @@ impl Host {
             m.recognizing_image = false;
             m.activity = crate::moment::Activity::Working;
         });
-        // The turn's first fact — its own message — is on screen; the echo that
-        // stood in for it while the picture was read hands over to it.
-        self.clear_echo();
         true
     }
 
@@ -10136,7 +10164,7 @@ mod tests {
         let h = host();
         let before = lines_of(&h);
 
-        h.open_echo("[Image #1] 看看这个".into());
+        h.open_echo("tui-1", "[Image #1] 看看这个".into());
         let during = lines_of(&h);
         assert!(
             during.iter().any(|l| l.contains("看看这个")),
@@ -10162,8 +10190,8 @@ mod tests {
 
         // A second image submitted before the first finished recognising sweeps
         // the first echo — one bar, not a stale one left live under the new one.
-        h.open_echo("第一张 [Image #1]".into());
-        h.open_echo("第二张 [Image #2]".into());
+        h.open_echo("tui-1", "第一张 [Image #1]".into());
+        h.open_echo("tui-2", "第二张 [Image #2]".into());
         let two = lines_of(&h);
         assert!(
             two.iter().any(|l| l.contains("第二张")),

@@ -642,6 +642,15 @@ impl AgentClient {
             .is_some_and(|view| !view.outstanding.is_empty())
     }
 
+    /// Whether the message sent under `receipt` is one no turn has taken yet, and
+    /// nobody has refused.
+    fn awaits(&self, receipt: &str) -> bool {
+        let views = self.view.lock().expect("client poisoned");
+        views
+            .screen()
+            .is_some_and(|view| view.outstanding.contains(receipt))
+    }
+
     /// Nothing sent to the agent on screen is still waiting for a turn, and it
     /// says it is idle.
     pub fn settled(&self) -> bool {
@@ -7201,7 +7210,11 @@ impl Tui {
                 .filter_map(|n| m.attachments.image_at(n).cloned())
                 .collect::<Vec<_>>()
         };
-        Some(self.client.send(text, images))
+        let id = self.client.send(text.clone(), images);
+        if self.host.echoing().is_none() {
+            self.host.open_echo(&id, text);
+        }
+        Some(id)
     }
 
     /// Settle the lines the runtime withdrew: sent again, each on its own, after
@@ -9548,6 +9561,8 @@ impl Tui {
                     atomcode_kernel::session::SessionEvent::UserMessage { .. }
                 ) {
                     self.host.stop_recognizing();
+                    // The permanent line is on screen: the echo hands over to it.
+                    self.host.clear_echo();
                 }
                 let person_coming = |turn: u64| {
                     self.client.sent_and_waiting()
@@ -9699,6 +9714,7 @@ impl Tui {
                     self.host.echo_command(&line);
                 }
                 self.client.answered(&command);
+                let echoed = self.host.refuse_echo(&command);
                 // A queued line already handed back when its view was left
                 // mid-stop (`Host::take_stopped`): this is the refusal that was
                 // expected, not news.
@@ -9734,6 +9750,17 @@ impl Tui {
                     }
                     return true;
                 }
+                // The one the stopped turn was still taking in: it is in no list
+                // of waiting lines, and never got into the conversation.
+                if let (Some(text), atomcode_kernel::event::CommandError::NotRunning) =
+                    (&echoed, &error)
+                {
+                    if self.host.moment.read().expect("moment poisoned").stopping {
+                        self.host.stop_recognizing();
+                        self.take_back(text.clone());
+                        return true;
+                    }
+                }
                 // A rejected send is not still waiting in the model inbox.
                 // Restore the text belonging to this receipt, not the most
                 // recent send when several messages were submitted in a row.
@@ -9748,8 +9775,9 @@ impl Tui {
                 {
                     let mut m = self.host.moment.write().expect("moment poisoned");
                     if m.input.is_empty() {
-                        if let Some(sent) =
-                            rejected_text.or_else(|| m.last_sent.as_deref().cloned())
+                        if let Some(sent) = rejected_text
+                            .or(echoed)
+                            .or_else(|| m.last_sent.as_deref().cloned())
                         {
                             m.input = sent;
                             m.caret = m.input.len();
@@ -10031,7 +10059,12 @@ impl Tui {
                 self.away_this_turn
                     .store(!self.focused.load(Ordering::SeqCst), Ordering::SeqCst);
                 self.last_reply.lock().expect("reply poisoned").clear();
-                self.host.arm_working()
+                let cleared = self.host.arm_working();
+                // Unless that message is on screen already, as its echo: then
+                // the line has nothing to wait for, and what runs before the
+                // message is logged is work the person can see and stop.
+                let raised = self.host.echoing().is_some() && self.host.settle_working();
+                cleared || raised
             }
             // A cancel (whoever asked for it) or a failure can end the turn with
             // words still in the inbox — nothing folded them, and no `Steered` is
@@ -10286,8 +10319,35 @@ impl Tui {
     /// writes it has to hold the reading still across the change. That is
     /// [`Host::set_activity`]'s job, and keeping it there is what stops this
     /// route and the fact route from pinning separately.
+    ///
+    /// Nothing running and nobody to answer for the message: its echo goes with
+    /// the claim. One still on its way keeps it — the turn that ended was the one
+    /// before (a line `Ctrl+X` sent again goes out as that turn ends).
     fn set_activity(&self, activity: crate::moment::Activity) -> bool {
-        self.host.set_activity(activity)
+        let changed = self.host.set_activity(activity);
+        let orphaned = activity == crate::moment::Activity::Idle
+            && self
+                .host
+                .echoing()
+                .is_some_and(|receipt| !self.client.awaits(&receipt));
+        (orphaned && self.host.clear_echo()) || changed
+    }
+
+    /// Words a stop took back before they were let into the conversation: into
+    /// the composer, unless Escape has put them there already.
+    fn take_back(&self, text: String) {
+        // Escape's own undo is off with it: the log has no message to undo.
+        let retract = self
+            .host
+            .moment
+            .write()
+            .expect("moment poisoned")
+            .retract
+            .take();
+        if retract.is_none() {
+            self.hand_back(vec![text]);
+        }
+        self.host.took_back(self.host.screen_epoch());
     }
 
     /// Ask the agent on screen to stop, and say so only if it has something to
@@ -10936,7 +10996,10 @@ impl Tui {
                 // no gap to fill, and `Steered` will never come to close a panel
                 // that was opened for it.
                 self.host.sending(&text);
-                let steering = {
+                // One sent just before is on its way into a turn: this one waits
+                // behind it, and is listed as waiting.
+                let behind = self.host.echoing().is_some();
+                let steering = behind || {
                     let m = self.host.moment.read().expect("moment poisoned");
                     m.turn_in_flight()
                         || matches!(
@@ -10961,11 +11024,14 @@ impl Tui {
                 let id = client.send_with(text.clone(), images, context);
                 if recognizing {
                     self.host.start_recognizing();
-                    // Put the message in the conversation now, in flow, rather
-                    // than leaving the screen with only the bottom `正在识别图片`
-                    // strip for the seconds recognition takes. Taken down when the
-                    // real, logged user line arrives (`Host::clear_echo`).
-                    self.host.open_echo(text.clone());
+                }
+                // Put the message in the conversation now, in flow, rather than
+                // leaving the screen with an emptied composer until the message
+                // is logged: Git is asked about the checkout first, hooks read
+                // it, a picture is recognised. Taken down when the real, logged
+                // user line arrives (`Host::clear_echo`).
+                if !behind && (recognizing || !steering) {
+                    self.host.open_echo(&id, text.clone());
                 }
                 if steering {
                     self.host.add_steering(&id, &text);
@@ -20564,6 +20630,94 @@ mod midturn_command_tests {
         assert_eq!(moment.input, "new draft");
         assert!(moment.queued.is_empty());
         assert!(moment.steering.is_empty());
+    }
+
+    /// What the conversation draws of the echo of a send.
+    fn echoes(host: &Host) -> usize {
+        let stream = host.stream.read().expect("stream poisoned");
+        stream
+            .slots()
+            .iter()
+            .filter(|slot| slot.block().kind() == "user")
+            .count()
+    }
+
+    /// A message the agent refuses never becomes a line of the conversation: the
+    /// one put there on the key goes, and the words go back to the composer.
+    #[test]
+    fn a_refused_send_takes_its_line_off_the_conversation_again() {
+        let (host, tui, _) = screen();
+        host.open_echo("tui-1", "first".into());
+        let busy = || atomcode_kernel::event::CommandError::Busy {
+            reason: "closing".into(),
+        };
+        tui.on_event(AgentEvent::Rejected {
+            command: "another".into(),
+            error: busy(),
+        });
+        assert_eq!(
+            echoes(&host),
+            1,
+            "another send's refusal says nothing of it"
+        );
+        host.moment.write().unwrap().input.clear();
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-1".into(),
+            error: busy(),
+        });
+        assert_eq!(echoes(&host), 0);
+        assert_eq!(host.moment.read().unwrap().input, "first");
+    }
+
+    /// `Ctrl+X` sends a waiting line again as the stopped turn ends: that end is
+    /// not the end of the line just sent, which is still on its way.
+    #[test]
+    fn the_end_of_the_turn_before_leaves_the_line_of_the_next_send_alone() {
+        let (host, tui, _) = screen();
+        tui.client.follow("lead");
+        host.add_steering("tui-old", "send me again");
+        {
+            let mut m = host.moment.write().unwrap();
+            m.viewing = "lead".into();
+            m.turn_open = true;
+            m.resend_withdrawn = true;
+            m.stopping = true;
+        }
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-old".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        });
+        let ended = || AgentEvent::TurnComplete {
+            provider_failure: None,
+            turn: Some(1),
+            reason: atomcode_kernel::event::StopReason::Cancelled,
+        };
+        tui.on_event(ended());
+        assert_eq!(echoes(&host), 1, "sent again, and on screen as sent");
+
+        // Taken by a turn that ends without logging it (a hook refused it):
+        // nothing is left to draw the line for.
+        let receipt = host.echoing().expect("the line sent again");
+        tui.on_event(AgentEvent::Accepted {
+            command: receipt,
+            turn: Some(2),
+            steered: false,
+        });
+        assert_eq!(echoes(&host), 1);
+        tui.on_event(ended());
+        assert_eq!(echoes(&host), 0);
+    }
+
+    /// Looking at another agent empties the screen, the echo with it: its message
+    /// is that conversation's to draw.
+    #[test]
+    fn an_echo_goes_with_the_view_it_was_drawn_in() {
+        let (host, _tui, _) = screen();
+        host.open_echo("tui-1", "for the lead".into());
+        host.switch_view();
+        assert!(host.echoing().is_none());
+        assert_eq!(echoes(&host), 0);
+        assert!(!host.clear_echo());
     }
 
     #[test]

@@ -92,6 +92,9 @@ static HELD_AT_PRE_STEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// the window between a turn claiming a message and the message entering the
 /// log, which recognising a picture opens for real. A stop that lands in it
 /// finds the message neither in the inbox nor in the conversation.
+///
+/// `JUDGED-` is held until the stop, and withdrawn by it: a prompt hook that
+/// never got to answer.
 struct SlowPreStep;
 
 #[async_trait]
@@ -107,6 +110,15 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for SlowPreSt
                 .expect("held poisoned")
                 .push(message);
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if let Some(message) = decision.message.clone().filter(|m| m.contains("JUDGED-")) {
+            HELD_AT_PRE_STEP
+                .lock()
+                .expect("held poisoned")
+                .push(message);
+            decision.cancel.cancelled().await;
+            decision.withdrawn = true;
+            return decision.clone();
         }
         next.run(decision).await
     }
@@ -1817,6 +1829,102 @@ async fn ctrl_x_sends_again_a_queued_line_the_turn_was_still_taking_in() {
 
     task.abort();
     let _ = task.await;
+}
+
+/// How many times the conversation on screen shows `needle`.
+fn shown(s: &Session, needle: &str) -> usize {
+    transcript(s).matches(needle).count()
+}
+
+/// What a person sends is in the conversation at once, with the working line
+/// under it, whatever the turn still has to do before the message is logged: Git
+/// is asked about the checkout, hooks read the prompt. The composer was emptied
+/// on the key, so until then the words were nowhere on the screen. And once: the
+/// logged line takes the place of the one put there on the key.
+#[tokio::test]
+async fn a_sent_message_is_on_screen_before_its_turn_has_logged_it() {
+    let dir = scratch("echo");
+    let script = replay(r#"{ text = "ANSWER-e1h" }, { text = "ANSWER-e2h" }"#);
+    let s = start(tree(&dir, &script, &[SLOW_PRE_STEP])).await;
+    let task = s.open().await;
+
+    s.term.type_line("SLOW-e1h");
+    held_at_pre_step("SLOW-e1h").await;
+    until(&s, "耗时 ").await;
+    assert_eq!(shown(&s, "SLOW-e1h"), 1, "{}", s.screen());
+    assert!(!composer_text(&s).contains("SLOW-e1h"), "{}", s.screen());
+    assert!(user_messages(&s).is_empty(), "and it is not logged yet");
+    let above = |s: &Session| -> Vec<String> {
+        let rows = transcript(s);
+        let at = rows.lines().position(|row| row.contains("SLOW-e1h"));
+        let at = at.unwrap_or_else(|| panic!("the message is on screen:\n{rows}"));
+        // Its neighbours, not the whole screen: an answer scrolls the top away.
+        let near = rows.lines().take(at + 1).skip(at.saturating_sub(4));
+        near.map(str::to_string).collect()
+    };
+    let as_sent = above(&s);
+
+    // One sent behind it waits, and is listed as waiting: not in the
+    // conversation ahead of the answer it will come after.
+    s.term.type_line("BEHIND-e2h");
+    until(&s, "BEHIND-e2h").await;
+    assert_eq!(shown(&s, "BEHIND-e2h"), 0, "{}", s.screen());
+    assert_eq!(shown(&s, "SLOW-e1h"), 1, "{}", s.screen());
+
+    until(&s, "ANSWER-e1h").await;
+    assert_eq!(above(&s), as_sent, "the logged line stands where it stood");
+    until(&s, "ANSWER-e2h").await;
+    s.quiet().await;
+    assert_eq!(user_messages(&s), ["SLOW-e1h", "BEHIND-e2h"]);
+    for said in ["SLOW-e1h", "BEHIND-e2h", "ANSWER-e1h", "ANSWER-e2h"] {
+        assert_eq!(shown(&s, said), 1, "{said} once:\n{}", s.screen());
+    }
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Stopped while a hook was still reading it, a message is not let into the
+/// conversation. Its words are back in the composer — once, ahead of a draft
+/// begun meanwhile — off the screen above it, and nothing calls that a failure.
+#[tokio::test]
+async fn a_message_stopped_before_its_hook_answered_comes_back_to_the_composer() {
+    for (stop, sent, draft) in [
+        (KeyPress::plain(Key::Esc), "JUDGED-w1a", ""),
+        (KeyPress::plain(Key::Esc), "JUDGED-w2b", "draft-w2b"),
+        (KeyPress::ctrl('c'), "JUDGED-w3c", ""),
+    ] {
+        let dir = scratch("judged");
+        let s = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[SLOW_PRE_STEP])).await;
+        let task = s.open().await;
+
+        s.term.type_line(sent);
+        held_at_pre_step(sent).await;
+        until(&s, "耗时 ").await;
+        s.term.type_text(draft);
+        until(&s, draft).await;
+        s.term.press(stop);
+        for _ in 0..200 {
+            if composer_text(&s).contains(sent) && shown(&s, sent) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        s.quiet().await;
+        let field = composer_text(&s);
+        assert_eq!(field.matches(sent).count(), 1, "back, and once:\n{field}");
+        assert!(
+            field.find(sent) <= field.rfind(draft),
+            "ahead of what was begun meanwhile:\n{field}"
+        );
+        assert_eq!(shown(&s, sent), 0, "{}", s.screen());
+        assert!(user_messages(&s).is_empty(), "{:?}", user_messages(&s));
+        assert!(!s.screen().contains("没有送达"), "{}", s.screen());
+        assert!(!s.screen().contains("耗时 "), "{}", s.screen());
+
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// The same line, stopped with `esc`: back to the composer with the rest, ahead

@@ -3385,7 +3385,8 @@ struct CcHooks {
     /// Not on `AgentCreated`: that listener is sync, so the hooks would have to
     /// be spawned, and a spawned SessionStart can land AFTER the first request —
     /// which is the one thing its context must precede. Here it is awaited
-    /// inside the step that is about to run.
+    /// inside the step that is about to run. One a stop cut short has not run:
+    /// the next message starts it again.
     started: std::sync::atomic::AtomicBool,
 }
 
@@ -3420,9 +3421,18 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
             let mut convo = atomcode_kernel::message::Conversation::new();
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_session_start");
-            self.engine.session_start(&mut convo, false).await;
+            let ran = tokio::select! {
+                biased;
+                _ = decision.cancel.cancelled() => false,
+                _ = self.engine.session_start(&mut convo, false) => true,
+            };
             self.show_notices();
-            timing.returned();
+            if ran {
+                timing.returned();
+            } else {
+                self.started
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             drop(timing);
             for message in convo.messages {
                 decision.injections.push((
@@ -3434,8 +3444,20 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
         if let Some(text) = &mut decision.message {
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_user_prompt_submit");
-            let submitted = self.engine.user_prompt_submit(text).await;
+            // A hook may take its whole time limit, and a stop does not wait for
+            // it. The stop is looked at first, so a hook is not started for
+            // words already being taken back; and without the hook's answer they
+            // are not let into the conversation either.
+            let submitted = tokio::select! {
+                biased;
+                _ = decision.cancel.cancelled() => None,
+                submitted = self.engine.user_prompt_submit(text) => Some(submitted),
+            };
             self.show_notices();
+            let Some(submitted) = submitted else {
+                decision.withdrawn = true;
+                return decision.clone();
+            };
             timing.returned();
             drop(timing);
             if let Err(reason) = submitted {
