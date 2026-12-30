@@ -158,6 +158,34 @@ test('viewport resizing preserves following at the corrected position', () => {
   assert.equal(scroll.onScroll(), true, 'viewport resizing does not look like scrolling up');
 });
 
+test('content that arrives before the scroll event of a taller viewport is still followed', () => {
+  // Opening a long conversation in a short window: the composer gives way, the
+  // browser moves the placeholder's bottom, then the messages land.
+  for (const [top, view] of [[1440, 560], [1440, 700]]) { // 700: it grew again after the move
+    const f = fixture();
+    f.scroll.layout();
+    f.viewport.clientHeight = view;
+    f.viewport.scrollTop = top;
+    f.viewport.scrollHeight = 6000;
+    f.setFollowing(f.scroll.onScroll()!);
+    assert.equal(f.follows(), true);
+    f.scroll.layout();
+    assert.equal(f.viewport.scrollTop, 6000 - view);
+  }
+});
+
+test('scrolling up while the viewport grows and content arrives is still reading', () => {
+  const f = fixture();
+  f.scroll.layout();
+  f.viewport.clientHeight = 560;
+  f.viewport.scrollTop = 1400;
+  f.viewport.scrollHeight = 6000;
+  f.setFollowing(f.scroll.onScroll()!);
+  assert.equal(f.follows(), false);
+  f.scroll.layout();
+  assert.equal(f.viewport.scrollTop, 1400);
+});
+
 test('an oversized new prompt can open at its beginning and release following', () => {
   const viewport = { scrollTop: 0, scrollHeight: 2000, clientHeight: 400 };
   let following = true;

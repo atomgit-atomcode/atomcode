@@ -17,6 +17,11 @@ export function createScrollRestoration(options: {
   let disposed = false;
   let frame: number | null = null;
   let lastTop: number | null = null;
+  let lastHeight = 0;
+  function remember(el: ChatViewport | null) {
+    lastTop = el?.scrollTop ?? null;
+    lastHeight = el?.scrollHeight ?? 0;
+  }
   function stopFrame() { if (frame !== null) options.cancel(frame); frame = null; }
   function capture(): Position {
     return { following: options.following(), top: options.viewport()?.scrollTop ?? 0, session: options.session() };
@@ -27,7 +32,7 @@ export function createScrollRestoration(options: {
     const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
     el.scrollTop = position.following ? (options.followingTop?.(bottom) ?? bottom)
       : Math.min(position.top, Math.max(0, el.scrollHeight - el.clientHeight));
-    lastTop = el.scrollTop;
+    remember(el);
     return true;
   }
   function finishRestore() {
@@ -75,17 +80,21 @@ export function createScrollRestoration(options: {
     onScroll(): boolean | null {
       const el = options.viewport();
       if (disposed || suspended || restoring || !el || el.clientHeight <= 0) return null;
-      const movedUp = lastTop !== null && el.scrollTop < lastTop - 0.5;
+      // The browser moves up by itself when the viewport grows at the bottom, and
+      // more content may land before its event does. Nobody scrolled up while the
+      // end of what was there is still in view.
+      const endInView = el.scrollTop + el.clientHeight >= lastHeight - 2;
+      const movedUp = lastTop !== null && el.scrollTop < lastTop - 0.5 && !endInView;
       const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
       // Layout growth is not user intent; reading ends only at the actual bottom.
       const following = atBottom ? true : movedUp || lastTop === null ? false : options.following();
-      lastTop = el.scrollTop;
+      remember(el);
       return following;
     },
     interact() {
       // A real gesture takes priority over any pending browser-resume correction.
       restoring = null; saved = null; stopFrame();
-      lastTop = options.viewport()?.scrollTop ?? null;
+      remember(options.viewport());
     },
     dispose() { disposed = true; stopFrame(); },
   };

@@ -24,7 +24,7 @@ const errors = [];
 const box = locator => locator.boundingBox();
 const two = n => String(n).padStart(2, '0');
 const clock = at => { const d = new Date(at); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
-const open = async (width, height, theme = 'light', extra = {}) => {
+const open = async (width, height, theme = 'light', extra = {}, rail = true) => {
   const context = await browser.newContext({ viewport: { width, height }, ...extra });
   await context.addInitScript(t => {
     localStorage.setItem('atomcode.lang', 'zh'); localStorage.setItem('atomcode.onboarding.done', '1');
@@ -34,7 +34,7 @@ const open = async (width, height, theme = 'light', extra = {}) => {
   page.setDefaultTimeout(6000);
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${fixture.url}/?sync=1&session=s1`);
-  await page.locator('.turn-nav-node.is-active').waitFor();
+  if (rail) await page.locator('.turn-nav-node.is-active').waitFor();
   return page;
 };
 try {
@@ -100,6 +100,32 @@ try {
     await first.hover();
     assert.equal(await card.count(), 0, at);
     if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/nav-open-${width}-${theme}.png` });
+    await page.context().close();
+  }
+  // In a short window the placeholder already scrolls. The conversation takes the
+  // composer's room and more text lands before the browser reports where it is:
+  // nobody scrolled, so the newest text stays in view. Scrolling up still counts.
+  for (const [width, height] of [[900, 420], [390, 560]]) {
+    const page = await open(width, height, 'light', {}, width > 768);
+    const gap = () => page.evaluate(() => { const el = document.querySelector('.messages-container'); return Math.round(el.scrollHeight - el.scrollTop - el.clientHeight); });
+    const settle = () => page.evaluate(() => new Promise(done => { let n = 6; const next = () => n-- ? requestAnimationFrame(next) : done(); next(); }));
+    const grow = up => page.evaluate(by => {
+      const el = document.querySelector('.messages-container');
+      el.style.marginBottom = '';
+      const moved = el.scrollTop; // The browser has settled the bottom by now.
+      if (by) el.scrollTop = moved - by;
+      const more = document.createElement('div'); more.style.height = '1500px';
+      el.querySelector('.timeline-inner').append(more);
+      return moved;
+    }, up);
+    const shrink = async () => { await page.evaluate(() => { document.querySelector('.messages-container').style.marginBottom = '60px'; }); await settle(); };
+    await page.waitForFunction(() => { const el = document.querySelector('.messages-container'); return el.scrollHeight > 1000 && el.scrollHeight - el.scrollTop - el.clientHeight <= 2; });
+    await shrink();
+    await grow(0); await settle();
+    assert(await gap() <= 2, `${width}x${height}: the newest text is followed, ${await gap()}px away`);
+    await shrink();
+    await grow(100); await settle();
+    assert(await gap() > 1000, `${width}x${height}: scrolling up lets go of it`);
     await page.context().close();
   }
   // A finger has no hover: a tap only goes to the turn.
