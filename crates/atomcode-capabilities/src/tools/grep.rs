@@ -952,6 +952,7 @@ mod tests {
             files.sort();
             files
         };
+        let src = crate::pathnorm::to_display(&d.path().join("src"));
         for (args, want) in [
             (json!({"glob": "*.rs"}), vec!["a.rs", "src/c.rs"]),
             (
@@ -960,6 +961,12 @@ mod tests {
             ),
             (json!({"glob": "!*.rs"}), vec!["b.md", "src/deep/d.ts"]),
             (json!({"glob": "src/**/*.ts"}), vec!["src/deep/d.ts"]),
+            (json!({"glob": format!("{src}/*.rs")}), vec!["src/c.rs"]),
+            (json!({"glob": format!("!{src}/**")}), vec!["a.rs", "b.md"]),
+            (
+                json!({"glob": d.path().join("src").join("*.rs")}),
+                vec!["src/c.rs"],
+            ),
             (
                 json!({"glob": "src/**", "path": "src"}),
                 vec!["src/c.rs", "src/deep/d.ts"],

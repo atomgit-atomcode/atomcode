@@ -728,13 +728,20 @@ async fn sr_scan(
     let mut planned: HashMap<PathBuf, usize> = HashMap::new();
     let mut skipped = NotSearched::default();
     let mut scanned = 0usize;
+    // A fenced walk can return entries under the resolved root (including
+    // Windows' verbatim prefix). Resolve the root once, never each entry.
+    let resolved = if glob_filter.is_some_and(|glob| glob.has_path) {
+        world.canonicalize(root).await.ok()
+    } else {
+        None
+    };
     // The caller discards the plan on cancellation, including a partial walk.
     for path in world.walk(root, &skip, cancel).await? {
         if cancel.is_cancelled() {
             break;
         }
         if let Some(g) = glob_filter {
-            if !g.is_match(&path, root) {
+            if !g.is_match(&path, root, resolved.as_deref()) {
                 continue;
             }
         }
@@ -964,9 +971,15 @@ impl FileGlob {
         })
     }
 
-    pub(super) fn is_match(&self, file_path: &Path, root: &Path) -> bool {
+    pub(super) fn is_match(&self, file_path: &Path, root: &Path, resolved: Option<&Path>) -> bool {
         if self.has_path {
-            let rel = file_path.strip_prefix(root).unwrap_or(file_path);
+            let Some(rel) = file_path
+                .strip_prefix(root)
+                .ok()
+                .or_else(|| file_path.strip_prefix(resolved?).ok())
+            else {
+                return false;
+            };
             self.matcher
                 .is_match(rel.to_string_lossy().replace('\\', "/"))
         } else {
@@ -1715,6 +1728,43 @@ mod tests {
             std::fs::read_to_string(d.path().join("b.txt")).unwrap(),
             "no match here"
         );
+    }
+
+    #[tokio::test]
+    async fn a_relative_glob_stays_inside_the_named_tree_after_the_walk_resolves_its_root() {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            "src/a.ts",
+            "src/deep/b.ts",
+            "src/skip.js",
+            "src2/c.ts",
+            "lib/src/d.ts",
+        ];
+        for fs in [LocalFs::unfenced(), LocalFs::new(d.path())] {
+            for name in files {
+                let path = d.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "before\r\n").unwrap();
+            }
+            let tool =
+                SearchReplaceTool::with_world(Arc::new(fs), crate::product_dirs::test_dirs());
+            let result = tool
+                .execute(
+                    r#"{"search":"before","replace":"after","glob":"src/**/*.ts"}"#,
+                    &ctx(d.path()),
+                )
+                .await;
+            assert!(!result.is_error, "{}", result.content);
+            for (i, name) in files.iter().enumerate() {
+                let expected = if i < 2 { "after\r\n" } else { "before\r\n" };
+                assert_eq!(
+                    std::fs::read_to_string(d.path().join(name)).unwrap(),
+                    expected,
+                    "{name}: {}",
+                    result.content
+                );
+            }
+        }
     }
 
     #[tokio::test]

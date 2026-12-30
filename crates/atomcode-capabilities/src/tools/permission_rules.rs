@@ -796,8 +796,9 @@ impl Search {
             }
             (SearchTool::Replace, Some(glob)) => {
                 if let Ok(glob) = super::search_replace::FileGlob::new(glob) {
+                    let resolved = real(root);
                     let root = root.to_path_buf();
-                    return Box::new(move |path| glob.is_match(path, &root));
+                    return Box::new(move |path| glob.is_match(path, &root, Some(&resolved)));
                 }
             }
             _ => {}
@@ -2119,7 +2120,16 @@ mod tests {
             requester: None,
         };
         let grep = super::super::grep::GrepTool::default();
+        let private = crate::pathnorm::to_display(&root.join("app/private"));
         for (args, denied) in [
+            (
+                json!({"pattern": "needle", "glob": format!("{private}/*.txt")}),
+                true,
+            ),
+            (
+                json!({"pattern": "needle", "glob": format!("!{private}/**")}),
+                false,
+            ),
             (json!({"pattern": "needle", "glob": "!*.md"}), true),
             (json!({"pattern": "needle", "glob": "*.md,*.txt"}), true),
             (json!({"pattern": "needle", "include": "*.txt"}), true),
@@ -2172,6 +2182,14 @@ mod tests {
             assert_eq!(said == RuleDecision::Deny, denied, "ast_grep {args}");
         }
         for (args, denied) in [
+            (
+                json!({"search": "needle", "replace": "", "glob": "app/private/**/*.txt"}),
+                true,
+            ),
+            (
+                json!({"search": "needle", "replace": "", "glob": "app/open/**/*.txt"}),
+                false,
+            ),
             (json!({"search": "needle\nCODE", "replace": ""}), true),
             (
                 json!({"search": "needle$", "replace": "", "regex": true}),

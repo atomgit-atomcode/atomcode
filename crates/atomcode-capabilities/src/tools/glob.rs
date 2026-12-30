@@ -365,6 +365,15 @@ struct FileMatcher {
     whole_path: bool,
 }
 
+// The walk checks both the named entry (often rooted at ".") and its canonical
+// destination. Remove interior "." components without following links. Windows
+// also spells the latter with a verbatim prefix, absent from a normal glob.
+fn whole_filter_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let path = PathBuf::from(crate::pathnorm::path_case_key(path));
+    path.components().collect()
+}
+
 impl FileFilter {
     pub(super) fn new(globs: &str, bases: Vec<PathBuf>) -> Result<Self, globset::Error> {
         let mut filter = Self {
@@ -378,17 +387,21 @@ impl FileFilter {
                 None => (&mut filter.wanted, glob),
             };
             let glob = glob.strip_prefix("./").unwrap_or(glob);
-            let mut full = if glob.trim_end_matches('/').contains(['/', '\\']) {
+            let whole_path = Path::new(glob).has_root() || is_absolute_path(glob);
+            let mut full = if whole_path || glob.trim_end_matches('/').contains(['/', '\\']) {
                 glob.to_string()
             } else {
                 format!("**/{glob}")
             };
-            if full.ends_with('/') {
+            if full.ends_with(std::path::is_separator) {
                 full.push_str("**");
+            }
+            if whole_path {
+                full = crate::pathnorm::to_display(&whole_filter_path(Path::new(&full)));
             }
             list.push(FileMatcher {
                 globs: compile(&full)?,
-                whole_path: super::is_absolute_path(glob),
+                whole_path,
             });
         }
         Ok(filter)
@@ -405,10 +418,11 @@ impl FileFilter {
         if inside.is_empty() {
             return true;
         }
+        let full_path = std::cell::LazyCell::new(|| whole_filter_path(path));
         let named = |matchers: &[FileMatcher]| {
             matchers.iter().any(|matcher| {
                 if matcher.whole_path {
-                    matcher.globs.is_match(path)
+                    matcher.globs.is_match(&*full_path)
                 } else {
                     inside.iter().any(|path| matcher.globs.is_match(path))
                 }
@@ -783,6 +797,34 @@ mod tests {
             }
         }
         assert!(FileFilter::new("*.{ts", vec![]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_filter_matches_the_walk_and_its_canonical_destination() {
+        for (root, canonical) in [
+            (r"c:\项目", r"\\?\C:\项目"),
+            (r"\\server\share\项目", r"\\?\UNC\server\share\项目"),
+        ] {
+            let bases = vec![PathBuf::from(root), PathBuf::from(canonical)];
+            for glob in [
+                format!(r"{root}\src\*.ts"),
+                format!(r"{canonical}\src\*.ts"),
+                format!("{}/src/*.ts", root.replace('\\', "/")),
+            ] {
+                let filter = FileFilter::new(&glob, bases.clone()).unwrap();
+                for base in &bases {
+                    assert!(
+                        filter.lets_through(&base.join("src").join("a.ts")),
+                        "{glob}"
+                    );
+                    assert!(
+                        !filter.lets_through(&base.join("src2").join("a.ts")),
+                        "{glob}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
