@@ -91,9 +91,11 @@ pub enum LiveViewEvent {
         client_input_ids: Vec<Option<String>>,
     },
     CommandOutput(String),
-    /// A message this hub queued for a browser was handed back by the runtime
-    /// (the turn before it was stopped or failed, or the agent went away), so
-    /// the browser that queued it puts the words back in its composer.
+    /// A browser's message was handed back by the runtime, so the browser that
+    /// wrote it puts the words back in its composer: one that was queued (the
+    /// turn before it was stopped or failed, or the agent went away), or one that
+    /// was stopped while a hook was still judging it. The latter was already
+    /// echoed, and every view takes it off again.
     QueueWithdrawn {
         client_input_id: String,
         input: UserInput,
@@ -283,6 +285,9 @@ struct HubState {
     /// takes it or it is handed back. Echoed as the person's message when it is
     /// taken, because a queued message reaches the runtime without this hub.
     queued_echo: HashMap<String, (UserInput, QueueOrigin)>,
+    /// What a browser sent to open a turn, by its own id, until the turn takes it.
+    /// It is echoed at once, but a stop can still hand it back.
+    opening_sends: HashMap<String, UserInput>,
     /// Browsers' messages the runtime handed back, for the page that queued one
     /// and was elsewhere when it happened. It takes back only its own, once.
     withdrawn: VecDeque<(String, UserInput)>,
@@ -1036,6 +1041,7 @@ impl LiveViewHub {
         state.pending_requests.clear();
         state.pending_web_steers.clear();
         state.queued_echo.clear();
+        state.opening_sends.clear();
         state.withdrawn.clear();
         state.last_runtime_sequence = None;
         Ok(())
@@ -1079,6 +1085,7 @@ impl LiveViewHub {
         state.pending_requests.clear();
         state.pending_web_steers.clear();
         state.queued_echo.clear();
+        state.opening_sends.clear();
         state.withdrawn.clear();
         state.last_runtime_sequence = None;
         state.turn_active = false;
@@ -1327,7 +1334,10 @@ impl LiveViewHub {
         // Went out now (a turn of its own, or a steer when another send opened
         // a turn first). Echoed once: by this answer, or already by the
         // runtime's `Accepted` under the same receipt if that came first.
-        if state.queued_echo.remove(&client_input_id).is_some() {
+        if let Some((input, _)) = state.queued_echo.remove(&client_input_id) {
+            // Shown from here on, and not the model's yet: a hook may still be
+            // judging it when the person stops the turn.
+            state.opening_sends.insert(client_input_id.clone(), input);
             if matches!(receipt, SubmitReceipt::Started { .. }) {
                 retain_session_requests(state);
             }
@@ -1380,6 +1390,7 @@ impl LiveViewHub {
         client_input_id: Option<String>,
     ) -> Result<SubmitReceipt, HubError> {
         let handle = self.bound_handle_for(binding)?;
+        let mut opening = None;
         let correlation_registered = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(error) = &state.snapshot_error {
@@ -1398,18 +1409,41 @@ impl LiveViewHub {
                 });
                 true
             } else {
+                // Opens a turn. Sent under the browser's id, so that a stop which
+                // overtakes it is answered and the words can go back.
+                opening = client_input_id.clone();
+                if let Some(id) = opening.clone() {
+                    state.opening_sends.insert(id, echo_input.clone());
+                }
                 false
             }
         };
-        let receipt = handle
-            .submit_at_generation(binding.generation, runtime_input)
-            .await
-            .map_err(|error| {
-                if correlation_registered {
-                    self.remove_pending_web_steer(client_input_id.as_deref());
-                }
-                HubError::RuntimeRejected(error.to_string())
-            })?;
+        let submitted = match opening.clone() {
+            Some(id) => {
+                handle
+                    .submit_tagged_at_generation(binding.generation, id, runtime_input)
+                    .await
+            }
+            None => {
+                handle
+                    .submit_at_generation(binding.generation, runtime_input)
+                    .await
+            }
+        };
+        // Never reached the agent: the sender is told by this answer alone.
+        if let (Some(id), Err(_) | Ok(SubmitReceipt::NotSent { .. })) = (&opening, &submitted) {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .opening_sends
+                .remove(id);
+        }
+        let receipt = submitted.map_err(|error| {
+            if correlation_registered {
+                self.remove_pending_web_steer(client_input_id.as_deref());
+            }
+            HubError::RuntimeRejected(error.to_string())
+        })?;
         let receipt_generation = match receipt {
             SubmitReceipt::Started { generation, .. }
             | SubmitReceipt::Steered { generation, .. }
@@ -1451,7 +1485,11 @@ impl LiveViewHub {
         // 了",而回执的另一边(HTTP 的 `accepted:false`)已经说了实话 —— 别的驱动器
         // (CLI 适配器)也不回显。照发就是让每个视图都以为这句话送达了,而且它进
         // replay,连重连的标签页也会这样看。
-        if !matches!(receipt, SubmitReceipt::NotSent { .. }) {
+        // Handed back before this answer arrived: there is nothing to show.
+        let handed_back = opening
+            .as_ref()
+            .is_some_and(|id| state.withdrawn.iter().any(|(withdrawn, _)| withdrawn == id));
+        if !handed_back && !matches!(receipt, SubmitReceipt::NotSent { .. }) {
             self.publish_view_locked(
                 &mut state,
                 LiveViewEvent::InputAccepted {
@@ -2353,6 +2391,7 @@ impl LiveViewHub {
                 turn,
                 steered,
             }) => {
+                state.opening_sends.remove(command);
                 if let Some((input, origin)) = state.queued_echo.remove(command) {
                     // A turn this message opens starts here for the views, as
                     // an ordinary submit's does at its answer: this is the
@@ -2370,17 +2409,28 @@ impl LiveViewHub {
                 }
             }
             CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) => {
-                if let Some((input, origin)) = state.queued_echo.remove(command) {
-                    if origin == QueueOrigin::Browser {
-                        if state.withdrawn.len() == WITHDRAWN_KEPT {
-                            state.withdrawn.pop_front();
-                        }
-                        state.withdrawn.push_back((command.clone(), input.clone()));
-                        queue_views.push(LiveViewEvent::QueueWithdrawn {
-                            client_input_id: command.clone(),
-                            input,
-                        });
+                let shown = state.opening_sends.remove(command);
+                if shown.is_some() {
+                    // A page that joins now must not be shown it either.
+                    state.replay.retain(|observation| {
+                        !matches!(
+                            &observation.event,
+                            LiveViewEvent::InputAccepted { client_input_id: Some(id), .. }
+                                if id == command
+                        )
+                    });
+                }
+                let queued = state.queued_echo.remove(command);
+                let queued = queued.filter(|(_, origin)| *origin == QueueOrigin::Browser);
+                if let Some(input) = shown.or(queued.map(|(input, _)| input)) {
+                    if state.withdrawn.len() == WITHDRAWN_KEPT {
+                        state.withdrawn.pop_front();
                     }
+                    state.withdrawn.push_back((command.clone(), input.clone()));
+                    queue_views.push(LiveViewEvent::QueueWithdrawn {
+                        client_input_id: command.clone(),
+                        input,
+                    });
                 }
             }
             _ => {}
@@ -2635,6 +2685,7 @@ impl LiveViewHub {
                     state.pending_requests.clear();
                     state.pending_web_steers.clear();
                     state.queued_echo.clear();
+                    state.opening_sends.clear();
                     state.withdrawn.clear();
                     state.turn_active = false;
                 }
@@ -3268,6 +3319,95 @@ mod tests {
         }
         assert_eq!(echoed, 0, "not the model's yet");
         assert_eq!(withdrawn, ["web-1"]);
+    }
+
+    /// A page's message is shown when it is sent, while a hook may still be
+    /// judging it. Stopped then, the model never had it: it goes back to the page
+    /// and off every view. Taken by its turn, it stays.
+    #[tokio::test]
+    async fn a_message_stopped_before_the_model_had_it_goes_back_to_the_page() {
+        let project = tempfile::tempdir().unwrap();
+        let mut runtime =
+            atomcode_coding::runtime::testkit::runtime_with_a_fake_agent(project.path(), None)
+                .await;
+        let hub = LiveViewHub::new();
+        let control = Arc::new(RealControl {
+            handle: runtime.handle.clone(),
+        });
+        let binding = hub
+            .bind("s", project.path().into(), snapshot("s"), control)
+            .unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        let mut sequence = 0;
+        let mut pump = |event: CodingRuntimeEvent| {
+            sequence += 1;
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: binding.generation,
+                    sequence,
+                    event,
+                },
+            )
+            .unwrap();
+        };
+        let words = UserInput::from("judge me");
+        hub.submit_confirmed_with_echo(words.clone(), words, Some("page-1".into()))
+            .await
+            .unwrap();
+        let sent = runtime.commands.recv().await.unwrap();
+        assert!(
+            matches!(&sent, atomcode_kernel::event::AgentCommand::Tagged { id, .. } if id == "page-1"),
+            "a stop can only answer for a message it can name: {sent:?}"
+        );
+        let shown = |replay: &[super::LiveObservation]| {
+            let says = |o: &&super::LiveObservation| {
+                matches!(o.event, LiveViewEvent::InputAccepted { .. })
+            };
+            replay.iter().filter(says).count()
+        };
+        assert_eq!(shown(&hub.join().unwrap().replay), 1);
+
+        pump(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+            command: "page-1".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        let returning = hub.join().unwrap();
+        assert_eq!(
+            shown(&returning.replay),
+            0,
+            "a page joining now is not shown it"
+        );
+        assert!(
+            matches!(&returning.withdrawn[..], [(id, input)] if id == "page-1" && input.text == "judge me")
+        );
+        let mut views = Vec::new();
+        while let Ok(observation) = peer.try_recv() {
+            match observation.event {
+                LiveViewEvent::InputAccepted { .. } => views.push("shown".to_string()),
+                LiveViewEvent::QueueWithdrawn {
+                    client_input_id,
+                    input,
+                } => views.push(format!("{client_input_id} back: {}", input.text)),
+                _ => {}
+            }
+        }
+        assert_eq!(views, ["shown", "page-1 back: judge me"]);
+
+        // The next one is let in. Nothing said about it later takes it back.
+        hub.state.lock().unwrap().turn_active = false;
+        let words = UserInput::from("let me in");
+        hub.submit_confirmed_with_echo(words.clone(), words, Some("page-2".into()))
+            .await
+            .unwrap();
+        pump(CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+            command: "page-2".into(),
+            turn: Some(2),
+            steered: false,
+        }));
+        assert!(hub.state.lock().unwrap().opening_sends.is_empty());
+        assert_eq!(shown(&hub.join().unwrap().replay), 1);
+        assert_eq!(hub.join().unwrap().withdrawn.len(), 1);
     }
 
     /// A queued message opening the next turn leaves the rest waiting: a tab
@@ -4209,8 +4349,13 @@ mod tests {
             } if id == "B-send" && echoed == turn_id)
             })
         );
-        assert!(matches!(runtime.commands.recv().await,
-            Some(atomcode_kernel::event::AgentCommand::SendMessage { text, .. }) if text == "only for B"));
+        let sent = runtime.commands.recv().await.unwrap();
+        assert!(
+            matches!(&sent, atomcode_kernel::event::AgentCommand::Tagged { id, .. } if id == "B-send"),
+            "{sent:?}"
+        );
+        assert!(matches!(sent.untagged(),
+            atomcode_kernel::event::AgentCommand::SendMessage { text, .. } if text == "only for B"));
         runtime.handle.shutdown().await.unwrap();
     }
 

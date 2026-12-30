@@ -98,6 +98,8 @@ export type SSEEvent =
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
+  /** The message was stopped before the model could have it; `done` follows. */
+  | { type: 'input_withdrawn' }
   | { type: 'session_assigned'; session_id: string }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
@@ -1468,6 +1470,8 @@ export type LiveWireEvent =
   | { type: 'policy_intervention_cleared'; intervention_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
   | { type: 'queue_changed'; items: LiveQueuedItem[]; removed?: string[] }
+  /** Handed back to its sender: one that was queued, or one already shown that
+   *  was stopped while a hook was still judging it. */
   | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
   /** `handed_over`: the session left behind keeps its runtime, and its queue. */
   | { type: 'session_switched'; session_id: string; handed_over?: boolean }

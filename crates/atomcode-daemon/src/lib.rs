@@ -5375,6 +5375,11 @@ pub enum ChatEvent {
     /// The kernel has started this turn and its session services are mounted.
     #[serde(rename = "turn_started")]
     TurnStarted,
+    /// The message of this request was stopped before the model could have it (a
+    /// hook was still judging it). It is not in the conversation; the `done` of
+    /// its turn follows.
+    #[serde(rename = "input_withdrawn")]
+    InputWithdrawn,
     /// Exact provider/model resolved for this request.
     #[serde(rename = "runtime_info")]
     RuntimeInfo { provider: String, model: String },
@@ -5958,6 +5963,21 @@ mod chat_event_type_tests {
             ),
         ] {
             let mut projector = ChatRuntimeProjector::default();
+            // The page is told of a message the model never had before the turn
+            // it had opened ends.
+            let withdrawn = projector.project_runtime(
+                atomcode_coding::CodingRuntimeEvent::Agent(
+                    atomcode_kernel::event::AgentEvent::Rejected {
+                        command: "request-1".into(),
+                        error: atomcode_kernel::event::CommandError::NotRunning,
+                    },
+                ),
+                "session-1",
+            );
+            assert_eq!(
+                serde_json::to_value(&withdrawn).unwrap(),
+                serde_json::json!([{ "type": "input_withdrawn" }])
+            );
             let events = projector.project_runtime(
                 atomcode_coding::CodingRuntimeEvent::TurnFinished(
                     atomcode_coding::TurnCompletion::Completed {
@@ -6807,6 +6827,8 @@ impl ChatRuntimeProjector {
                 server_message,
             }],
             Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
+            // One message per request, so there is no other it could be about.
+            Agent::Rejected { .. } => vec![ChatEvent::InputWithdrawn],
             Agent::ToolCallStreaming { .. }
             | Agent::ToolBatchCompleted { .. }
             | Agent::Request { .. }

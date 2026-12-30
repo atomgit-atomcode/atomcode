@@ -281,6 +281,8 @@ struct Views {
 
 // A session switch discards Views. A late receipt must still be identifiable
 // so it cannot fall through to ordinary command output on the new screen.
+/// What every id this screen sends under begins with.
+const RECEIPT: &str = "tui-";
 const POLICY_RECEIPT: &str = "tui-policy-";
 
 struct PolicyInvocation {
@@ -682,7 +684,7 @@ impl AgentClient {
     /// A fresh receipt, for a message this screen sends some other way than
     /// [`Self::send`] (`/queue`).
     pub fn receipt(&self) -> CommandId {
-        format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst))
+        format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst))
     }
 
     /// Say something to the agent on screen.
@@ -705,7 +707,7 @@ impl AgentClient {
         images: Vec<atomcode_kernel::message::ImageContent>,
         context: Vec<String>,
     ) -> CommandId {
-        let id = format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst));
+        let id = format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst));
         let inner = match context.is_empty() {
             true => AgentCommand::SendMessage { text, images },
             false => AgentCommand::SendMessageWithContext {
@@ -805,7 +807,7 @@ impl AgentClient {
         {
             return;
         }
-        let id = format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst));
+        let id = format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst));
         let session = self.session();
         if crate::commands::catalog_command_starts_turn(
             &self.described().map(|d| d.commands).unwrap_or_default(),
@@ -9879,6 +9881,13 @@ impl Tui {
                         self.settle_withdrawn();
                     }
                     return true;
+                }
+                // Sent from somewhere else — a synced web page — and stopped
+                // before the model had it. It goes back to whoever wrote it.
+                if matches!(error, atomcode_kernel::event::CommandError::NotRunning)
+                    && !command.starts_with(RECEIPT)
+                {
+                    return false;
                 }
                 // The one the stopped turn was still taking in: it is in no list
                 // of waiting lines, and never got into the conversation.
@@ -20788,6 +20797,29 @@ mod midturn_command_tests {
         assert_eq!(moment.input, "new draft");
         assert!(moment.queued.is_empty());
         assert!(moment.steering.is_empty());
+    }
+
+    /// A synced page's message, stopped while a hook was judging it, is that
+    /// page's to have back. The composer here keeps what it has, and nothing is
+    /// called undelivered.
+    #[test]
+    fn a_message_a_page_sent_is_not_handed_back_here() {
+        let (host, tui, _) = screen();
+        host.moment.write().unwrap().last_sent = Some(std::sync::Arc::new("mine, before".into()));
+        assert!(!tui.on_event(AgentEvent::Rejected {
+            command: "k3x9-from-a-page".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        let moment = host.moment.read().unwrap();
+        assert_eq!(moment.input, "");
+        assert!(moment.notice.is_none());
+        drop(moment);
+        // A send of this screen's own still comes back.
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-3".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        });
+        assert_eq!(host.moment.read().unwrap().input, "mine, before");
     }
 
     /// Facts of the lead, as the feed sends them.

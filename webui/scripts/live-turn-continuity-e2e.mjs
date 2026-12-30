@@ -1,5 +1,6 @@
 // What a synchronized page shows of a turn when the person moves around while it
-// runs, when a turn starts by itself, and when a message beats the history.
+// runs, when a turn starts by itself, when a message beats the history, and when
+// a message is stopped before the model had it.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -16,7 +17,7 @@ const pause = ms => new Promise(done => setTimeout(done, ms));
 async function daemon({ terminal, refuse, history }) {
   const clients = new Map();
   const replay = [];
-  const state = { live: 0, resolving: null, reading: null, historyFails: false, chat: null, submitted: [], switchDelay: 0 };
+  const state = { live: 0, resolving: null, reading: null, historyFails: false, chat: null, submitted: [], messages: [], switchDelay: 0 };
   const stored = id => history ?? [{ role: 'user', content: 'Question ' + id }, { role: 'assistant', content: 'Answer ' + id }];
   const send = (res, event) => res.write('data: ' + JSON.stringify(event) + '\n\n');
   const server = createServer(async (req, res) => {
@@ -39,6 +40,12 @@ async function daemon({ terminal, refuse, history }) {
       const { session_id: id } = await body();
       if (id === B.id) await pause(state.switchDelay);
       return json(id === B.id && refuse ? refuse : { ok: true, session_id: id, forked_from: null, moved_from: null });
+    }
+    if (path === '/live/message') {
+      const sent = await body();
+      state.messages.push(sent);
+      emit({ type: 'user', text: sent.message, client_input_id: sent.client_input_id, turn_id: 9 }, { type: 'state', running: true });
+      return json({ accepted: true, disposition: 'started', generation: 1, turn_id: 9 });
     }
     if (path === '/chat') {
       state.submitted.push(await body());
@@ -78,7 +85,8 @@ async function daemon({ terminal, refuse, history }) {
       for (const res of clients.get(A.id) ?? []) send(res, event);
     }
   };
-  return { state, emit, base: `http://127.0.0.1:${server.address().port}`,
+  const sendTo = (id, event) => { for (const res of clients.get(id) ?? []) send(res, event); };
+  return { state, emit, sendTo, base: `http://127.0.0.1:${server.address().port}`,
     close: () => { server.closeAllConnections(); server.close(); } };
 }
 
@@ -117,6 +125,20 @@ const whole = async ({ emit, timeline, shown }) => {
   assert.equal(text.split('Live question').length, 2, text);
   assert.match(text, /Answer session-a[\s\S]*Live question[\s\S]*one two three FINAL ANSWER/);
 };
+// A message stopped while a hook was judging it is in nobody's conversation: its
+// words are back with whoever wrote them, and there is no turn to continue.
+const takenBack = async ({ page, timeline }, text, mine) => {
+  const box = page.locator('.message-input');
+  await page.waitForFunction(gone => !document.querySelector('.timeline-inner').innerText.includes(gone), text);
+  await pause(300);
+  assert.equal(await box.inputValue(), mine);
+  await box.fill('');
+  await pause(200);
+  assert.equal(await page.getByRole('button', { name: 'Continue previous task' }).count(), 0, 'nothing to continue');
+  const left = await timeline();
+  assert.match(left, /Answer session-a/);
+  assert.doesNotMatch(left, /stopped/i);
+};
 const running = [{ type: 'user', text: 'Live question', turn_id: 5 }, { type: 'state', running: true }, { type: 'text', content: 'one ' }];
 
 try {
@@ -136,6 +158,61 @@ try {
       await shown('one two');
       emit({ type: 'text', content: 'three ' });
       await whole(ctx);
+    }, width),
+    scenario('terminal leaves and comes back', { terminal: 'here' }, async ctx => {
+      const { page, base, shown, state, sendTo } = ctx;
+      await page.goto(`${base}/?sync=1&session=${A.id}`);
+      await shown('Answer session-a');
+      for (const [from, to] of [[A, B], [B, A]]) {
+        sendTo(from.id, { type: 'session_switched', session_id: to.id });
+        await shown('Answer ' + to.id);
+      }
+      await page.locator('.message-input').fill('Still here');
+      await page.waitForFunction(() => !document.querySelector('.btn-send').disabled);
+      await page.locator('.message-input').press('Enter');
+      await shown('Still here');
+      assert.deepEqual(state.messages.map(sent => [sent.message, sent.session_id]), [['Still here', A.id]]);
+    }, width),
+    scenario('stopped before the model had it', { terminal: 'here' }, async ctx => {
+      const { page, base, shown, state, emit } = ctx;
+      const box = page.locator('.message-input');
+      const stopped = { type: 'state', running: false, stop_reason: 'cancelled', stats: { duration_ms: 100, turn_id: 9 } };
+      await page.goto(`${base}/?sync=1&session=${A.id}`);
+      await shown('Answer session-a');
+      await box.fill('Judge me');
+      await box.press('Enter');
+      await shown('Judge me');
+      await box.fill('begun meanwhile');
+      const id = state.messages[0].client_input_id;
+      emit({ type: 'queue_withdrawn', client_input_id: id, text: 'Judge me', images: [] }, stopped);
+      await takenBack(ctx, 'Judge me', 'Judge me\nbegun meanwhile');
+      // The same, sent from another page: not ours to have back.
+      emit({ type: 'user', text: 'From a peer', client_input_id: 'peer-1', turn_id: 10 }, { type: 'state', running: true });
+      await shown('From a peer');
+      emit({ type: 'queue_withdrawn', client_input_id: 'peer-1', text: 'From a peer', images: [] }, stopped);
+      await takenBack(ctx, 'From a peer', '');
+      // One the model did have still says it was stopped, and can go on.
+      await box.fill('Let in');
+      await box.press('Enter');
+      await shown('Let in');
+      emit(stopped);
+      await page.getByRole('button', { name: 'Continue previous task' }).waitFor();
+      await shown('Let in');
+    }, width),
+    scenario('stopped before the model had it, not shared', {}, async ctx => {
+      const { page, base, shown, state } = ctx;
+      const box = page.locator('.message-input');
+      await page.goto(`${base}/?session=${A.id}`);
+      await shown('Answer session-a');
+      await box.fill('Judge me');
+      await box.press('Enter');
+      await shown('Judge me');
+      while (!state.chat) await pause(20);
+      state.chat({ type: 'input_withdrawn' });
+      state.chat({ type: 'done', tokens: 0, tool_calls: 0, session_id: A.id, stop_reason: 'cancelled', stats: { duration_ms: 100, turn_id: 9 } });
+      state.chat({ type: 'stopped' });
+      state.chat();
+      await takenBack(ctx, 'Judge me', 'Judge me');
     }, width),
     scenario('click straight back', { terminal: 'beside' }, async ctx => {
       const { page, base, emit, shown, open, state } = ctx;

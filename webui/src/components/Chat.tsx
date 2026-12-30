@@ -26,7 +26,7 @@ import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
-import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs } from '../lib/replyStream';
+import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs, withoutSend } from '../lib/replyStream';
 import { BrandMark } from './BrandMark';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
 import type { ConversationInfo } from './SessionInfo';
@@ -794,11 +794,49 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     pendingSteersRef.current = next;
     setPendingSteersState(next);
   }
-  function restorePendingSteers(includeSubmitting = true) {
+  // What this tab sent last, by id: while a hook judges a message the model
+  // does not have it yet, and a stop still hands it back.
+  const sentRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
+  function rememberSent(id: string, sent: { text: string; images: ImageData[] }) {
+    sentRef.current.set(id, sent);
+    for (const old of [...sentRef.current.keys()].slice(0, -8)) sentRef.current.delete(old);
+  }
+  // The message a stop handed back, until the end of the turn it had opened.
+  const withdrawnSendRef = useRef<{ text: string; images: ImageData[] } | null>(null);
+
+  /** The model never got message `id`: it leaves the conversation, also on a
+   *  page that did not send it. */
+  function withdrawSend(id: string) {
+    const own = sentRef.current.get(id);
+    if (!own && replies.current?.id !== id) return;
+    sentRef.current.delete(id);
+    pendingSelfEchoRef.current = pendingSelfEchoRef.current.filter((pending) => pending.id !== id);
+    setPendingSteers((pending) => pending.filter((item) => item.id !== id));
+    if (replies.current?.id === id) replies.finish();
+    setMessages((prev) => withoutSend(prev, id));
+    withdrawnSendRef.current = own ?? { text: '', images: [] };
+    if (!busyRef.current) returnWithdrawnSend();
+  }
+
+  /** Its words go back to the composer, ahead of what was written after them,
+   *  and there is nothing to continue. */
+  function returnWithdrawnSend(after = '') {
+    const back = withdrawnSendRef.current;
+    if (!back) return;
+    withdrawnSendRef.current = null;
+    setCancelledTurn(null);
+    setTurnStats(null);
+    if (!back.text && !back.images.length) return;
+    restoreDraft(back.text, back.images);
+    // Queued messages are handed back later and are newer.
+    handedBackHeadRef.current = [back.text, after].filter(Boolean).join('\n');
+  }
+
+  function restorePendingSteers(includeSubmitting = true): string {
     const pending = pendingSteersRef.current.filter(
       (item) => includeSubmitting || item.confirmed,
     );
-    if (pending.length === 0) return;
+    if (pending.length === 0) return '';
     const draft = pendingSteersToDraft(pending);
     const pendingIds = new Set(pending.map((item) => item.id));
     replies.flush();
@@ -808,6 +846,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     restoreImages(draft.images);
     setPendingSteers((current) => current.filter((item) => !pendingIds.has(item.id)));
     pushCommandNotice(t('chat.steerRecovered'));
+    return draft.text;
   }
   const [tokens, setTokens] = useState<TokenUsage | null>(null);
   const [runtimeCompression, setCompression] = useState<{ since: number; utilization?: number } | null>(null);
@@ -1400,6 +1439,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       loadedForRef.current = null;
       optimisticFiredRef.current = false;
       pendingSelfEchoRef.current = [];
+      sentRef.current.clear();
+      withdrawnSendRef.current = null;
       // An existing session stays send-locked until `/chat/active` proves it
       // has no detached operation. Its canonical id is already a safe stop
       // alias, including while the discovery request is pending or unavailable.
@@ -2637,8 +2678,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         });
         liveLifecycleRef.current = lifecycle.state;
         setBusy(lifecycle.state.running);
-        // A message this tab queued was taken by a turn: no longer ours to hand back.
-        if (e.client_input_id) ownQueued.delete(e.client_input_id);
+        // A message this tab queued is not waiting any more. A stop may still
+        // overtake it, like any message just sent.
+        const taken = e.client_input_id ? ownQueued.take(e.client_input_id) : undefined;
+        if (taken) rememberSent(e.client_input_id!, taken);
         // Dedup THIS tab's own echo: we already optimistically appended it on send
         // (leaving the landing page instantly). Consume the marker and skip the
         // re-append; a peer's message still falls through and renders.
@@ -2654,12 +2697,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
         // Append the peer's user message + empty assistant placeholder
         cancelInitialHistory();
-        const reply = replies.start(randomId());
+        const reply = replies.start(e.client_input_id ?? randomId());
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
-          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id },
-          { role: 'assistant', parts: [], replyId: reply.id },
+          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, pendingSteerId: e.client_input_id },
+          { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: e.client_input_id },
         ]);
         break;
       }
@@ -2716,9 +2759,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // buffer (agent.rs Cancel/Shutdown), so a leftover steer is NOT
             // re-run. Recover its text to the composer instead of stranding the
             // optimistic bubble with no re-run to fill it.
-            restorePendingSteers(false);
+            const steers = restorePendingSteers(false);
             returnQueued();
             pushIncompleteNotice(e.stop_reason, terminal.detail);
+            returnWithdrawnSend(steers);
           } else {
             // Normal completion: the kernel re-runs any steer that did not fold
             // as the next turn (agent.rs leftover-steer drain), so drop the
@@ -2727,6 +2771,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // the input. Unconfirmed steers keep their marker; their in-flight
             // receipt lands as `release` (terminal now consumed) and drops it.
             setPendingSteers((pending) => pending.filter((item) => !item.confirmed));
+            returnWithdrawnSend();
           }
           replies.finish();
           setLiveApprovals((pending) => pending.filter((request) => request.session_scoped));
@@ -2762,7 +2807,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // The turn before it did not finish by itself: back to the composer,
         // never run. Only this tab's own; the tab that queued it restores it,
         // with the words and pictures the runtime held.
-        if (!ownQueued.has(e.client_input_id)) break;
+        if (!ownQueued.has(e.client_input_id)) {
+          withdrawSend(e.client_input_id);
+          break;
+        }
         // A runtime left and come back to remembers the words, not the pictures.
         const own = ownQueued.take(e.client_input_id);
         withdrawnRef.current.push({ text: e.text, images: e.images.length ? e.images : own?.images ?? [] });
@@ -3023,10 +3071,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       );
       if (receipt.disposition !== 'queued') {
         // Nothing to wait for any more: it went out now, echoed by the server
-        // like any message. A turn of its own is past handing back; a steer
-        // into a turn another send opened first is not until the model takes
-        // it (its echo), so its words stay ours until then.
-        if (receipt.disposition === 'started') ownQueued.delete(id);
+        // like any message, and like any message a stop may still overtake it. A
+        // steer into a turn another send opened first is not echoed until the
+        // model takes it, so it stays with the queued ones until then.
+        if (receipt.disposition === 'started') {
+          const own = ownQueued.take(id);
+          if (own) rememberSent(id, own);
+        }
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }
     } catch (error) {
@@ -3698,6 +3749,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function pushIncompleteNotice(stopReason: string | undefined, detail: string) {
+    // Nothing was generated, and the words are back in the composer.
+    if (withdrawnSendRef.current) return;
     // The row of a turn that did something already says it was stopped.
     if (stopReason === 'cancelled') pushReplyNotice(t('chat.stoppedByUser'), 'info', undefined, messages => {
       const turn = turnProcesses(messages).get(messages.length - 1);
@@ -3764,6 +3817,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setCompacting(false);
         updateSummaryCount(event.count, event.record);
         break;
+      case 'input_withdrawn':
+        if (requestIdRef.current) withdrawSend(requestIdRef.current);
+        break;
+
       case 'turn_started':
         notifyChatRuntimeChanged(activeIdRef.current);
         break;
@@ -3902,6 +3959,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
         setTurnStats(completedTurnStats(event.stats, event.stop_reason));
+        returnWithdrawnSend();
         onPermissionResolved?.(null); // 回合结束：兜底清掉任何残留审批卡片
         setUserInputReq(null);
         if (event.stop_reason !== 'policy_denied') setPolicyIntervention(null);
@@ -4089,6 +4147,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         confirmed: false,
       };
       pendingSelfEchoRef.current.push({ id: pendingSteer.id, text });
+      rememberSent(pendingSteer.id, { text, images });
       const reply = replies.start(pendingSteer.id);
       setMessages((prev) => [
         ...prev,
@@ -4160,6 +4219,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return true;
         }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
+        sentRef.current.delete(pendingSteer.id);
         const continuingId = steering && busyRef.current ? replies.current?.id : undefined;
         if (reply.id !== continuingId) replies.finish(reply);
         setMessages(prev => withoutPendingInputs(prev, new Set([pendingSteer.id]), continuingId));
@@ -4209,6 +4269,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     modeRequests.invalidate();
     setChatTurnMode(approvalMode);
     const requestId = randomId();
+    rememberSent(requestId, { text, images });
     const reply = replies.start(requestId);
     setMessages((prev) => [
       ...prev,

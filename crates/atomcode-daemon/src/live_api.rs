@@ -857,7 +857,9 @@ pub(crate) async fn run_chat_turn_v2(
     let mut mode_changes = active_chats.mode_changes(&operation_id).await;
     let mut applied_mode = approval_mode;
     adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
-    if let Err(error) = handle.submit(input).await {
+    // Under this request's id: a stop that overtakes the message while a hook is
+    // still judging it is answered, and the page takes its words back.
+    if let Err(error) = handle.submit_tagged(operation_id.clone(), input).await {
         send_chat_runtime_error(
             &runtime_event_tx,
             t(Msg::ChatSubmitFailed {

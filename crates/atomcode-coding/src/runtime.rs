@@ -2976,6 +2976,23 @@ impl CodingRuntimeHandle {
         self.deliver(Some(receipt), input, None).await
     }
 
+    /// Both [`Self::submit_at_generation`] and [`Self::submit_tagged`]: prepared
+    /// for one session, and answered under the sender's own id.
+    pub async fn submit_tagged_at_generation(
+        &self,
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        self.deliver_at_generation(
+            SubmitGeneration::Pinned(generation),
+            Some(receipt),
+            input,
+            None,
+        )
+        .await
+    }
+
     /// Submit a real user request with separately framed reference context.
     pub async fn submit_with_context(
         &self,

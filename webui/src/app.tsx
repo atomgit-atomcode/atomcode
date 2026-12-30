@@ -352,7 +352,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     // 把乐观条目的 id 对齐到后端真实 id（落地页发送时乐观条目用的是临时 id），
     // 这样接下来的列表刷新能按 id 去重，用真实条目（含自动命名）覆盖乐观条目。
     setOptimisticSession((prev) => (prev && prev.id !== id ? { ...prev, id } : prev));
-    if (id !== sessionId) {
+    // The live subscription outlives the render that opened it, so `sessionId`
+    // here can be one the terminal left since. Compared with that one, coming
+    // back to it changed nothing and the composer stayed locked.
+    if (id !== sessionIdentityRef.current) {
       setSessionId(id);
       setSessionListVersion((v) => v + 1);
     }

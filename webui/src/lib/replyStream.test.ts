@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs } from './replyStream.ts';
+import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs, withoutSend } from './replyStream.ts';
 import { createLiveLifecycleState, reduceLiveLifecycle } from './chatTerminal.ts';
 import { segmentMessages, type TimelineMessage } from './timelineMemory.ts';
 import { turnProcesses } from './turnProcess.ts';
@@ -220,4 +220,17 @@ test('a deduplicated system notice does not consume the reply error cause', () =
   const next = second([{ role: 'assistant', replyId: reply.id, parts: [] }]);
   assert.deepEqual(next, [{ role: 'assistant', replyId: reply.id, parts: [notice] }]);
   assert.equal(replyNotice(reply, notice), undefined);
+});
+
+test('a message the model never had leaves with its empty reply, and nothing else does', () => {
+  const user = (text: string, key: object) => ({ role: 'user' as const, parts: [{ kind: 'text' as const, text }], ...key });
+  const said = [{ kind: 'text' as const, text: 'a warning' }];
+  for (const key of ['pendingSteerId', 'chatRequestId']) {
+    const before = [user('kept', { [key]: 'old' }), { role: 'assistant' as const, parts: said, [key]: 'old' }];
+    const sent = [user('gone', { [key]: 'new' }), { role: 'assistant' as const, parts: [], replyId: 'new', [key]: 'new' }];
+    assert.deepEqual(withoutSend([...before, ...sent], 'new'), before);
+    const warned = { ...sent[1], parts: said };
+    assert.deepEqual(withoutSend([...before, sent[0], warned], 'new'), [...before, warned]);
+    assert.equal(withoutSend([...before, ...sent], 'another').length, 4);
+  }
 });

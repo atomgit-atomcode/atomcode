@@ -66,6 +66,7 @@ interface ReplyMessage {
   role: 'user' | 'assistant' | 'system';
   replyId?: string;
   pendingSteerId?: string;
+  chatRequestId?: string;
   parts: MsgPart[];
   ts?: number;
 }
@@ -83,6 +84,13 @@ export function withoutPendingInputs<T extends ReplyMessage>(
     }
     return [];
   });
+}
+
+/** A message the model never had, and the empty reply waiting under it. What a
+ * reply already says (a warning) stays. */
+export function withoutSend<T extends ReplyMessage>(messages: T[], id: string): T[] {
+  return messages.filter(message => (message.pendingSteerId !== id && message.chatRequestId !== id)
+    || (message.role === 'assistant' && message.parts.length > 0));
 }
 
 export function appendReplyText<T extends ReplyMessage>(messages: T[], id: string, text: string): T[] {
