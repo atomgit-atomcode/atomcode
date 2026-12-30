@@ -2,6 +2,7 @@
 //   node scripts/visual-fixture.mjs [--dist=DIR] [--out=DIR]   screenshots of the main surfaces
 //   node scripts/visual-fixture.mjs --serve[=PORT]             leave the page up to click through
 import { createServer } from 'node:http';
+import { json as readJson } from 'node:stream/consumers';
 import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { e2eLaunch } from './e2e-launch.mjs';
@@ -80,7 +81,7 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     const json = data => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
     if (path === '/live') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
-      const id = new URL(req.url, 'http://localhost').searchParams.get('session') ?? 's1';
+      const id = new URL(req.url, 'http://localhost').searchParams.get('session_id') ?? 's1';
       const s = sessions.find(x => x.id === id) ?? sessions[0];
       res.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: s.id, session_name: s.name, project_hash: s.project_hash, working_dir: s.working_dir, provider: 'deepseek', model: model.model, mode: 'build', messages: history })}\n\ndata: {"type":"state","running":false}\n\n`);
       clients.add(res); req.on('close', () => clients.delete(res)); return;
@@ -101,7 +102,10 @@ export async function startFixture({ port = 0, history = messages, team = [] } =
     if (path === '/config') return json(config);
     if (path === '/models') return json([model]);
     if (path === '/live/mode') return json({ mode: 'build' });
-    if (path === '/live/switch_session') return json({ ok: true, session_id: 's1' });
+    if (path === '/live/switch_session') {
+      const { session_id } = await readJson(req);
+      return json({ ok: true, session_id });
+    }
     if (path === '/skills') return json([{ name: 'review', description: 'Review the current diff' }, { name: 'release-notes', description: 'Draft release notes' },
       ...['npu-model-kit', 'docs-writer', 'data-tools'].flatMap((plugin, p) => Array.from({ length: 12 }, (_, i) => ({
         name: `${plugin}:${['adapt-agent', 'profiling', 'performance-tuning-guide', 'migration'][i % 4]}-${i + 1}`,

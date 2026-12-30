@@ -1055,6 +1055,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 当前 Chat 正在显示的会话 id。用于区分「外部切换会话(需重置+加载历史)」
   // 与「本次新建会话首条消息完成后自己拿到的 id(不应重置)」。
   const activeIdRef = useRef<string | null>(null);
+  // A URL session starts out indistinguishable from a blank chat until its id
+  // resolves. Keep the draft through that lookup and the render before the
+  // switch effect starts /chat/active. The transcript itself need not be ready.
+  const awaitingSession = restoring || activeIdRef.current !== sessionId;
   // Distinguish async work from A -> B -> A session switches. Comparing only
   // the session id would let the first A's late active-check/cancel result
   // mutate the replacement A view.
@@ -4023,7 +4027,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     approvalMode: ApprovalMode = modeState.confirmedMode,
     onAccepted?: () => void,
   ): Promise<boolean> {
-    if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
+    if (awaitingSession || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
       pushCommandNotice(t('chat.recoveryBlocked'));
       return false;
     }
@@ -4366,7 +4370,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
-    if ((sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
+    if (awaitingSession || (sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -4523,7 +4527,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (
       busy ||
-      relayWaiting || compacting || queued.length === 0 ||
+      awaitingSession || relayWaiting || compacting || queued.length === 0 ||
       modeState.pendingMode ||
       !chatRecoveryPolicy(chatRecoveryRef.current).allowQueueDrain
     ) return;
@@ -4532,7 +4536,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     void deliver(next.text, next.images ?? [], next.approvalMode);
     // deliver 为组件内函数声明，闭包始终取最新渲染值；仅以 busy/queued 触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
+  }, [busy, awaitingSession, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
 
   function handleKeyDown(e: KeyboardEvent) {
     // Safari/WebKit and a few desktop IMEs can report keyCode=229 while
@@ -5552,7 +5556,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // that cannot say what it would stop is worse than offering none.
   const stopSessionId = liveSessionIdRef.current;
   const discovering = chatRecovery === 'checking' || chatRecovery === 'discovery_failed';
-  const waitingForConnection = (sync && relayWaiting) || discovering;
+  const waitingForConnection = awaitingSession || (sync && relayWaiting) || discovering;
   const sendReady = recoveryPolicy.allowSend && !waitingForConnection;
   const canStop = (sync
     ? Boolean(stopSessionId)

@@ -16,7 +16,7 @@ const pause = ms => new Promise(done => setTimeout(done, ms));
 async function daemon({ terminal, refuse, history }) {
   const clients = new Map();
   const replay = [];
-  const state = { live: 0, historyDelay: 0, historyFails: false, chat: null, switchDelay: 0 };
+  const state = { live: 0, resolving: null, reading: null, historyFails: false, chat: null, submitted: [], switchDelay: 0 };
   const stored = id => history ?? [{ role: 'user', content: 'Question ' + id }, { role: 'assistant', content: 'Answer ' + id }];
   const send = (res, event) => res.write('data: ' + JSON.stringify(event) + '\n\n');
   const server = createServer(async (req, res) => {
@@ -41,7 +41,7 @@ async function daemon({ terminal, refuse, history }) {
       return json(id === B.id && refuse ? refuse : { ok: true, session_id: id, forked_from: null, moved_from: null });
     }
     if (path === '/chat') {
-      await body();
+      state.submitted.push(await body());
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       state.chat = event => event ? send(res, event) : res.end();
       return send(res, { type: 'turn_started' });
@@ -49,11 +49,14 @@ async function daemon({ terminal, refuse, history }) {
     if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
     if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
     if (path === '/models') return json([{ name: 'fixture', model: 'fixture', provider: 'fixture', effort_levels: [] }]);
-    if (path.startsWith('/sessions/resolve/')) return json(path.endsWith(B.id) ? B : A);
+    if (path.startsWith('/sessions/resolve/')) {
+      await state.resolving;
+      return json(path.endsWith(B.id) ? B : A);
+    }
     if (path.endsWith('/transcript')) return json({ session_id: A.id, turns: [] });
     if (path.startsWith('/projects/fixture/sessions/')) {
       if (state.historyFails) return json({ error: 'fixture' }, 500);
-      await pause(state.historyDelay);
+      await state.reading;
       const id = path.split('/').pop();
       return json({ ...(id === B.id ? B : A), messages: stored(id) });
     }
@@ -184,23 +187,38 @@ try {
     }, width)),
     scenario('sent before the history was read', { terminal: undefined }, async ctx => {
       const { page, base, state, shown, timeline } = ctx;
-      state.historyDelay = 2500;
+      const identity = Promise.withResolvers();
+      const history = Promise.withResolvers();
+      state.resolving = identity.promise;
+      state.reading = history.promise;
       await page.goto(`${base}/?session=${A.id}`);
       const box = page.locator('.message-input');
       await box.fill('New question');
-      await page.waitForFunction(() => { const send = document.querySelector('.btn-send'); return send && !send.disabled; });
       await box.press('Enter');
+      assert.equal(await box.inputValue(), 'New question', 'keep the draft until its session is known');
+      assert.equal(await page.locator('.btn-send').isDisabled(), true);
+      assert.equal(state.submitted.length, 0);
+      identity.resolve();
+      await page.waitForFunction(() => document.querySelector('.btn-send:enabled'));
+      assert.equal(await box.inputValue(), 'New question');
+      const accepted = page.waitForResponse(response => response.url() === base + '/chat');
+      await box.press('Enter');
+      await accepted;
+      assert.deepEqual(state.submitted.map(request => request.session_id), [A.id]);
       await shown('New question');
-      while (!state.chat) await pause(20);
       state.chat({ type: 'text', content: 'new ' });
       await shown('new');
       assert.doesNotMatch(await timeline(), /Question session-a/, 'the history is not here yet');
+      history.resolve();
       await shown('Answer session-a');
       state.chat({ type: 'text', content: 'answer' });
       state.chat({ type: 'done', tokens: 1, tool_calls: 0, session_id: A.id, stop_reason: 'stopped' });
       state.chat();
       await shown('new answer');
-      assert.match(await timeline(), /Question session-a[\s\S]*Answer session-a[\s\S]*New question[\s\S]*new answer/);
+      const text = await timeline();
+      assert.match(text, /Question session-a[\s\S]*Answer session-a[\s\S]*New question[\s\S]*new answer/);
+      assert.equal(text.split('New question').length, 2, 'one question');
+      assert.equal(text.split('new answer').length, 2, 'one reply');
       if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/early-send-${width}.png` });
     }, width),
     scenario('sent after the history could not be read', { terminal: undefined }, async ctx => {
