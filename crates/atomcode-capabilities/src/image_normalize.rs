@@ -10,7 +10,7 @@
 //!
 //! Cap the longest edge at 1568px — Anthropic downscales images to 1568px internally
 //! before vision processing, so this loses no detail the model would have used — and
-//! target a ~1.5 MB raw budget (≈2 MB on the wire after base64). Prefer the original
+//! target 512 KiB before base64 encoding. Prefer the original
 //! quality (PNG, lossless — best for text/screenshots) and only step down to JPEG when
 //! the budget demands it. NEVER panics or drops the image: any decode/encode failure
 //! returns the input untouched (fail-open — a slightly-large image beats losing it).
@@ -19,6 +19,7 @@
 //! That's acceptable — a vision model only sees one frame anyway.
 
 use base64::Engine;
+use image::codecs::png::CompressionType;
 use image::{ImageDecoder, ImageEncoder};
 
 /// Longest-edge cap in pixels. Matches Anthropic's internal vision downscale target;
@@ -215,18 +216,74 @@ pub fn normalize_image_raw(raw: &[u8]) -> Option<(String, Vec<u8>)> {
         img.apply_orientation(orientation);
     }
 
+    encode_normalized(&img, CompressionType::Fast)
+        .filter(|(_, bytes)| bytes.len() <= TARGET_BYTES || bytes.len() < raw.len())
+}
+
+/// Encode clipboard pixels directly. The TUI waits for these bytes before it can
+/// display the attachment, so resize before doing any full-resolution PNG work.
+#[cfg(feature = "clipboard-image")]
+pub fn encode_clipboard_rgba(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+) -> Option<(String, Vec<u8>)> {
+    // Clipboard backends can return a buffer inconsistent with the stated size.
+    // ImageBuffer::from_raw alone would accept extra bytes.
+    if width == 0 || height == 0 || rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
+        return None;
+    }
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let pixels = image::RgbaImage::from_raw(w, h, rgba)?;
+    let edge = w.max(h);
+    if edge <= MAX_EDGE {
+        // Keep the original clipboard PNG compression for unscaled pictures.
+        // A faster, larger PNG can needlessly push a small screenshot into JPEG.
+        return encode_normalized(
+            &image::DynamicImage::ImageRgba8(pixels),
+            CompressionType::Default,
+        );
+    }
+    if edge <= MAX_EDGE_DECODE && u64::from(w) * u64::from(h) <= MAX_PIXELS {
+        let scale = f64::from(MAX_EDGE) / f64::from(edge);
+        let scaled = |n| ((f64::from(n) * scale).round() as u32).max(1);
+        let mut small = image::RgbaImage::new(scaled(w), scaled(h));
+        // The default is Lanczos3 with premultiplied alpha, SIMD where available.
+        if fast_image_resize::Resizer::new()
+            .resize(&pixels, &mut small, None)
+            .is_ok()
+        {
+            return encode_normalized(
+                &image::DynamicImage::ImageRgba8(small),
+                CompressionType::Fast,
+            );
+        }
+    }
+    // As for an encoded attachment, keep the original if resizing fails or
+    // exceeds the safety limits. Never run the JPEG ladder at that size.
+    let png = encode_png(
+        &image::DynamicImage::ImageRgba8(pixels),
+        CompressionType::Default,
+    )?;
+    Some(("image/png".to_owned(), png))
+}
+
+fn encode_normalized(
+    img: &image::DynamicImage,
+    compression: CompressionType,
+) -> Option<(String, Vec<u8>)> {
     // Prefer PNG (lossless — keeps small text/lines crisp). If PNG fits, done. Otherwise
     // walk a short JPEG quality ladder and take the first that fits, else the smallest
     // encoding we produced (still far below the raw original).
     let mut best: Option<(String, Vec<u8>)> = None;
-    if let Some(png) = encode_png(&img) {
+    if let Some(png) = encode_png(img, compression) {
         if png.len() <= TARGET_BYTES {
             return Some(("image/png".to_string(), png));
         }
         best = Some(("image/png".to_string(), png));
     }
     for q in [85u8, 70, 55, 40] {
-        if let Some(jpg) = encode_jpeg(&img, q) {
+        if let Some(jpg) = encode_jpeg(img, q) {
             if jpg.len() <= TARGET_BYTES {
                 return Some(("image/jpeg".to_string(), jpg));
             }
@@ -239,22 +296,19 @@ pub fn normalize_image_raw(raw: &[u8]) -> Option<(String, Vec<u8>)> {
             }
         }
     }
-    // Only report a change if we actually shrank it below the original.
-    match best {
-        Some((mt, bytes)) if bytes.len() < raw.len() => Some((mt, bytes)),
-        _ => None,
-    }
+    best
 }
 
 /// Encode an already decoded image into at most `max_bytes` without changing its
 /// size in pixels, for a picture whose coordinates the model will act on (a
 /// screenshot): lossless first, then JPEG at falling quality. `None` when even
 /// the lowest quality is too large.
+#[cfg(any(feature = "mcp", test))]
 pub(crate) fn encode_same_size(
     img: &image::DynamicImage,
     max_bytes: usize,
 ) -> Option<(&'static str, Vec<u8>)> {
-    if let Some(png) = encode_png(img).filter(|png| png.len() <= max_bytes) {
+    if let Some(png) = encode_png(img, CompressionType::Fast).filter(|png| png.len() <= max_bytes) {
         return Some(("image/png", png));
     }
     [90u8, 80, 70, 55, 40].into_iter().find_map(|quality| {
@@ -264,17 +318,28 @@ pub(crate) fn encode_same_size(
     })
 }
 
-fn encode_png(img: &image::DynamicImage) -> Option<Vec<u8>> {
-    let rgba = img.to_rgba8();
+fn encode_png(img: &image::DynamicImage, compression: CompressionType) -> Option<Vec<u8>> {
+    let converted;
+    let rgba = match img.as_rgba8() {
+        Some(pixels) => pixels,
+        None => {
+            converted = img.to_rgba8();
+            &converted
+        }
+    };
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .ok()?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        compression,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
     Some(out)
 }
 
@@ -555,6 +620,52 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "clipboard-image")]
+    #[test]
+    fn clipboard_requires_exactly_one_rgba_pixel_per_point() {
+        for (w, h, len) in [
+            (0, 1, 0),
+            (1, 0, 0),
+            (2, 1, 7),
+            (2, 1, 9),
+            (usize::MAX, 2, 0),
+        ] {
+            assert!(encode_clipboard_rgba(w, h, vec![0; len]).is_none());
+        }
+        let pixels = vec![10, 20, 30, 0, 100, 110, 120, 127, 50, 120, 240, 255];
+        let (kind, png) = encode_clipboard_rgba(3, 1, pixels.clone()).unwrap();
+        assert_eq!(kind, "image/png");
+        let image = image::load_from_memory(&png).unwrap();
+        assert_eq!((image.width(), image.height()), (3, 1));
+        assert_eq!(image.as_bytes(), pixels);
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    #[test]
+    fn clipboard_downscales_before_encoding_and_preserves_aspect_and_alpha() {
+        for (w, h, expected) in [(3136, 64, (MAX_EDGE, 32)), (1, 4000, (1, MAX_EDGE))] {
+            let pixels = [0, 255, 0, 128].repeat(w * h);
+            let (kind, png) = encode_clipboard_rgba(w, h, pixels).unwrap();
+            assert_eq!(kind, "image/png");
+            assert!(png.len() <= TARGET_BYTES);
+            let image = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(image.dimensions(), expected);
+            assert_eq!(image.get_pixel(0, 0).0, [0, 255, 0, 128]);
+        }
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    #[test]
+    fn a_noisy_clipboard_picture_still_uses_the_shared_jpeg_budget() {
+        let pixels = image::load_from_memory(&big_png(512, 512))
+            .unwrap()
+            .into_rgba8();
+        let (kind, jpg) = encode_clipboard_rgba(512, 512, pixels.into_raw()).unwrap();
+        assert_eq!(kind, "image/jpeg");
+        assert!(jpg.len() <= TARGET_BYTES);
+        assert_eq!(check_image(&jpg).unwrap(), ("image/jpeg", 512, 512));
+    }
+
     /// The reported case: a picture cut short (a half-written download) still has
     /// a valid header, so only decoding it shows it is broken. Sent anyway, the
     /// provider refused it — and every later request, since it stays in history.
@@ -647,7 +758,7 @@ mod tests {
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| {
             image::Rgb([(x * 37 + y * 91) as u8, (x * y) as u8, (x ^ y) as u8])
         }));
-        let png = encode_png(&img).unwrap().len();
+        let png = encode_png(&img, CompressionType::Fast).unwrap().len();
         assert_eq!(encode_same_size(&img, png).unwrap().0, "image/png");
         let (media_type, jpeg) = encode_same_size(&img, png - 1).unwrap();
         assert_eq!(media_type, "image/jpeg");

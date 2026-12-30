@@ -2387,11 +2387,8 @@ fn read_raw_cf_dib() -> Option<Vec<u8>> {
 
 /// Read an image off the system clipboard, encoded the way providers want it.
 ///
-/// `arboard::get_image` hands back raw RGBA and no format; every provider
-/// adapter expects an encoded image, and which format is a wire detail each of
-/// them owns. So this is where RGBA becomes a PNG — one place, at the boundary,
-/// rather than the same three lines in three adapters. Everything above sees
-/// `image/png` and base64, which is what the kernel's `ImageContent` promises.
+/// The clipboard supplies RGBA pixels. Normalize them before encoding so a
+/// large screenshot only needs to be encoded at the size we actually send.
 ///
 /// Deliberately only the raw-bytes tier. A clipboard carrying a *path* to an
 /// image (Finder's ⌘C on a file) is a different fact, not a different image,
@@ -2401,42 +2398,11 @@ fn read_clipboard_image() -> Option<atomcode_kernel::message::ImageContent> {
     use base64::Engine as _;
 
     let (width, height, rgba) = clipboard_rgba()?;
-    let png = clipboard_diagnostic("encode_png", || encode_rgba_png(width, height, &rgba))?;
-    // Downscale/re-encode an oversized paste (longest edge > 1568px or > ~1.5 MB) so a
-    // big screenshot can't blow the per-request body — the image is re-sent every turn.
-    // Falls back to the original PNG on any decode failure. See image_normalize.
-    let (media_type, data) = match clipboard_diagnostic("normalize_image", || {
-        atomcode_capabilities::image_normalize::normalize_image_raw(&png)
-    }) {
-        Some((mt, out)) => (mt, base64::engine::general_purpose::STANDARD.encode(out)),
-        None => (
-            "image/png".to_string(),
-            base64::engine::general_purpose::STANDARD.encode(png),
-        ),
-    };
+    let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
+        atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
+    })?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(atomcode_kernel::message::ImageContent { media_type, data })
-}
-
-/// RGBA bytes into a PNG stream, or `None` if the buffer does not describe the
-/// pixels it claims to.
-///
-/// The length check is the point: `arboard` has been known to hand back a
-/// buffer that is short for its declared size on some platforms, and a PNG
-/// written from that decodes to garbage — a picture the model is shown and
-/// nobody can explain, which is worse than a paste that refuses.
-fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
-        return None;
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, width as u32, height as u32);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(rgba).ok()?;
-    }
-    Some(out)
 }
 
 /// Read text off the system clipboard.

@@ -216,7 +216,7 @@ pub mod tools;
 /// paste) before they enter the conversation, so a huge screenshot can't blow the
 /// per-request body and get re-sent every turn. `mcp` uses its encoders for a
 /// tool's oversized screenshot, which keeps its size in pixels.
-#[cfg(any(feature = "tools", feature = "mcp"))]
+#[cfg(any(feature = "tools", feature = "mcp", feature = "clipboard-image"))]
 pub mod image_normalize;
 
 /// `@`-mention infrastructure: token detection + a gitignore-aware project file

@@ -27,6 +27,7 @@ atomcode-host-api = { path = "../atomcode-host-api" }
 # stack) is deliberately left off.
 atomcode-capabilities = { path = "../atomcode-capabilities", default-features = false, features = [
     "tools",
+    "clipboard-image",
     # Read-only native session metadata for @ session discovery.
     "session",
     # 焦点事件往哪儿存。发通知是宿主那一侧的事(屏幕碰不到操作系统),
@@ -44,9 +45,6 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 tracing = "0.1"
 # Anonymous input files keep clipboard helpers from blocking on a full pipe.
 tempfile = "3"
-# arboard hands back raw RGBA; every provider wants an encoded image, so the
-# encode happens once at this boundary rather than in each provider adapter.
-png = "0.18"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 unicode-width = "0.2"
@@ -96,6 +94,7 @@ libc = "0.2"
 clipboard-win = "5.4"
 
 [dev-dependencies]
+png = "0.18"
 tokio = { version = "1", features = ["test-util"] }
 # End to end means against a host. Only the tests reach for one — the screen
 # itself knows neither Host nor Product (`docs/architecture-target.md` §2.5),

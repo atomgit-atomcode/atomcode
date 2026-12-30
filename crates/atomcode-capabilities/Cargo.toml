@@ -126,6 +126,7 @@ base64 = { version = "0.22" }
 # paste) so a huge screenshot can't blow the per-request body. Optional — pulled in by
 # `tools` (read_file lives there); decoders kept to the common paste/screenshot formats.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"], optional = true }
+fast_image_resize = { version = "6.2", features = ["image", "only_u8x4"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 dirs = { version = "6", optional = true }
 toml = { version = "1", optional = true }
@@ -162,6 +163,8 @@ provider = ["dep:tempfile", "dep:reqwest", "dep:rustls-native-certs", "dep:rustl
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
 tools = ["serde_json/raw_value", "dep:atomcode-i18n", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:atomcode-grammars", "atomcode-grammars/bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+# SIMD resampling of already decoded clipboard pixels on the interactive paste path.
+clipboard-image = ["dep:image", "dep:fast_image_resize"]
 # The PDF parser, for the executable that serves as `read_file`'s PDF worker
 # (`tools::pdf::run_worker_if_requested`). Not in default: an embedder that registers
 # no worker reads PDFs as before, and should not carry the parser.
