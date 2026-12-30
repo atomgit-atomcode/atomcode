@@ -905,7 +905,13 @@ fn diagnostics_key(path: &Path) -> PathBuf {
 
 #[cfg(any(windows, test))]
 fn windows_diagnostics_key(path: &Path) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
+    // A file URI round trip loses the verbatim prefix returned by canonicalize.
+    let name = path.to_string_lossy();
+    PathBuf::from(
+        crate::pathnorm::strip_verbatim(&name)
+            .replace('/', "\\")
+            .to_lowercase(),
+    )
 }
 
 /// LSP permits a single Location, an array of Location values, LocationLink values,
@@ -1027,6 +1033,19 @@ mod tests {
             windows_diagnostics_key(Path::new(r"D:/project/src/main.cj")),
             windows_diagnostics_key(Path::new(r"d:\project\src\main.cj")),
         );
+    }
+
+    #[test]
+    fn windows_diagnostic_keys_match_canonical_paths_to_uri_paths() {
+        for (canonical, from_uri) in [
+            (r"\\?\D:\项目\src\a.rs", "d:/项目/src/a.rs"),
+            (r"\\?\UNC\server\share\src\a.rs", r"\\server\share\src\a.rs"),
+        ] {
+            assert_eq!(
+                windows_diagnostics_key(Path::new(canonical)),
+                windows_diagnostics_key(Path::new(from_uri)),
+            );
+        }
     }
 
     #[cfg(windows)]
