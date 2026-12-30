@@ -903,7 +903,6 @@ async fn a_summary_that_would_not_shrink_is_reported_without_a_retry_to_make() {
     w.answer(&bulk("three", 20_000));
     w.ask("the fourth request");
     let before = w.log.events();
-    let bytes: usize = w.seen().iter().map(Message::compaction_size).sum();
 
     let verbose = strategy(Some(Summarizer::answering("x".repeat(60_000))));
     let manual = ask(CompactTrigger::Manual { focus: None }, 16_000, 13_000);
@@ -916,11 +915,8 @@ async fn a_summary_that_would_not_shrink_is_reported_without_a_retry_to_make() {
 
     let shown = atomcode_config::i18n::format_compaction_diagnostic(
         CompactionDiagnostic::NotSmaller.code(),
-        bytes,
-        bytes,
         false,
     );
-    assert!(!shown.contains(&bytes.to_string()), "{shown}");
     assert!(!shown.contains("/compact"), "{shown}");
 }
 

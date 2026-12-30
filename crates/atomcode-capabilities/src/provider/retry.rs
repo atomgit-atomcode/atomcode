@@ -947,7 +947,6 @@ mod tests {
         assert!(stream_read_error_code(&error).is_some());
         let partial = stream_read_error_message(&error, StreamReadRecovery::PartialResponse);
         assert!(partial.contains("secure connection was closed abnormally"));
-        assert!(partial.contains("not repeated automatically"));
         assert!(partial.contains("continue"));
         let exhausted =
             stream_read_error_message(&error, StreamReadRecovery::RetryExhausted { attempts: 2 });
@@ -1136,7 +1135,6 @@ mod tests {
         );
 
         let partial = stream_read_error_message(&e, StreamReadRecovery::PartialResponse);
-        assert!(partial.contains("nothing is said or run twice"));
         assert!(partial.contains("the part that arrived was kept"));
         // Recovery is now ACTIONABLE (the report's gap: "可继续" told users nothing,
         // so they reopened the session). It must point at replying to continue.

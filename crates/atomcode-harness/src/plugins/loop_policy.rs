@@ -1332,15 +1332,10 @@ pub(crate) fn degraded_notice(
         tracing::info!(session_id = session.id(), "nothing to compact");
         return;
     }
-    let bytes = session
-        .derive_messages()
-        .iter()
-        .map(Message::compaction_size)
-        .sum();
     super::recovery::notice(
         ctx,
         crate::session::NoticeKind::CompactionDegraded,
-        atomcode_config::i18n::format_compaction_diagnostic(reason.code(), bytes, bytes, false),
+        atomcode_config::i18n::format_compaction_diagnostic(reason.code(), false),
     );
 }
 

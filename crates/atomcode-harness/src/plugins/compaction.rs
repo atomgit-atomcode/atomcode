@@ -378,28 +378,6 @@ impl StrategyView {
 }
 
 /// Whether the fact at `seq` is another agent's message.
-/// What a person is told when the summary failed and only tool output was cut.
-fn degraded_text(
-    messages: &[Message],
-    rewrites: &[(usize, String)],
-    reason: atomcode_kernel::message::CompactionDiagnostic,
-) -> String {
-    let before: usize = messages.iter().map(Message::compaction_size).sum();
-    let saved: usize = rewrites
-        .iter()
-        .filter_map(|(index, text)| {
-            let old = messages.get(*index)?.text.len();
-            Some(old.saturating_sub(text.len()))
-        })
-        .sum();
-    atomcode_config::i18n::format_compaction_diagnostic(
-        reason.code(),
-        before,
-        before.saturating_sub(saved),
-        true,
-    )
-}
-
 fn is_peer(events: &[LoggedEvent], seq: crate::session::SeqNo) -> bool {
     events
         .binary_search_by_key(&seq, |logged| logged.seq)
@@ -497,7 +475,10 @@ pub async fn attempt_with_sent_prompt(
     let mut decision = CompactionDecision {
         note: match (plan.resume_note, diagnostic) {
             // The strategy's own wording is for a model and in one language.
-            (Some(_), Some(reason)) => Some(degraded_text(&view.messages, &plan.rewrites, reason)),
+            (Some(_), Some(reason)) => Some(atomcode_config::i18n::format_compaction_diagnostic(
+                reason.code(),
+                true,
+            )),
             (note, _) => note,
         },
         ..CompactionDecision::default()

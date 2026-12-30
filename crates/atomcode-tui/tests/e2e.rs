@@ -9199,7 +9199,7 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
         .unwrap();
     until(&s, "没有得到可用的总结").await;
     let screen = s.screen();
-    assert!(screen.contains("内容没有丢失"), "{screen}");
+    assert!(screen.contains("对话不变"), "{screen}");
     assert!(!screen.contains("暂时没有值得压缩的"), "{screen}");
     task.abort();
 }

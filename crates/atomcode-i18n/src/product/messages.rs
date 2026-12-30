@@ -1937,8 +1937,6 @@ pub enum Msg<'a> {
     CompactNotSmallerRetained,
     CompactDiagnosticRetained {
         reason: &'a str,
-        before: usize,
-        after: usize,
     },
     /// `[compaction].summary_model` could not write this summary, and why.
     CompactSummaryModelReplaced {
@@ -1947,8 +1945,6 @@ pub enum Msg<'a> {
     },
     CompactDiagnosticReduced {
         reason: &'a str,
-        before: usize,
-        after: usize,
     },
     CompactNothingShort,
     CompactStarting,
@@ -3223,7 +3219,6 @@ pub enum Msg<'a> {
     /// the screen recognizes them by this entry.
     ReasoningLoopRetry,
     ReasoningLoopStopped,
-    ReasoningLoopBudgetSpent,
     TeamMemberBudgetSpent,
     ReplyLoopStopped,
     OutputLeftCutOff,

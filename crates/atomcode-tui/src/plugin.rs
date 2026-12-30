@@ -10170,8 +10170,6 @@ impl Tui {
                 if let Some(reason) = diagnostic {
                     self.say(&atomcode_i18n::product::format_compaction_diagnostic(
                         reason.code(),
-                        bytes_before,
-                        bytes_after,
                         committed,
                     ));
                 }

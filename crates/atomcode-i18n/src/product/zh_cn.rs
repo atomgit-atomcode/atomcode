@@ -43,37 +43,16 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             } else {
                 format!("服务端返回：{}", detail.trim())
             };
-            format!(
-                "这个模型现在用不了（HTTP {code}）：多半已下架、改名或不再免费，也可能不支持这次要用的能力（如调用工具）。请用 /model 换一个模型。{said}"
-            )
-            .into()
+            format!("这个模型现在用不了（HTTP {code}），可能已下架、改名，或不支持调用工具。请用 /model 换一个。{said}").into()
         }
-        Msg::ChatUpstreamErrorBody { url, detail } => format!(
-            "模型服务没有回复内容，而是返回了一条错误：{detail}（POST {url}）。多半是临时故障或限流，稍后再试。"
-        )
-        .into(),
+        Msg::ChatUpstreamErrorBody { url, detail } => format!("模型服务没有回复，返回了错误：{detail}（POST {url}）。请稍后再试。").into(),
         Msg::ProviderContentBlocked { output, detail } => {
             let (what, reword) = match output {
-                Some(true) => (
-                    "这次回复（判定模型的输出可能包含不当内容）",
-                    "换个说法，或让它别整段贴出原文、配置、日志",
-                ),
-                Some(false) => (
-                    "这次请求（判定发送的内容可能包含不当内容）",
-                    "去掉或改写可能被误判的内容（如大段日志、敏感字词）后再发",
-                ),
-                None => (
-                    "这次对话内容",
-                    "换个说法，或去掉可能被误判的内容后再发",
-                ),
+                Some(true) => ("这次回复", "换个说法"),
+                Some(false) => ("这次请求", "改写大段日志或敏感字词"),
+                None => ("这次对话", "换个说法"),
             };
-            format!(
-                "模型服务商的内容审核拦截了{what}，这是服务商那边的判定，不是 atomcode 出错。可以：\
-                 ① 直接重发一次（模型每次生成的内容不同，常能通过）；\
-                 ② {reword}；\
-                 ③ 用 /model 换一个其他服务商的模型。详情：{detail}"
-            )
-            .into()
+            format!("模型服务商的内容审核拦截了{what}。可以直接重发（常能通过）、{reword}，或用 /model 换一个服务商。详情：{detail}").into()
         }
         Msg::ProbeReachable { url } => format!("✓ 连通检测：{url} 能按 OpenAI 兼容接口正常应答。").into(),
         Msg::ProbeKeyRejected { url, status } => format!(
@@ -104,10 +83,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         .into(),
         Msg::ChatNotAnEventStream { url, content_type, head, suggestion } => {
             let try_it = suggestion.map(|s| format!("，可以试试 {s}")).unwrap_or_default();
-            format!(
-                "这个地址返回的不是模型的回复。多半是 base_url 少了版本路径（如 /v1、/v4），请求落到了网页或别的接口上{try_it}；请检查这个 provider 的 base_url。请求：POST {url}；content-type：{content_type}；返回内容开头：{head}"
-            )
-            .into()
+            format!("这个地址返回的不是模型的回复，多半是 base_url 少了版本路径（如 /v1）{try_it}。请求：POST {url}；content-type：{content_type}；返回开头：{head}").into()
         }
         Msg::NetworkConnectHint => "网络连接失败。请检查网络、防火墙和代理设置（/proxy 或 HTTPS_PROXY），然后重试 /login。".into(),
         Msg::LoginProxyRefused => "代理服务器拒绝连接。请检查代理程序和端口。如果网络允许直连，可执行 /proxy no_proxy 后重试 /login。".into(),
@@ -598,9 +574,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SessionPickerHint =>
             "↑↓ 移动 · Enter 打开 · Ctrl+D×2 删除 · 输入内容搜索 · Esc 取消".into(),
         Msg::DirectoryReviewRequired => "当前项目受限，这一步需要单独确认。要解除限制，请在终端的 AtomCode 里输入 /trust allow。".into(),
-        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("这个项目要求一些你还没有授权的权限，目前没有启用：{hooks} 个钩子、{skills} 个会运行命令的技能、{rules} 条免审批规则。信任这个项目的话，运行 `atomcode trust` 授权，再新建会话。").into(),
-        Msg::InstructionsUnreadable { path } => format!("项目说明文件 {path} 不是 UTF-8 编码，没有生效。请另存为 UTF-8，再新建会话。").into(),
-        Msg::SpecTooLargeForModel => "固定的消息太长，当前模型放不下。输入 /spec 取消固定一部分，或换用上下文更大的模型。".into(),
+        Msg::ProjectCodeWarning { hooks, skills, rules } => format!("项目自带的 {hooks} 个钩子、{skills} 个会运行命令的技能、{rules} 条免审批规则未授权，暂不生效。信任它就运行 `atomcode trust`，再新建会话。").into(),
+        Msg::InstructionsUnreadable { path } => format!("{path} 不是 UTF-8 编码，没有生效。请另存为 UTF-8，再新建会话。").into(),
+        Msg::SpecTooLargeForModel => "固定的消息太长，当前模型放不下。用 /spec 取消一部分，或换上下文更大的模型。".into(),
         Msg::RoleLeftOut { role, why } => format!("团队角色 `{role}` 没有生效，它的文件有错误：{why}").into(),
         Msg::RoleBuiltInUsed { why, role } => format!("{why}（改用内置的 `{role}`）").into(),
         Msg::RoleFileEmpty => "文件是空的".into(),
@@ -614,7 +590,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RoleListNotInline { key } => format!("`{key}` 要写成一行的列表，例如 []").into(),
         Msg::RolePermissionMissing => "缺少 `permission`：填 explore（只查看，不改动）或 worker（可以修改自己范围内的文件）".into(),
         Msg::RoleDifficultyMissing => "缺少 `difficulty`：填 simple（用快速模型）或 hard（用能力更强的模型）".into(),
-        Msg::RoleToolNotAllowed { permission, tool, allowed } => format!("{permission} 成员不能使用 `{tool}`，tools 只能缩小权限。tell_parent 和 tell_sibling 会自动提供，不用写。可以填已授权的只读 MCP 查询，或以下之一：{allowed}").into(),
+        Msg::RoleToolNotAllowed { permission, tool, allowed } => format!("{permission} 成员不能使用 `{tool}`，tools 只能缩小权限。可以填已授权的只读 MCP 查询，或：{allowed}（tell_parent、tell_sibling 会自动提供）").into(),
         Msg::TrustRuns => "运行命令".into(),
         Msg::TrustPreauthorizes => "预授权工具".into(),
         Msg::TrustAllows => "免审批规则".into(),
@@ -632,7 +608,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustGranted => "已授权，新建会话后生效。".into(),
         Msg::AnsiTerminalRequired =>
             "当前终端不支持 TUI 所需的 ANSI 功能。请使用 Windows Terminal 等支持 ANSI 的终端，或通过 -p 使用无界面模式。".into(),
-        Msg::ClassicScreenRetired => "经典界面已经取消，现在使用新界面。可以把配置文件 [ui] 里的 screen 一项删掉。".into(),
+        Msg::ClassicScreenRetired => "经典界面已取消，现在使用新界面。".into(),
         Msg::PasswordPromptHint =>
             "🔒 命令在请求密码 · 输入不显示、不留存 · Enter 提交 · Esc 取消".into(),
         Msg::SessionPickerTitle { n, total, project } =>
@@ -1144,8 +1120,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("插件市场同步已跳过（不影响对话）：{detail}").into(),
         Msg::OfflineModeActive =>
             "离线模式：已停用联网工具、遥测与自动更新。".into(),
-        Msg::PluginHooksUntrusted { count, names: _ } => format!("{count} 个插件的钩子还没有授权，暂不运行。输入 /plugin 查看并授权。").into(),
-        Msg::PluginHooksIncompatible { count } => format!("{count} 个插件的钩子与当前版本不兼容，暂不运行。运行 `atomcode hooks list` 查看原因，更新插件可能解决。").into(),
+        Msg::PluginHooksUntrusted { count, names: _ } => format!("{count} 个插件的钩子未授权，暂不运行。用 /plugin 查看并授权。").into(),
+        Msg::PluginHooksIncompatible { count } => format!("{count} 个插件的钩子与当前版本不兼容，暂不运行。用 `atomcode hooks list` 查看原因。").into(),
         Msg::PluginInstalling { plugin, marketplace } =>
             format!("正在安装 `{plugin}@{marketplace}`…").into(),
         Msg::PluginInstallingByName { plugin } =>
@@ -1427,8 +1403,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::OverflowRefused => "上下文超出模型窗口".into(),
         Msg::OverflowToolOutputReduced => "已精简工具输出".into(),
         Msg::OverflowPartialExcerpts => "AI 摘要不完整，已改为保留部分对话摘录".into(),
-        Msg::OverflowKeptExcerpts => "对话太长，自动总结没有完整生成，较早的内容只保留了摘录。早先的重要要求可以再提醒模型一次。".into(),
-        Msg::ResumedHeavy { percent } => format!("这段对话已占用模型上下文的 {percent}%。想节省用量，可以用 /compact 压缩较早的内容，或开一个新会话。").into(),
+        Msg::OverflowKeptExcerpts => "对话太长，较早的内容只保留了摘录。重要的要求请再说一次。".into(),
+        Msg::ResumedHeavy { percent } => format!("这段对话已占用上下文的 {percent}%，可以用 /compact 压缩。").into(),
         Msg::OverflowSummaryDone => "已完成总结".into(),
         Msg::CompactSummaryFailed => "没有得到可用的总结".into(),
         Msg::CompactSummaryTimedOut => "模型生成总结超时".into(),
@@ -1439,10 +1415,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactSummaryRateLimited => "请求被模型服务限流，请稍等".into(),
         Msg::CompactSummaryRequestFailed => "总结请求失败，重试后仍未成功".into(),
         Msg::CompactNotSmaller => "压缩后不会变小".into(),
-        Msg::CompactNotSmallerRetained => "目前没有可以压缩的旧内容，对话保持不变。".into(),
-        Msg::CompactDiagnosticRetained { reason, before, after } => format!("对话没有压缩成功：{reason}。内容没有丢失，可以继续使用，或稍后再用 /compact 试一次（文本 {before} → {after} 字节）。").into(),
+        Msg::CompactNotSmallerRetained => "目前没有可以压缩的旧内容。".into(),
+        Msg::CompactDiagnosticRetained { reason } => format!("没有压缩成功：{reason}。对话不变，可以稍后再用 /compact 试一次。").into(),
         Msg::CompactSummaryModelReplaced { model, reason } => format!("摘要模型 {model} 未能生成本次摘要，改由对话模型生成：{reason}").into(),
-        Msg::CompactDiagnosticReduced { reason, before, after } => format!("对话没有总结成功：{reason}。只精简了较早的工具输出（文本 {before} → {after} 字节），对话内容都保留着。").into(),
+        Msg::CompactDiagnosticReduced { reason } => format!("没有总结成功：{reason}。只精简了较早的工具输出。").into(),
         Msg::CompactNothingShort => "（无需压缩 — 当前对话较短）\n".into(),
         Msg::CompactStarting => "（正在使用 LLM 摘要进行压缩...）\n".into(),
         Msg::CompactInterrupted => "（压缩已中断 — coding runtime 已变更或停止）\n".into(),
@@ -1616,11 +1592,11 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         )
         .into(),
         // ── --dangerously-skip-permissions / -y ──
-        Msg::BypassWarningBanner => "\u{26a0} 已开启自动批准（--dangerously-skip-permissions）：除必须逐次确认的操作外，不再询问。\n".into(),
+        Msg::BypassWarningBanner => "\u{26a0} 已开启自动批准（--dangerously-skip-permissions），大多数操作不再询问。\n".into(),
         Msg::BypassWarningHeadless =>
             "[headless] --dangerously-skip-permissions 已启用。需要单次确认的操作将被拒绝。".into(),
 
-        Msg::AdminWarningBanner => "\u{26a0} 正在以管理员权限运行，模型可能改动系统文件。建议换普通账号运行。".into(),
+        Msg::AdminWarningBanner => "\u{26a0} 正以管理员权限运行，模型可能改动系统文件，建议换普通账号。".into(),
         Msg::AdminWarningHeadless =>
             "[warning] 正在以管理员权限运行 — 模型可能可以访问系统文件。".into(),
 
@@ -1795,10 +1771,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::StreamStalled => "按 esc 可取消".into(),
         Msg::StreamRecoveryPreserved { max_recoveries } => format!("模型响应中断，已保留收到的内容，正在尝试继续（本轮最多自动恢复 {max_recoveries} 次）。").into(),
         Msg::StreamRecoveryRetry { attempt, max_recoveries, delay_secs } => format!("连接中断，已保留进度，{delay_secs} 秒后尝试继续（{attempt}/{max_recoveries}）；可按 Esc 取消。").into(),
-        Msg::StreamRecoveryExhausted { max_recoveries: 0 } => "连接中断，自动接着写已关闭。已收到的内容都保留着，发送「继续」即可接着往下。".into(),
-        Msg::StreamRecoveryExhausted { max_recoveries } => format!("连接多次中断，自动接着写已达上限（{max_recoveries} 次）。已收到的内容都保留着，网络恢复后发送「继续」即可。对话很长时，先用 /compact 压缩会更容易成功。").into(),
-        Msg::StreamRecoveryUnsafeTools => "连接中断时正在调用工具，不确定有没有执行，为避免重复没有自动继续。请先核对结果，再发送「继续」。".into(),
-        Msg::StreamRecoveryNoProgress => "还没收到回复，连接就中断了。请检查网络或模型服务，然后重发。".into(),
+        Msg::StreamRecoveryExhausted { max_recoveries: 0 } => "连接中断。发送「继续」接着往下。".into(),
+        Msg::StreamRecoveryExhausted { max_recoveries } => format!("连接多次中断，自动重试 {max_recoveries} 次仍没有成功。网络恢复后发送「继续」。").into(),
+        Msg::StreamRecoveryUnsafeTools => "连接中断，正在调用的工具不确定有没有执行。请先核对，再发送「继续」。".into(),
+        Msg::StreamRecoveryNoProgress => "还没收到回复，连接就断了。请检查网络，然后重发。".into(),
         Msg::StreamRecoverySucceeded => "✓ 已从流中断处恢复".into(),
         Msg::ContextFromPeer => "对 agent 说".into(),
         Msg::ContextFromMemory => "来自记忆".into(),
@@ -2277,8 +2253,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 
         // ── a reply that was cut off, or went in circles ──
         Msg::ReasoningLoopRetry => "检测到推理复读，正在重新生成（1/1）...".into(),
-        Msg::ReasoningLoopStopped => "模型一直在重复同样的思考，已停止。可以换个说法，或用 /model 换一个模型。".into(),
-        Msg::ReasoningLoopBudgetSpent => "模型一直在重复同样的思考，自动重试次数已用完，已停止。可以换个说法，或用 /model 换一个模型。".into(),
+        Msg::ReasoningLoopStopped => "模型一直在重复同样的思考，已停止。请换个说法，或用 /model 换模型。".into(),
         Msg::TeamMemberBudgetSpent => "这个团队成员的模型请求次数已用完，已停止。".into(),
         Msg::ReplyLoopStopped => "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送「继续」或换用其他模型。".into(),
         Msg::OutputLeftCutOff => "模型这次回复达到了长度上限，内容可能没写完。可以让它「继续」，会接着把剩下的部分补完。".into(),
@@ -2320,12 +2295,12 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::GoalNoReport => "当前会话没有目标运行报告。".into(),
         Msg::GoalNothingToRecheck => "没有可重新评估的已完成工作；请先核对并继续主任务。".into(),
         Msg::GoalAwaitingAnswers => "等待用户回答待答问题；本轮没有独立工具工作，自动续跑已暂停。用 /goal questions 查看并回复。".into(),
-        Msg::GoalQuestionsFull => "没有回答的问题太多，这次的提问没有保留，也没有替你做选择。请用 /goal questions 查看并回答。".into(),
-        Msg::GoalQuestionKept { id } => format!("问题还没有回答，已经保留，目标会先做不受影响的部分。用 /goal answer {id} <回答> 回复，或用 /goal questions 查看全部。").into(),
-        Msg::GoalKeptOnExit => "AtomCode 已退出，目标仍保留。重新打开会话并发送消息即可继续。".into(),
+        Msg::GoalQuestionsFull => "没有回答的问题太多，这次的提问没有保留。请用 /goal questions 查看并回答。".into(),
+        Msg::GoalQuestionKept { id } => format!("问题已保留，目标先做不受影响的部分。用 /goal answer {id} <回答> 回复。").into(),
+        Msg::GoalKeptOnExit => "AtomCode 已退出。重新打开会话并发送消息，目标会继续。".into(),
         Msg::GoalCheckpointUnavailable { error } => format!("目标检查点不可用，自动续接已停止：{error}").into(),
-        Msg::GoalRestoreUnavailable { error } => format!("这个会话的目标没能恢复，对话不受影响。需要的话用 /goal 重新设定。详情：{error}").into(),
-        Msg::GoalCheckpointNotSaved { error } => format!("目标进度没有保存成功，下次打开会话时进度可能偏旧。请检查磁盘空间和权限。详情：{error}").into(),
+        Msg::GoalRestoreUnavailable { error } => format!("目标没能恢复，需要的话用 /goal 重新设定。详情：{error}").into(),
+        Msg::GoalCheckpointNotSaved { error } => format!("目标进度没有保存成功。请检查磁盘空间和权限。详情：{error}").into(),
         Msg::GoalCheckpointNotSavedOnLeave { error } => format!("离开会话时目标检查点未保存：{error}").into(),
         Msg::GoalCheckpointMismatch => "目标检查点版本或会话标识不匹配；未恢复，也不会覆盖它。".into(),
         Msg::GoalReport { condition, phase, running, rounds, elapsed_secs, tool_calls, tokens, recoveries, evaluations, waiting_secs, reason, recheck } => {
@@ -2380,7 +2355,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::FollowUpCleared => "你发送了新消息，后续任务已取消。".into(),
         Msg::FollowUpSkipped => "后续任务没有执行，因为这一轮没有全部完成。".into(),
         Msg::FollowUpUnconfirmed { id, error } => format!("不确定后续任务有没有启动，请在历史里查看 {id}。详情：{error}").into(),
-        Msg::ModelWindowExceeded { percent } => format!("对话超过了新模型能容纳的长度（约 {percent}%），下次发送前会先总结较早的内容。想保留完整内容，可以换回原来的模型。").into(),
+        Msg::ModelWindowExceeded { percent } => format!("对话超出了新模型的上下文（约 {percent}%），下次发送前会先总结较早的内容。").into(),
         Msg::SessionKeepsNoSnapshots => "这个会话不做工作区快照".into(),
 
         // ── what the model provider answered, or did not ──
@@ -2393,17 +2368,17 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         },
         Msg::ProviderHeadersLate { waited } => format!("等待模型服务响应头超过 {waited}").into(),
         Msg::ProviderHeadersBudgetSpent { waited } => format!("等待模型服务响应头超时：连接与重试累计等待已达到 {waited}，请稍后重试").into(),
-        Msg::ProviderToolArgsTooLarge => "模型这次要写的内容太大，已停止回复，相应的操作没有执行。可以让它分几步来做。".into(),
-        Msg::ProviderToolDeltasTooMany => "模型这次的工具调用不正常，已停止回复，相应的操作没有执行。可以重试，或用 /model 换一个模型。".into(),
-        Msg::ProviderOutputFiltered => "服务商的内容过滤中断了这次回复，内容不完整。可以换个说法重发，或用 /model 换一个模型。".into(),
-        Msg::ProviderFinishUnknown => "模型服务结束了这次回复，但没有确认已经说完，内容可能不完整。可以发送「继续」。".into(),
-        Msg::ProviderStreamEndedEarly { missing } => format!("回复没有传完就断了，已收到的内容都保留着，发送「继续」即可接着往下。详情：缺少 {missing}").into(),
+        Msg::ProviderToolArgsTooLarge => "模型一次要写的内容太大，已停止，没有执行。请让它分几步做。".into(),
+        Msg::ProviderToolDeltasTooMany => "模型的工具调用不正常，已停止，没有执行。请重试，或用 /model 换模型。".into(),
+        Msg::ProviderOutputFiltered => "服务商的内容过滤中断了这次回复。请换个说法，或用 /model 换模型。".into(),
+        Msg::ProviderFinishUnknown => "回复可能不完整：模型服务没有确认已经说完。可以发送「继续」。".into(),
+        Msg::ProviderStreamEndedEarly { missing } => format!("回复没有传完就断了。发送「继续」接着往下。详情：缺少 {missing}").into(),
         Msg::ProviderNeedsResponses { model } => format!("{model} 调用工具需要 OpenAI Responses，请将连接协议改为 openai-responses。").into(),
         Msg::ProviderEffortUnsupported => "当前模型不支持推理强度参数，本会话已自动禁用，请重新发送。".into(),
-        Msg::ProviderBodyTooLarge { actual, limit } => format!("这次发送的内容超过了服务的大小限制（{actual} 字节，上限 {limit} 字节），没有发出。请用 /compact 压缩对话、减少附件，或让它分段读取文件；原样重发不会成功。").into(),
-        Msg::ProviderConnectionDropped => "网络连接断开，回复没有传完；发送「继续」即可接着往下。".into(),
-        Msg::ProviderConnectionDroppedAfter { attempts } => format!("网络连接断开，自动重连 {attempts} 次仍没有成功。请检查网络，然后发送「继续」。").into(),
-        Msg::ProviderReplyInterrupted => "回复中断。为避免重复回答或重复执行，没有自动重来，已收到的部分都保留着。发送「继续」，模型会接着往下。".into(),
+        Msg::ProviderBodyTooLarge { actual, limit } => format!("内容太大，这次请求没有发出（{actual} 字节，上限 {limit}）。请用 /compact 压缩对话，或减少附件。").into(),
+        Msg::ProviderConnectionDropped => "网络断开，回复没有传完。发送「继续」接着往下。".into(),
+        Msg::ProviderConnectionDroppedAfter { attempts } => format!("网络断开，重连 {attempts} 次仍没有成功。请检查网络，再发送「继续」。").into(),
+        Msg::ProviderReplyInterrupted => "回复中断，已收到的部分还在。发送「继续」接着往下。".into(),
         Msg::ProviderTlsNotClosed => "加密连接没有正常关闭，请检查网络、代理或服务端。".into(),
         Msg::ProviderConnectionReset => "此错误常见于公司网络或代理环境，请检查代理、VPN 或防火墙设置后重试。".into(),
         Msg::ProviderErrorDetail { detail } => format!("详情：{detail}").into(),
@@ -2424,7 +2399,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::PluginRepoNeedsLogin => "该私有仓库需要认证。请先 /login 登录（gitcode.com / atomgit.com 登录后可自动使用凭据），或改用 SSH 地址（git@…）。".into(),
         Msg::PluginRepoNoAccess => "使用已登录凭据仍无法访问该私有仓库（可能无权限或登录已过期，可 /login 重新登录后重试）。".into(),
         Msg::PluginGitSaidNothing => "git 未返回错误详情".into(),
-        Msg::SessionRecovered => "上次运行没有正常结束，已保存的内容都恢复了，发送「继续」即可接着做。".into(),
+        Msg::SessionRecovered => "上次没有正常结束，已保存的内容都在，发送「继续」接着做。".into(),
         Msg::SessionStoppedUnfinished => "AtomCode 在这一轮完成前就退出了。".into(),
         Msg::SessionRecoveredUnknown { names, more } => {
             let more = if more { "等" } else { "" };
@@ -3663,7 +3638,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::TuiAtomcodeEarlierShellLinesOmitted { omitted } => {
             format!("[atomcode：略去前面 {omitted} 行终端输出]").into()
         }
-        Msg::TuiSetWindowsConsoleUtfCodePages { input, output } => format!("AtomCode 没有启动：这个 Windows 控制台不能使用 UTF-8，粘贴的文字会出错。请改用 Windows Terminal，或这样启动：cmd.exe /c \"chcp 65001 >nul & atomcode\"（代码页：输入 {input}，输出 {output}）").into(),
+        Msg::TuiSetWindowsConsoleUtfCodePages { input, output } => format!("AtomCode 没有启动：这个控制台不支持 UTF-8。请改用 Windows Terminal，或运行 cmd.exe /c \"chcp 65001 >nul & atomcode\"。（代码页：输入 {input}，输出 {output}）").into(),
         Msg::TuiThemeNotAutoDarkLight { value } => {
             format!("主题 `{value}` 不是 auto、dark 或 light").into()
         }
@@ -3787,7 +3762,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunScheduledS { delay_seconds, reason } => {
             format!("将在 {delay_seconds} 秒后继续：{reason}").into()
         }
-        Msg::RunStoppedNewToolEvidenceConsecutiveRounds { no_progress } => format!("已停止：连续 {no_progress} 轮没有新进展，仍未达成。请告诉模型下一步该怎么做。").into(),
+        Msg::RunStoppedNewToolEvidenceConsecutiveRounds { no_progress } => format!("已停止：连续 {no_progress} 轮没有新进展。请告诉模型下一步该怎么做。").into(),
         Msg::RunGoal { note } => format!("目标 {note}").into(),
         Msg::RunEndedModelFailed => "模型请求失败".into(),
         Msg::RunEndedModelSilent => "模型长时间没有响应".into(),
@@ -3802,11 +3777,11 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunEvaluationRecoveryBudgetExhaustedGoalRetained { detail } => {
             format!("评估的重试次数已用完；目标已保留：{detail}").into()
         }
-        Msg::RunEvaluatorFailedGoalRetained { error } => format!("没能检查目标是否达成，目标仍保留，发送消息即可继续。详情：{error}").into(),
+        Msg::RunEvaluatorFailedGoalRetained { error } => format!("没能检查目标是否达成，发送消息即可继续。详情：{error}").into(),
         Msg::RunAccountChanged => "账号已变更".into(),
         Msg::RunQuotaAccountChanged => "额度所属的账号已变更".into(),
         Msg::RunMcpReconnectTaskFailed { error } => format!("MCP 重连任务失败：{error}").into(),
-        Msg::RunSessionLogReadUndoRuntimeStopped { error, health } => format!("撤销时没能读取会话文件（{error}；{health}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
+        Msg::RunSessionLogReadUndoRuntimeStopped { error, health } => format!("撤销时读不了会话文件，会话已停止（{error}；{health}）。请检查磁盘空间和目录权限，再重新打开。").into(),
         Msg::RunRewindCheckpointUpdateFailed { error } => format!("更新回退检查点失败：{error}").into(),
         Msg::RunRewindCheckpointTaskFailed { error } => format!("回退检查点的任务失败：{error}").into(),
         Msg::RunRewindFailed { recover, error } => format!("回退 {recover} 失败：{error}").into(),
@@ -3820,19 +3795,19 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunCanonicalNativeSessionHealthCheckFailed { health } => {
             format!("；会话完整性检查失败：{health}").into()
         }
-        Msg::RunUndoPersistenceProvenSafeRuntimeStopped { error, detail } => format!("撤销可能没有保存成功（{error}{detail}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
+        Msg::RunUndoPersistenceProvenSafeRuntimeStopped { error, detail } => format!("撤销可能没有保存成功，会话已停止（{error}{detail}）。请检查磁盘空间和目录权限，再重新打开。").into(),
         Msg::RunUndoRollbackPersistenceFailed { error } => format!("保存撤销的回滚失败：{error}").into(),
-        Msg::RunUndoRollbackPersistenceFailedRuntimeStopped { error } => format!("撤销失败后没能恢复原状（{error}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
+        Msg::RunUndoRollbackPersistenceFailedRuntimeStopped { error } => format!("撤销失败后没能恢复原状，会话已停止（{error}）。请检查磁盘空间和目录权限，再重新打开。").into(),
         Msg::RunUndoRollbackFailed { rollback_error } => format!("撤销的回滚失败：{rollback_error}").into(),
         Msg::RunSnapshotRestoreFailed { error } => format!("；恢复快照失败：{error}").into(),
-        Msg::RunConversationRestorePersistenceFailedRuntimeStopped { reason } => format!("恢复的对话没有保存成功（{reason}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
+        Msg::RunConversationRestorePersistenceFailedRuntimeStopped { reason } => format!("恢复的对话没有保存成功，会话已停止（{reason}）。请检查磁盘空间和目录权限，再重新打开。").into(),
         Msg::RunConversationRestoreRollbackFailed { rollback_error } => {
             format!("恢复对话的回滚失败：{rollback_error}").into()
         }
-        Msg::RunCompactionPersistenceBecameUncertainRuntimeStopped { error } => format!("压缩后的对话可能没有保存成功（{error}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
-        Msg::RunSessionPersistenceBecameUncertainRuntimeStopped { error } => format!("会话可能没有保存成功（{error}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
-        Msg::RunTurnFailedGoalRetainedSendMessage { reason } => format!("{reason}，目标仍保留，发送消息即可继续").into(),
-        Msg::RunResumedPromptPreparedReplayStaysPending { error } => format!("上次没有回答的那条消息没能重发。重新打开会话即可再试，消息没有丢失。详情：{error}").into(),
+        Msg::RunCompactionPersistenceBecameUncertainRuntimeStopped { error } => format!("压缩后的对话可能没有保存成功，会话已停止（{error}）。请检查磁盘空间和目录权限，再重新打开。").into(),
+        Msg::RunSessionPersistenceBecameUncertainRuntimeStopped { error } => format!("会话可能没有保存成功，已停止（{error}）。请检查磁盘空间和目录权限，再重新打开。").into(),
+        Msg::RunTurnFailedGoalRetainedSendMessage { reason } => format!("{reason}，发送消息即可继续").into(),
+        Msg::RunResumedPromptPreparedReplayStaysPending { error } => format!("上次没有回答的消息没能重发，重新打开会话会再试。详情：{error}").into(),
         Msg::RunCannotForkSession { error } => format!("无法创建会话分支：{error}").into(),
         Msg::RunPreparedSessionLeaseNot { id, other } => {
             format!("准备好的会话使用权属于 {id}，不是 {other}").into()
@@ -3859,7 +3834,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunSessionPersistenceBecameUncertainWhileStopping { error } => {
             format!("停止当前 agent 时，无法确认会话是否已保存：{error}").into()
         }
-        Msg::RunSessionPersistenceBecameUncertainWhileStopping2 { error } => format!("会话可能没有保存成功（{error}）。为避免丢失内容，会话已停止。请检查磁盘空间和目录权限，再重新打开会话。").into(),
+        Msg::RunSessionPersistenceBecameUncertainWhileStopping2 { error } => format!("会话可能没有保存成功，已停止（{error}）。请检查磁盘空间和目录权限，再重新打开。").into(),
 
         // ── errors and notices of the web service ──
         Msg::WebFailedLoadConfig { error } => format!("加载配置失败：{error}").into(),
@@ -5221,7 +5196,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunExternalSnapshotSessionMatchCanonicalNative { id } => format!("会话 {id} 的外部快照与保存的快照不一致").into(),
         Msg::RunSkillsExtraDirsEntriesNonemptyPaths => "[skills] extra_dirs 中的路径不能为空，也不支持 ~user 写法".into(),
         Msg::RunSkillsExpandExtraDirsUserHome => "[skills] 无法展开 extra_dirs 中的 ~：找不到用户主目录".into(),
-        Msg::RunSubagentRequestedBypassWithoutAllowanceContext { name } => format!("子 agent `{name}` 要求免审批运行，但当前环境不允许，只能读取文件。").into(),
+        Msg::RunSubagentRequestedBypassWithoutAllowanceContext { name } => format!("子 agent `{name}` 要求免审批，这里不允许，只能读取文件。").into(),
         Msg::RunSubagentUnknownPermissionUsingRead { name, p } => format!("子 agent `{name}`：config.toml 里的权限 `{p}` 无法识别，只能读取文件。").into(),
         Msg::RunSubagentSkipping { name, reason } => format!("子 agent `{name}` 不可用：{reason}").into(),
         Msg::RunSubagentSkippingTimeoutSecsPositive { name } => format!("子 agent `{name}` 不可用：config.toml 里的 timeout_secs 必须大于 0。").into(),
@@ -5277,7 +5252,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunChangeProductDataDirectoriesWhileKeeping => "会话进行中不能更改产品数据目录；请用新的数据目录重新启动，再打开这个会话".into(),
         Msg::RunMcpUnavailableRuntime => "当前会话不能使用 MCP".into(),
         Msg::RunStopDelegatedAgentsBeforePausingResuming => "请先停止委派的 agent，再暂停或恢复全部 MCP 服务器".into(),
-        Msg::RunResumedPromptHandedAgentReplayedWhen => "上次没有回答的那条消息没能重发。重新打开会话即可再试，消息没有丢失。".into(),
+        Msg::RunResumedPromptHandedAgentReplayedWhen => "上次没有回答的消息没能重发，重新打开会话会再试。".into(),
         Msg::RunResumedPromptReplayedBecauseConversationMoved => "上次没有回答的那条消息没有重发，因为对话已经往下进行了。".into(),
         Msg::RunRuntimeExited => "会话已结束".into(),
         Msg::RunEndedKernelEventStreamClosed => "已结束：agent 的事件流已关闭".into(),
@@ -5301,7 +5276,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunSupersededGoal => "已被 /goal 取代".into(),
         Msg::RunRuntimeReconfigured => "会话设置已变更".into(),
         Msg::RunSessionResumePreflightTimedOutAfter => "打开会话之前的检查在 30 秒后超时".into(),
-        Msg::RunInstructionsFilesDiskChangedSkillReload => "项目说明文件（如 AGENTS.md）有改动，本会话仍使用旧内容。重新打开会话即可生效。".into(),
+        Msg::RunInstructionsFilesDiskChangedSkillReload => "项目说明文件（如 AGENTS.md）已改动，重新打开会话后生效。".into(),
         Msg::RunProviderDeactivated => "Provider 已停用".into(),
         Msg::RunProviderReconfigurationTimedOutWhileStopping => "停止当前 agent 时，重新设置 Provider 超时；无法确认最新的对话快照".into(),
         Msg::RunMcpPausedSessionResumeMcpFirst => "这个会话的 MCP 已暂停；请先恢复 MCP".into(),
@@ -5334,7 +5309,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RunRecoveryTimeBudgetExhaustedGoalRetained => "恢复时间已用完；目标已保留".into(),
         Msg::RunAutomaticRecoveryBlockedResolveRuntimePending => "没能自动继续：还有一个安全确认在等你回答".into(),
         Msg::RunLoopQuotaAccountChangedSignedOut => "循环已停止：账号已更换或已退出登录。请用 /loop 重新开始。".into(),
-        Msg::RunLoopQuotaUnavailableUnknownRecoveryBudget => "循环已停止：多次重试后额度仍未恢复。稍后用 /loop 重新开始。".into(),
+        Msg::RunLoopQuotaUnavailableUnknownRecoveryBudget => "循环已停止：额度没有恢复。稍后用 /loop 重新开始。".into(),
         Msg::RunLoopQuotaContinuationDispatchFailed => "循环已停止：额度恢复后没能继续。请用 /loop 重新开始。".into(),
         Msg::RunQuotaRestoredContinuingInterruptedIteration => "额度已恢复，正在继续中断的这一轮".into(),
         Msg::RunLoopQuotaRecoveryBlockedBudgetExhausted => "循环已停止：额度没有恢复。稍后用 /loop 重新开始。".into(),

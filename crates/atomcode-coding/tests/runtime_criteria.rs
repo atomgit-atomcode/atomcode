@@ -845,7 +845,7 @@ async fn extra_skill_roots_and_loaded_instruction_status_survive_a_live_reload()
     assert_eq!(
         warnings
             .iter()
-            .filter(|w| w.contains("have changed. This session keeps the old ones"))
+            .filter(|w| w.contains("have changed. Open the session again"))
             .count(),
         1,
         "{warnings:?}"
@@ -1340,7 +1340,7 @@ async fn a_failed_write_to_the_log_stops_the_session() {
             CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Error {
                 message,
                 ..
-            }) => stopped |= message.contains("session was stopped"),
+            }) => stopped |= message.contains("it was stopped"),
             CodingRuntimeEvent::TurnFinished(_) => break,
             _ => {}
         }

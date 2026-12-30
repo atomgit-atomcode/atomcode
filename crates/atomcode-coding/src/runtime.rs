@@ -2555,12 +2555,7 @@ impl CompactionOutcome {
 
     pub fn diagnostic_message(&self) -> Option<String> {
         self.diagnostic.map(|reason| {
-            atomcode_config::i18n::format_compaction_diagnostic(
-                reason.code(),
-                self.bytes_before,
-                self.bytes_after,
-                self.committed,
-            )
+            atomcode_config::i18n::format_compaction_diagnostic(reason.code(), self.committed)
         })
     }
 

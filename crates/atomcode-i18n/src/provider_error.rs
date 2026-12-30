@@ -132,7 +132,6 @@ fn explained_parts() -> &'static [String] {
             Said::StreamRecoveryUnsafeTools,
             Said::StreamRecoveryNoProgress,
             Said::ReasoningLoopStopped,
-            Said::ReasoningLoopBudgetSpent,
             Said::TeamMemberBudgetSpent,
         ];
         LOCALES

@@ -143,30 +143,17 @@ pub fn format_compaction_noop(
 }
 
 /// Safe display-only compaction diagnostics, shared by native and web drivers.
-pub fn format_compaction_diagnostic(
-    code: &str,
-    before: usize,
-    after: usize,
-    committed: bool,
-) -> String {
+pub fn format_compaction_diagnostic(code: &str, committed: bool) -> String {
     // Retrying cannot change this verdict and there is nothing for the user to
-    // fix, and with nothing committed the byte counts are equal by construction.
+    // fix.
     if code == "not_smaller" && !committed {
         return t(Msg::CompactNotSmallerRetained).into_owned();
     }
     let reason = compaction_failure(code);
     t(if committed {
-        Msg::CompactDiagnosticReduced {
-            reason: &reason,
-            before,
-            after,
-        }
+        Msg::CompactDiagnosticReduced { reason: &reason }
     } else {
-        Msg::CompactDiagnosticRetained {
-            reason: &reason,
-            before,
-            after,
-        }
+        Msg::CompactDiagnosticRetained { reason: &reason }
     })
     .into_owned()
 }
@@ -237,10 +224,10 @@ mod tests {
         let _guard = crate::screen::test_lock();
         for locale in [Locale::En, Locale::ZhCn] {
             crate::screen::set_locale(locale);
-            let failed = format_compaction_diagnostic("summary_failed", 100, 100, false);
-            let timeout = format_compaction_diagnostic("summary_timed_out", 100, 100, false);
-            let refused = format_compaction_diagnostic("not_smaller", 100, 100, false);
-            let reduced = format_compaction_diagnostic("summary_failed", 100, 50, true);
+            let failed = format_compaction_diagnostic("summary_failed", false);
+            let timeout = format_compaction_diagnostic("summary_timed_out", false);
+            let refused = format_compaction_diagnostic("not_smaller", false);
+            let reduced = format_compaction_diagnostic("summary_failed", true);
             for code in [
                 "summary_context_exceeded",
                 "summary_incomplete",
@@ -249,7 +236,7 @@ mod tests {
                 "summary_request_rejected",
                 "summary_rate_limited",
             ] {
-                let specific = format_compaction_diagnostic(code, 100, 100, false);
+                let specific = format_compaction_diagnostic(code, false);
                 assert_ne!(specific, failed);
                 assert_ne!(specific, timeout);
             }
@@ -257,10 +244,8 @@ mod tests {
             assert_ne!(failed, refused);
             assert_ne!(failed, reduced);
             assert_ne!(failed, format_compaction_noop(25, 25, false));
-            assert!(failed.contains("100 → 100"));
             assert!(!refused.contains("100 → 100"), "{refused}");
             assert!(!refused.contains("/compact"), "{refused}");
-            assert!(reduced.contains("100 → 50"));
         }
     }
 

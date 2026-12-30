@@ -466,7 +466,7 @@ async fn stream_once(
         }) {
             return Err(RequestError {
                 code: Some(atomcode_kernel::provider::REQUEST_RECOVERY_EXHAUSTED_CODE.into()),
-                ..RequestError::message(t(Msg::ReasoningLoopBudgetSpent))
+                ..RequestError::message(t(Msg::ReasoningLoopStopped))
             });
         }
         if loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst) {
