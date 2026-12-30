@@ -4724,6 +4724,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   background: var(--app-tool-background);
 }
 .notice-stack .notice { border-radius: 0; padding: 9px 16px; }
+/* A file with many mistakes must not push the page off a phone's screen. */
+.config-notice .notice-text { max-height: 30vh; overflow-y: auto; }
+.config-notice ul { margin: 2px 0 0; padding-left: 18px; list-style: disc; }
 .auth-required {
   display: flex;
   align-items: center;

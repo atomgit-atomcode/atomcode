@@ -28,9 +28,15 @@ pub(crate) async fn set_vision_preprocessor(
 
 /// Load config from disk.
 pub(crate) fn load_config() -> Result<Config, String> {
+    load_config_with_warnings().map(|(config, _)| config)
+}
+
+/// [`load_config`], with a line for each setting in the file that did not take
+/// effect: what the terminal says when it starts.
+pub(crate) fn load_config_with_warnings() -> Result<(Config, Vec<String>), String> {
     let path = Config::default_path();
-    match Config::load(&path) {
-        Ok(config) => Ok(config),
+    match Config::load_with_diagnostics(&path) {
+        Ok(loaded) => Ok(loaded),
         Err(e) => {
             let is_missing = e.chain().any(|cause| {
                 cause
@@ -38,7 +44,7 @@ pub(crate) fn load_config() -> Result<Config, String> {
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
             });
             if is_missing {
-                Ok(empty_config())
+                Ok((empty_config(), Vec::new()))
             } else {
                 Err(t(Msg::WebFailedLoadConfig {
                     error: &format!("{:#}", e),
@@ -303,21 +309,33 @@ pub(crate) fn update_config(
 // Handlers
 // ============================================================================
 
+/// The config as just read from the file, and what in it did not take effect.
+#[derive(serde::Serialize)]
+struct ConfigReadResponse {
+    #[serde(flatten)]
+    config: ConfigResponse,
+    config_warnings: Vec<String>,
+}
+
 /// GET /config - Returns sanitized config state.
 pub(crate) async fn get_config() -> impl IntoResponse {
-    let config = match load_config() {
-        Ok(c) => c,
+    let (config, config_warnings) = match load_config_with_warnings() {
+        Ok(loaded) => loaded,
         Err(e) => {
             return json_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
         }
     };
-    Json(config_response(&config)).into_response()
+    Json(ConfigReadResponse {
+        config: config_response(&config),
+        config_warnings,
+    })
+    .into_response()
 }
 
 #[derive(serde::Serialize)]
 struct ConfigReloadResponse {
     #[serde(flatten)]
-    config: ConfigResponse,
+    config: ConfigReadResponse,
     live_provider_sync: crate::live_api::LiveProviderSync,
 }
 
@@ -325,8 +343,8 @@ struct ConfigReloadResponse {
 pub(crate) async fn reload_config(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
 ) -> impl IntoResponse {
-    let config = match load_config() {
-        Ok(c) => c,
+    let (config, config_warnings) = match load_config_with_warnings() {
+        Ok(loaded) => loaded,
         Err(e) => {
             return json_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
         }
@@ -338,7 +356,10 @@ pub(crate) async fn reload_config(
     // request pick the new model immediately.
     state.cue_providers.clear();
     Json(ConfigReloadResponse {
-        config: config_response(&config),
+        config: ConfigReadResponse {
+            config: config_response(&config),
+            config_warnings,
+        },
         live_provider_sync: live,
     })
     .into_response()

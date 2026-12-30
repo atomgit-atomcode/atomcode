@@ -10233,6 +10233,23 @@ pub async fn run_standalone_server(opts: ServerOpts) -> anyhow::Result<()> {
     run_server_inner(opts, true).await
 }
 
+/// What the config file asked for that is not in effect, for the terminal the
+/// server was started from; `None` when all of it is.
+fn config_startup_notice(loaded: Result<(Config, Vec<String>), String>) -> Option<String> {
+    let warnings = match loaded {
+        Ok((_, warnings)) => warnings,
+        Err(unreadable) => return Some(unreadable),
+    };
+    let lines: Vec<String> = warnings.iter().map(|line| format!("  - {line}")).collect();
+    (!lines.is_empty()).then(|| {
+        t(Msg::CliSomeSettingsNotInEffect {
+            config_path: &Config::default_path().display().to_string(),
+            warning_list: &lines.join("\n"),
+        })
+        .into_owned()
+    })
+}
+
 async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -10310,6 +10327,13 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             None,
             config_language,
         ));
+    }
+    // Whoever started it from a terminal reads here what the page shows from
+    // `GET /config`. After the locale: the lines are worded as they are read.
+    if !quiet {
+        if let Some(notice) = config_startup_notice(api_config::load_config_with_warnings()) {
+            eprintln!("{}", t(Msg::CliWarning { notice: &notice }));
+        }
     }
     // An embedded TUI has already published its live mode. A standalone daemon
     // seeds the same default before accepting chat/live requests.
@@ -12456,6 +12480,59 @@ mod tests {
             },
             "test".into(),
         )
+    }
+
+    /// A page has no startup screen to read: what the file asked for and did not
+    /// get travels with the config, and to the terminal the server started from.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ignored_settings_reach_the_page_and_the_terminal() {
+        use axum::response::IntoResponse;
+        let _home = ScopedChatHome::new();
+        let read = || async {
+            let response = api_config::get_config().await.into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                status,
+                body,
+                config_startup_notice(api_config::load_config_with_warnings()),
+            )
+        };
+
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::OK, "no file yet is a fresh install");
+        assert_eq!(body["config_warnings"], serde_json::json!([]));
+        assert_eq!(notice, None);
+
+        let path = Config::default_path();
+        std::fs::write(
+            &path,
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_atempts = 31337\n\
+             [providers.broken]\napi_key = \"fixture-secret\"\n",
+        )
+        .unwrap();
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["providers"].is_array(), "beside the config: {body}");
+        let warnings = body["config_warnings"].to_string();
+        let notice = notice.unwrap();
+        for told in ["retry_atempts", "retry_attempts", "[providers.broken]"] {
+            assert!(warnings.contains(told), "{told}: {warnings}");
+            assert!(notice.contains(told), "{told}: {notice}");
+        }
+        for private in ["31337", "fixture-secret"] {
+            assert!(!body.to_string().contains(private), "{body}");
+            assert!(!notice.contains(private), "{notice}");
+        }
+
+        std::fs::write(&path, "[lsp]\nenabled = \"sometimes\"\n").unwrap();
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"].as_str(), notice.as_deref());
+        assert!(notice.is_some_and(|notice| notice.contains("config.toml")));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

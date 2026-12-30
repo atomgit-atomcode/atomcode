@@ -9,6 +9,7 @@ import './index.css';
 import { AuthRequired } from './components/AuthRequired';
 import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
+import { ConfigNotice } from './components/ConfigNotice';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Toasts } from './components/Toasts';
 import { Questions } from './components/Questions';
@@ -126,10 +127,11 @@ function NoticeStack() {
   }, []);
   return (
     <div class="notice-stack" ref={ref}>
-      {/* Both can be true at once (an old WebView *and* an unsigned build); they
-          stack in flow so neither draws on top of the other. */}
+      {/* Several can be true at once (an old WebView *and* an unsigned build);
+          they stack in flow so none draws on top of another. */}
       <CompatNotice />
       <GatewayNotice />
+      <ConfigNotice />
     </div>
   );
 }

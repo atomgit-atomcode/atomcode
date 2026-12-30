@@ -16,7 +16,7 @@ import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
 import type { ProjectState } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
-import { getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
+import { ApiCallError, getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
 import { Notice } from './components/Notice';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -30,6 +30,7 @@ import { showToast } from './lib/toast';
 import { lazyPanel, preloadPanels } from './lib/lazyPanel';
 import { loadMathEngine } from './lib/mathEngine';
 import { applyConfigDefaults, initNotificationPermissionPrompt } from './lib/notifications';
+import { configUnreadable } from './lib/configNotice';
 import { sessionMessagesToMarkdownLines } from './lib/historyMessages';
 import { ArtifactWorkspaceProvider } from './components/TurnArtifactsCard';
 import { FileViewerContext, type FileViewerRoute, type FileViewerView } from './lib/fileViewer';
@@ -413,8 +414,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         if (cancelled) return;
         applyConfigDefaults(cfg.notifications);
       })
-      .catch(() => {
-        /* 配置不可用时继续使用前端默认值 */
+      .catch((error) => {
+        // 继续使用前端默认值。连不上另有提示；500 是文件读不了，此时没有模型可用，要说明原因。
+        if (!cancelled && error instanceof ApiCallError && error.status === 500) configUnreadable(error.message);
       });
     if (!initialProject) getProject()
       .then((p) => {

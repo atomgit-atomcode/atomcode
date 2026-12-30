@@ -29,6 +29,7 @@
     "test:turn-recap": "node scripts/turn-recap-e2e.mjs",
     "test:history-pagination": "node scripts/history-pagination-e2e.mjs",
     "test:context": "node scripts/context-summary-e2e.mjs",
+    "test:config-notice": "node scripts/config-notice-e2e.mjs",
     "test:workbench": "node scripts/workbench-e2e.mjs",
     "test:git-panel": "node scripts/git-panel-e2e.mjs",
     "test:workbench-refresh": "node scripts/workbench-refresh-e2e.mjs",

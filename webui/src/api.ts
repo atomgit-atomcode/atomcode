@@ -1,5 +1,6 @@
 import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
 import { SaidError, httpFailureText, pageText } from './lib/httpFailure.ts';
+import { configRead } from './lib/configNotice.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -802,11 +803,16 @@ export interface ConfigInfo {
   reasoning_effort_levels?: string[];
   /** 完成通知配置；旧 daemon 未暴露时为 undefined，前端回退默认值。 */
   notifications?: NotificationConfigInfo;
+  /** One line for each setting in the file that did not take effect. Only on
+   * the answers that read it: `GET /config` and `POST /config/reload`. */
+  config_warnings?: string[];
 }
 
 export async function getConfig(): Promise<ConfigInfo> {
   const resp = await apiFetch('/config', { headers: authHeaders() });
-  return readJson(resp);
+  const config = await readJson<ConfigInfo>(resp);
+  configRead(config.config_warnings);
+  return config;
 }
 
 export async function saveVisionPreprocessor(provider: string): Promise<ConfigInfo> {
@@ -829,7 +835,9 @@ export async function postConfigReload(): Promise<ConfigReloadResult> {
     method: 'POST',
     headers: authHeaders(),
   });
-  return readJson(resp);
+  const config = await readJson<ConfigReloadResult>(resp);
+  configRead(config.config_warnings);
+  return config;
 }
 
 // --- Projects types ---

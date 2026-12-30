@@ -93,7 +93,7 @@ hover = "on"
 
 这些字段都可省略。服务级 features 覆盖全局默认。
 
-`[lsp.servers.<扩展名>]` 里不认识的选项名会被忽略，终端启动和运行 `atomcode lsp probe` 时按名字提示，拼写接近时给出正确写法；`init_options` 和 `settings` 里的内容原样交给语言服务器，不检查。
+`[lsp.servers.<扩展名>]` 里不认识的选项名会被忽略，终端启动、打开网页端和运行 `atomcode lsp probe` 时按名字提示，拼写接近时给出正确写法；`init_options` 和 `settings` 里的内容原样交给语言服务器，不检查。
 
 - init_options_mode：off 不读、不发送初始化参数；auto（默认）有配置来源才发送，文件缺失则跳过并在 probe 中说明；on 要求能够得到初始化参数，否则报错。文件存在但无效时，auto 也报错。
 - disabled=true：停用该语言服务并保留声明。
