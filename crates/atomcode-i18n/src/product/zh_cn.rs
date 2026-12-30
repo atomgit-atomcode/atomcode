@@ -293,17 +293,18 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         // ── 帮助 ──
         Msg::HelpAvailableCommands =>
             "  可用命令：\n".into(),
-        Msg::HelpGroupOther => "【其他】".into(),
-        Msg::HelpGroupScreen => "【界面】".into(),
         Msg::HelpGroupSession => "【会话】".into(),
-        Msg::HelpGroupConfig => "【配置】".into(),
-        Msg::HelpGroupMode => "【模式】".into(),
-        Msg::HelpGroupInfo => "【信息】".into(),
         Msg::HelpGroupTask => "【任务】".into(),
+        Msg::HelpGroupCode => "【代码】".into(),
+        Msg::HelpGroupMode => "【模式】".into(),
+        Msg::HelpGroupMemory => "【记忆】".into(),
+        Msg::HelpGroupConfig => "【配置】".into(),
+        Msg::HelpGroupScreen => "【界面】".into(),
         Msg::HelpGroupContent => "【内容】".into(),
-        Msg::HelpGroupVersion => "【版本】".into(),
-        Msg::HelpGroupPlugin => "【插件】".into(),
-        Msg::HelpGroupSkill => "【技能】".into(),
+        Msg::HelpGroupDevices => "【多端】".into(),
+        Msg::HelpGroupInfo => "【信息】".into(),
+        Msg::HelpGroupExtension => "【扩展】".into(),
+        Msg::HelpGroupOther => "【其他】".into(),
         Msg::KeybindingsHelp => r#"  键盘快捷键
 
   ── 输入 ──

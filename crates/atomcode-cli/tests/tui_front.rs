@@ -1260,6 +1260,8 @@ async fn the_launchers_own_commands_are_in_the_menu() {
 
 /// The retired screen's command table is a frozen input, not a second catalog.
 /// Run the event loop: runtime-owned commands arrive through Described events.
+/// With every command there at once, this is also where each is checked to have
+/// a group in `/help`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(atomcode_home)]
 async fn every_retired_command_has_a_live_replacement() {
@@ -1316,11 +1318,21 @@ async fn every_retired_command_has_a_live_replacement() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let ungrouped: Vec<_> = commands
+        .help_listed()
+        .into_iter()
+        .filter(|c| c.category == atomcode_tui::command::Category::Other)
+        .map(|c| c.name)
+        .collect();
     running.abort();
     let _ = running.await;
     assert!(
         missing.is_empty(),
         "retired commands without live replacements: {missing:?}"
+    );
+    assert!(
+        ungrouped.is_empty(),
+        "`/help` lists these under no group of their own: {ungrouped:?}"
     );
     assert_eq!(
         count.0.load(Ordering::SeqCst),

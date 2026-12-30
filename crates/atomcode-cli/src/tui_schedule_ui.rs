@@ -10,7 +10,7 @@ use atomcode_schedule::{
     Definition, RunEvent,
 };
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     keymap::Action,
     overlay::Choice,
     plugin::AgentClientSvc,
@@ -62,7 +62,8 @@ impl CommandSet for ScheduleCommands {
             "schedule",
             "[new | task]".into(),
             tr(Msg::AutomationManage).into(),
-        )]
+        )
+        .with_category(Category::Task)]
     }
     fn hidden(&self) -> Vec<Command> {
         vec![Command::said(

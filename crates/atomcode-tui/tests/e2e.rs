@@ -9158,7 +9158,7 @@ async fn the_command_a_host_names_for_an_unready_session_is_the_one_that_runs() 
     // The end of the list rather than the start: `/help` is longer than 24
     // rows, so what is on screen is its tail.
     assert!(
-        screen.contains("/whoami"),
+        screen.contains("/toolbox"),
         "the command the host named ran — this is `/help`'s output:\n{screen}"
     );
     task.abort();

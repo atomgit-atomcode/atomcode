@@ -311,17 +311,18 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── Help ──
         Msg::HelpAvailableCommands =>
             "  Available commands:\n".into(),
-        Msg::HelpGroupOther => "[Other]".into(),
-        Msg::HelpGroupScreen => "[Screen]".into(),
         Msg::HelpGroupSession => "[Session]".into(),
-        Msg::HelpGroupConfig => "[Config]".into(),
+        Msg::HelpGroupTask => "[Tasks]".into(),
+        Msg::HelpGroupCode => "[Code]".into(),
         Msg::HelpGroupMode => "[Mode]".into(),
-        Msg::HelpGroupInfo => "[Info]".into(),
-        Msg::HelpGroupTask => "[Task]".into(),
+        Msg::HelpGroupMemory => "[Memory]".into(),
+        Msg::HelpGroupConfig => "[Config]".into(),
+        Msg::HelpGroupScreen => "[Screen]".into(),
         Msg::HelpGroupContent => "[Content]".into(),
-        Msg::HelpGroupVersion => "[Version]".into(),
-        Msg::HelpGroupPlugin => "[Plugin]".into(),
-        Msg::HelpGroupSkill => "[Skill]".into(),
+        Msg::HelpGroupDevices => "[Devices]".into(),
+        Msg::HelpGroupInfo => "[Info]".into(),
+        Msg::HelpGroupExtension => "[Extensions]".into(),
+        Msg::HelpGroupOther => "[Other]".into(),
         Msg::KeybindingsHelp => r#"  Keyboard shortcuts
 
   ── Input ──

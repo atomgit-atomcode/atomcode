@@ -70,27 +70,47 @@ pub struct Command {
     /// *dispatch* (refuse a bare run). A command can be `Required` and yet
     /// not `require_arg`, or vice versa.
     pub args_requirement: ArgsRequirement,
-    /// Category for grouping in `/help` display. Commands with the same
-    /// category are grouped together under one header. `None` means "no
-    /// category" — rendered under the localized "Other" group at the end.
-    ///
-    /// The group order is a rendering decision and lives in the renderer as
-    /// an explicit list (`HELP_GROUP_ORDER` in `commands.rs`), not here: the
-    /// variants below carry no ordering meaning, and the two tables'
-    /// declaration order must not leak into what the person reads.
-    pub category: Option<Category>,
+    /// The group `/help` lists this under.
+    pub category: Category,
 }
 
-/// A `/help` group header, read from the product word table. The group's
-/// title — brackets and all — is one localized entry, so the renderer never
-/// hardcodes a bracket style of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Category(pub PMsg<'static>);
+/// The groups of `/help`, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Session,
+    Task,
+    Code,
+    Mode,
+    Memory,
+    Config,
+    Screen,
+    Content,
+    /// The same conversation from a browser, a phone or the desktop app.
+    Devices,
+    Info,
+    /// Plugins, skills, tools, and the commands a person installed.
+    Extension,
+    /// A command nobody placed. No shipped command belongs here.
+    Other,
+}
 
 impl Category {
-    /// The group header, in the locale in force.
+    /// The group's header, brackets included, in the locale in force.
     pub fn title(self) -> std::borrow::Cow<'static, str> {
-        pt(self.0)
+        pt(match self {
+            Self::Session => PMsg::HelpGroupSession,
+            Self::Task => PMsg::HelpGroupTask,
+            Self::Code => PMsg::HelpGroupCode,
+            Self::Mode => PMsg::HelpGroupMode,
+            Self::Memory => PMsg::HelpGroupMemory,
+            Self::Config => PMsg::HelpGroupConfig,
+            Self::Screen => PMsg::HelpGroupScreen,
+            Self::Content => PMsg::HelpGroupContent,
+            Self::Devices => PMsg::HelpGroupDevices,
+            Self::Info => PMsg::HelpGroupInfo,
+            Self::Extension => PMsg::HelpGroupExtension,
+            Self::Other => PMsg::HelpGroupOther,
+        })
     }
 }
 
@@ -146,7 +166,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: None,
+            category: Category::Other,
         }
     }
     pub const fn taking(name: &'static str, takes: &'static str, about: &'static str) -> Self {
@@ -159,7 +179,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: None,
+            category: Category::Other,
         }
     }
     /// The same, described by the language table.
@@ -180,7 +200,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: None,
+            category: Category::Other,
         }
     }
     /// [`said`](Self::said) for a command that takes something.
@@ -198,7 +218,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
-            category: None,
+            category: Category::Other,
         }
     }
 
@@ -208,10 +228,9 @@ impl Command {
         self
     }
 
-    /// The same command, grouped under this category in `/help`. See
-    /// [`category`](Self::category).
+    /// The same command, listed under this group in `/help`.
     pub const fn with_category(mut self, category: Category) -> Self {
-        self.category = Some(category);
+        self.category = category;
         self
     }
 

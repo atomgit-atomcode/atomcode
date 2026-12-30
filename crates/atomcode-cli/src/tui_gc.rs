@@ -10,7 +10,7 @@ use atomcode_capabilities::session::manager::{SessionGcCandidate, SessionOrigin}
 use atomcode_capabilities::session::{CatalogPresence, SessionManager};
 use atomcode_i18n::screen::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::plugin::CommandsSvc;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -76,11 +76,10 @@ impl CommandSet for GcCommands {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![Command::said_taking(
-            "gc",
-            "[--apply]".into(),
-            t(Msg::GcAbout),
-        )]
+        vec![
+            Command::said_taking("gc", "[--apply]".into(), t(Msg::GcAbout))
+                .with_category(Category::Session),
+        ]
     }
 
     async fn run(&self, _: &str, args: &str, _: &Context) -> Outcome {

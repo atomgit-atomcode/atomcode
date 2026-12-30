@@ -4,7 +4,7 @@ use atomcode_harness::seams::UiSvc;
 use atomcode_i18n::product::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     plugin::{CommandsSvc, RepaintSvc},
 };
 use serde_json::Value;
@@ -93,7 +93,8 @@ impl CommandSet for GrapeCommands {
             "grape",
             "[connect|status|disconnect|cancel]".into(),
             t(Msg::CmdCatalogGrape),
-        )]
+        )
+        .with_category(Category::Config)]
     }
     async fn run(&self, _: &str, args: &str, ctx: &Context) -> Outcome {
         // Parse cancel/help without opening the credential store or waiting for network I/O.

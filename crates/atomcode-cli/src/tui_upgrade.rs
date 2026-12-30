@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use atomcode_config::i18n::{t, Msg};
 use atomcode_harness::seams::{UiSvc, UserInterface};
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandOption, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandOption, CommandSet, Outcome};
 use atomcode_tui::plugin::{CommandsSvc, UpdateCheckSvc};
 use atomcode_tui::update::UpdateCheck;
 use atomcode_updater::UpgradeEvent;
@@ -477,6 +477,7 @@ fn upgrade_command() -> Command {
         CommandOption::new("--force", t(Msg::UpgradeOptForce)),
         CommandOption::new("rollback", t(Msg::UpgradeOptRollback)),
     ])
+    .with_category(Category::Info)
 }
 
 /// A new binary is in place: leave it to the launcher to start it once this

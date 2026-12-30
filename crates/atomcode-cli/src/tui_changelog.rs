@@ -25,7 +25,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use atomcode_config::changelog::{self, Release, Seen, Version};
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::keymap::Action;
 use atomcode_tui::plugin::CommandsSvc;
 use atomcode_tui::sheet::{Doc, DocTab, List, Piece, Row, Sheet, Tone};
@@ -79,11 +79,10 @@ impl CommandSet for Changelog {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![Command::said_taking(
-            "changelog",
-            "[version]".into(),
-            tr(SMsg::CmdAboutChangelog),
-        )]
+        vec![
+            Command::said_taking("changelog", "[version]".into(), tr(SMsg::CmdAboutChangelog))
+                .with_category(Category::Info),
+        ]
     }
 
     async fn run(&self, _name: &str, args: &str, _ctx: &Context) -> Outcome {

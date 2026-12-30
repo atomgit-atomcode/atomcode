@@ -4,7 +4,7 @@ use atomcode_harness::seams::UiSvc;
 use atomcode_i18n::product::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     keymap::Action,
     plugin::{CommandsSvc, RepaintSvc, SecretInputSvc},
     sheet::{List, Piece, Row, Sheet, Tone},
@@ -258,6 +258,7 @@ impl CommandSet for GitAuthCommands {
             t(Msg::CmdCatalogGitAuthUsage),
             t(Msg::CmdCatalogGitAuth),
         )
+        .with_category(Category::Config)
         .taking_a_secret()]
     }
     async fn run(&self, _: &str, args: &str, ctx: &Context) -> Outcome {

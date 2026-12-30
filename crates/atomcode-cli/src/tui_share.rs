@@ -686,13 +686,15 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
     }
 
     fn commands(&self) -> Vec<atomcode_tui::command::Command> {
-        use atomcode_tui::command::Command;
-        vec![
+        use atomcode_tui::command::{Category, Command};
+        [
             Command::said_taking("webui", tr(SMsg::WebuiTakes), tr(SMsg::CmdAboutWebui)),
             Command::said_taking("sync", tr(SMsg::SyncTakes), tr(SMsg::CmdAboutSync)),
             Command::said_taking("app", tr(SMsg::AppTakes), tr(SMsg::CmdAboutApp)),
             Command::said("desktop", tr(SMsg::CmdAboutDesktop)),
         ]
+        .map(|command| command.with_category(Category::Devices))
+        .into()
     }
 
     /// 配对屏关掉时交回来的那一行;见 [`PAIRED`]。

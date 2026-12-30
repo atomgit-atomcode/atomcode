@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use atomcode_config::proxy::{ModelProxyMode, ProxyConfig, ProxyMode};
 use atomcode_host_api::HostCommand;
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::keymap::Action;
 use atomcode_tui::plugin::{AgentClientSvc, CommandsSvc};
 use atomcode_tui::sheet::{List, Row, Sheet};
@@ -84,11 +84,10 @@ impl CommandSet for ProxyCommands {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![Command::said_taking(
-            COMMAND,
-            tr(SMsg::ProxyTakes),
-            tr(SMsg::CmdAboutProxy),
-        )]
+        vec![
+            Command::said_taking(COMMAND, tr(SMsg::ProxyTakes), tr(SMsg::CmdAboutProxy))
+                .with_category(Category::Config),
+        ]
     }
 
     async fn run(&self, _name: &str, args: &str, ctx: &Context) -> Outcome {
