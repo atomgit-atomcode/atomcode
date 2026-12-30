@@ -33,6 +33,7 @@
     "test:git-panel": "node scripts/git-panel-e2e.mjs",
     "test:workbench-refresh": "node scripts/workbench-refresh-e2e.mjs",
     "test:scroll-ime": "node scripts/scroll-ime-e2e.mjs",
+    "test:turn-nav": "node scripts/turn-nav-e2e.mjs",
     "test:turn-anchor": "node scripts/turn-anchor-e2e.mjs",
     "test:model-controls": "node scripts/model-controls-e2e.mjs",
     "test:mobile-model-collapse": "node scripts/mobile-model-collapse-e2e.mjs",

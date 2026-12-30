@@ -108,7 +108,7 @@ try {
   await historyLoaded;
   await page.waitForFunction(() => {
     const entries = [...document.querySelectorAll('.turn-nav-node')];
-    const matching = entries.filter(entry => entry.title.includes('New anchored question'));
+    const matching = entries.filter(entry => entry.getAttribute('aria-label').includes('New anchored question'));
     return matching.length === 1 && matching[0].getAttribute('aria-current') === 'location';
   });
   await input.fill('Long prompt\n'+'A line of requirements\n'.repeat(80));

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveTurnNavigation, navigationSummary, turnWindow, turnAtReadingLine } from './turnNavigation.ts';
+import { deriveTurnNavigation, navigationSummary, navigationTime, replyOpening, turnWindow, turnAtReadingLine } from './turnNavigation.ts';
 const message = (role: string, text = '', extra = {}) => ({ role, parts: [{ kind: 'text', text }], ...extra });
 test('maps user anchors exactly, including identical prompts and transparent notices/tools', () => {
   const rows = deriveTurnNavigation([message('assistant', 'orphan'), message('user', 'repeat'),
@@ -8,7 +8,7 @@ test('maps user anchors exactly, including identical prompts and transparent not
     { role: 'assistant', parts: [{ kind: 'tool' }] }, message('assistant', 'second'),
     message('user', 'repeat'), message('assistant', 'next')]);
   assert.deepEqual(rows.map(r => [r.messageIndex, r.endIndex, r.user, r.assistant]),
-    [[1, 5, 'repeat', 'First second'], [6, 7, 'repeat', 'next']]);
+    [[1, 5, 'repeat', 'second'], [6, 7, 'repeat', 'next']]);
   assert.notEqual(rows[0].key, rows[1].key);
 });
 test('preserves retained provenance and pending/image-only user nodes without inventing text', () => {
@@ -32,6 +32,20 @@ test('summaries are bounded and whitespace normalized', () => {
   assert.equal(navigationSummary(' a\n b\t c '), 'a b c');
   assert.equal(navigationSummary('123456', 3), '123…');
   assert.ok(deriveTurnNavigation([message('user', 'x'.repeat(10000))])[0].user.length <= 161);
+});
+test('a turn is previewed by its last reply, as text, line by line', () => {
+  const said = (...parts: { kind: string; text?: string }[]) => deriveTurnNavigation([message('user', 'q'), { role: 'assistant', parts }])[0].assistant;
+  assert.equal(said({ kind: 'text', text: 'Let me look.' }, { kind: 'tool' }, { kind: 'text', text: '## Done\n\n**v1** is `out`' }), 'Done\nv1 is out');
+  assert.equal(said({ kind: 'text', text: 'Let me look.' }, { kind: 'tool' }, { kind: 'text', text: ' \n' }), 'Let me look.');
+  assert.equal(replyOpening('a\n```sh\n---\nb\n- c\nd'), 'a\nb\n- c…', 'more follows');
+  assert.equal(replyOpening(''), '');
+});
+test('the time of a prompt carries its date on another day', () => {
+  const at = new Date(2026, 11, 29, 9, 5).getTime();
+  assert.equal(navigationTime(at, new Date(2026, 11, 29, 23, 59).getTime()), '09:05');
+  assert.equal(navigationTime(at, new Date(2026, 11, 30, 0, 0).getTime()), '12-29 09:05');
+  assert.equal(navigationTime(undefined), '');
+  assert.equal(navigationTime(0), '');
 });
 test('rail windows stay bounded for thousands of turns and include the last item', () => {
   assert.deepEqual(turnWindow(0, 0, 300, 24), { start: 0, end: 0 });

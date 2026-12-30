@@ -4944,10 +4944,23 @@ button.connection-status {
 }
 .turn-nav-track { position: relative; }
 .turn-nav-node { position: absolute; left: 0; width: 100%; display: flex; align-items: center; gap: 10px; padding: 0 8px; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
-.turn-nav-mark { width: 14px; height: 2px; flex-shrink: 0; border-radius: 2px; background: currentColor; opacity: .35; transition: opacity .15s, height .15s; }
+.turn-nav-mark { width: 14px; height: 2px; flex-shrink: 0; border-radius: 2px; background: currentColor; opacity: .35; transition: opacity .12s, width .12s; }
 .turn-nav-node:hover, .turn-nav-node:focus-visible { background: var(--app-secondary-background); color: var(--app-primary-foreground); }
 .turn-nav-node.is-active .turn-nav-mark { opacity: 1; width: 18px; background: var(--app-primary-foreground); }
+/* Folded, the marks hang from the edge and grow towards the pointer, as in the terminal. */
+.turn-nav-rail:not(.is-expanded) .turn-nav-node { justify-content: flex-end; padding: 0 8px 0 0; }
+.turn-nav-rail:not(.is-expanded) .turn-nav-node:hover { background: transparent; }
+.turn-nav-rail .turn-nav-node.near-2 .turn-nav-mark { width: 18px; }
+.turn-nav-rail .turn-nav-node.near-1 .turn-nav-mark { width: 21px; }
+.turn-nav-rail .turn-nav-node.near-0 .turn-nav-mark { width: 24px; opacity: 1; }
 .turn-nav-node.is-undone .turn-nav-mark { opacity: .3; background: transparent; border-top: 2px dashed currentColor; }
+/* What the turn was, beside its mark. It takes no clicks: the text under it stays selectable. */
+.turn-nav-card { position: absolute; right: calc(100% + 8px); transform: translateY(-50%); box-sizing: border-box; width: 320px; padding: 10px 14px; border: 1px solid var(--app-menu-border); border-radius: 12px; background: var(--app-menu-background); color: var(--app-primary-foreground); box-shadow: 0 6px 24px rgb(0 0 0 / 12%); font-size: 13px; line-height: 1.6; pointer-events: none; }
+.turn-nav-card-head { display: flex; align-items: baseline; gap: 12px; }
+.turn-nav-card-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.turn-nav-card-head time { flex: none; color: var(--app-caption-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
+.turn-nav-card p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 2px 0 0; color: var(--app-secondary-foreground); white-space: pre-line; overflow-wrap: anywhere; }
+.turn-nav-card em { font-style: normal; }
 .turn-nav-summary { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
 .turn-nav-summary > span, .turn-nav-summary small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .turn-nav-summary > span { font-size: 12px; color: var(--app-primary-foreground); }
