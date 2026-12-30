@@ -819,6 +819,30 @@ mod tests {
             .contains("disabled"));
     }
 
+    #[test]
+    fn retry_settings_are_accepted_up_to_their_ends_and_no_further() {
+        let mut config = missing_binary_registry().get("rs").unwrap().clone();
+        for (attempts, interval, accepted) in [
+            (1, 0, true),
+            (5, 10_000, true),
+            (0, 0, false),
+            (6, 0, false),
+            (1, 10_001, false),
+        ] {
+            config.options.retry_attempts = Some(attempts);
+            config.options.retry_interval_ms = Some(interval);
+            let mut registry = LspServerRegistry::empty();
+            registry.insert("rs", config.clone());
+            assert_eq!(
+                LspManager::with_registry(registry)
+                    .check_query(Path::new("main.rs"), "hover")
+                    .is_ok(),
+                accepted,
+                "{attempts} attempts, {interval} ms"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn empty_query_retries_hit_and_retains_last_empty_result() {
         for (attempts, hit, expected) in [(1, 2, 1), (3, 2, 2), (3, 9, 3)] {

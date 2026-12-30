@@ -2876,7 +2876,7 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
                     .map(|warning| format!("  - {warning}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let notice = t(Msg::CliSomeProviderSectionsNotLoaded {
+                let notice = t(Msg::CliSomeSettingsNotInEffect {
                     config_path: &config_path.display().to_string(),
                     warning_list: &warning_list.to_string(),
                 })

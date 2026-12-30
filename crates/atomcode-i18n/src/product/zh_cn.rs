@@ -2585,8 +2585,8 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliInvalidAcpConfiguration { config_path } => {
             format!("{config_path} 中的 ACP 配置无效").into()
         }
-        Msg::CliSomeProviderSectionsNotLoaded { config_path, warning_list } => {
-            format!("{config_path} 中有些 Provider 配置未能加载：\n{warning_list}").into()
+        Msg::CliSomeSettingsNotInEffect { config_path, warning_list } => {
+            format!("{config_path} 中有些配置没有生效：\n{warning_list}").into()
         }
         Msg::CliFailedLoadUsingDefaultConfiguration { config_path, error } => {
             format!("加载 {config_path} 失败（{error}），改用默认配置。").into()
@@ -3486,6 +3486,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::ConfigFailedParseConfig { path } => format!("解析配置失败：{path}").into(),
         Msg::ConfigProvidersIgnored { name, error } => {
             format!("已忽略 [providers.{name}]：{error}").into()
+        }
+        Msg::ConfigUnknownLspServerOption { extension, key, meant } => {
+            let hint = meant.map(|meant| format!("，是不是想写 {meant}？")).unwrap_or_default();
+            format!("[lsp.servers.{extension}] 里没有 {key} 这个选项，已忽略{hint}").into()
         }
         Msg::ConfigDefaultProviderUnavailableUsing { unavailable, fallback } => {
             format!("default_provider「{unavailable}」不可用，改用「{fallback}」").into()

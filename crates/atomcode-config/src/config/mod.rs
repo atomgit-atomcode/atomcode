@@ -3041,6 +3041,32 @@ fn render_hooks_json_section() -> String {
     out
 }
 
+/// One line for each key of a `[lsp.servers.<ext>]` table nothing reads.
+fn lsp_option_warnings(document: &toml::Value) -> Vec<String> {
+    let servers = document
+        .get("lsp")
+        .and_then(|lsp| lsp.get("servers"))
+        .and_then(toml::Value::as_table);
+    let mut warnings = Vec::new();
+    for (extension, server) in servers.into_iter().flatten() {
+        // A server that is no table fails the load of the whole file.
+        let Some(server) = server.as_table() else {
+            continue;
+        };
+        for (key, meant) in crate::lsp_registry::LspServerConfig::unknown_keys(server) {
+            warnings.push(
+                t(Msg::ConfigUnknownLspServerOption {
+                    extension,
+                    key: &key,
+                    meant: meant.as_deref(),
+                })
+                .into_owned(),
+            );
+        }
+    }
+    warnings
+}
+
 impl Config {
     /// Context window of the active selection, resolved through the single
     /// [`Self::resolve_model`] boundary (§14.1) so the displayed window can never
@@ -3089,6 +3115,17 @@ impl Config {
             .into_owned()
         })?;
         Self::parse_disk_content_tolerant(&content, path)
+    }
+
+    /// What `[lsp.servers.*]` of the file at `path` says that nothing reads, as
+    /// [`Self::load_with_diagnostics`] tells it. Only reads: nothing when the
+    /// file cannot be, which the load itself reports.
+    pub fn lsp_option_warnings(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str(&content).ok())
+            .map(|document| lsp_option_warnings(&document))
+            .unwrap_or_default()
     }
 
     pub(crate) fn parse_disk_content(content: &str, path: &Path) -> Result<Self> {
@@ -3147,6 +3184,8 @@ impl Config {
                 }
             }
         }
+
+        warnings.extend(lsp_option_warnings(&document));
 
         let mut config: Config = document.try_into().with_context(|| {
             t(Msg::ConfigFailedParseConfig {
@@ -3822,6 +3861,47 @@ kind = "claude-code"
         let outcome = Config::seed_user_config(&target, Some(&seed));
         assert!(matches!(outcome, SeedOutcome::Invalid(_)));
         assert!(!target.exists(), "a bad seed must not create a config");
+    }
+
+    /// Issue #1942: a misspelled server option used to be dropped in silence.
+    /// It is told and the rest still counts: refusing the file over it would
+    /// cost the person every other setting.
+    #[test]
+    fn a_misspelled_lsp_server_option_is_told_and_costs_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |servers: &str| {
+            std::fs::write(&path, format!("default_model = \"kept\"\n{servers}")).unwrap();
+            let (config, warnings) = Config::load_with_diagnostics(&path).unwrap();
+            assert_eq!(config.default_model.as_deref(), Some("kept"));
+            (config, warnings)
+        };
+
+        let (config, warnings) = load(
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_atempts = 31337\n\
+             retry_interval_ms = 10\n",
+        );
+        let options = &config.lsp.servers["rs"].options;
+        assert_eq!(options.retry_attempts, None);
+        assert_eq!(options.retry_interval_ms, Some(10));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for part in ["lsp.servers.rs", "retry_atempts", "retry_attempts"] {
+            assert!(warnings[0].contains(part), "{part}: {warnings:?}");
+        }
+        assert!(!warnings[0].contains("31337"), "no value: {warnings:?}");
+
+        // Spelled right, and what goes to the language server as it is.
+        let (config, warnings) = load(
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_attempts = 3\n\
+             [lsp.servers.rs.settings]\nretry_atempts = 1\n\
+             [lsp.servers.rs.init_options.cargo]\nfeaturez = \"all\"\n",
+        );
+        assert_eq!(
+            config.lsp.servers["rs"].options.retry_attempts,
+            Some(3),
+            "{warnings:?}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

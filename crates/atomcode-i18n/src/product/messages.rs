@@ -3786,7 +3786,7 @@ pub enum Msg<'a> {
     CliInvalidAcpConfiguration {
         config_path: &'a str,
     },
-    CliSomeProviderSectionsNotLoaded {
+    CliSomeSettingsNotInEffect {
         config_path: &'a str,
         warning_list: &'a str,
     },
@@ -4913,6 +4913,13 @@ pub enum Msg<'a> {
     ConfigProvidersIgnored {
         name: &'a str,
         error: &'a str,
+    },
+    /// A key of `[lsp.servers.<extension>]` nothing reads, by name only: its
+    /// value may be private.
+    ConfigUnknownLspServerOption {
+        extension: &'a str,
+        key: &'a str,
+        meant: Option<&'a str>,
     },
     ConfigDefaultProviderUnavailableUsing {
         unavailable: &'a str,

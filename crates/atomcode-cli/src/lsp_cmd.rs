@@ -60,6 +60,10 @@ pub async fn run(
     }
     let config = atomcode_config::Config::load_strict(config_path)
         .context(t(Msg::CliLoadLspConfiguration))?;
+    // Beside the answer, not in it: stdout is one JSON value.
+    for notice in atomcode_config::Config::lsp_option_warnings(config_path) {
+        eprintln!("{}", t(Msg::CliWarning { notice: &notice }));
+    }
     if !config.lsp.enabled {
         bail!(t(Msg::CliLocalLspDisabledSetLspEnabled));
     }

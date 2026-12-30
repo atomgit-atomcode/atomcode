@@ -2727,8 +2727,8 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliInvalidAcpConfiguration { config_path } => {
             format!("invalid ACP configuration at {config_path}").into()
         }
-        Msg::CliSomeProviderSectionsNotLoaded { config_path, warning_list } => {
-            format!("Some provider sections in {config_path} could not be loaded:\n{warning_list}").into()
+        Msg::CliSomeSettingsNotInEffect { config_path, warning_list } => {
+            format!("Some settings in {config_path} did not take effect:\n{warning_list}").into()
         }
         Msg::CliFailedLoadUsingDefaultConfiguration { config_path, error } => {
             format!("Failed to load {config_path} ({error}); using default configuration.").into()
@@ -3938,6 +3938,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::ConfigFailedParseConfig { path } => format!("Failed to parse config: {path}").into(),
         Msg::ConfigProvidersIgnored { name, error } => {
             format!("[providers.{name}] was ignored: {error}").into()
+        }
+        Msg::ConfigUnknownLspServerOption { extension, key, meant } => {
+            let hint = meant.map(|meant| format!("; did you mean {meant}?")).unwrap_or_default();
+            format!("[lsp.servers.{extension}] has no option {key}, so it was ignored{hint}").into()
         }
         Msg::ConfigDefaultProviderUnavailableUsing { unavailable, fallback } => {
             format!("default_provider \"{unavailable}\" was unavailable; using \"{fallback}\"").into()

@@ -14,6 +14,56 @@ pub struct LspServerConfig {
     pub options: LspOptions,
 }
 
+impl LspServerConfig {
+    /// The keys of one written `[lsp.servers.<ext>]` table that mean nothing
+    /// here, each with the option it was probably meant to be.
+    ///
+    /// `deny_unknown_fields` on [`LspOptions`] has no effect under `flatten`:
+    /// serde drops what is left over without a word.
+    pub(crate) fn unknown_keys(written: &toml::Table) -> Vec<(String, Option<String>)> {
+        let every = LspServerConfig {
+            command: String::new(),
+            args: Vec::new(),
+            root_markers: Vec::new(),
+            options: LspOptions::default(),
+        };
+        let known: Vec<String> = match serde_json::to_value(every) {
+            Ok(serde_json::Value::Object(fields)) => fields.into_iter().map(|(k, _)| k).collect(),
+            _ => return Vec::new(),
+        };
+        written
+            .keys()
+            .filter(|key| !known.contains(key))
+            .map(|key| {
+                let nearest = known
+                    .iter()
+                    .map(|name| (edits_between(key, name), name))
+                    .min_by_key(|(edits, _)| *edits)
+                    // Further off than this it is another word, not a slip.
+                    .filter(|(edits, name)| *edits <= (name.len() / 4).max(1))
+                    .map(|(_, name)| name.clone());
+                (key.clone(), nearest)
+            })
+            .collect()
+    }
+}
+
+/// How many single-character changes turn `a` into `b`.
+fn edits_between(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, from) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, to) in b.iter().enumerate() {
+            let change = diagonal + usize::from(from != *to);
+            diagonal = row[j + 1];
+            row[j + 1] = change.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LspMode {
@@ -94,5 +144,30 @@ mod tests {
         assert!(
             toml::from_str::<LspServerConfig>("command = 'x'\ninit_options_mode = 'typo'").is_err()
         );
+    }
+
+    /// The names come from the types, so a new option is known by being there.
+    #[test]
+    fn unknown_server_options_are_named_with_the_nearest_known_one() {
+        let table = |text: &str| toml::from_str::<toml::Table>(text).unwrap();
+        let every_option = "command = 'x'\nargs = []\nroot_markers = []\ndisabled = false\n\
+            retry_attempts = 1\nretry_interval_ms = 1\ninit_options_mode = 'auto'\n\
+            init_options_file = 'x'\ninit_options = {}\nsettings_file = 'x'\nsettings = {}\n\
+            features = {}";
+        assert_eq!(LspServerConfig::unknown_keys(&table(every_option)), []);
+        for (written, meant) in [
+            ("retry_atempts", Some("retry_attempts")),
+            ("retryAttempts", Some("retry_attempts")),
+            ("retry-interval-ms", Some("retry_interval_ms")),
+            ("root_marker", Some("root_markers")),
+            ("arg", Some("args")),
+            ("timeout", None),
+            ("env", None),
+        ] {
+            assert_eq!(
+                LspServerConfig::unknown_keys(&table(&format!("command = 'x'\n{written} = 1"))),
+                [(written.to_string(), meant.map(String::from))]
+            );
+        }
     }
 }
