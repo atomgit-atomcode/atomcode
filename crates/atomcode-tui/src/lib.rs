@@ -107,6 +107,8 @@ pub mod update;
 pub mod widget;
 pub mod width;
 pub mod wizard;
+#[cfg(target_os = "linux")]
+mod x11_forward;
 
 pub use block::{Block, BlockId, Content, ContentHash, Coord, Slot, Stream, StreamWriter};
 pub use frame::{Color, Frame, Line, Placed, Rect, Span, Style};

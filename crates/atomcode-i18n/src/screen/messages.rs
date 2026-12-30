@@ -2763,8 +2763,7 @@ pub enum Msg<'a> {
         count: usize,
     },
     CopyTooLarge,
-    ClipboardRemoteText,
-    ClipboardRemoteImage,
+    ClipboardRemote,
     /// Local Linux clipboard backends failed, with an actionable fallback.
     CopyLocalUnavailable,
     /// A background copy could not be queued.

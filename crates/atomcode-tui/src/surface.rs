@@ -394,7 +394,9 @@ pub trait Surface: Send + Sync {
         None
     }
 
-    /// A remote process cannot read the client terminal’s system clipboard.
+    /// Whether the person is at another machine than this one, so that the
+    /// clipboard here is not theirs. A read then answers only from a display
+    /// their connection forwards (`x11_forward`), and `None` otherwise.
     fn remote_clipboard(&self) -> bool {
         false
     }
@@ -2140,23 +2142,23 @@ const CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 /// Ctrl+V's text fallback right after its picture read, a second Ctrl+V, the
 /// background look on every few keystrokes. Without the pause each of those
 /// waited out its own limit, and the looks left a stuck child behind every time.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
-struct StallGate(Mutex<Option<std::time::Instant>>);
+pub(crate) struct StallGate(Mutex<Option<std::time::Instant>>);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl StallGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(Mutex::new(None))
     }
-    fn trip(&self, now: std::time::Instant) {
+    pub(crate) fn trip(&self, now: std::time::Instant) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
     }
-    fn holding(&self, now: std::time::Instant) -> bool {
+    pub(crate) fn holding(&self, now: std::time::Instant) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3321,6 +3323,9 @@ impl Surface for Terminal {
     }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
         if self.remote_clipboard() {
+            #[cfg(target_os = "linux")]
+            return crate::x11_forward::read(read_clipboard_image);
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         clipboard_diagnostic("paste_image", read_clipboard_image)
@@ -3330,6 +3335,8 @@ impl Surface for Terminal {
         self.clipboard_unresponsive() || self.image_marks.unavailable()
     }
     fn clipboard_image_mark(&self) -> Option<u64> {
+        // Not through a forwarded display either: this is the look nobody asked
+        // for, and it would carry every screenshot across the network.
         if self.remote_clipboard() {
             return None;
         }
@@ -3351,6 +3358,9 @@ impl Surface for Terminal {
     }
     fn clipboard_text(&self) -> Option<String> {
         if self.remote_clipboard() {
+            #[cfg(target_os = "linux")]
+            return crate::x11_forward::read(read_clipboard_text);
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         clipboard_diagnostic("paste_text", read_clipboard_text)

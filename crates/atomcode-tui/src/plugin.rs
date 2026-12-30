@@ -10756,6 +10756,11 @@ impl Tui {
             // owner never answered: say so, rather than nothing at all.
             self.say_refused(&t(Msg::ClipboardUnresponsive));
             return false;
+        } else if !continued && text.is_empty() && self.surface.remote_clipboard() {
+            // The same door over SSH: a terminal asked to paste a picture has
+            // no text to send, and an empty paste is all that arrives.
+            self.say_clipboard_is_remote();
+            return false;
         } else {
             // A big block folds into a `[Pasted #N …]` marker rather than
             // filling the composer; the body is put back at submit
@@ -11422,12 +11427,6 @@ impl Tui {
                 // a picture's pixels out and encodes them, and the background
                 // look and every agent event wait on this lock meanwhile.
                 drop(m);
-                // Ctrl+V is a paste attempt, not evidence of an image. SSH has
-                // no access to the client's clipboard; keep this guidance on
-                // the replaceable tip row instead of appending red errors.
-                if self.surface.remote_clipboard() {
-                    return self.paste_clipboard_text(client);
-                }
                 // Read first, mutate second: a clipboard with no image in it
                 // must leave the composer exactly as it was, and "exactly as it
                 // was" is easier to keep true when nothing was touched yet.
@@ -11437,23 +11436,23 @@ impl Tui {
                 // one that passes it on (most Linux terminals, MobaXterm) left
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
-                let Some(image) = self.surface.clipboard_image() else {
+                let Some(image) = self.ask_clipboard(|s| s.clipboard_image()) else {
                     if self
-                        .surface
-                        .clipboard_text()
+                        .ask_clipboard(|s| s.clipboard_text())
                         .is_some_and(|text| !text.is_empty())
                     {
                         return self.paste_clipboard_text(client);
+                    }
+                    if self.surface.remote_clipboard() {
+                        self.say_clipboard_is_remote();
+                        return false;
                     }
                     let why = if self.surface.clipboard_unresponsive() {
                         Msg::ClipboardUnresponsive
                     } else {
                         Msg::ClipboardHasNoImage
                     };
-                    self.say_refused(&t(no_clipboard_picture(
-                        why,
-                        self.surface.remote_clipboard(),
-                    )));
+                    self.say_refused(&t(no_clipboard_picture(why)));
                     return false;
                 };
                 self.attach_clipboard_image(image, client);
@@ -11465,13 +11464,16 @@ impl Tui {
             Action::PasteFrom(from) => {
                 drop(m);
                 let found = match from.as_deref() {
-                    None => crate::attach::from_clipboard(self.surface.as_ref()).ok_or_else(|| {
-                        t(no_clipboard_picture(
-                            Msg::ClipboardHasNothing,
-                            self.surface.remote_clipboard(),
-                        ))
-                        .into_owned()
-                    }),
+                    None => self
+                        .ask_clipboard(crate::attach::from_clipboard)
+                        .ok_or_else(|| {
+                            let why = if self.surface.remote_clipboard() {
+                                Msg::ClipboardRemote
+                            } else {
+                                no_clipboard_picture(Msg::ClipboardHasNothing)
+                            };
+                            t(why).into_owned()
+                        }),
                     // Already placed by the command: `client.root()` here is
                     // the session id, not a directory to resolve against.
                     Some(path) => {
@@ -13282,20 +13284,20 @@ impl Tui {
     /// no text but a picture — a screenshot — attaches it, as Ctrl+V does.
     /// Returns `true` to quit, as `act` does.
     fn paste_clipboard_text(&self, client: &AgentClient) -> bool {
-        // Every paste gesture has the same SSH boundary. Do not read the
-        // server clipboard or turn ordinary client-paste guidance into an error.
-        if self.surface.remote_clipboard() {
-            self.host
-                .say(t(Msg::ClipboardRemoteText).into_owned(), false);
-            return false;
-        }
-        let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
+        let Some(text) = self
+            .ask_clipboard(|s| s.clipboard_text())
+            .filter(|t| !t.is_empty())
+        else {
             // A screenshot is a picture and no text.
             if !self.surface.clipboard_unresponsive() && self.composer_has_the_person() {
-                if let Some(image) = self.surface.clipboard_image() {
+                if let Some(image) = self.ask_clipboard(|s| s.clipboard_image()) {
                     self.attach_clipboard_image(image, client);
                     return false;
                 }
+            }
+            if self.surface.remote_clipboard() {
+                self.say_clipboard_is_remote();
+                return false;
             }
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
@@ -13318,6 +13320,29 @@ impl Tui {
             return false;
         }
         self.act(Action::Paste(text), client)
+    }
+
+    /// Read the clipboard for the person, letting the moment's clock run on
+    /// meanwhile.
+    ///
+    /// The loop stands still for the read, which may wait seconds for whoever
+    /// owns the clipboard. A notice is good for a few seconds of `now`: said at
+    /// the reading from before the wait, it was over before it was painted, and
+    /// a paste that had been waited for ended in silence.
+    fn ask_clipboard<T>(&self, read: impl FnOnce(&dyn crate::surface::Surface) -> T) -> T {
+        let began = std::time::Instant::now();
+        let found = read(self.surface.as_ref());
+        let waited = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.now = Timestamp::millis(m.now.0.saturating_add(waited));
+        found
+    }
+
+    /// What a paste over SSH says when nothing could be read: the clipboard is
+    /// on the person's machine. How to go on, not a failure, so it is a plain
+    /// line on the tip row, which the next one replaces.
+    fn say_clipboard_is_remote(&self) {
+        self.host.say(t(Msg::ClipboardRemote).into_owned(), false);
     }
 
     /// Do what a menu item says. Returns `true` to quit.
@@ -13781,10 +13806,8 @@ impl McpPhase for Phases {
 /// clipboard this process can read at all — so "the clipboard is empty" would
 /// send the person off to copy the picture again; say what works instead
 /// (`/paste <path>`). Elsewhere, `otherwise`.
-fn no_clipboard_picture(otherwise: Msg<'static>, remote: bool) -> Msg<'static> {
-    if remote {
-        Msg::ClipboardRemoteImage
-    } else if cfg!(any(target_env = "ohos", target_os = "android")) {
+fn no_clipboard_picture(otherwise: Msg<'static>) -> Msg<'static> {
+    if cfg!(any(target_env = "ohos", target_os = "android")) {
         Msg::ClipboardImageUnsupportedHere
     } else {
         otherwise
@@ -21295,7 +21318,7 @@ mod paste_habit_tests {
 
     #[test]
     fn password_ctrl_v_over_ssh_does_not_read_the_server_clipboard() {
-        let (host, tui) = assemble(Arc::new(RemotePasteSurface));
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface::default()));
         tui.keys.add(&crate::keymap::Default_).unwrap();
         let (reply, mut answered) = tokio::sync::oneshot::channel();
         host.ask_secret("password:", reply);
@@ -21689,7 +21712,14 @@ mod paste_habit_tests {
         assert!(m.asking.is_some());
     }
 
-    struct RemotePasteSurface;
+    /// The person is at another machine; `forwarded` is what a display their
+    /// connection forwards has on its clipboard, when it forwards one.
+    #[derive(Default)]
+    struct RemotePasteSurface {
+        forwarded: Option<crate::attach::Pasted>,
+        /// How long a read takes to come back.
+        slow: std::time::Duration,
+    }
     impl Surface for RemotePasteSurface {
         fn describe(&self) -> String {
             "remote paste".into()
@@ -21702,16 +21732,23 @@ mod paste_habit_tests {
             true
         }
         fn clipboard_text(&self) -> Option<String> {
-            panic!("must not read server clipboard")
+            std::thread::sleep(self.slow);
+            match &self.forwarded {
+                Some(crate::attach::Pasted::Text(text)) => Some(text.clone()),
+                _ => None,
+            }
         }
         fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
-            panic!("must not read server clipboard")
+            match &self.forwarded {
+                Some(crate::attach::Pasted::Picture(image)) => Some(image.clone()),
+                _ => None,
+            }
         }
     }
 
     #[test]
-    fn every_paste_gesture_over_ssh_gives_one_plain_hint_without_reading_a_clipboard() {
-        let (host, tui) = assemble(Arc::new(RemotePasteSurface));
+    fn every_paste_gesture_over_ssh_gives_one_plain_hint() {
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface::default()));
         {
             let mut moment = host.moment.write().unwrap();
             moment.input = "draft 中文".into();
@@ -21724,6 +21761,14 @@ mod paste_habit_tests {
             assert!(!tui.paste_clipboard_text(&tui.client));
             assert!(!host.moment.read().unwrap().notice.as_ref().unwrap().refused);
         }
+        // The terminal's own paste, of a clipboard that holds only a picture:
+        // nothing arrived, and nothing used to be said.
+        host.moment.write().unwrap().notice = None;
+        assert!(!tui.act(Action::Paste(String::new()), &tui.client));
+        assert_eq!(
+            host.moment.read().unwrap().notice.as_ref().unwrap().text,
+            t(Msg::ClipboardRemote)
+        );
         assert_eq!(host.moment.read().unwrap().input, "draft 中文");
         // Receiving actual pasted text still edits the composer normally.
         assert!(!tui.act(Action::Paste("远端粘贴".into()), &tui.client));
@@ -21732,8 +21777,77 @@ mod paste_habit_tests {
         assert!(moment.input.contains("draft 中文"));
         assert!(moment.input.contains("远端粘贴"));
         let notice = moment.notice.as_ref().unwrap();
-        assert_eq!(notice.text, t(Msg::ClipboardRemoteText));
+        assert_eq!(notice.text, t(Msg::ClipboardRemote));
         assert!(!notice.refused);
+    }
+
+    /// A forwarded display that never answers is given up after ten seconds,
+    /// three times as long as a notice is up.
+    #[test]
+    fn the_hint_after_a_slow_clipboard_is_up_for_its_whole_time() {
+        let slow = std::time::Duration::from_millis(60);
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface {
+            forwarded: None,
+            slow,
+        }));
+        let before = host.moment.read().unwrap().now.0;
+        assert!(!tui.paste_clipboard_text(&tui.client));
+        let until = host.moment.read().unwrap().notice.as_ref().unwrap().until.0;
+        assert!(until >= before + 60 + crate::moment::NOTICE_MS, "{until}");
+    }
+
+    /// With the person's own display forwarded (`ssh -Y`) every gesture pastes
+    /// as it does at the desktop. Since v5.2.3 all of them were turned away for
+    /// being over SSH, with the picture there to be read.
+    #[test]
+    fn a_forwarded_clipboard_is_pasted_over_ssh() {
+        for gesture in ["ctrl-v", "menu", "middle", "/paste", "empty paste"] {
+            for picture in [true, false] {
+                let forwarded = Some(if picture {
+                    crate::attach::Pasted::Picture(screenshot())
+                } else if gesture == "empty paste" {
+                    // The terminal would have sent the text itself.
+                    continue;
+                } else {
+                    crate::attach::Pasted::Text("远端也能粘".into())
+                });
+                let (host, tui) = assemble(Arc::new(RemotePasteSurface {
+                    forwarded,
+                    ..RemotePasteSurface::default()
+                }));
+                host.modules
+                    .add_view(Arc::new(crate::module::Mounted::<
+                        crate::modules::input::Input,
+                    >::new()))
+                    .unwrap();
+                tui.client.follow("lead");
+                tui.client.describe(&AgentDescription {
+                    session: "lead".into(),
+                    model: Some("m".into()),
+                    ..AgentDescription::default()
+                });
+                match gesture {
+                    "/paste" => assert!(!tui.act(Action::PasteFrom(None), &tui.client)),
+                    "empty paste" => {
+                        assert!(!tui.act(Action::Paste(String::new()), &tui.client))
+                    }
+                    _ => paste_by(gesture, &tui),
+                }
+                let expected = if picture {
+                    "[Image #1]"
+                } else {
+                    "远端也能粘"
+                };
+                let typed = typed(&host);
+                assert_eq!(typed.trim(), expected, "{gesture}");
+                let moment = host.moment.read().unwrap();
+                assert!(
+                    moment.notice.is_none(),
+                    "{gesture}: {:?}",
+                    moment.notice.as_ref().map(|n| &n.text)
+                );
+            }
+        }
     }
 
     /// A clipboard whose owner did not answer is not an empty clipboard: every
