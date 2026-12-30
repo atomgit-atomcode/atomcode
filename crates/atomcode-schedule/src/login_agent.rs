@@ -11,11 +11,10 @@
 
 #[cfg(any(test, target_os = "macos"))]
 use crate::os::get_uid;
-#[cfg(any(test, not(target_os = "windows")))]
-use crate::os::CommandRunner;
 use crate::os::InstallState;
 #[cfg(any(test, not(target_os = "windows")))]
-use crate::os::{query_registration, run_checked};
+use crate::os::{query_registration, CommandRunner};
+#[cfg(not(target_os = "windows"))]
 use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -264,7 +263,7 @@ impl SystemdUserService {
     fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
         let mut all = vec!["--user".to_string()];
         all.extend(args.iter().map(|a| a.to_string()));
-        run_checked(self.runner.as_ref(), "systemctl", &all)
+        crate::os::run_checked(self.runner.as_ref(), "systemctl", &all)
     }
 }
 
