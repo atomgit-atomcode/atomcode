@@ -902,7 +902,7 @@ pub fn open_browser(_url: &str) -> Result<()> {
 /// identity is not enforced here — see [`recover_auth_after_unauthorized`] for
 /// the account-checked recovery entry point.
 pub fn refresh_access_token(user_dir: &Path, auth: &AuthInfo) -> Result<AuthInfo> {
-    refresh_auth_if_current(user_dir, &auth.access_token, None)
+    refresh_auth_if_current(user_dir, &auth.access_token, RefreshIdentityPolicy::Adopt)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1075,7 +1075,11 @@ pub fn recover_auth_after_unauthorized(
     rejected_access_token: &str,
     expected_user_id: &str,
 ) -> Result<ValidAuthSession> {
-    let auth = refresh_auth_if_current(user_dir, rejected_access_token, Some(expected_user_id))?;
+    let auth = refresh_auth_if_current(
+        user_dir,
+        rejected_access_token,
+        RefreshIdentityPolicy::Enforce(expected_user_id),
+    )?;
     if auth.access_token.trim().is_empty() || auth.user.id.trim().is_empty() {
         anyhow::bail!(pt(PMsg::AuthInvalidAuthTomlPleaseUseLogin));
     }
@@ -1085,21 +1089,27 @@ pub fn recover_auth_after_unauthorized(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshIdentityPolicy<'a> {
+    Adopt,
+    Enforce(&'a str),
+}
+
 /// Serialize refresh-token consumption across threads and processes. The
 /// rejected/current token is compared again after taking the lock so a waiter
 /// observes credentials refreshed by the winner instead of refreshing twice.
 fn refresh_auth_if_current(
     user_dir: &Path,
     rejected_access_token: &str,
-    expected_user_id: Option<&str>,
+    identity: RefreshIdentityPolicy<'_>,
 ) -> Result<AuthInfo> {
     with_auth_lock(user_dir, || {
         let auth = get_stored_auth(user_dir).context(pt(PMsg::AuthLoggedPleaseUseLoginFirst))?;
-        // Only the account-checked recovery entry point enforces identity. The
-        // proactive-refresh path passes `None`: it just needs any currently-valid
-        // stored token, so a concurrent login as a different account should be
-        // adopted, not turned into a spurious "Login account changed" hard failure.
-        if let Some(expected) = expected_user_id {
+        // Only the account-checked recovery entry point enforces identity.
+        // Adopt just needs any currently-valid stored token, so a concurrent
+        // login as a different account should be adopted, not turned into a
+        // spurious "Login account changed" hard failure.
+        if let RefreshIdentityPolicy::Enforce(expected) = identity {
             if auth.user.id != expected {
                 anyhow::bail!(pt(PMsg::AuthLoginAccountChangedPleaseRetryRequest));
             }
@@ -1126,9 +1136,56 @@ fn token_has_expired(created_at: i64, expires_in: i64, now: i64) -> bool {
             .is_none_or(|expires_at| now >= expires_at)
 }
 
+/// Token lifetime phase, derived once from the stored login snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenPhase {
+    Fresh,
+    NearExpiry,
+    Expired,
+    Legacy,
+}
+
+impl TokenPhase {
+    fn of(auth: &AuthInfo, now: i64) -> Self {
+        match auth.expires_in {
+            None if auth.created_at == 0 => Self::Legacy,
+            None => Self::Fresh,
+            Some(expires_in) => {
+                if token_has_expired(auth.created_at, expires_in, now) {
+                    Self::Expired
+                } else if token_needs_refresh(auth.created_at, expires_in, now) {
+                    Self::NearExpiry
+                } else {
+                    Self::Fresh
+                }
+            }
+        }
+    }
+
+    fn needs_refresh(self) -> bool {
+        matches!(self, Self::NearExpiry | Self::Expired)
+    }
+
+    fn has_expired(self) -> bool {
+        matches!(self, Self::Expired)
+    }
+}
+
+fn now_epoch_secs() -> i64 {
+    // A pre-1970 wall clock would otherwise panic here — and get_valid_token
+    // runs on EVERY authenticated API call (atomgit / coding_plan clients),
+    // not just /login. Treat that as expired (now = i64::MAX) so it
+    // force-refreshes instead of crashing (#45).
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(i64::MAX)
+}
+
 fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
     get_valid_auth_info_with(user_dir, |token| {
-        refresh_auth_if_current(user_dir, token, None)
+        refresh_auth_if_current(user_dir, token, RefreshIdentityPolicy::Adopt)
     })
 }
 
@@ -1136,51 +1193,51 @@ fn get_valid_auth_info_with(
     user_dir: &Path,
     refresh: impl Fn(&str) -> Result<AuthInfo>,
 ) -> Result<AuthInfo> {
+    get_valid_auth_info_with_clock(user_dir, refresh, now_epoch_secs)
+}
+
+fn get_valid_auth_info_with_clock(
+    user_dir: &Path,
+    refresh: impl Fn(&str) -> Result<AuthInfo>,
+    mut now: impl FnMut() -> i64,
+) -> Result<AuthInfo> {
     let auth = get_stored_auth(user_dir).context(pt(PMsg::AuthLoggedPleaseUseLoginFirst))?;
+    let phase = TokenPhase::of(&auth, now());
 
-    // Check if token is expired (with 5-minute safety margin)
-    if let Some(expires_in) = auth.expires_in {
-        // A pre-1970 wall clock would otherwise panic here — and
-        // get_valid_token runs on EVERY authenticated API call (atomgit /
-        // coding_plan clients), not just /login. Treat that as expired
-        // (now = i64::MAX) so it force-refreshes instead of crashing (#45).
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .unwrap_or(i64::MAX);
-
-        if token_needs_refresh(auth.created_at, expires_in, now) {
-            // Token expired or about to expire — serialize refresh-token
-            // consumption and re-check auth.toml after taking the lock.
-            let error = match refresh(&auth.access_token) {
-                Ok(refreshed) => return Ok(refreshed),
-                Err(error) => error,
-            };
-            // The margin exists to refresh early, not to retire the token early:
-            // a broker that cannot be reached must not take down a login that
-            // still works. A refused refresh is an answer, and stays an error.
-            // Read again, so a logout during the attempt is not undone here.
-            if !token_has_expired(auth.created_at, expires_in, now)
-                && classify_auth_recovery_error(&error) == AuthRecoveryFailureKind::Transient
-                && get_stored_auth(user_dir)
-                    .is_some_and(|stored| stored.access_token == auth.access_token)
-            {
-                tracing::warn!(
-                    error = %error,
-                    "token refresh failed for now; using the current token until it expires"
-                );
-                return Ok(auth);
-            }
-            return Err(error.context(pt(PMsg::AuthTokenExpiredRefreshFailed)));
+    if phase.needs_refresh() {
+        // Token expired or about to expire — serialize refresh-token
+        // consumption and re-check auth.toml after taking the lock.
+        let error = match refresh(&auth.access_token) {
+            Ok(refreshed) => return Ok(refreshed),
+            Err(error) => error,
+        };
+        // The margin exists to refresh early, not to retire the token early:
+        // a broker that cannot be reached must not take down a login that
+        // still works. Read the clock again after the attempt, because a slow
+        // refresh can outlast the remaining lifetime. A refused refresh is an
+        // answer, and stays an error. Read storage again, so a logout or login
+        // replacement during the attempt is never undone here.
+        let phase_after = TokenPhase::of(&auth, now());
+        if !phase.has_expired()
+            && !phase_after.has_expired()
+            && classify_auth_recovery_error(&error) == AuthRecoveryFailureKind::Transient
+            && get_stored_auth(user_dir)
+                .is_some_and(|stored| stored.access_token == auth.access_token)
+        {
+            tracing::warn!(
+                error = %error,
+                "token refresh failed for now; using the current token until it expires"
+            );
+            return Ok(auth);
         }
-    } else if auth.created_at == 0 {
+        return Err(error.context(pt(PMsg::AuthTokenExpiredRefreshFailed)));
+    }
+
+    if phase == TokenPhase::Legacy && auth.refresh_token.is_some() {
         // Legacy auth.toml without created_at — no way to know if expired,
         // try refresh if refresh_token is available, otherwise use as-is.
-        if auth.refresh_token.is_some() {
-            if let Ok(new_auth) = refresh(&auth.access_token) {
-                return Ok(new_auth);
-            }
+        if let Ok(new_auth) = refresh(&auth.access_token) {
+            return Ok(new_auth);
         }
     }
 
@@ -1536,6 +1593,130 @@ mod tests {
         assert_eq!(
             classify_auth_recovery_error(&error),
             AuthRecoveryFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn token_phase_boundaries_keep_the_five_minute_margin_and_expire_at_zero() {
+        let mut auth = login_expiring_in(301);
+        let now = now_epoch_secs();
+        auth.created_at = now - 3600 + 301;
+        auth.expires_in = Some(3600);
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::Fresh);
+        auth.created_at = now - 3600 + 300;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::NearExpiry);
+        auth.created_at = now - 3600 + 1;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::NearExpiry);
+        auth.created_at = now - 3600;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::Expired);
+        auth.created_at = now - 3600 - 1;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::Expired);
+
+        auth.expires_in = None;
+        auth.created_at = 0;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::Legacy);
+        auth.created_at = 42;
+        assert_eq!(TokenPhase::of(&auth, now), TokenPhase::Fresh);
+
+        auth.expires_in = Some(i64::MAX);
+        auth.created_at = 1;
+        assert_eq!(TokenPhase::of(&auth, 1), TokenPhase::Expired);
+    }
+
+    #[test]
+    fn a_slow_refresh_that_outlasts_the_token_never_reuses_the_expired_token() {
+        let tree = tempfile::tempdir().unwrap();
+        let now = now_epoch_secs();
+        let mut auth = login_expiring_in(2);
+        auth.created_at = now - 3600 + 2;
+        save_auth(tree.path(), &auth).unwrap();
+
+        let attempted = std::cell::Cell::new(false);
+        let error = get_valid_auth_info_with_clock(
+            tree.path(),
+            |_| {
+                attempted.set(true);
+                Err(broker_status(503))
+            },
+            || {
+                if attempted.get() {
+                    now + 3
+                } else {
+                    now
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&error),
+            AuthRecoveryFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn an_expired_token_retry_succeeds_once_the_broker_recovers() {
+        let tree = tempfile::tempdir().unwrap();
+        save_auth(tree.path(), &login_expiring_in(-1)).unwrap();
+        let error = get_valid_auth_info_with(tree.path(), |_| Err(broker_status(503))).unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&error),
+            AuthRecoveryFailureKind::Transient
+        );
+
+        let mut refreshed = login_expiring_in(3600);
+        refreshed.access_token = "renewed".into();
+        let auth = get_valid_auth_info_with(tree.path(), |_| Ok(refreshed.clone())).unwrap();
+        assert_eq!(auth.access_token, "renewed");
+    }
+
+    #[test]
+    fn a_login_replaced_during_a_failed_refresh_is_never_overwritten_by_the_old_one() {
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        save_auth(tree, &login_expiring_in(120)).unwrap();
+        let error = get_valid_auth_info_with(tree, |_| {
+            let mut replacement = login_expiring_in(3600);
+            replacement.access_token = "replacement".into();
+            save_auth(tree, &replacement).unwrap();
+            Err(broker_status(503))
+        })
+        .unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&error),
+            AuthRecoveryFailureKind::Transient
+        );
+        assert_eq!(get_stored_auth(tree).unwrap().access_token, "replacement");
+    }
+
+    #[test]
+    fn unauthorized_recovery_enforces_account_identity_but_adopts_a_rotated_token() {
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        let mut stored = login_expiring_in(3600);
+        stored.access_token = "rotated".into();
+        save_auth(tree, &stored).unwrap();
+
+        let adopted = recover_auth_after_unauthorized(tree, "stale", "user-1").unwrap();
+        assert_eq!(adopted.access_token, "rotated");
+        assert_eq!(adopted.user_id, "user-1");
+
+        let switched = recover_auth_after_unauthorized(tree, "stale", "user-2").unwrap_err();
+        assert!(format!("{switched:#}").contains("Login account changed"));
+    }
+
+    #[test]
+    fn a_near_expiry_login_without_a_refresh_token_still_asks_for_login() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut auth = login_expiring_in(120);
+        auth.refresh_token = None;
+        save_auth(tree.path(), &auth).unwrap();
+        let error = get_valid_auth_info_with(tree.path(), |_| {
+            Err(anyhow::Error::new(MissingRefreshToken))
+        })
+        .unwrap_err();
+        assert_eq!(
+            classify_auth_recovery_error(&error),
+            AuthRecoveryFailureKind::ReauthenticationRequired
         );
     }
 

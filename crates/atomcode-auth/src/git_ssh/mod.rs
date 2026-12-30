@@ -15,12 +15,54 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use vault::{SystemVault, Vault};
+use vault::{CredentialPresence, SystemVault, Vault};
 use zeroize::Zeroizing;
 
 pub use agent::AgentUnidentified;
 
 pub const WORKER_COMMAND: &str = "__ssh-key-worker";
+/// Explicit registration lifecycle state. Older files stored this as a boolean
+/// `active` field; deserialization accepts both forms, serialization is explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingState {
+    Active,
+    PendingCleanup,
+}
+
+impl<'de> Deserialize<'de> for BindingState {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StateVisitor;
+        impl<'de> serde::de::Visitor<'de> for StateVisitor {
+            type Value = BindingState;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("active/pending_cleanup or a legacy boolean")
+            }
+            fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(if value {
+                    BindingState::Active
+                } else {
+                    BindingState::PendingCleanup
+                })
+            }
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "active" => Ok(BindingState::Active),
+                    "pending_cleanup" => Ok(BindingState::PendingCleanup),
+                    other => Err(E::unknown_variant(other, &["active", "pending_cleanup"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(StateVisitor)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -28,7 +70,8 @@ struct Binding {
     digest: String,
     namespace: String,
     lifetime_secs: Option<u32>,
-    active: bool,
+    #[serde(rename = "state", alias = "active")]
+    state: BindingState,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +247,9 @@ fn remember_with_cancellation(
     loader::validate_passphrase(&secret)?;
     let _lock = lock(root)?;
     let mut registry = read_registry(root)?;
+    if repair_pending_unlocked(&mut registry, vault)? {
+        write_registry(root, &registry)?;
+    }
     let path = fs::canonicalize(key)?;
     if registry.keys.iter().any(|k| k.path == path) {
         bail!(t(Msg::AuthSshKeyAlreadyRegisteredForgetBefore));
@@ -216,7 +262,7 @@ fn remember_with_cancellation(
         namespace: namespace(root)?,
         path,
         lifetime_secs: lifetime,
-        active: true,
+        state: BindingState::Active,
     };
     if cancelled() {
         bail!(t(Msg::AuthSshRegistrationCancelled));
@@ -229,7 +275,7 @@ fn remember_with_cancellation(
     let account = account(&binding)?;
     // Persist a disabled registration first, so every uncertain keyring write
     // has a durable cleanup identity and can be retried with forget.
-    binding.active = false;
+    binding.state = BindingState::PendingCleanup;
     registry.keys.push(binding);
     write_registry(root, &registry)?;
     if cancelled() {
@@ -247,7 +293,7 @@ fn remember_with_cancellation(
             Msg::AuthSshRegistrationCancelledAutomaticLoadingDisabled2
         ));
     }
-    registry.keys.last_mut().unwrap().active = true;
+    registry.keys.last_mut().unwrap().state = BindingState::Active;
     if write_registry(root, &registry).is_err() {
         // The on-disk registration remains disabled. Keep it for cleanup even
         // if deleting the keyring item fails; never lose the account binding.
@@ -282,7 +328,7 @@ fn forget_with(root: &Path, key: &Path, vault: &dyn Vault) -> Result<()> {
         .iter()
         .position(|k| k.path == path)
         .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshKeyRegisteredUseAbsoluteRegistered)))?;
-    registry.keys[index].active = false;
+    registry.keys[index].state = BindingState::PendingCleanup;
     let account = account(&registry.keys[index])?;
     write_registry(root, &registry)?;
     vault
@@ -298,17 +344,84 @@ pub struct RegisteredKey {
     pub path: PathBuf,
     pub lifetime_secs: Option<u32>,
     pub active: bool,
+    pub state: BindingState,
 }
-pub fn registered_keys(root: &Path) -> Result<Vec<RegisteredKey>> {
-    Ok(read_registry(root)?
+
+/// An active record whose credential is confirmed missing is reported as
+/// inactive; an unavailable credential store is not treated as confirmed gone.
+fn effective_binding_state(binding: &Binding, vault: &dyn Vault) -> Result<BindingState> {
+    if binding.state == BindingState::PendingCleanup {
+        return Ok(BindingState::PendingCleanup);
+    }
+    match vault.probe(&account(binding)?) {
+        Ok(CredentialPresence::Present) | Err(_) => Ok(BindingState::Active),
+        Ok(CredentialPresence::Missing) => Ok(BindingState::PendingCleanup),
+    }
+}
+
+/// Remove disabled records whose keyring item is gone or can now be deleted.
+/// Unavailable storage leaves the record pending for a later attempt.
+fn repair_pending_unlocked(registry: &mut Registry, vault: &dyn Vault) -> Result<bool> {
+    let mut changed = false;
+    let mut index = 0;
+    while index < registry.keys.len() {
+        if registry.keys[index].state == BindingState::PendingCleanup {
+            let account = account(&registry.keys[index])?;
+            let cleared = match vault.delete(&account) {
+                Ok(()) => true,
+                Err(_) => matches!(vault.probe(&account), Ok(CredentialPresence::Missing)),
+            };
+            if cleared {
+                registry.keys.remove(index);
+                changed = true;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    Ok(changed)
+}
+
+/// Self-heal disabled registrations after the credential store comes back.
+pub fn repair_pending(root: &Path) -> Result<()> {
+    repair_pending_with(root, &SystemVault)
+}
+
+fn repair_pending_with(root: &Path, vault: &dyn Vault) -> Result<()> {
+    let registry = read_registry(root)?;
+    if !registry
         .keys
-        .into_iter()
-        .map(|key| RegisteredKey {
+        .iter()
+        .any(|key| key.state == BindingState::PendingCleanup)
+    {
+        return Ok(());
+    }
+    let _lock = lock(root)?;
+    let mut registry = read_registry(root)?;
+    if repair_pending_unlocked(&mut registry, vault)? {
+        write_registry(root, &registry)?;
+    }
+    Ok(())
+}
+
+pub fn registered_keys(root: &Path) -> Result<Vec<RegisteredKey>> {
+    registered_keys_with(root, &SystemVault)
+}
+
+fn registered_keys_with(root: &Path, vault: &dyn Vault) -> Result<Vec<RegisteredKey>> {
+    repair_pending_with(root, vault)?;
+    let registry = read_registry(root)?;
+    let mut keys = Vec::with_capacity(registry.keys.len());
+    for key in registry.keys {
+        let state = effective_binding_state(&key, vault)?;
+        keys.push(RegisteredKey {
             path: key.path,
             lifetime_secs: key.lifetime_secs,
-            active: key.active,
-        })
-        .collect())
+            active: state == BindingState::Active,
+            state,
+        });
+    }
+    Ok(keys)
 }
 
 /// Used only when the user explicitly chooses credential removal at uninstall.
@@ -326,9 +439,22 @@ pub fn forget_all(root: &Path) -> Result<()> {
 }
 
 pub fn registration_status(root: &Path) -> Result<(usize, usize)> {
+    registration_status_with(root, &SystemVault)
+}
+
+fn registration_status_with(root: &Path, vault: &dyn Vault) -> Result<(usize, usize)> {
+    repair_pending_with(root, vault)?;
     let registry = read_registry(root)?;
-    let active = registry.keys.iter().filter(|k| k.active).count();
-    Ok((active, registry.keys.len() - active))
+    let mut active = 0;
+    let mut pending = 0;
+    for key in &registry.keys {
+        if effective_binding_state(key, vault)? == BindingState::Active {
+            active += 1;
+        } else {
+            pending += 1;
+        }
+    }
+    Ok((active, pending))
 }
 
 pub fn registered_count(root: &Path) -> Result<usize> {
@@ -348,10 +474,11 @@ fn unlock_with(
     vault: &dyn Vault,
     load: impl FnOnce(&Path, Option<u32>, &str) -> Result<()>,
 ) -> Result<()> {
+    repair_pending_with(root, vault)?;
     if read_registry(root)?
         .keys
         .iter()
-        .filter(|k| k.active)
+        .filter(|k| k.state == BindingState::Active)
         .nth(index)
         .is_none()
     {
@@ -362,7 +489,7 @@ fn unlock_with(
     let key = registry
         .keys
         .iter()
-        .filter(|k| k.active)
+        .filter(|k| k.state == BindingState::Active)
         .nth(index)
         .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshRegistrationNoLongerExists)))?;
     verified(root, key)?;
@@ -552,6 +679,16 @@ mod tests {
             }
             self.values.borrow_mut().remove(account);
             Ok(())
+        }
+        fn probe(&self, account: &str) -> Result<CredentialPresence> {
+            if self.locked.get() {
+                bail!("test locked");
+            }
+            Ok(if self.values.borrow().contains_key(account) {
+                CredentialPresence::Present
+            } else {
+                CredentialPresence::Missing
+            })
         }
     }
     fn key(root: &Path) -> PathBuf {
@@ -783,5 +920,195 @@ mod tests {
         let _lock = lock(root.path()).unwrap();
         fs::write(registry_path(root.path()), r#"{"version":99,"keys":[]}"#).unwrap();
         assert!(registered_count(root.path()).is_err());
+    }
+
+    #[test]
+    fn legacy_v1_boolean_active_deserializes_into_explicit_binding_states() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("auth")).unwrap();
+        fs::write(
+            registry_path(root.path()),
+            r#"{
+                "version": 1,
+                "keys": [
+                    {"path": "/tmp/a", "digest": "aa", "namespace": "ns", "lifetime_secs": null, "active": true},
+                    {"path": "/tmp/b", "digest": "bb", "namespace": "ns", "lifetime_secs": 60, "active": false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let registry = read_registry(root.path()).unwrap();
+        assert_eq!(registry.keys[0].state, BindingState::Active);
+        assert_eq!(registry.keys[1].state, BindingState::PendingCleanup);
+        write_registry(root.path(), &registry).unwrap();
+        let written = fs::read_to_string(registry_path(root.path())).unwrap();
+        assert!(written.contains("\"state\": \"active\""));
+        assert!(!written.contains("\"active\":"));
+    }
+
+    #[test]
+    fn a_missing_credential_is_reported_inactive_without_destroying_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.values.borrow_mut().clear();
+
+        assert!(unlock_with(root.path(), 0, &vault, |_, _, _| panic!(
+            "missing credential must not load"
+        ))
+        .is_err());
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 1)
+        );
+        let keys = registered_keys_with(root.path(), &vault).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(!keys[0].active);
+        assert_eq!(keys[0].state, BindingState::PendingCleanup);
+        assert_eq!(read_registry(root.path()).unwrap().keys.len(), 1);
+    }
+
+    #[test]
+    fn a_locked_credential_store_is_not_treated_as_a_confirmed_missing_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.locked.set(true);
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (1, 0)
+        );
+        let keys = registered_keys_with(root.path(), &vault).unwrap();
+        assert!(keys[0].active);
+        vault.locked.set(false);
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn a_failed_delete_self_heals_through_status_list_and_repair_once_storage_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.fail_delete.set(true);
+        assert!(forget_with(root.path(), &key, &vault).is_err());
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 1)
+        );
+        assert_eq!(registered_keys_with(root.path(), &vault).unwrap().len(), 1);
+
+        vault.fail_delete.set(false);
+        assert!(repair_pending_with(root.path(), &vault).is_ok());
+        assert!(read_registry(root.path()).unwrap().keys.is_empty());
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn list_and_unlock_also_repair_a_pending_record_after_storage_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.fail_delete.set(true);
+        assert!(forget_with(root.path(), &key, &vault).is_err());
+
+        vault.fail_delete.set(false);
+        assert!(registered_keys_with(root.path(), &vault)
+            .unwrap()
+            .is_empty());
+        assert!(read_registry(root.path()).unwrap().keys.is_empty());
+
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        vault.fail_delete.set(true);
+        assert!(forget_with(root.path(), &key, &vault).is_err());
+        vault.fail_delete.set(false);
+        assert!(unlock_with(root.path(), 0, &vault, accept).is_err());
+        assert!(read_registry(root.path()).unwrap().keys.is_empty());
+    }
+
+    #[test]
+    fn a_first_save_failure_pending_record_self_heals_before_reregistering() {
+        let root = tempfile::tempdir().unwrap();
+        let key = key(root.path());
+        let vault = TestVault::default();
+        vault.fail_set.set(true);
+        assert!(remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept
+        )
+        .is_err());
+        assert_eq!(
+            read_registry(root.path()).unwrap().keys[0].state,
+            BindingState::PendingCleanup
+        );
+
+        vault.fail_set.set(false);
+        remember_with(
+            root.path(),
+            &key,
+            Some(60),
+            Zeroizing::new("test-secret".into()),
+            &vault,
+            accept,
+        )
+        .unwrap();
+        assert_eq!(
+            registration_status_with(root.path(), &vault).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(registered_keys_with(root.path(), &vault).unwrap().len(), 1);
     }
 }

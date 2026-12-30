@@ -2,10 +2,21 @@ use anyhow::{bail, Result};
 use atomcode_config::i18n::{t, Msg};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CredentialPresence {
+    Present,
+    Missing,
+}
+
 pub(super) trait Vault {
     fn set(&self, account: &str, secret: &str) -> Result<()>;
     fn get(&self, account: &str) -> Result<Zeroizing<String>>;
     fn delete(&self, account: &str) -> Result<()>;
+    /// Confirmed absence is `Ok(Missing)`; `Err` means the credential store
+    /// could not be consulted (locked, unavailable, malformed output).
+    fn probe(&self, account: &str) -> Result<CredentialPresence> {
+        self.get(account).map(|_| CredentialPresence::Present)
+    }
 }
 pub(super) struct SystemVault;
 const SERVICE: &str = "ssh-agent-passphrase";
@@ -33,6 +44,21 @@ impl Vault for SystemVault {
         match keyring::Entry::new(SERVICE, account).and_then(|entry| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => bail!(t(Msg::AuthDeleteSshPassphraseOsKeyring)),
+        }
+    }
+    fn probe(&self, account: &str) -> Result<CredentialPresence> {
+        // Only called in the isolated worker, never in the live host. This API
+        // changes process-wide Keychain interaction policy on macOS.
+        #[cfg(target_os = "macos")]
+        let _no_ui =
+            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+                .map_err(|_| anyhow::anyhow!(t(Msg::AuthDisableKeyringInteraction)))?;
+        let entry = keyring::Entry::new(SERVICE, account)
+            .map_err(|_| anyhow::anyhow!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)))?;
+        match entry.get_password() {
+            Ok(_) => Ok(CredentialPresence::Present),
+            Err(keyring::Error::NoEntry) => Ok(CredentialPresence::Missing),
+            Err(_) => bail!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)),
         }
     }
 }
@@ -123,6 +149,94 @@ fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>>
 }
 
 #[cfg(target_os = "linux")]
+fn secret_tool_probe(account: &str) -> Result<CredentialPresence> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let program = ["/usr/bin/secret-tool", "/bin/secret-tool"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSecretServiceRequiresSystemLibsecretSecret)))?;
+    let mut command = Command::new(program);
+    command.env_clear().env("PATH", "/usr/bin:/bin");
+    for name in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "XDG_CURRENT_DESKTOP",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .args(["search", "--all", "service", SERVICE, "account", account])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthStartSystemSecretServiceClient)))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Zeroizing::new(Vec::new());
+        stdout.take(32769).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.take(4096).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Err(_) => break false,
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let bytes = stdout_reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthInvalidSecretServiceResponse)))?;
+    let stderr = stderr_reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if success {
+        let has_secret = std::str::from_utf8(&bytes)
+            .ok()
+            .is_some_and(|text| text.lines().any(|line| line.starts_with("secret = ")));
+        return if has_secret {
+            Ok(CredentialPresence::Present)
+        } else {
+            bail!(t(Msg::AuthSecretServiceItemLockedMissing));
+        };
+    }
+    // `secret-tool search` exits non-zero with no diagnostics when there is no
+    // matching item; any error text means the store itself could not answer.
+    if stderr.iter().all(u8::is_ascii_whitespace) {
+        Ok(CredentialPresence::Missing)
+    } else {
+        bail!(t(Msg::AuthSecretServiceUnavailableLockedReturnedInvalid))
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Vault for SystemVault {
     fn set(&self, account: &str, secret: &str) -> Result<()> {
         secret_tool(
@@ -162,6 +276,9 @@ impl Vault for SystemVault {
         secret_tool(&["clear", "service", SERVICE, "account", account], None)?;
         Ok(())
     }
+    fn probe(&self, account: &str) -> Result<CredentialPresence> {
+        secret_tool_probe(account)
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -173,6 +290,9 @@ impl Vault for SystemVault {
         bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
     }
     fn delete(&self, _: &str) -> Result<()> {
+        bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
+    }
+    fn probe(&self, _: &str) -> Result<CredentialPresence> {
         bail!(t(Msg::AuthOsKeyringUnsupportedPlatform))
     }
 }
