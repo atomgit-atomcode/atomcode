@@ -14,10 +14,10 @@
     <string name="notification_waiting_approval_plural">%1$d conversations waiting for your approval</string>
     <string name="notification_last_turn_ok">%1$s · last turn finished</string>
     <string name="notification_last_turn_cancelled">%1$s · last turn stopped by you</string>
-    <string name="notification_last_turn_failed">%1$s · last turn failed (%2$s)</string>
+    <string name="notification_last_turn_failed">%1$s · last turn failed, open to see why</string>
     <string name="notification_multiple_results">%1$s · %2$d conversations finished</string>
     <string name="notification_result_ok">finished</string>
-    <string name="notification_result_failed">failed (%1$s)</string>
+    <string name="notification_result_failed">failed, open to see why</string>
     <string name="notification_result_cancelled">stopped</string>
     <string name="notification_session_unknown">unnamed conversation</string>
     <!-- The notification's action button, shown only while a turn is running. -->

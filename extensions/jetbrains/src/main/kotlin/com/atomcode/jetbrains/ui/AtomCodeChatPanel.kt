@@ -1542,6 +1542,13 @@ class AtomCodeChatPanel(
         }
     }
 
+    /** Files already said to be left out, so that it is not said with every message. */
+    private val saidLeftOut = mutableSetOf<String>()
+
+    private fun sayLeftOut(path: String, key: String, name: String) {
+        if (saidLeftOut.add(path)) addSystemMessage(AtomCodeBundle.message(key, name))
+    }
+
     private fun buildAutomaticContext(existingContext: List<ChatContextItem>): List<ChatContextItem> {
         val level = settings.state.contextLevel
         if (level == AtomCodeContextLevel.Minimal) return emptyList()
@@ -1557,7 +1564,7 @@ class AtomCodeChatPanel(
         if (existingContext.any { it.path == virtualFile.path } || result.any { it.path == virtualFile.path }) return result
         val path = virtualFile.path
         when (SensitivePathClassifier.classify(path)) {
-            PathSensitivity.Block, PathSensitivity.StrongConfirm -> { addSystemMessage(AtomCodeBundle.message("context.skippedSensitive", virtualFile.name)); return result }
+            PathSensitivity.Block, PathSensitivity.StrongConfirm -> { sayLeftOut(path, "context.skippedSensitive", virtualFile.name); return result }
             PathSensitivity.Warn, PathSensitivity.Normal -> Unit
         }
         if (settings.state.autoSaveBeforeRead) {
@@ -1567,7 +1574,7 @@ class AtomCodeChatPanel(
         }
         val content = editor.document.text
         if (content.isBlank()) return result
-        if (content.length > MAX_ATTACHED_FILE_CHARS) { addSystemMessage(AtomCodeBundle.message("context.skippedLarge", virtualFile.name)); return result }
+        if (content.length > MAX_ATTACHED_FILE_CHARS) { sayLeftOut(path, "context.skippedLarge", virtualFile.name); return result }
         val relative = project.basePath?.let { base -> if (path.startsWith(base)) path.removePrefix(base).trimStart('/', '\\') else path } ?: path
         val displayName = if (settings.state.sendRelativePathWithSelection) relative else path
         result += ChatContextItem(path = path, displayName = displayName, language = virtualFile.extension ?: "text", content = content, selection = null, startLine = null, endLine = null)

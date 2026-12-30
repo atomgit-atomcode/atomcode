@@ -211,8 +211,7 @@ export class DaemonProcess {
     }
 
     // Developer build outputs — only meaningful when running from source.
-    // Warn the user so they know a dev build is being used instead of the
-    // bundled daemon that should have shipped with the extension.
+    // It works like the bundled one, so this is for the log, not a popup.
     const devPaths = [
       path.join(workspaceRoot, 'target', 'release', 'atomcode-daemon'),
       path.join(workspaceRoot, 'target', 'debug', 'atomcode-daemon'),
@@ -220,9 +219,6 @@ export class DaemonProcess {
     for (const p of devPaths) {
       if (fs.existsSync(p)) {
         console.warn(`[AtomCode] Using dev build daemon: ${p}. The bundled daemon was not found — the extension package may be missing resources/bin/<platform>/atomcode-daemon.`);
-        vscode.window.showWarningMessage(
-          `AtomCode is using a development build of the daemon (${p}). The bundled daemon was not found. Reinstall the extension or set atomcode.daemon.binaryPath in settings.`
-        );
         return { source: 'standalone', path: p, cli: false, expected: {} };
       }
     }

@@ -12,6 +12,8 @@ function testSessionInUseIsRecognised() {
     's1',
   );
   assert.equal(sessionInUseId('准备运行环境失败：会话 s1 已被另一个运行环境使用'), 's1');
+  assert.equal(sessionInUseId('没能启动会话：会话 s1 已在另一个窗口或编辑器中打开，请先在那边关闭它'), 's1');
+  assert.equal(sessionInUseId('session s1 is already in use in another window or editor; close it there first'), 's1');
 }
 
 function testOrdinaryErrorsAreNotMistakenForLeaseConflicts() {

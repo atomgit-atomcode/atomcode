@@ -751,7 +751,6 @@ class AgentService : Service() {
         OUTCOME_FAILED -> getString(
             R.string.notification_last_turn_failed,
             getString(R.string.notification_idle),
-            turn.stopReason.ifEmpty { "error" },
         )
         else -> getString(R.string.notification_idle)
     }
@@ -760,10 +759,7 @@ class AgentService : Service() {
     private fun resultLabel(turn: LastTurnResult): String = when (turn.outcome) {
         OUTCOME_OK -> getString(R.string.notification_result_ok)
         OUTCOME_CANCELLED -> getString(R.string.notification_result_cancelled)
-        OUTCOME_FAILED -> getString(
-            R.string.notification_result_failed,
-            turn.stopReason.ifEmpty { "error" },
-        )
+        OUTCOME_FAILED -> getString(R.string.notification_result_failed)
         else -> turn.outcome.ifEmpty { "?" }
     }
 
