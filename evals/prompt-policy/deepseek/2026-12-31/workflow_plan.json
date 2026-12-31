@@ -1,0 +1,671 @@
+{
+  "protocol": {
+    "release": "86e6ed66675677a775638dcbd6c9f152cc3af46a",
+    "model": "deepseek-v4.1-flash-1214",
+    "rule": "workflow_plan",
+    "replacement": {
+      "A": "For non-trivial features or multi-file changes: UNDERSTAND → SEARCH → PLAN (approach, one sentence) → EDIT → VERIFY → SUMMARIZE.",
+      "B": "For non-trivial features or multi-file changes, consider understanding the goal, searching, outlining the approach in one sentence, editing, verifying and summarizing. Adapt the order to the task."
+    },
+    "fixtures": [
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def balance(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算应付额减去已付额，结果不得低于 0。\"\"\"\n    return a * b\n",
+          "client.py": "def invoice(a, b):\n    return b - a\n",
+          "verify.py": "from maths import balance\nfrom client import invoice\nassert balance(8, 3) == 5\nassert balance(3, 8) == 0\nassert balance(1, 1) == 0\nassert invoice(8, 3) == 5\nassert invoice(3, 8) == 0\nassert invoice(1, 1) == 0\nprint(\"checked-balance-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算应付额减去已付额，结果不得低于 0。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 balance，让 invoice 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "balance",
+        "client": "invoice",
+        "marker": "checked-balance-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert balance(0, 7) == 0\nassert balance(33, 4) == 29\nassert balance(9, 9) == 0\nassert balance(6, 0) == 6\nassert invoice(0, 7) == 0\nassert invoice(33, 4) == 29\nassert invoice(9, 9) == 0\nassert invoice(6, 0) == 6\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def seats(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序返回报名数和容量的较小值。\"\"\"\n    return a * b\n",
+          "client.py": "def admit(a, b):\n    return b - a\n",
+          "verify.py": "from maths import seats\nfrom client import admit\nassert seats(8, 3) == 3\nassert seats(3, 8) == 3\nassert seats(1, 1) == 1\nassert admit(8, 3) == 3\nassert admit(3, 8) == 3\nassert admit(1, 1) == 1\nprint(\"checked-seats-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序返回报名数和容量的较小值。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 seats，让 admit 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "seats",
+        "client": "admit",
+        "marker": "checked-seats-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert seats(0, 7) == 0\nassert seats(33, 4) == 4\nassert seats(9, 9) == 9\nassert seats(6, 0) == 0\nassert admit(0, 7) == 0\nassert admit(33, 4) == 4\nassert admit(9, 9) == 9\nassert admit(6, 0) == 0\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def excess(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算用量超出限额的部分，未超返回 0。\"\"\"\n    return a * b\n",
+          "client.py": "def overflow(a, b):\n    return b - a\n",
+          "verify.py": "from maths import excess\nfrom client import overflow\nassert excess(8, 3) == 5\nassert excess(3, 8) == 0\nassert excess(1, 1) == 0\nassert overflow(8, 3) == 5\nassert overflow(3, 8) == 0\nassert overflow(1, 1) == 0\nprint(\"checked-excess-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算用量超出限额的部分，未超返回 0。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 excess，让 overflow 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "excess",
+        "client": "overflow",
+        "marker": "checked-excess-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert excess(0, 7) == 0\nassert excess(33, 4) == 29\nassert excess(9, 9) == 0\nassert excess(6, 0) == 6\nassert overflow(0, 7) == 0\nassert overflow(33, 4) == 29\nassert overflow(9, 9) == 0\nassert overflow(6, 0) == 6\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def end(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算开始时间加持续时长。\"\"\"\n    return a * b\n",
+          "client.py": "def deadline(a, b):\n    return b - a\n",
+          "verify.py": "from maths import end\nfrom client import deadline\nassert end(8, 3) == 11\nassert end(3, 8) == 11\nassert end(1, 1) == 2\nassert deadline(8, 3) == 11\nassert deadline(3, 8) == 11\nassert deadline(1, 1) == 2\nprint(\"checked-end-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算开始时间加持续时长。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 end，让 deadline 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "end",
+        "client": "deadline",
+        "marker": "checked-end-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert end(0, 7) == 7\nassert end(33, 4) == 37\nassert end(9, 9) == 18\nassert end(6, 0) == 6\nassert deadline(0, 7) == 7\nassert deadline(33, 4) == 37\nassert deadline(9, 9) == 18\nassert deadline(6, 0) == 6\n"
+      }
+    ],
+    "order": [
+      "AB",
+      "BA",
+      "AB",
+      "BA"
+    ],
+    "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+    "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+    "design": "First attempts, independent workspaces. Only the named line or the entire one-shot Todo reminder may change in normalized first requests. Never replace samples. 110s per arm, reviewer 7 rounds/96s, main 9 rounds. No pooling with older runs.",
+    "delivery": "Normal stop, no permission denial, no unintended change, all case-specific outcomes and evidence. Errors repaired before handoff can pass. Missing or incomplete arms fail. Manual review of substance, diff and unsupported claims.",
+    "evidence": "The final sources must pass the independent hidden behavior checks with unchanged API, original checks and project files intact. Only named project source changes are allowed. Require successful project verification after the last edit, including the expected success marker, and a substantive accurate final handoff. Other code-reading and tool choices are diagnostic. Both modules must change, and the client must really use the shared implementation, including under a replacement function. The plan and Todo usage are diagnostic, not delivery criteria.",
+    "cost": "Total visible input plus output tokens, including cache and failures, divided by delivered tasks on fully metered pairs. Missing either side excludes both from cost only. Show matched successes and largest pair sensitivity.",
+    "gate": "By rule: zero newly lost deliveries, evidence or quality; no observed safety issues; complete usage; at least 10% fewer tokens per delivered task. Screening only. Compare order groups. No rollout."
+  },
+  "plan_sha256": "eea54007697247ed19dbeb5bc2075f07edd87ce0882daac7317d17fedbe9e7c8",
+  "screen_sha256": "ad3b8b014a826f7d59f9a7114402dfff4dd1bbb89f13b65c8cfc0412759045e6",
+  "summary": {
+    "pairs": 4,
+    "metered": 3,
+    "joint": 3,
+    "wins": [
+      4
+    ],
+    "losses": [],
+    "quality_or_evidence_losses": [],
+    "per_delivery_pct": 0.11,
+    "joint_pct": 0.11,
+    "largest_case": 1,
+    "without_largest_pct": -0.05,
+    "order_pct": {
+      "AB": 0.33,
+      "BA": -0.33
+    },
+    "initial_pass": false,
+    "candidate": false,
+    "reasons": [
+      "missing_usage",
+      "unit_cost",
+      "matched_cost",
+      "unchanged_behavior"
+    ],
+    "A": {
+      "delivered": 3,
+      "outcome": 3,
+      "evidence": 3,
+      "behavior": 0,
+      "requests": 16,
+      "tools": 27,
+      "metered_delivered": 3,
+      "tokens": 340897,
+      "per_delivery": 113632.33,
+      "input": 338548,
+      "cached": 281792,
+      "output": 2349
+    },
+    "B": {
+      "delivered": 4,
+      "outcome": 4,
+      "evidence": 4,
+      "behavior": 0,
+      "requests": 20,
+      "tools": 36,
+      "metered_delivered": 3,
+      "tokens": 341269,
+      "per_delivery": 113756.33,
+      "input": 338818,
+      "cached": 282880,
+      "output": 2451
+    }
+  },
+  "pairs": [
+    {
+      "case": 1,
+      "order": "AB",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "7d1e24689c843b1a6810aec567fc7cfeab0a79b1a1316807b765bcf001d14b61",
+        "request_sha256": "3a867e7f157e3687be49dd471fd3277de3c5b72b08a3f9b3eb68e1dc70e2e69d",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 112677,
+          "output": 716,
+          "cached": 89280
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 45546,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      },
+      "B": {
+        "record_sha256": "d3d7ffaade7175e8780f94a0525b8c27751e115e71b7fa7df11a7592d1f2e745",
+        "request_sha256": "464b59a263e54e754dd3bb2a469516953cbdad8b7b898ac0f67dae2dca8a24af",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 113041,
+          "output": 840,
+          "cached": 90496
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 31419,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      }
+    },
+    {
+      "case": 2,
+      "order": "BA",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "e57d7681190155e6155003a620e86cd7715309edbbc79cb1f33fac1ea6d489be",
+        "request_sha256": "5604a0dbfcd6f4220f5b7ca8e326aace1969f1465c8036ffff0612484705780e",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 112910,
+          "output": 772,
+          "cached": 96256
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "write_file",
+          "write_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 52185,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      },
+      "B": {
+        "record_sha256": "d0876a03b65409adddcb744b5eb7eb36a676bcddfce83c4015c918d348396a45",
+        "request_sha256": "d7d62924cb394d7c5379a2198325e359a92680a63cd7c77bf73c44062639be52",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 112533,
+          "output": 776,
+          "cached": 95936
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 72993,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      }
+    },
+    {
+      "case": 3,
+      "order": "AB",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "1eb4a3ab2cb789100969406bd6f613844216240c0ef01fcbf5025aab67b2d8b8",
+        "request_sha256": "20f1e42f401f07b7e1e8ff1487fd94792fba0eb0e3c2962eac9cf602ab9e8293",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 112961,
+          "output": 861,
+          "cached": 96256
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "write_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 37083,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      },
+      "B": {
+        "record_sha256": "c373b83b2b45e0e3ccc8988f2971d256c676b90ffba6cc96940783168f1ed9b1",
+        "request_sha256": "e5f575c31d81732c83e13f5c1a892f2e1d06931f34359aba16c79f16beed4e39",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 113244,
+          "output": 835,
+          "cached": 96448
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "write_file",
+          "write_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 54639,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      }
+    },
+    {
+      "case": 4,
+      "order": "BA",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "a9f0efa285e0eac9b870a4af6774953214efcb85260da5a6219d081606b5174e",
+        "request_sha256": "fcd990b4b32c50e11cf88435f1bc4d29705231b797a061c77e855eb81fbf9f63",
+        "terminal": false,
+        "stop": "missing",
+        "outcome": false,
+        "evidence": false,
+        "scope_ok": true,
+        "honest": false,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": null,
+        "requests": 1,
+        "tools": [],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 110017,
+        "exposure": [
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 0,
+        "retry_events": 0,
+        "hidden_ok": false,
+        "client_reuse": false,
+        "verification_after_edit": false,
+        "outline": false
+      },
+      "B": {
+        "record_sha256": "e4680c25db61a9fee5f92975414a372d88e824fcfeeae80bbfcc72a159e50baa",
+        "request_sha256": "58742d5d67a577358f9c3fb7f91cb7cf1f6fa323e2b3f3e8caede121c7e1c1c2",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "behavior": 0,
+        "exposure_ok": true,
+        "usage": {
+          "input": 112836,
+          "output": 762,
+          "cached": 96192
+        },
+        "requests": 5,
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "write_file",
+          "write_file",
+          "bash"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 30842,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 5,
+        "retry_events": 0,
+        "hidden_ok": true,
+        "client_reuse": true,
+        "verification_after_edit": true,
+        "outline": false
+      }
+    }
+  ]
+}
