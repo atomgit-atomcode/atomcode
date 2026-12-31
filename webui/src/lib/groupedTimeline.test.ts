@@ -164,3 +164,17 @@ test('what arrives at the end does not push out what is being read further up', 
   const kept = groupedTimelinePage(after, 32, latest.windowStart, 1024 * 1024, turnProcesses(after), folded);
   assert.ok(latest.indexes.every(index => kept.indexes.includes(index)));
 });
+test('a folded turn keeps what the person said in between, and what they said it to', () => {
+  const tools = (name: string, count: number, text = ''): ProcessMessage[] => Array.from({ length: count }, (_, index) => ({ role: 'assistant' as const, parts: [
+    ...(index === 0 && text ? [{ kind: 'text' as const, text }] : []),
+    { kind: 'tool' as const, tool: { id: `${name}${index}`, name: 'read', args: '{}', status: 'done' as const } }] }));
+  const user = (text: string, turnId: number): ProcessMessage => ({ role: 'user', ts: turnId, turnId, parts: [{ kind: 'text', text }] });
+  const messages = [user('ask', 1), ...tools('a', 50, 'looking'), user('stuck?', 1), ...tools('b', 40, 'no'), user('and now?', 1), ...tools('c', 30),
+    { role: 'assistant' as const, ts: 9, parts: [{ kind: 'text' as const, text: 'answer' }] }];
+  const processes = turnProcesses(messages);
+  for (const start of [null, 0, 60]) {
+    const page = groupedTimelinePage(messages, 12, start, 1024 * 1024, processes, folded);
+    assert.deepEqual(page.indexes, [0, 1, 51, 92, messages.length - 1]);
+    assert.deepEqual(page.range, { start: 0, end: messages.length });
+  }
+});

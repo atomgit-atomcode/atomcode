@@ -183,3 +183,14 @@ test('messages sent into a running turn are listed once, after the one that star
   assert.deepEqual(listed([user('start', 1000, 7), user('more', 1000, 7), user('other', 1000, 7), user('next', 9000, 8)]), expected);
   assert.deepEqual(listed([user('start', 1003, 7), user('more', 3001, 7), user('other', 5002, 7), user('next', 9004, 8)]), expected);
 });
+
+test('a message typed in the terminal while the page was open is listed once', () => {
+  const at = 1_700_000_000_000;
+  const sent = (text: string, ts: number, joinsTurn = false) => ({ role: 'user', ts, joinsTurn, parts: [{ kind: 'text', text }] });
+  const record = (turn_id: number, user: string, started_at: number) => ({ turn_id, user, started_at, undone: false });
+  const items = deriveTurnNavigation([sent('go on', at + 40), sent('stuck?', at + 9_000, true), sent('go on', at + 60_030)]);
+  const listed = (records: ReturnType<typeof record>[]) => mergeTurnNavigation(records, items).map(entry => [entry.record?.turn_id ?? null, entry.live]);
+  assert.deepEqual(listed([record(1, 'go on', at), record(2, 'go on', at + 60_000)]), [[1, 0], [null, 1], [2, 2]]);
+  // The record of an earlier turn with the same words is another turn.
+  assert.deepEqual(listed([record(1, 'go on', at - 60_000)]), [[1, -1], [null, 0], [null, 1], [null, 2]]);
+});

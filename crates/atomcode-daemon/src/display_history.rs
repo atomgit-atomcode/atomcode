@@ -50,6 +50,19 @@ pub(crate) fn matches_snapshot(
             })
 }
 
+/// Whether a turn begins at a message. One sent into a running turn carries that
+/// turn's ID, and a page never starts at it: the turn is shown as one.
+fn opens_turn(messages: &[MessageInfo], index: usize) -> bool {
+    let by_person = |m: &MessageInfo| m.role == "user" && !m.synthetic;
+    by_person(&messages[index])
+        && (messages[index].turn_id.is_none()
+            || messages[..index]
+                .iter()
+                .rev()
+                .find(|m| by_person(m))
+                .is_none_or(|before| before.turn_id != messages[index].turn_id))
+}
+
 pub(crate) fn window(
     session: &str,
     messages: &mut Vec<MessageInfo>,
@@ -72,10 +85,10 @@ pub(crate) fn window(
     let mut start = 0;
     let mut count = 0;
     let mut bytes = 0usize;
-    // Human user boundaries keep an assistant's tool calls/results together.
+    // Turn boundaries keep an assistant's tool calls/results together.
     for i in (0..end).rev() {
         bytes = bytes.saturating_add(serde_json::to_vec(&messages[i]).map_or(BYTES, |v| v.len()));
-        if messages[i].role == "user" && !messages[i].synthetic {
+        if opens_turn(messages, i) {
             count += 1;
             start = i;
             if count >= TURNS || bytes >= BYTES {
@@ -197,6 +210,27 @@ mod tests {
         .collect();
         assert!(window("one", &mut messages, None).unwrap().is_none());
         assert_eq!(messages[0].content, "question");
+    }
+
+    #[test]
+    fn a_page_never_starts_inside_a_turn() {
+        let mut messages: Vec<_> = (0..10u64)
+            .flat_map(|turn| {
+                // Turn 2 took in two more messages while it ran.
+                (0..if turn == 2 { 3 } else { 1 }).flat_map(move |n| {
+                    let mut user = MessageInfo::from_kernel(&Message::user(format!("u{turn}.{n}")));
+                    user.turn_id = Some(turn + 1);
+                    [
+                        user,
+                        MessageInfo::from_kernel(&Message::assistant("a", vec![])),
+                    ]
+                })
+            })
+            .collect();
+        let cursor = window("one", &mut messages, None).unwrap();
+        assert_eq!(messages[0].content, "u2.0");
+        assert_eq!(messages.len(), 20);
+        assert!(cursor.is_some());
     }
 
     #[test]

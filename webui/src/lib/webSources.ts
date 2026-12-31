@@ -1,5 +1,5 @@
 import type { MsgPart, ToolRow } from './toolRows.ts';
-import { selfStartedTurns } from './turnBoundary.ts';
+import { joinedMessages, selfStartedTurns } from './turnBoundary.ts';
 
 export interface WebSource {
   url: string;
@@ -97,9 +97,9 @@ export function webSourcesByTurnEnd(messages: readonly SourceMessage[]): Map<num
     missing.clear();
     lastAssistant = -1;
   }
-  const selfStarted = selfStartedTurns(messages);
+  const selfStarted = selfStartedTurns(messages), joined = joinedMessages(messages);
   messages.forEach((message, index) => {
-    if (message.role === 'user' || selfStarted.has(index)) flush();
+    if ((message.role === 'user' && !joined.has(index)) || selfStarted.has(index)) flush();
     if (message.role !== 'assistant') return;
     lastAssistant = index;
     for (const update of message.archiveWebSources ?? webSourceUpdates(message.parts)) {

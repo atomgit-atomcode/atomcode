@@ -1,6 +1,6 @@
 import type { MsgPart } from './toolRows.ts';
 import { shouldShowToolRow, stepFailed } from './toolRuns.ts';
-import { selfStartedTurns } from './turnBoundary.ts';
+import { joinedMessages, selfStartedTurns } from './turnBoundary.ts';
 
 export interface ProcessMessage {
   role: 'user' | 'assistant' | 'system';
@@ -8,6 +8,7 @@ export interface ProcessMessage {
   ts?: number;
   sourceSeq?: number;
   turnId?: number;
+  joinsTurn?: boolean;
   turnAnchorId?: string;
   turnStop?: string;
   /** The browser-local id of a reply streamed here. */
@@ -63,8 +64,12 @@ export function processSummary(message: ProcessMessage) {
 }
 export interface TurnProcess {
   key: string;
+  /** Its first row on the page, a reply or a message sent into it. */
   first: number;
   last: number;
+  /** Where the last thing was said before the person first spoke in between. It
+   * stays with the answer: what they said was said to it. */
+  before?: number;
   finalParts: MsgPart[];
   tools: number;
   /** Looks at a background job, which are behind the row but not counted. */
@@ -104,6 +109,12 @@ export function processView(process: TurnProcess, choice: ProcessChoice): Proces
   return process.foldable && !choice ? 'answer' : 'words';
 }
 
+/** What was said last in a message, without its steps. */
+export function lastWords(parts: readonly MsgPart[]): MsgPart[] {
+  const said = parts.filter(part => part.kind === 'text' && part.text.trim());
+  return said.slice(-1);
+}
+
 /** Never a row number: earlier pages arriving would rename every turn, and
  * whatever the reader had opened in one would close. */
 function turnIdentity(user: ProcessMessage | undefined, timestamps: Map<number, number>,
@@ -126,19 +137,15 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
   const result = new Map<number, TurnProcess>();
   const timestamps = new Map<number, number>();
   const names = new Map<string, number>();
-  const selfStarted = selfStartedTurns(messages);
-  // Messages sent into one running turn that share its start: a session kept
-  // without a time for each. The turn's whole time is not that of any of them.
-  const shared = (a?: ProcessMessage, b?: ProcessMessage) =>
-    a?.turnId != null && a.turnId === b?.turnId && a.ts === b?.ts;
-  let previous: ProcessMessage | undefined;
+  const selfStarted = selfStartedTurns(messages), joined = joinedMessages(messages);
   let start = 0;
   while (start < messages.length) {
     let end = start + 1;
     while (end < messages.length && !selfStarted.has(end)
-      && (messages[end].role !== 'user' || messages[end].retainedHistory)) end++;
+      && (messages[end].role !== 'user' || messages[end].retainedHistory || joined.has(end))) end++;
     const user = messages[start].role === 'user' ? messages[start] : undefined;
-    const indexes: number[] = [];
+    const indexes: number[] = [], spoken: number[] = [];
+    let before: number | undefined;
     let tools = 0;
     let looks = 0;
     let failed = 0;
@@ -150,6 +157,7 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
     let unsafe = false;
     for (let i = start; i < end; i++) {
       const message = messages[i];
+      if (joined.has(i)) spoken.push(i);
       if (message.role !== 'assistant') continue;
       indexes.push(i);
       if (message.retryDiagnostics?.length) {
@@ -162,6 +170,7 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
       looks += summary.looks ?? 0;
       failed += summary.failed ?? 0;
       said ||= summary.said ?? false;
+      if (summary.said && !spoken.length) before = i;
       firstTool ??= summary.firstTool;
       unsafe ||= summary.unsafe;
     }
@@ -182,17 +191,16 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
         names.set(name, same + 1);
         const group: TurnProcess = {
           key: same ? `${name}/${same}` : name,
-          first: indexes[0], last, finalParts, tools, looks, failed, said, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
-          duration: shared(user, previous) || shared(user, messages[end]) ? undefined
-            : user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
+          first: Math.min(indexes[0], spoken[0] ?? last), last, before: spoken.length ? before : undefined, finalParts, tools, looks, failed, said, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
+          duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
           foldable: hasAnswer && !unsafe && !(running && (end === messages.length || tail.ts == null)),
           running: running && end === messages.length, startedAt: user?.ts,
           stopped: tail.turnStop === 'cancelled',
         };
         for (const index of indexes) result.set(index, group);
+        for (const index of spoken) result.set(index, group);
       }
     }
-    previous = user;
     start = end;
   }
   return result;

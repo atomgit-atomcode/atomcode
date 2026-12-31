@@ -20,7 +20,8 @@ import { TaskSpecifications } from './TaskSpecifications';
 import { ApiCallError, RelayRejectedError, sessionNotConnected, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
-import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
+import { hasProcessRow, lastWords, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
+import { joinedMessages } from '../lib/turnBoundary';
 import { SessionBrowse } from './SessionBrowse';
 import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
@@ -220,6 +221,8 @@ interface Message {
   ts?: number;
   /** The server turn opened by this user input, when acknowledged. */
   turnId?: number;
+  /** Sent into the turn under way, as it was seen live (see `joinedMessages`). */
+  joinsTurn?: boolean;
   /** Browser-local correlation for an optimistic /live submission. Never persisted. */
   pendingSteerId?: string;
   /** Correlates the optimistic messages for a /chat request through timeline archiving. */
@@ -2384,7 +2387,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const index = current.findIndex(message => message.role === 'user' && message[key] === inputId);
       if (index < 0 || current[index].turnId === turnId) return current;
       const next = current.slice();
-      next[index] = { ...current[index], turnId };
+      // Only a message that opened a turn is given its ID.
+      next[index] = { ...current[index], turnId, joinsTurn: false };
       return next;
     });
   }
@@ -2704,11 +2708,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
         // Append the peer's user message + empty assistant placeholder
         cancelInitialHistory();
+        // The server names no turn with a message the running one took in. A
+        // replay opens with that turn's own message, before any reply here.
+        const joinsTurn = wasRunning && replies.current !== undefined && e.turn_id == null;
         const reply = replies.start(e.client_input_id ?? randomId());
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
-          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, pendingSteerId: e.client_input_id },
+          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, joinsTurn, pendingSteerId: e.client_input_id },
           { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: e.client_input_id },
         ]);
         break;
@@ -4163,6 +4170,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           parts: [{ kind: 'text', text }],
           images: images.length ? images : undefined,
           ts: now,
+          joinsTurn: steering,
           pendingSteerId: pendingSteer.id,
           turnAnchorId,
         },
@@ -5379,8 +5387,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const turnTailAnchors = useMemo(() => {
     const anchors = new Map<number,string>();
     let call: string | undefined;
+    const joined = joinedMessages(messages);
     for (const [i,message] of messages.entries()) {
-      if (message.role === 'user') call = undefined;
+      if (message.role === 'user' && !joined.has(i)) call = undefined;
       for (const part of message.parts) if (part.kind === 'tool') call = part.tool.id;
       if (call && message.role === 'assistant') anchors.set(i,call);
     }
@@ -6399,10 +6408,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             const timeLabel = formatMsgTime(msg.ts);
             const isActiveSearchMatch = origIdx === navHighlight || (searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false);
 
+            // The row of a turn stands above all of it, so above a message sent into
+            // it when that is the first thing of it here.
+            const process = processes.get(origIdx);
+            const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
+            const hasRow = process && hasProcessRow(process) && !searchTrim
+              && (!process.foldable || visibleIndexes.has(process.last));
+            const view = hasRow ? viewOf(process) : 'all';
+            const toggle = hasRow && firstVisible.get(process.key) === origIdx
+              ? <TurnProcessToggle process={process} expanded={view === 'all'}
+                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
+
             if (msg.role === 'user') {
               return (
-                <UserMessageView
-                  key={origIdx}
+                <Fragment key={origIdx}>{toggle}<UserMessageView
                   msg={msg}
                   searchRef={setMatchRef}
                   timeLabel={timeLabel}
@@ -6416,7 +6435,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                     if (msg.images?.length) restoreImages(msg.images);
                     requestAnimationFrame(() => textareaRef.current?.focus());
                   }}
-                />
+                /></Fragment>
               );
             }
 
@@ -6443,20 +6462,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // copy/time controls and system notices remain transparent.
             const isLastInTurn = assistantTurnEnds[origIdx] === true;
 
-            const process = processes.get(origIdx);
-            const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
-            const hasRow = process && hasProcessRow(process) && !searchTrim
-              && (!process.foldable || visibleIndexes.has(process.last));
-            const view = hasRow ? viewOf(process) : 'all';
-            const toggle = hasRow && firstVisible.get(process.key) === origIdx
-              ? <TurnProcessToggle process={process} expanded={view === 'all'}
-                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
-            if (view === 'answer' && process && origIdx !== process.last) {
+            const wordsOnly = view === 'answer' && process && origIdx === process.before && origIdx !== process.last;
+            if (view === 'answer' && process && origIdx !== process.last && !wordsOnly) {
               return <Fragment key={origIdx}>{toggle}</Fragment>;
             }
-            const finalOnly = process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
+            const finalOnly = !wordsOnly && process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
             const summary = finalOnly ? processSummary(msg) : undefined;
-            const displayMessage = summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
+            const displayMessage = wordsOnly ? { ...msg, parts: lastWords(msg.parts) } : summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
             return (
               <Fragment key={origIdx}>{toggle}<AssistantMessageView
                 msg={isLastInTurn && process?.retryDiagnostics ? { ...displayMessage, retryDiagnostics: process.retryDiagnostics } : displayMessage}
@@ -6779,8 +6791,6 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
       const ref = (el: HTMLElement | null) => { refs.current[index] = el; };
       // This reader only prepends older pages, so distance from the tail stays stable.
       const key = messages.length - index;
-      if (msg.role === 'user') return <UserMessageView key={key} msg={msg} searchRef={ref}
-        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} />;
       const process = processes.get(index);
       const processKey = process ? String(messages.length - process.last) : '';
       const hasRow = process && hasProcessRow(process);
@@ -6788,8 +6798,12 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
       const toggle = hasRow && process.first === index
         ? <TurnProcessToggle process={process} expanded={view === 'all'}
             onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: view !== 'all' }))} /> : null;
-      if (view === 'answer' && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
-      const display = view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
+      if (msg.role === 'user') return <Fragment key={key}>{toggle}<UserMessageView msg={msg} searchRef={ref}
+        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} /></Fragment>;
+      const wordsOnly = view === 'answer' && process && index === process.before && index !== process.last;
+      if (view === 'answer' && process && index !== process.last && !wordsOnly) return <Fragment key={key}>{toggle}</Fragment>;
+      const display = wordsOnly ? { ...msg, parts: lastWords(msg.parts) }
+        : view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
       return <Fragment key={key}>{toggle}<AssistantMessageView msg={display}
         turnKey={process?.key ?? String(key)}
         isLast={index === messages.length - 1 || index === current.assistant} busy={executing} lastIdx={messages.length - 1}

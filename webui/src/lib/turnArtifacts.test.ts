@@ -170,17 +170,15 @@ test('file changes bind by live ID or unique restored time and never by repeated
   assert.deepEqual([...files], [[1, a], [2, a], [4, b]]);
 });
 
-test('what a turn changed is listed once, under its last answer', () => {
-  const file = { path: 'a.txt', additions: 1, deletions: 0, binary: false };
-  const changes: TurnFiles = { status: 'measured', files: [file] };
-  const assistant = { role: 'assistant' as const, parts: [] };
+test('a message sent into a running turn leaves its files with the whole turn', () => {
+  const tool = (id: string, path: string) => ({ role: 'assistant' as const, parts: [{ kind: 'tool' as const,
+    tool: { id, name: 'write_file', args: JSON.stringify({ file_path: path }), status: 'done' as const, output: 'ok' } }] });
   const user = (turnId: number) => ({ role: 'user' as const, parts: [], turnId });
-  const listed = (messages: Parameters<typeof filesByAssistantIndex>[0], files: TurnFiles = changes) =>
-    [...filesByAssistantIndex(messages, [{ turn_id: 1, undone: false, file_changes: files }, { turn_id: 2, undone: false, file_changes: changes }])]
-      .map(([index, found]) => [index, found.status === 'measured' ? found.files.length : found.status]);
-  assert.deepEqual(listed([user(1), assistant, user(1), assistant, assistant, user(1), assistant, user(2), assistant]),
-    [[1, 0], [3, 0], [4, 0], [6, 1], [8, 1]]);
-  // A last message that nothing answered leaves the list where it was.
-  assert.deepEqual(listed([user(1), assistant, user(1), user(2), assistant]), [[1, 1], [4, 1]]);
-  assert.deepEqual(listed([user(1), assistant, user(1), assistant], { status: 'unavailable' }), [[3, 'unavailable']]);
+  const messages = [user(1), tool('a', '/w/a.md'), user(1), tool('b', '/w/b.md'), user(2), tool('c', '/w/c.md')];
+  const measured = (path: string): TurnFiles => ({ status: 'measured', files: [{ path, additions: 1, deletions: 0, binary: false }] });
+  const first = measured('a.md'), second = measured('c.md');
+  const files = filesByAssistantIndex(messages, [{ turn_id: 1, undone: false, file_changes: first }, { turn_id: 2, undone: false, file_changes: second }]);
+  assert.deepEqual([...files], [[1, first], [3, first], [5, second]]);
+  const artifacts = artifactsByAssistantIndex(messages);
+  assert.deepEqual([1, 3, 5].map(index => artifacts.get(index)!.map(artifact => artifact.label)), [['a.md', 'b.md'], ['a.md', 'b.md'], ['c.md']]);
 });

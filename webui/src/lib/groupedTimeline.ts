@@ -1,6 +1,6 @@
 import { boundedTimelineRange, speaks, timelineWeight, type TimelineMessage } from './timelineMemory.ts';
 import type { ProcessView, TurnProcess } from './turnProcess.ts';
-import { selfStartedTurns } from './turnBoundary.ts';
+import { joinedMessages, selfStartedTurns } from './turnBoundary.ts';
 
 /** Outer pages never cut a collapsed conversation in half. Expanded processes
  * retain a bounded inner window; only their user prompt and final answer are
@@ -13,10 +13,10 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
   // window so an earlier collapsed process cannot evict newer conversations.
   const windowStart = range.start, windowEnd = range.end;
   const groups: { start: number; end: number }[] = [];
-  const selfStarted = selfStartedTurns(messages);
+  const selfStarted = selfStartedTurns(messages), joined = joinedMessages(messages);
   for (let index = 0; index < messages.length;) {
     let end = index + 1;
-    while (end < messages.length && !selfStarted.has(end) && (messages[end].role !== 'user'
+    while (end < messages.length && !selfStarted.has(end) && (messages[end].role !== 'user' || joined.has(end)
       || (messages[end] as TimelineMessage & { retainedHistory?: boolean }).retainedHistory)) end++;
     groups.push({ start: index, end }); index = end;
   }
@@ -33,8 +33,10 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
       range.end = Math.max(range.end, group.end);
       if (messages[group.start].role === 'user') selected.add(group.start);
       selected.add(process.last);
-      // User history retained by compaction and independent notices are not
-      // assistant process content and must never disappear into its disclosure.
+      if (process.before !== undefined) selected.add(process.before);
+      // What the person said in between, user history retained by compaction and
+      // independent notices are not assistant process content and must never
+      // disappear into its disclosure.
       for (let index = group.start; index < group.end; index++) {
         if (messages[index].role !== 'assistant') selected.add(index);
       }
@@ -82,7 +84,7 @@ function fillPage(messages: readonly TimelineMessage[], page: {
     for (let index = group.end - 1; index >= group.start; index--) if (processes.has(index)) return processes.get(index);
   };
   const draws = (index: number, process: TurnProcess | undefined) => !process || viewOf(process) === 'all'
-    || (viewOf(process) === 'answer' ? messages[index].role !== 'assistant' || index === process.last : speaks(messages[index], isCard));
+    || (viewOf(process) === 'answer' ? messages[index].role !== 'assistant' || index === process.last || index === process.before : speaks(messages[index], isCard));
   // A side is full with `rows` rows, or with the `size` messages the window holds
   // when their steps were asked for.
   const cost = (process: TurnProcess | undefined) => process && viewOf(process) === 'all' ? rows : size;

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessMessage } from './turnProcess.ts';
+import { hasProcessRow, lastWords, processSummary, processView, turnProcesses, type ProcessMessage } from './turnProcess.ts';
 import type { MsgPart } from './toolRows.ts';
 const fixture = (): ProcessMessage[] => [
   { role: 'user', ts: 1000, parts: [{ kind: 'text', text: 'implement' }] },
@@ -239,12 +239,30 @@ test('turns without any clock keep their keys when earlier pages arrive', () => 
   assert.notEqual(reused.get(1)!.key, reused.get(4)!.key, 'even when call ids repeat');
 });
 
-test('each message sent into a running turn has the time of its own part', () => {
-  const step = (id: string, ts: number): ProcessMessage => ({ role: 'assistant', ts, parts: [{ kind: 'tool',
-    tool: { id, name: 'read', args: '{}', status: 'done' } }] });
-  const user = (ts: number, turnId = 7): ProcessMessage => ({ role: 'user', ts, turnId, parts: [{ kind: 'text', text: 'ask' }] });
-  const durations = (messages: ProcessMessage[]) => [...new Set(turnProcesses(messages).values())].map(process => process.duration);
-  assert.deepEqual(durations([user(1000), step('a', 61_000), user(61_000), step('b', 91_000), user(91_000), step('c', 100_000)]), [60_000, 30_000, 9_000]);
-  // One time for the whole turn is not the time of any part of it.
-  assert.deepEqual(durations([user(1000), step('a', 100_000), user(1000), step('b', 100_000), user(200_000, 8), step('c', 203_000)]), [undefined, undefined, 3_000]);
+test('messages sent into a running turn leave it one process with one time', () => {
+  const step = (id: string, ts?: number, text = ''): ProcessMessage => ({ role: 'assistant', ts, parts: [
+    ...(text ? [{ kind: 'text' as const, text }] : []), { kind: 'tool', tool: { id, name: 'read', args: '{}', status: 'done' } }] });
+  const user = (ts: number, turnId?: number, joinsTurn?: boolean): ProcessMessage => ({ role: 'user', ts, turnId, joinsTurn, parts: [{ kind: 'text', text: 'ask' }] });
+  const answer: ProcessMessage = { role: 'assistant', ts: 100_000, parts: [{ kind: 'text', text: 'answer' }] };
+  for (const [name, second, third] of [
+    ['in history', user(61_000, 7), user(91_000, 7)],
+    ['kept with one time for the turn', user(1000, 7), user(1000, 7)],
+    ['seen live', user(61_000, undefined, true), user(91_000, undefined, true)],
+  ] as const) {
+    const messages = [user(1000, 7), step('a', undefined, 'looking'), step('b'), second, step('c', undefined, 'still at it'), third, step('d'), answer, user(200_000, 8), step('e', 203_000)];
+    const processes = turnProcesses(messages), turn = processes.get(1)!;
+    assert.equal(new Set(processes.values()).size, 2, name);
+    assert.deepEqual([...processes].filter(([, process]) => process === turn).map(([index]) => index).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7], name);
+    assert.equal(turn.duration, 99_000, name);
+    assert.equal(turn.tools, 4, name);
+    assert.equal(turn.foldable, true, name);
+    // What they spoke to stays; what was said between their messages is behind the row.
+    assert.equal(turn.before, 1, name);
+    assert.deepEqual([turn.first, turn.last], [1, 7], name);
+  }
+  assert.equal(turnProcesses([user(1000, 7), step('a'), user(2000, 7), step('b'), answer]).get(1)!.before, undefined, 'nothing was said');
+  const early = turnProcesses([user(1000, 7), user(2000, 7), step('a'), answer]).get(2)!;
+  assert.deepEqual([early.first, early.before], [1, undefined], 'spoken before any work');
+  assert.equal(turnProcesses([user(1000, 7), step('a'), user(2000, 7), step('b')], true).get(1)!.running, true);
+  assert.deepEqual(lastWords([{ kind: 'text', text: 'one' }, { kind: 'text', text: 'two' }, { kind: 'text', text: ' ' }]), [{ kind: 'text', text: 'two' }]);
 });

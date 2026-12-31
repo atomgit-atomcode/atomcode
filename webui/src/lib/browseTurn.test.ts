@@ -20,3 +20,8 @@ test('retained context does not restart the clock and missing clocks are not inv
     assert.equal(browseActiveTurn([{ role: 'user', ts }, { role: 'assistant' }], true).startedAt, undefined);
   }
 });
+test('a message sent into the turn does not restart its clock', () => {
+  const messages = [{ role: 'user', ts: 1000, turnId: 3 }, { role: 'assistant', ts: 2000 }, { role: 'user', ts: 2000, turnId: 3 }];
+  assert.deepEqual(browseActiveTurn(messages, true), { assistant: -1, startedAt: 1000 });
+  assert.deepEqual(browseActiveTurn([...messages, { role: 'assistant' }], true), { assistant: 3, startedAt: 1000 });
+});

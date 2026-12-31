@@ -83,6 +83,11 @@ test('assistant turn boundaries ignore intermediate rounds and system notices', 
     [false, true, true],
     'a turn that started by itself',
   );
+  assert.deepEqual(
+    assistantTurnEndFlags([{ role: 'user', turnId: 1 }, { role: 'assistant' }, { role: 'user', turnId: 1 }, { role: 'assistant' }, { role: 'user', turnId: 2 }]),
+    [false, false, false, true, false],
+    'a message sent into a running turn',
+  );
 });
 
 test('sessionMessagesToMarkdownLines skips verify cadence assistant messages', () => {
