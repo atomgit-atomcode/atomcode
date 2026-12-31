@@ -421,7 +421,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutConfig => "拉出设置面板：搜索、改值；esc 关".into(),
         Msg::CmdAboutTheme => "打开终端主题设置，重启后生效".into(),
         Msg::CmdAboutProviderPanel => "拉出 provider 面板：账号与模型，增改删；enter 换过去，esc 关".into(),
-        Msg::CmdAboutCopy => "复制模型最后一条回复；/copy code 复制代码块（N 指定第几块，all 全要）".into(),
+        Msg::CmdAboutCopy => "复制模型最后一条回复，也可以只选其中的代码块或引用".into(),
         Msg::CmdAboutSave => "把这段对话存成 markdown".into(),
         Msg::CmdAboutView => "在底部读一个文件（不带路径就先挑一个）；不花一个回合，也不进对话".into(),
         Msg::CmdAboutCompact => "压缩历史，给上下文腾地方".into(),
@@ -612,13 +612,33 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 "#.into(),
         Msg::ToolOutputUnknown { what } => format!("没有 `{what}` 这种工具输出形态；可以写 full（全部）/head（前后各 20 行）/each（单个摘要）/group（成组摘要）").into(),
         Msg::InjectionUnknown { what, names } => format!("没有 `{what}` 这种注入；可以写 {names} 或 all").into(),
-        Msg::CopyNoSuchBlock { count, asked } => format!("只有 {count} 个代码块，没有第 {asked} 个").into(),
-        Msg::CopyNoBlocks => "最后一条回复里没有代码块；直接 /copy 复制整条回复".into(),
+        Msg::CopyNoSuchBlock { quote, count, asked } => {
+            let what = if quote { "段引用" } else { "个代码块" };
+            format!("只有 {count} {what}，没有第 {asked} {}", if quote { "段" } else { "个" }).into()
+        }
+        Msg::CopyNoBlocks { quote: false } => "最后一条回复里没有代码块；/copy msg 复制整条回复".into(),
+        Msg::CopyNoBlocks { quote: true } => "最后一条回复里没有引用；/copy msg 复制整条回复".into(),
         Msg::CopyNothingYet => "还没有可复制的回复".into(),
-        Msg::CopyUsage => "用法：/copy 复制整条回复 · /copy code [N|all] 复制代码块".into(),
+        Msg::CopyUsage => "用法：/copy 复制回复，有代码块或引用时先列出来选 · /copy msg 复制整条回复 · /copy code [N|all] 复制代码块 · /copy quote [N|all] 复制引用".into(),
         Msg::CopiedReply { lines, chars } => format!("已复制整条回复（{lines} 行，{chars} 字符）").into(),
-        Msg::CopiedBlock { n, lines, chars } => format!("已复制第 {n} 个代码块（{lines} 行，{chars} 字符）").into(),
-        Msg::CopiedBlocks { count, lines, chars } => format!("已复制全部 {count} 个代码块（{lines} 行，{chars} 字符）").into(),
+        Msg::CopiedReplyAlways { lines, chars } => format!("已复制整条回复（{lines} 行，{chars} 字符）；以后 /copy 不再列出选择，可在 /config 改回").into(),
+        Msg::CopiedBlock { quote, n, lines, chars } => {
+            let what = if quote { "段引用" } else { "个代码块" };
+            format!("已复制第 {n} {what}（{lines} 行，{chars} 字符）").into()
+        }
+        Msg::CopiedBlocks { quote, count, lines, chars } => {
+            let what = if quote { "段引用" } else { "个代码块" };
+            format!("已复制全部 {count} {what}（{lines} 行，{chars} 字符）").into()
+        }
+        Msg::CopyPickTitle => "选择要复制的内容".into(),
+        Msg::CopyPickReply => "整条回复".into(),
+        Msg::CopyPickReplySize { lines, chars } => format!("{chars} 字符 · {lines} 行").into(),
+        Msg::CopyPickCode { lang: "", lines } => format!("代码 · {lines} 行").into(),
+        Msg::CopyPickCode { lang, lines } => format!("{lang} · {lines} 行").into(),
+        Msg::CopyPickQuote { lines } => format!("引用 · {lines} 行").into(),
+        Msg::CopyPickAlways => "以后直接复制整条回复".into(),
+        Msg::CopyPickAlwaysAbout => "不再显示这张列表，可在 /config 改回".into(),
+        Msg::CopyPickLegend => "↑↓ 选 · enter 复制 · 打字筛选 · esc 关闭".into(),
         Msg::SaveNothingYet => "这段对话还没有内容可存".into(),
         Msg::SavedTo { path } => format!("存到 {path}").into(),
         Msg::SaveWouldOverwrite { path } => format!("{path} 已经在那儿了，而且不是 .md —— 换个名字，或者自己先删掉").into(),

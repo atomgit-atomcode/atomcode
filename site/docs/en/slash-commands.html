@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Usage</span><span>/</span><b>Slash Commands</b><em>13 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Usage</span><span>/</span><b>Slash Commands</b><em>14 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="slash-commands">Slash Commands</h1>
       <p class="lede">Start an input with <code>/</code> in the TUI to trigger a command and get an autocomplete menu. The 50+ built-in commands are organised below; commands loaded from Skills and Plugins also appear in the menu automatically.</p>
@@ -121,7 +121,7 @@
           <tr><td><code>/background &lt;task&gt;</code></td><td>Dispatch a task to an isolated background agent (read-only-leaning tool subset) without polluting the main conversation. Useful for "go check X on the side" sort of light exploration. See <a href="./sessions.html#bg">Background sessions</a></td></tr>
           <tr><td><code>/worktree &lt;subcommand&gt;</code></td><td>Git worktree isolation: <code>create</code> a new branch with its own worktree, <code>list</code> existing worktrees, <code>done</code> only return to the main checkout (no commit, squash or merge), <code>cleanup</code> remove a worktree (does not verify it is merged; commit and merge work you want to keep first; <code>--force</code> discards uncommitted content)</td></tr>
           <tr><td><code>/todo</code> · <code>/todo add &lt;task&gt;</code> · <code>/todo clear</code></td><td>Reprint the current todo list — derived from the session transcript (locates the most recent <code>todowrite</code> tool call and re-renders it), with "in-progress / done" status markers. <code>/todo add &lt;task&gt;</code> appends a task deterministically (no model round-trip); <code>/todo clear</code> empties the list. The list is stateless (nothing extra is written to disk); the model maintains it during long tasks and you can run this anytime to check progress</td></tr>
-          <tr><td><code>/copy</code></td><td>Copy the last reply to the clipboard: <code>/copy</code> copies the whole reply as raw markdown (the whole turn, without tool output); <code>/copy code</code> copies the last code block, <code>/copy code N</code> the N-th, <code>/copy code all</code> every code block (the old <code>/copy N</code>, <code>/copy all</code> and <code>/copy msg</code> still work).</td></tr>
+          <tr><td><code>/copy</code></td><td>Copy the last reply to the clipboard. When it has code blocks or quotes, <code>/copy</code> first lists the whole reply and each of them, and Enter copies the one selected; otherwise it copies the whole reply at once, as raw markdown (the whole turn, without tool output). <code>/copy msg</code> copies the whole reply without asking; <code>/copy code</code> copies the last code block, <code>/copy code N</code> the N-th, <code>/copy code all</code> every one (the old <code>/copy N</code> and <code>/copy all</code> still work); <code>/copy quote</code> does the same for quotes. To skip the list every time, pick its last row or turn off <code>ui.copy_picker</code> in <code>/config</code>.</td></tr>
           <tr><td><code>/save</code></td><td>Export the current conversation to a markdown file: <code>/save</code> uses an auto-generated filename, <code>/save &lt;filename&gt;</code> a name you choose</td></tr>
         </tbody>
       </table></div>

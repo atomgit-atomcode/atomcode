@@ -44,6 +44,10 @@ pub const STATUS_DOT: &str = "ui.terminal_status_glyph";
 /// terminal but the phone can send.
 pub const MODE_SWITCH_KEY: &str = "ui.mode_switch_key";
 
+/// Whether a bare `/copy` lists the parts of a reply that has any. Read by the
+/// command itself, and written by its list's last row.
+pub const COPY_PICKER: &str = "ui.copy_picker";
+
 /// Config catalog id interpreted only as a shortcut editing gesture.
 pub const NEWLINE_KEYS: &str = "ui.keybindings.newline";
 pub const QUESTION_EDIT_KEY: &str = "ui.keybindings.question_edit";

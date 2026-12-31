@@ -11468,6 +11468,53 @@ async fn view_picks_from_a_sheet_and_esc_comes_back_to_the_same_row() {
     let _ = task.await;
 }
 
+/// **`/copy` asks what to take when the answer has parts.** Two drafts offered
+/// as quotes: the list names the whole reply and each of them, Enter copies the
+/// one under the cursor and the list goes away.
+#[tokio::test]
+async fn copy_offers_the_parts_of_the_answer_and_takes_the_one_picked() {
+    let dir = scratch("copy-picker");
+    let s = start(tree(
+        &dir,
+        &replay(
+            r#"{ text = "两个版本：\n\n版本一\n> 288 天，59 个版本。\n> 元旦快乐\n\n版本二\n> 3 月 19 日写下第一行代码\n\n```sh\necho hi\n```" }"#,
+        ),
+        &[],
+    ))
+    .await;
+    s.term.resize(90, 40);
+    let task = s.open().await;
+    s.term.type_line("优化一下");
+    until(&s, "echo hi").await;
+    s.quiet().await;
+
+    let legend = atomcode_i18n::screen::t(atomcode_i18n::screen::Msg::CopyPickLegend).into_owned();
+    s.term.type_line("/copy");
+    until(&s, &legend).await;
+    let sheet = part_text(&s, "sheet");
+    for row in [
+        "整条回复",
+        "288 天，59 个版本。",
+        "3 月 19 日写下第一行代码",
+        "sh · 1 行",
+    ] {
+        assert!(sheet.contains(row), "`{row}` is not offered:\n{sheet}");
+    }
+    assert_eq!(s.term.clipboard_text(), None);
+
+    s.term.press(KeyPress::plain(Key::Down));
+    s.term.press(KeyPress::plain(Key::Enter));
+    until_gone(&s, &legend).await;
+    until(&s, "已复制第 1 段引用").await;
+    assert_eq!(
+        s.term.clipboard_text().as_deref(),
+        Some("288 天，59 个版本。\n元旦快乐")
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
 /// **The status row says where the session works, as its host answers.** The
 /// process stays where it was launched — `/cd` starts a session somewhere else
 /// and moves nothing in this one — so the row asks the host rather than

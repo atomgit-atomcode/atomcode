@@ -10,6 +10,7 @@
 
 use crate::i18n::{t, t_verbatim, Msg};
 use atomcode_i18n::product::{t as pt, Msg as PMsg};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -434,7 +435,7 @@ fn view_file_within(
 
 fn take_away_catalogue() -> Vec<Command> {
     vec![
-        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy))
+        Command::said_taking("copy", "[msg|code|quote]".into(), t(Msg::CmdAboutCopy))
             .with_category(Category::Content),
         Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave))
             .with_category(Category::Content),
@@ -457,14 +458,17 @@ impl CommandSet for TakeAwayCommands {
             return Outcome::Refused(t(Msg::NoAgent).into_owned());
         };
         match name {
-            // The whole reply by default — what codex's `/copy` does, and what a
-            // person reaches for first: pasting an answer into an issue, a
-            // review, a message. Dragging across a wrapped terminal is how it
-            // picks up gutters and fold marks, which is why the command exists.
-            // A code block is `/copy code [N|all]`: the part the model wrote to
-            // be run (2026-09-30, the user's call; it used to be the default,
-            // and a reply with no block answered "no code block" to a plain
-            // `/copy`).
+            // What a person reaches for first is the answer itself — pasting it
+            // into an issue, a review, a message — or the one part of it that
+            // was written to be used: the block to run, the draft to send.
+            // Dragging across a wrapped terminal is how that picks up gutters
+            // and fold marks, which is why the command exists.
+            //
+            // So a bare `/copy` puts up the list of what there is to take, the
+            // whole reply first and under the cursor; a reply with no parts has
+            // nothing to choose and is copied at once. `/copy msg` is the whole
+            // reply without asking, and the list's last row makes that what the
+            // bare form does.
             "copy" => {
                 // Whether there is a clipboard at all is asked **first**: it is
                 // the more fundamental refusal, and a terminal without one
@@ -473,14 +477,34 @@ impl CommandSet for TakeAwayCommands {
                 let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
                     return Outcome::Refused(t(Msg::NoClipboard).into_owned());
                 };
+                let Some((mut what, as_of)) = CopyWhat::of(args) else {
+                    return Outcome::Refused(t(Msg::CopyUsage).into_owned());
+                };
+                let settings = ctx.service::<crate::plugin::SettingsSvc>();
+                match (&what, &settings) {
+                    (CopyWhat::Ask, Some(settings)) if !copy_picker_on(&settings.rows()) => {
+                        what = CopyWhat::Reply;
+                    }
+                    (CopyWhat::AlwaysReply, Some(settings)) => {
+                        if let Err(why) = settings.set(crate::settings::COPY_PICKER, "false") {
+                            return Outcome::Refused(why);
+                        }
+                    }
+                    (CopyWhat::AlwaysReply, None) => {
+                        return Outcome::Refused(t(Msg::NoSettingsPort).into_owned());
+                    }
+                    _ => {}
+                }
                 // The text is read under the client's lock (so the copy is of
                 // one consistent conversation), but the clipboard write is not:
                 // it is terminal I/O, and holding the lock across it would
                 // block every other reader of the conversation for as long as
                 // the terminal takes to answer.
-                let copied = client.with_events(|events| copy_text(events, args));
+                let can_skip = settings.is_some();
+                let copied = client.with_events(|events| copy_text(events, what, as_of, can_skip));
                 match copied {
                     CopyOutcome::Refused(reason) => Outcome::Refused(reason),
+                    CopyOutcome::Pick(sheet) => Outcome::Do(Action::OpenSheet(sheet)),
                     CopyOutcome::Ready { text, said } => {
                         Outcome::Said(surface.copy(&text).words(said))
                     }
@@ -4456,33 +4480,70 @@ fn first_line(s: &str) -> &str {
 /// What `/copy` was asked for.
 #[derive(Debug, PartialEq, Eq)]
 enum CopyWhat {
+    /// Nothing named: the list of the reply's parts, or the whole of a reply
+    /// that has none.
+    Ask,
     /// The whole reply.
     Reply,
-    /// The last code block.
-    LastBlock,
-    /// Every code block.
-    AllBlocks,
-    /// Block N (1-based), as typed.
-    Block(String),
+    /// The whole reply, and from now on that without asking.
+    AlwaysReply,
+    /// Parts of the reply, of this kind.
+    Parts(PartKind, Which),
+}
+
+/// Which of the parts of one kind.
+#[derive(Debug, PartialEq, Eq)]
+enum Which {
+    Last,
+    All,
+    /// Part N (1-based), as typed.
+    Nth(String),
 }
 
 impl CopyWhat {
     /// `None` for a form the command does not take. Case does not matter:
     /// `/copy ALL` and `/copy Code 2` are the same asks.
-    fn of(args: &str) -> Option<Self> {
+    ///
+    /// Beside it, the last fact the reply is to be read up to — `@N`, which only
+    /// the list's own rows write ([`copy_sheet`]).
+    fn of(args: &str) -> Option<(Self, Option<u64>)> {
         let words: Vec<String> = args.split_whitespace().map(str::to_lowercase).collect();
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let numbered = |n: &str| n.parse::<usize>().is_ok();
-        match words.as_slice() {
-            // `msg` is the old spelling of the default, kept for fingers that learned it.
-            [] | ["msg"] => Some(Self::Reply),
-            ["code"] => Some(Self::LastBlock),
-            ["code", "all"] | ["all"] => Some(Self::AllBlocks),
-            // `/copy N` is the old spelling of `/copy code N`.
-            ["code", n] | [n] if numbered(n) => Some(Self::Block((*n).to_string())),
-            _ => None,
+        let mut words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let as_of = words
+            .last()
+            .and_then(|word| word.strip_prefix('@'))
+            .and_then(|seq| seq.parse().ok());
+        if as_of.is_some() {
+            words.pop();
         }
+        let numbered = |n: &str| n.parse::<usize>().is_ok();
+        let what = match words.as_slice() {
+            [] => Self::Ask,
+            ["msg"] => Self::Reply,
+            ["always"] => Self::AlwaysReply,
+            ["code"] => Self::Parts(PartKind::Code, Which::Last),
+            ["quote"] => Self::Parts(PartKind::Quote, Which::Last),
+            // `/copy all` and `/copy N` are the old spellings of the code forms.
+            ["code", "all"] | ["all"] => Self::Parts(PartKind::Code, Which::All),
+            ["quote", "all"] => Self::Parts(PartKind::Quote, Which::All),
+            ["code", n] | [n] if numbered(n) => {
+                Self::Parts(PartKind::Code, Which::Nth((*n).to_string()))
+            }
+            ["quote", n] if numbered(n) => {
+                Self::Parts(PartKind::Quote, Which::Nth((*n).to_string()))
+            }
+            _ => return None,
+        };
+        Some((what, as_of))
     }
+}
+
+/// Whether a bare `/copy` puts up its list. On unless the settings say off.
+fn copy_picker_on(settings: &crate::settings::SettingsView) -> bool {
+    !settings
+        .rows()
+        .iter()
+        .any(|row| row.id == crate::settings::COPY_PICKER && row.value == "false")
 }
 
 /// What a `/copy` decided, before anything is handed to the clipboard.
@@ -4491,69 +4552,162 @@ enum CopyOutcome {
     Refused(String),
     /// The text to copy and the words to say about it.
     Ready { text: String, said: String },
+    /// There is more than one thing to take: the list to pick from.
+    Pick(crate::sheet::Sheet),
 }
 
-/// The text a `/copy` asks for, read from the conversation.
+/// The text a `/copy` asks for, read from the conversation — as it stood at
+/// `as_of`, when a row of the list is what asks. `can_skip`: there is a setting
+/// to turn the list off with.
 ///
 /// Deliberately does NOT touch the clipboard: this runs while the client's lock
 /// is held, and the clipboard write is terminal I/O. The caller does that part
 /// after the lock is released.
-fn copy_text(events: &[atomcode_kernel::session::LoggedEvent], args: &str) -> CopyOutcome {
-    let Some(what) = CopyWhat::of(args) else {
-        return CopyOutcome::Refused(t(Msg::CopyUsage).into_owned());
+fn copy_text(
+    events: &[atomcode_kernel::session::LoggedEvent],
+    what: CopyWhat,
+    as_of: Option<u64>,
+    can_skip: bool,
+) -> CopyOutcome {
+    let events = match as_of {
+        Some(seq) => {
+            let upto = events.iter().rposition(|e| e.seq <= seq);
+            events.get(..upto.map_or(0, |at| at + 1)).unwrap_or(events)
+        }
+        None => events,
     };
     let reply = last_reply(events);
-    let (text, said) = match what {
-        CopyWhat::Reply => {
+    let (kind, which) = match what {
+        CopyWhat::Parts(kind, which) => (kind, which),
+        whole => {
             if reply.is_empty() {
                 return CopyOutcome::Refused(t(Msg::CopyNothingYet).into_owned());
             }
-            let said = t(Msg::CopiedReply {
-                lines: reply.lines().count(),
-                chars: reply.chars().count(),
-            })
-            .into_owned();
-            (reply, said)
-        }
-        block => {
-            let blocks = code_blocks(&reply);
-            if blocks.is_empty() {
-                return CopyOutcome::Refused(t(Msg::CopyNoBlocks).into_owned());
+            if whole == CopyWhat::Ask {
+                let parts = reply_parts(&reply);
+                if let (false, Some(last)) = (parts.is_empty(), events.last()) {
+                    return CopyOutcome::Pick(copy_sheet(&reply, &parts, last.seq, can_skip));
+                }
             }
-            let count = blocks.len();
-            let (text, n) = match block {
-                CopyWhat::AllBlocks => (blocks.join("\n\n"), None),
-                CopyWhat::Block(asked) => match asked.parse::<usize>().ok().filter(|n| *n >= 1) {
-                    Some(n) if n <= count => (blocks[n - 1].clone(), Some(n)),
-                    _ => {
-                        return CopyOutcome::Refused(
-                            t(Msg::CopyNoSuchBlock {
-                                count,
-                                asked: &asked,
-                            })
-                            .into_owned(),
-                        )
-                    }
-                },
-                // The last one, as the classic screen does: in an answer
-                // that builds up to it, the last block is the one to run.
-                _ => (blocks[count - 1].clone(), Some(count)),
-            };
-            let (lines, chars) = (text.lines().count(), text.chars().count());
-            let said = match n {
-                Some(n) => t(Msg::CopiedBlock { n, lines, chars }),
-                None => t(Msg::CopiedBlocks {
-                    count,
-                    lines,
-                    chars,
-                }),
+            let (lines, chars) = (reply.lines().count(), reply.chars().count());
+            let said = match whole {
+                CopyWhat::AlwaysReply => t(Msg::CopiedReplyAlways { lines, chars }),
+                _ => t(Msg::CopiedReply { lines, chars }),
             }
             .into_owned();
-            (text, said)
+            return CopyOutcome::Ready { text: reply, said };
         }
     };
+    let quote = kind == PartKind::Quote;
+    let parts: Vec<String> = reply_parts(&reply)
+        .into_iter()
+        .filter(|part| part.kind == kind)
+        .map(|part| part.text)
+        .collect();
+    let count = parts.len();
+    if count == 0 {
+        return CopyOutcome::Refused(t(Msg::CopyNoBlocks { quote }).into_owned());
+    }
+    let one = |n: usize| parts.get(n.wrapping_sub(1)).map(|part| (part.clone(), n));
+    let (text, n) = match which {
+        Which::All => (parts.join("\n\n"), None),
+        // The last one, as the classic screen does: in an answer that builds up
+        // to it, the last block is the one to run.
+        Which::Last => (parts[count - 1].clone(), Some(count)),
+        Which::Nth(asked) => match asked.parse().ok().and_then(one) {
+            Some((part, n)) => (part, Some(n)),
+            None => {
+                return CopyOutcome::Refused(
+                    t(Msg::CopyNoSuchBlock {
+                        quote,
+                        count,
+                        asked: &asked,
+                    })
+                    .into_owned(),
+                )
+            }
+        },
+    };
+    let (lines, chars) = (text.lines().count(), text.chars().count());
+    let said = match n {
+        Some(n) => t(Msg::CopiedBlock {
+            quote,
+            n,
+            lines,
+            chars,
+        }),
+        None => t(Msg::CopiedBlocks {
+            quote,
+            count,
+            lines,
+            chars,
+        }),
+    }
+    .into_owned();
     CopyOutcome::Ready { text, said }
 }
+
+/// The list a bare `/copy` puts up: the whole reply, then each part in the order
+/// it appears, each row the command that copies it.
+///
+/// Every row carries `@seq`, the last fact the list was made from: the model can
+/// answer again while the list is up, and "code block 2" has to stay the one on
+/// the row rather than become the new reply's second.
+fn copy_sheet(reply: &str, parts: &[ReplyPart], seq: u64, can_skip: bool) -> crate::sheet::Sheet {
+    use crate::sheet::{List, Piece, Row, Sheet, Tone};
+    let row = |ask: String, label: String, size: Cow<'static, str>, text: &str| {
+        Row::new(format!("/copy {ask} @{seq}"), label)
+            .figures(vec![Piece::new(size, Tone::Muted)])
+            .preview(
+                text.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(COPY_PREVIEW_LINES)
+                    .map(str::to_string)
+                    .collect(),
+            )
+    };
+    let mut rows = vec![row(
+        "msg".into(),
+        t(Msg::CopyPickReply).into_owned(),
+        t(Msg::CopyPickReplySize {
+            lines: reply.lines().count(),
+            chars: reply.chars().count(),
+        }),
+        reply,
+    )];
+    let (mut codes, mut quotes) = (0, 0);
+    for part in parts {
+        let lines = part.text.lines().count();
+        let (ask, size) = match part.kind {
+            PartKind::Code => {
+                codes += 1;
+                let lang = crate::text::for_screen(&part.lang);
+                let size = t(Msg::CopyPickCode { lang: &lang, lines }).into_owned();
+                (format!("code {codes}"), size.into())
+            }
+            PartKind::Quote => {
+                quotes += 1;
+                (format!("quote {quotes}"), t(Msg::CopyPickQuote { lines }))
+            }
+        };
+        let first = part.text.lines().find(|line| !line.trim().is_empty());
+        let label = crate::text::for_screen(first.unwrap_or_default().trim()).into_owned();
+        rows.push(row(ask, label, size, &part.text));
+    }
+    if can_skip {
+        rows.push(
+            Row::new(
+                format!("/copy always @{seq}"),
+                t(Msg::CopyPickAlways).into_owned(),
+            )
+            .about(t(Msg::CopyPickAlwaysAbout)),
+        );
+    }
+    Sheet::list(List::new("copy", t(Msg::CopyPickTitle), rows).legend(t(Msg::CopyPickLegend)))
+}
+
+/// How many lines of the row under the cursor the `/copy` list shows below it.
+const COPY_PREVIEW_LINES: usize = 4;
 
 /// What the model said in the last turn: every assistant message after the
 /// last thing the person said, in order, blank-line separated and trimmed.
@@ -4582,48 +4736,86 @@ fn last_reply(events: &[atomcode_kernel::session::LoggedEvent]) -> String {
         .join("\n\n")
 }
 
-/// A fence line: its character, how many, and what follows them.
-fn fence(line: &str) -> Option<(char, usize, &str)> {
-    let t = line.trim_start();
-    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
-    let n = t.chars().take_while(|x| *x == c).count();
-    if n < 3 {
-        return None;
-    }
-    #[allow(
-        clippy::string_slice,
-        reason = "`n` fence characters are ASCII, so `n` is a char boundary"
-    )]
-    Some((c, n, t[n..].trim()))
+/// The parts of a reply that were written to be taken out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartKind {
+    Code,
+    Quote,
 }
 
-/// The fenced code blocks in `text`, in the order they appear, without their
-/// fences. Both fence kinds (backticks and tildes); a block closes only on the
-/// same character, at least as many of them, and nothing after — so a ```
-/// line inside a ```` block is part of the code, not its end. An unclosed fence
-/// still counts: a model that stopped mid-block wrote the part a person wants
-/// to run, and refusing to copy it because the closing line never arrived is
-/// the wrong answer. Blank blocks are left out; there is nothing to copy.
-fn code_blocks(text: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut open: Option<(char, usize, Vec<&str>)> = None;
+/// One of them, as it is copied: without its fences, or without its `>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplyPart {
+    kind: PartKind,
+    /// What the fence names, for a code block that names one.
+    lang: String,
+    text: String,
+}
+
+/// The fenced code blocks and the quotes in `text`, in the order they appear.
+///
+/// A line is one or the other by the renderer's own reading
+/// ([`crate::markdown::CodeFence`], [`crate::markdown::quoted`]), so what is
+/// offered is what is on screen as a block. An unclosed fence still counts: a
+/// model that stopped mid-block wrote the part a person wants to run, and
+/// refusing to copy it because the closing line never arrived is the wrong
+/// answer. A quote is a run of `>` lines; a fence inside one is part of it.
+/// Blank parts are left out; there is nothing to copy.
+fn reply_parts(text: &str) -> Vec<ReplyPart> {
+    use crate::markdown::{quoted, CodeFence};
+    let mut parts = Vec::new();
+    let mut keep = |kind, lang: String, lines: Vec<String>| {
+        let text = lines.join("\n");
+        // A quote's empty `>` lines at either end are its padding. Code keeps
+        // its own: they are the file's.
+        let text = match kind {
+            PartKind::Quote => text.trim_matches('\n').to_string(),
+            PartKind::Code => text,
+        };
+        if !text.trim().is_empty() {
+            parts.push(ReplyPart { kind, lang, text });
+        }
+    };
+    let mut code: Option<(CodeFence, usize, String, Vec<String>)> = None;
+    let mut quote: Vec<String> = Vec::new();
     for line in text.lines() {
-        match (&mut open, fence(line)) {
-            (None, Some((c, n, _))) => open = Some((c, n, Vec::new())),
-            (Some((c, n, _)), Some((c2, n2, rest))) if c2 == *c && n2 >= *n && rest.is_empty() => {
-                if let Some((_, _, lines)) = open.take() {
-                    blocks.push(lines.join("\n"));
-                }
+        let body = line.trim();
+        if let Some((opener, indent, _, lines)) = &mut code {
+            if !opener.closes(body) {
+                lines.push(outdented(line, *indent));
+            } else if let Some((_, _, lang, lines)) = code.take() {
+                keep(PartKind::Code, lang, lines);
             }
-            (Some((_, _, lines)), _) => lines.push(line),
-            (None, None) => {}
+            continue;
+        }
+        if let Some(said) = quoted(body) {
+            quote.push(said.to_string());
+            continue;
+        }
+        keep(PartKind::Quote, String::new(), std::mem::take(&mut quote));
+        if let Some((opener, rest)) = CodeFence::opens(body) {
+            let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+            let lang = rest.split_whitespace().next().unwrap_or("").to_string();
+            code = Some((opener, indent, lang, Vec::new()));
         }
     }
-    if let Some((_, _, lines)) = open {
-        blocks.push(lines.join("\n"));
+    keep(PartKind::Quote, String::new(), quote);
+    if let Some((_, _, lang, lines)) = code {
+        keep(PartKind::Code, lang, lines);
     }
-    blocks.retain(|b| !b.trim().is_empty());
-    blocks
+    parts
+}
+
+/// A code line without the indent its fence stands at: a block inside a list
+/// item is written that much further in, and those columns are the list's, not
+/// the code's.
+fn outdented(line: &str, indent: usize) -> String {
+    let extra = line
+        .chars()
+        .take(indent)
+        .take_while(|c| c.is_whitespace())
+        .count();
+    line.chars().skip(extra).collect()
 }
 
 /// The conversation as markdown: who said what, in order, with tool traffic
@@ -7949,10 +8141,11 @@ mod tests {
         assert_eq!(surface.clipboard_text(), None);
     }
 
-    /// A plain `/copy` is the whole reply — the report was `/copy` answering
+    /// A plain `/copy` of a reply with nothing to pick out of it is the whole
+    /// reply, at once — the report was `/copy` answering
     /// "no code block" to a reply that had none, and copying nothing.
     #[tokio::test]
-    async fn copy_takes_the_whole_reply_by_default() {
+    async fn copy_takes_a_reply_with_no_parts_whole_and_at_once() {
         let (app, all, surface) = answered("没有代码,就这么说说");
         match all.dispatch("/copy", &app.context()).await {
             Outcome::Said(said) => assert!(said.contains("1"), "{said}"),
@@ -7981,7 +8174,7 @@ mod tests {
             ],
             Arc::new(Recording::default()),
         );
-        let _ = all.dispatch("/copy", &app.context()).await;
+        let _ = all.dispatch("/copy msg", &app.context()).await;
         let copied = surface.clipboard_text().expect("copied");
         assert!(
             copied.contains("make test") && copied.contains("全部通过"),
@@ -8015,7 +8208,7 @@ mod tests {
         );
         let _ = all.dispatch("/copy code", &app.context()).await;
         assert_eq!(surface.clipboard_text(), Some("make test".into()));
-        let _ = all.dispatch("/copy", &app.context()).await;
+        let _ = all.dispatch("/copy msg", &app.context()).await;
         let copied = surface.clipboard_text().expect("copied");
         assert!(
             copied.contains("make test") && copied.contains("全部通过"),
@@ -8068,6 +8261,211 @@ mod tests {
             code_blocks("```sh\necho half"),
             vec!["echo half".to_string()]
         );
+        // Backticks around words on one line are inline code, not a fence that
+        // swallows everything after it.
+        assert_eq!(
+            code_blocks("```make```\nthen\n```sh\nls\n```"),
+            vec!["ls".to_string()]
+        );
+    }
+
+    fn code_blocks(text: &str) -> Vec<String> {
+        reply_parts(text)
+            .into_iter()
+            .filter(|part| part.kind == PartKind::Code)
+            .map(|part| part.text)
+            .collect()
+    }
+
+    /// A block inside a list item stands as far in as the item's text; those
+    /// columns are not the code's, and Python pasted with them does not run.
+    #[test]
+    fn code_inside_a_list_item_loses_the_lists_indent_and_keeps_its_own() {
+        assert_eq!(
+            code_blocks("1. 先跑:\n\n   ```py\n   if x:\n       go()\n\n   ```\n"),
+            vec!["if x:\n    go()\n".to_string()]
+        );
+    }
+
+    /// Quotes and code in the order the reply has them. A quote is a run of `>`
+    /// lines, told from the next by the line between them; a fence inside it is
+    /// part of it, and a `>` inside code is code.
+    #[test]
+    fn a_replys_parts_are_its_quotes_and_its_code_in_order() {
+        let parts = reply_parts(
+            "版本一\n> 288 天。  \n>\n> 继续。\n\n版本二\n> 3 月 19 日\n>第二行\n\n\
+             ```sh\necho a > b\n> c\n```\n> ```\n> in a quote\n> ```\n>\n",
+        );
+        let seen: Vec<(PartKind, &str, &str)> = parts
+            .iter()
+            .map(|part| (part.kind, part.lang.as_str(), part.text.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (PartKind::Quote, "", "288 天。\n\n继续。"),
+                (PartKind::Quote, "", "3 月 19 日\n第二行"),
+                (PartKind::Code, "sh", "echo a > b\n> c"),
+                (PartKind::Quote, "", "```\nin a quote\n```"),
+            ]
+        );
+    }
+
+    /// The report: an answer that offers two drafts as quotes, and `/copy` could
+    /// only take all of it. Now it lists what there is — the whole reply under
+    /// the cursor — and each row copies exactly what it names.
+    #[tokio::test]
+    async fn copy_lists_the_parts_of_a_reply_that_has_any() {
+        let (app, all, surface) = answered(
+            "两个版本:\n\n版本一\n> 288 天,59 个版本。\n> 元旦快乐\n\n版本二\n> 3 月 19 日\n\n```sh\necho hi\n```",
+        );
+        let list = picked_from(all.dispatch("/copy", &app.context()).await);
+        assert_eq!(
+            surface.clipboard_text(),
+            None,
+            "nothing is copied by asking"
+        );
+        assert_eq!(list.cursor, 0);
+        let labels: Vec<&str> = list.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels[1..],
+            ["288 天,59 个版本。", "3 月 19 日", "echo hi"],
+            "no row for turning the list off where there is no setting to do it with"
+        );
+        assert_eq!(list.rows[1].preview, ["288 天,59 个版本。", "元旦快乐"]);
+
+        for (row, want) in [
+            (1, "288 天,59 个版本。\n元旦快乐"),
+            (2, "3 月 19 日"),
+            (3, "echo hi"),
+        ] {
+            let _ = all.dispatch(&list.rows[row].value, &app.context()).await;
+            assert_eq!(surface.clipboard_text().as_deref(), Some(want));
+        }
+        let _ = all.dispatch(&list.rows[0].value, &app.context()).await;
+        let whole = surface.clipboard_text().expect("copied");
+        assert!(whole.starts_with("两个版本") && whole.ends_with("```"));
+
+        // The same things, typed.
+        let _ = all.dispatch("/copy quote 1", &app.context()).await;
+        assert_eq!(
+            surface.clipboard_text().as_deref(),
+            Some("288 天,59 个版本。\n元旦快乐")
+        );
+        let _ = all.dispatch("/copy quote", &app.context()).await;
+        assert_eq!(surface.clipboard_text().as_deref(), Some("3 月 19 日"));
+        assert!(matches!(
+            all.dispatch("/copy quote 3", &app.context()).await,
+            Outcome::Refused(_)
+        ));
+    }
+
+    /// The model answers again while the list is up: the rows still copy what
+    /// they show, not whatever stands second in the new reply.
+    #[tokio::test]
+    async fn a_row_of_the_copy_list_copies_what_it_was_made_from() {
+        let (app, all, surface) = answered("```sh\necho old\n```");
+        let list = picked_from(all.dispatch("/copy", &app.context()).await);
+        let client = app
+            .context()
+            .service::<crate::plugin::AgentClientSvc>()
+            .expect("a client");
+        for (seq, event) in [
+            (
+                3,
+                SessionEvent::UserMessage {
+                    turn: 2,
+                    text: "再来".into(),
+                    images: Vec::new(),
+                },
+            ),
+            (
+                4,
+                SessionEvent::AssistantMessage {
+                    turn: 2,
+                    round: 1,
+                    text: "```sh\necho new\n```".into(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                },
+            ),
+        ] {
+            client.keep(&atomcode_kernel::session::Committed {
+                session: "lead".into(),
+                seq,
+                at: 0,
+                event,
+            });
+        }
+        let _ = all.dispatch(&list.rows[1].value, &app.context()).await;
+        assert_eq!(surface.clipboard_text().as_deref(), Some("echo old"));
+        let _ = all.dispatch("/copy code", &app.context()).await;
+        assert_eq!(surface.clipboard_text().as_deref(), Some("echo new"));
+    }
+
+    /// The last row is for a person who always wants the whole reply: it copies
+    /// it, and the next bare `/copy` does the same without asking.
+    #[tokio::test]
+    async fn the_copy_list_can_be_turned_off_from_itself() {
+        let (app, all, surface) = answered("看:\n\n```sh\necho hi\n```");
+        let settings = Arc::new(CopySettings::default());
+        let _ = app
+            .context()
+            .provide::<crate::plugin::SettingsSvc>(settings.clone());
+        let list = picked_from(all.dispatch("/copy", &app.context()).await);
+        let last = list.rows.last().expect("rows").value.clone();
+        assert!(matches!(
+            all.dispatch(&last, &app.context()).await,
+            Outcome::Said(_)
+        ));
+        assert!(settings.0.load(std::sync::atomic::Ordering::Relaxed));
+        let whole = surface.clipboard_text().expect("copied");
+        assert!(whole.contains("看") && whole.contains("echo hi"));
+
+        let _ = all.dispatch("/copy code", &app.context()).await;
+        assert!(matches!(
+            all.dispatch("/copy", &app.context()).await,
+            Outcome::Said(_)
+        ));
+        assert_eq!(surface.clipboard_text(), Some(whole));
+    }
+
+    /// The one setting `/copy` reads, `true` inside once it was turned off.
+    #[derive(Default)]
+    struct CopySettings(std::sync::atomic::AtomicBool);
+
+    impl crate::settings::Settings for CopySettings {
+        fn rows(&self) -> crate::settings::SettingsView {
+            let off = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            crate::settings::SettingsView::new(vec![crate::settings::SettingRow {
+                id: crate::settings::COPY_PICKER.into(),
+                label: "copy".into(),
+                value: (!off).to_string(),
+                kind: crate::settings::SettingKind::Boolean,
+                applies: crate::settings::Applies::Immediately,
+            }])
+        }
+        fn set(&self, id: &str, value: &str) -> Result<crate::settings::SettingsView, String> {
+            assert_eq!(id, crate::settings::COPY_PICKER);
+            self.0
+                .store(value == "false", std::sync::atomic::Ordering::Relaxed);
+            Ok(self.rows())
+        }
+        fn reset(&self, id: &str) -> Result<crate::settings::SettingsView, String> {
+            self.set(id, "true")
+        }
+    }
+
+    fn picked_from(outcome: Outcome) -> crate::sheet::List {
+        match outcome {
+            Outcome::Do(Action::OpenSheet(sheet)) => match sheet.page {
+                crate::sheet::Page::List(list) => list,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
     }
 
     /// `/view` opens the file beside the code, without sending anything.

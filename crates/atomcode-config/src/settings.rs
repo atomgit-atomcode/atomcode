@@ -456,6 +456,16 @@ pub static SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::Boolean,
         apply: ApplyPolicy::ImmediateUi,
     },
+    SettingSpec {
+        id: "ui.copy_picker",
+        path: &["ui", "copy_picker"],
+        label_en: "/copy asks which part of the reply to copy",
+        // i18n-exempt: a settings label, written in pairs with `label_en`
+        label_zh: "/copy 先选择要复制的内容",
+        aliases: &["copy_picker", "copy", "clipboard"],
+        kind: SettingKind::Boolean,
+        apply: ApplyPolicy::ImmediateUi,
+    },
     // `false` hands the pointer to the terminal, so PLAIN click-drag does the
     // terminal's OWN selection (spans the scrollback, copies clean) — at the cost
     // of ALL in-app mouse: no click-to-fold, no copy menu, and the wheel becomes
@@ -812,6 +822,7 @@ impl SettingSpec {
             "ui.scrollbar" => format!("{:?}", config.ui.scrollbar).to_lowercase(),
             "ui.turn_rail" => config.ui.turn_rail.to_string(),
             "ui.wrap_diff" => config.ui.wrap_diff.to_string(),
+            "ui.copy_picker" => config.ui.copy_picker.to_string(),
             "ui.mouse" => config.ui.mouse.to_string(),
             "ui.theme" => format!("{:?}", config.ui.theme).to_lowercase(),
             "ui.keybindings.newline" => config
@@ -1908,6 +1919,18 @@ mod tests {
         assert!(!saved.ui.wrap_diff);
         assert_eq!(setting.value(&saved), "false");
         assert!(document.to_string().contains("# keep"));
+    }
+
+    #[test]
+    fn the_copy_picker_is_on_until_it_is_turned_off() {
+        let empty: Config = toml::from_str("").unwrap();
+        assert!(empty.ui.copy_picker && Config::default().ui.copy_picker);
+        let setting = SETTINGS.iter().find(|s| s.id == "ui.copy_picker").unwrap();
+        assert_eq!(setting.value(&empty), "true");
+        let mut document = DocumentMut::new();
+        setting.patch(&mut document, "false").unwrap();
+        let saved: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(setting.value(&saved), "false");
     }
 
     #[test]

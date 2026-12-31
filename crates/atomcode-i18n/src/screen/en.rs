@@ -467,7 +467,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutConfig => "open the settings panel: search, change a value; esc closes it".into(),
         Msg::CmdAboutTheme => "open the terminal theme setting (applies after restart)".into(),
         Msg::CmdAboutProviderPanel => "open the provider panel: accounts and models, add/edit/remove; enter switches, esc closes".into(),
-        Msg::CmdAboutCopy => "copy the model's last reply; /copy code copies a code block (N picks which one, all takes every one)".into(),
+        Msg::CmdAboutCopy => "copy the model's last reply, or pick a code block or quote from it".into(),
         Msg::CmdAboutSave => "save this conversation as markdown".into(),
         Msg::CmdAboutView => "read a file at the foot of the screen (no path: pick one); costs no turn and does not enter the conversation".into(),
         Msg::CmdAboutCompact => "fold the history to make room in the context".into(),
@@ -660,16 +660,48 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 "#.into(),
         Msg::ToolOutputUnknown { what } => format!("there is no `{what}` shape for tool output; it takes full (all of it) / head (20 lines each end) / each (one summary each) / group (summarised in groups)").into(),
         Msg::InjectionUnknown { what, names } => format!("there is no `{what}` injection; it takes {names} or all").into(),
-        Msg::CopyNoSuchBlock { count, asked } => format!("there are only {count} code blocks; there is no block {asked}").into(),
-        Msg::CopyNoBlocks => "there is no code block in the last reply; a plain /copy copies the whole reply".into(),
+        Msg::CopyNoSuchBlock { quote, count, asked } => {
+            let what = if quote { "quote" } else { "code block" };
+            match count {
+                1 => format!("there is only 1 {what}; there is no {what} {asked}").into(),
+                n => format!("there are only {n} {what}s; there is no {what} {asked}").into(),
+            }
+        }
+        Msg::CopyNoBlocks { quote: false } => "there is no code block in the last reply; /copy msg copies the whole reply".into(),
+        Msg::CopyNoBlocks { quote: true } => "there is no quote in the last reply; /copy msg copies the whole reply".into(),
         Msg::CopyNothingYet => "there is no reply to copy yet".into(),
-        Msg::CopyUsage => "usage: /copy copies the whole reply · /copy code [N|all] copies a code block".into(),
+        Msg::CopyUsage => "usage: /copy copies the reply, or lists its parts to pick from · /copy msg copies the whole reply · /copy code [N|all] a code block · /copy quote [N|all] a quote".into(),
         Msg::CopiedReply { lines, chars } => format!("copied the whole reply ({lines} lines, {chars} chars)").into(),
-        Msg::CopiedBlock { n, lines, chars } => format!("copied code block {n} ({lines} lines, {chars} chars)").into(),
-        Msg::CopiedBlocks { count, lines, chars } => match count {
-            1 => format!("copied all 1 code block ({lines} lines, {chars} chars)").into(),
-            n => format!("copied all {n} code blocks ({lines} lines, {chars} chars)").into(),
+        Msg::CopiedReplyAlways { lines, chars } => format!("copied the whole reply ({lines} lines, {chars} chars); from now on /copy does this without asking — /config changes it back").into(),
+        Msg::CopiedBlock { quote, n, lines, chars } => {
+            let what = if quote { "quote" } else { "code block" };
+            format!("copied {what} {n} ({lines} lines, {chars} chars)").into()
+        }
+        Msg::CopiedBlocks { quote, count, lines, chars } => {
+            let what = if quote { "quote" } else { "code block" };
+            match count {
+                1 => format!("copied all 1 {what} ({lines} lines, {chars} chars)").into(),
+                n => format!("copied all {n} {what}s ({lines} lines, {chars} chars)").into(),
+            }
+        }
+        Msg::CopyPickTitle => "pick what to copy".into(),
+        Msg::CopyPickReply => "Whole reply".into(),
+        Msg::CopyPickReplySize { lines, chars } => match lines {
+            1 => format!("{chars} chars · 1 line").into(),
+            n => format!("{chars} chars · {n} lines").into(),
         },
+        Msg::CopyPickCode { lang, lines } => {
+            let lang = if lang.is_empty() { "code" } else { lang };
+            match lines {
+                1 => format!("{lang} · 1 line").into(),
+                n => format!("{lang} · {n} lines").into(),
+            }
+        }
+        Msg::CopyPickQuote { lines: 1 } => "quote · 1 line".into(),
+        Msg::CopyPickQuote { lines } => format!("quote · {lines} lines").into(),
+        Msg::CopyPickAlways => "Always copy the whole reply".into(),
+        Msg::CopyPickAlwaysAbout => "skips this list from now on; /config brings it back".into(),
+        Msg::CopyPickLegend => "↑↓ select · enter copies · type to filter · esc closes".into(),
         Msg::SaveNothingYet => "there is nothing in this conversation to save yet".into(),
         Msg::SavedTo { path } => format!("saved to {path}").into(),
         Msg::SaveWouldOverwrite { path } => format!("{path} already exists and is not a .md — pick another name, or remove it first").into(),

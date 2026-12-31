@@ -561,7 +561,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | `/undo`            | 撤销某一轮的文件编辑（`/undo` 或 `/undo N`）                 |
 | `/view <文件路径>` | 在浮层窗口中查看文件内容                                     |
 | `/paste`           | 优先粘贴剪贴板里的图片，没有图片时粘贴文本                   |
-| `/copy`            | 复制上一条回复；`/copy code [N\|all]` 只复制代码块（经典界面里 `/copy` 仍复制代码块） |
+| `/copy`            | 复制上一条回复；回复里有代码块或引用时，先列出来选择。`/copy msg` 直接复制整条，`/copy code [N\|all]` 复制代码块，`/copy quote [N\|all]` 复制引用 |
 | `/cost`            | 显示本次会话的 token 消耗                                    |
 | `/context`         | 查看上下文预算占用明细                                       |
 | `/compact`         | 压缩对话历史                                                 |
