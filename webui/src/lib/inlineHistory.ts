@@ -8,6 +8,7 @@ export interface HistoryMessage {
   role: 'user' | 'assistant' | 'system';
   parts: MsgPart[];
   ts?: number;
+  turnId?: number;
   retainedHistory?: boolean;
   images?: ImageData[];
 }
@@ -18,8 +19,11 @@ export function historyBoundary(turns: readonly TranscriptTurn[], messages: read
   if (liveStart < 0) return { end: turns.length, liveStart: 0, joined: false };
   const first = messages[liveStart];
   const text = first.parts.filter(p => p.kind === 'text').map(p => p.text).join('');
-  const matches = turns.map((t, index) => ({ t, index })).filter(({ t }) => !t.undone &&
-    (first.ts != null && t.started_at != null ? first.ts === t.started_at : !t.user_truncated && displayHistoryUser(t.user, t.user_images).text === text));
+  // A window may open at a message sent into a running turn: it has the turn's ID
+  // and a time of its own.
+  const known = first.turnId != null && turns.some(t => !t.undone && t.turn_id === first.turnId);
+  const matches = turns.map((t, index) => ({ t, index })).filter(({ t }) => !t.undone && (known ? t.turn_id === first.turnId
+    : first.ts != null && t.started_at != null ? first.ts === t.started_at : !t.user_truncated && displayHistoryUser(t.user, t.user_images).text === text));
   if (matches.length === 1) return { end: matches[0].index, liveStart, joined: true };
   const last = turns[turns.length - 1];
   if (first.ts != null && (!last || (last.ts != null && first.ts > last.ts))) {

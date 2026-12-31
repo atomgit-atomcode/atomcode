@@ -127,6 +127,11 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
   const timestamps = new Map<number, number>();
   const names = new Map<string, number>();
   const selfStarted = selfStartedTurns(messages);
+  // Messages sent into one running turn that share its start: a session kept
+  // without a time for each. The turn's whole time is not that of any of them.
+  const shared = (a?: ProcessMessage, b?: ProcessMessage) =>
+    a?.turnId != null && a.turnId === b?.turnId && a.ts === b?.ts;
+  let previous: ProcessMessage | undefined;
   let start = 0;
   while (start < messages.length) {
     let end = start + 1;
@@ -178,7 +183,8 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
         const group: TurnProcess = {
           key: same ? `${name}/${same}` : name,
           first: indexes[0], last, finalParts, tools, looks, failed, said, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
-          duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
+          duration: shared(user, previous) || shared(user, messages[end]) ? undefined
+            : user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
           foldable: hasAnswer && !unsafe && !(running && (end === messages.length || tail.ts == null)),
           running: running && end === messages.length, startedAt: user?.ts,
           stopped: tail.turnStop === 'cancelled',
@@ -186,6 +192,7 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
         for (const index of indexes) result.set(index, group);
       }
     }
+    previous = user;
     start = end;
   }
   return result;

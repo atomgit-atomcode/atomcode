@@ -150,6 +150,12 @@ export function mergeTurnNavigation<T extends ArchivedNavigationTurn>(records: r
     if (!matches?.length && !record.user_truncated && counts.get(text) === 1) {
       matches = (byText.get(text) ?? []).filter(index => record.started_at == null || items[index].ts == null);
     }
+    // Messages sent into the running turn carry its ID too. The record is of the first.
+    if (matches && matches.length > 1) {
+      const opener = matches.find(index => record.started_at != null && items[index].ts === record.started_at)
+        ?? matches.find(index => items[index].user === text);
+      matches = opener === undefined ? [] : [opener];
+    }
     const live = !record.undone && matches?.length === 1 && !covered.has(matches[0]) ? matches[0] : -1;
     if (live >= 0) covered.add(live);
     return { record: record as T | null, live };

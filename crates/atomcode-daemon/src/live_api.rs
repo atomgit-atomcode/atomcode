@@ -2255,7 +2255,7 @@ pub(crate) async fn live_stream(
             .unwrap_or_default();
         for (index, ((info, source), raw)) in snapshot_messages
             .iter_mut()
-            .zip(sources)
+            .zip(&sources.users)
             .zip(&join.snapshot.messages)
             .enumerate()
         {
@@ -2264,7 +2264,7 @@ pub(crate) async fn live_stream(
             {
                 result.images = images.clone();
             }
-            info.attach_user_source(source);
+            info.attach_user_source(*source);
             crate::attach_native_display_images(
                 info,
                 &display_manager,
@@ -2280,6 +2280,7 @@ pub(crate) async fn live_stream(
                 &turn_timestamps,
             );
         }
+        sources.attach_times(&mut snapshot_messages);
         // Re-attach display-only images (VL-preprocessed originals) so a refresh — which
         // rebuilds from the kernel snapshot (image stripped) — shows the thumbnail, not the
         // "missing image" placeholder. Same sidecar the HTTP session-load path reads.

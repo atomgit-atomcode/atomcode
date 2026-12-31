@@ -96,3 +96,8 @@ test('display metadata stays on its detailed tool result when the model repeats 
   assert.equal(presentationFor(tools[1], 'another-package', 'approved'), undefined);
   assert.equal(presentationFor({...tools[1],status:'error'}, 'devkit', 'approved'), undefined);
 });
+
+test('a window that opens at a message sent into a running turn joins at that turn', () => {
+  const sent = { ...user('and this', 2300), turnId: 2 };
+  assert.deepEqual(historyBoundary([turn(1), turn(2), turn(3)], [sent, user('repeat', 3000)]), { end: 1, liveStart: 0, joined: true });
+});

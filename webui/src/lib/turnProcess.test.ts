@@ -238,3 +238,13 @@ test('turns without any clock keep their keys when earlier pages arrive', () => 
   const reused = turnProcesses([...turn('call_0'), ...turn('call_0')]);
   assert.notEqual(reused.get(1)!.key, reused.get(4)!.key, 'even when call ids repeat');
 });
+
+test('each message sent into a running turn has the time of its own part', () => {
+  const step = (id: string, ts: number): ProcessMessage => ({ role: 'assistant', ts, parts: [{ kind: 'tool',
+    tool: { id, name: 'read', args: '{}', status: 'done' } }] });
+  const user = (ts: number, turnId = 7): ProcessMessage => ({ role: 'user', ts, turnId, parts: [{ kind: 'text', text: 'ask' }] });
+  const durations = (messages: ProcessMessage[]) => [...new Set(turnProcesses(messages).values())].map(process => process.duration);
+  assert.deepEqual(durations([user(1000), step('a', 61_000), user(61_000), step('b', 91_000), user(91_000), step('c', 100_000)]), [60_000, 30_000, 9_000]);
+  // One time for the whole turn is not the time of any part of it.
+  assert.deepEqual(durations([user(1000), step('a', 100_000), user(1000), step('b', 100_000), user(200_000, 8), step('c', 203_000)]), [undefined, undefined, 3_000]);
+});

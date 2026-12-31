@@ -169,3 +169,18 @@ test('file changes bind by live ID or unique restored time and never by repeated
   ]);
   assert.deepEqual([...files], [[1, a], [2, a], [4, b]]);
 });
+
+test('what a turn changed is listed once, under its last answer', () => {
+  const file = { path: 'a.txt', additions: 1, deletions: 0, binary: false };
+  const changes: TurnFiles = { status: 'measured', files: [file] };
+  const assistant = { role: 'assistant' as const, parts: [] };
+  const user = (turnId: number) => ({ role: 'user' as const, parts: [], turnId });
+  const listed = (messages: Parameters<typeof filesByAssistantIndex>[0], files: TurnFiles = changes) =>
+    [...filesByAssistantIndex(messages, [{ turn_id: 1, undone: false, file_changes: files }, { turn_id: 2, undone: false, file_changes: changes }])]
+      .map(([index, found]) => [index, found.status === 'measured' ? found.files.length : found.status]);
+  assert.deepEqual(listed([user(1), assistant, user(1), assistant, assistant, user(1), assistant, user(2), assistant]),
+    [[1, 0], [3, 0], [4, 0], [6, 1], [8, 1]]);
+  // A last message that nothing answered leaves the list where it was.
+  assert.deepEqual(listed([user(1), assistant, user(1), user(2), assistant]), [[1, 1], [4, 1]]);
+  assert.deepEqual(listed([user(1), assistant, user(1), assistant], { status: 'unavailable' }), [[3, 'unavailable']]);
+});

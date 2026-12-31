@@ -194,14 +194,23 @@ export function filesByAssistantIndex(messages: ArtifactMessage[], turns: Record
     }
   }
   let files: TurnFiles | undefined;
+  // Each message sent into a running turn is answered on its own. What the turn
+  // changed is one list, and belongs under the last of those answers.
+  let answered: number[] = [], earlier: number[] = [], turnId: number | undefined;
   const selfStarted = selfStartedTurns(messages);
   messages.forEach((message, index) => {
-    if (selfStarted.has(index)) files = undefined;
+    if (selfStarted.has(index)) { files = undefined; turnId = undefined; }
     if (message.role === 'user') {
+      earlier = message.turnId != null && message.turnId === turnId ? [...earlier, ...answered] : [];
+      answered = []; turnId = message.turnId;
       const turn = message.turnId != null ? ids.get(message.turnId)
         : message.ts != null ? times.get(message.ts) : undefined;
       files = message.retainedHistory ? undefined : turn?.file_changes;
     } else if (message.role === 'assistant' && files) {
+      for (const before of earlier) {
+        if (files.status === 'measured') result.set(before, { ...files, files: [] }); else result.delete(before);
+      }
+      earlier = []; answered.push(index);
       result.set(index, files);
     }
   });

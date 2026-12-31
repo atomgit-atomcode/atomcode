@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveTurnNavigation, navigationSummary, navigationTime, replyOpening, turnWindow, turnAtReadingLine } from './turnNavigation.ts';
+import { deriveTurnNavigation, mergeTurnNavigation, navigationSummary, navigationTime, replyOpening, turnWindow, turnAtReadingLine } from './turnNavigation.ts';
 const message = (role: string, text = '', extra = {}) => ({ role, parts: [{ kind: 'text', text }], ...extra });
 test('maps user anchors exactly, including identical prompts and transparent notices/tools', () => {
   const rows = deriveTurnNavigation([message('assistant', 'orphan'), message('user', 'repeat'),
@@ -170,4 +170,16 @@ test('a finished previous turn cannot keep the highlight across the gap before a
   assert.equal(turnAtReadingSpan(spans, 90), 12, 'still reading the previous reply');
   assert.equal(turnAtReadingSpan(spans, 1000), 13);
   assert.equal(turnAtReadingSpan([], 140), null);
+});
+
+test('messages sent into a running turn are listed once, after the one that started it', () => {
+  const user = (text: string, ts: number, turnId: number) => ({ role: 'user', ts, turnId, parts: [{ kind: 'text', text }] });
+  const records = [{ turn_id: 7, user: 'start', started_at: 1000, undone: false }, { turn_id: 8, user: 'next', started_at: 9000, undone: false }];
+  const listed = (messages: ReturnType<typeof user>[]) =>
+    mergeTurnNavigation(records, deriveTurnNavigation(messages)).map(entry => [entry.record?.turn_id ?? null, entry.live]);
+  const expected = [[7, 0], [null, 1], [null, 2], [8, 3]];
+  assert.deepEqual(listed([user('start', 1000, 7), user('more', 3000, 7), user('start', 5000, 7), user('next', 9000, 8)]), expected);
+  // Kept without a time for each, and typed here with the clock of the browser.
+  assert.deepEqual(listed([user('start', 1000, 7), user('more', 1000, 7), user('other', 1000, 7), user('next', 9000, 8)]), expected);
+  assert.deepEqual(listed([user('start', 1003, 7), user('more', 3001, 7), user('other', 5002, 7), user('next', 9004, 8)]), expected);
 });

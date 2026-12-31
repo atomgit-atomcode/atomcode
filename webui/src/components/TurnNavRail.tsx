@@ -148,7 +148,7 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
         {visibleIndexes.map(index => {
           const { record, live, user, reply, time, badge } = describe(index);
           const assistant = navigationSummary(reply);
-          const label = `${record?.turn_id ?? index + 1}. ${user}${time ? ` · ${time}` : ''}${badge ? ` · ${badge}` : ''}${assistant ? `\n${assistant}` : ''}`;
+          const label = `${index + 1}. ${user}${time ? ` · ${time}` : ''}${badge ? ` · ${badge}` : ''}${assistant ? `\n${assistant}` : ''}`;
           const near = shown && preview !== null ? Math.abs(index - preview) : 3;
           return <button key={record ? `history-${record.turn_id}` : live!.key} type="button"
             class={`turn-nav-node${selected === index ? ' is-active' : ''}${record?.undone ? ' is-undone' : ''}${near < 3 ? ` near-${near}` : ''}`}
@@ -159,7 +159,7 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
             onFocus={event => { setFocused(index); if (event.currentTarget.matches(':focus-visible')) setPreview(index); }}
             onBlur={() => { setFocused(null); setPreview(null); }}>
             <span class="turn-nav-mark" />
-            {expanded && <span class="turn-nav-summary"><span><b>{record?.turn_id ?? index + 1}</b> {user}</span>
+            {expanded && <span class="turn-nav-summary"><span><b>{index + 1}</b> {user}</span>
               <small>{badge && <em>{badge} · </em>}{assistant || t('chat.turnNavWaiting')}</small></span>}
           </button>;
         })}
