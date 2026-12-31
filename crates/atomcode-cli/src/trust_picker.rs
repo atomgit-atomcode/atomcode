@@ -10,7 +10,6 @@ use std::path::Path;
 use anyhow::Result;
 use atomcode_capabilities::project_trust::directory::{self, Decision};
 use atomcode_capabilities::ProductDirs;
-use atomcode_coding::told_once;
 use atomcode_tui::frame::{Frame, Line, Rect};
 use atomcode_tui::i18n::{t, Msg};
 use atomcode_tui::surface::{from_crossterm, Input, Key, Mods, Surface, Terminal};
@@ -91,11 +90,7 @@ fn decide(
     // what is wrong with it.
     let review = Review::of(cwd, dirs, home, extra_skill_dirs).ok();
     let brings = review.as_ref().map(Review::waiting).unwrap_or_default();
-    let key = format!("project-review:{}", cwd.display());
-    let digest = review.as_ref().map(Review::waiting_digest);
-    let declined = digest
-        .as_deref()
-        .is_some_and(|digest| told_once::is_told(dirs.user(), &key, digest));
+    let declined = review.as_ref().is_some_and(|review| review.declined(dirs));
     if !folder && (brings.is_empty() || declined) {
         return Ok(Opened::Go(None));
     }
@@ -106,7 +101,9 @@ fn decide(
     })? {
         Answer::Quit => return Ok(Opened::Quit),
         Answer::Without => {
-            told_once::is_news(dirs.user(), &key, digest.as_deref());
+            if let Some(review) = &review {
+                review.decline(dirs);
+            }
             return Ok(Opened::Go(None));
         }
         Answer::Yes => {}
@@ -388,6 +385,31 @@ mod tests {
         .unwrap();
         assert_eq!(home.start(Answer::Yes), None);
         assert!(!home.hooks_run());
+    }
+
+    /// Trusted again after it was revoked, what the project brings is asked about
+    /// again, put off once or not.
+    #[test]
+    fn a_revoked_project_starts_over() {
+        let home = Home::new();
+        home.start(Answer::Yes).unwrap();
+        home.write(".hooks.json", HOOKS);
+        home.start(Answer::Without).unwrap();
+        // Authorized after all, with `atomcode trust`.
+        Review::of(&home.project, &home.dirs, None, &[])
+            .unwrap()
+            .grant(&home.dirs)
+            .unwrap();
+        assert!(home.hooks_run());
+
+        directory::revoke(&home.dirs, &home.project, &home.project).unwrap();
+        assert!(!home.hooks_run());
+        assert_eq!(home.start(Answer::Yes), None, "not trusted: nothing to ask");
+        directory::set(&home.dirs, &home.project, &home.project, Decision::Trusted).unwrap();
+        assert!(!home.hooks_run(), "trusting the folder alone runs nothing");
+        let (folder, brings) = home.start(Answer::Yes).unwrap();
+        assert!(!folder && brings.contains("from-hook"), "{brings}");
+        assert!(home.hooks_run());
     }
 
     /// Everything that starts today goes on starting without a question.

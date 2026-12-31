@@ -87,6 +87,7 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 ```
 /mcp trust        # 信任当前项目现有的 MCP 服务器
 /mcp untrust      # 撤销
+/trust revoke     # 取消对目录的信任，连同钩子、放行规则和 MCP 服务器的授权
 atomcode trust    # 列出并授权项目自带的全部内容，包括 MCP 服务器
 ```
 

@@ -81,8 +81,15 @@ project you no longer trust, every file change and every step that starts a
 program asks first: shell commands, background commands, the debugger, opening a
 file, and external agents that may write. The same goes for repositories inside
 it, such as submodules, and for a project you move into with `/cd` before
-choosing. `/trust revoke` leaves the authorizations below as they are; take those
-back with `atomcode trust --revoke`.
+choosing.
+
+`/trust revoke` also takes back what was authorized with the project: hooks, skill
+commands, allow rules and MCP servers, here and in every directory that shares the
+decision. The session you type it in lets go of them at once, or, while it is
+busy, with the next `/reload`. Other open sessions do so when they are reloaded or
+opened again. After `/trust allow`, the next start lists them and asks again.
+`atomcode trust --revoke` takes back the authorizations alone and leaves the
+folder trusted.
 
 The user directory holds these choices in `directory_trust.json`. If that file
 cannot be read, the terminal still opens, names the file, and treats projects as

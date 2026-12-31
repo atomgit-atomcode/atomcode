@@ -3946,11 +3946,13 @@ impl CommandSet for HelpCommands {
 /// retains seed bootstrap → reload → invoke, including seed-only embedders.
 pub struct SetupCommands;
 
+/// What to say, and whether running sessions have grants loaded that no longer
+/// hold.
 fn directory_command(
     dirs: &atomcode_capabilities::ProductDirs,
     cwd: &std::path::Path,
     action: &str,
-) -> std::io::Result<String> {
+) -> std::io::Result<(String, bool)> {
     use atomcode_capabilities::project_trust::directory::{self, Decision};
     let describe = |path: &std::path::Path, decision| {
         let status = t(match decision {
@@ -3961,7 +3963,7 @@ fn directory_command(
     };
     if action == "list" {
         let choices = directory::list(dirs)?;
-        return Ok(if choices.is_empty() {
+        let said = if choices.is_empty() {
             t(Msg::TrustEmpty).into_owned()
         } else {
             choices
@@ -3969,14 +3971,26 @@ fn directory_command(
                 .map(|(root, decision)| describe(root, *decision))
                 .collect::<Vec<_>>()
                 .join("\n")
-        });
+        };
+        return Ok((said, false));
     }
     let Some(project) = directory::lookup(dirs, cwd)? else {
-        return Ok(t(Msg::TrustNoProject).into_owned());
+        return Ok((t(Msg::TrustNoProject).into_owned(), false));
     };
-    let choice = match action {
-        "allow" => Decision::Trusted,
-        "revoke" => Decision::Restricted,
+    match action {
+        "allow" => {
+            directory::set(dirs, cwd, &project.root, Decision::Trusted)?;
+            let said = describe(&project.root, Decision::Trusted);
+            Ok((format!("{said}\n{}", t(Msg::TrustCovers)), false))
+        }
+        "revoke" => {
+            let taken = directory::revoke(dirs, cwd, &project.root)?;
+            let mut said = describe(&project.root, Decision::Restricted);
+            if taken {
+                said = format!("{said}\n{}", t(Msg::TrustTakenBack));
+            }
+            Ok((said, taken))
+        }
         "" => {
             let decision = match project.decision {
                 Some(decision) => decision,
@@ -3994,12 +4008,10 @@ fn directory_command(
                 .chain([&Msg::TrustUsage])
                 .map(|msg| t(*msg).into_owned()),
             );
-            return Ok(said.join("\n"));
+            Ok((said.join("\n"), false))
         }
-        _ => return Ok(t(Msg::TrustUsage).into_owned()),
-    };
-    directory::set(dirs, cwd, &project.root, choice)?;
-    Ok(describe(&project.root, choice))
+        _ => Ok((t(Msg::TrustUsage).into_owned(), false)),
+    }
 }
 
 fn setup_catalogue() -> Vec<Command> {
@@ -4075,10 +4087,14 @@ impl CommandSet for SetupCommands {
                 return Outcome::Refused(t(Msg::HostStale).into_owned());
             }
             return match directory_command(&dirs, std::path::Path::new(&cwd), action) {
-                Ok(text) if temporary && action.is_empty() => {
+                Ok((text, _)) if temporary && action.is_empty() => {
                     Outcome::Said(format!("{}\n{text}", t(Msg::AutoEnabled)))
                 }
-                Ok(text) => Outcome::Said(text),
+                // What this session loaded stays in it until it is read again.
+                Ok((text, true)) if reload(ctx).await.is_err() => {
+                    Outcome::Said(format!("{text}\n{}", t(Msg::TrustStillLoaded)))
+                }
+                Ok((text, _)) => Outcome::Said(text),
                 Err(e) => Outcome::Refused(
                     t(Msg::TrustError {
                         error: &e.to_string(),
@@ -11065,19 +11081,34 @@ mod setup_tests {
     #[derive(Default)]
     struct Recording {
         asked: std::sync::Mutex<Vec<HostCommand>>,
+        /// Where its session works, unless in `/current-project`.
+        dir: std::sync::Mutex<Option<String>>,
+        /// A turn is running, so it cannot reload.
+        busy: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl atomcode_host_api::HostControl for Recording {
         async fn call(&self, command: HostCommand) -> Result<HostReply, HostError> {
             let context = matches!(command, HostCommand::Context { .. });
+            let reload = matches!(command, HostCommand::Reload { .. });
             self.asked.lock().unwrap().push(command);
+            if reload && self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HostError::Busy {
+                    reason: "a turn".into(),
+                });
+            }
             if context {
                 Ok(HostReply::Context {
                     window: 0,
                     used: 0,
                     model: String::new(),
-                    working_dir: "/current-project".into(),
+                    working_dir: self
+                        .dir
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "/current-project".into()),
                     system_prompt: None,
                     persona: None,
                 })
@@ -11314,6 +11345,52 @@ mod setup_tests {
         );
     }
 
+    /// Taking trust back reaches the open session: what it loaded is let go of at
+    /// once, or the person is told that it is still there.
+    #[tokio::test]
+    async fn revoking_trust_reloads_the_session_when_something_was_authorized() {
+        use atomcode_capabilities::mcp::trust;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let dirs = atomcode_capabilities::ProductDirs::new(tmp.path().join("user"), ".test");
+        let rig = rig(true);
+        *rig.host.dir.lock().unwrap() = Some(project.display().to_string());
+        let ctx = rig.app.context();
+        let _ = ctx.provide::<crate::plugin::ProductDirsSvc>(Arc::new(dirs.clone()));
+        let revoke = || async {
+            rig.host.asked.lock().unwrap().clear();
+            let Outcome::Said(said) = rig.all.dispatch("/trust revoke", &ctx).await else {
+                panic!("not carried out")
+            };
+            let asked = rig.host.asked.lock().unwrap();
+            let reload = |c: &HostCommand| matches!(c, HostCommand::Reload { .. });
+            (said, asked.iter().any(reload))
+        };
+        let still = t(Msg::TrustStillLoaded);
+        let taken = t(Msg::TrustTakenBack);
+
+        let (said, reloaded) = revoke().await;
+        assert!(
+            !reloaded && !said.contains(taken.as_ref()),
+            "nothing was: {said}"
+        );
+
+        trust::trust_project(&project, dirs.user()).unwrap();
+        let (said, reloaded) = revoke().await;
+        assert!(reloaded && said.contains(taken.as_ref()), "{said}");
+        assert!(!said.contains(still.as_ref()), "{said}");
+
+        // Mid-turn the grant goes all the same; only the session waits.
+        rig.host
+            .busy
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        trust::trust_project(&project, dirs.user()).unwrap();
+        let (said, _) = revoke().await;
+        assert!(!trust::is_project_trusted(&project, dirs.user()));
+        assert!(said.contains(still.as_ref()), "{said}");
+    }
+
     #[test]
     fn directory_command_changes_only_the_active_project() {
         use atomcode_capabilities::project_trust::directory::{self, Decision};
@@ -11324,29 +11401,34 @@ mod setup_tests {
         for dir in [&first, &second] {
             std::fs::create_dir_all(dir.join(".git")).unwrap();
         }
-        directory_command(&dirs, &first, "").unwrap();
-        directory_command(&dirs, &first, "allow extra").unwrap();
+        let run = |dir: &std::path::Path, action| directory_command(&dirs, dir, action).unwrap();
+        run(&first, "");
+        run(&first, "allow extra");
         assert!(directory::list(&dirs).unwrap().is_empty());
-        directory_command(&dirs, &first, "allow").unwrap();
+        let said = run(&first, "allow").0;
+        assert!(said.contains(t(Msg::TrustCovers).as_ref()), "{said}");
         assert_eq!(
             directory::lookup(&dirs, &first).unwrap().unwrap().decision,
             Some(Decision::Trusted)
         );
         // Only what is in force is said: nothing about the other choice.
-        let says = |dir: &std::path::Path, msg| {
-            let said = directory_command(&dirs, dir, "").unwrap();
-            said.contains(t(msg).as_ref())
-        };
+        let says = |dir: &std::path::Path, msg| run(dir, "").0.contains(t(msg).as_ref());
         assert!(says(&first, Msg::TrustStandard) && !says(&first, Msg::TrustLimited));
         assert!(says(&second, Msg::TrustLimited) && !says(&second, Msg::TrustStandard));
         assert_eq!(
             directory::lookup(&dirs, &second).unwrap().unwrap().decision,
             None
         );
-        assert!(directory_command(&dirs, &second, "list")
-            .unwrap()
-            .contains("first"));
-        directory_command(&dirs, &first, "revoke").unwrap();
+        assert!(run(&second, "list").0.contains("first"));
+        atomcode_capabilities::mcp::trust::trust_project(&first, dirs.user()).unwrap();
+        let (said, reload) = run(&first, "revoke");
+        assert!(reload && said.contains(t(Msg::TrustTakenBack).as_ref()));
+        assert!(!atomcode_capabilities::mcp::trust::is_project_trusted(
+            &first,
+            dirs.user()
+        ));
+        let (said, reload) = run(&first, "revoke");
+        assert!(!reload && !said.contains(t(Msg::TrustTakenBack).as_ref()));
         assert_eq!(
             directory::lookup(&dirs, &first).unwrap().unwrap().decision,
             Some(Decision::Restricted)

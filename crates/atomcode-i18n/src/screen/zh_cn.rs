@@ -1233,6 +1233,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustStandard => "项目内的编辑和普通命令直接执行，有风险的操作仍会先问你。".into(),
         Msg::TrustLimited => "每次执行命令、调试程序或修改文件都会先问你。".into(),
         Msg::TrustCovers => "项目自带的钩子、技能命令、放行规则和 MCP 服务器，启动时列出并一起授权，内容变化后会再问一次。".into(),
+        Msg::TrustTakenBack => "项目自带的钩子、技能命令、放行规则和 MCP 服务器已一并取消授权。".into(),
+        Msg::TrustStillLoaded => "当前会话暂时无法重新加载，已加载的部分还在用。空闲后运行 /reload 停用。".into(),
         Msg::TrustKeys => "↑↓ 选择   Enter 确认   Esc 退出".into(),
         Msg::TrustStatusTrusted => "已信任".into(),
         Msg::TrustStatusUntrusted => "未信任".into(),

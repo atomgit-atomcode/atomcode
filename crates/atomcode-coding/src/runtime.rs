@@ -10701,6 +10701,12 @@ fn spawn_runtime_owner_with_optional_agent(
                             && live_root_agent(&runtime).is_some()
                             && runtime.parts.mcp_statuses().await.is_empty()
                             && hooks_unchanged(&runtime)
+                            // Rules are read when the tree is built: a grant
+                            // taken back must not live on in this one.
+                            && crate::permission_settings::authorized_allows(
+                                &runtime.config.dirs,
+                                &runtime.config.working_dir,
+                            ) == runtime.parts.authorized_allows
                             // An empty old registry does not mean there is
                             // nothing to prepare: Enable may just have made a
                             // previously disabled config eligible for connection.

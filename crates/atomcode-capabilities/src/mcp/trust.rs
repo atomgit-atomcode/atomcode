@@ -30,7 +30,8 @@ fn default_version() -> u32 {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TrustEntry {
-    /// Absolute project dir — audit/display only; matching is by the map key hash.
+    /// Absolute project dir. Matching is by the map key hash; this is read only to
+    /// tell which directories a wider choice takes with it ([`untrust_where`]).
     path: String,
     /// Server name → digest of its entry when the person trusted it. `None` was
     /// written by a version that recorded the directory alone: every server
@@ -299,6 +300,19 @@ pub fn untrust_project(project_dir: &Path, user_dir: &Path) -> anyhow::Result<bo
     } else {
         Ok(false)
     }
+}
+
+/// Remove every project directory `gone` names. `false` when there was none.
+pub(crate) fn untrust_where(user_dir: &Path, gone: impl Fn(&Path) -> bool) -> anyhow::Result<bool> {
+    let mut store = load_store(user_dir);
+    let known = store.projects.len();
+    store
+        .projects
+        .retain(|_, entry| !gone(Path::new(&entry.path)));
+    if store.projects.len() == known {
+        return Ok(false);
+    }
+    save_store(user_dir, &store).map(|()| true)
 }
 
 /// Result of splitting configs by trust.

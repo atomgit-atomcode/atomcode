@@ -875,20 +875,29 @@ pub struct CodingParts {
     /// [`assemble`], before approval). `None` when no hooks are configured — the common path
     /// adds zero overhead (no registration at all).
     pub cc_external_hooks: Option<Arc<CCExternalHooks>>,
+    /// The project settings files whose allow rules were authorized, and their
+    /// content then ([`crate::permission_settings::authorized_allows`]).
+    pub(crate) authorized_allows: Vec<(PathBuf, String)>,
     rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
 }
 
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
-/// looks exactly like one that passed. Once per project, until it changes.
+/// looks exactly like one that passed. Once per project, until it changes; not
+/// to a person who chose not to trust the project, who knows.
 fn project_code_warning(
     cfg: &CodingAgentConfig,
     hooks: usize,
     skills_with_shell: usize,
     allow_rules: usize,
 ) -> Option<String> {
+    use atomcode_capabilities::project_trust::directory::{lookup, Decision};
     use atomcode_config::i18n::{t, Msg};
-    let withheld = hooks > 0 || skills_with_shell > 0 || allow_rules > 0;
+    let refused = matches!(
+        lookup(&cfg.dirs, &cfg.working_dir),
+        Ok(Some(project)) if project.decision == Some(Decision::Restricted)
+    );
+    let withheld = !refused && (hooks > 0 || skills_with_shell > 0 || allow_rules > 0);
     let state = format!("{hooks}/{skills_with_shell}/{allow_rules}");
     crate::told_once::is_news(
         cfg.dirs.user(),
@@ -1630,6 +1639,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         team_manager,
         subagent_knobs,
         cc_external_hooks: cc_external,
+        authorized_allows: crate::permission_settings::authorized_allows(
+            &cfg.dirs,
+            &cfg.working_dir,
+        ),
         rate_limit_source: opts.rate_limit_source,
     })
 }
@@ -2669,6 +2682,24 @@ mod tests {
     use super::*;
     use crate::config::CodingAgentConfig;
     use atomcode_capabilities::session::PresentationFile;
+
+    /// Choosing not to trust a project is not answered with how to trust it.
+    #[test]
+    fn a_project_the_person_does_not_trust_is_not_urged_on_them() {
+        use atomcode_capabilities::project_trust::directory::{set, Decision};
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let dirs = atomcode_capabilities::ProductDirs::new(tmp.path().join("user"), ".test");
+        let cfg = CodingAgentConfig::new("", "", "test", &project, dirs);
+        let choose = |decision| set(&cfg.dirs, &project, &project, decision).unwrap();
+        let said = || project_code_warning(&cfg, 1, 0, 0).is_some();
+        assert!(said() && !said(), "once while nothing was chosen");
+        choose(Decision::Restricted);
+        assert!(!said());
+        choose(Decision::Trusted);
+        assert!(said(), "trusted, but the hook still waits");
+    }
 
     #[cfg(unix)]
     #[test]

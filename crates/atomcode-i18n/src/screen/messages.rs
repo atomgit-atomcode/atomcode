@@ -1957,6 +1957,8 @@ pub enum Msg<'a> {
     TrustStandard,
     TrustLimited,
     TrustCovers,
+    TrustTakenBack,
+    TrustStillLoaded,
     TrustKeys,
     TrustStatusTrusted,
     TrustStatusUntrusted,

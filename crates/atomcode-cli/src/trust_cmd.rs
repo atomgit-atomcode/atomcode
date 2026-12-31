@@ -15,6 +15,7 @@ use atomcode_capabilities::mcp::trust::{self as mcp_trust, ProjectServer};
 use atomcode_capabilities::project_trust::{self, directory};
 use atomcode_capabilities::skills::{SkillRegistry, SkillRoots, SkillTrust};
 use atomcode_capabilities::ProductDirs;
+use atomcode_coding::told_once;
 use atomcode_i18n::product::{t, Msg};
 
 /// What an authorization is of: the bytes of a file, or single servers of the
@@ -63,8 +64,21 @@ impl Review {
         lines
     }
 
-    /// The same for the same content, to remember an answer by.
-    pub(crate) fn waiting_digest(&self) -> String {
+    fn key(&self) -> String {
+        format!("project-review:{}", self.project.display())
+    }
+
+    /// Whether the person has put off exactly what is waiting.
+    pub(crate) fn declined(&self, dirs: &ProductDirs) -> bool {
+        told_once::is_told(dirs.user(), &self.key(), &self.waiting_digest())
+    }
+
+    pub(crate) fn decline(&self, dirs: &ProductDirs) {
+        told_once::is_news(dirs.user(), &self.key(), Some(&self.waiting_digest()));
+    }
+
+    /// The same for the same content.
+    fn waiting_digest(&self) -> String {
         let mut seen = String::new();
         for item in self.items.iter().filter(|item| !item.trusted) {
             seen.push_str(&format!("{}\n", item.file.display()));
@@ -78,8 +92,10 @@ impl Review {
         project_trust::digest(seen.as_bytes())
     }
 
-    /// Authorize exactly what was collected.
+    /// Authorize exactly what was collected. An answer put off before is settled:
+    /// once this is taken back, the same content is asked about again.
     pub(crate) fn grant(self, dirs: &ProductDirs) -> Result<()> {
+        let key = self.key();
         let (mut files, mut servers) = (Vec::new(), Vec::new());
         for item in self.items {
             match item.what {
@@ -93,6 +109,7 @@ impl Review {
         if !servers.is_empty() {
             mcp_trust::trust_servers(&self.project, dirs.user(), &servers)?;
         }
+        told_once::is_news(dirs.user(), &key, None);
         Ok(())
     }
 }

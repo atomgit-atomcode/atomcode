@@ -476,6 +476,18 @@ pub fn project_allow_rules(
     Ok(found)
 }
 
+/// The project files whose allow rules the person has authorized, with the
+/// content that is of. Unreadable settings authorize nothing; the mount refuses
+/// them in its own words.
+pub(crate) fn authorized_allows(dirs: &ProductDirs, working_dir: &Path) -> Vec<(PathBuf, String)> {
+    project_allow_rules(dirs, working_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|found| found.trusted)
+        .map(|found| (found.file, found.hash))
+        .collect()
+}
+
 pub(crate) fn load(
     baseline: &PermissionRules,
     dirs: &ProductDirs,

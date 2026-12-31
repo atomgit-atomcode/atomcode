@@ -1334,6 +1334,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustStandard => "Edits and ordinary commands in the project run directly. Risky actions still ask you first.".into(),
         Msg::TrustLimited => "Every command, debugging step and file change asks you first.".into(),
         Msg::TrustCovers => "Hooks, skill commands, allow rules and MCP servers the project brings are listed at startup and authorized together. You are asked again when they change.".into(),
+        Msg::TrustTakenBack => "The hooks, skill commands, allow rules and MCP servers it brings are no longer authorized either.".into(),
+        Msg::TrustStillLoaded => "This session could not be reloaded now and still uses what it had loaded. Run /reload when it is idle.".into(),
         Msg::TrustKeys => "↑↓ select   Enter confirm   Esc quit".into(),
         Msg::TrustStatusTrusted => "Trusted".into(),
         Msg::TrustStatusUntrusted => "Not trusted".into(),

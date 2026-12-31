@@ -2262,6 +2262,69 @@ async fn a_reload_picks_up_a_plugin_installed_since() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// Trust taken back reaches the session that is open: its hooks stop, and an
+/// allow rule of the project's stops counting even where nothing else changed.
+///
+/// Negative control: drop the `authorized_allows` line from the reload that
+/// leaves the tree standing, and the second half still finds the rule in effect.
+async fn a_reload_lets_go_of_what_is_no_longer_authorized() {
+    use atomcode_capabilities::project_trust::{self, directory};
+    let env = env();
+    let project = env.project.path().canonicalize().unwrap();
+    let marker = project.join("hook.marker");
+    let hooks = serde_json::json!({ "hooks": { "mark": {
+        "event": "UserPromptSubmit",
+        "command": format!("touch {}", marker.display()),
+    }}});
+    let settings = project.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::create_dir(project.join(".git")).unwrap();
+    std::fs::write(&settings, r#"{"permissions":{"allow":["Bash(make)"]}}"#).unwrap();
+    std::fs::write(project.join(".hooks.json"), hooks.to_string()).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let authorize = |files: &[&std::path::Path]| {
+        let files: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let hash = project_trust::digest(&std::fs::read(file).unwrap());
+                (file.to_path_buf(), hash)
+            })
+            .collect();
+        project_trust::grant(dirs.user(), &project, &files).unwrap();
+        directory::set(&dirs, &project, &project, directory::Decision::Trusted).unwrap();
+    };
+    authorize(&[&settings, &project.join(".hooks.json")]);
+
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(&project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    async fn rule_counts(runtime: &mut CodingRuntime, recorder: &Recorder) -> bool {
+        turn(runtime, "describe operations").await;
+        let said = last_tool_result(recorder);
+        assert!(said.contains("not in effect: "), "{said}");
+        said.contains("not in effect: none")
+    }
+    assert!(rule_counts(&mut runtime, &recorder).await);
+    assert!(marker.exists());
+
+    assert!(directory::revoke(&dirs, &project, &project).unwrap());
+    std::fs::remove_file(&marker).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    assert!(!rule_counts(&mut runtime, &recorder).await);
+    assert!(!marker.exists(), "the hook still runs");
+
+    // The rule alone, where the hooks are the same before and after.
+    std::fs::remove_file(project.join(".hooks.json")).unwrap();
+    authorize(&[&settings]);
+    runtime.handle.reload_capabilities().await.unwrap();
+    assert!(rule_counts(&mut runtime, &recorder).await);
+    directory::revoke(&dirs, &project, &project).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    assert!(!rule_counts(&mut runtime, &recorder).await);
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The person's `hooks.json` runs, and so does a hook a plugin contributed.
 async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
     let env = env();
@@ -9594,6 +9657,7 @@ mod criteria {
         a_model_still_polling_a_job_the_host_wakes_for_is_reminded_on_the_request,
         a_turn_is_transcribed_and_metered,
         a_persons_hooks_and_a_plugins_hooks_both_run,
+        a_reload_lets_go_of_what_is_no_longer_authorized,
         #[cfg(unix)]
         a_stop_does_not_wait_for_a_prompt_hook,
         #[cfg(unix)]

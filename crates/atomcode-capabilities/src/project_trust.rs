@@ -8,8 +8,8 @@
 //! the person authorized for that project directory. An edit, a pull or a move
 //! of the project ends the authorization.
 //!
-//! Separate from the MCP project trust on purpose: that one names a directory
-//! and says nothing about contents, so it must not authorize commands here.
+//! MCP servers have a store of their own (`mcp::trust`), by server rather than by
+//! file. The person decides about both at once; neither authorizes the other.
 //!
 //! What this does not cover: the scripts an authorized file calls. Only the
 //! file that holds the command is hashed.
@@ -172,15 +172,22 @@ impl Drop for StoreLock {
 
 /// Forget `project`. `false` when nothing was authorized there.
 pub fn revoke(user_dir: &Path, project: &Path) -> std::io::Result<bool> {
-    let Some(key) = project_key(project) else {
-        return Ok(false);
-    };
+    match project_key(project) {
+        Some(key) => revoke_where(user_dir, |dir| dir == Path::new(&key)),
+        None => Ok(false),
+    }
+}
+
+/// Forget every project directory `gone` names. `false` when there was none.
+fn revoke_where(user_dir: &Path, gone: impl Fn(&Path) -> bool) -> std::io::Result<bool> {
     if !store_path(user_dir).exists() {
         return Ok(false);
     }
     let _lock = StoreLock::take(user_dir)?;
     let mut store = load(user_dir);
-    if store.projects.remove(&key).is_none() {
+    let known = store.projects.len();
+    store.projects.retain(|dir, _| !gone(Path::new(dir)));
+    if store.projects.len() == known {
         return Ok(false);
     }
     save(user_dir, &store).map(|()| true)

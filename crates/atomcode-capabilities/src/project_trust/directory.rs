@@ -1,5 +1,6 @@
 //! User choices for workspace approvals. Never grants a project file or MCP
-//! server permission to run. Older file-trust writers cannot erase these choices.
+//! server permission to run; [`revoke`] takes such grants back along with the
+//! trust. Older file-trust writers cannot erase these choices.
 
 use crate::product_dirs::DIRECTORY_TRUST_FILE as FILE;
 use crate::ProductDirs;
@@ -50,6 +51,8 @@ pub struct Project {
     /// The choice in force here: the root's own, else a restriction on a
     /// directory above it, else that of the repository it is a worktree of.
     pub decision: Option<Decision>,
+    /// The directory that choice was made for.
+    pub chosen_at: Option<PathBuf>,
     /// It became a project after a session was opened here ([`opened`]).
     pub begun_here: bool,
 }
@@ -122,11 +125,11 @@ pub fn lookup(dirs: &ProductDirs, cwd: &Path) -> io::Result<Option<Project>> {
     // A restriction covers what is inside it: a submodule or an unpacked
     // repository is not a way out. Trust stays with the directory it was given to.
     let decision = |path: &Path| {
-        choices.get(path).copied().or_else(|| {
+        choices.get_key_value(path).or_else(|| {
             path.ancestors()
                 .take_while(|dir| below_home(dir))
-                .any(|dir| choices.get(dir) == Some(&Decision::Restricted))
-                .then_some(Decision::Restricted)
+                .filter_map(|dir| choices.get_key_value(dir))
+                .find(|(_, decision)| **decision == Decision::Restricted)
         })
     };
     let project = |path: &Path| {
@@ -138,9 +141,11 @@ pub fn lookup(dirs: &ProductDirs, cwd: &Path) -> io::Result<Option<Project>> {
         let begun_here = opened.contains(path)
             || opened.contains(&cwd)
             || main.as_ref().is_some_and(|main| opened.contains(main));
+        let chosen = decision(path).or_else(|| decision(main.as_deref()?));
         Some(Project {
             root: path.to_owned(),
-            decision: decision(path).or_else(|| decision(main.as_deref()?)),
+            decision: chosen.map(|(_, decision)| *decision),
+            chosen_at: chosen.map(|(at, _)| at.clone()),
             begun_here,
         })
     };
@@ -189,6 +194,26 @@ pub fn set(dirs: &ProductDirs, cwd: &Path, root: &Path, decision: Decision) -> i
     let mut choices = list(dirs)?;
     choices.insert(root.to_owned(), decision);
     super::save_json(dirs.user(), dirs.user().join(FILE), &choices)
+}
+
+/// Stop trusting the project at `root`, and take back what was authorized to run
+/// there and wherever else that choice is the one in force: its subdirectories,
+/// and the worktrees that follow it. A repository with a choice of its own keeps
+/// its grants. `true` when there was anything to take back.
+pub fn revoke(dirs: &ProductDirs, cwd: &Path, root: &Path) -> io::Result<bool> {
+    set(dirs, cwd, root, Decision::Restricted)?;
+    let follows = |dir: &Path| match lookup(dirs, dir) {
+        Ok(project) => project.is_some_and(|p| p.chosen_at.as_deref() == Some(root)),
+        // A directory that is gone goes with the project it was in.
+        Err(_) => dir.starts_with(root),
+    };
+    let files = super::revoke_where(dirs.user(), follows);
+    #[cfg(feature = "mcp")]
+    let servers = crate::mcp::trust::untrust_where(dirs.user(), follows).map_err(io::Error::other);
+    #[cfg(not(feature = "mcp"))]
+    let servers: io::Result<bool> = Ok(false);
+    // Neither store keeps the other from being cleared.
+    Ok(files? | servers?)
 }
 
 #[cfg(test)]
@@ -305,6 +330,67 @@ mod tests {
         assert_eq!(found().root, module);
         set(&dirs, &module, &module, Decision::Trusted).unwrap();
         assert_eq!(found().decision, Some(Decision::Trusted));
+    }
+
+    /// Trust is given once for the directory and what it brings, so it is taken
+    /// back once too, everywhere that choice holds and nowhere else.
+    #[test]
+    fn revoking_takes_back_what_was_authorized_wherever_the_choice_holds() {
+        use super::super::{digest, grant, is_trusted};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dirs = ProductDirs::new(root.join("user"), ".test");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let (sub, beside) = (repo.join("sub"), root.join("beside"));
+        let (own, module) = (root.join("own"), repo.join("vendor/lib"));
+        let (other, gone) = (root.join("other"), repo.join("gone"));
+        worktree(&repo, &beside);
+        worktree(&repo, &own);
+        for dir in [&sub, &gone, &module.join(".git"), &other.join(".git")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let all = [&repo, &sub, &beside, &own, &module, &other, &gone];
+        for dir in all {
+            fs::write(dir.join(".hooks.json"), "hooks").unwrap();
+            let servers = r#"{"mcpServers":{"docs":{"command":"docs"}}}"#;
+            fs::write(dir.join(".mcp.json"), servers).unwrap();
+            let file = (dir.join(".hooks.json"), digest(b"hooks"));
+            grant(dirs.user(), dir, &[file]).unwrap();
+            #[cfg(feature = "mcp")]
+            crate::mcp::trust::trust_project(dir, dirs.user()).unwrap();
+        }
+        for dir in [&repo, &own, &module, &other] {
+            set(&dirs, dir, dir, Decision::Trusted).unwrap();
+        }
+        fs::remove_dir_all(&gone).unwrap();
+
+        // From a subdirectory, the way the command is given in one.
+        assert!(revoke(&dirs, &sub, &repo).unwrap());
+        let choice = |dir: &Path| lookup(&dirs, dir).unwrap().unwrap().decision;
+        assert_eq!(choice(&sub), Some(Decision::Restricted));
+        // One that is made again is not the one that was reviewed.
+        fs::create_dir_all(&gone).unwrap();
+        for file in [".hooks.json", ".mcp.json"] {
+            fs::copy(repo.join(file), gone.join(file)).unwrap();
+        }
+        let kept = |dir: &Path| {
+            let hooks = dir.join(".hooks.json");
+            let files = is_trusted(dirs.user(), dir, &hooks, &digest(b"hooks"));
+            #[cfg(feature = "mcp")]
+            assert_eq!(
+                crate::mcp::trust::is_server_trusted(dir, dirs.user(), "docs"),
+                files,
+                "{}",
+                dir.display()
+            );
+            files
+        };
+        assert_eq!(
+            all.map(|dir| kept(dir)),
+            [false, false, false, true, true, true, false]
+        );
+        assert!(!revoke(&dirs, &repo, &repo).unwrap(), "nothing is left");
     }
 
     /// What is made in an empty directory is the work itself; what was there
