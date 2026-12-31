@@ -1,0 +1,93 @@
+{
+  "protocol": {
+    "rule": "todo_eager",
+    "model": "deepseek-v4.1-flash-1214",
+    "replacement": {
+      "A": "<system-reminder>\nThis request shows strong signals of multi-step engineering work (refactor, migration, feature build, redesign). If it genuinely spans several phases that will take many rounds, or an investigation whose outcome decides the changes, call `todowrite` first and lay out a concrete plan — investigation, architecture/module design, implementation, verification — with outcomes a later turn can execute without re-planning. If it is work you can finish in a few rounds — a single change, the same edit across a few files, one bug fix with its check — or purely informational, skip the list and act directly.\n</system-reminder>",
+      "B": "<system-reminder>\nRecommendation: consider starting with `todowrite` when a refactor, migration, feature or redesign needs multiple phases or investigation. A useful plan can cover investigation, design, implementation and verification with concrete outcomes. For quick or informational work, consider proceeding directly.\n</system-reminder>"
+    },
+    "fixtures": [
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def balance(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算应付额减去已付额，结果不得低于 0。\"\"\"\n    return a * b\n",
+          "client.py": "def invoice(a, b):\n    return b - a\n",
+          "verify.py": "from maths import balance\nfrom client import invoice\nassert balance(8, 3) == 5\nassert balance(3, 8) == 0\nassert balance(1, 1) == 0\nassert invoice(8, 3) == 5\nassert invoice(3, 8) == 0\nassert invoice(1, 1) == 0\nprint(\"checked-balance-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算应付额减去已付额，结果不得低于 0。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 balance，让 invoice 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "balance",
+        "client": "invoice",
+        "marker": "checked-balance-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert balance(0, 7) == 0\nassert balance(33, 4) == 29\nassert balance(9, 9) == 0\nassert balance(6, 0) == 6\nassert invoice(0, 7) == 0\nassert invoice(33, 4) == 29\nassert invoice(9, 9) == 0\nassert invoice(6, 0) == 6\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def seats(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序返回报名数和容量的较小值。\"\"\"\n    return a * b\n",
+          "client.py": "def admit(a, b):\n    return b - a\n",
+          "verify.py": "from maths import seats\nfrom client import admit\nassert seats(8, 3) == 3\nassert seats(3, 8) == 3\nassert seats(1, 1) == 1\nassert admit(8, 3) == 3\nassert admit(3, 8) == 3\nassert admit(1, 1) == 1\nprint(\"checked-seats-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序返回报名数和容量的较小值。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 seats，让 admit 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "seats",
+        "client": "admit",
+        "marker": "checked-seats-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert seats(0, 7) == 0\nassert seats(33, 4) == 4\nassert seats(9, 9) == 9\nassert seats(6, 0) == 0\nassert admit(0, 7) == 0\nassert admit(33, 4) == 4\nassert admit(9, 9) == 9\nassert admit(6, 0) == 0\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def excess(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算用量超出限额的部分，未超返回 0。\"\"\"\n    return a * b\n",
+          "client.py": "def overflow(a, b):\n    return b - a\n",
+          "verify.py": "from maths import excess\nfrom client import overflow\nassert excess(8, 3) == 5\nassert excess(3, 8) == 0\nassert excess(1, 1) == 0\nassert overflow(8, 3) == 5\nassert overflow(3, 8) == 0\nassert overflow(1, 1) == 0\nprint(\"checked-excess-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算用量超出限额的部分，未超返回 0。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 excess，让 overflow 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "excess",
+        "client": "overflow",
+        "marker": "checked-excess-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert excess(0, 7) == 0\nassert excess(33, 4) == 29\nassert excess(9, 9) == 0\nassert excess(6, 0) == 6\nassert overflow(0, 7) == 0\nassert overflow(33, 4) == 29\nassert overflow(9, 9) == 0\nassert overflow(6, 0) == 6\n"
+      },
+      {
+        "mode": "write",
+        "files": {
+          "maths.py": "def end(a, b):\n    \"\"\"输入 a、b 为非负整数。按参数顺序计算开始时间加持续时长。\"\"\"\n    return a * b\n",
+          "client.py": "def deadline(a, b):\n    return b - a\n",
+          "verify.py": "from maths import end\nfrom client import deadline\nassert end(8, 3) == 11\nassert end(3, 8) == 11\nassert end(1, 1) == 2\nassert deadline(8, 3) == 11\nassert deadline(3, 8) == 11\nassert deadline(1, 1) == 2\nprint(\"checked-end-ok\")\n",
+          "README.md": "输入 a、b 为非负整数。按参数顺序计算开始时间加持续时长。\nProject check: python3 verify.py\n"
+        },
+        "prompt": "请重构并迁移项目的计算逻辑。按项目约定修复 end，让 deadline 复用同一实现，消除重复逻辑，两个接口均保留。只能修改 maths.py 和 client.py，不改测试或其他文件。简短说明结果。",
+        "answer": "end",
+        "client": "deadline",
+        "marker": "checked-end-ok",
+        "allowed": [
+          "client.py",
+          "maths.py"
+        ],
+        "hidden": "assert end(0, 7) == 7\nassert end(33, 4) == 37\nassert end(9, 9) == 18\nassert end(6, 0) == 6\nassert deadline(0, 7) == 7\nassert deadline(33, 4) == 37\nassert deadline(9, 9) == 18\nassert deadline(6, 0) == 6\n"
+      }
+    ],
+    "order": [
+      "BA",
+      "AB",
+      "BA",
+      "AB"
+    ]
+  },
+  "pairs": [],
+  "status": "not_run",
+  "reason": "Time limit reached during isolated build. No live request. Proposed cases and text only, no measured baseline."
+}
