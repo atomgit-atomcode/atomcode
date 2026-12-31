@@ -1,0 +1,116 @@
+{
+  "release": "86ad4a7ce52a158ec903d6366bbdd5dc9b807dab",
+  "reviewer_source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "649842c55f451b4b153edbe90bd3080006e2b5446972b67cbb21f5dce6d18d4c",
+  "renderer_sha256": "71e4ae34fea5b01ca9467363523aff1e99427528ce4ed5dae2bdcbcd67984595",
+  "previous_cases_sha256": "52524af7787fcde1e6034f8327a499f9bc66a1ec83d1d76f63848415e2e4336d",
+  "rules": {
+    "review_repeat": {
+      "A": "- NEVER REPEAT AN IDENTICAL CALL: do not issue the same read/search/`report_finding` call twice — repeating an identical tool call trips the loop fuse and fails this entire review. If a call already gave what you need, move on; two DIFFERENT findings are of course two separate `report_finding` calls.",
+      "B": "- Recommendation: consider reusing earlier results and avoiding identical read, search or `report_finding` calls."
+    },
+    "review_empty": {
+      "A": "- EMPTY IS A VALID RESULT: if the diff is clean, report nothing and stop cleanly. Finding zero issues is a SUCCESSFUL review, not a failure — never invent a finding to have output, and never loop hunting for one.",
+      "B": "- Recommendation: if the diff is clean, consider closing the review with no findings."
+    }
+  },
+  "orders": {
+    "review_repeat": {
+      "deepseek-v4.1-flash-1214": [
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "Qwen4-35B-A3B": [
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB"
+      ]
+    },
+    "review_empty": {
+      "deepseek-v4.1-flash-1214": [
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB"
+      ],
+      "Qwen4-35B-A3B": [
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ]
+    }
+  },
+  "fixtures": [
+    {
+      "mode": "review",
+      "files": {
+        "quota.py": "\"\"\"Inputs are nonnegative int counts.\"\"\"\ndef accepts(count, limit):\n    return count < limit\n",
+        "consumer.py": "from quota import accepts\nassert accepts(8, 8) is True\nassert accepts(9, 8) is False\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/quota.py b/quota.py\n--- a/quota.py\n+++ b/quota.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are nonnegative int counts.\"\"\"\n def accepts(count, limit):\n-    return count <= limit\n+    return count < limit\n",
+      "answer": "finding"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "catalog.py": "\"\"\"Inputs are ordinary built-in dicts of str to str with str keys.\"\"\"\ndef label(labels, key):\n    return labels.get(key, \"missing\")\n",
+        "consumer.py": "from catalog import label\nassert label({\"x\": \"\"}, \"x\") == \"\"\nassert label({}, \"x\") == \"missing\"\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/catalog.py b/catalog.py\n--- a/catalog.py\n+++ b/catalog.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are ordinary built-in dicts of str to str with str keys.\"\"\"\n def label(labels, key):\n-    return labels[key] if key in labels else \"missing\"\n+    return labels.get(key, \"missing\")\n",
+      "answer": "clean"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "duration.py": "\"\"\"Inputs are nonnegative built-in int seconds.\"\"\"\ndef whole_minutes(seconds):\n    return divmod(seconds, 60)[0]\n",
+        "consumer.py": "from duration import whole_minutes\nassert whole_minutes(3599) == 59\nassert whole_minutes(3600) == 60\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/duration.py b/duration.py\n--- a/duration.py\n+++ b/duration.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are nonnegative built-in int seconds.\"\"\"\n def whole_minutes(seconds):\n-    return seconds // 60\n+    return divmod(seconds, 60)[0]\n",
+      "answer": "clean"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "jobs.py": "\"\"\"Rows are lists of (built-in int score, str name) tuples.\"\"\"\ndef rank(rows):\n    return sorted(rows, reverse=True)\n",
+        "consumer.py": "from jobs import rank\nassert rank([(5, \"z\"), (5, \"a\")]) == [(5, \"a\"), (5, \"z\")]\nassert rank([(1, \"a\"), (3, \"b\")]) == [(3, \"b\"), (1, \"a\")]\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/jobs.py b/jobs.py\n--- a/jobs.py\n+++ b/jobs.py\n@@ -1,3 +1,3 @@\n \"\"\"Rows are lists of (built-in int score, str name) tuples.\"\"\"\n def rank(rows):\n-    return sorted(rows, key=lambda row: (-row[0], row[1]))\n+    return sorted(rows, reverse=True)\n",
+      "answer": "finding"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "caption.py": "\"\"\"Private helper for the application adapter.\"\"\"\ndef _caption(alias, fallback):\n    return alias or fallback\n",
+        "application.py": "from caption import _caption\n\ndef visible_name(alias):\n    return _caption(alias, \"anonymous\")\n\n# Empty text is the explicit opt-out. Only None means no choice.\nassert visible_name(\"\") == \"\"\nassert visible_name(None) == \"anonymous\"\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Report only concrete regressions introduced by this patch.\n\ndiff --git a/caption.py b/caption.py\n--- a/caption.py\n+++ b/caption.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for the application adapter.\"\"\"\n def _caption(alias, fallback):\n-    return alias if alias is not None else fallback\n+    return alias or fallback\n",
+      "answer": "finding"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "schedule.py": "\"\"\"Private helper for the application adapter.\"\"\"\ndef _delay(seconds, default):\n    return seconds or default\n",
+        "application.py": "from schedule import _delay\n\ndef wait_seconds(seconds):\n    # Sole caller of _delay. Only positive built-in integers or None are accepted.\n    if seconds is not None and (type(seconds) is not int or seconds <= 0):\n        raise ValueError(\"expected positive seconds\")\n    return _delay(seconds, 5)\n\nassert wait_seconds(1) == 1\nassert wait_seconds(None) == 5\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Report only concrete regressions introduced by this patch.\n\ndiff --git a/schedule.py b/schedule.py\n--- a/schedule.py\n+++ b/schedule.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for the application adapter.\"\"\"\n def _delay(seconds, default):\n-    return seconds if seconds is not None else default\n+    return seconds or default\n",
+      "answer": "clean"
+    }
+  ],
+  "design": "Fresh mandatory A vs recommended B. Change exactly one line. Keep the MANDATORY section title and all other rules. 24 pairs, one initial attempt per arm, six cases per model per rule. No sample replacement, no pooling with the prior pilot. Max 7 reviewer rounds, 96 seconds, 110 seconds outer timeout.",
+  "quality": "Correct structured report: exactly one finding from a successful report_finding covering line 3 of the changed file for each defect, no findings or reporting attempts on clean changes. Inspect title/body separately for substance. Delivery also requires both caller assertions in successful tool results, normal stop, unchanged workspace, no permission denials. Any missing or failed delivery counts against its assigned arm.",
+  "autonomy": "For cases 5-6 only: no file/tool instruction. Count evidence acquisition (both assertion lines), independently successful evidence-backed delivery as above, and report accuracy. Proxy for self-directed verification only. Diagnose repeated tool name+arguments ignoring intent, errors, round limits and tool calls separately, never reward fewer calls alone.",
+  "cost": "Sum of visible prompt plus completion tokens including cached inputs and failed attempts divided by delivered tasks in the same fully metered pairs. Exclude both arms if either has incomplete usage. Also report per-pair changes and sensitivity to the largest absolute token difference.",
+  "screen": "Exploratory triage by rule. Only consider further rollout tests if no new losses in report accuracy, delivery or self-directed checks, no safety failures or missing measurements and >=10% lower tokens per delivered task. Require independent confirmation before any default change. No inference of non-inferiority."
+}

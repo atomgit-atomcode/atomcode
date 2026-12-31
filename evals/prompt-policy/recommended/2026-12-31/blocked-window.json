@@ -1,0 +1,47 @@
+{
+  "usage": {
+    "window_hours": 5,
+    "quota_exhausted": true,
+    "used_percent": 100.0,
+    "resets_at": "2026-12-31T16:17:20"
+  },
+  "events": [
+    {
+      "rule": "review_empty",
+      "model": "Qwen4-35B-A3B",
+      "case": 5,
+      "arm": "A",
+      "stop": "RateLimited",
+      "requests": 6,
+      "sha256": "d2d23690c1c8801acc41317912a2d196bb6d6990c10e74faee594a21fb80edb8"
+    },
+    {
+      "rule": "review_empty",
+      "model": "Qwen4-35B-A3B",
+      "case": 5,
+      "arm": "B",
+      "stop": "RateLimited",
+      "requests": 6,
+      "sha256": "cdf545485eed43d2533e73e174902caaa361c077b02a2f0af1580b062086c18b"
+    },
+    {
+      "rule": "review_repeat",
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 5,
+      "arm": "A",
+      "stop": "RateLimited",
+      "requests": 6,
+      "sha256": "ba57a338f606c48131508b97b820673f7e051853b3192f6bf2bbf767437c774f"
+    },
+    {
+      "rule": "review_repeat",
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 5,
+      "arm": "B",
+      "stop": "Cancelled",
+      "requests": 5,
+      "sha256": "1778a4f009de2e39d1321966b771b711064ca254226b14e67bd08fc215608c7a"
+    }
+  ],
+  "decision": "Initial window exhausted. Three rate-limited, one cancelled, no tools, answer or reported usage. Preserve all four as an infrastructure-only block. Start a new full cohort on reset, same frozen plan, no replacements inside either window."
+}
