@@ -1046,6 +1046,10 @@ pub struct UiConfig {
     /// Soft-wrap diff rows in tool results and the /diff reader.
     #[serde(default = "default_true")]
     pub wrap_diff: bool,
+    /// A bare `/copy` lists the reply's code blocks and quotes to pick from
+    /// when it has any; `false` always copies the whole reply.
+    #[serde(default = "default_true")]
+    pub copy_picker: bool,
     /// User overrides for composer shortcuts; omitted actions keep defaults.
     #[serde(default)]
     pub keybindings: UiKeybindings,
@@ -1225,6 +1229,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             wrap_diff: true,
+            copy_picker: true,
             keybindings: UiKeybindings::default(),
             theme: UiTheme::default(),
             screen: Screen::default(),

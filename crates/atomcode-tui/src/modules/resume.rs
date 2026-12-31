@@ -375,6 +375,16 @@ fn session_line(
             format!("  {label}"),
             base.under(theme::fg(role)),
         ));
+    } else if session.interrupted {
+        spans.push(crate::frame::Span::styled(
+            format!("  {}", t(Msg::ResumeInterrupted)),
+            base.under(theme::fg(Role::Warning)),
+        ));
+    } else if session.unread {
+        spans.push(crate::frame::Span::styled(
+            format!("  {}", t(Msg::ResumeUnread)),
+            base.under(theme::fg(Role::Success)),
+        ));
     }
     spans.push(crate::frame::Span::styled(
         format!("  {meta}"),
@@ -431,6 +441,7 @@ mod tests {
             needs_newer_version: false,
             scheduled: false,
             held: None,
+            ..Default::default()
         }
     }
 
@@ -443,6 +454,32 @@ mod tests {
         assert!(rendered.contains("◷"), "{rendered}");
         assert!(rendered.contains("Check trending"), "{rendered}");
         assert_eq!(view.sessions()[0].id, "hourly");
+    }
+
+    /// 上次没做完的、有新结果还没看的,在列表里说出来;别处拿着的只说那一句。
+    #[test]
+    fn unfinished_and_unread_sessions_are_marked_in_the_list() {
+        let mut cut = session("cut", Some("断在半路"));
+        cut.interrupted = true;
+        cut.unread = true;
+        let mut done = session("done", Some("跑完了"));
+        done.unread = true;
+        let mut held = session("held", Some("别处开着"));
+        held.held = Some(crate::resume::Held::Open);
+        held.unread = true;
+        let view = ResumeView::new(vec![cut, done, held, session("seen", Some("看过了"))]);
+        let shown = text_with(&view, &Panel::new(), None, 120);
+        let marks = |title: &str| {
+            let line = shown.iter().find(|line| line.contains(title)).unwrap();
+            (
+                line.contains(&*t(Msg::ResumeInterrupted)),
+                line.contains(&*t(Msg::ResumeUnread)),
+            )
+        };
+        assert_eq!(marks("断在半路"), (true, false), "{shown:?}");
+        assert_eq!(marks("跑完了"), (false, true), "{shown:?}");
+        assert_eq!(marks("别处开着"), (false, false), "{shown:?}");
+        assert_eq!(marks("看过了"), (false, false), "{shown:?}");
     }
 
     /// 别的终端拿着的会话在列表里标出来:选中它是 Fork 一份,不是接回那边。

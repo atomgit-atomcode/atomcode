@@ -250,9 +250,12 @@ fn draw(sheet: &Sheet, row: Row, w: usize, caps: Caps, room: usize) -> Line {
         },
         Row::Legend => {
             let said = match &sheet.page {
-                Page::List(list) => t(Msg::SheetListLegend {
-                    typed: list.typed.is_some(),
-                }),
+                Page::List(list) => match &list.legend {
+                    Some(own) => std::borrow::Cow::Borrowed(own.as_str()),
+                    None => t(Msg::SheetListLegend {
+                        typed: list.typed.is_some(),
+                    }),
+                },
                 Page::Read(read) if read.action.is_some() => std::borrow::Cow::Owned(format!(
                     "Enter · {} · Esc",
                     read.action.as_ref().unwrap().0

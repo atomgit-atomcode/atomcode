@@ -5031,7 +5031,7 @@ impl SessionManager {
         Self::with_root(root).delete(lease).map(|()| true)
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 19]> {
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 20]> {
         Ok([
             // Include snapshot-era sidecars in both GC inspection and deletion.
             self.path_for(id, "images.json")?,
@@ -5055,6 +5055,7 @@ impl SessionManager {
             self.path_for(id, "replay")?,
             self.path_for(id, "controller")?,
             self.path_for(id, "queue")?,
+            self.path_for(id, "unread")?,
             self.path_for(id, "index")?,
         ])
     }
@@ -5798,6 +5799,7 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
             .or_else(|| name.strip_suffix(".ui"))
             .or_else(|| name.strip_suffix(".todos"))
             .or_else(|| name.strip_suffix(".queue"))
+            .or_else(|| name.strip_suffix(".unread"))
             .or_else(|| name.strip_suffix(".replay"));
         if let Some(id) = direct_sidecar_id {
             match file_entry.file_type() {

@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Usage</span><span>/</span><b>Sessions &amp; Undo</b><em>8 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Usage</span><span>/</span><b>Sessions &amp; Undo</b><em>9 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="sessions-undo">Sessions &amp; Undo</h1>
       <p class="lede">AtomCode persists every conversation by default, so you can restore, resume, clear, or compact at any time. A single <code>/undo</code> rewinds conversation memory back to any earlier turn.</p>
@@ -128,7 +128,7 @@
 
       <h3 id="switch-sessions-inside-the-tui">Switch sessions inside the TUI</h3>
       <pre><code>/resume</code></pre>
-      <p>Opens the session picker. It lists this project's historical sessions newest-first; jump to any of them quickly. Each entry uses the most recent user prompt as its label for easy recognition.</p>
+      <p>Opens the session picker. It lists this project's historical sessions newest-first; jump to any of them quickly. Each entry uses the most recent user prompt as its label for easy recognition. “● unfinished” marks a session that was cut off, “● new result” one whose turn ended in the background and has not been opened since.</p>
 
       <p>While a turn runs, select another session in <code>/resume</code> or run <code>/resume &lt;id&gt;</code>. The current session keeps running in the background; the view switches only after the target is ready. A failed open leaves the current session intact. Returning to a background session in this process reuses its runtime instead of restarting the task. Use <code>/bg list</code> to inspect up to 16 background slots.</p>
       <p>Switching remains restricted while awaiting approval or interactive input, reconfiguring, or sharing live sync with the WebUI. If all slots are full, stop an unneeded session with <code>/bg drop &lt;N&gt;</code>. This applies to the TUI; it does not add running-session switching to the WebUI.</p>
@@ -206,6 +206,7 @@
 
       <h2 id="recovery-after-an-interrupted-exit">Recovery after an interrupted exit</h2>
       <p>AtomCode saves temporary progress while a turn is running. After a terminal crash or network interruption, <code>/resume</code> attempts to restore the last user prompt, generated response, and tool-call progress instead of falling back to the previous completed turn. Pending permissions and questions are never auto-approved.</p>
+      <p>Tasks never go on by themselves. The terminal says at launch how many were cut off; open one and the input suggests “Continue the unfinished task”: press <code>Tab</code> to fill it in, then Enter. The browser lists the tasks cut off in the last 7 days when it opens. Choose Continue or Leave it, or close the notice to decide later.</p>
 
       <h2 id="inspecting-and-managing-token-usage">Inspecting and managing token usage</h2>
       <pre><code>/cost</code></pre>

@@ -642,6 +642,15 @@ async fn a_turn_keeps_running_after_bg_and_its_result_is_there_on_return() {
     .await;
     rig.until_screen(&t(Msg::BgGroupCompleted)).await;
     rig.until_screen("slow done").await;
+    // It ended where nobody was looking, and is marked so.
+    let bucket = atomcode_capabilities::session::SessionManager::for_project(
+        rig.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    rig.until("the finished session is unread", |_| {
+        bucket.is_unread(&first)
+    })
+    .await;
 
     // Esc: back to the conversation that was moved.
     rig.term.press(KeyPress::plain(Key::Esc));
@@ -651,6 +660,10 @@ async fn a_turn_keeps_running_after_bg_and_its_result_is_there_on_return() {
     .await;
     rig.until_screen("slow task").await;
     rig.until_screen("slow done").await;
+    rig.until("looking at it takes the mark off", |_| {
+        !bucket.is_unread(&first)
+    })
+    .await;
     assert!(
         rig.background().await.is_empty(),
         "the empty session it was swapped with is closed, not kept as a slot"

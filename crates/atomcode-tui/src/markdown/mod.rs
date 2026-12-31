@@ -119,7 +119,7 @@ pub struct OpenFence {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CodeFence {
+pub(crate) struct CodeFence {
     marker: u8,
     length: usize,
 }
@@ -139,7 +139,16 @@ impl CodeFence {
         Some((Self { marker, length }, rest))
     }
 
-    fn closes(self, line: &str) -> bool {
+    /// The fence `line` opens, and what follows it (the language). A line of
+    /// backticks with another backtick after them is inline code, not a fence.
+    ///
+    /// Also what `/copy` finds the code by, so what it offers is what was drawn
+    /// as a block.
+    pub(crate) fn opens(line: &str) -> Option<(Self, &str)> {
+        Self::parse(line).filter(|(fence, rest)| fence.marker != b'`' || !rest.contains('`'))
+    }
+
+    pub(crate) fn closes(self, line: &str) -> bool {
         Self::parse(line).is_some_and(|(end, rest)| {
             end.marker == self.marker && end.length >= self.length && rest.trim().is_empty()
         })
@@ -221,9 +230,7 @@ fn render_inner(
             } else {
                 out.extend(code_line(trimmed, lang, w, base));
             }
-        } else if let Some((opener, rest)) = CodeFence::parse(body)
-            .filter(|(fence, rest)| fence.marker != b'`' || !rest.contains('`'))
-        {
+        } else if let Some((opener, rest)) = CodeFence::opens(body) {
             reused_lines += table.flush(None, &mut out, w, base);
             let lang = rest.split_whitespace().next().unwrap_or("").to_string();
             if complete {
@@ -295,6 +302,13 @@ fn table_row(t: &str) -> Option<String> {
     table::row(t)
 }
 
+/// What a quote line says, without its `>`; `None` for a line that is not one.
+/// `t` starts at its first character, as everywhere in this renderer.
+pub(crate) fn quoted(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
 /// One line that is not part of a table: a blank, a heading, a rule, a quote, a
 /// list item, or prose.
 fn ordinary_line(t: &str, indent: usize, w: u16, base: Style) -> Vec<Line> {
@@ -311,7 +325,7 @@ fn ordinary_line(t: &str, indent: usize, w: u16, base: Style) -> Vec<Line> {
     if is_rule(t) {
         return vec![Line::styled(rule().repeat(w as usize), fence())];
     }
-    if let Some(b) = t.strip_prefix("> ").or_else(|| t.strip_prefix(">")) {
+    if let Some(b) = quoted(t) {
         // A blockquote is a CALLOUT, not a heading. Keep the Accent gutter to mark it,
         // but render the quoted TEXT as body (`base`, like an ordinary paragraph) — the
         // text sharing `quote()`'s Accent with `heading()` made a `>` line read as a

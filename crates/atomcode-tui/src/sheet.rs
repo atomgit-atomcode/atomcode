@@ -176,6 +176,9 @@ pub struct List {
     /// 筛不出东西时,回车是不是把打的字当答案:`{}` 换成打的字。`/cd` 用它 ——
     /// 人本来就知道路径的时候,单子里一条也不会匹配,没有它回车就是个死键。
     pub typed: Option<String>,
+    /// 底下那行按键提示换成这一句。`None` 是「enter 打开」那句 —— 回车不是打开什么
+    /// 的单子(`/copy` 是复制)自己说。
+    pub legend: Option<String>,
     pub cursor: usize,
     pub query: String,
 }
@@ -189,6 +192,7 @@ impl List {
             rows: Arc::new(rows),
             empty: String::new(),
             typed: None,
+            legend: None,
             cursor: 0,
             query: String::new(),
         }
@@ -206,6 +210,11 @@ impl List {
 
     pub fn accepting_typed(mut self, template: impl Into<String>) -> Self {
         self.typed = Some(template.into());
+        self
+    }
+
+    pub fn legend(mut self, legend: impl Into<String>) -> Self {
+        self.legend = Some(legend.into());
         self
     }
 

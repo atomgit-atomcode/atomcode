@@ -2,7 +2,7 @@
 use crate::ImageData;
 use atomcode_kernel::{
     message::{Role, SessionSnapshot},
-    session::{derive_traced, LoggedEvent, Provenance, SessionEvent},
+    session::{LoggedEvent, Provenance, SessionEvent},
 };
 
 pub(crate) fn from_events(
@@ -10,20 +10,12 @@ pub(crate) fn from_events(
     events: &[LoggedEvent],
 ) -> Vec<Vec<ImageData>> {
     let mut result = vec![Vec::new(); snapshot.messages.len()];
-    let traced = derive_traced(events);
-    let Some(head) = snapshot.messages.len().checked_sub(traced.len()) else {
+    let Some(traced) = crate::display_history::traced_snapshot(snapshot, events) else {
         return result;
     };
-    if snapshot.messages[..head]
+    if traced
         .iter()
-        .any(|message| message.role != Role::System)
-        || traced.iter().zip(&snapshot.messages[head..]).any(|(a, b)| {
-            a.message.role != b.role
-                || a.message.display_text() != b.display_text()
-                || a.message.tool_calls != b.tool_calls
-                || a.message.tool_call_id != b.tool_call_id
-                || a.message.is_error != b.is_error
-        })
+        .any(|(index, item)| item.message.is_error != snapshot.messages[*index].is_error)
     {
         return result;
     }
@@ -34,13 +26,13 @@ pub(crate) fn from_events(
             _ => None,
         })
         .collect();
-    for (index, item) in traced.iter().enumerate() {
+    for (index, item) in traced {
         if item.message.role != Role::Tool {
             continue;
         }
         if let Provenance::Event(seq) = item.source {
             if let Some(images) = images.get(&seq) {
-                result[head + index] = images.iter().cloned().map(ImageData::from).collect();
+                result[index] = images.iter().cloned().map(ImageData::from).collect();
             }
         }
     }
@@ -117,6 +109,43 @@ mod tests {
     #[test]
     fn repeated_call_ids_keep_their_exact_visible_image_facts() {
         assert_eq!(pictures(&image_log()), vec!["FIRST", "SECOND"]);
+    }
+    #[test]
+    fn a_note_the_snapshot_does_not_hold_yet_takes_no_picture_away() {
+        let mut log = image_log();
+        let snapshot =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&log));
+        let shown = from_events(&snapshot, &log);
+        assert_eq!(shown.iter().flatten().count(), 2);
+        log.push(LoggedEvent {
+            seq: 11,
+            at: 0,
+            event: SessionEvent::Injected {
+                turn: 2,
+                text: "switched modes".into(),
+                origin: atomcode_kernel::session::InjectionOrigin::Reminder,
+            },
+        });
+        let pictures = |all: Vec<Vec<ImageData>>| -> Vec<Vec<String>> {
+            all.into_iter()
+                .map(|images| images.into_iter().map(|image| image.data).collect())
+                .collect()
+        };
+        let shown = pictures(shown);
+        assert_eq!(pictures(from_events(&snapshot, &log)), shown);
+        // Nor does a turn that runs since.
+        for event in [
+            SessionEvent::TurnStart { turn: 3 },
+            SessionEvent::UserMessage {
+                turn: 3,
+                text: "turn 3".into(),
+                images: vec![],
+            },
+        ] {
+            let seq = log.len() as u64 + 1;
+            log.push(LoggedEvent { seq, at: 0, event });
+        }
+        assert_eq!(pictures(from_events(&snapshot, &log)), shown);
     }
     #[test]
     fn hidden_or_stale_projections_do_not_recover_images() {

@@ -2133,9 +2133,12 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
+        // The two sheets that are about the conversation going off screen: a
+        // side question asked of it, and the parts of its last reply — whose
+        // rows name places in its log, and would copy out of the next one's.
         if m.sheet
             .as_ref()
-            .is_some_and(|sheet| sheet.page.id() == "btw")
+            .is_some_and(|sheet| matches!(sheet.page.id(), "btw" | "copy"))
         {
             m.sheet = None;
         }
@@ -11556,6 +11559,26 @@ mod tests {
         assert!(h.put_back_side_question(third, "/btw why?"));
         let m = h.moment.read().unwrap();
         assert_eq!((m.input.as_str(), m.caret), ("/btw why?", 9));
+    }
+
+    /// The `/copy` list is made from the conversation on screen and its rows are
+    /// places in that log. Another conversation coming up — a phone resuming
+    /// one, say — takes the list away rather than leave Enter copying out of
+    /// it; a list that is about no conversation stays.
+    #[test]
+    fn the_copy_list_goes_with_the_conversation_it_was_made_from() {
+        use crate::sheet::{List, Row, Sheet};
+        let h = host();
+        h.modules
+            .add_view(Arc::new(Mounted::<crate::modules::sheet::SheetView>::new()))
+            .unwrap();
+        let list = |id| Sheet::list(List::new(id, "", vec![Row::new("/x", "x")]));
+        assert!(h.open_sheet(list("copy")));
+        h.switch_view();
+        assert!(!h.sheet_open());
+        assert!(h.open_sheet(list("view")));
+        h.switch_view();
+        assert!(h.sheet_open());
     }
 
     /// The bottom sheet (`/agents`, `/cd`, `/diff`, `/view`) stands where the

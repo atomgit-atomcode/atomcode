@@ -493,6 +493,10 @@ pub enum Msg<'a> {
     ResumeHeldWaiting,
     /// Another runtime has this session open, between turns.
     ResumeHeldOpen,
+    /// The session's last turn was cut off when its process went away.
+    ResumeInterrupted,
+    /// A turn of the session ended and nobody has looked since.
+    ResumeUnread,
     /// While the last words of the selected session are being fetched.
     ResumePreviewWaiting,
     ResumeDeleted {
@@ -806,11 +810,15 @@ pub enum Msg<'a> {
         what: &'a str,
         names: &'a str,
     },
+    /// `quote` here and below: about the reply's quotes, not its code blocks.
     CopyNoSuchBlock {
+        quote: bool,
         count: usize,
         asked: &'a str,
     },
-    CopyNoBlocks,
+    CopyNoBlocks {
+        quote: bool,
+    },
     /// Nothing has been said to copy.
     CopyNothingYet,
     /// A form `/copy` does not take.
@@ -819,16 +827,42 @@ pub enum Msg<'a> {
         lines: usize,
         chars: usize,
     },
+    /// The whole reply, copied from the row that also turns the list off.
+    CopiedReplyAlways {
+        lines: usize,
+        chars: usize,
+    },
     CopiedBlock {
+        quote: bool,
         n: usize,
         lines: usize,
         chars: usize,
     },
     CopiedBlocks {
+        quote: bool,
         count: usize,
         lines: usize,
         chars: usize,
     },
+    /// The list a bare `/copy` puts up: its header, rows and key legend.
+    CopyPickTitle,
+    CopyPickReply,
+    CopyPickReplySize {
+        lines: usize,
+        chars: usize,
+    },
+    /// What a row is and how long: `lang` is the block's language, empty when
+    /// it names none.
+    CopyPickCode {
+        lang: &'a str,
+        lines: usize,
+    },
+    CopyPickQuote {
+        lines: usize,
+    },
+    CopyPickAlways,
+    CopyPickAlwaysAbout,
+    CopyPickLegend,
     SaveNothingYet,
     SavedTo {
         path: &'a str,
@@ -2812,6 +2846,9 @@ pub enum Msg<'a> {
     ComposerSuggested {
         text: &'a str,
     },
+    /// Offered in the empty field of a session whose last turn was cut off; sent
+    /// to the model as it stands.
+    ComposerContinueInterrupted,
     ComposerContinueTodo {
         title: &'a str,
     },

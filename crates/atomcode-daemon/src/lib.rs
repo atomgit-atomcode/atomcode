@@ -37,6 +37,7 @@ mod api_recap;
 mod api_schedule;
 mod api_voice;
 pub mod approval_mode;
+mod attention;
 mod capability_admin;
 mod commands;
 mod display_history;
@@ -2257,6 +2258,9 @@ pub struct SessionSummary {
     /// the terminal follows can bring it to the terminal's front.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub in_terminal: bool,
+    /// A turn ended and nobody has looked at the session since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2371,6 +2375,7 @@ fn catalog_entry_to_session_summary(
         activity: None,
         opens_in_place: false,
         in_terminal: false,
+        unread: false,
     }
 }
 
@@ -2560,6 +2565,7 @@ fn project_sessions(
             activity,
             opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
             in_terminal: activity.is_some() && native_live::terminal_holds(&entry.id),
+            unread: bucket.is_unread(&entry.id),
             ..catalog_entry_to_session_summary(entry, &dirs)
         })
         .collect()
@@ -2624,7 +2630,13 @@ fn newest_sessions(
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     entries
         .iter()
-        .map(|entry| catalog_entry_with_project(entry, &dirs))
+        .map(|entry| {
+            let mut row = catalog_entry_with_project(entry, &dirs);
+            row.meta.unread =
+                NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket))
+                    .is_unread(&entry.id);
+            row
+        })
         .collect()
 }
 
@@ -4190,28 +4202,12 @@ fn spec_sources_from_events(
 ) -> MessageSources {
     use atomcode_kernel::{
         message::Role,
-        session::{derive_traced, retained_events, retention, Provenance, SessionEvent},
+        session::{retained_events, retention, Provenance, SessionEvent},
     };
     let mut result = MessageSources::unknown(snapshot.messages.len());
-    let projected = derive_traced(events);
-    let Some(head) = snapshot.messages.len().checked_sub(projected.len()) else {
+    let Some(traced) = display_history::traced_snapshot(snapshot, events) else {
         return result;
     };
-    if snapshot.messages[..head]
-        .iter()
-        .any(|m| m.role != Role::System)
-        || projected
-            .iter()
-            .zip(&snapshot.messages[head..])
-            .any(|(a, b)| {
-                a.message.role != b.role
-                    || a.message.display_text() != b.display_text()
-                    || a.message.tool_calls != b.tool_calls
-                    || a.message.tool_call_id != b.tool_call_id
-            })
-    {
-        return result;
-    }
     let mut originals = std::collections::BTreeMap::new();
     let mut turns = std::collections::BTreeMap::new();
     let mut begun = std::collections::BTreeMap::new();
@@ -4241,7 +4237,7 @@ fn spec_sources_from_events(
     let pins = retention::active_sources(events);
     // Backwards: what was done before a message ended when that message came.
     let mut next = None;
-    for (index, item) in projected.iter().enumerate().rev() {
+    for (index, item) in traced.into_iter().rev() {
         let seq = item.source.seq();
         let user = match item.source {
             Provenance::Event(seq) => originals.get(&seq),
@@ -4249,15 +4245,15 @@ fn spec_sources_from_events(
         };
         if let Some(&turn) = user {
             let at = joined.get(&seq).copied();
-            result.users[head + index] = Some(UserSource {
+            result.users[index] = Some(UserSource {
                 seq,
                 turn,
                 pinned: pins.contains_key(&seq),
             });
-            result.times[head + index] = at;
+            result.times[index] = at;
             next = at.filter(|_| ended.contains(&turn)).map(|at| (turn, at));
         } else if matches!(item.message.role, Role::Assistant | Role::Tool) {
-            result.times[head + index] = next
+            result.times[index] = next
                 .filter(|(turn, _)| turns.get(&seq) == Some(turn))
                 .map(|(_, at)| at);
         }
@@ -7608,6 +7604,9 @@ async fn process_chat_request(
             }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(reason) = projector.terminal_reason {
+                    attention::turn_ended(&working_dir, &perm_session_key, reason);
+                }
             }
             let _ = event_tx.send(chat_event);
         }
@@ -10564,6 +10563,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))
         .route("/sessions/search", get(search_sessions))
+        .route("/sessions/interrupted", get(attention::interrupted))
         .route("/sessions/references", get(session_reference_candidates))
         .route("/sessions/resolve/:id", get(resolve_session))
         // Current project state (working directory)
@@ -10597,6 +10597,14 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             get(team_view::detail),
         )
         .route("/projects/:hash/sessions/:id/rename", patch(rename_session))
+        .route(
+            "/projects/:hash/sessions/:id/unread",
+            post(attention::set_unread),
+        )
+        .route(
+            "/projects/:hash/sessions/:id/interrupted/close",
+            post(attention::close_interrupted),
+        )
         .route("/projects/:hash/sessions/:id/repair", post(repair_session))
         // Model API
         .route("/models", get(get_models))
@@ -17892,6 +17900,17 @@ mod task_spec_source_tests {
             times(&log(facts.clone()))[6..],
             [12_000, 12_000, 14_000].map(Some)
         );
+        // A page opened while the next turn runs holds what came before it.
+        let mut running = facts.clone();
+        running.extend([(20_000, started(3)), (20_001, said(3)), (21_000, reply(3))]);
+        let events = log(running);
+        let mut before =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&events));
+        before.messages.truncate(9);
+        let sources = spec_sources_from_events(&before, &events);
+        let turns: Vec<_> = sources.users.iter().flatten().map(|s| s.turn).collect();
+        assert_eq!(turns, [1, 1, 1, 2]);
+        assert_eq!(sources.times[2], Some(6_000));
         // Nothing of a turn that still runs is over yet.
         facts.pop();
         assert_eq!(times(&log(facts))[6..], [None, Some(12_000), None]);
@@ -17908,6 +17927,93 @@ mod task_spec_source_tests {
             times(&log(converted)),
             [1_000, 9_000, 1_000, 9_000].map(Some)
         );
+    }
+
+    /// The page puts what was said into a running turn with that turn by its
+    /// number. A session kept by an older version gave it one of its own, and
+    /// every message after it the time of the turn before.
+    #[test]
+    fn a_converted_session_shows_a_message_sent_into_a_turn_with_that_turn() {
+        use atomcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use atomcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+        let reply = |turn_id, round| {
+            let mut reply = Message::assistant("done", vec![]);
+            reply.meta = Some(MessageMeta {
+                turn_id,
+                round,
+                ..Default::default()
+            });
+            reply
+        };
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("one"),
+            reply(1, 1),
+            Message::user("into one"),
+            reply(1, 2),
+            Message::user("two"),
+            reply(2, 1),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = NativeSessionManager::with_root(dir.path());
+        let lease = storage.acquire_lease("older").unwrap();
+        let mut meta = SessionMeta::new("older", "/project", 1);
+        meta.owner = StorageOwner::Native;
+        storage
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        std::fs::write(
+            dir.path().join("older.jsonl"),
+            concat!(
+                r#"{"v":1,"ts":1900,"started_at":1000,"session_id":"older","turn_id":1}"#,
+                "\n",
+                r#"{"v":1,"ts":2900,"started_at":2000,"session_id":"older","turn_id":2}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert!(storage.open_as_events(&lease).unwrap());
+
+        let events = storage.load_events("older").unwrap();
+        let session = crate::legacy_convert::CatalogSessionView {
+            snapshot: storage.load_snapshot("older").unwrap(),
+            meta: storage.read_meta("older").unwrap(),
+            presentation: PresentationFile::default(),
+        };
+        let turns = session_turn_timestamps("", "older", Some(&events));
+        let shown =
+            merge_session_messages_for_display(&session, &turns, &storage, Some(&events), false)
+                .unwrap();
+        let said: Vec<_> = shown
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| {
+                (
+                    message.content.as_str(),
+                    message.turn_id,
+                    message.created_at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("one", Some(1), Some(1000)),
+                ("into one", Some(1), Some(1000)),
+                ("two", Some(2), Some(2000)),
+            ]
+        );
+        // How long a turn took is read off when its replies were done.
+        let done: Vec<_> = shown
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.created_at)
+            .collect();
+        assert_eq!(done, [Some(1900), Some(1900), Some(2900)]);
     }
 
     #[test]
@@ -17972,6 +18078,24 @@ mod task_spec_source_tests {
                     pinned: true
                 })
             ]
+        );
+        // Left for the agent since: the snapshot does not hold it yet.
+        let mut events = events;
+        events.push(event(
+            5,
+            SessionEvent::Injected {
+                turn: 2,
+                text: "switched modes".into(),
+                origin: InjectionOrigin::Reminder,
+            },
+        ));
+        assert_eq!(
+            spec_sources_from_events(&snapshot, &events)
+                .users
+                .iter()
+                .map(|source| source.map(|source| source.seq))
+                .collect::<Vec<_>>(),
+            [None, Some(1), None, Some(3)]
         );
         snapshot
             .messages

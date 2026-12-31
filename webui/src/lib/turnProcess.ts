@@ -192,7 +192,8 @@ export function turnProcesses(messages: readonly ProcessMessage[], running = fal
         const group: TurnProcess = {
           key: same ? `${name}/${same}` : name,
           first: Math.min(indexes[0], spoken[0] ?? last), last, before: spoken.length ? before : undefined, finalParts, tools, looks, failed, said, retryDiagnostics, steps: parts - tailSummary.parts + finalStart,
-          duration: user?.ts != null && tail.ts != null ? Math.max(0, tail.ts - user.ts) : tail.turnDuration,
+          // Of a turn kept by an early 5.0 only the end is known, and stands for the start too.
+          duration: user?.ts != null && tail.ts != null ? (tail.ts > user.ts ? tail.ts - user.ts : undefined) : tail.turnDuration,
           foldable: hasAnswer && !unsafe && !(running && (end === messages.length || tail.ts == null)),
           running: running && end === messages.length, startedAt: user?.ts,
           stopped: tail.turnStop === 'cancelled',

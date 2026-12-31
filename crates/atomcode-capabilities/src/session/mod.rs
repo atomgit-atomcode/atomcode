@@ -7,7 +7,7 @@
 //!   snapshot reader wants is projected from it; `recall` and `/worklog` fold
 //!   their per-turn records out of it.
 //! - `<id>.index` — fast-listing metadata (name / dirs / timestamps / turn_stats),
-//!   beside `.ui`, `.rewind`, `.rewind.txn` and `.todos` sidecars.
+//!   beside `.ui`, `.rewind`, `.rewind.txn`, `.todos` and `.unread` sidecars.
 //!
 //! A session a released build kept as `<id>.snapshot` + `<id>.meta` + an
 //! `<id>.jsonl` transcript is read as it is and converted the first time it is
@@ -20,6 +20,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod attention;
 pub mod context;
 // Moved to the crate root so a consumer can take the loader without the whole
 // session subsystem. Re-exported here so `session::instructions::…` still resolves.
@@ -42,6 +43,7 @@ pub mod transcript;
 mod usage_provider;
 mod working_dirs;
 pub mod worklog;
+pub use attention::{InterruptedTurn, INTERRUPTED_OFFERED_FOR_MS};
 pub use context::SessionContextHook;
 pub use events::SessionActivity;
 pub use manager::{

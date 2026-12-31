@@ -1190,6 +1190,16 @@ model = "vendor-b"
             std::env::var(crate::tui_opening::UPGRADED_FROM_ENV).ok(),
         );
         std::env::remove_var(crate::tui_opening::UPGRADED_FROM_ENV);
+        let project = config.working_dir.clone();
+        let opening_notice = tokio::task::spawn_blocking(move || {
+            crate::tui_opening::with_interrupted_notice(
+                opening_notice,
+                &project,
+                &atomcode_coding::config::product_dirs_from_env(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         let (mounted, background) = mount_noted(
             runtime,
             front_end,

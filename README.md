@@ -596,7 +596,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 | `/undo`            | Undo a turn's file edits (`/undo` or `/undo N`)                         |
 | `/view <filepath>` | View file content in an overlay modal                                   |
 | `/paste`           | Attach the clipboard image or paste text if there is no image           |
-| `/copy`            | Copy the last reply; `/copy code [N\|all]` copies a code block (in the classic screen `/copy` still copies a code block) |
+| `/copy`            | Copy the last reply; when it has code blocks or quotes, pick from a list first. `/copy msg` copies the whole reply at once, `/copy code [N\|all]` a code block, `/copy quote [N\|all]` a quote |
 | `/cost`            | Show token usage for this session                                       |
 | `/context`         | Show the context budget breakdown                                       |
 | `/compact`         | Compact conversation history                                            |

@@ -17,7 +17,7 @@ import { BrandMark } from './BrandMark';
 import { useSkills, refreshSkills } from '../skills';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { listSessions, listProjectSessions, searchSessions, getSession, getProjects, updateProject, SessionMetaWithProject, ProjectInfo } from '../api';
+import { listSessions, listProjectSessions, searchSessions, getSession, getProjects, setSessionUnread, updateProject, SessionMetaWithProject, ProjectInfo } from '../api';
 import { useT, useSettings, type SettingsSection } from '../settings';
 import { type MsgKey } from '../i18n';
 import { RenameDialog, DeleteDialog } from './SessionDialogs';
@@ -585,9 +585,9 @@ export function Sidebar({
             if (session.project_hash !== hash || !activity.has(session.id)) return session;
             const now = activity.get(session.id);
             if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place
-              && now?.in_terminal === session.in_terminal) return session;
+              && now?.in_terminal === session.in_terminal && now?.unread === session.unread) return session;
             changed = true;
-            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place, in_terminal: now?.in_terminal };
+            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place, in_terminal: now?.in_terminal, unread: now?.unread };
           });
           return changed ? next : current;
         });
@@ -1015,8 +1015,25 @@ export function Sidebar({
     });
   };
 
+  function markUnread(session: SessionMetaWithProject, unread: boolean) {
+    setSessions(current => current.map(item => item.id === session.id ? { ...item, unread } : item));
+    // Refused or lost: the next poll shows what is stored, and asks again then.
+    setSessionUnread(session.project_hash, session.id, unread).catch(() => {});
+  }
+  // The session on the page is being read. It can be marked while it is open —
+  // its turn just ended, or it ended in a tab nobody had in front.
+  const seen = sessions.find(session => session.id === activeSessionId && session.unread);
+  useEffect(() => {
+    if (!seen) return;
+    const read = () => { if (!document.hidden) markUnread(seen, false); };
+    read();
+    document.addEventListener('visibilitychange', read);
+    return () => document.removeEventListener('visibilitychange', read);
+  }, [seen?.id]);
+
   const renderItem = (s: SessionMetaWithProject) => {
     const active = s.id === activeSessionId;
+    const unread = s.unread === true && !active;
     const label = sessionLabel(s, t('mention.unnamedSession'));
     const activity = sessionActivityBadge(s.activity, s.id === runningSessionId, active);
     return (
@@ -1026,6 +1043,7 @@ export function Sidebar({
         class={
           'session-item' +
           (active ? ' active' : '') +
+          (unread ? ' unread' : '') +
           (menuFor === s.id ? ' menu-open' : '')
         }
       >
@@ -1035,6 +1053,7 @@ export function Sidebar({
           {activity === 'waiting' && <span class="session-running-mark">{t('browse.waiting')}</span>}
           {/* This page holds its own session open; only another holder is news. */}
           {activity === 'open' && <span class="session-running-mark session-open-mark" title={t('browse.openElsewhereHint')}>{t('browse.openElsewhere')}</span>}
+          {unread && activity !== 'running' && activity !== 'waiting' && <span class="session-unread-dot" role="img" title={t('browse.unread')} aria-label={t('browse.unread')} />}
           {activity !== 'running' && <span class="session-item-meta">
             {formatTime(s.updated_at || s.created_at, t, timeNow)}
           </span>}
@@ -1517,6 +1536,15 @@ export function Sidebar({
             <PencilIcon />
             <span>{t('sidebar.rename')}</span>
           </button>
+          {menuSession.id !== activeSessionId && <button
+            class="item-menu-row"
+            onClick={() => {
+              markUnread(menuSession, !menuSession.unread);
+              setMenuFor(null);
+            }}
+          >
+            <span>{t(menuSession.unread ? 'sidebar.markRead' : 'sidebar.markUnread')}</span>
+          </button>}
           <button
             class="item-menu-row"
             onClick={() => handleExportMarkdown(menuSession)}

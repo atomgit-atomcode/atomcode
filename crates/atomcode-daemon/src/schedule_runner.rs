@@ -285,6 +285,9 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
                         (reason, Some(error.message))
                     }
                 };
+                if let Some(id) = &session_id {
+                    crate::attention::turn_ended(&working_dir, id, reason);
+                }
                 status = match crate::turn_outcome::TurnOutcome::of(reason) {
                     crate::turn_outcome::TurnOutcome::Ok => "ok",
                     crate::turn_outcome::TurnOutcome::Cancelled => "cancelled",
