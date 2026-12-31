@@ -1,5 +1,7 @@
 # 单条系统约束配对评测
 
+[离线复算和 Reviewer 四档策略](EXPERIMENT.md)支持按模型试验单条规则。[两条 Reviewer 规则的 16 对复测](REVIEWER-RECHECK.md)列出任务交付、重复调用和成本差异。输出含中文，在非 UTF-8 环境可用 `python3 -X utf8 -IBS evals/prompt-policy/outcomes.py` 复算。
+
 [查看 21 条强约束试点和逐条复算方法](PILOT-2026-12-31.md)，或阅读[单条变体与首请求核对方法](CONSTRAINTS.md)。下文介绍进度汇报评测。
 
 在仓库根用 Python 3.7+ 标准库自检，含模拟 CLI、超时收尾和复核，默认不调模型。
