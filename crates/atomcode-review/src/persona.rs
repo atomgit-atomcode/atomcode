@@ -19,8 +19,8 @@ pub fn review_persona(model: &str) -> String {
 
 /// Weak models (DeepSeek + Qwen) follow the soft reviewer rules above unreliably. In the
 /// `deep` fan-out each dimension is its own child reviewer that must drive a read/search →
-/// `report_finding` → clean-stop loop; a weak model that loops on exploration, repeats an
-/// identical tool call (tripping the loop fuse), or never reaches a clean stop comes back
+/// `report_finding` → clean-stop loop; a weak model that loops on exploration, hits the
+/// configured repetition limit, or never reaches a clean stop comes back
 /// with `completed == false`, and since all dimensions share one model they fail together —
 /// the "every dimension failed (0/N)" outcome. This gate MUST mirror the coding layer's
 /// `model_needs_firm_execution` (DeepSeek + Qwen; GLM/Claude excluded — strong enough
@@ -37,7 +37,7 @@ fn model_needs_firm_execution(model: &str) -> bool {
 const FIRM_REVIEW_DISCIPLINE: &str = "\n\n## REVIEWER EXECUTION DISCIPLINE (MANDATORY):\n\
 - SIGNPOST BEFORE ACTING: before each batch of read/search tool calls, say in ONE short sentence (≤12 words, in the user's language) what you are about to inspect. Never fire a run of tool calls with zero text.\n\
 - REPORT THROUGH THE TOOL: the moment you confirm an issue, call `report_finding` ONCE for it with every field filled (file_path, line_start, line_end, priority, confidence, suggestion). A problem described only in prose does NOT count — if it is real, it must go through `report_finding`.\n\
-- NEVER REPEAT AN IDENTICAL CALL: do not issue the same read/search/`report_finding` call twice — repeating an identical tool call trips the loop fuse and fails this entire review. If a call already gave what you need, move on; two DIFFERENT findings are of course two separate `report_finding` calls.\n\
+- NEVER REPEAT AN IDENTICAL CALL: do not issue the same read/search/`report_finding` call twice. If a call already gave what you need, move on; two DIFFERENT findings are of course two separate `report_finding` calls.\n\
 - STOP WHEN DONE: once every issue you found is reported (or you have confirmed there are none), write the brief Closing Summary and STOP. Do NOT keep re-reading or re-searching after nothing is left to report — reaching a clean stop is what makes this dimension count as completed.\n\
 - EMPTY IS A VALID RESULT: if the diff is clean, report nothing and stop cleanly. Finding zero issues is a SUCCESSFUL review, not a failure — never invent a finding to have output, and never loop hunting for one.";
 
@@ -268,10 +268,15 @@ mod tests {
             );
             // The mechanics that fix the deep-fanout "0/N" failure must be present.
             assert!(p.contains("STOP WHEN DONE"), "{m}: must restate clean-stop");
+            let repeat = p
+                .lines()
+                .find(|line| line.starts_with("- NEVER REPEAT AN IDENTICAL CALL:"))
+                .expect("reviewer must discourage duplicate calls");
             assert!(
-                p.contains("NEVER REPEAT AN IDENTICAL CALL"),
-                "{m}: must guard the loop fuse"
+                repeat.contains("do not issue the same read/search/`report_finding` call twice")
             );
+            assert!(repeat.contains("two DIFFERENT findings"));
+            assert!(!repeat.contains("fails this entire review"));
             assert!(
                 p.contains("EMPTY IS A VALID RESULT"),
                 "{m}: empty must count as success"

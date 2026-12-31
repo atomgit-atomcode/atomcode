@@ -42,6 +42,10 @@ class PartialScreen(unittest.TestCase):
                     lines = (crates / source).read_text(encoding="utf8").splitlines()
                     self.assertEqual(lines.count(p["replacement"]["B"]), 1)
                     self.assertNotIn(original, lines)
+            elif key == "review_repeat":
+                # Only the factual correction shipped, not the full candidate.
+                self.assertNotIn("trips the loop fuse", RULES[key][1])
+                self.assertNotEqual(RULES[key][1], p["replacement"]["B"])
             else:
                 self.assertEqual(original, RULES[key][1])
             text = "header\n" + original + "\nfooter\n"
