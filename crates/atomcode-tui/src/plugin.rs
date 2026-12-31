@@ -10796,7 +10796,7 @@ impl Tui {
             // outside the lock so a later look recognizes this image.
             let off_the_clipboard = text.trim().is_empty();
             let mark = if off_the_clipboard {
-                self.surface.clipboard_image_mark()
+                self.surface.clipboard_taken_mark()
             } else {
                 None
             };
@@ -11492,11 +11492,11 @@ impl Tui {
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
                 let Some(image) = self.ask_clipboard(|s| s.clipboard_image()) else {
-                    if self
+                    if let Some(text) = self
                         .ask_clipboard(|s| s.clipboard_text())
-                        .is_some_and(|text| !text.is_empty())
+                        .filter(|text| !text.is_empty())
                     {
-                        return self.paste_clipboard_text(client);
+                        return self.paste_text_just_read(text, client);
                     }
                     if self.surface.remote_clipboard() {
                         self.say_clipboard_is_remote();
@@ -11572,13 +11572,13 @@ impl Tui {
                             self.say_refused(&reason);
                             return false;
                         }
-                        // The fingerprint is taken before the moment is locked —
-                        // it copies the picture's pixels out — and only for the
+                        // The mark is taken before the moment is locked — on some
+                        // platforms it asks the clipboard — and only for the
                         // clipboard road: a `/paste <file>` leaves the clipboard's
                         // own picture where it was, and still news.
                         let from_clipboard = from.is_none();
                         let mark = if from_clipboard {
-                            self.surface.clipboard_image_mark()
+                            self.surface.clipboard_taken_mark()
                         } else {
                             None
                         };
@@ -13311,7 +13311,7 @@ impl Tui {
         // Read with the picture, which is where it is still the same picture:
         // the look on the next keystroke has to recognize what was just taken
         // instead of reading it as a new one.
-        let mark = self.surface.clipboard_image_mark();
+        let mark = self.surface.clipboard_taken_mark();
         let mut m = self.host.moment.write().expect("moment poisoned");
         m.insert_image(image);
         // The offer is answered.
@@ -13364,6 +13364,11 @@ impl Tui {
             self.host.say(t(why).into_owned(), true);
             return false;
         };
+        self.paste_text_just_read(text, client)
+    }
+
+    /// Put the clipboard's text where the person is typing.
+    fn paste_text_just_read(&self, text: String, client: &AgentClient) -> bool {
         if self.host.secret_waiting() {
             let text = zeroize::Zeroizing::new(text);
             self.host.secret_paste(&text);
@@ -22140,6 +22145,73 @@ mod paste_habit_tests {
             );
             assert!(moment.notice.is_none(), "{gesture}: nothing was refused");
             assert!(!moment.clipboard_hint, "{gesture}: the offer is answered");
+        }
+    }
+
+    /// A clipboard that counts how often it is read.
+    #[derive(Default)]
+    struct CountedClipboard {
+        picture: bool,
+        pictures: std::sync::atomic::AtomicUsize,
+        texts: std::sync::atomic::AtomicUsize,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+    impl Surface for CountedClipboard {
+        fn describe(&self) -> String {
+            "counted clipboard".into()
+        }
+        fn size(&self) -> (u16, u16) {
+            (60, 24)
+        }
+        fn present(&self, _: &crate::frame::Frame) {}
+        fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
+            self.pictures.fetch_add(1, Ordering::SeqCst);
+            self.picture.then(screenshot)
+        }
+        fn clipboard_text(&self) -> Option<String> {
+            self.texts.fetch_add(1, Ordering::SeqCst);
+            (!self.picture).then(|| "words".into())
+        }
+        fn clipboard_image_mark(&self) -> Option<u64> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            Some(5)
+        }
+        fn clipboard_taken_mark(&self) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    /// The screen stands still for a read, and a large screenshot was carried
+    /// over twice for one paste: once for the picture, once for its mark.
+    #[test]
+    fn a_paste_reads_the_clipboard_once() {
+        for picture in [true, false] {
+            let surface = Arc::new(CountedClipboard {
+                picture,
+                ..Default::default()
+            });
+            let (host, tui) = assemble(surface.clone());
+            tui.client.follow("lead");
+            tui.client.describe(&AgentDescription {
+                session: "lead".into(),
+                model: Some("m".into()),
+                ..AgentDescription::default()
+            });
+            paste_by("ctrl-v", &tui);
+            let read = |count: &std::sync::atomic::AtomicUsize| count.load(Ordering::SeqCst);
+            assert_eq!(read(&surface.pictures), 1);
+            assert_eq!(read(&surface.texts), usize::from(!picture));
+            assert_eq!(read(&surface.looks), 0);
+            let mut moment = host.moment.write().unwrap();
+            assert_eq!(moment.attachments.is_empty(), !picture);
+            assert_eq!(moment.input.contains("words"), !picture);
+            if picture {
+                // The next look sees the picture that is already on the line.
+                let now = std::time::Instant::now();
+                let ticket = moment.clip.looking(now);
+                moment.clip.found(Some(5), now, ticket);
+                assert!(!moment.clip.showing(now));
+            }
         }
     }
 

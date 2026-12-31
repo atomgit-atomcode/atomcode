@@ -441,6 +441,15 @@ pub trait Surface: Send + Sync {
         None
     }
 
+    /// The mark of the picture [`clipboard_image`] just returned, for the paste
+    /// that took it. A surface whose mark costs a whole read keeps the one that
+    /// came with the picture.
+    ///
+    /// [`clipboard_image`]: Surface::clipboard_image
+    fn clipboard_taken_mark(&self) -> Option<u64> {
+        self.clipboard_image_mark()
+    }
+
     /// A failed check gives no evidence that a previously seen image is gone.
     fn clipboard_mark_unavailable(&self) -> bool {
         self.clipboard_unresponsive()
@@ -3368,6 +3377,10 @@ impl Surface for Terminal {
     #[cfg(target_os = "linux")]
     fn clipboard_mark_unavailable(&self) -> bool {
         self.clipboard_unresponsive() || clipboard_unix::look_unavailable()
+    }
+    #[cfg(target_os = "linux")]
+    fn clipboard_taken_mark(&self) -> Option<u64> {
+        clipboard_unix::taken_mark()
     }
     fn clipboard_image_mark(&self) -> Option<u64> {
         // Not through a forwarded display either: this is the look nobody asked

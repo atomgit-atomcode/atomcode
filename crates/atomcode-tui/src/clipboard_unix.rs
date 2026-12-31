@@ -60,6 +60,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{ChildRead, CLIPBOARD_HELPER_ENV, CLIPBOARD_STALL};
+use clipboard_x11::Selection;
+
+#[path = "clipboard_x11.rs"]
+mod clipboard_x11;
 
 /// The marker that asks for the picture itself.
 pub(super) const KIND_IMAGE: &str = "linux-image";
@@ -95,10 +99,10 @@ const FETCH_LIMIT: Duration = Duration::from_secs(2);
 /// inside it — otherwise the inner read would be killed while the outer one
 /// was still waiting, and the paste would answer "no picture" for a picture
 /// that was on its way.
-const FORWARDED_READ_LIMIT: Duration = Duration::from_secs(8);
+const FORWARDED_READ_LIMIT: Duration = Duration::from_millis(9_800);
 
 /// How much of the forwarded bound may go to asking the clipboard.
-const FORWARDED_FETCH_LIMIT: Duration = Duration::from_secs(6);
+const FORWARDED_FETCH_LIMIT: Duration = Duration::from_secs(9);
 
 /// The bound for a read on this machine.
 ///
@@ -186,6 +190,18 @@ pub(super) struct Picture {
     pub media_type: String,
     /// The encoded picture.
     pub data: Vec<u8>,
+    /// What [`look_mark`] says of the same picture.
+    mark: u64,
+}
+
+/// The mark of the picture [`read_picture`] last found.
+static TAKEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// The mark of the picture the last paste read, or `None` when it found none.
+/// It came with the picture: asking the clipboard again would carry a whole
+/// screenshot over a second time while the screen stands still.
+pub(super) fn taken_mark() -> Option<u64> {
+    *TAKEN.lock().expect("clipboard mark poisoned")
 }
 
 /// Read the picture on the clipboard, if there is one.
@@ -194,10 +210,12 @@ pub(super) struct Picture {
 /// in time. That is the ordinary answer, not an error: the caller says
 /// "there is no picture" and moves on.
 pub(super) fn read_picture() -> Option<Picture> {
-    match run_child(KIND_IMAGE) {
+    let picture = match run_child(KIND_IMAGE) {
         ChildRead::Done(bytes) if !bytes.is_empty() => parse_picture(&bytes),
         _ => None,
-    }
+    };
+    *TAKEN.lock().expect("clipboard mark poisoned") = picture.as_ref().map(|found| found.mark);
+    picture
 }
 
 /// Whether a picture is on the clipboard, and which one.
@@ -404,6 +422,9 @@ pub(super) fn serve(kind: &str) -> Served {
             };
             if out.write_all(FRAME_IMAGE).is_err()
                 || out
+                    .write_all(&bytes_fingerprint(&bytes).to_le_bytes())
+                    .is_err()
+                || out
                     .write_all(&(media_type.len() as u32).to_le_bytes())
                     .is_err()
                 || out.write_all(media_type.as_bytes()).is_err()
@@ -523,52 +544,30 @@ enum X11Look {
 /// owner's bytes arrive unchanged — including a BMP payload advertised under
 /// `image/png`, which is exactly the case the byte-level decode exists for.
 fn x11_bytes(deadline: Instant) -> X11Look {
-    use x11_clipboard::Clipboard;
-
-    let Ok(clipboard) = Clipboard::new() else {
+    let Some(selection) = Selection::open() else {
         return X11Look::Unavailable;
     };
-    let selection = clipboard.setter.atoms.clipboard;
-    let property = clipboard.setter.atoms.property;
-    // A target the owner does not keep is not a failure: it answers with
-    // nothing and the next flavour is tried. A target it keeps but never
-    // answers for IS a failure — the owner hung.
+    // A type the owner does not keep is not a failure: it answers with nothing
+    // and the next one is asked for. One it never finishes is, and so are the
+    // types there was no time left to ask for: a picture may still be there.
     let mut saw_failure = false;
-    // Running out of budget is not the same as an empty clipboard: the
-    // remaining types were never asked. Answering "nothing there" would
-    // forget a picture that is still on the clipboard.
-    let mut out_of_budget = false;
-
     for mime in PREFERRED_TYPES {
-        // The whole chain shares one budget: a target the owner refuses
-        // costs nothing, and one it never answers for costs what is left.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left == Duration::ZERO {
-            out_of_budget = true;
-            break;
-        }
-        let Ok(target) = clipboard.getter.get_atom(mime) else {
-            continue;
-        };
-        let bytes = match clipboard.load(selection, target, property, left) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                // A timeout is the owner not answering; the other errors are
-                // the connection breaking. Both mean "could not read", and
-                // neither means "the clipboard is empty".
-                saw_failure = true;
-                tracing::debug!(mime, ?error, "clipboard selection read failed");
-                continue;
+        match selection.load(mime, deadline) {
+            Ok(bytes) if atomcode_capabilities::image_normalize::looks_like_image(&bytes) => {
+                return X11Look::Bytes(bytes);
             }
-        };
-        if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
-            return X11Look::Bytes(bytes);
+            Ok(_) => {}
+            Err(error) => {
+                saw_failure = true;
+                tracing::debug!(mime, %error, "clipboard selection read failed");
+            }
         }
     }
-    if saw_failure || out_of_budget {
-        return X11Look::Failed;
+    if saw_failure {
+        X11Look::Failed
+    } else {
+        X11Look::Empty
     }
-    X11Look::Empty
 }
 
 /// `wl-paste`, which raises a window to take focus.
@@ -678,52 +677,30 @@ fn wl_paste_types(deadline: Instant) -> Option<Vec<String>> {
 /// Distinguishes "there is no text" from "the owner never answered", because
 /// the paste path says one thing in each case.
 fn x11_text() -> TextLook {
-    use x11_clipboard::Clipboard;
-
-    let Ok(clipboard) = Clipboard::new() else {
+    let Some(selection) = Selection::open() else {
         return TextLook::Unavailable;
     };
-    let selection = clipboard.setter.atoms.clipboard;
-    let property = clipboard.setter.atoms.property;
     let deadline = Instant::now() + fetch_limit();
     let mut saw_failure = false;
-    for (target, latin1) in [
-        (&clipboard.setter.atoms.utf8_string, false),
-        // X11's `STRING` target is ISO Latin-1 by its own definition, so its
-        // bytes are not UTF-8 and must not be read as if they were.
-        (&clipboard.setter.atoms.string, true),
-    ] {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left == Duration::ZERO {
-            // Out of budget: the other target was never asked, so this is
-            // not "the clipboard holds no text".
-            return TextLook::Failed;
-        }
-        let bytes = match clipboard.load(selection, *target, property, left) {
-            Ok(bytes) => bytes,
+    // `STRING` is ISO Latin-1 by X11's own definition: every byte is a
+    // character, and none of it is to be read as UTF-8. A UTF-8 target that
+    // does not hold UTF-8 is a broken promise; the other may still answer.
+    let utf8 = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap_or_default();
+    let latin1 = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect();
+    let targets: [(&str, &dyn Fn(Vec<u8>) -> String); 2] =
+        [("UTF8_STRING", &utf8), ("STRING", &latin1)];
+    for (target, read) in targets {
+        match selection.load(target, deadline) {
+            Ok(bytes) => {
+                let text = read(bytes);
+                if !text.is_empty() {
+                    return TextLook::Text(text);
+                }
+            }
             Err(error) => {
                 saw_failure = true;
-                tracing::debug!(?error, "clipboard text read failed");
-                continue;
+                tracing::debug!(target, %error, "clipboard text read failed");
             }
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let text = if latin1 {
-            // Every byte is a character in Latin-1, which is what the target
-            // promises.
-            bytes.iter().map(|&byte| byte as char).collect::<String>()
-        } else {
-            // A UTF-8 target that does not hold UTF-8 is a broken promise;
-            // the other target may still answer.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            text
-        };
-        if !text.is_empty() {
-            return TextLook::Text(text);
         }
     }
     if saw_failure {
@@ -823,8 +800,9 @@ fn parse_picture(bytes: &[u8]) -> Option<Picture> {
     if bytes.get(..6) != Some(&FRAME_IMAGE[..]) {
         return None;
     }
-    let len = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?) as usize;
-    let rest = bytes.get(10..)?;
+    let mark = u64::from_le_bytes(bytes.get(6..14)?.try_into().ok()?);
+    let len = u32::from_le_bytes(bytes.get(14..18)?.try_into().ok()?) as usize;
+    let rest = bytes.get(18..)?;
     let media_type = rest.get(..len)?;
     let data = rest.get(len..)?.to_vec();
     let media_type = String::from_utf8(media_type.to_vec()).ok()?;
@@ -833,7 +811,11 @@ fn parse_picture(bytes: &[u8]) -> Option<Picture> {
     if !atomcode_capabilities::image_normalize::looks_like_image(&data) {
         return None;
     }
-    Some(Picture { media_type, data })
+    Some(Picture {
+        media_type,
+        data,
+        mark,
+    })
 }
 
 /// Read the fingerprint a child wrote.
@@ -866,22 +848,26 @@ mod tests {
     #[test]
     fn the_picture_frame_is_read_and_a_foreign_one_is_ignored() {
         let mut frame = FRAME_IMAGE.to_vec();
+        frame.extend_from_slice(&7u64.to_le_bytes());
         frame.extend_from_slice(&5u32.to_le_bytes());
         frame.extend_from_slice(b"image");
         frame.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let picture = parse_picture(&frame).expect("a picture frame");
         assert_eq!(picture.media_type, "image");
+        assert_eq!(picture.mark, 7);
         assert_eq!(picture.data, b"\x89PNG\r\n\x1a\n".to_vec());
 
         // A frame that is not ours is not read at all.
         assert!(parse_picture(b"not a frame").is_none());
         // A frame that says more than it carries is refused.
         let mut short = FRAME_IMAGE.to_vec();
+        short.extend_from_slice(&7u64.to_le_bytes());
         short.extend_from_slice(&99u32.to_le_bytes());
         short.extend_from_slice(b"image");
         assert!(parse_picture(&short).is_none());
         // A frame whose picture is not a picture is refused.
         let mut not_picture = FRAME_IMAGE.to_vec();
+        not_picture.extend_from_slice(&7u64.to_le_bytes());
         not_picture.extend_from_slice(&5u32.to_le_bytes());
         not_picture.extend_from_slice(b"image");
         not_picture.extend_from_slice(b"junk");
